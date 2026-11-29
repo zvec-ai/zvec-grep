@@ -447,8 +447,8 @@ fn collect_adaptive_recall(
     }
 }
 
-/// Pool the same logical route across its physical tables before entity fusion,
-/// structural reranking and the result cutoff. Preserve native single-table order.
+/// Merge a route's hits across kinds by BM25 score or the model's vector metric
+/// before entity fusion and reranking. Preserve native single-table order.
 fn recall_kinds(
     storage: &dyn SearchStorage,
     kinds: &[ContentKind],
@@ -471,20 +471,20 @@ fn recall_kinds(
         if kinds.len() == 1 {
             return Ok(hits);
         }
-        pooled.extend(hits.into_iter().enumerate());
+        pooled.extend(hits);
     }
-    pooled.sort_by(|(left_rank, left), (right_rank, right)| {
-        let order = match vector.map(|query| query.metric) {
-            // BM25 uses corpus statistics specific to each kind table.
-            None => left_rank.cmp(right_rank),
-            Some(EmbeddingMetric::DotProduct) => right.score.total_cmp(&left.score),
+    let metric = vector.map(|query| query.metric);
+    pooled.sort_by(|left, right| {
+        let order = match metric {
+            None | Some(EmbeddingMetric::DotProduct) => right.score.total_cmp(&left.score),
             Some(EmbeddingMetric::Cosine | EmbeddingMetric::Euclidean) => {
                 left.score.total_cmp(&right.score)
             }
         };
         order.then_with(|| left.document_id.cmp(&right.document_id))
     });
-    Ok(pooled.into_iter().take(depth).map(|(_, hit)| hit).collect())
+    pooled.truncate(depth);
+    Ok(pooled)
 }
 
 fn build_recall_routes(
@@ -1479,6 +1479,7 @@ mod tests {
         let result = search_text_and_code(&storage, &separate, &lexical, &[]).await;
         let groups = result.diagnostics.index.expect("index").result_groups;
         assert_eq!(result.items.len(), 2);
+        assert_eq!(result.items[0].relative_path, Path::new("main.rs"));
         assert_eq!(
             groups.len(),
             1,
