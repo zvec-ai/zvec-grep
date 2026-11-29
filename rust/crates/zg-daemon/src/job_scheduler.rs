@@ -688,15 +688,23 @@ fn merge_options(current: &mut Option<IndexOptions>, mut incoming: IndexOptions)
 }
 
 fn merge_runtime_options(current: &mut IndexOptions, incoming: &mut IndexOptions) {
+    // Either field can supply the default endpoint. Keep it in the top-level
+    // field so replacing the model spec cannot discard an earlier endpoint.
+    for options in [&mut *current, &mut *incoming] {
+        if let Some(model) = &mut options.embedding {
+            options.endpoint = options.endpoint.take().or(model.endpoint.take());
+        }
+    }
     let routes_changed = changes_embedding_routes(Some(current), incoming);
-    let destination_changed = incoming
-        .embedding
-        .as_ref()
-        .is_some_and(|model| current.embedding.as_ref() != Some(model))
-        || (current.embedding.is_none()
-            && incoming.embedding_default.as_ref().is_some_and(|default| {
-                current.embedding_default.as_ref().map(|value| &value.model) != Some(&default.model)
-            }))
+    let destination_changed = incoming.embedding.as_ref().is_some_and(|requested| {
+        current
+            .embedding
+            .as_ref()
+            .is_none_or(|model| model.reference != requested.reference)
+    }) || (current.embedding.is_none()
+        && incoming.embedding_default.as_ref().is_some_and(|default| {
+            current.embedding_default.as_ref().map(|value| &value.model) != Some(&default.model)
+        }))
         || incoming
             .endpoint
             .as_ref()
@@ -796,12 +804,7 @@ fn changes_embedding_routes(current: Option<&IndexOptions>, incoming: &IndexOpti
 
 /// A route can also supply the default model's endpoint when the references match.
 fn changes_default_route_endpoint(current: &IndexOptions, incoming: &IndexOptions) -> bool {
-    if current.endpoint.is_some()
-        || current
-            .embedding
-            .as_ref()
-            .is_some_and(|spec| spec.endpoint.is_some())
-    {
+    if current.endpoint.is_some() {
         return false;
     }
     let is_default = |reference: &str| {
@@ -2575,6 +2578,41 @@ mod tests {
             .expect("preflight")
             .expect("the new endpoint needs consent");
         assert_eq!(missing.endpoint, "https://b.test/embeddings");
+    }
+
+    #[test]
+    fn repeated_model_keeps_credentials_and_consent_until_its_endpoint_changes() {
+        use zg_engine::api::index::options::{Device, EmbeddingModelSpec};
+        let request = |endpoint: Option<&str>| IndexOptions {
+            embedding: Some(EmbeddingModelSpec {
+                reference: "qwen/text-embedding-v4".into(),
+                revision: None,
+                cache_dir: None,
+                endpoint: endpoint.map(str::to_owned),
+                device: Device::Auto,
+            }),
+            ..IndexOptions::default()
+        };
+        let mut pending = Some(IndexOptions {
+            api_key: Some("saved-key".into()),
+            runtime_api_key: Some("temporary-key".into()),
+            allow_remote: true,
+            ..request(Some("https://a.test"))
+        });
+
+        super::merge_options(&mut pending, request(None));
+        let merged = pending.as_ref().unwrap();
+        assert_eq!(merged.endpoint.as_deref(), Some("https://a.test"));
+        assert_eq!(merged.api_key.as_deref(), Some("saved-key"));
+        assert_eq!(merged.runtime_api_key.as_deref(), Some("temporary-key"));
+        assert!(merged.allow_remote);
+
+        super::merge_options(&mut pending, request(Some("https://b.test")));
+        let merged = pending.unwrap();
+        assert_eq!(merged.endpoint.as_deref(), Some("https://b.test"));
+        assert!(merged.api_key.is_none());
+        assert!(merged.runtime_api_key.is_none());
+        assert!(!merged.allow_remote);
     }
 
     #[test]
