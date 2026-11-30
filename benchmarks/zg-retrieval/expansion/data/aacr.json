@@ -405,6 +405,16 @@
           "unit_key": "Q04/aptos-import",
           "path": "hubble/src/indexer/aptos/block_handle.rs",
           "revision": "d840723278f1d4cecc02ac540385725a1c54ca84"
+        },
+        {
+          "unit_key": "Q04/movement-consensus",
+          "path": "voyager/modules/consensus/movement/src/main.rs",
+          "revision": "d840723278f1d4cecc02ac540385725a1c54ca84"
+        },
+        {
+          "unit_key": "Q04/movement-state",
+          "path": "voyager/modules/state/movement/src/main.rs",
+          "revision": "d840723278f1d4cecc02ac540385725a1c54ca84"
         }
       ]
     },

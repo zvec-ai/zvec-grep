@@ -38,12 +38,18 @@
       ]
     },
     "Q04": {
-      "interpretation": "Locate the Hubble Aptos consumer, its imported type identity and local microseconds-to-nanoseconds conversion. Do not infer Movement behavior or all Aptos API specifications.",
+      "interpretation": "Locate every local consumer of the Aptos-style block_timestamp: the Hubble indexer that converts microseconds to nanoseconds, its imported type identity, and the two Movement modules that pass the raw value to Timestamp::from_nanos. Do not infer external API specifications or bug correctness.",
       "conditions": [
         "Include the Aptos Block import to establish local type identity.",
-        "Interpret microseconds as the local Hubble consumer assumption; no external API specification claim."
+        "Both Movement reads literally match the query's block_timestamp and Aptos terms through aptos_client; their unit handling is recorded as local source usage only, not as a correctness claim.",
+        "Interpret microseconds as the local consumer assumption shared by all three sites; no external API specification claim."
       ],
-      "target_ids": ["src-e988f650bc8f7d25", "Q04/aptos-import"]
+      "target_ids": [
+        "src-e988f650bc8f7d25",
+        "Q04/aptos-import",
+        "Q04/movement-consensus",
+        "Q04/movement-state"
+      ]
     },
     "Q05": {
       "interpretation": "Locate the Rust ConsensusState declaration in the Ethereum crate. ABI and protobuf representations apply only when those representations are requested; readers, writers and import chains are conditional context.",

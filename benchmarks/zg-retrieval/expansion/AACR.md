@@ -24,7 +24,7 @@ historical backend normalization is unknown.
 
 ## Gold and scope
 
-Q02–Q05, Q07 and E01 have fourteen File and twenty-one Entity targets. Q09 is an
+Q02–Q05, Q07 and E01 have sixteen File and twenty-three Entity targets. Q09 is an
 exact-lookup control with one File and one Entity target, reported separately
 and excluded from semantic means. Operational counts include all seven queries.
 
@@ -32,14 +32,15 @@ Gold uses the [shared authoring and matching rules](../../docs/benchmark-gold-au
 source byte ranges, full containment and any complete accepted evidence set.
 Scores average five calls per query before averaging queries. Native ranks and
 duplicates remain unchanged. A File hit does not establish complete evidence.
-Stage diagnostics include all twenty-two Entity targets; use task IDs to inspect
+Stage diagnostics include all twenty-four Entity targets; use task IDs to inspect
 semantic coverage alone. Known retrieval misses remain diagnostic results.
 
 `gold/aacr-review.json` records independent source-review scope and limitations.
 Labels were reviewed by AI (exact model unknown), not a human; the sealed
 process does not guarantee perfect blindness or exhaustive answers. Q02 covers
-the local timestamp read/type chain, Q04 the local Aptos conversion/import, and
-Q05 one Rust type/field declaration. External time-unit specifications and
+the local timestamp read/type chain, Q04 every local Aptos `block_timestamp`
+consumer (the Hubble conversion/import and both Movement reads), and Q05 one
+Rust type/field declaration. External time-unit specifications and
 conditional ABI/protobuf representations are not mandatory answers. Q07 covers
 new physical compressed chunks, not every historical or ALTER layout. E01
 covers type identity, entry/fast path, terminal dispatch, and success/failure

@@ -1,7 +1,7 @@
 {
   "schema_version": 2,
   "suite": "aacr7",
-  "source_lock_sha256": "ec95677604d99c8d02a9fa415037b5fa5f272682993c2ffb9e095001d2db7381",
+  "source_lock_sha256": "c68197ff6439384d33e41b43463e505ec2707bc03e366dc54e8f7139ba676864",
   "tasks": {
     "Q02": {
       "files": [
@@ -230,6 +230,16 @@
           "path": "hubble/src/indexer/aptos/block_handle.rs",
           "sha256": "e54acc0769aa3f8f86bf3f4b30f596ecb32ebbba183bef750fe62a767bd7a267",
           "bytes": 7932
+        },
+        {
+          "path": "voyager/modules/consensus/movement/src/main.rs",
+          "sha256": "0908464252f7ab708298d0375f334c5d75e1f31bb499d761396d23268cab5295",
+          "bytes": 4804
+        },
+        {
+          "path": "voyager/modules/state/movement/src/main.rs",
+          "sha256": "a6291bd05df829694c29f69e395f0edf5e806491c514836261885b50fd388a01",
+          "bytes": 14389
         }
       ],
       "targets": [
@@ -260,6 +270,36 @@
           "source_text": "use aptos_rest_client::{\n    aptos_api_types::{Block,",
           "reason": "第 30–37 行确认时间戳转换代码所在的实现块以 Block 为接收类型。第 3–4 行的两层导入前缀和逗号终止的 Block 项唯一确定 aptos_rest_client::aptos_api_types::Block，并表明该项以原名导入。作者提案的 TransactionPayload 和 Transaction 是同一语句内的其他导入，后续花括号及分号结束分组和语句。这些字节与作者删去的末尾换行均无需用于确认 Block 的来源或类型身份。冻结任务的最小充分范围停在 Block 后的逗号。",
           "source_url": "https://github.com/unionlabs/union/blob/d840723278f1d4cecc02ac540385725a1c54ca84/hubble/src/indexer/aptos/block_handle.rs#L3-L4"
+        },
+        {
+          "source_id": "Q04/movement-consensus",
+          "path": "voyager/modules/consensus/movement/src/main.rs",
+          "symbol": "<Module as ConsensusModuleServer>::query_latest_timestamp",
+          "kind": "evidence_span",
+          "start_line": 161,
+          "end_line": 165,
+          "start_byte": 4400,
+          "end_byte": 4611,
+          "sha256": "e22e09d7e6fcf14ba409b805bec077c9bf6d31217207ba7a836b9c77e2d4803c",
+          "source_text": "                let timestamp = block.inner().block_timestamp.0;\n\n                debug!(%timestamp, %latest_height, \"latest timestamp\");\n\n                Ok(Timestamp::from_nanos(timestamp).try_into().unwrap())",
+          "role": "direct",
+          "reason": "Movement 共识模块通过 aptos_client 取块后读取 block_timestamp.0，未做单位换算直接传入 Timestamp::from_nanos；字面命中查询的 block_timestamp 与 Aptos 两词，是查询所指微秒消费点的本地源码证据，不对正确性作判定。",
+          "source_url": "https://github.com/unionlabs/union/blob/d840723278f1d4cecc02ac540385725a1c54ca84/voyager/modules/consensus/movement/src/main.rs#L161-L165"
+        },
+        {
+          "source_id": "Q04/movement-state",
+          "path": "voyager/modules/state/movement/src/main.rs",
+          "symbol": "Module::query_latest_timestamp",
+          "kind": "evidence_span",
+          "start_line": 144,
+          "end_line": 148,
+          "start_byte": 4031,
+          "end_byte": 4242,
+          "sha256": "e22e09d7e6fcf14ba409b805bec077c9bf6d31217207ba7a836b9c77e2d4803c",
+          "source_text": "                let timestamp = block.inner().block_timestamp.0;\n\n                debug!(%timestamp, %latest_height, \"latest timestamp\");\n\n                Ok(Timestamp::from_nanos(timestamp).try_into().unwrap())",
+          "role": "direct",
+          "reason": "Movement 状态模块与共识模块读取方式相同：通过 aptos_client 取块后读取 block_timestamp.0，未做单位换算直接传入 Timestamp::from_nanos；是查询所指微秒消费点的第二处本地源码证据。",
+          "source_url": "https://github.com/unionlabs/union/blob/d840723278f1d4cecc02ac540385725a1c54ca84/voyager/modules/state/movement/src/main.rs#L144-L148"
         }
       ],
       "unresolved": []

@@ -46,7 +46,7 @@ test("AACR reuses pilot contracts for seven inputs and their reviewed targets", 
   assert.equal(pilot.modes.length * pilot.lock.tasks.length * 5, 105);
   assert.deepEqual(
     Object.values(pilot.gold.tasks).map((t) => t.targets.length),
-    [6, 4, 2, 1, 4, 1, 4],
+    [6, 4, 4, 1, 4, 1, 4],
   );
   const review = JSON.parse(
     await readFile(
