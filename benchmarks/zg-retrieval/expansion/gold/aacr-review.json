@@ -42,7 +42,7 @@
       "conditions": [
         "Include the Aptos Block import to establish local type identity.",
         "Both Movement reads literally match the query's block_timestamp and Aptos terms through aptos_client; their unit handling is recorded as local source usage only, not as a correctness claim.",
-        "Interpret microseconds as the local consumer assumption shared by all three sites; no external API specification claim."
+        "Treat microseconds as the nominal unit of the shared Aptos block_timestamp field, not as a claim that all three sites convert identically (Hubble multiplies by 1000; both Movement sites pass the raw value to from_nanos); no external API specification claim."
       ],
       "target_ids": [
         "src-e988f650bc8f7d25",
