@@ -55,7 +55,8 @@
       "interpretation": "Locate the Rust ConsensusState declaration in the Ethereum crate. ABI and protobuf representations apply only when those representations are requested; readers, writers and import chains are conditional context.",
       "conditions": [
         "Match the Ethereum crate semantic identity, not a required literal EthereumConsensusState identifier.",
-        "ABI or protobuf definitions are conditional representation alternatives; do not count them as additional mandatory Rust declaration targets."
+        "ABI or protobuf definitions are conditional representation alternatives; do not count them as additional mandatory Rust declaration targets.",
+        "In-repo readers and writers of the field stay conditional context rather than scoring targets: IbcClient::get_timestamp and the update_state nanosecond normalization in the Ethereum light client, the Voyager client module's decode_consensus_state_meta read, and the equivalent nanosecond scaling in the client-bootstrap module. They show how the field is used and written but do not answer the declaration question, and counting them would score usage snippets that never show the field's type or unit."
       ],
       "target_ids": ["src-2b0e1c5627197f90"]
     },
