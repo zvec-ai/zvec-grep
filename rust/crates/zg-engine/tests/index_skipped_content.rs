@@ -64,7 +64,9 @@ async fn binary_content_is_skipped_while_a_malformed_bom_still_fails()
     );
     assert_eq!(result.failed_files.len(), 1, "{:?}", result.failed_files);
     assert_eq!(result.failed_files[0].path, Path::new("bom.js"));
-    assert!(!result.failed_files[0].reason.is_empty());
+    let reason = &result.failed_files[0].reason;
+    assert!(reason.contains("malformed BOM-marked text"), "{reason}");
+    assert!(!reason.contains("binary content"), "{reason}");
     assert!(result.entities_created > 0, "the text file stays indexed");
     assert_eq!(result.skipped_counts.get("binary"), Some(&1));
     assert!(

@@ -89,10 +89,19 @@ impl From<ExtractionError> for EngineError {
     fn from(error: ExtractionError) -> Self {
         match error {
             ExtractionError::Document(e) | ExtractionError::Dependency(e) => e,
-            ExtractionError::NoText { path, .. } => Self::invalid_argument(format!(
-                "cannot extract text from {}: binary content or malformed BOM-marked text",
-                path.display()
-            )),
+            // The pipeline skips binary content before this conversion runs, so
+            // name the cause that fired instead of listing a possibility the
+            // caller has already ruled out.
+            ExtractionError::NoText { path, failure } => {
+                let cause = match failure {
+                    DecodeFailure::Binary => "binary content",
+                    DecodeFailure::MalformedBom => "malformed BOM-marked text",
+                };
+                Self::invalid_argument(format!(
+                    "cannot extract text from {}: {cause}",
+                    path.display()
+                ))
+            }
         }
     }
 }
