@@ -229,11 +229,14 @@ fn matches_field(actual: &Value, expected: &Value, file_path: bool) -> bool {
             })
         }
         // A result spells workspace paths with the host's separators, because
-        // `native_path` keeps the payload native, while fixtures spell them the
-        // way a source file does. Fold the host separator so a path in a
-        // subdirectory compares the same on every platform.
+        // `native_path` keeps the payload native. Fixtures spell them two
+        // ways: source-style `/` strings, and `Path::join` or
+        // `split('/').collect::<PathBuf>()` values that serialize with the
+        // host's separators as well. Fold the host separator on both sides so
+        // a path in a subdirectory compares the same on every platform.
         (Value::String(actual), Value::String(expected)) if file_path => {
-            actual.replace(std::path::MAIN_SEPARATOR, "/") == expected.as_str()
+            let fold = |value: &str| value.replace(std::path::MAIN_SEPARATOR, "/");
+            fold(actual) == fold(expected.as_str())
         }
         _ => actual == expected,
     }
