@@ -55,6 +55,11 @@ scores from formal scores, and marks missing or invalid results as incomplete. C
 commits are skipped. Manual comparison dispatches do not post this automatic
 comment; `@zg-bench` retains its own per-request comment.
 
+A PR that adds or renames a suite shows **Failed / incomplete** in the automatic
+comment until it merges: the publisher validates the metric table with
+default-branch code. The run and its `retrieval-comparison` artifact are
+unaffected; `@zg-bench` posts the comparison as a separate comment.
+
 Comment and model-backed manual runs require the exact repository `admin` or
 `maintain` role. Jobs recheck the current roles of both the original actor and
 rerunner. Comment commands never enable e2e. Quoted or fenced commands, edited

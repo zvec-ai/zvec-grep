@@ -58,7 +58,7 @@ overall nDCG, while these pilots use a query average. Absolute scores across
 suites do not share a corpus or relevance definition.
 
 Indexed Entity and Fragment totals sum the independently built corpus indexes:
-six for BEIR, one for DuRetrieval, twenty for Quarry and three for AACR. Shared content across
+six for BEIR, one for DuRetrieval, twenty for Quarry and four for AACR. Shared content across
 separate indexes is counted in each index; modes and repeated calls do not
 multiply counts. The JSON retains each index's counts. Missing counts remain
 N/A, including Fragment counts from older candidates that did not expose them.
@@ -110,7 +110,7 @@ capture or scoring rules.
 | BEIR | Original positive document qrels | Original SciFact evidence sentences where available, LLM-annotated evidence spans for NFCorpus and FiQA, and the paired ArguAna argument body |
 | DuRetrieval | Original positive passage qrels | LLM-annotated answer spans within the published passages |
 | Quarry | Unique paths of original positive units | Original function ranges on the pinned preimage, with indentation and separators outside the function excluded |
-| AACR | Fourteen semantic File targets; Q09 control separate | Twenty-one semantic Entity targets; Q09 is one separate two-span control target |
+| AACR | Sixteen semantic File targets; Q09 control separate | Twenty-three semantic Entity targets; Q09 is one separate two-span control target |
 
 AACR is scored with the same File and Entity rules as the other suites. Its
 six semantic queries feed the aggregate means; the Q09 exact-lookup control is
@@ -126,6 +126,12 @@ the query, original labels and corpus version. This section defines annotation
 rules; manifest hashes and Git commits identify each generated Gold version.
 Unresolved targets do not enter Entity scoring. A case without any established
 Entity target remains unscored.
+
+Each suite has one Gold manifest, `gold/<suite>.json`, the only Gold file the
+runner reads. Authored suites also keep `gold/<suite>-review.json` (review scope)
+and `gold/<suite>-source-licenses.json` (licenses of quoted sources) beside it;
+they stay outside the manifest because its whole-file hash is the Gold identity
+bound into reports.
 
 BEIR writes a title and a blank line before the body. DuRetrieval writes the
 unchanged passage. The runner checks these materialized bytes before indexing.
