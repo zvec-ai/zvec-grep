@@ -39,11 +39,7 @@ async fn disabled_idle_timeout_keeps_inactive_runtimes() {
         SchedulerConfig::default(),
         None,
     );
-    let options = IndexOptions {
-        root: Some(root.clone()),
-        ..IndexOptions::default()
-    };
-    drop(manager.runtime(root, &options).expect("runtime"));
+    drop(manager.runtime(root).expect("runtime"));
 
     manager
         .retire_idle(tokio::time::Instant::now() + Duration::from_hours(365 * 24))
@@ -70,12 +66,9 @@ async fn idle_retirement_closes_watcher_forgets_history_and_rejects_stale_callba
         root: Some(root.clone()),
         ..IndexOptions::default()
     };
-    let submitted = manager
-        .submit_index(options.clone(), true)
-        .await
-        .expect("index");
+    let submitted = manager.submit_index(options, true).await.expect("index");
     drain_runtime_callbacks().await;
-    let activity = manager.runtime(root.clone(), &options).expect("runtime");
+    let activity = manager.runtime(root.clone()).expect("runtime");
     let old = Arc::clone(&activity);
     drop(activity);
     tokio::time::advance(WorkspaceRuntimeManager::DEFAULT_IDLE_TTL).await;
@@ -91,15 +84,13 @@ async fn idle_retirement_closes_watcher_forgets_history_and_rejects_stale_callba
             .await
             .is_err()
     );
-    let replacement = manager
-        .runtime(root.clone(), &options)
-        .expect("reactivated");
+    let replacement = manager.runtime(root).expect("reactivated");
     manager
         .ensure_watching(Arc::clone(&replacement))
         .await
         .expect("watch");
     manager
-        .on_index_succeeded(old, submitted.job.id, 99, options, true)
+        .on_index_succeeded(old, submitted.job.id, 99, true)
         .await
         .expect("stale completion");
     assert_eq!(replacement.indexed_revision.load(Ordering::Acquire), 0);
@@ -115,11 +106,7 @@ async fn foreground_activity_protects_subdirectory_queries_and_renews_idle_deadl
     let child = root.join("src");
     std::fs::create_dir(&child).expect("subdirectory");
     let (manager, _, _sender) = idle_fixture();
-    drop(
-        manager
-            .runtime(root.clone(), &IndexOptions::default())
-            .expect("runtime"),
-    );
+    drop(manager.runtime(root.clone()).expect("runtime"));
     let activity = manager
         .existing_activity(Some(&child))
         .expect("query admission")
@@ -142,9 +129,7 @@ async fn background_activity_blocks_retirement_without_renewing_idle_deadline() 
     let workspace = tempdir().expect("workspace");
     let root = workspace.path().canonicalize().expect("root");
     let (manager, _, _sender) = idle_fixture();
-    let foreground = manager
-        .runtime(root, &IndexOptions::default())
-        .expect("runtime");
+    let foreground = manager.runtime(root).expect("runtime");
     let background = foreground.continuation();
     drop(foreground);
     tokio::time::advance(WorkspaceRuntimeManager::DEFAULT_IDLE_TTL).await;
@@ -161,9 +146,7 @@ async fn cancelled_activity_releases_retirement_protection() {
     let workspace = tempdir().expect("workspace");
     let root = workspace.path().canonicalize().expect("root");
     let (manager, _, _sender) = idle_fixture();
-    let activity = manager
-        .runtime(root, &IndexOptions::default())
-        .expect("runtime");
+    let activity = manager.runtime(root).expect("runtime");
     let pending = tokio::spawn(async move {
         let _activity = activity;
         std::future::pending::<()>().await;
@@ -241,11 +224,7 @@ async fn idle_maintenance_does_not_retain_a_dropped_manager() {
     let workspace = tempdir().expect("workspace");
     let root = workspace.path().canonicalize().expect("root");
     let (manager, _, _sender) = idle_fixture();
-    drop(
-        manager
-            .runtime(root, &IndexOptions::default())
-            .expect("runtime"),
-    );
+    drop(manager.runtime(root).expect("runtime"));
     let weak = Arc::downgrade(&manager.inner);
     drop(manager);
     drain_runtime_callbacks().await;
