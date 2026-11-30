@@ -124,6 +124,10 @@ impl QueryFeatures {
         &self.explicit_names
     }
 
+    pub(super) fn query_tokens(&self) -> &std::collections::HashSet<String> {
+        &self.query_tokens
+    }
+
     pub(in crate::pipelines::indexed_search) fn implementations(&self) -> bool {
         self.implementations
     }

@@ -1,5 +1,6 @@
 //! Rerank recalled code within the positions assigned to code by fusion.
 mod paths;
+mod pool_select;
 mod query;
 mod support;
 
@@ -152,10 +153,22 @@ pub(super) fn rank_with_graph(
                 related_items = related;
                 graph_diagnostics = Some(diag);
             } else {
-                ranked_code = select(scored, &query, &code_ranks[..visible], Policy::CURRENT);
+                ranked_code = pool_select::select_with_pool_policy(
+                    scored,
+                    &query,
+                    &code_ranks[..visible],
+                    Policy::CURRENT,
+                    pool_select::PoolSelectionPolicy::from_env(),
+                );
             }
         } else {
-            ranked_code = select(scored, &query, &code_ranks[..visible], Policy::CURRENT);
+            ranked_code = pool_select::select_with_pool_policy(
+                scored,
+                &query,
+                &code_ranks[..visible],
+                Policy::CURRENT,
+                pool_select::PoolSelectionPolicy::from_env(),
+            );
         }
     }
     let mut ranked_code = ranked_code.into_iter().peekable();
