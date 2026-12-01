@@ -66,6 +66,7 @@ struct Scored {
     support_count: u32,
     member_bonus: f64,
     disjoint_selections: u32,
+    independence_weight: f64,
     roles: Roles,
     overrides: Roles,
     path_factor: f64,
@@ -179,6 +180,13 @@ fn score_code(
                 _ => ("none", 0.0, 0.0),
             };
             let base = hit.score / maximum_rrf;
+            let independence_weight = match hit.matched_by {
+                MatchedBy::FtsAndVector => 1.0,
+                MatchedBy::Fts | MatchedBy::Vector if routes.len() == 1 => {
+                    base.clamp(0.0, 1.0).powi(2)
+                }
+                _ => 0.0,
+            };
             let mut path_bonus = policy.path_weight
                 * query.path_affinity(&hit.file.relative_path().display().to_string());
             // Weak lexical coverage is one signal even when repeated in the path.
@@ -208,6 +216,7 @@ fn score_code(
                 support_count: 0,
                 member_bonus: 0.0,
                 disjoint_selections: 0,
+                independence_weight,
                 roles,
                 overrides,
                 path_factor,
@@ -233,7 +242,7 @@ fn compare(a: &Scored, b: &Scored, a_score: f64, b_score: f64) -> Ordering {
 impl Scored {
     fn record_selection(&mut self, file: FileId, span: (u64, u64)) {
         if self.hit.file.id() == file
-            && self.hit.matched_by == MatchedBy::FtsAndVector
+            && self.independence_weight > 0.0
             && let Some((start, end)) = self.hit.entity.source_range().byte_offsets()
             && start < end
             && (span.1 <= start || end <= span.0)
@@ -246,7 +255,8 @@ impl Scored {
         // Count overlapping evidence in full. Independent code still pays a
         // file penalty, but the total disjoint contribution stays below one.
         let disjoint = f64::from(self.disjoint_selections);
-        let count = f64::from(selected - self.disjoint_selections) + disjoint / (1.0 + disjoint);
+        let discount = disjoint - disjoint / (1.0 + disjoint);
+        let count = f64::from(selected) - self.independence_weight * discount;
         1.0 / (1.0 + FILE_DECAY * count)
     }
 }

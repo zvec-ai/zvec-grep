@@ -313,8 +313,30 @@ fn two_route_support_discounts_only_disjoint_same_file_selections() {
     assert_eq!(method.disjoint_selections, 2);
     assert_eq!(
         method.file_factor(3),
-        1.0 / (1.0 + FILE_DECAY * (1.0 + 2.0 / 3.0))
+        1.0 / (1.0 + FILE_DECAY * (3.0 - (2.0 - 2.0 / 3.0)))
     );
+    let mut one_sided = method.hit.clone();
+    one_sided.matched_by = MatchedBy::Fts;
+    let routes =
+        [ContextRouteMode::Fts, ContextRouteMode::Vector].map(|mode| ResolvedSearchRoute {
+            mode,
+            id: format!("{mode:?}"),
+            query: "record persistence methods".into(),
+        });
+    for (requested, expected) in [(&routes[..1], 0.25), (&routes[..], 0.0)] {
+        let (_, mut pool) = score_code(
+            vec![one_sided.clone()],
+            requested,
+            &QueryFilter::default(),
+            1.0,
+            Policy::CURRENT,
+        );
+        pool[0].record_selection(file, first);
+        assert_eq!(
+            pool[0].file_factor(1),
+            1.0 / (1.0 + FILE_DECAY * (1.0 - 0.5 * expected))
+        );
+    }
 }
 
 #[test]

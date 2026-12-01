@@ -64,6 +64,8 @@ The members remain eligible for their own result slots.
 For multi-term searches, a candidate recalled by FTS and vector counts
 previous same-file selections with disjoint source ranges as `n/(1+n)`
 in total. Overlapping or unknown ranges count fully toward file decay.
+A single requested route scales this discount by its squared normalized
+fusion score. A one-sided Hybrid hit receives the full file penalty.
 For multi-term queries, normalized fusion strength squared interpolates the
 test-directory factor toward its explicit-test override. A mixed-role path
 remains capped by its other active priors.
