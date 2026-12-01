@@ -29,7 +29,6 @@ fn entity(file_id: u32, metadata: bool) -> Entity {
                 object_members: Vec::new(),
                 overwritten_by: None,
                 exported_as: Vec::new(),
-                is_literal_table: false,
             })
         }),
         vec![EntityFragment {

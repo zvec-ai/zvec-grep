@@ -207,12 +207,6 @@ impl SymbolIndex {
             let Some(metadata) = metadata else {
                 continue;
             };
-            // Extraction retains literal tables for retrieval but emits no
-            // graph node for them. Keep the resolver's name candidates in
-            // sync, including calls bound through an import or module alias.
-            if metadata.is_literal_table {
-                continue;
-            }
             let Some(name) = metadata.symbol_name else {
                 continue;
             };

@@ -486,12 +486,6 @@ pub(super) fn build_filter(
     if let Some(ids) = &filter.entity_ids {
         clauses.push(in_filter("entity_id", ids.iter().map(EntityId::as_str)));
     }
-    if !filter.excluded_entity_ids.is_empty() {
-        clauses.push(format!(
-            "entity_id NOT IN ({})",
-            quoted_values(filter.excluded_entity_ids.iter().map(EntityId::as_str))
-        ));
-    }
     if let Some(names) = &filter.symbol_names {
         clauses.push(metadata_in_filter(
             CodeMetadata::SYMBOL_NAME,
@@ -541,14 +535,13 @@ fn metadata_in_filter<'a>(field: IndexField, values: impl Iterator<Item = &'a st
 }
 
 fn in_filter(field: &str, values: impl Iterator<Item = impl AsRef<str>>) -> String {
-    format!("{field} IN ({})", quoted_values(values))
-}
-
-fn quoted_values(values: impl Iterator<Item = impl AsRef<str>>) -> String {
-    values
-        .map(|value| quote(value.as_ref()))
-        .collect::<Vec<_>>()
-        .join(", ")
+    format!(
+        "{field} IN ({})",
+        values
+            .map(|value| quote(value.as_ref()))
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
 }
 
 /// Push negation to field operators; execution support and errors belong to zvec.

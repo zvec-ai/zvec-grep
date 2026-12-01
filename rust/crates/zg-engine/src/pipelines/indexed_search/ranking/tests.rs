@@ -32,7 +32,6 @@ fn code(kind: SymbolType, name: &str, scope: Option<&str>) -> CodeMetadata {
         object_members: Vec::new(),
         overwritten_by: None,
         exported_as: Vec::new(),
-        is_literal_table: false,
     }
 }
 

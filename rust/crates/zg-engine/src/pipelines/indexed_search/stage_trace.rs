@@ -110,13 +110,7 @@ impl StageTraceCollector {
         Some(&mut observed.stages)
     }
 
-    pub(super) fn recall(
-        &mut self,
-        route: &str,
-        depth: usize,
-        offset: usize,
-        hits: &[StorageSearchHit],
-    ) {
+    pub(super) fn recall(&mut self, route: &str, depth: usize, hits: &[StorageSearchHit]) {
         let recall = self.capture.routes.entry(route.to_owned()).or_default();
         recall.attempts.push(RecallAttempt {
             depth,
@@ -130,8 +124,8 @@ impl StageTraceCollector {
                 let best = stages
                     .recall
                     .entry(route.to_owned())
-                    .or_insert(offset + position + 1);
-                *best = (*best).min(offset + position + 1);
+                    .or_insert(position + 1);
+                *best = (*best).min(position + 1);
             }
         }
     }

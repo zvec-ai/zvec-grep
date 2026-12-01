@@ -1,5 +1,4 @@
 mod adapter;
-mod data_tables;
 mod outline;
 
 pub(crate) use outline::code_outline;
@@ -223,16 +222,18 @@ fn assemble_output(
         // Fragments are appended contiguously in walk order, so the output
         // length before each append is that entity's head fragment index.
         entity_heads.push(output.len());
-        append_code_entity(
-            source,
-            entity.node,
-            code_entity_metadata(entity),
-            max_chars,
-            overlap_chars,
-            text_fragments,
-            &mut output,
-        );
+        append_entity(source, entity, max_chars, overlap_chars, &mut output);
     }
+    // Anonymous retrieval chunks follow the symbols, preserving graph ordinals.
+    append_code_gaps(
+        source,
+        entities,
+        tree.root_node(),
+        code_format,
+        max_chars,
+        overlap_chars,
+        &mut output,
+    );
     if output.is_empty() {
         // A file that declares no entity the walk could bound still describes
         // its translation units when it carries preprocessor directives — a
@@ -248,25 +249,6 @@ fn assemble_output(
             graph: partitioned,
         };
     }
-    data_tables::append(
-        source,
-        tree.root_node(),
-        code_format,
-        max_chars,
-        overlap_chars,
-        &mut output,
-    );
-    // Collect gaps after tables so even a catalog indexed by label owns its
-    // complete declaration. All retrieval-only entities follow the graph heads.
-    append_code_gaps(
-        source,
-        entities,
-        tree.root_node(),
-        code_format,
-        max_chars,
-        overlap_chars,
-        &mut output,
-    );
     // The symbol table is complete now, so partitioning resolves forward
     // references as readily as backward ones. A walk that recorded nothing
     // produces no graph at all, so assembly skips it.
@@ -729,24 +711,23 @@ fn walk_code_node<'tree>(
     }
 }
 
-fn append_code_entity(
+fn append_entity(
     source: &TextSource,
-    node: Node<'_>,
-    metadata: EntityMetadata,
+    entity: &CodeEntity<'_>,
     max_chars: usize,
     overlap_chars: usize,
-    split: impl FnOnce(&str, usize, usize) -> Vec<super::ExtractedEntityFragment>,
     output: &mut Vec<ExtractedEntity>,
 ) {
+    let metadata = code_entity_metadata(entity);
     let (content_max, content_overlap) =
         chunk_options_for_metadata(max_chars, overlap_chars, Some(&metadata));
     let range = TextRange::from_coordinates(
-        node.start_byte(),
-        node.end_byte(),
-        node.start_position().row + 1,
-        node.end_position().row + 1,
-        node.start_position().column,
-        node.end_position().column,
+        entity.node.start_byte(),
+        entity.node.end_byte(),
+        entity.node.start_position().row + 1,
+        entity.node.end_position().row + 1,
+        entity.node.start_position().column,
+        entity.node.end_position().column,
     )
     .expect("parser coordinates refer to source text");
     let content = crate::utils::slice_text(
@@ -760,14 +741,17 @@ fn append_code_entity(
         index: output.len(),
         source_range: Range::Text(range),
         source_map: None,
-        fragments: split(&content, content_max, content_overlap),
+        fragments: text_fragments(&content, content_max, content_overlap),
         content: Content::Text(content),
         metadata: Some(metadata),
     });
 }
 
-// Python, PHP and C/C++ keep the source between declarations. JS/TS keeps
-// callbacks whose bodies have no symbol owner.
+// Python and PHP retain code outside declarations. JS/TS also needs the bodies of
+// callbacks with no symbol owner: excluding their local variables must not
+// remove their contents from retrieval. C/C++ keeps the text no entity bounded
+// — a file whose only entity owns a call still has to answer for the constants,
+// macros and includes beside it. Existing entities remain authoritative.
 fn append_code_gaps(
     source: &TextSource,
     entities: &[CodeEntity<'_>],
@@ -777,28 +761,26 @@ fn append_code_gaps(
     overlap_chars: usize,
     output: &mut Vec<ExtractedEntity>,
 ) {
-    if !matches!(
-        format,
-        FileFormat::C
-            | FileFormat::Cpp
-            | FileFormat::JavaScript
-            | FileFormat::Php
-            | FileFormat::Python
-            | FileFormat::TypeScript
-    ) {
+    if output.is_empty()
+        || !matches!(
+            format,
+            FileFormat::C
+                | FileFormat::Cpp
+                | FileFormat::JavaScript
+                | FileFormat::Php
+                | FileFormat::Python
+                | FileFormat::TypeScript
+        )
+    {
         return;
     }
-    let mut covered: Vec<_> = output
-        .iter()
-        .filter_map(|entity| match entity.source_range {
-            Range::Text(range) => Some((range.start_byte_offset(), range.end_byte_offset())),
-            _ => None,
-        })
-        .collect();
+    let mut covered = Vec::with_capacity(entities.len() * 2);
     for entity in entities {
-        // Python keeps source comments verbatim. Other adapters count attached
-        // documentation as covered, including docs inherited by split elements.
-        if format != FileFormat::Python && entity.documentation.is_some() {
+        covered.push((entity.node.start_byte(), entity.node.end_byte()));
+        // Comments stored as documentation count as covered. Split elements
+        // inherit theirs from the statement, so walk back from there, as
+        // `extract_doc` does, leaving comments between elements searchable.
+        if entity.documentation.is_some() {
             let declaration = if format == FileFormat::Php {
                 php_declaration(entity.node)
             } else {
@@ -829,7 +811,8 @@ fn append_code_gaps(
 
     // A JS/TS gap is a statement of a body no entity owns; only callbacks
     // carry contents worth searching, and indexing the rest would duplicate
-    // the statements between declarations.
+    // the statements between declarations. C/C++, PHP and Python gaps are the whole
+    // uncovered text, so they are taken as they are.
     if matches!(format, FileFormat::JavaScript | FileFormat::TypeScript) {
         let mut callbacks = Vec::new();
         collect_uncovered_callbacks(root, &gaps, &mut callbacks);
@@ -844,20 +827,20 @@ fn append_code_gaps(
             })
             .collect();
     }
+    if gaps.is_empty() {
+        return;
+    }
+
     let mut line_offsets = None;
     let mut gap_source = TextSource {
+        text: String::new(),
         relative_path: source.relative_path.clone(),
         formats: source.formats.clone(),
-        text: String::new(),
     };
     for (start, end) in gaps {
         let gap = &source.text[start..end];
         let text = gap.trim();
-        let searchable = match format {
-            FileFormat::Python => text.chars().any(|ch| !ch.is_whitespace() && ch != ';'),
-            _ => has_searchable_text(text),
-        };
-        if !searchable {
+        if !has_searchable_text(text, format) {
             continue;
         }
         let text_start = start + (gap.len() - gap.trim_start().len());
@@ -897,7 +880,11 @@ fn collect_uncovered_callbacks(
 
 // Bare open or close tags and separators left between split elements, such
 // as a lone `;`, carry nothing worth searching.
-fn has_searchable_text(text: &str) -> bool {
+fn has_searchable_text(text: &str, format: FileFormat) -> bool {
+    if format == FileFormat::Python {
+        // Even a bare `_` or `...` is a Python expression.
+        return text.chars().any(|ch| !ch.is_whitespace() && ch != ';');
+    }
     text.replace("<?php", "")
         .replace("<?=", "")
         .replace("<?", "")
@@ -932,7 +919,6 @@ fn code_entity_metadata(entity: &CodeEntity<'_>) -> EntityMetadata {
         object_members: entity.object_members.clone(),
         overwritten_by: entity.overwritten_by.clone(),
         exported_as: entity.exported_as.clone(),
-        is_literal_table: false,
     })
 }
 
@@ -1322,7 +1308,15 @@ mod tests {
                 language: Some(CodeLanguage::TypeScript),
                 documentation: Some("Adds one.".to_owned()),
                 arity: Some(1),
-                ..CodeMetadata::default()
+                is_exported: false,
+                is_declaration: false,
+                package: None,
+                has_internal_linkage: false,
+                declares_type: false,
+                alias_of: None,
+                object_members: Vec::new(),
+                overwritten_by: None,
+                exported_as: Vec::new(),
             }))
         );
         assert!(matches!(
@@ -1340,7 +1334,15 @@ mod tests {
                 language: Some(CodeLanguage::TypeScript),
                 documentation: None,
                 arity: Some(0),
-                ..CodeMetadata::default()
+                is_exported: false,
+                is_declaration: false,
+                package: None,
+                has_internal_linkage: false,
+                declares_type: false,
+                alias_of: None,
+                object_members: Vec::new(),
+                overwritten_by: None,
+                exported_as: Vec::new(),
             }))
         );
         assert!(matches!(
@@ -1556,7 +1558,6 @@ mod tests {
                     object_members: Vec::new(),
                     overwritten_by: None,
                     exported_as: Vec::new(),
-                    is_literal_table: false,
                 })),
                 "{name}"
             );
@@ -1773,7 +1774,6 @@ mod tests {
                 object_members: Vec::new(),
                 overwritten_by: None,
                 exported_as: Vec::new(),
-                is_literal_table: false,
             }))
         );
         assert!(matches!(
@@ -1813,7 +1813,6 @@ mod tests {
                 object_members: Vec::new(),
                 overwritten_by: None,
                 exported_as: Vec::new(),
-                is_literal_table: false,
             }))
         );
         assert!(matches!(
@@ -1854,7 +1853,6 @@ mod tests {
                 object_members: Vec::new(),
                 overwritten_by: None,
                 exported_as: Vec::new(),
-                is_literal_table: false,
             }))
         );
     }
@@ -3275,6 +3273,70 @@ public class Service {
     }
 
     #[test]
+    fn python_module_text_fills_only_the_gaps_between_symbols() {
+        let preamble = "from app import register\r\nERRORS = {'E1102': '🍇 object is not callable'}\r\nif enabled:";
+        let entry = "if __name__ == '__main__':\r\n    register('startup')";
+        let body = [
+            preamble,
+            "    @decorate",
+            "    def worker(): pass",
+            "    finish()",
+            "class Checker:",
+            "    messages = ERRORS",
+            "...",
+            "# Documentation for check.",
+            "def check(value): return callable(value)",
+            entry,
+        ]
+        .join("\r\n");
+        let source = test_source(FileFormat::Python, "module.py", &body);
+        for graph in [false, true] {
+            let output = super::extract_for_indexing(&source, ChunkOptions::default(), graph)
+                .expect("Python extraction");
+            assert_eq!(
+                plain_chunks(&output.fragments),
+                [preamble, "finish()", "...", entry]
+            );
+            for (index, name) in ["worker", "Checker", "check"].iter().enumerate() {
+                assert_eq!(named(&output.fragments, name).index, index);
+            }
+            assert_eq!(output.fragments.len(), 7);
+            for entity in &output.fragments {
+                assert_source_backed(&source, entity);
+            }
+            let Range::Text(finish) = output.fragments[4].source_range else {
+                panic!("expected source coordinates for finish()");
+            };
+            assert_eq!((finish.start_line(), finish.start_byte_column()), (6, 4));
+            assert_eq!(
+                output.graph.map(|graph| graph.head_fragment_indices),
+                graph.then(|| vec![0, 1, 2])
+            );
+        }
+    }
+
+    #[test]
+    fn large_python_dictionaries_use_the_plain_text_windows() {
+        let table = "ERRORS = {\n    'E1102': 'not callable',\n    'E1103': 'no such member',\n}";
+        let options = ChunkOptions {
+            max_chunk_chars: Some(32),
+            chunk_overlap_chars: Some(4),
+        };
+        let extract_chunks = |body| {
+            let source = test_source(FileFormat::Python, "errors.py", body);
+            let entities = extract(&source, options).expect("Python extraction");
+            for entity in &entities {
+                assert_source_backed(&source, entity);
+            }
+            plain_chunks(&entities)
+        };
+        let windows = extract_chunks(table);
+        assert!(windows.len() > 1);
+        let with_class = format!("{table}\nclass Checker:\n    messages = ERRORS");
+        assert_eq!(extract_chunks(&with_class), windows);
+    }
+
+    #[test]
     fn keeps_unowned_callbacks_searchable_without_local_symbols() {
         let text = "const head = 1;\n\
                     function helper() {}\n\
@@ -4292,165 +4354,6 @@ public class Service {
         let fragments = extract(&member, ChunkOptions::default()).expect("py member extraction");
         // The leading receiver is excluded; class members are not importable.
         assert_eq!(code_fields(named(&fragments, "fetch")), (Some(1), false));
-    }
-
-    #[test]
-    fn python_table_keeps_its_binding_documents_and_fragmented_source() {
-        let declaration = concat!(
-            "TABLE: dict = ({\n",
-            "    status.codes.OK: [defaults.text.LABEL, {'flags': {None, False, -1}}],\n",
-            "    ('end', 3): 'final_marker',\n",
-            "})",
-        );
-        let body = format!(
-            "def first(): pass  # belongs to first\n# Labels.\n# Used by callers.\n{declaration}\n\
-             # Detached.\n\nOTHER = {{'two': 2}}\ndef caller(): return TABLE()\n"
-        );
-        let source = test_source(FileFormat::Python, "tables.py", &body);
-        let options = ChunkOptions {
-            max_chunk_chars: Some(48),
-            chunk_overlap_chars: Some(6),
-        };
-        let output = extract_for_indexing(&source, options).expect("Python extraction");
-        let table = named(&output.fragments, "TABLE");
-        let metadata = |name| match test_metadata(named(&output.fragments, name)) {
-            Some(EntityMetadata::Code(code)) => code,
-            _ => panic!("expected code metadata for {name}"),
-        };
-        assert_eq!(metadata("TABLE").symbol_type, Some(SymbolType::Value));
-        assert!(metadata("TABLE").is_literal_table);
-        assert_eq!(
-            metadata("TABLE").documentation.as_deref(),
-            Some("Labels.\nUsed by callers.")
-        );
-        assert_eq!(metadata("OTHER").documentation, None);
-        assert_eq!(table.content, Content::Code(declaration.into()));
-        assert!(table.fragments.len() > 1);
-        assert_source_backed(&source, table);
-
-        let graph = output.graph.expect("graph enabled");
-        assert_eq!(named(&output.fragments, "first").index, 0);
-        assert_eq!(named(&output.fragments, "caller").index, 1);
-        assert_eq!(graph.head_fragment_indices, [0, 1]);
-        assert!(graph.resolved.is_empty());
-        assert!(graph.pending.iter().any(|edge| edge.ref_name == "TABLE"));
-    }
-
-    #[test]
-    fn python_data_tables_require_a_static_module_binding() {
-        let anonymous = [
-            "EMPTY = {}",
-            "COMPUTED = {'key': factory().text.LABEL}",
-            "FORMATTED = {'key': f'value {factory()}'}",
-            "COMPREHENSION = {k: 1 for k in source}",
-            "ANNOTATED: factory() = {'one': 1}",
-            "BOUND_METHOD = {'key': ({}).get}",
-            "TEMPLATE = '''class Generated: pass'''",
-            "LIMIT = 1",
-            "FIRST = SECOND = {'one': 1}",
-            "target.table = {'one': 1}",
-            "if enabled: CONDITIONAL = {'one': 1}",
-        ]
-        .join("\n");
-        let body = format!(
-            "TABLE = {{'one': 1}}\n{anonymous}\nclass Owner:\n    BY_NAME = {{'one': 1}}\n\
-             def owner():\n    LOCAL = {{'one': 1}}\n"
-        );
-        let source = test_source(FileFormat::Python, "bindings.py", &body);
-        let entities = extract(&source, ChunkOptions::default()).expect("Python extraction");
-        assert_eq!(named(&entities, "TABLE").index, 2);
-        assert_eq!(entities.len(), 4);
-        assert_eq!(plain_chunks(&entities), [anonymous]);
-    }
-
-    #[test]
-    fn python_module_gaps_keep_source_coordinates_and_exclude_owned_declarations() {
-        let imports = "from app import register\r\nLIMIT = 8";
-        let catalog = "TABLE = {'x': ('description only in preview', 'short-label')}";
-        let registration = "; register('启动🍇')\r\nif enabled:";
-        let entry_point = "if __name__ == '__main__':\r\n    run()";
-        let body = [
-            imports,
-            &format!("{catalog}{registration}"),
-            "    @decorate",
-            "    def worker(): return 'inside worker'",
-            "    finish()",
-            "class Owner:",
-            "    labels = TABLE",
-            entry_point,
-        ]
-        .join("\r\n");
-        let source = test_source(FileFormat::Python, "module.py", &body);
-        for collect_graph in [false, true] {
-            let output =
-                super::extract_for_indexing(&source, ChunkOptions::default(), collect_graph)
-                    .expect("Python extraction");
-            assert_eq!(
-                plain_chunks(&output.fragments),
-                [imports, registration, "finish()", entry_point]
-            );
-            let gaps: Vec<_> = output
-                .fragments
-                .iter()
-                .filter(|e| e.metadata.is_none())
-                .collect();
-            for gap in &gaps {
-                assert_source_backed(&source, gap);
-            }
-            let Range::Text(range) = gaps[1].source_range else {
-                panic!("expected text range")
-            };
-            assert_eq!(
-                (range.start_line(), range.start_byte_column()),
-                (3, catalog.len())
-            );
-            assert_eq!(output.graph.is_some(), collect_graph);
-        }
-    }
-
-    #[test]
-    fn symbol_free_data_tables_keep_the_plain_text_windows() {
-        let options = ChunkOptions {
-            max_chunk_chars: Some(20),
-            chunk_overlap_chars: Some(3),
-        };
-        for (format, path, body) in [
-            (
-                FileFormat::Python,
-                "data.py",
-                "TABLE = {\n    1: 'one',\n    2: 'two',\n}\n",
-            ),
-            (
-                FileFormat::Go,
-                "data.go",
-                "package data\nvar Table = map[int]string{1: \"one\"}\n",
-            ),
-        ] {
-            let source = test_source(format, path, body);
-            let plain = super::fallback(&source, 20, 3);
-            let output = super::extract_code(&source, options, false, true).expect("extraction");
-            assert!(plain.len() > 1);
-            assert_eq!(output.fragments, plain);
-            assert!(output.graph.is_none());
-        }
-    }
-
-    #[test]
-    fn go_maps_do_not_add_entities_beside_package_functions() {
-        let body = concat!(
-            "package lookup\n",
-            "var One = map[int]int{1: 1}\n",
-            "var (\n    Two = map[int]int{2: 2}\n)\n",
-            "func owner() {}\n",
-        );
-        let source = test_source(FileFormat::Go, "lookup.go", body);
-        for collect_graph in [false, true] {
-            let output =
-                super::extract_for_indexing(&source, ChunkOptions::default(), collect_graph)
-                    .expect("Go extraction");
-            assert_eq!(output.fragments.len(), 1);
-            assert_eq!(named(&output.fragments, "owner").index, 0);
-        }
     }
 
     /// One function whose body nests `depth` blocks, each holding the next, so

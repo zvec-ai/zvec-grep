@@ -158,7 +158,6 @@ fn snapshot_candidates(case: &Case) -> Vec<SearchHit> {
                 object_members: Vec::new(),
                 overwritten_by: None,
                 exported_as: Vec::new(),
-                is_literal_table: false,
             });
             let mut result = hit(
                 &i.to_string(),

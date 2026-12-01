@@ -8,38 +8,6 @@ use support::{EmbeddingServer, configure_remote_model, index_options};
 use zg_engine::{ZvecGrep, api::relationships::RelationshipOptions};
 
 #[tokio::test]
-async fn literal_tables_do_not_become_call_targets() {
-    check_case(Case {
-        name: "literal_tables_do_not_become_call_targets",
-        files: vec![
-            SourceFile {
-                path: "labels.py",
-                source: "abs = {'low': 1}\ndef normalize(n): return n\n",
-            },
-            SourceFile {
-                path: "client.py",
-                source: concat!(
-                    "import labels as catalog\n",
-                    "from labels import abs as label_lookup\n",
-                    "def bound(n):\n",
-                    "    abs(n)\n",
-                    "    label_lookup(n)\n",
-                    "    catalog.abs(n)\n",
-                    "    return catalog.normalize(n)\n",
-                ),
-            },
-        ],
-        queries: vec![Query {
-            operation: "callees",
-            symbol: "bound",
-            expected: json!([{"name": "bound", "edges": [{"symbol": {"name": "normalize"}, "line": 7}]}]),
-            ..Query::default()
-        }],
-    })
-    .await;
-}
-
-#[tokio::test]
 async fn go_narrowed_receiver_does_not_escape_its_branch_or_loop() {
     check_case(Case {
         name: "go_narrowed_receiver_does_not_escape_its_branch_or_loop",
