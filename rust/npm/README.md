@@ -337,10 +337,25 @@ Every package includes the project `LICENSE` and bundled upstream notices.
 Supplemental license collections and SPDX SBOMs under
 [compliance/](compliance/README.md) are optional packaging inputs.
 
-Publication and promotion use npm 11.21.0 for OIDC dist-tag support. Configure
-trusted publishing for all 15 packages with repository `zvec-ai/zvec-grep`,
-workflow `rust-publish.yml`, and both **Allow npm publish** and **Allow npm
-dist-tag**. The tag permission is separate; workflow `id-token: write` alone
-does not grant it. See the
-[npm trusted publishing documentation](https://docs.npmjs.com/trusted-publishers/#managing-dist-tags-with-trusted-publishing).
-An eligible `NPM_TOKEN` is an alternative.
+Publication and promotion use npm 11.21.0. To list every package that needs
+release permissions (currently 17), run this from `rust/`:
+
+```sh
+jq -r '.metaPackage, (.platforms[] | .package, .components[]?.package)' npm/platforms.json
+```
+
+For the first release with split CUDA 12 plugins, check these four new names:
+
+- `@zvec/zvec-grep-linux-x64-gnu-ggml-cuda12-part1`
+- `@zvec/zvec-grep-linux-x64-gnu-ggml-cuda12-part2`
+- `@zvec/zvec-grep-win32-x64-msvc-ggml-cuda12-part1`
+- `@zvec/zvec-grep-win32-x64-msvc-ggml-cuda12-part2`
+
+If a name is new to npm, run the first `rust-canary` publication with an
+eligible `NPM_TOKEN` that can create public packages in the `@zvec` scope.
+npm requires the package to exist before a maintainer can configure its
+trusted publisher. For each package, verify that `zvec-ai/zvec-grep` and
+`rust-publish.yml` have both **Allow npm publish** and **Allow npm dist-tag**
+in the package's trusted publisher settings. A `publish=false` run skips
+both registry operations. See the [npm trust prerequisites](https://docs.npmjs.com/cli/v11/commands/npm-trust/#prerequisites)
+and [dist-tag permissions](https://docs.npmjs.com/trusted-publishers/#managing-dist-tags-with-trusted-publishing).
