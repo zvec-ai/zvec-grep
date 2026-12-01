@@ -186,6 +186,24 @@ fn pdf_markdown_reuses_sections_and_preserves_nonconsecutive_physical_pages() {
 }
 
 #[test]
+fn pdf_sections_in_one_block_keep_their_document_offsets_and_block_geometry() {
+    let section = "# 同名\n\n😀";
+    let text = format!("{section}\n{section}");
+    let mut source = source(&[(3, &text)]);
+    source.source_map.markdown_start = 100;
+    let entities = extract(&source, ChunkOptions::default()).expect("extract");
+    assert_eq!(entities.len(), 2);
+    for (entity, offset) in entities.iter().zip([0, section.len() + 1]) {
+        let map = entity.source_map.as_ref().expect("PDF provenance");
+        assert_eq!(map.markdown_start, 100 + offset);
+        assert_eq!(map.text_len, section.len());
+        assert_eq!(map.parts.len(), 1);
+        assert_eq!(map.parts[0].range, 0..section.len());
+        assert_eq!(map.parts[0].block, source.source_map.parts[0].block);
+    }
+}
+
+#[test]
 fn pdf_markdown_fragments_retain_exact_utf8_source_mapping() {
     let source = source(&[
         (1, "# Intro\n\n中文😀 alpha beta gamma\n"),
@@ -206,12 +224,8 @@ fn pdf_markdown_fragments_retain_exact_utf8_source_mapping() {
     };
     let map = entities[0].source_map.as_ref().expect("source map");
     let second_start = text.find("delta").expect("second page");
-    let selected = map
-        .slice(second_start..text.len(), &text[second_start..])
-        .expect("slice");
     assert_eq!(
-        selected
-            .locate(0..selected.text_len)
+        map.locate(second_start..text.len())
             .expect("location")
             .page_numbers(),
         [2]
@@ -222,8 +236,20 @@ fn pdf_markdown_fragments_retain_exact_utf8_source_mapping() {
         };
         let start = usize::try_from(range.start_offset()).expect("start");
         let end = usize::try_from(range.end_offset()).expect("end");
-        map.slice(start..end, &text[start..end])
-            .expect("valid fragment provenance");
+        assert!(text.get(start..end).is_some());
+        let mut expected_pages = Vec::new();
+        if start < second_start {
+            expected_pages.push(1);
+        }
+        if end > second_start {
+            expected_pages.push(2);
+        }
+        assert_eq!(
+            map.locate(start..end)
+                .expect("fragment location")
+                .page_numbers(),
+            expected_pages
+        );
     }
 }
 
