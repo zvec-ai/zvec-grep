@@ -23,6 +23,9 @@ on:
       graph_indexing:
         default: false
         type: boolean
+      selection_policy:
+        default: baseline
+        type: string
     secrets:
       QWEN_EMBEDDING_API_KEY:
         required: false
@@ -51,6 +54,7 @@ permissions:
 
 env:
   RETRIEVAL_EMBEDDING: ${{ inputs.embedding }}
+  ZG_SELECTION_POLICY: ${{ inputs.selection_policy || 'baseline' }}
 
 concurrency:
   group: retrieval-only-${{ github.ref }}-${{ inputs.candidate_ref }}-${{ inputs.embedding }}-${{ inputs.artifact_prefix || 'retrieval' }}

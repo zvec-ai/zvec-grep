@@ -85,6 +85,17 @@ test("Retrieval-only retains its reusable and manual candidate/embedding inputs"
   );
   assert.match(graphIndexing, /^ {8}type: boolean$/m);
   assert.match(graphIndexing, /^ {8}default: false$/m);
+  const selectionPolicy = block(
+    block(workflow, "workflow_call", 2),
+    "selection_policy",
+    6,
+  );
+  assert.match(selectionPolicy, /^ {8}type: string$/m);
+  assert.match(selectionPolicy, /^ {8}default: baseline$/m);
+  assert.match(
+    block(workflow, "env", 0),
+    /ZG_SELECTION_POLICY: \$\{\{ inputs\.selection_policy \|\| 'baseline' \}\}/,
+  );
   assert.equal((dispatch.match(/^ {6}[a-z_]+:$/gm) ?? []).length, 3);
   const files = await readdir(new URL(".github/workflows/", repository));
   assert.deepEqual(
@@ -179,6 +190,11 @@ test("version comparison keeps artifact namespaces separate and uses local model
       source,
       new RegExp(`^ {6}graph_indexing: ${job === "candidate"}$`, "m"),
     );
+    if (job === "candidate") {
+      assert.match(source, /^ {6}selection_policy: complement$/m);
+    } else {
+      assert.doesNotMatch(source, /selection_policy:/);
+    }
   }
   assert.doesNotMatch(
     comparisonWorkflow,
