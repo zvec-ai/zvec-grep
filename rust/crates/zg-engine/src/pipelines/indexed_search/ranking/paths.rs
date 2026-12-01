@@ -105,4 +105,16 @@ impl Roles {
         .map(|(_, name)| name.to_owned())
         .collect()
     }
+
+    pub(super) fn recall_factor(self, overrides: Self, normalized_base: f64) -> f64 {
+        let prior = self.factor(overrides);
+        if !self.tests || overrides.tests {
+            return prior;
+        }
+        let ceiling = self.factor(Self {
+            tests: true,
+            ..overrides
+        });
+        prior + (ceiling - prior) * normalized_base.clamp(0.0, 1.0).powi(2)
+    }
 }

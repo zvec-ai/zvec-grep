@@ -64,6 +64,9 @@ The members remain eligible for their own result slots.
 For multi-term searches, a candidate recalled by FTS and vector counts
 previous same-file selections with disjoint source ranges as `n/(1+n)`
 in total. Overlapping or unknown ranges count fully toward file decay.
+For multi-term queries, normalized fusion strength squared interpolates the
+test-directory factor toward its explicit-test override. A mixed-role path
+remains capped by its other active priors.
 `path_overrides` lists roles exempted by query/scope, including those not present
 on a particular hit. Without trace, detailed explanation strings are not built.
 Serialized traces may omit `ranking`. Within a ranking trace, omitted

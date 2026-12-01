@@ -272,6 +272,17 @@ fn documents_keep_fusion_order_and_scores_across_paths_and_repeated_files() {
 }
 
 #[test]
+fn stronger_recall_relaxes_only_the_test_path_prior() {
+    let plain = Roles::from_path("tests/roundtrip.py");
+    let mixed = Roles::from_path("vendor/tests/roundtrip.py");
+    let overrides = Roles::default();
+    assert_eq!(plain.recall_factor(overrides, 0.0), 0.65);
+    assert_eq!(plain.recall_factor(overrides, 1.0), 1.0);
+    assert!(plain.recall_factor(overrides, 0.5) < plain.recall_factor(overrides, 0.9));
+    assert_eq!(mixed.recall_factor(overrides, 1.0), 0.60);
+}
+
+#[test]
 fn two_route_support_discounts_only_disjoint_same_file_selections() {
     let mut hits = extracted_hits(
         "class Codec:\n    def unpack(self): return 1\n    def save(self): return 2",

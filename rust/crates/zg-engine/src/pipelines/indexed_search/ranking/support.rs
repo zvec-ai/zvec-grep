@@ -69,7 +69,7 @@ pub(super) fn apply(scored: &mut [Scored], weight: f64) {
             .map(|&i| scored[i].base.min(1.0))
             .sum::<f64>()
             / 2.0;
-        let bonus = weight * support * scored[best].roles.factor(scored[best].overrides);
+        let bonus = weight * support * scored[best].path_factor;
         scored[best].static_score += bonus;
         scored[best].support_bonus = bonus;
         scored[best].support_count = u32::try_from(selected.len() - 1).unwrap_or(2);
@@ -158,7 +158,7 @@ pub(super) fn apply_member_support(scored: &mut [Scored], query: &QueryFeatures)
             continue;
         };
         if let Some(second) = contained.find(|m| m.end <= first.start || first.end <= m.start) {
-            item.member_bonus = 0.5 * second.base.min(1.0) * item.roles.factor(item.overrides);
+            item.member_bonus = 0.5 * second.base.min(1.0) * item.path_factor;
             item.static_score += item.member_bonus;
         }
     }

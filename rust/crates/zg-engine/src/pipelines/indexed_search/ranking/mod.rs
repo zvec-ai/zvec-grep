@@ -68,6 +68,7 @@ struct Scored {
     disjoint_selections: u32,
     roles: Roles,
     overrides: Roles,
+    path_factor: f64,
 }
 
 /// Rank without widening recall, inspecting source files, or loading a model.
@@ -184,9 +185,17 @@ fn score_code(
             if symbol_match == "tokens" {
                 path_bonus = (path_bonus - symbol_bonus).max(0.0);
             }
+            // A confident retrieval result can identify supporting tests even
+            // when the question never explicitly mentions tests. Other path
+            // roles still enforce their own priors on mixed-role directories.
+            let path_factor = if query.multi_term && policy.weak_names {
+                roles.recall_factor(overrides, base)
+            } else {
+                roles.factor(overrides)
+            };
             let static_score = (base
                 + (symbol_bonus + definition_bonus + path_bonus).min(policy.bonus_cap))
-                * roles.factor(overrides);
+                * path_factor;
             Scored {
                 hit,
                 base,
@@ -201,6 +210,7 @@ fn score_code(
                 disjoint_selections: 0,
                 roles,
                 overrides,
+                path_factor,
             }
         })
         .collect::<Vec<_>>();
@@ -289,7 +299,7 @@ fn select(
                 member_support_bonus: item.member_bonus,
                 path_roles: item.roles.names(),
                 path_overrides: item.overrides.names(),
-                path_factor: item.roles.factor(item.overrides),
+                path_factor: item.path_factor,
                 static_score: item.static_score,
                 file_count_at_selection: *count,
                 diversity_factor: factor,
