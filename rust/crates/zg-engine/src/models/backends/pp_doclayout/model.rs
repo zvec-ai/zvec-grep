@@ -1,5 +1,5 @@
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, PoisonError},
 };
 
@@ -18,7 +18,7 @@ use crate::models::{
         ArtifactHttpClient, ArtifactSource, LocalModelBackend, ModelDownloadProgressReporter,
         ResolveArtifacts, default_model_cache, resolve_model_artifacts,
     },
-    catalog::layout::{PP_S_ARTIFACTS, PP_S_REFERENCE, PP_S_SOURCE},
+    catalog::layout::{PP_S_DOWNLOAD, PP_S_REFERENCE},
     runtime::{ModelComputeRuntime, onnx},
     spi::{LayoutImage, LayoutKind, LayoutModel, LayoutModelConfig, LayoutOptions, LayoutRegion},
 };
@@ -35,9 +35,7 @@ impl PpDocLayoutModel {
         let cache_dir = config
             .cache_dir
             .or_else(|| std::env::var_os("ZVEC_GREP_MODEL_CACHE").map(PathBuf::from))
-            .unwrap_or_else(|| default_model_cache(LocalModelBackend::Layout))
-            .join("layout/pp-doclayout-s")
-            .join(PP_S_SOURCE.revision);
+            .unwrap_or_else(|| default_model_cache(LocalModelBackend::Layout));
         Self {
             cache_dir,
             client: ArtifactHttpClient::new(),
@@ -65,7 +63,8 @@ impl PpDocLayoutModel {
         let reporter = ModelDownloadProgressReporter::new(
             PP_S_REFERENCE,
             options.on_progress.clone(),
-            PP_S_ARTIFACTS
+            PP_S_DOWNLOAD
+                .artifacts
                 .iter()
                 .map(|artifact| artifact.path.to_owned()),
         );
@@ -74,17 +73,14 @@ impl PpDocLayoutModel {
             &self.client,
             ResolveArtifacts {
                 model: PP_S_REFERENCE,
-                sources: vec![ArtifactSource::hugging_face(
-                    PP_S_SOURCE,
-                    self.cache_dir.clone(),
-                )],
-                artifacts: PP_S_ARTIFACTS,
+                sources: artifact_sources(&self.cache_dir),
+                artifacts: PP_S_DOWNLOAD.artifacts,
                 reporter: &reporter,
                 signal: options.signal.as_ref(),
             },
         )
         .await?;
-        let path = artifacts.paths[PP_S_ARTIFACTS[0].path].clone();
+        let path = artifacts.paths[PP_S_DOWNLOAD.artifacts[0].path].clone();
         let lease = options.execution_lease.clone();
         let loaded = self
             .compute
@@ -107,6 +103,18 @@ impl PpDocLayoutModel {
         reporter.finish();
         Ok(loaded)
     }
+}
+
+pub(super) fn artifact_sources(cache: &Path) -> Vec<ArtifactSource> {
+    std::iter::once(ArtifactSource::hugging_face(
+        PP_S_DOWNLOAD.hugging_face,
+        // Preserve the existing primary cache and its completion marker.
+        cache
+            .join(PP_S_REFERENCE)
+            .join(PP_S_DOWNLOAD.hugging_face.revision),
+    ))
+    .chain(PP_S_DOWNLOAD.fallback_source(cache, "layout"))
+    .collect()
 }
 
 #[async_trait]

@@ -459,6 +459,72 @@ async fn unavailable_hugging_face_falls_back_to_modelscope() {
 }
 
 #[tokio::test]
+async fn pp_s_catalog_falls_back_to_pinned_mirror_and_reuses_its_cache() {
+    use crate::models::catalog::layout::{PP_S_DOWNLOAD, PP_S_REFERENCE};
+
+    let root = tempfile::tempdir().expect("isolated layout cache");
+    let primary = PP_S_DOWNLOAD.hugging_face;
+    let mirror = PP_S_DOWNLOAD.model_scope.expect("PP-S mirror");
+    let server = TestServer::spawn(2, move |index, request, stream| {
+        let source = if index == 0 { primary } else { mirror };
+        assert!(request.contains(&format!("/{}/resolve/{}/", source.repo, source.revision)));
+        respond(stream, if index == 0 { 503 } else { 200 }, BYTES);
+    });
+    let sources = || {
+        vec![
+            ArtifactSource::hugging_face(
+                primary,
+                root.path().join(PP_S_REFERENCE).join(primary.revision),
+            )
+            .with_base_url(&server.base_url),
+            PP_S_DOWNLOAD
+                .fallback_source(root.path(), "layout")
+                .expect("configured mirror")
+                .with_base_url(&server.base_url),
+        ]
+    };
+    let fallback_path = sources()[1].local_path(&ARTIFACTS[0]).expect("cache path");
+    let client = ArtifactHttpClient::new();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let progress = reporter(&events);
+    let request = || ResolveArtifacts {
+        model: PP_S_REFERENCE,
+        sources: sources(),
+        // Small verified payload exercises the configured sources without a model download.
+        artifacts: ARTIFACTS,
+        reporter: &progress,
+        signal: None,
+    };
+    let first = resolve_model_artifacts(&client, request())
+        .await
+        .expect("fallback");
+    assert_eq!(first.paths[ARTIFACTS[0].path], fallback_path);
+    assert_eq!(
+        async_fs::read(&fallback_path).await.expect("artifact"),
+        BYTES
+    );
+    let cached = resolve_model_artifacts(&client, request())
+        .await
+        .expect("cached mirror");
+    assert_eq!(cached.paths, first.paths);
+    assert_eq!(
+        server.finish(),
+        2,
+        "cached mirror must not retry Hugging Face"
+    );
+    assert_eq!(
+        events
+            .lock()
+            .expect("events")
+            .iter()
+            .filter(|event| matches!(event, ModelProgress::Warning { .. }))
+            .count(),
+        1,
+    );
+    assert!(partial_files(root.path()).is_empty());
+}
+
+#[tokio::test]
 async fn interrupted_stream_falls_back_and_removes_partial_file() {
     let root = tempfile::tempdir().expect("cache root");
     let server = TestServer::spawn(3, |_index, request, mut stream| {
