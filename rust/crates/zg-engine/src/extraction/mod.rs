@@ -19,6 +19,7 @@ pub(crate) use preparation::{
 
 pub(crate) use chunking::limit_entity_fragments;
 pub(crate) use code::code_outline;
+pub(crate) use image::{MAX_IMAGE_BYTES, image_file_size, prepare_image, read_image};
 pub(crate) use service::is_code_source;
 
 // Extraction sources.

@@ -16,7 +16,7 @@ Credentials must already be configured for MCP model selection. Existing
 workspace consent is reused. Otherwise the host must support an explicit user
 decision before remote indexing, search or refresh sends data. Unsupported
 clients, cancellation, invalid responses and timeouts never grant consent.
-A local-search choice disables vector retrieval and refresh.
+For text searches that can use full-text retrieval, the local-search choice disables vector retrieval and refresh.
 
 One-time approval covers the data categories shown for each destination.
 For example, a search approved to send query text needs separate approval
@@ -34,6 +34,19 @@ define the scope for both MCP and CLI.
 Search filters narrow a request; they do not rewrite persisted scan policy.
 Index requests own scan-policy updates. Reject unknown inputs and preserve the
 distinction between omission and an explicit reset.
+
+To search indexed images, call `zvec_grep_search` with a description or a reference image.
+If the workspace has no index, an image search returns an example command for configuring an image-capable model.
+
+```json
+{"root":"/photos","query":"a red bicycle","kinds":["image"]}
+```
+
+```json
+{"root":"/photos","queryImage":{"source":"path","path":"/photos/reference.jpg"},"kinds":["image"]}
+```
+
+Clients can also pass `{"source":"bytes","format":"png","data":"<base64>"}` in `queryImage`. Image hits return their paths, formats and byte sizes.
 
 Preview changes presentation, not retrieval or ranking. Use the engine's
 `content_range` and match coordinates for source numbering and highlighting;

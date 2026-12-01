@@ -133,6 +133,7 @@ fn authorizations_for_manifest(
         let pending = crate::pipelines::indexing::pipeline::pending_embeddings(
             root,
             &scan,
+            &descriptor,
             &options.changes,
             &stored,
             &wanted,
@@ -208,6 +209,8 @@ fn format_endpoint_host(url: &reqwest::Url) -> String {
 pub struct QueryAuthorization {
     pub target: IndexAuthorization,
     pub query_text: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub query_image: bool,
     pub workspace_content: bool,
 }
 
@@ -227,12 +230,12 @@ pub fn query_authorizations(
     options: &crate::api::context::ContextOptions,
 ) -> Result<Vec<QueryAuthorization>, EngineError> {
     use crate::api::context::options::RefreshPolicy;
-    options.validate_index_targets()?;
+    options.validate_file_selection()?;
     if options.rg {
         return Ok(Vec::new());
     }
-    let request = crate::pipelines::indexed_search::context::normalize_context_request(options)?;
-    let query_text = request.uses_vectors();
+    let input = crate::pipelines::indexed_search::context::QueryInput::inspect(options)?;
+    let sends_input = input.uses_vectors();
     let workspace_content = options
         .refresh
         .map_or(options.auto_update, |refresh| refresh != RefreshPolicy::Off);
@@ -246,14 +249,16 @@ pub fn query_authorizations(
     let Some(index) = manifest.index().descriptor() else {
         return Ok(Vec::new());
     };
-    if options.allow_remote || (!query_text && !workspace_content) {
+    let query_targets =
+        crate::pipelines::indexed_search::service::query_targets(index, options, input)?;
+    if options.allow_remote || (!sends_input && !workspace_content) {
         return Ok(Vec::new());
     }
     let config = crate::config::read()?;
     let mut authorizations: Vec<QueryAuthorization> = Vec::new();
     for sends_query in [true, false] {
-        let targets = if sends_query && query_text {
-            crate::pipelines::indexed_search::service::query_targets(index, options)?
+        let targets = if sends_query && sends_input {
+            query_targets.clone()
         } else if !sends_query && workspace_content {
             index.content_indexes()
         } else {
@@ -282,12 +287,14 @@ pub fn query_authorizations(
             if let Some(target) = authorization_for_model(&root, &model, endpoint, approved)? {
                 if let Some(previous) = authorizations.iter_mut().find(|item| item.target == target)
                 {
-                    previous.query_text |= sends_query;
+                    previous.query_text |= sends_query && options.query_image.is_none();
+                    previous.query_image |= sends_query && options.query_image.is_some();
                     previous.workspace_content |= !sends_query;
                 } else {
                     authorizations.push(QueryAuthorization {
                         target,
-                        query_text: sends_query,
+                        query_text: sends_query && options.query_image.is_none(),
+                        query_image: sends_query && options.query_image.is_some(),
                         workspace_content: !sends_query,
                     });
                 }
@@ -317,13 +324,16 @@ fn retain_used_destinations(
     let wait = options.refresh.map_or(options.auto_update, |policy| {
         policy == crate::api::context::options::RefreshPolicy::Wait
     });
-    let needs_query_consent = authorizations.iter().any(|auth| auth.query_text);
+    let needs_query_consent = authorizations
+        .iter()
+        .any(|auth| auth.query_text || auth.query_image);
     let pending = if workspace_content {
         let stored = IndexStore::inspect_published(manifest.layout(), IndexStore::list_files)?
             .unwrap_or_default();
         crate::pipelines::indexing::pipeline::pending_embeddings(
             manifest.source_root(),
             manifest.scan(),
+            index,
             &[],
             &stored,
             &wanted,
@@ -352,9 +362,11 @@ fn retain_used_destinations(
             .retain(|kind| options.target_kinds.is_empty() || options.target_kinds.contains(kind));
     }
     authorizations.retain_mut(|auth| {
-        auth.query_text &= model_used_by(index, &auth.target.model, &query_kinds);
+        let used_by_query = model_used_by(index, &auth.target.model, &query_kinds);
+        auth.query_text &= used_by_query;
+        auth.query_image &= used_by_query;
         auth.workspace_content &= model_used_by(index, &auth.target.model, &pending.kinds);
-        auth.query_text || auth.workspace_content
+        auth.query_text || auth.query_image || auth.workspace_content
     });
     Ok(())
 }
@@ -1279,6 +1291,35 @@ mod tests {
         assert!(refresh[0].workspace_content && !refresh[0].query_text);
     }
 
+    fn assert_image_query_scope(
+        request: &crate::api::context::ContextOptions,
+        target: &IndexAuthorization,
+    ) {
+        use crate::api::context::ContextOptions;
+        // The query image is independent of workspace files sent by the waiting refresh.
+        let query_dir = tempfile::tempdir().expect("query directory");
+        let path = query_dir.path().join("photo.png");
+        image::DynamicImage::new_rgb8(1, 1)
+            .save(&path)
+            .expect("query image");
+        let mut image_request = ContextOptions {
+            query: None,
+            query_image: Some(crate::api::context::options::QueryImage::Path { path }),
+            ..request.clone()
+        };
+        let scope = query_authorization(&image_request)
+            .expect("image preflight")
+            .expect("image consent");
+        assert!(scope.query_image && scope.workspace_content && !scope.query_text);
+        assert_eq!(&scope.target, target);
+        image_request.authorize_once(&scope);
+        assert!(
+            query_authorizations(&image_request)
+                .expect("one-time image consent")
+                .is_empty()
+        );
+    }
+
     #[tokio::test]
     async fn query_disclosure_uses_index_destination_and_actual_refresh_policy() {
         use crate::api::context::{
@@ -1292,7 +1333,7 @@ mod tests {
                 root: Some(directory.path().into()),
                 allow_remote: true,
                 api_key: Some("test-key".into()),
-                embedding: Some(model_spec("qwen/text-embedding-v4")),
+                embedding: Some(model_spec("qwen/qwen3-vl-embedding")),
                 embedding_routes: [(
                     crate::domain::ContentKind::Code,
                     model_spec("local/potion-code-16m-v2"),
@@ -1325,7 +1366,8 @@ mod tests {
         let plan = query_authorization(&request)
             .expect("preflight")
             .expect("consent");
-        assert!(plan.query_text && plan.workspace_content);
+        assert!(plan.query_text && plan.workspace_content && !plan.query_image);
+        assert_image_query_scope(&request, &plan.target);
         assert_eq!(
             plan.target.root,
             fs::canonicalize(directory.path()).expect("root")

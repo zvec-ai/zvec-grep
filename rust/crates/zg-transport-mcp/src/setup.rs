@@ -169,6 +169,9 @@ impl SetupState {
             if matches!(info.compatibility, zg_engine::api::info::result::IndexCompatibility::Compatible { .. }) {
                 return Err(EngineError::storage_failure("Index storage is missing; rebuild it with `zg --index --rebuild`"));
             }
+            if let Some(error) = zg_cli::missing_image_index_error(&request, &info.root) {
+                return Err(error);
+            }
             if !provider.supports_background_indexing() || !form_supported(context) {
                 return Err(EngineError::not_found(format!(
                     "No index found in {}. This MCP connection cannot request interactive background indexing. Run `zg --index --embedding <model>` in the workspace, then retry the search. No index was created.", zg_cli::output_path(&info.root).display()

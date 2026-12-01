@@ -65,9 +65,10 @@ An index is created on the first indexing run and updated as files are added, ch
 Indexed search combines full-text and vector retrieval to return relevant source snippets. Index refresh follows the caller's policy; resident execution can schedule background refresh. Query filters narrow results without changing the workspace's scanning rules. [Direct search](src/pipelines/direct_search/README.md) reads ordinary files without an index; for PDFs, it uses saved extraction when available and otherwise searches the raw file.
 
 `--kind` selects a content collection. `--category` filters source files. A
-semantic search with no kind filter searches every populated collection. Kinds
-with compatible embedding spaces share a ranking. Different spaces get separate
-result groups that share the query's limit. With `--fuse`, the limit applies
+semantic search with no kind filter searches each populated collection whose model
+accepts the query input. Text and code share a ranking when their embedding spaces
+are compatible. Images use vector search and have their own result group. All
+groups share the query's limit. With `--fuse`, the limit applies
 to the fused query.
 Full-text search with refresh off needs no embedding model.
 
@@ -80,7 +81,17 @@ for the shared Direct, Server and MCP selection policy.
 
 ### Vector storage
 
-Embedding vectors are stored as IEEE binary16. The engine keeps embeddings and query vectors as `f32` until they are narrowed for the FP16 field. Index format 3 stores each enabled collection in `.zvec-grep/index/<kind>/`. An image-capable route creates an `image` collection. The file indexer currently skips standalone images. Rebuild an older index from source with `zg --index --rebuild`.
+Embedding vectors are stored as IEEE binary16. The engine keeps embeddings and query vectors as `f32` until they are narrowed for the FP16 field. Index format 3 stores each enabled collection in `.zvec-grep/index/<kind>/`. An image-capable route indexes standalone PNG, JPEG and static WebP files in the `image` collection. Each indexed image retains a snapshot of its original encoded bytes. Rebuild an older index from source with `zg --index --rebuild`.
+
+In a new workspace, these commands enable image indexing and search by description or by example. The Qwen model requires a configured API key and approval to send data to the provider.
+
+```bash
+zg --index --embedding image=qwen/qwen3-vl-embedding
+zg --vector "a red bicycle" --kind image
+zg --input reference.jpg --kind image
+```
+
+The results show matching paths, formats and byte sizes. `zg reference.jpg` looks up the file by name. `zg --input reference.jpg` searches using the image itself.
 
 Building a README-only workspace with text and code enabled creates both
 `text/` and `code/`. Searching the empty code collection returns zero hits.

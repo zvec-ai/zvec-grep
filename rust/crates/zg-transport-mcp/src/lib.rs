@@ -42,7 +42,7 @@ use zg_engine::{
         context::{
             ContextOptions, ContextResult,
             options::{
-                ContextRoute, ContextRouteMode, FileCategory, FileFormat, QueryFilter,
+                ContextRoute, ContextRouteMode, FileCategory, FileFormat, QueryFilter, QueryImage,
                 RefreshPolicy, SymbolType,
             },
         },
@@ -480,7 +480,7 @@ impl ZvecGrepMcpServer {
 
     #[tool(
         name = "zvec_grep_search",
-        description = "Search a workspace index for semantic, relational, cross-file, or multi-hop evidence such as architecture, call chains, dependencies, lifecycle, data or control flow, design rationale, and comparisons. Use it when exact lookup alone cannot answer a workspace-grounded question. Results start with freshness and any global index diagnostics, followed by CLI-formatted bounded source snippets; set preview: \"full\" to return each complete stored entity without changing retrieval or ranking. Treat sufficient returned content as already-read evidence without a status preflight. Use native Grep or rg instead when exact lookup alone is sufficient. A missing index can request user model selection and authorization; accepted setup starts a background build and returns indexing status. Retry after completion.",
+        description = "Search a workspace index for semantic, relational, cross-file, or multi-hop evidence such as architecture, call chains, dependencies, lifecycle, data or control flow, design rationale, and comparisons. Use text to find images by description, or pass queryImage to search by example. Set kinds to restrict the result types. Image hits include the path, format and size. Use it when exact lookup alone cannot answer a workspace-grounded question. Results start with freshness and any global index diagnostics, followed by CLI-formatted bounded source snippets; set preview: \"full\" to return each complete stored entity without changing retrieval or ranking. Treat sufficient returned content as already-read evidence without a status preflight. Use native Grep or rg instead when exact lookup alone is sufficient. A missing index can request user model selection and authorization; accepted setup starts a background build and returns indexing status. Retry after completion.",
         annotations(
             title = "Search with zvec-grep",
             read_only_hint = false,
@@ -920,6 +920,17 @@ pub struct SearchInput {
     /// One primary hybrid-search group.
     #[schemars(length(max = 4000))]
     pub query: Option<String>,
+    /// An image query from an absolute server-visible path or base64-encoded bytes.
+    /// Use it on its own with optional result filters, including kinds.
+    #[serde(default)]
+    #[schemars(with = "serde_json::Value", extend("oneOf" = [
+        {"type": "object", "additionalProperties": false, "required": ["source", "path"],
+         "properties": {"source": {"const": "path"}, "path": {"type": "string", "minLength": 1}}},
+        {"type": "object", "additionalProperties": false, "required": ["source", "format", "data"],
+         "properties": {"source": {"const": "bytes"}, "format": {"enum": ["png", "jpeg", "webp"]},
+                        "data": {"type": "string", "contentEncoding": "base64"}}}
+    ]))]
+    pub query_image: Option<QueryImage>,
     /// One or more primary hybrid-search groups.
     pub queries: Option<QueryListInput>,
     /// Supplemental lexical-route groups.
@@ -1740,6 +1751,23 @@ impl RelationshipInput {
     }
 }
 
+fn validate_query_image(image: &QueryImage) -> Result<(), String> {
+    match image {
+        QueryImage::Path { path } if !path.is_absolute() => {
+            Err("queryImage.path must be an absolute path visible to the server".into())
+        }
+        QueryImage::Bytes { format, .. }
+            if !matches!(
+                format,
+                FileFormat::Png | FileFormat::Jpeg | FileFormat::Webp
+            ) =>
+        {
+            Err("queryImage accepts PNG, JPEG or static WebP".into())
+        }
+        _ => Ok(()),
+    }
+}
+
 impl SearchInput {
     fn into_provider_request(
         mut self,
@@ -1768,8 +1796,18 @@ impl SearchInput {
         queries.extend(normalize_query_list(self.queries, "queries")?);
         let fts = normalize_query_list(self.fts, "fts")?;
         let vector = normalize_query_list(self.vector, "vector")?;
-        if queries.is_empty() && fts.is_empty() && vector.is_empty() {
-            return Err("zvec_grep_search requires query, queries, fts, or vector".to_owned());
+        let has_text = !(queries.is_empty() && fts.is_empty() && vector.is_empty());
+        if let Some(image) = &self.query_image {
+            if has_text || self.fuse == Some(true) || self.prefer_symbol == Some(true) {
+                return Err(
+                    "queryImage cannot be combined with text queries, fuse or preferSymbol".into(),
+                );
+            }
+            validate_query_image(image)?;
+        } else if !has_text {
+            return Err(
+                "zvec_grep_search requires query, queries, fts, vector or queryImage".into(),
+            );
         }
 
         let routes = fts
@@ -1789,6 +1827,7 @@ impl SearchInput {
         let request = ContextOptions {
             target_kinds: self.kinds,
             query: None,
+            query_image: self.query_image,
             root: Some(root.clone()),
             queries,
             routes,
@@ -2746,6 +2785,7 @@ mod tests {
         SearchInput {
             root: test_root().display().to_string(),
             query: Some("call chain".to_owned()),
+            query_image: None,
             queries: None,
             fts: Some(QueryListInput::One("run".to_owned())),
             vector: None,
@@ -2964,6 +3004,54 @@ mod tests {
             serde_json::to_value(schemars::schema_for!(super::WorkspaceIndexOutput))
                 .expect("workspace schema");
         assert_eq!(workspace_schema["properties"]["root"]["type"], "string");
+    }
+
+    #[test]
+    fn search_accepts_an_image_in_place_of_text_and_preserves_the_target_kinds() {
+        use super::{ContentKind, FileFormat, QueryImage};
+        let path = test_root().join("sample.png");
+        let request = |image| {
+            serde_json::json!({
+                "root": test_root(), "queryImage": image, "kinds": ["image"]
+            })
+        };
+        let mapped = |value| {
+            serde_json::from_value::<SearchInput>(value)
+                .map_err(|e| e.to_string())
+                .and_then(SearchInput::into_request)
+        };
+        let schema = serde_json::to_value(schemars::schema_for!(SearchInput)).expect("schema");
+        let schema = jsonschema::validator_for(&schema).expect("valid search schema");
+        let image = serde_json::json!({"source":"path", "path":path});
+        let path_request = request(image.clone());
+        assert!(schema.is_valid(&path_request));
+        let options = mapped(path_request).expect("absolute image path");
+        assert!(
+            matches!(options.query_image, Some(QueryImage::Path { path: received }) if received == path)
+        );
+        assert_eq!(options.target_kinds, [ContentKind::Image]);
+        let data = request(serde_json::json!({"source":"bytes", "format":"png", "data":"AQID"}));
+        assert!(schema.is_valid(&data));
+        assert!(matches!(mapped(data).expect("wire bytes").query_image,
+            Some(QueryImage::Bytes { format: FileFormat::Png, data }) if data == [1, 2, 3]));
+        for (field, value) in [
+            ("query", serde_json::json!("a bicycle")),
+            ("fts", serde_json::json!("bike")),
+            ("vector", serde_json::json!("bike")),
+            ("fuse", serde_json::json!(true)),
+            ("preferSymbol", serde_json::json!(true)),
+        ] {
+            let mut mixed = request(image.clone());
+            mixed[field] = value;
+            assert!(mapped(mixed).is_err(), "{field}");
+        }
+        for invalid in [
+            serde_json::json!({"source":"path","path":"relative.png"}),
+            serde_json::json!({"source":"bytes","format":"png","data":"%%%"}),
+            serde_json::json!({"source":"bytes","format":"gif","data":"AQID"}),
+        ] {
+            assert!(mapped(request(invalid)).is_err());
+        }
     }
 
     #[test]

@@ -13,7 +13,7 @@ use tokio_util::sync::CancellationToken;
 use zg_engine::{
     EngineError,
     api::{context::ContextOptions, index::IndexOptions},
-    authorization::{self, IndexAuthorization},
+    authorization::{self, IndexAuthorization, QueryAuthorization},
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -68,6 +68,15 @@ async fn query_targets(
     .await
 }
 
+fn index_disclosure(target: IndexAuthorization) -> QueryAuthorization {
+    QueryAuthorization {
+        target,
+        query_text: false,
+        query_image: false,
+        workspace_content: true,
+    }
+}
+
 pub(crate) async fn index(
     options: &mut IndexOptions,
     context: &RequestContext<RoleServer>,
@@ -78,7 +87,7 @@ pub(crate) async fn index(
     }
     let mut decisions = Vec::new();
     for target in &targets {
-        decisions.push(ask(target, false, true, false, context).await?);
+        decisions.push(ask(&index_disclosure(target.clone()), false, context).await?);
     }
     if index_targets(options, &context.ct).await? != targets {
         return Err(EngineError::permission_denied(
@@ -102,14 +111,7 @@ pub(crate) async fn search(
     }
     let mut decisions = Vec::new();
     for required in &targets {
-        let decision = ask(
-            &required.target,
-            required.query_text,
-            required.workspace_content,
-            true,
-            context,
-        )
-        .await?;
+        let decision = ask(required, options.can_use_fts_only(), context).await?;
         if decision == Decision::FtsOnly {
             zg_cli::use_fts_only(options);
             return Ok(());
@@ -149,9 +151,7 @@ fn apply(
 }
 
 async fn ask(
-    target: &IndexAuthorization,
-    query_text: bool,
-    workspace_content: bool,
+    required: &QueryAuthorization,
     allow_fts: bool,
     context: &RequestContext<RoleServer>,
 ) -> Result<Decision, EngineError> {
@@ -159,19 +159,21 @@ async fn ask(
         return Err(EngineError::cancelled("MCP authorization was cancelled"));
     }
     if let Some(approval) = context.extensions.get::<ContinuationApproval>() {
-        if approval.targets.iter().any(|required| {
-            &required.target == target
-                && required.query_text == query_text
-                && required.workspace_content == workspace_content
-        }) {
+        if approval.targets.contains(required) {
             return Ok(approval.decision);
         }
         return Err(EngineError::permission_denied(
             "Remote authorization scope changed; retry consent",
         ));
     }
+    let QueryAuthorization {
+        target,
+        query_text,
+        query_image,
+        workspace_content,
+    } = required;
     let scope = format!(
-        "Destination: {} (host: {}). Model: {}. Workspace: {}. Source roots: {}. Query text sent: {query_text}. Workspace content sent for indexing/refresh: {workspace_content}.",
+        "Destination: {} (host: {}). Model: {}. Workspace: {}. Source roots: {}. Query text sent: {query_text}. Query image sent: {query_image}. Workspace content sent for indexing/refresh: {workspace_content}.",
         target.endpoint,
         target.endpoint_host,
         target.model,
@@ -309,7 +311,13 @@ mod tests {
                 endpoint: "https://embedding.example.test/v1".into(),
                 endpoint_host: "embedding.example.test".into(),
             };
-            Ok(match ask(&target, true, true, true, &context).await {
+            let disclosure = QueryAuthorization {
+                target,
+                query_text: true,
+                query_image: false,
+                workspace_content: true,
+            };
+            Ok(match ask(&disclosure, true, &context).await {
                 Ok(choice) => {
                     CallToolResult::success(vec![ContentBlock::text(format!("{choice:?}"))])
                 }

@@ -419,10 +419,12 @@ fn main_help() -> String {
 
 const MAIN_HELP_BODY: &str = r#"Usage:
   zg <query> [options]
+  zg --input <path> [options]
   zg --<management-command> [options]
 
 Search:
   <query>        Search indexed context (no command prefix)
+  --input        Search with an image file
   --rg           Run managed ripgrep
 
 Relationships:
@@ -495,6 +497,7 @@ A query does not refresh or build the index.";
 const SEARCH_HELP: &str = r#"Usage:
   zg <query> [options]
   zg --hybrid <query> --fts <query> --vector <query> [--fuse]
+  zg --input <path> [--kind image]
   zg --rg [rg-options] <pattern> [path...]
   zg --rg --files [discovery-options] [path...]
 
@@ -503,6 +506,7 @@ Search routes:
   --hybrid <query>                  Add an explicit hybrid query
   --fts <query>                     Add an exact/lexical query
   --vector <query>                  Add a semantic/vector query
+  --input <path>                    Use a PNG, JPEG or static WebP image as the vector query
   --fuse                            Fuse all query groups into one ranked list
   --rg                              Run exhaustive managed ripgrep
 
@@ -515,6 +519,9 @@ Positional arguments are joined with spaces, even if separately quoted:
 The warning is written to stderr when multiple nonempty positional arguments
 include one with internal whitespace. Shell quote characters are not available.
 --hybrid, --fts, and --vector remain separate, repeatable queries.
+For example, zg --vector "a red bicycle" --kind image searches indexed images
+by description. zg --input bicycle.jpg --kind image searches by visual similarity.
+An image query without --kind searches all collections whose model accepts images.
 Managed --rg keeps its pattern and path arguments separate.
 An ordinary single path-shaped query such as auth.ts first matches current file
 names without reading contents. If no name matches, current source is searched
@@ -678,7 +685,8 @@ Workspaces are identified by their root paths; different roots may share a direc
 
 Each content kind supported by the default model or a per-kind override gets
 its own collection. Use --embedding code=MODEL to override one kind.
-The indexer currently skips image files.
+To index PNG, JPEG and static WebP files, set an image-capable default or
+use --embedding image=qwen/qwen3-vl-embedding.
 For a new index, zg --index uses --embedding, then ZVEC_GREP_EMBEDDING, then
 the configured default, then a workspace recommendation: local/potion-code-16m-v2
 for code or local/bekko-256-int8 for text. Analysis uses index scan rules and
@@ -742,8 +750,8 @@ Model options:
 
 Remote models support --endpoint; local models support --device. At least one
 model option is required. --default may be used alone or with a runtime option.
-Each workspace uses one model for text content. Existing indexes continue to
-use their stored model.
+Each workspace can set a model per content kind with zg --index --embedding
+KIND=MODEL. Existing indexes continue to use their stored models.
 
 Global configuration is stored in ~/.zvec-grep/config.json.";
 
@@ -891,7 +899,7 @@ const VERSION_HELP: &str = r"Usage:
 const MODELS_HELP: &str = r"Usage:
   zg --help models
 
-Supported text embedding models (one per workspace):
+Supported embedding models:
   MODEL                               RUNTIME  INPUT       DIMS  TOKENS  BACKEND
   ----------------------------------  -------  ----------  ----  ------  ---------------
   local/all-minilm-l6-v2              local    text         384     256  transformers
@@ -906,16 +914,16 @@ Supported text embedding models (one per workspace):
   local/potion-multilingual-128m      local    text         256    1024  model2vec
   local/potion-retrieval-32m          local    text         512    1024  model2vec
   local/qwen3-embedding-0.6b          local    text        1024    8192  llama-cpp
-  qwen/qwen3-vl-embedding             remote   text        2560   32000  qwen
+  qwen/qwen3-vl-embedding             remote   text,image  2560   32000  qwen
   qwen/qwen3.7-text-embedding         remote   text        1024  128000  qwen
   qwen/qwen3.7-text-embedding-flash   remote   text        1024  128000  qwen
   qwen/text-embedding-v4              remote   text        1024    8192  qwen
 
 Local models are downloaded to the model cache on first use. Remote models
 require provider credentials plus --allow-remote or a Workspace authorization.
-This version uses text input only, including for models with image capabilities.
+Use --embedding image=qwen/qwen3-vl-embedding to set the image model.
 
-Existing indexes keep their stored model. See zg --help environment for
+Existing indexes keep their stored models. See zg --help environment for
 new-index model selection and runtime precedence.";
 
 const FILE_TYPES_HELP: &str = r"Usage:
@@ -974,7 +982,13 @@ Documents and data:
   Markdown and PDF preserve heading structure; other formats use text chunks.
   PDF results include physical page numbers. Scanned pages require a text layer.
 
-Images and other non-text content are not indexed in this version.
+Images (with an image-capable model):
+  TYPE   FILES
+  -----  -------------------------
+  jpeg   .jpg, .jpeg, .jpe, .jfif
+  png    .png
+  webp   .webp (static)
+  Each image is indexed as one vector. Use --input <path> to query with an image.
 
 Other text:
   Unknown non-binary extensions and extensionless files use text chunks.
@@ -987,7 +1001,7 @@ Skipped binary types:
   Documents  .doc, .docx, .ppt, .pptx, .xls, .xlsx
   Media      .mp3, .mp4, .mov, .avi, .mkv
   Databases  .db, .sqlite
-  Files detected as binary by content are also skipped.
+  Binary content in a text or code file is also skipped.
 
 Indexing rules:
   Default size limits:
@@ -997,7 +1011,8 @@ Indexing rules:
   Text   256 MiB
   Data   16 MiB
   Image  10 MiB
-  Empty files are skipped. Use --max-filesize to override the size limit.
+  Empty files are skipped. Use --max-filesize to override the scan size limit.
+  Image inputs are limited to 10 MiB encoded and 40 million pixels.
   Common dependencies, build output, generated files, and lock files are
   ignored by default. .git and .zvec-grep are always skipped.";
 

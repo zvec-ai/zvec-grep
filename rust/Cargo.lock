@@ -5821,6 +5821,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "ignore",
+ "image",
  "jsonc-parser",
  "liteparse",
  "llama-cpp-2",

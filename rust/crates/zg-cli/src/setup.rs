@@ -22,6 +22,8 @@ use crossterm::{
 };
 use tokio_util::sync::CancellationToken;
 use zg_engine::{
+    EngineError,
+    api::context::{ContextOptions, options::ContentKind},
     api::index::setup::{EmbeddingChoice, IndexSetup},
     authorization::IndexAuthorization,
 };
@@ -36,6 +38,28 @@ const NO_INDEX_SUFFIX: &str = " has not been indexed yet.";
 const COMPACT_NO_INDEX_PREFIX: &str = "Not indexed: ";
 const LOCAL_MODEL_TABS: &str = "  [ Local models ]    Remote models";
 const REMOTE_MODEL_TABS: &str = "    Local models    [ Remote models ]";
+
+/// First-time image searches need a model that accepts images for their target kinds.
+#[must_use]
+pub fn missing_image_index_error(request: &ContextOptions, root: &Path) -> Option<EngineError> {
+    if request.query_image.is_none() && !request.target_kinds.contains(&ContentKind::Image) {
+        return None;
+    }
+    let model = if request.query_image.is_some()
+        && request
+            .target_kinds
+            .iter()
+            .any(|kind| *kind != ContentKind::Image)
+    {
+        "qwen/qwen3-vl-embedding"
+    } else {
+        "image=qwen/qwen3-vl-embedding"
+    };
+    Some(EngineError::not_found(format!(
+        "No index found in {}. To enable image search, first index this workspace with an image-capable model, e.g. `zg --index --embedding {model}`.",
+        crate::output_path(root).display()
+    )))
+}
 
 struct TerminalSession {
     was_raw: bool,

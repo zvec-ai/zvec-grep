@@ -845,10 +845,10 @@ async fn one_text_model_indexes_text_and_skips_images_without_embedding_them() -
 }
 
 #[tokio::test]
-async fn image_collection_follows_model_capabilities_while_image_files_are_skipped() -> TestResult {
+async fn standalone_images_follow_the_configured_model_and_remote_consent() -> TestResult {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     use zg_engine::api::index::{
-        options::{ContentKind, Device, EmbeddingModelSpec, ScanRulesUpdate},
+        options::{ContentKind, Device, EmbeddingModelSpec},
         result::SkippedFileReason,
     };
 
@@ -864,24 +864,36 @@ async fn image_collection_follows_model_capabilities_while_image_files_are_skipp
         let root = temporary.path();
         fs::write(root.join("diagram.png"), &png)?;
         let engine = ZvecGrep::new();
-        let indexed = engine
-            .index(IndexOptions {
-                embedding: Some(EmbeddingModelSpec {
-                    reference: reference.to_owned(),
-                    endpoint: Some(format!("http://{}/embeddings", server.address)),
-                    revision: None,
-                    cache_dir: None,
-                    device: Device::Auto,
-                }),
-                scan: ScanRulesUpdate {
-                    globs: Some(vec!["*.png".into()]),
-                    ..Default::default()
-                },
-                ..index_options(root)
-            })
-            .await?;
-        assert_eq!(indexed.skipped.len(), 1);
-        assert_eq!(indexed.skipped[0].reason, SkippedFileReason::Unsupported);
+        let mut options = IndexOptions {
+            embedding: Some(EmbeddingModelSpec {
+                reference: reference.to_owned(),
+                endpoint: Some(format!("http://{}/embeddings", server.address)),
+                revision: None,
+                cache_dir: None,
+                device: Device::Auto,
+            }),
+            allow_remote: false,
+            ..index_options(root)
+        };
+        options.scan.globs = (!supports_images).then(|| vec!["*.png".into()]);
+        assert_eq!(
+            zg_engine::authorization::index_authorizations(&options)?.len(),
+            usize::from(supports_images)
+        );
+        options.allow_remote = true;
+        let indexed = engine.index(options.clone()).await?;
+        assert_eq!(indexed.files_failed, 0, "{indexed:?}");
+        if supports_images {
+            assert_eq!(indexed.entities_created, 1);
+            assert!(indexed.skipped.is_empty());
+            options.allow_remote = false;
+            assert!(zg_engine::authorization::index_authorizations(&options)?.is_empty());
+            let unchanged = engine.index(options).await?;
+            assert_eq!(unchanged.files_unchanged, 1);
+        } else {
+            assert_eq!(indexed.skipped.len(), 1);
+            assert_eq!(indexed.skipped[0].reason, SkippedFileReason::Unsupported);
+        }
 
         let info = engine.info(info_options(root)).await?;
         let collections = info.workspace_index.expect("workspace").content_indexes;
@@ -893,7 +905,7 @@ async fn image_collection_follows_model_capabilities_while_image_files_are_skipp
             supports_images.then_some(true)
         );
         let path = info.index_path.join("image");
-        let search = engine
+        let error = engine
             .context(ContextOptions {
                 root: Some(root.to_owned()),
                 target_kinds: vec![ContentKind::Image],
@@ -904,14 +916,26 @@ async fn image_collection_follows_model_capabilities_while_image_files_are_skipp
                 refresh: Some(RefreshPolicy::Off),
                 ..Default::default()
             })
-            .await;
+            .await
+            .expect_err("image-only full-text search");
+        assert_eq!(error.code(), EngineError::UNSUPPORTED);
         if supports_images {
-            assert!(native_documents(&path)?.is_empty());
-            assert!(search?.items.is_empty());
+            assert_eq!(native_documents(&path)?.len(), 1);
+            assert_eq!(error.message(), "Image search requires a vector query.");
+            fs::write(root.join("diagram.png"), b"truncated image")?;
+            let refresh = IndexOptions {
+                allow_remote: false,
+                ..index_options(root)
+            };
+            assert!(zg_engine::authorization::index_authorizations(&refresh)?.is_empty());
+            let invalid = engine.index(refresh).await?;
+            assert_eq!(invalid.files_failed, 1);
+            assert!(
+                native_documents(&path)?.is_empty(),
+                "stale image must be removed"
+            );
         } else {
             assert!(!path.exists());
-            let error = search.expect_err("image collection is unavailable");
-            assert_eq!(error.code(), EngineError::UNSUPPORTED);
             assert_eq!(
                 error.message(),
                 "This index is not configured to search images."
@@ -919,7 +943,7 @@ async fn image_collection_follows_model_capabilities_while_image_files_are_skipp
         }
         engine.close();
     }
-    assert_eq!(server.requests.load(Ordering::Acquire), 0);
+    assert_eq!(server.multimodal_inputs.load(Ordering::Acquire), 1);
     Ok(())
 }
 

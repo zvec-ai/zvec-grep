@@ -30,7 +30,7 @@ use crate::{
 };
 
 use super::{
-    context::{context_from_index, normalize_context_request},
+    context::{QueryInput, context_from_index, normalize_context_request},
     pipeline::{RequestEmbeddingRuntime, SearchEmbeddingRuntime},
 };
 
@@ -59,8 +59,8 @@ pub(crate) async fn context(
             "no workspace manifest was found",
         ));
     };
-    if !refresh_completed && !options.target_kinds.is_empty() {
-        validate_existing_targets(&source_root, &layout, options)?;
+    if !refresh_completed && (!options.target_kinds.is_empty() || options.query_image.is_some()) {
+        validate_existing_targets(&source_root, &layout, options, request.input())?;
     }
     if !refresh_completed
         && options.refresh.map_or(options.auto_update, |policy| {
@@ -181,11 +181,12 @@ pub(crate) fn validate_existing_targets(
     root: &Path,
     layout: &crate::domain::WorkspaceLayout,
     options: &ContextOptions,
+    input: QueryInput,
 ) -> crate::EngineResult<()> {
     if let Some(workspace) = read_workspace_manifest(root, layout)?
         && let Some(descriptor) = workspace.index().descriptor()
     {
-        query_targets(descriptor, options)?;
+        query_targets(descriptor, options, input)?;
     }
     Ok(())
 }
@@ -194,8 +195,8 @@ pub(crate) fn validate_existing_targets(
 pub(crate) fn query_targets(
     descriptor: &IndexDescriptor,
     options: &ContextOptions,
+    input: QueryInput,
 ) -> crate::EngineResult<Vec<ContentIndex>> {
-    options.validate_file_selection()?;
     let enabled = descriptor.content_indexes();
     for kind in &options.target_kinds {
         if !enabled.iter().any(|table| table.kind == *kind) {
@@ -208,12 +209,61 @@ pub(crate) fn query_targets(
             )));
         }
     }
-    Ok(enabled
-        .into_iter()
-        .filter(|table| {
-            options.target_kinds.is_empty() || options.target_kinds.contains(&table.kind)
-        })
-        .collect())
+    let explicit = !options.target_kinds.is_empty();
+    let mut targets = Vec::new();
+    for table in enabled {
+        if explicit && !options.target_kinds.contains(&table.kind) {
+            continue;
+        }
+        let model = table.embedding.model();
+        if table.kind == ContentKind::Image && !input.uses_vectors() {
+            if !options.can_use_fts_only() {
+                return Err(EngineError::unsupported(
+                    "Image search requires a vector query.",
+                ));
+            }
+            continue;
+        }
+        let incompatible = match input {
+            QueryInput::ImageVector(_) if !model.supports_content(ContentKind::Image) => {
+                Some(format!(
+                    "{} does not support image query input for {} content",
+                    model.reference(),
+                    table.kind.as_str()
+                ))
+            }
+            QueryInput::TextVector if !model.supports_content(ContentKind::Text) => Some(format!(
+                "{} does not support text query input for {} content",
+                model.reference(),
+                table.kind.as_str()
+            )),
+            QueryInput::ImageVector(size)
+                if table
+                    .embedding
+                    .max_image_bytes()
+                    .is_some_and(|max| size > max as u64) =>
+            {
+                Some(format!(
+                    "query image exceeds the image size limit for {}",
+                    model.reference()
+                ))
+            }
+            _ => None,
+        };
+        if let Some(message) = incompatible {
+            if explicit {
+                return Err(EngineError::unsupported(message));
+            }
+        } else {
+            targets.push(table);
+        }
+    }
+    if matches!(input, QueryInput::ImageVector(_)) && targets.is_empty() {
+        return Err(EngineError::unsupported(
+            "No configured search model can accept this query image.",
+        ));
+    }
+    Ok(targets)
 }
 
 /// Capture the same populated kinds for runtime acquisition and retrieval. An
@@ -237,7 +287,7 @@ fn query_plan(
         )
     })?;
     let mut plan = QueryPlan {
-        targets: query_targets(descriptor, options)?,
+        targets: query_targets(descriptor, options, request.input())?,
         populated_kinds: storage.populated_kinds(&[])?,
         requests: Vec::new(),
     };

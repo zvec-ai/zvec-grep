@@ -50,6 +50,7 @@ async fn scan(
                         }
                         .apply(options)
                         .expect("scan rules"),
+                        false,
                     )
                     .expect("policy"),
                 ],

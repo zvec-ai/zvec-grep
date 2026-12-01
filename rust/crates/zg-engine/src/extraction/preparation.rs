@@ -1,7 +1,7 @@
 //! Asynchronous file preparation. Format dependencies stay behind this boundary;
 //! callers choose chunk budgets only after the searchable text is available.
 use super::{
-    ChunkOptions, ExtractionOutput, SourceKind, TextSource,
+    ChunkOptions, ExtractionOutput, ImageSource, SourceKind, TextSource,
     pdf::{PdfExtractionPort, PdfExtractionService, PdfMarkdownSource},
 };
 use crate::{
@@ -28,13 +28,15 @@ pub(crate) struct ExtractionRequest<'a> {
 
 pub(crate) enum PreparedSource {
     Text(TextSource),
+    Image(ImageSource),
     Pdf(PdfMarkdownSource),
 }
 impl PreparedSource {
-    pub(crate) fn text(&self) -> &str {
+    pub(crate) fn text(&self) -> Option<&str> {
         match self {
-            Self::Text(s) => &s.text,
-            Self::Pdf(s) => &s.text.text,
+            Self::Text(s) => Some(&s.text),
+            Self::Pdf(s) => Some(&s.text.text),
+            Self::Image(_) => None,
         }
     }
     pub(crate) fn extract(
@@ -45,6 +47,7 @@ impl PreparedSource {
         let source: super::Source<'_> = match self {
             Self::Text(s) => s.into(),
             Self::Pdf(s) => s.into(),
+            Self::Image(s) => s.into(),
         };
         if graph {
             super::extract_for_indexing(source, options)
@@ -164,6 +167,16 @@ impl ExtractionPort for ExtractionService {
                     text: text.into_owned(),
                 }))
             }
+            Some(SourceKind::Image(format)) => {
+                let decoded = tokio::task::spawn_blocking(move || {
+                    super::prepare_image(bytes.to_vec(), format)
+                });
+                let content = tokio::select! {
+                    () = signal.cancelled() => return Err(EngineError::cancelled("Image preparation cancelled").into()),
+                    result = decoded => result.map_err(|error| EngineError::internal(format!("image preparation worker failed: {error}")))??,
+                };
+                Ok(PreparedSource::Image(ImageSource { content }))
+            }
             Some(SourceKind::Pdf) => self
                 .pdf
                 .convert(path.clone(), bytes, signal, on_progress)
@@ -178,7 +191,7 @@ impl ExtractionPort for ExtractionService {
                         ExtractionError::Document(error)
                     }
                 }),
-            _ => Err(EngineError::unsupported(format!(
+            None => Err(EngineError::unsupported(format!(
                 "cannot index {}: unsupported source",
                 path.display()
             ))

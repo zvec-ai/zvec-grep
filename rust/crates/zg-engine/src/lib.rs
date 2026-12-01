@@ -191,7 +191,15 @@ impl ZvecGrep {
         let workspace = info
             .workspace_index
             .ok_or_else(|| EngineError::invalid_argument("workspace configuration is missing"))?;
-        let root = file_selection::ScanPolicy::root_spec(&workspace.root, &workspace.scan)?;
+        let images_enabled = workspace
+            .content_indexes
+            .iter()
+            .any(|index| index.kind == domain::ContentKind::Image);
+        let root = file_selection::ScanPolicy::root_spec(
+            &workspace.root,
+            &workspace.scan,
+            images_enabled,
+        )?;
         zg_host_native::NativeWatcherFactory::default()
             .watch(&zg_host_native::WatchRequest { root }, control)
             .await

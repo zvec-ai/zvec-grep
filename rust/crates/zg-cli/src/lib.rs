@@ -30,8 +30,8 @@ pub use paths::output_path;
 pub use progress::IndexProgressDisplay;
 pub use render::rg_warnings;
 pub use setup::{
-    IndexCancellation, ModelSelection, SetupAuthorizationDecision, prompt_setup_authorization,
-    prompt_setup_credential,
+    IndexCancellation, ModelSelection, SetupAuthorizationDecision, missing_image_index_error,
+    prompt_setup_authorization, prompt_setup_credential,
 };
 pub use status::{write_info_result, write_info_with_options};
 pub use stdio::stdout;
@@ -51,8 +51,8 @@ use zg_engine::api::{
     context::{
         ContextOptions,
         options::{
-            ContextRoute, ContextRouteMode, FileCategory, FileFormat, QueryFilter, RgGlob,
-            SymbolType,
+            ContextRoute, ContextRouteMode, FileCategory, FileFormat, QueryFilter, QueryImage,
+            RgGlob, SymbolType,
         },
     },
     files::FilesOptions,
@@ -552,6 +552,9 @@ pub struct QueryArgs {
     pub color: Option<ColorMode>,
     #[arg(long, value_parser = parse_positive_usize)]
     pub limit: Option<usize>,
+    /// Use a PNG, JPEG or static WebP file as the vector query.
+    #[arg(long, value_name = "PATH")]
+    pub input: Option<PathBuf>,
     #[arg(long = "hybrid", value_name = "QUERY")]
     pub hybrid_queries: Vec<String>,
     #[arg(long, value_name = "QUERY")]
@@ -818,9 +821,13 @@ pub enum CliError {
     )]
     FilesWithLimit,
     #[error(
-        "zg requires text or --hybrid/--fts/--vector routes; use zg --help search for examples"
+        "zg requires text, --input, or --hybrid/--fts/--vector routes; use zg --help search for examples"
     )]
     MissingQuery,
+    #[error(
+        "--input cannot be combined with text queries, --rg, --hybrid, --fts, --vector, --fuse, or --prefer-symbol"
+    )]
+    InputWithQuery,
     #[error("--rg cannot be combined with --hybrid, --fts, --vector, or --fuse")]
     RgWithIndexedRoutes,
     #[error("--rg cannot be combined with indexed preview, trace, refresh, or symbol options")]
@@ -1333,6 +1340,7 @@ fn query_option_with_value(value: &str) -> bool {
             | "--color"
             | "--limit"
             | "--hybrid"
+            | "--input"
             | "--fts"
             | "--vector"
             | "--refresh"
@@ -1365,6 +1373,7 @@ fn query_attached_option(value: &str) -> bool {
         || value.starts_with("--color=")
         || value.starts_with("--limit=")
         || value.starts_with("--hybrid=")
+        || value.starts_with("--input=")
         || value.starts_with("--fts=")
         || value.starts_with("--vector=")
         || value.starts_with("--refresh=")
@@ -1449,6 +1458,17 @@ fn context_refresh_policy(
 }
 
 fn validate_query(args: &QueryArgs, mode: ClientMode) -> Result<(), CliError> {
+    if args.input.is_some()
+        && (args.rg
+            || !args.values.is_empty()
+            || !args.hybrid_queries.is_empty()
+            || !args.fts.is_empty()
+            || !args.vector.is_empty()
+            || args.fuse
+            || args.prefer_symbol)
+    {
+        return Err(CliError::InputWithQuery);
+    }
     if args.force_direct && mode != ClientMode::Direct {
         return Err(CliError::ForceDirectMode);
     }
@@ -1525,7 +1545,6 @@ fn query_plan(mut args: QueryArgs, current_dir: PathBuf) -> Result<CliPlan, CliE
     let mode = resolve_query_mode(&args)?;
     validate_query(&args, mode)?;
     let path_lookup = uses_path_lookup(&args);
-    let home = args.home.clone();
     let output = args.output_options();
     let mut files = false;
     let mut null = false;
@@ -1557,14 +1576,16 @@ fn query_plan(mut args: QueryArgs, current_dir: PathBuf) -> Result<CliPlan, CliE
                 query,
             }))
             .collect::<Vec<_>>();
-        if queries.is_empty() && routes.is_empty() {
+        if queries.is_empty() && routes.is_empty() && args.input.is_none() {
             return Err(CliError::MissingQuery);
         }
         ContextOptions {
+            query_image: args.input.map(|path| QueryImage::Path {
+                path: resolve_from(&current_dir, Some(&path)),
+            }),
             queries,
             routes,
             fuse: args.fuse,
-            limit: args.limit,
             refresh: Some(context_refresh_policy(mode, args.refresh)),
             auto_update: !matches!(args.refresh, Some(RefreshMode::Off))
                 && (mode != ClientMode::Direct || matches!(args.refresh, Some(RefreshMode::Wait))),
@@ -1615,7 +1636,7 @@ fn query_plan(mut args: QueryArgs, current_dir: PathBuf) -> Result<CliPlan, CliE
     }
     Ok(CliPlan::Query {
         mode,
-        home,
+        home: args.home,
         request: Box::new(request),
         path_lookup,
         output,
@@ -3592,6 +3613,74 @@ mod tests {
         };
         assert_eq!(request.root, Some(PathBuf::from("/workspace/repo")));
         assert!(Cli::try_parse_from(["zg", "--index", "repo", "--name", "docs"]).is_err());
+    }
+
+    #[test]
+    fn image_queries_resolve_the_input_on_the_caller_and_preserve_target_filters() {
+        for mode in ["direct", "server"] {
+            let CliPlan::Query {
+                request,
+                path_lookup,
+                ..
+            } = plan(&[
+                "zg",
+                "--input",
+                "photos/bike.png",
+                "--mode",
+                mode,
+                "--kind",
+                "image",
+                "-g",
+                "*.jpg",
+            ])
+            else {
+                panic!("image query plan");
+            };
+            assert!(!path_lookup);
+            assert_eq!(
+                request.query_image,
+                Some(super::QueryImage::Path {
+                    path: std::env::temp_dir().join("photos/bike.png"),
+                })
+            );
+            assert_eq!(request.target_kinds, [super::ContentKind::Image]);
+            assert_eq!(request.filter.globs[0].pattern, "*.jpg");
+        }
+        let CliPlan::Query { request, .. } = plan(&["zg", "--input=bike.png"]) else {
+            panic!("image query plan");
+        };
+        assert!(request.query_image.is_some());
+        assert!(request.target_kinds.is_empty());
+
+        let CliPlan::Query {
+            request,
+            path_lookup,
+            ..
+        } = plan(&["zg", "bike.png"])
+        else {
+            panic!("path lookup plan");
+        };
+        assert!(request.query_image.is_none());
+        assert!(path_lookup);
+    }
+
+    #[test]
+    fn image_input_rejects_text_routes_and_text_only_modes() {
+        for args in [
+            vec!["--input", "sample.png", "words"],
+            vec!["--fts", "words", "--input", "sample.png"],
+            vec!["--vector", "words", "--input", "sample.png"],
+            vec!["--hybrid", "words", "--input", "sample.png"],
+            vec!["--input", "sample.png", "--rg"],
+            vec!["--input", "sample.png", "--fuse"],
+            vec!["--input", "sample.png", "--prefer-symbol"],
+        ] {
+            let error = Cli::try_parse_from(std::iter::once("zg").chain(args.iter().copied()))
+                .expect("valid flags")
+                .into_plan(std::env::temp_dir())
+                .expect_err("conflicting image flags");
+            assert!(matches!(error, super::CliError::InputWithQuery), "{args:?}");
+        }
     }
 
     #[test]

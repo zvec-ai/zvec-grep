@@ -307,16 +307,29 @@ mod tests {
 
     #[test]
     fn context_command_round_trips() {
-        let command = DaemonCommand::Context(ContextOptions {
-            root: Some("/workspace".into()),
-            ..ContextOptions::default()
-        });
-        let encoded = serde_json::to_value(&command).expect("daemon command should serialize");
-        assert_eq!(encoded["kind"], "context");
-        assert_eq!(encoded["request"]["root"], "/workspace");
-        let decoded: DaemonCommand =
-            serde_json::from_value(encoded).expect("daemon command should deserialize");
-        assert_eq!(decoded, command);
+        use zg_engine::api::context::options::QueryImage;
+        for query_image in [
+            None,
+            Some(QueryImage::Path {
+                path: "/caller/bike.png".into(),
+            }),
+        ] {
+            let request = ContextOptions {
+                root: Some("/workspace".into()),
+                query_image: query_image.clone(),
+                ..ContextOptions::default()
+            };
+            let command = DaemonCommand::Context(request);
+            let encoded = serde_json::to_value(&command).expect("serialize command");
+            assert_eq!(encoded["kind"], "context");
+            assert_eq!(encoded["request"]["root"], "/workspace");
+            assert_eq!(
+                encoded["request"].get("query_image").is_some(),
+                query_image.is_some()
+            );
+            let decoded: DaemonCommand = serde_json::from_value(encoded).expect("read command");
+            assert_eq!(decoded, command);
+        }
     }
 
     #[test]

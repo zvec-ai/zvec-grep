@@ -54,7 +54,7 @@ impl ContinuationState {
                         Ok(targets) => targets,
                         Err(error) => return Ok(Some(crate::error_result(&error).into())),
                     },
-                    true,
+                    options.can_use_fts_only(),
                 )
             }
             "zvec_grep_index" => {
@@ -67,11 +67,7 @@ impl ContinuationState {
                             Err(error) => return Ok(Some(crate::error_result(&error).into())),
                         }
                         .into_iter()
-                        .map(|target| authorization::QueryAuthorization {
-                            target,
-                            query_text: false,
-                            workspace_content: true,
-                        })
+                        .map(super::index_disclosure)
                         .collect(),
                         false,
                     ),
@@ -265,6 +261,7 @@ mod tests {
                         endpoint_host: "embedding.example.test".into(),
                     },
                     query_text: allow_fts,
+                    query_image: !allow_fts,
                     workspace_content: true,
                 }];
                 let original = targets.clone();
@@ -273,20 +270,21 @@ mod tests {
                 else {
                     panic!("consent must require input");
                 };
-                assert_eq!(
-                    disclosed_targets(&required),
-                    serde_json::json!([{
-                        "target": {
-                            "root": expected,
-                            "workspace_roots": [expected_source, expected],
-                            "model": "remote/test-model",
-                            "endpoint": "https://embedding.example.test/v1",
-                            "endpoint_host": "embedding.example.test",
-                        },
-                        "query_text": allow_fts,
-                        "workspace_content": true,
-                    }]),
-                );
+                let mut expected_targets = serde_json::json!([{
+                    "target": {
+                        "root": expected,
+                        "workspace_roots": [expected_source, expected],
+                        "model": "remote/test-model",
+                        "endpoint": "https://embedding.example.test/v1",
+                        "endpoint_host": "embedding.example.test",
+                    },
+                    "query_text": allow_fts,
+                    "workspace_content": true,
+                }]);
+                if !allow_fts {
+                    expected_targets[0]["query_image"] = serde_json::json!(true);
+                }
+                assert_eq!(disclosed_targets(&required), expected_targets);
                 assert_eq!(required.request_state.as_deref(), Some("opaque-state"));
                 assert_eq!(targets, original, "authorization targets must not change");
             }

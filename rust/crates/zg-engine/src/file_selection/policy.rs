@@ -47,18 +47,18 @@ struct IgnoreCache {
 
 impl ScanPolicy {
     pub(crate) fn new(root: &Path, options: &ScanRules) -> EngineResult<Self> {
-        Self::with_default_exclusions(root, options, true)
+        Self::with_default_exclusions(root, options, Some(&IMAGE_PATTERNS))
     }
 
     /// Current-source discovery follows saved rules without index-only default exclusions.
     pub(crate) fn for_current_source(root: &Path, options: &ScanRules) -> EngineResult<Self> {
-        Self::with_default_exclusions(root, options, false)
+        Self::with_default_exclusions(root, options, None)
     }
 
     fn with_default_exclusions(
         root: &Path,
         options: &ScanRules,
-        exclude_defaults: bool,
+        extra_exclusions: Option<&[&str]>,
     ) -> EngineResult<Self> {
         let matcher = GlobMatcher::new(root, options.globs())?;
         let ignore_files = options
@@ -67,13 +67,13 @@ impl ScanPolicy {
             .map(|path| control_alias(path))
             .collect::<Vec<_>>();
         let mut defaults = GitignoreBuilder::new(root);
-        if exclude_defaults {
+        if let Some(extra_exclusions) = extra_exclusions {
             for name in DEFAULT_IGNORED_DIRECTORY_NAMES {
                 defaults
                     .add_line(None, &format!("{name}/"))
                     .map_err(|error| ignore_error(&error))?;
             }
-            for pattern in DEFAULT_IGNORED_FILE_PATTERNS {
+            for pattern in DEFAULT_IGNORED_FILE_PATTERNS.iter().chain(extra_exclusions) {
                 defaults
                     .add_line(None, pattern)
                     .map_err(|error| ignore_error(&error))?;
@@ -98,8 +98,17 @@ impl ScanPolicy {
         Ok(policy)
     }
 
-    pub(crate) fn root_spec(root: &Path, options: &ScanRules) -> EngineResult<RootSpec> {
-        let policy = Arc::new(Self::new(root, options)?);
+    pub(crate) fn root_spec(
+        root: &Path,
+        options: &ScanRules,
+        images_enabled: bool,
+    ) -> EngineResult<RootSpec> {
+        let extra = if images_enabled {
+            &[][..]
+        } else {
+            &IMAGE_PATTERNS[..]
+        };
+        let policy = Arc::new(Self::with_default_exclusions(root, options, Some(extra))?);
         let mut spec = RootSpec::new(root.to_path_buf(), policy);
         spec.follow = options.follow_symlinks();
         spec.max_depth = options.max_depth();
@@ -563,7 +572,7 @@ const DEFAULT_IGNORED_DIRECTORY_NAMES: [&str; 36] = [
     "translations",
 ];
 
-const DEFAULT_IGNORED_FILE_PATTERNS: [&str; 23] = [
+const DEFAULT_IGNORED_FILE_PATTERNS: [&str; 19] = [
     "*.lock",
     "*.lockb",
     "*-lock.json",
@@ -583,8 +592,6 @@ const DEFAULT_IGNORED_FILE_PATTERNS: [&str; 23] = [
     "*_pb2.*",
     "*.g.*",
     "*.gif",
-    "*.jpeg",
-    "*.jpg",
-    "*.png",
-    "*.webp",
 ];
+
+const IMAGE_PATTERNS: [&str; 4] = ["*.jpeg", "*.jpg", "*.png", "*.webp"];

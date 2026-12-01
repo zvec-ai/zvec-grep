@@ -127,7 +127,7 @@ async fn text_preparation_preserves_decoding_and_never_prepares_models() {
         ))
         .await
         .expect("prepare native Markdown");
-    assert_eq!(source.text(), "# Heading\n\nContent");
+    assert_eq!(source.text(), Some("# Heading\n\nContent"));
     assert!(
         !source
             .extract(ChunkOptions::default(), false)

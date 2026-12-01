@@ -1146,7 +1146,7 @@ async fn extract_candidate(
     // The model is read after preparation, so a path with no text leaves the
     // index even when no embedding model is ready yet.
     let model = model_for_content(context, kind)?;
-    let options = index_chunk_options(model.max_input_tokens(), Some(source.text()));
+    let options = index_chunk_options(model.max_input_tokens(), source.text());
     let graph = context
         .workspace
         .index()
@@ -1194,7 +1194,7 @@ async fn prepare_candidate(
         .formats
         .as_ref()
         .ok_or_else(|| EngineError::internal("index candidate must have a detected format"))?;
-    let kind = text_content_kind(formats);
+    let kind = primary_content_kind(formats);
     let (extracted, chunk_options) = match extract_candidate(
         context,
         control,
@@ -1365,6 +1365,9 @@ fn prepare_fragments(
 }
 
 fn lexical_text(content: &Content, metadata: Option<&EntityMetadata>) -> String {
+    let (Content::Text(text) | Content::Code(text)) = content else {
+        return String::new();
+    };
     let mut output = String::new();
     if let Some(metadata) = metadata {
         match metadata {
@@ -1390,22 +1393,9 @@ fn lexical_text(content: &Content, metadata: Option<&EntityMetadata>) -> String 
             }
         }
     }
-    append_contents(&mut output, std::slice::from_ref(content));
+    output.push_str(text);
+    output.push('\n');
     output
-}
-
-fn append_contents(output: &mut String, contents: &[Content]) {
-    for content in contents {
-        match content {
-            Content::Text(text) | Content::Code(text) => output.push_str(text),
-            Content::Image(image) => {
-                output.push_str("[image:");
-                output.push_str(image.format().as_str());
-                output.push(']');
-            }
-        }
-        output.push('\n');
-    }
 }
 
 /// Entities bound for one file, kept in extraction-ordinal space.
@@ -2316,7 +2306,15 @@ fn validate_context(context: &IndexingContext<'_>) -> Result<(), EngineError> {
 }
 
 fn host_root(workspace: &Workspace) -> Result<RootSpec, EngineError> {
-    ScanPolicy::root_spec(workspace.source_root(), workspace.scan())
+    ScanPolicy::root_spec(
+        workspace.source_root(),
+        workspace.scan(),
+        workspace
+            .index()
+            .descriptor()
+            .and_then(image_byte_limit)
+            .is_some(),
+    )
 }
 
 async fn classify_files(
@@ -2333,6 +2331,7 @@ async fn classify_files(
         let files = scanned_files(
             workspace.source_root(),
             workspace.scan().max_file_size_bytes(),
+            workspace.index().descriptor().and_then(image_byte_limit),
             files,
             &stored,
             &mut skipped,
@@ -2344,8 +2343,20 @@ async fn classify_files(
     .map_err(|error| EngineError::internal(format!("file classification worker failed: {error}")))?
 }
 
-fn text_content_kind(formats: &[FileFormat]) -> ContentKind {
-    if crate::extraction::is_code_source(formats) {
+fn image_byte_limit(index: &IndexDescriptor) -> Option<u64> {
+    index.model_for(ContentKind::Image).map(|model| {
+        model
+            .max_image_bytes()
+            .map_or(crate::extraction::MAX_IMAGE_BYTES, |size| {
+                (size as u64).min(crate::extraction::MAX_IMAGE_BYTES)
+            })
+    })
+}
+
+fn primary_content_kind(formats: &[FileFormat]) -> ContentKind {
+    if matches!(source_kind(formats), Some(SourceKind::Image(_))) {
+        ContentKind::Image
+    } else if crate::extraction::is_code_source(formats) {
         ContentKind::Code
     } else {
         ContentKind::Text
@@ -2360,9 +2371,14 @@ pub(crate) struct PendingEmbeddings {
 
 /// Discover which outstanding files would actually produce fragments for an unapproved
 /// destination. Execution checks consent again before acquiring the model.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the preview uses the same scan rules and model limits as the index pass"
+)]
 pub(crate) fn pending_embeddings(
     root: &Path,
     scan: &crate::domain::ScanRules,
+    index: &IndexDescriptor,
     changes: &[WorkspaceChange],
     stored: &[FileRecord],
     wanted: &BTreeSet<ContentKind>,
@@ -2374,7 +2390,11 @@ pub(crate) fn pending_embeddings(
     scope.include_unfinished(root, stored);
     let snapshot = zg_host_native::discover_sync(
         &ScanRequest {
-            roots: vec![ScanPolicy::root_spec(root, scan)?],
+            roots: vec![ScanPolicy::root_spec(
+                root,
+                scan,
+                image_byte_limit(index).is_some(),
+            )?],
             scope_paths: scope.scan_paths(),
         },
         &control,
@@ -2383,6 +2403,7 @@ pub(crate) fn pending_embeddings(
     let files = scanned_files(
         root,
         scan.max_file_size_bytes(),
+        image_byte_limit(index),
         snapshot.files,
         stored,
         &mut Vec::new(),
@@ -2401,7 +2422,7 @@ pub(crate) fn pending_embeddings(
             replaced_files.extend(previous);
             continue;
         };
-        let kind = text_content_kind(&formats);
+        let kind = primary_content_kind(&formats);
         let needs_fragments = wanted.contains(&kind) && !kinds.contains(&kind);
         // A script can become plain text at the same path. A waiting query must
         // account for the old fragments even when the new kind is already approved.
@@ -2425,38 +2446,14 @@ pub(crate) fn pending_embeddings(
         if !needs_fragments {
             continue;
         }
-        if source_kind(&formats) == Some(SourceKind::Pdf) {
-            match crate::extraction::pdf::has_native_fragments(
-                &source.bytes,
-                candidate.scanned.relative_path,
-                &control.cancellation,
-            ) {
-                Ok(true) => {
-                    kinds.insert(ContentKind::Text);
-                }
-                Err(error) if error.code() == EngineError::CANCELLED => return Err(error),
-                // Unreadable documents are recorded as failed by the indexing pass.
-                Ok(false) | Err(_) => {}
-            }
-        } else if let Ok(text) = decode_index_text(&formats, &source.bytes) {
-            let source = crate::extraction::TextSource {
-                relative_path: candidate.scanned.relative_path,
-                text: text.into_owned(),
-                formats,
-            };
-            if let Ok(entities) =
-                crate::extraction::extract(&source, crate::extraction::ChunkOptions::default())
-            {
-                kinds.extend(
-                    entities
-                        .into_iter()
-                        .filter(|entity| {
-                            is_indexable_entity(entity) && wanted.contains(&entity.content.kind())
-                        })
-                        .map(|entity| entity.content.kind()),
-                );
-            }
-        }
+        preview_fragment_kinds(
+            &mut kinds,
+            wanted,
+            candidate.scanned.relative_path,
+            formats,
+            source.bytes,
+            &control.cancellation,
+        )?;
         if &kinds == wanted {
             break;
         }
@@ -2465,6 +2462,56 @@ pub(crate) fn pending_embeddings(
         kinds,
         replaced_files,
     })
+}
+
+/// Preview the same content that extraction can turn into an embedding.
+fn preview_fragment_kinds(
+    kinds: &mut BTreeSet<ContentKind>,
+    wanted: &BTreeSet<ContentKind>,
+    path: SourcePath,
+    formats: Vec<FileFormat>,
+    bytes: Vec<u8>,
+    signal: &CancellationToken,
+) -> Result<(), EngineError> {
+    match source_kind(&formats) {
+        Some(SourceKind::Pdf) => {
+            match crate::extraction::pdf::has_native_fragments(&bytes, path, signal) {
+                Ok(true) => {
+                    kinds.insert(ContentKind::Text);
+                }
+                Err(error) if error.code() == EngineError::CANCELLED => return Err(error),
+                // Unreadable documents are reported by the indexing pass.
+                Ok(false) | Err(_) => {}
+            }
+        }
+        Some(SourceKind::Image(format)) => {
+            if crate::extraction::prepare_image(bytes, format).is_ok() {
+                kinds.insert(ContentKind::Image);
+            }
+        }
+        Some(SourceKind::Text) => {
+            if let Ok(text) = decode_index_text(&formats, &bytes) {
+                let source = crate::extraction::TextSource {
+                    relative_path: path,
+                    text: text.into_owned(),
+                    formats,
+                };
+                if let Ok(entities) =
+                    crate::extraction::extract(&source, crate::extraction::ChunkOptions::default())
+                {
+                    kinds.extend(
+                        entities
+                            .iter()
+                            .filter(|entity| is_indexable_entity(entity))
+                            .map(|entity| entity.content.kind())
+                            .filter(|kind| wanted.contains(kind)),
+                    );
+                }
+            }
+        }
+        None => {}
+    }
+    Ok(())
 }
 
 fn preview_source(
@@ -2491,6 +2538,7 @@ fn preview_source(
 fn scanned_files(
     root: &Path,
     max_file_size: Option<u64>,
+    image_limit: Option<u64>,
     files: Vec<DiscoveredFile>,
     stored: &[FileRecord],
     skipped: &mut Vec<SkippedFile>,
@@ -2515,7 +2563,9 @@ fn scanned_files(
         // A saved successful index proves support, but larger files still need
         // classification when their limit depends on the format. This also
         // handles returning from an explicit size limit to the default limits.
-        let known_limit = max_file_size.unwrap_or(MIN_DEFAULT_FILE_SIZE_BYTES);
+        let known_limit = max_file_size
+            .unwrap_or(MIN_DEFAULT_FILE_SIZE_BYTES)
+            .min(image_limit.unwrap_or(u64::MAX));
         if discovered.size_bytes <= known_limit
             && existing
                 .get(&relative_path)
@@ -2543,9 +2593,24 @@ fn scanned_files(
                 continue;
             }
         };
-        let maximum = max_file_size.unwrap_or_else(|| default_file_size_limit(&formats));
-        let reason = match source_kind(&formats) {
-            None | Some(SourceKind::Image(_)) => Some(
+        let kind = source_kind(&formats);
+        let mut maximum = max_file_size.unwrap_or_else(|| default_file_size_limit(&formats));
+        if matches!(kind, Some(SourceKind::Image(_)))
+            && let Some(limit) = image_limit
+        {
+            maximum = maximum.min(limit);
+        }
+        let reason = match kind {
+            Some(SourceKind::Image(format))
+                if image_limit.is_none()
+                    || !matches!(
+                        format,
+                        FileFormat::Png | FileFormat::Jpeg | FileFormat::Webp
+                    ) =>
+            {
+                Some(SkippedFileReason::Unsupported)
+            }
+            None => Some(
                 if formats
                     .iter()
                     .any(|format| format.categories().contains(&FileCategory::Binary))
@@ -2587,7 +2652,7 @@ pub(super) fn default_file_size_limit(formats: &[FileFormat]) -> u64 {
             .any(|format| format.categories().contains(&category))
     };
     if has_category(FileCategory::Image) {
-        10 * 1024 * 1024
+        crate::extraction::MAX_IMAGE_BYTES
     } else if has_category(FileCategory::Data) {
         16 * 1024 * 1024
     } else if has_category(FileCategory::Code) {

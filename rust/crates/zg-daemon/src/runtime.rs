@@ -29,6 +29,9 @@ use crate::{
     workspace_runtime::WorkspaceRuntimeManager,
 };
 
+// A 10 MiB image query expands to about 13.4 MiB in a base64 JSON request.
+const MAX_IMAGE_REQUEST_BODY: usize = 16 * 1024 * 1024;
+
 #[derive(Clone)]
 struct ControlState {
     shutdown: CancellationToken,
@@ -118,7 +121,7 @@ pub(crate) async fn run_server(
             "::1".to_owned(),
             config.listen.socket_addr().to_string(),
         ])
-        .with_max_request_body_bytes(1024 * 1024);
+        .with_max_request_body_bytes(MAX_IMAGE_REQUEST_BODY);
     let mcp_service = StreamableHttpService::new(
         move || Ok(mcp_server.clone()),
         Arc::new(crate::mcp_sessions::BoundedSessionManager::default()),
@@ -127,7 +130,11 @@ pub(crate) async fn run_server(
     let app = Router::new()
         .route("/healthz", get(health))
         .route("/control/shutdown", post(request_shutdown))
-        .route("/admin/execute", post(execute_command))
+        .route(
+            "/admin/execute",
+            post(execute_command)
+                .layer(axum::extract::DefaultBodyLimit::max(MAX_IMAGE_REQUEST_BODY)),
+        )
         .route("/admin/index", post(stream_index))
         .nest_service("/mcp", mcp_service)
         .layer(axum::middleware::from_fn_with_state(

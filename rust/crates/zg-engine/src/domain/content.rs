@@ -62,7 +62,7 @@ impl Content {
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
 pub struct ImageContent {
     #[serde(with = "crate::utils::base64_bytes")]
-    data: Vec<u8>,
+    data: std::sync::Arc<Vec<u8>>,
     format: FileFormat,
 }
 
@@ -82,7 +82,10 @@ impl ImageContent {
                 "image content requires non-empty data",
             ));
         }
-        Ok(Self { data, format })
+        Ok(Self {
+            data: std::sync::Arc::new(data),
+            format,
+        })
     }
 
     #[must_use]

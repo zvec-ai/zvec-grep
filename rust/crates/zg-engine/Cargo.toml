@@ -33,6 +33,7 @@ half = "2.7.1"
 hex = "0.4.3"
 http.workspace = true
 ignore.workspace = true
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp"] }
 httpdate = "1.0.3"
 hyper.workspace = true
 hyper-util = { workspace = true, features = ["client-legacy", "client-proxy"] }

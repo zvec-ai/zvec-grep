@@ -10,7 +10,7 @@ use crate::{
     EngineError,
     api::context::{
         ContextOptions, ContextResult,
-        options::{ContextRoute, ContextRouteMode},
+        options::{ContextRoute, ContextRouteMode, QueryImage},
         result::{
             ContentRange, ContextContentRole, ContextCoverage, ContextDiagnostics,
             ContextGroupResult, ContextItem, ContextItemKind, ContextQueryGroupMatch,
@@ -19,11 +19,12 @@ use crate::{
             IndexRouteDiagnostics, MatchedBy,
         },
     },
-    domain::{Content, ContentIndex, ContentKind, Range, Workspace},
+    domain::{Content, ContentIndex, ContentKind, ImageContent, Range, Workspace},
 };
 
 use super::pipeline::{
-    SearchEmbeddingRuntime, SearchHit, SearchPlan, SearchPlanResult, search_workspace_index,
+    QueryEmbeddings, SearchEmbeddingRuntime, SearchHit, SearchPlan, SearchPlanResult,
+    search_workspace_index,
 };
 
 const DEFAULT_CONTEXT_LIMIT: usize = 10;
@@ -31,14 +32,57 @@ const DEFAULT_CONTEXT_TOTAL_LIMIT: usize = 30;
 const DEFAULT_CONTEXT_PRIORITY_LIMIT: usize = 6;
 const CONTEXT_GROUP_RRF_K: f64 = 60.0;
 
+/// Information needed to select models and request consent, without reading image pixels.
+#[derive(Clone, Copy)]
+pub(crate) enum QueryInput {
+    Lexical,
+    TextVector,
+    ImageVector(u64),
+}
+
+impl QueryInput {
+    pub(crate) fn inspect(options: &ContextOptions) -> Result<Self, EngineError> {
+        if let Some(image) = &options.query_image {
+            options.validate_file_selection()?;
+            let size = match image {
+                QueryImage::Path { path } => crate::extraction::image_file_size(path)?,
+                QueryImage::Bytes { data, .. } => data.len() as u64,
+            };
+            if size == 0 || size > QueryImage::MAX_BYTES {
+                return Err(EngineError::invalid_argument(
+                    "query image must contain between 1 byte and 10 MiB",
+                ));
+            }
+            Ok(Self::ImageVector(size))
+        } else {
+            Ok(normalize_context_request(options)?.input())
+        }
+    }
+
+    pub(crate) fn uses_vectors(self) -> bool {
+        !matches!(self, Self::Lexical)
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct NormalizedContextRequest {
+    image: Option<ImageContent>,
     display_query: String,
     groups: Vec<NormalizedContextGroup>,
 }
 
 impl NormalizedContextRequest {
-    pub(crate) fn uses_vectors(&self) -> bool {
+    pub(crate) fn input(&self) -> QueryInput {
+        if let Some(image) = &self.image {
+            QueryInput::ImageVector(image.data().len() as u64)
+        } else if self.uses_vectors() {
+            QueryInput::TextVector
+        } else {
+            QueryInput::Lexical
+        }
+    }
+
+    pub(super) fn uses_vectors(&self) -> bool {
         self.groups.iter().any(NormalizedContextGroup::uses_vectors)
     }
 }
@@ -62,6 +106,10 @@ impl NormalizedContextGroup {
 pub(crate) fn normalize_context_request(
     options: &ContextOptions,
 ) -> Result<NormalizedContextRequest, EngineError> {
+    options.validate_file_selection()?;
+    if let Some(input) = &options.query_image {
+        return normalize_image_request(input);
+    }
     let primary_queries = options
         .query
         .iter()
@@ -148,8 +196,35 @@ pub(crate) fn normalize_context_request(
     }
 
     Ok(NormalizedContextRequest {
+        image: None,
         display_query,
         groups,
+    })
+}
+
+fn normalize_image_request(input: &QueryImage) -> Result<NormalizedContextRequest, EngineError> {
+    let (image, label) = match input {
+        QueryImage::Path { path } => (
+            crate::extraction::read_image(path)?,
+            format!("image:{}", path.display()),
+        ),
+        QueryImage::Bytes { format, data } => (
+            crate::extraction::prepare_image(data.clone(), *format)?,
+            format!("image:{}", format.as_str()),
+        ),
+    };
+    Ok(NormalizedContextRequest {
+        image: Some(image),
+        display_query: label.clone(),
+        groups: vec![NormalizedContextGroup {
+            id: "Q1".to_owned(),
+            query: label.clone(),
+            role: ContextQueryGroupRole::Primary,
+            routes: vec![ContextRoute {
+                mode: ContextRouteMode::Vector,
+                query: label,
+            }],
+        }],
     })
 }
 
@@ -168,7 +243,18 @@ pub(crate) async fn context_from_index(
     for query in groups {
         let vector = query.uses_vectors();
         let mut searches = Vec::new();
+        let mut embeddings = QueryEmbeddings::new(request.image.as_ref());
         for pool in ranking_groups(targets, vector) {
+            let image_pool = pool.kinds == [ContentKind::Image];
+            let routes: Vec<_> = query
+                .routes
+                .iter()
+                .filter(|route| !image_pool || route.mode == ContextRouteMode::Vector)
+                .cloned()
+                .collect();
+            if routes.is_empty() {
+                continue;
+            }
             let kinds: Vec<_> = pool
                 .kinds
                 .iter()
@@ -195,7 +281,7 @@ pub(crate) async fn context_from_index(
                 workspace.source_root(),
                 SearchPlan {
                     kinds,
-                    routes: query.routes.clone(),
+                    routes,
                     limit: Some(per_query),
                     trace: options.trace,
                     prefer_symbol: options.prefer_symbol,
@@ -203,6 +289,7 @@ pub(crate) async fn context_from_index(
                 },
                 storage,
                 runtime,
+                &mut embeddings,
             )
             .await?;
             searches.push((pool, search));
@@ -220,17 +307,21 @@ pub(crate) async fn context_from_index(
     )
 }
 
-/// Every collection embeds text queries with `EmbeddingPurpose::Query`. The workspace
+/// Text and code collections embed text queries with `EmbeddingPurpose::Query`. The workspace
 /// stores one runtime configuration per model reference and rejects conflicting
-/// schemas for that reference, so shared references also share a score space.
+/// schemas for that reference. Images use vector-only recall and remain separately ranked.
 fn ranking_groups(targets: &[ContentIndex], vector: bool) -> Vec<IndexResultGroup> {
     let mut groups: Vec<IndexResultGroup> = Vec::new();
     for target in targets {
+        if !vector && target.kind == ContentKind::Image {
+            continue;
+        }
         let model = target.embedding.model().reference();
-        if let Some(group) = groups
-            .iter_mut()
-            .find(|g| !vector || g.models.contains(&model))
-        {
+        if let Some(group) = groups.iter_mut().find(|g| {
+            target.kind != ContentKind::Image
+                && !g.kinds.contains(&ContentKind::Image)
+                && (!vector || g.models.contains(&model))
+        }) {
             group.kinds.push(target.kind);
             if !group.models.contains(&model) {
                 group.models.push(model);

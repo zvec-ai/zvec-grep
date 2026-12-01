@@ -19,7 +19,7 @@ use crate::{
         stage_trace::StageTrace,
     },
     domain::{
-        Content, ContentKind, Entity, EntityFragment, EntityId, FileId, FileRecord,
+        Content, ContentKind, Entity, EntityFragment, EntityId, FileId, FileRecord, ImageContent,
         model::{EmbeddingMetric, EmbeddingModelInfo, EmbeddingPurpose},
     },
     models::{EmbeddingOptions, ModelError, ModelRuntimeLease},
@@ -106,7 +106,7 @@ impl SearchPlanResult {
 pub(crate) trait SearchEmbeddingRuntime: Send + Sync {
     fn info(&self) -> &EmbeddingModelInfo;
 
-    async fn embed_queries(&self, queries: &[String]) -> Result<Vec<Vec<f32>>, ModelError>;
+    async fn embed_queries(&self, queries: &[Vec<Content>]) -> Result<Vec<Vec<f32>>, ModelError>;
 }
 
 #[async_trait]
@@ -115,13 +115,9 @@ impl SearchEmbeddingRuntime for ModelRuntimeLease {
         self.info()
     }
 
-    async fn embed_queries(&self, queries: &[String]) -> Result<Vec<Vec<f32>>, ModelError> {
+    async fn embed_queries(&self, queries: &[Vec<Content>]) -> Result<Vec<Vec<f32>>, ModelError> {
         self.embed(
-            &queries
-                .iter()
-                .cloned()
-                .map(|text| vec![Content::Text(text)])
-                .collect::<Vec<_>>(),
+            queries,
             EmbeddingOptions {
                 purpose: EmbeddingPurpose::Query,
                 ..EmbeddingOptions::default()
@@ -144,14 +140,10 @@ impl SearchEmbeddingRuntime for RequestEmbeddingRuntime<'_> {
         self.model.info()
     }
 
-    async fn embed_queries(&self, queries: &[String]) -> Result<Vec<Vec<f32>>, ModelError> {
+    async fn embed_queries(&self, queries: &[Vec<Content>]) -> Result<Vec<Vec<f32>>, ModelError> {
         self.model
             .embed(
-                &queries
-                    .iter()
-                    .cloned()
-                    .map(|text| vec![Content::Text(text)])
-                    .collect::<Vec<_>>(),
+                queries,
                 EmbeddingOptions {
                     purpose: EmbeddingPurpose::Query,
                     signal: self.signal.clone(),
@@ -194,12 +186,14 @@ pub(crate) async fn search_workspace_index(
     plan: SearchPlan,
     storage: &dyn SearchStorage,
     model: Option<&dyn SearchEmbeddingRuntime>,
+    embeddings: &mut QueryEmbeddings<'_>,
 ) -> Result<SearchPlanResult, EngineError> {
     search_with_stage_trace(
         workspace_root,
         plan,
         storage,
         model,
+        embeddings,
         configured_paths().as_ref(),
     )
     .await
@@ -210,6 +204,7 @@ async fn search_with_stage_trace(
     plan: SearchPlan,
     storage: &dyn SearchStorage,
     model: Option<&dyn SearchEmbeddingRuntime>,
+    embeddings: &mut QueryEmbeddings<'_>,
     watched: Option<&HashSet<PathBuf>>,
 ) -> Result<SearchPlanResult, EngineError> {
     let total_started = Instant::now();
@@ -225,6 +220,7 @@ async fn search_with_stage_trace(
     let has_searchable_files = !plan.kinds.is_empty() && !filter_matches_no_files(filter.as_ref());
 
     let embedding_started = Instant::now();
+    let image_query = embeddings.image.is_some();
     let vectors = if has_searchable_files
         && routes
             .iter()
@@ -233,15 +229,16 @@ async fn search_with_stage_trace(
         let model = model.ok_or_else(|| {
             EngineError::unsupported("vector search requires a configured embedding model")
         })?;
-        embed_vector_routes(&routes, model).await?
+        Some(embeddings.for_model(&routes, model).await?)
     } else {
-        HashMap::new()
+        None
     };
     let embedding_duration = embedding_started.elapsed();
 
     let mut observation =
         watched.map(|paths| StageTraceCollector::begin(&routes, limit, paths, storage));
-    let prefer_symbol = plan.prefer_symbol && plan.kinds.contains(&ContentKind::Code);
+    let prefer_symbol =
+        !image_query && plan.prefer_symbol && plan.kinds.contains(&ContentKind::Code);
     let recall_started = Instant::now();
     let mut candidates = HashMap::new();
     if has_searchable_files && limit > 0 {
@@ -250,7 +247,7 @@ async fn search_with_stage_trace(
             filter.as_ref(),
             prefer_symbol,
             &plan.kinds,
-            &vectors,
+            vectors,
             limit,
             storage,
             &mut candidates,
@@ -289,7 +286,7 @@ async fn search_with_stage_trace(
         .sum();
     let hits = super::ranking::rank(
         hits,
-        &routes,
+        if image_query { &[] } else { &routes },
         &plan.filter,
         maximum_rrf,
         limit,
@@ -370,9 +367,40 @@ struct ModelQueryVector {
     values: Vec<f32>,
 }
 
+/// Request-local vectors for one query group. Separate image and text result
+/// pools can share a model, in which case we send the query only once.
+#[derive(Default)]
+pub(crate) struct QueryEmbeddings<'a> {
+    image: Option<&'a ImageContent>,
+    models: HashMap<String, HashMap<String, ModelQueryVector>>,
+}
+
+impl<'a> QueryEmbeddings<'a> {
+    pub(super) fn new(image: Option<&'a ImageContent>) -> Self {
+        Self {
+            image,
+            models: HashMap::new(),
+        }
+    }
+
+    async fn for_model(
+        &mut self,
+        routes: &[ResolvedSearchRoute],
+        model: &dyn SearchEmbeddingRuntime,
+    ) -> Result<&HashMap<String, ModelQueryVector>, EngineError> {
+        match self.models.entry(model.info().model().reference()) {
+            std::collections::hash_map::Entry::Occupied(entry) => Ok(entry.into_mut()),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                Ok(entry.insert(embed_vector_routes(routes, model, self.image).await?))
+            }
+        }
+    }
+}
+
 async fn embed_vector_routes(
     routes: &[ResolvedSearchRoute],
     model: &dyn SearchEmbeddingRuntime,
+    image: Option<&ImageContent>,
 ) -> Result<HashMap<String, ModelQueryVector>, EngineError> {
     let vector_routes = routes
         .iter()
@@ -383,7 +411,12 @@ async fn embed_vector_routes(
     for batch in vector_routes.chunks(maximum) {
         let queries = batch
             .iter()
-            .map(|route| route.query.clone())
+            .map(|route| {
+                vec![image.map_or_else(
+                    || Content::Text(route.query.clone()),
+                    |image| Content::Image(image.clone()),
+                )]
+            })
             .collect::<Vec<_>>();
         let embedded = model
             .embed_queries(&queries)
@@ -413,7 +446,7 @@ fn collect_adaptive_recall(
     filter: Option<&StorageSearchFilter>,
     prefer_symbol: bool,
     kinds: &[ContentKind],
-    vectors: &HashMap<String, ModelQueryVector>,
+    vectors: Option<&HashMap<String, ModelQueryVector>>,
     limit: usize,
     storage: &dyn SearchStorage,
     candidates: &mut HashMap<EntityId, Candidate>,
@@ -427,7 +460,7 @@ fn collect_adaptive_recall(
     loop {
         let mut saturated = false;
         for route in &recall_routes {
-            let vector = vectors.get(&route.route.id);
+            let vector = vectors.and_then(|vectors| vectors.get(&route.route.id));
             let target_kinds = if route.is_symbol_recall {
                 &[ContentKind::Code][..]
             } else {
@@ -963,12 +996,28 @@ mod tests {
 
     use super::{
         MatchedBy, QueryFilter, SearchEmbeddingRuntime, SearchPlan, SearchRoute, SearchRouteMode,
-        SearchStorage, search_workspace_index,
+        SearchStorage,
     };
+
+    async fn search_workspace_index(
+        root: &Path,
+        plan: SearchPlan,
+        storage: &dyn SearchStorage,
+        model: Option<&dyn SearchEmbeddingRuntime>,
+    ) -> EngineResult<super::SearchPlanResult> {
+        super::search_workspace_index(
+            root,
+            plan,
+            storage,
+            model,
+            &mut super::QueryEmbeddings::default(),
+        )
+        .await
+    }
 
     struct FixtureModel {
         info: EmbeddingModelInfo,
-        calls: Arc<Mutex<Vec<Vec<String>>>>,
+        calls: Arc<Mutex<Vec<Vec<Vec<Content>>>>>,
     }
 
     impl FixtureModel {
@@ -1003,7 +1052,10 @@ mod tests {
             &self.info
         }
 
-        async fn embed_queries(&self, queries: &[String]) -> Result<Vec<Vec<f32>>, ModelError> {
+        async fn embed_queries(
+            &self,
+            queries: &[Vec<Content>],
+        ) -> Result<Vec<Vec<f32>>, ModelError> {
             self.calls
                 .lock()
                 .expect("query call mutex")
@@ -1272,6 +1324,40 @@ mod tests {
         assert!(!workspace.layout().index_dir().exists());
     }
 
+    #[tokio::test]
+    async fn invalid_query_image_is_rejected_before_a_waiting_refresh() {
+        use crate::api::context::{
+            ContextOptions,
+            options::{QueryImage, RefreshPolicy},
+        };
+        let root = tempfile::tempdir().expect("workspace");
+        let model = FixtureModel::new();
+        let workspace = routed_workspace(root.path(), &model, None);
+        crate::workspace::manifest::write_workspace_manifest(
+            workspace.layout().manifest_path(),
+            &workspace,
+        )
+        .expect("write manifest");
+        let request = ContextOptions {
+            root: Some(root.path().into()),
+            query_image: Some(QueryImage::Bytes {
+                format: FileFormat::Png,
+                data: b"broken image".to_vec(),
+            }),
+            refresh: Some(RefreshPolicy::Wait),
+            ..ContextOptions::default()
+        };
+        let preflight = request
+            .validate_index_targets()
+            .expect_err("daemon preflight rejects corrupt image");
+        let direct = crate::ZvecGrep::new()
+            .context(request)
+            .await
+            .expect_err("direct search rejects corrupt image");
+        assert_eq!(preflight.message(), direct.message());
+        assert!(!workspace.layout().index_dir().exists());
+    }
+
     fn kind_storage() -> FixtureStorage {
         let text = entity(&file(1, "guide.txt", 1), "one", Content::Text);
         let code = entity(&file(2, "main.rs", 1), "two", Content::Code);
@@ -1306,13 +1392,18 @@ mod tests {
         };
         let request = normalize_context_request(options).expect("valid input");
         let descriptor = workspace.index().descriptor().expect("enabled index");
-        let targets =
-            super::super::service::query_targets(descriptor, options).expect("valid targets");
+        let targets = super::super::service::query_targets(descriptor, options, request.input())
+            .expect("valid targets");
         context_from_index(
             workspace,
             storage,
             &targets,
-            &[ContentKind::Text, ContentKind::Code].into(),
+            &storage
+                .vector
+                .iter()
+                .chain(storage.fts.values().flatten())
+                .map(|hit| hit.kind)
+                .collect(),
             models,
             options,
             &request,
@@ -1361,25 +1452,90 @@ mod tests {
         assert_eq!(lexical.result_groups.len(), 1);
         assert_eq!(
             lexical.result_groups[0].kinds,
-            vec![ContentKind::Text, ContentKind::Code, ContentKind::Image]
+            vec![ContentKind::Text, ContentKind::Code]
         );
         let vector = &result.group_results[1];
         assert_eq!(vector.items.len(), 1);
         assert_eq!(vector.items[0].relative_path, Path::new("guide.txt"));
-        assert_eq!(vector.result_groups.len(), 2);
+        assert_eq!(vector.result_groups.len(), 3);
         let summary = result.diagnostics.index.expect("index").result_groups;
         assert_eq!(
             summary
                 .iter()
                 .map(|g| (g.item_start, g.item_count))
                 .collect::<Vec<_>>(),
-            vec![(0, 1), (1, 1)]
+            vec![(0, 1), (1, 1), (2, 0)]
         );
 
         options.fuse = true;
         let fused = search_text_and_code(&storage, &workspace, &options, models).await;
         assert_eq!(fused.group_results.len(), 1);
         assert_eq!(fused.items.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn image_queries_send_pixels_once_to_each_compatible_model_and_keep_image_results_separate()
+     {
+        use crate::api::context::{ContextOptions, options::QueryImage};
+        use crate::domain::ImageContent;
+        use image::{DynamicImage, ImageFormat};
+        let root = tempfile::tempdir().expect("workspace");
+        let model = FixtureModel::new();
+        let workspace = routed_workspace(root.path(), &model, None);
+        let mut storage = kind_storage();
+        let mut encoded = std::io::Cursor::new(Vec::new());
+        DynamicImage::new_rgb8(2, 2)
+            .write_to(&mut encoded, ImageFormat::Png)
+            .expect("png");
+        let data = encoded.into_inner();
+        let contents =
+            Content::Image(ImageContent::new(data.clone(), FileFormat::Png).expect("image"));
+        let file = file(3, "diagram.png", data.len() as u64);
+        let id = EntityId::new(file.id(), &contents, &Range::Full).expect("image id");
+        let stored = StoredEntity {
+            file: file.clone(),
+            entity: Entity::new(
+                id.clone(),
+                file.id(),
+                Range::Full,
+                contents.clone(),
+                None,
+                vec![EntityFragment {
+                    id: FragmentId::new(&id, 0),
+                    range: Range::Full,
+                }],
+            )
+            .expect("image entity"),
+        };
+        storage
+            .vector
+            .push(hit(&stored, 0, StorageSearchPath::Vector, 0.2));
+        storage.files.push(file);
+        storage.entities.insert(id.as_str().into(), stored);
+        let options = ContextOptions {
+            query_image: Some(QueryImage::Bytes {
+                format: FileFormat::Png,
+                data,
+            }),
+            trace: true,
+            ..Default::default()
+        };
+        let result = search_text_and_code(&storage, &workspace, &options, &[&model]).await;
+        assert_eq!(
+            model.calls.lock().expect("query calls").as_slice(),
+            &[vec![vec![contents]]]
+        );
+        let groups = result.diagnostics.index.expect("index").result_groups;
+        assert_eq!(groups[0].kinds, [ContentKind::Text, ContentKind::Code]);
+        assert_eq!(groups[1].kinds, [ContentKind::Image]);
+        assert_eq!(result.items.len(), 3);
+        assert_eq!(result.items[2].relative_path, Path::new("diagram.png"));
+        assert!(
+            result
+                .items
+                .iter()
+                .all(|item| item.matched_by == MatchedBy::Vector)
+        );
     }
 
     #[tokio::test]
@@ -1412,11 +1568,9 @@ mod tests {
         );
         assert_eq!(shared.calls.lock().expect("calls").len(), 1);
         let groups = result.diagnostics.index.expect("index").result_groups;
-        assert_eq!(groups.len(), 1);
-        assert_eq!(
-            groups[0].kinds,
-            vec![ContentKind::Text, ContentKind::Code, ContentKind::Image]
-        );
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[1].kinds, [ContentKind::Image]);
+        assert_eq!(groups[0].kinds, vec![ContentKind::Text, ContentKind::Code]);
 
         let separate = routed_workspace(root, &shared, Some(&alternative));
         let models: &[&dyn SearchEmbeddingRuntime] = &[&shared, &alternative];
@@ -1429,7 +1583,7 @@ mod tests {
                 .iter()
                 .map(|g| (g.item_start, g.item_count))
                 .collect::<Vec<_>>(),
-            vec![(0, 1), (1, 0)]
+            vec![(0, 1), (1, 0), (1, 0)]
         );
         assert_eq!(result.group_results[0].result_groups, groups);
         assert_eq!(alternative.calls.lock().expect("calls").len(), 1);
@@ -1443,7 +1597,7 @@ mod tests {
             search_text_and_code(&storage, &same_dimension, &options, &[&shared, &other]).await;
         assert_eq!(
             result.diagnostics.index.expect("index").result_groups.len(),
-            2
+            3
         );
 
         let targeted = ContextOptions {
@@ -1691,7 +1845,7 @@ mod tests {
         );
         assert_eq!(
             model.calls.lock().expect("query calls").as_slice(),
-            &[vec!["alpha".to_owned()]]
+            &[vec![vec![Content::Text("alpha".to_owned())]]]
         );
     }
 
@@ -1758,6 +1912,7 @@ mod tests {
                     request.clone(),
                     &storage,
                     Some(&model),
+                    &mut super::QueryEmbeddings::default(),
                     None,
                 )
                 .await
@@ -1767,6 +1922,7 @@ mod tests {
                     request,
                     &storage,
                     Some(&model),
+                    &mut super::QueryEmbeddings::default(),
                     Some(&watched),
                 )
                 .await

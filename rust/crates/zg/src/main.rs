@@ -723,6 +723,9 @@ async fn ensure_query_index(
         )
         .into());
     }
+    if let Some(error) = zg_cli::missing_image_index_error(request, &info.root) {
+        return Err(error.into());
+    }
     if !io::stdin().is_terminal() || !zg_cli::stderr_supports_ansi() {
         return Err(EngineError::not_found(format!(
             "No index found in {}. Run `zg --index --embedding <model>` to build it, then retry the query. Run `zg --help models` to list supported models.",
@@ -951,9 +954,8 @@ async fn authorize_query_with_io(
     let mut decisions = Vec::new();
     for authorization in &targets {
         let decision = zg_cli::prompt_query_authorization(
-            &authorization.target,
-            authorization.query_text,
-            authorization.workspace_content,
+            authorization,
+            request.can_use_fts_only(),
             &mut input,
             &mut output,
         )?;

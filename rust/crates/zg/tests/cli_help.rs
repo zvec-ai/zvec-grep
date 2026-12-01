@@ -95,6 +95,10 @@ fn search_help_describes_preview_modes_and_stable_defaults() {
 fn models_help_uses_the_rust_transformers_backend_name() {
     let help = stdout(&["--help", "models"]);
     assert!(help.contains("local/all-minilm-l6-v2"));
+    assert!(
+        help.lines()
+            .any(|line| line.contains("qwen/qwen3-vl-embedding") && line.contains("text,image"))
+    );
     assert!(help.contains("  transformers\n"));
     assert!(!help.contains("transformers-js"));
 }

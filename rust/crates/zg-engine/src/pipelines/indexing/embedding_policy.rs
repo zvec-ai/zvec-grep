@@ -129,7 +129,7 @@ async fn analyze(
     let snapshot = NativeScanner::default()
         .discover(
             &ScanRequest {
-                roots: vec![ScanPolicy::root_spec(root, scan)?],
+                roots: vec![ScanPolicy::root_spec(root, scan, false)?],
                 scope_paths: Vec::new(),
             },
             &control,

@@ -94,7 +94,9 @@ fn rank_with_policy(
     observation: Option<&mut StageTraceCollector>,
 ) -> Vec<SearchHit> {
     let result_count = limit.min(hits.len());
-    let is_code = |hit: &SearchHit| hit.entity.content().kind() == ContentKind::Code;
+    // Image input supplies no text for the code-ranking rules.
+    let is_code =
+        |hit: &SearchHit| !routes.is_empty() && hit.entity.content().kind() == ContentKind::Code;
     // Stage diagnostics also report static ranks below the result cutoff.
     let slot_count = if observation.is_some() {
         hits.len()

@@ -1,5 +1,5 @@
 use std::io::{self, BufRead, Write};
-use zg_engine::authorization::IndexAuthorization;
+use zg_engine::authorization::{IndexAuthorization, QueryAuthorization};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AuthorizationDecision {
@@ -67,16 +67,27 @@ pub enum QueryAuthorizationDecision {
 /// # Errors
 /// Returns terminal I/O errors. Empty, invalid, and EOF input cancel.
 pub fn prompt_query_authorization(
-    target: &IndexAuthorization,
-    query_text: bool,
-    workspace_content: bool,
+    authorization: &QueryAuthorization,
+    fts_fallback: bool,
     mut input: impl BufRead,
     mut output: impl Write,
 ) -> io::Result<QueryAuthorizationDecision> {
-    let data = match (query_text, workspace_content) {
-        (true, true) => "query text and selected workspace files",
-        (false, true) => "selected workspace files",
+    let target = &authorization.target;
+    let data = match (
+        authorization.query_image,
+        authorization.query_text,
+        authorization.workspace_content,
+    ) {
+        (true, _, true) => "query image and selected workspace files",
+        (true, _, false) => "query image",
+        (_, true, true) => "query text and selected workspace files",
+        (_, _, true) => "selected workspace files",
         _ => "query text",
+    };
+    let (choices, last) = if fts_fallback {
+        ("3. Use FTS only\n  4. Cancel", 4)
+    } else {
+        ("3. Cancel", 3)
     };
     let root = crate::output_path(&target.root);
     let root = label(
@@ -88,18 +99,18 @@ pub fn prompt_query_authorization(
     );
     writeln!(
         output,
-        "Remote embedding authorization\n  Send {data}?\n\n  Workspace  {root}\n  Model      {}\n  Endpoint   {}\n  ! API charges may apply.\n\n  1. Allow once\n  2. Allow for this workspace\n  3. Use FTS only\n  4. Cancel",
+        "Remote embedding authorization\n  Send {data}?\n\n  Workspace  {root}\n  Model      {}\n  Endpoint   {}\n  ! API charges may apply.\n\n  1. Allow once\n  2. Allow for this workspace\n  {choices}",
         label(&target.model, 72),
         label(&target.endpoint_host, 72)
     )?;
-    write!(output, "Choose [1-4] (blank cancels): ")?;
+    write!(output, "Choose [1-{last}] (blank cancels): ")?;
     output.flush()?;
     let mut answer = String::new();
     input.read_line(&mut answer)?;
     Ok(match answer.trim() {
         "1" => QueryAuthorizationDecision::Once,
         "2" => QueryAuthorizationDecision::Workspace,
-        "3" => QueryAuthorizationDecision::FtsOnly,
+        "3" if fts_fallback => QueryAuthorizationDecision::FtsOnly,
         _ => QueryAuthorizationDecision::Cancel,
     })
 }
@@ -194,6 +205,12 @@ mod tests {
             endpoint: "https://dashscope.aliyuncs.com/embeddings".into(),
             endpoint_host: "dashscope.aliyuncs.com".into(),
         };
+        let authorization = QueryAuthorization {
+            target,
+            query_text: true,
+            query_image: false,
+            workspace_content: false,
+        };
         for (answer, expected) in [
             ("1\n", QueryAuthorizationDecision::Once),
             ("2\n", QueryAuthorizationDecision::Workspace),
@@ -205,19 +222,35 @@ mod tests {
         ] {
             let mut output = Vec::new();
             assert_eq!(
-                prompt_query_authorization(&target, true, false, answer.as_bytes(), &mut output)
+                prompt_query_authorization(&authorization, true, answer.as_bytes(), &mut output)
                     .expect("prompt"),
                 expected
             );
         }
         let mut output = Vec::new();
         let decision =
-            prompt_query_authorization(&target, true, false, "3\n".as_bytes(), &mut output)
+            prompt_query_authorization(&authorization, true, "3\n".as_bytes(), &mut output)
                 .expect("prompt");
         assert_eq!(decision, QueryAuthorizationDecision::FtsOnly);
         let text = String::from_utf8(output).expect("UTF-8");
         assert!(text.contains("Send query text?"));
         assert!(text.contains("  3. Use FTS only\n  4. Cancel\nChoose [1-4] (blank cancels): "));
+
+        let authorization = QueryAuthorization {
+            query_image: true,
+            query_text: false,
+            workspace_content: true,
+            ..authorization
+        };
+        let mut output = Vec::new();
+        let decision =
+            prompt_query_authorization(&authorization, false, "3\n".as_bytes(), &mut output)
+                .expect("image prompt");
+        assert_eq!(decision, QueryAuthorizationDecision::Cancel);
+        let text = String::from_utf8(output).expect("UTF-8");
+        assert!(text.contains("Send query image and selected workspace files?"));
+        assert!(text.contains("3. Cancel\nChoose [1-3]"));
+        assert!(!text.contains("Use FTS only"));
     }
 
     #[test]

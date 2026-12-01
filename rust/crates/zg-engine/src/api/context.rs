@@ -15,6 +15,47 @@ pub mod options {
 
     use serde::{Deserialize, Serialize};
 
+    /// An encoded image supplied independently of the workspace being searched.
+    #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+    #[serde(tag = "source", rename_all = "snake_case", deny_unknown_fields)]
+    pub enum QueryImage {
+        /// A file on the engine host. Clients resolve paths before forwarding requests.
+        Path { path: PathBuf },
+        /// Encoded PNG, JPEG or static WebP. The wire representation uses base64.
+        Bytes {
+            format: FileFormat,
+            #[serde(
+                serialize_with = "crate::utils::base64_bytes::serialize",
+                deserialize_with = "deserialize_image_bytes"
+            )]
+            data: Vec<u8>,
+        },
+    }
+
+    impl std::fmt::Debug for QueryImage {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match self {
+                Self::Path { path } => f.debug_struct("Path").field("path", path).finish(),
+                Self::Bytes { format, data } => f
+                    .debug_struct("Bytes")
+                    .field("format", format)
+                    .field("size", &data.len())
+                    .finish(),
+            }
+        }
+    }
+
+    impl QueryImage {
+        /// Maximum size of an encoded image supplied to a search.
+        pub const MAX_BYTES: u64 = crate::extraction::MAX_IMAGE_BYTES;
+    }
+
+    fn deserialize_image_bytes<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<u8>, D::Error> {
+        crate::utils::base64_bytes::deserialize_bounded(deserializer, QueryImage::MAX_BYTES)
+    }
+
     #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
     pub struct ContextRoute {
         pub mode: ContextRouteMode,
@@ -57,6 +98,8 @@ pub mod options {
     #[allow(clippy::struct_excessive_bools)]
     pub struct ContextOptions {
         pub query: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub query_image: Option<QueryImage>,
         pub queries: Vec<String>,
         pub rg: bool,
         pub rg_options: RgOptions,
@@ -97,7 +140,7 @@ pub mod options {
         /// Allows remote embedding for this operation without persisting a grant.
         #[serde(default)]
         pub allow_remote: bool,
-        /// Destinations approved for query text. Also applies to refreshes unless scoped below.
+        /// Destinations approved for the query input. Also applies to refreshes unless scoped below.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pub authorized_remote: Vec<crate::authorization::IndexAuthorization>,
         /// When present, only these one-time grants cover workspace content during refresh.
@@ -120,6 +163,17 @@ pub mod options {
     }
 
     impl ContextOptions {
+        /// Whether this input and target selection permit a lexical-only fallback.
+        #[must_use]
+        pub fn can_use_fts_only(&self) -> bool {
+            self.query_image.is_none()
+                && (self.target_kinds.is_empty()
+                    || self
+                        .target_kinds
+                        .iter()
+                        .any(|kind| *kind != ContentKind::Image))
+        }
+
         /// Approve exactly the destination and data categories shown by the consent prompt.
         pub fn authorize_once(&mut self, scope: &crate::authorization::QueryAuthorization) {
             let refresh = self
@@ -128,7 +182,9 @@ pub mod options {
             if scope.workspace_content && !refresh.contains(&scope.target) {
                 refresh.push(scope.target.clone());
             }
-            if scope.query_text && !self.authorized_remote.contains(&scope.target) {
+            if (scope.query_text || scope.query_image)
+                && !self.authorized_remote.contains(&scope.target)
+            {
                 self.authorized_remote.push(scope.target.clone());
             }
         }
@@ -147,12 +203,23 @@ pub mod options {
         /// # Errors
         /// Returns an error for invalid options, unreadable manifests or unavailable kind tables.
         pub fn validate_index_targets(&self) -> crate::EngineResult<()> {
+            use crate::pipelines::indexed_search::context::{
+                QueryInput, normalize_context_request,
+            };
             self.validate_file_selection()?;
-            if !self.target_kinds.is_empty() {
+            if !self.target_kinds.is_empty() || self.query_image.is_some() {
+                // A resident waiting search can schedule indexing before entering
+                // the engine's query execution path. Reject corrupt input first.
+                let input =
+                    if self.query_image.is_some() && self.refresh == Some(RefreshPolicy::Wait) {
+                        normalize_context_request(self)?.input()
+                    } else {
+                        QueryInput::inspect(self)?
+                    };
                 let root = crate::utils::resolve_directory(self.root.as_deref())?;
                 if let Some((root, layout)) = crate::workspace::find_nearest_workspace(&root)? {
                     crate::pipelines::indexed_search::service::validate_existing_targets(
-                        &root, &layout, self,
+                        &root, &layout, self, input,
                     )?;
                 }
             }
@@ -160,6 +227,18 @@ pub mod options {
         }
 
         pub(crate) fn validate_file_selection(&self) -> crate::EngineResult<()> {
+            if self.query_image.is_some()
+                && (self.query.is_some()
+                    || !self.queries.is_empty()
+                    || !self.routes.is_empty()
+                    || self.rg
+                    || self.fuse
+                    || self.prefer_symbol)
+            {
+                return Err(crate::EngineError::invalid_argument(
+                    "an image query cannot be combined with text queries, routes, rg, fusion or symbol preference",
+                ));
+            }
             if self.rg && !self.target_kinds.is_empty() {
                 return Err(crate::EngineError::invalid_argument(
                     "content kind targets apply to indexed searches only",
@@ -202,6 +281,7 @@ pub mod options {
         fn default() -> Self {
             Self {
                 query: None,
+                query_image: None,
                 queries: Vec::new(),
                 rg: false,
                 rg_options: RgOptions::default(),

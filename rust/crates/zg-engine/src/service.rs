@@ -79,13 +79,13 @@ impl EngineService {
             self.direct_search.context(options).await
         } else {
             let cache = self.read_session_cache();
-            indexed_search::service::context(
+            Box::pin(indexed_search::service::context(
                 &self.indexing,
                 &self.models,
                 &options,
                 cache.as_ref(),
                 refresh_completed,
-            )
+            ))
             .await
         }
     }
