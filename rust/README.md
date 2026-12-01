@@ -41,7 +41,7 @@ The [contributor guide](CONTRIBUTING.md) lists individual checks and conventions
 | CI and real-runtime checks | [Validation](docs/development/validation.md) |
 | Native packaging and publication | [Releasing](docs/development/releasing.md) |
 | Compatibility fixtures | [Compatibility](compat/README.md) |
-| Retrieval and model benchmarks | [Benchmarks](benchmarks/README.md), [model micro-benchmark](micro-bench/model/README.md) |
+| Retrieval and component benchmarks | [Benchmarks](benchmarks/README.md), [model micro-benchmark](micro-bench/model/README.md), [PDF extraction quality](micro-bench/pdf-quality/README.md) |
 | Preparing to move Rust to the repository root | [Migration checklist](docs/migration.md) |
 
 Keep detailed behavior and operational procedures in the topic guides. This
