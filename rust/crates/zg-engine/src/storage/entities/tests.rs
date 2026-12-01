@@ -32,6 +32,7 @@ fn entity(file_id: u32, metadata: bool) -> Entity {
             })
         }),
         vec![EntityFragment {
+            projection: None,
             id: FragmentId::new(&id, 0),
             range: Range::Full,
         }],
@@ -124,6 +125,7 @@ fn indexed_entity(id: &str, file_id: u32) -> Doc {
     let mut entity = entity(file_id, false);
     let id = EntityId::from_string(id.to_owned());
     let fragments = vec![EntityFragment {
+        projection: None,
         id: FragmentId::new(&id, 0),
         range: entity.fragments()[0].range.clone(),
     }];

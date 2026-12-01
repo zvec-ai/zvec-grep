@@ -1,4 +1,5 @@
 //! Rerank recalled code within the positions assigned to code by fusion.
+mod nested;
 mod paths;
 mod query;
 mod support;
@@ -71,8 +72,12 @@ pub(super) fn rank(
     filter: &QueryFilter,
     maximum_rrf: f64,
     limit: usize,
-    observation: Option<&mut StageTraceCollector>,
+    mut observation: Option<&mut StageTraceCollector>,
 ) -> Vec<SearchHit> {
+    let hits = nested::distinct_hits(hits, routes);
+    if let Some(collector) = observation.as_deref_mut() {
+        collector.distinct(&hits);
+    }
     rank_with_policy(
         hits,
         routes,

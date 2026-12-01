@@ -77,6 +77,7 @@ fn fixture_hit(
 ) -> SearchHit {
     let id = EntityId::from_string(id.to_owned());
     let fragment = EntityFragment {
+        projection: None,
         id: FragmentId::new(&id, 0),
         range: Range::Full,
     };
@@ -137,6 +138,74 @@ fn run(query: &str, hits: Vec<SearchHit>, filter: &QueryFilter, limit: usize) ->
         limit,
         None,
     )
+}
+
+#[test]
+fn nested_evidence_collapses_shared_signatures_and_preserves_distinct_implementations() {
+    use crate::domain::{FileFormat, TextRange};
+    use crate::extraction::{ChunkOptions, TextSource, extract_for_indexing};
+    use crate::pipelines::indexed_search::pipeline::SearchEvidence;
+    let source = TextSource {
+        relative_path: SourcePath::new("codec.py").expect("path"),
+        formats: vec![FileFormat::Python],
+        text: "class Codec:\n    \"\"\"persist records\"\"\"\n    def decode(self): return unpack_wire()".into(),
+    };
+    let entities = extract_for_indexing(&source, ChunkOptions::default())
+        .expect("extract")
+        .fragments;
+    let hits: Vec<_> = entities
+        .into_iter()
+        .enumerate()
+        .map(|(i, entity)| {
+            let mut hit = fixture_hit(
+                "symbol",
+                1,
+                "codec.py",
+                0.5,
+                i + 1,
+                entity.content.clone(),
+                None,
+            );
+            let Range::Text(origin) = entity.source_range else {
+                panic!("source location")
+            };
+            let id =
+                EntityId::new(hit.file.id(), &entity.content, &Range::Text(origin)).expect("id");
+            let fragments: Vec<_> = entity
+                .fragments
+                .into_iter()
+                .enumerate()
+                .map(|(n, f)| EntityFragment {
+                    id: FragmentId::new(&id, u32::try_from(n).expect("ordinal")),
+                    range: f.range,
+                    projection: f.projection,
+                })
+                .collect();
+            hit.evidence = fragments
+                .iter()
+                .cloned()
+                .map(|fragment| SearchEvidence { fragment })
+                .collect();
+            hit.entity = Entity::new(
+                id,
+                hit.file.id(),
+                Range::Text(origin),
+                entity.content,
+                entity.metadata,
+                fragments,
+            )
+            .expect("entity");
+            hit
+        })
+        .collect();
+    let shared = run("decode", hits.clone(), &QueryFilter::default(), 10);
+    assert_eq!(shared.len(), 1);
+    let Range::Text(span) = shared[0].entity.source_range() else {
+        panic!("range")
+    };
+    assert_eq!(TextRange::start_line(&span), 3);
+    let separate = run("persist unpack_wire", hits, &QueryFilter::default(), 10);
+    assert_eq!(separate.len(), 2);
 }
 
 #[test]

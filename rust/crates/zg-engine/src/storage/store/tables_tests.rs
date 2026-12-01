@@ -103,6 +103,7 @@ fn pdf_markdown_search_round_trip_keeps_pages_and_blocks() {
             .into_iter()
             .enumerate()
             .map(|(ordinal, fragment)| EntityFragment {
+                projection: None,
                 id: FragmentId::new(&id, u32::try_from(ordinal).expect("ordinal")),
                 range: fragment.range,
             })
@@ -270,10 +271,12 @@ fn metadata_fragments(
         })),
         vec![
             EntityFragment {
+                projection: None,
                 id: FragmentId::new(&id, 0),
                 range: Range::Byte(ByteRange::new(0, 15).expect("ordered byte offsets")),
             },
             EntityFragment {
+                projection: None,
                 id: FragmentId::new(&id, 1),
                 range: Range::Byte(ByteRange::new(20, 40).expect("ordered byte offsets")),
             },

@@ -117,6 +117,7 @@ fn write_fixture(root: &Path, texts: &[&[(u32, &str)]], names: &[&str], offsets:
                     content,
                     None,
                     vec![EntityFragment {
+                        projection: None,
                         id: fragment_id.clone(),
                         range: Range::Full,
                     }],

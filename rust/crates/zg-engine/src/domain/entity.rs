@@ -32,6 +32,14 @@ impl Entity {
         }
         for fragment in &fragments {
             validate_fragment_range(&content, fragment.range.clone())?;
+            if let Some(projection) = &fragment.projection {
+                let Content::Code(source) = &content else {
+                    return Err(EngineError::invalid_argument(
+                        "projected chunks require code",
+                    ));
+                };
+                projection.validate(source)?;
+            }
         }
         if let Range::Pdf(location) = &source_range {
             location.validate()?;
@@ -120,6 +128,7 @@ impl Entity {
 /// A unit used by the underlying search engine during retrieval.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct EntityFragment {
+    pub projection: Option<Box<super::CodeProjection>>,
     pub id: FragmentId,
     /// Range within the owning entity's content.
     pub range: Range,

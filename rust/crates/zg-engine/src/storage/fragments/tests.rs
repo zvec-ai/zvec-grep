@@ -108,10 +108,12 @@ fn metadata_fragments(
         })),
         vec![
             EntityFragment {
+                projection: None,
                 id: FragmentId::new(&id, 0),
                 range: Range::Byte(ByteRange::new(0, 15).expect("ordered byte offsets")),
             },
             EntityFragment {
+                projection: None,
                 id: FragmentId::new(&id, 1),
                 range: Range::Byte(ByteRange::new(20, 40).expect("ordered byte offsets")),
             },
@@ -773,6 +775,7 @@ fn exact_symbol_lookup_collects_all_models_and_deduplicates_large_fragment_sets(
             // remaining fragments without hiding other matching entities.
             let fragments = (0..1100)
                 .map(|ordinal| EntityFragment {
+                    projection: None,
                     id: FragmentId::new(owner.id(), ordinal),
                     range: Range::Full,
                 })

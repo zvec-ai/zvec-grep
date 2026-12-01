@@ -357,7 +357,7 @@ fn identifiers_in(query: &str) -> impl Iterator<Item = String> + '_ {
         .map(str::to_owned)
 }
 
-fn informative(s: &str) -> bool {
+pub(super) fn informative(s: &str) -> bool {
     s.chars().count() >= 3
         && !matches!(
             s.to_lowercase().as_str(),

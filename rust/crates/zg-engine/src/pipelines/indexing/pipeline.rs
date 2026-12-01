@@ -1221,6 +1221,10 @@ fn prepare_fragments(
         .flat_map(|entity| {
             entity.fragments().iter().map(move |fragment| {
                 let content = match (fragment.range.clone(), entity.content()) {
+                    (_, Content::Code(text)) if fragment.projection.is_some() => {
+                        let projection = fragment.projection.as_ref().expect("projected chunk");
+                        Cow::Owned(Content::Code(projection.text(text)))
+                    }
                     (Range::Full, content) => Cow::Borrowed(content),
                     (Range::Byte(range), Content::Text(text) | Content::Code(text)) => {
                         let start = usize::try_from(range.start_offset()).map_err(|_| {
@@ -1239,20 +1243,44 @@ fn prepare_fragments(
                         "fragments use Full or entity-relative byte ranges for text and code; images require Full",
                     )),
                 };
+                let metadata = fragment_metadata(&content, entity.metadata());
                 Ok(PreparedFragment {
                     model: String::new(),
                     entity_id: entity.id().clone(),
                     fragment_id: fragment.id.clone(),
-                    fts_text: lexical_text(&content, entity.metadata()),
+                    fts_text: lexical_text(&content, metadata.as_deref()),
                     embedding_content: vector_content_for_fragment(
                         &content,
-                        entity.metadata(),
+                        metadata.as_deref(),
                         max_chars,
                     ),
                 })
             })
         })
         .collect()
+}
+
+fn fragment_metadata<'a>(
+    content: &Content,
+    metadata: Option<&'a EntityMetadata>,
+) -> Option<Cow<'a, EntityMetadata>> {
+    let metadata = metadata?;
+    if let (Content::Code(text), EntityMetadata::Code(code)) = (content, metadata) {
+        let repeated = |value: &Option<String>| value.as_ref().is_some_and(|s| text.contains(s));
+        let signature = repeated(&code.signature);
+        let documentation = repeated(&code.documentation);
+        if signature || documentation {
+            let mut code = code.clone();
+            if signature {
+                code.signature = None;
+            }
+            if documentation {
+                code.documentation = None;
+            }
+            return Some(Cow::Owned(EntityMetadata::Code(code)));
+        }
+    }
+    Some(Cow::Borrowed(metadata))
 }
 
 fn lexical_text(content: &Content, metadata: Option<&EntityMetadata>) -> String {
@@ -1375,6 +1403,7 @@ pub(super) fn bind_entities(
                     EngineError::invalid_argument("fragment ordinal exceeds u32 limits")
                 })?;
                 Ok(EntityFragment {
+                    projection: fragment.projection,
                     id: FragmentId::new(&id, ordinal),
                     range: fragment.range,
                 })
@@ -2614,6 +2643,180 @@ mod tests {
     use super::*;
 
     #[test]
+    fn nested_code_indexes_only_its_own_implementation() {
+        let text = concat!(
+            "def load(path):\r\n",
+            "    before_load()\r\n",
+            "    @codec\r\n",
+            "    class Decoder(Base):\r\n",
+            "        \"\"\"Décode persisted records.\r\n\r\n        Private details.\"\"\"\r\n",
+            "        def decode(self,\r\n                   data):\r\n",
+            "            \"\"\"Décode one record.\"\"\"\r\n",
+            "            return unpack_wire_v3(data)\r\n",
+            "    between_load()\r\n",
+            "    def normalize(path): return canonicalize_path(path)\r\n",
+            "    return Decoder().decode(read_file(normalize(path)))",
+        );
+        let source = TextSource {
+            relative_path: SourcePath::new("sample.py").expect("source path"),
+            formats: vec![FileFormat::Python],
+            text: text.into(),
+        };
+        let extracted = extract_for_indexing(&source, crate::extraction::ChunkOptions::default())
+            .expect("extract fixture");
+        let bound = bind_entities(FileId::new(1), extracted.fragments).expect("bind fixture");
+        assert_eq!(bound.entities.len(), 4);
+        for entity in &bound.entities {
+            let Some(EntityMetadata::Code(metadata)) = entity.metadata() else {
+                panic!()
+            };
+            let name = metadata.symbol_name.as_deref().expect("symbol name");
+            let prepared =
+                prepare_fragments(std::slice::from_ref(entity), None).expect("index inputs");
+            assert_eq!(prepared.len(), 1);
+            let [Content::Code(vector)] = prepared[0].embedding_content.as_slice() else {
+                panic!()
+            };
+            for input in [&prepared[0].fts_text, vector] {
+                for (marker, owner) in [
+                    ("before_load", "load"),
+                    ("between_load", "load"),
+                    ("read_file", "load"),
+                    ("unpack_wire_v3", "decode"),
+                    ("canonicalize_path", "normalize"),
+                    ("Private details.", "Decoder"),
+                ] {
+                    assert_eq!(input.contains(marker), name == owner, "{name}: {marker}");
+                }
+                if name == "load" {
+                    assert!(input.contains("@codec\r\n    class Decoder(Base):"));
+                    assert!(input.contains("Décode persisted records."));
+                }
+                if name == "Decoder" {
+                    assert!(input.contains("def decode(self,\r\n                   data):"));
+                    assert!(input.contains("Décode one record."));
+                }
+            }
+            if name == "load" {
+                assert_eq!(entity.content(), &Content::Code(text.to_owned()));
+                let projection = entity.fragments()[0]
+                    .projection
+                    .as_ref()
+                    .expect("projected chunk");
+                assert!(projection.spans.len() > 1);
+                let pos = text.find("read_file").expect("owner call");
+                assert!(projection.spans.iter().any(|span| span.contains(&pos)));
+            }
+        }
+    }
+
+    #[test]
+    fn projection_respects_in_file_definitions_and_unowned_callbacks() {
+        for (format, path, text, owner, implementation, marker) in [
+            (
+                FileFormat::Cpp,
+                "cache.cpp",
+                "class Cache { public: int get(); }; int Cache::get() { return wire_marker(); }",
+                "Cache",
+                "get",
+                "wire_marker",
+            ),
+            (
+                FileFormat::Go,
+                "cache.go",
+                "package cache\ntype Cache struct{}\nfunc (c Cache) Get() int { return wire_marker() }",
+                "Cache",
+                "Get",
+                "wire_marker",
+            ),
+            (
+                FileFormat::Rust,
+                "cache.rs",
+                "impl Cache { fn get(&self) { visit(|| callback_marker()); } }",
+                "Cache",
+                "get",
+                "callback_marker",
+            ),
+            (
+                FileFormat::JavaScript,
+                "cache.js",
+                "class Cache { get() { visit(item => callback_marker(item)); } }",
+                "Cache",
+                "get",
+                "callback_marker",
+            ),
+        ] {
+            let source = TextSource {
+                relative_path: SourcePath::new(path).expect("path"),
+                formats: vec![format],
+                text: text.into(),
+            };
+            let outputs = extract_for_indexing(&source, crate::extraction::ChunkOptions::default())
+                .expect("extract");
+            let bound = bind_entities(FileId::new(1), outputs.fragments).expect("bind entities");
+            let mut found = false;
+            let mut found_owner = false;
+            for entity in &bound.entities {
+                let Some(EntityMetadata::Code(code)) = entity.metadata() else {
+                    continue;
+                };
+                let name = code.symbol_name.as_deref();
+                let inputs =
+                    prepare_fragments(std::slice::from_ref(entity), None).expect("index inputs");
+                for input in inputs {
+                    let [Content::Code(vector)] = input.embedding_content.as_slice() else {
+                        panic!("expected code")
+                    };
+                    assert_eq!(vector.contains(marker), input.fts_text.contains(marker));
+                    if input.fts_text.contains(marker) {
+                        assert_eq!(name, Some(implementation), "{path}");
+                        found = true;
+                    }
+                    if name == Some(owner) {
+                        assert!(!input.fts_text.contains(marker), "{path}");
+                        found_owner = true;
+                    }
+                }
+            }
+            assert!(found && found_owner, "{path}");
+        }
+    }
+
+    #[test]
+    fn thirty_methods_share_the_class_budget() {
+        use std::fmt::Write;
+        let mut text = String::from("class Collection:\n");
+        for index in 0..30 {
+            writeln!(
+                text,
+                "    def method_{index}(self):\n        return '{}'",
+                "x".repeat(150)
+            )
+            .expect("write method");
+        }
+        let source = TextSource {
+            relative_path: SourcePath::new("collection.py").expect("source path"),
+            formats: vec![FileFormat::Python],
+            text,
+        };
+        for max in [2000, 200] {
+            let options = crate::extraction::ChunkOptions {
+                max_chunk_chars: Some(max),
+                chunk_overlap_chars: Some(20),
+            };
+            let extracted = extract_for_indexing(&source, options).expect("extract fixture");
+            let bound = bind_entities(FileId::new(1), extracted.fragments).expect("bind fixture");
+            assert_eq!(bound.entities.len(), 31);
+            let class = &bound.entities[0];
+            let inputs =
+                prepare_fragments(std::slice::from_ref(class), Some(max)).expect("index inputs");
+            assert_eq!(inputs.len() == 1, max == 2000);
+            assert!(inputs.iter().all(|f| !f.fts_text.contains("return")));
+            assert!(inputs.iter().any(|f| f.fts_text.contains("method_29")));
+        }
+    }
+
+    #[test]
     fn declaration_documentation_reaches_lexical_and_embedding_inputs() {
         let fixtures = [
             (
@@ -2754,7 +2957,12 @@ mod tests {
     #[test]
     fn entities_without_indexable_content_leave_their_ordinal_behind() {
         let file_id = FileId::new(42);
-        let fragment = || vec![crate::extraction::ExtractedEntityFragment { range: Range::Full }];
+        let fragment = || {
+            vec![crate::extraction::ExtractedEntityFragment {
+                projection: None,
+                range: Range::Full,
+            }]
+        };
         let blank = ExtractedEntity {
             index: 0,
             source_range: Range::Full,
@@ -3334,10 +3542,12 @@ mod tests {
             })),
             vec![
                 EntityFragment {
+                    projection: None,
                     id: FragmentId::new(&entity_id, 0),
                     range: Range::Byte(ByteRange::new(0, 11).expect("first range")),
                 },
                 EntityFragment {
+                    projection: None,
                     id: FragmentId::new(&entity_id, 1),
                     range: Range::Byte(ByteRange::new(11, 18).expect("second range")),
                 },

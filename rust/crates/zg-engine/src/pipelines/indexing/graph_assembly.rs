@@ -350,6 +350,7 @@ mod tests {
                 ..CodeMetadata::default()
             })),
             vec![EntityFragment {
+                projection: None,
                 id: FragmentId::new(&entity_id, 0),
                 range: Range::Full,
             }],

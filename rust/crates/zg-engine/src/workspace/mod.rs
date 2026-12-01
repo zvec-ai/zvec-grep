@@ -14,7 +14,9 @@ pub(crate) mod manifest;
 // Incompatible formats require an explicit rebuild instead of an implicit upgrade.
 // Version 3 adds PDF provenance, including raw rectangles and page dimensions,
 // to canonical entity source ranges.
-pub(crate) const CURRENT_INDEX_VERSION: u32 = 3;
+// Version 4 indexes nested implementations only in their owning definitions
+// and stores the projected chunks' original source spans.
+pub(crate) const CURRENT_INDEX_VERSION: u32 = 4;
 
 /// Finds the nearest workspace at or above the given directory.
 pub(crate) fn find_nearest_workspace(

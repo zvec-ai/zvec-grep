@@ -15,7 +15,10 @@ pub(super) fn text_fragments(
         return Vec::new();
     }
     if utf16_len(text) <= max_chars {
-        return vec![ExtractedEntityFragment { range: Range::Full }];
+        return vec![ExtractedEntityFragment {
+            projection: None,
+            range: Range::Full,
+        }];
     }
     let mut fragments = Vec::new();
     let mut start = 0;
@@ -34,6 +37,7 @@ pub(super) fn text_fragments(
         let end = start + count;
         if !text[start..end].trim().is_empty() {
             fragments.push(ExtractedEntityFragment {
+                projection: None,
                 range: Range::Byte(
                     ByteRange::new(start as u64, end as u64).expect("ordered byte offsets"),
                 ),

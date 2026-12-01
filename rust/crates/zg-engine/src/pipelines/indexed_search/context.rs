@@ -288,7 +288,10 @@ fn search_plan_to_context_items(
         .hits
         .iter()
         .map(|hit| {
-            let target = context_item_target(hit)?;
+            let mut target = context_item_target(hit)?;
+            if let Some(span) = projected_query_span(hit, &group.query) {
+                target.excerpt_range = Some(ContentRange::project_text(&hit.entity, span)?);
+            }
             Ok(ContextItem {
                 kind: ContextItemKind::IndexedEntity,
                 rank: hit.rank,
@@ -490,6 +493,40 @@ struct ContextItemTarget {
     excerpt_range: Option<ContentRange>,
 }
 
+/// Rank lexical evidence only within the winning fragment's source spans.
+/// Dense-only hits use the representative span recorded at index time.
+fn projected_query_span(hit: &SearchHit, query: &str) -> Option<std::ops::Range<usize>> {
+    if hit.matched_by == MatchedBy::Vector {
+        return None;
+    }
+    let projection = hit.evidence.first()?.fragment.projection.as_ref()?;
+    let Content::Code(source) = hit.entity.content() else {
+        return None;
+    };
+    let words = |c: char| !c.is_alphanumeric() && c != '_';
+    let terms: HashSet<_> = query.split(words).filter(|s| !s.is_empty()).collect();
+    if terms.is_empty() {
+        return None;
+    }
+    let mut best = None;
+    let mut best_score = 0;
+    for span in &projection.spans {
+        let mut start = span.start;
+        for line in source.get(span.clone())?.split_inclusive('\n') {
+            let score = line
+                .split(words)
+                .filter(|word| terms.contains(word))
+                .count();
+            if score > best_score {
+                best_score = score;
+                best = Some(start..start + line.trim_end_matches(['\n', '\r']).len());
+            }
+            start += line.len();
+        }
+    }
+    best
+}
+
 fn context_item_target(hit: &SearchHit) -> Result<ContextItemTarget, EngineError> {
     let Some(evidence) = hit.evidence.first() else {
         return Ok(ContextItemTarget {
@@ -623,6 +660,7 @@ mod tests {
         let file_id = FileId::new(1);
         let id = EntityId::new(file_id, &content, &source_range).expect("ID");
         let fragment = EntityFragment {
+            projection: None,
             id: FragmentId::new(&id, 0),
             range: Range::Byte(
                 ByteRange::new(
@@ -707,10 +745,12 @@ mod tests {
         let content = Content::Text(source.into());
         let entity_id = EntityId::new(file_id, &content, &source_range).expect("entity id");
         let fragment = EntityFragment {
+            projection: None,
             id: FragmentId::new(&entity_id, 0),
             range: fragment_range,
         };
         let full = EntityFragment {
+            projection: None,
             id: FragmentId::new(&entity_id, 1),
             range: Range::Full,
         };
@@ -818,6 +858,7 @@ mod tests {
             let id = EntityId::new(file_id, &extracted.content, &extracted.source_range)
                 .expect("entity ID");
             let fragment = EntityFragment {
+                projection: None,
                 id: FragmentId::new(&id, 0),
                 range: extracted
                     .fragments
@@ -923,6 +964,7 @@ mod tests {
         let content = Content::Text(content.to_owned());
         let id = EntityId::new(source.id(), &content, &source_range).expect("entity id");
         let fragment = EntityFragment {
+            projection: None,
             id: FragmentId::new(&id, 0),
             range: Range::Full,
         };

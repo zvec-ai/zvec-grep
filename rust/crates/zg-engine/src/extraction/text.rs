@@ -39,7 +39,10 @@ pub(super) fn extract_plain_text_entities(
             source_map: None,
             content: Content::Text(chunk.text),
             metadata: None,
-            fragments: vec![ExtractedEntityFragment { range: Range::Full }],
+            fragments: vec![ExtractedEntityFragment {
+                projection: None,
+                range: Range::Full,
+            }],
         })
         .collect()
 }

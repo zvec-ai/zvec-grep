@@ -254,9 +254,7 @@ impl LanguageAdapter {
             Language::C | Language::Cpp => nested_type_specifier(node).unwrap_or(node),
             Language::Go => node.child_by_field_name("type").unwrap_or(node),
             Language::Python if node.kind() == "decorated_definition" => {
-                inner_python_definition(node)
-                    .filter(|inner| inner.kind() == "class_definition")
-                    .unwrap_or(node)
+                inner_python_definition(node).unwrap_or(node)
             }
             _ => node,
         }
@@ -576,8 +574,7 @@ impl LanguageAdapter {
                 .child_by_field_name("type")
                 .is_some_and(|kind| matches!(kind.kind(), "interface_type" | "struct_type")),
             Language::Python if node.kind() == "decorated_definition" => {
-                inner_python_definition(node)
-                    .is_some_and(|inner| inner.kind() == "class_definition")
+                inner_python_definition(node).is_some()
             }
             _ => true,
         }

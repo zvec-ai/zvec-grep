@@ -39,6 +39,8 @@ struct EntityRecord<'a> {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FragmentRecord<'a> {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    projection: Option<Box<crate::domain::CodeProjection>>,
     id: Cow<'a, str>,
     range: RangeRecord,
 }
@@ -55,6 +57,7 @@ impl<'a> From<&'a Entity> for EntityRecord<'a> {
                 .fragments()
                 .iter()
                 .map(|fragment| FragmentRecord {
+                    projection: fragment.projection.clone(),
                     id: fragment.id.as_str().into(),
                     range: fragment.range.clone().into(),
                 })
@@ -75,6 +78,7 @@ impl EntityRecord<'_> {
                 .into_iter()
                 .map(|fragment| {
                     Ok(EntityFragment {
+                        projection: fragment.projection,
                         id: FragmentId::from_string(fragment.id.into_owned()),
                         range: fragment.range.try_into()?,
                     })

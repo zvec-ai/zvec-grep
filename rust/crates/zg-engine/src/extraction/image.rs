@@ -9,7 +9,10 @@ pub(super) fn extract(source: &ImageSource) -> Vec<ExtractedEntity> {
         source_map: None,
         content: Content::Image(source.content.clone()),
         metadata: None,
-        fragments: vec![ExtractedEntityFragment { range: Range::Full }],
+        fragments: vec![ExtractedEntityFragment {
+            projection: None,
+            range: Range::Full,
+        }],
     }]
 }
 

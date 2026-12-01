@@ -24,6 +24,7 @@ fn make_entity(
         .iter()
         .enumerate()
         .map(|(ordinal, range)| EntityFragment {
+            projection: None,
             id: FragmentId::new(&id, u32::try_from(ordinal).expect("fragment ordinal")),
             range: range.clone(),
         })

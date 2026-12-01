@@ -12,6 +12,7 @@ fn hit_with_fragment(source: &str, start: usize, end: usize) -> SearchHit {
     let content = Content::Code(source.to_owned());
     let id = EntityId::new(file_id, &content, &Range::Full).expect("entity ID");
     let fragment = EntityFragment {
+        projection: None,
         id: FragmentId::new(&id, 0),
         range: Range::Byte(ByteRange::new(start as u64, end as u64).expect("fragment offsets")),
     };
@@ -121,7 +122,14 @@ fn overlapping_python_fragments_preserve_the_entire_entity() {
             "    def visit(self):\n        return self.attribute_name\n".repeat(80)
         ),
     };
-    let extraction = extract_for_indexing(&source, ChunkOptions::default()).expect("extraction");
+    let extraction = extract_for_indexing(
+        &source,
+        ChunkOptions {
+            max_chunk_chars: Some(160),
+            chunk_overlap_chars: Some(25),
+        },
+    )
+    .expect("extraction");
     let mut partial_starts = 0;
     for entity in extraction.fragments {
         let Content::Code(text) = entity.content else {

@@ -121,6 +121,8 @@ pub(crate) struct StagePoolSizes {
     pub(crate) merged: usize,
     pub(crate) fused: usize,
     pub(crate) loaded: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) distinct: Option<usize>,
     pub(crate) selected: usize,
 }
 

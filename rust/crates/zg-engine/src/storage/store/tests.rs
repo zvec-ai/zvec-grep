@@ -763,6 +763,7 @@ fn fixture(
 fn fixture_entity(file_id: FileId, content: Content, metadata: Option<EntityMetadata>) -> Entity {
     let id = EntityId::new(file_id, &content, &Range::Full).expect("entity id");
     let fragment = EntityFragment {
+        projection: None,
         id: FragmentId::new(&id, 0),
         range: Range::Full,
     };
@@ -1172,6 +1173,7 @@ fn invalid_file_states_and_owners_leave_storage_unchanged() {
         entry.entity.content().clone(),
         entry.entity.metadata().cloned(),
         vec![EntityFragment {
+            projection: None,
             id: FragmentId::new(entry.entity.id(), 1),
             range: Range::Full,
         }],

@@ -161,8 +161,6 @@ impl StageTraceCollector {
         for (position, hit) in hits.iter().enumerate() {
             if let Some(stages) = self.stages(hit.file.id(), hit.entity.id()) {
                 stages.loaded_rrf_rank = Some(position + 1);
-                // Static ranking preserves these positions except where code hits are reordered.
-                stages.static_rank = Some(position + 1);
                 stages.loaded_range = Some(StageRange::from_location(
                     hit.entity.source_range(),
                     hit.entity.source_byte_offsets(),
@@ -174,6 +172,14 @@ impl StageTraceCollector {
     pub(super) fn static_rank(&mut self, hit: &SearchHit, rank: usize) {
         if let Some(stages) = self.stages(hit.file.id(), hit.entity.id()) {
             stages.static_rank = Some(rank);
+        }
+    }
+
+    pub(super) fn distinct(&mut self, hits: &[SearchHit]) {
+        self.capture.sizes.distinct = Some(hits.len());
+        // Static ranking preserves these positions except where code hits are reordered.
+        for (position, hit) in hits.iter().enumerate() {
+            self.static_rank(hit, position + 1);
         }
     }
 

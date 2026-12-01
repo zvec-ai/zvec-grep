@@ -205,29 +205,32 @@ fn collect_structural_fragments(entities: Vec<ExtractedEntity>) -> StructuralSou
             continue;
         };
         let line_offsets = line_byte_offsets(content);
-        for fragment in entity.fragments {
-            let (Range::Text(source_range), Range::Byte(local_range)) =
-                (entity.source_range.clone(), fragment.range)
-            else {
-                continue;
-            };
-            let (Ok(start), Ok(end)) = (
-                usize::try_from(local_range.start_offset()),
-                usize::try_from(local_range.end_offset()),
-            ) else {
-                continue;
-            };
-            let Ok(range) =
-                crate::utils::text_range_from_offsets(content, &line_offsets, start, end)
+        let Range::Text(source_range) = entity.source_range else {
+            continue;
+        };
+        let mut add_span = |span: std::ops::Range<usize>| {
+            if let Ok(range) =
+                crate::utils::text_range_from_offsets(content, &line_offsets, span.start, span.end)
                     .and_then(|local| crate::utils::map_text_range(local, source_range))
-            else {
-                continue;
-            };
-            fragments.push(StructuralFragment {
-                entity_index: entity.index,
-                entity_range: entity.source_range.clone(),
-                range: Range::Text(range),
-            });
+            {
+                fragments.push(StructuralFragment {
+                    entity_index: entity.index,
+                    entity_range: Range::Text(source_range),
+                    range: Range::Text(range),
+                });
+            }
+        };
+        for fragment in entity.fragments {
+            if let Some(projection) = fragment.projection {
+                projection.spans.into_iter().for_each(&mut add_span);
+            } else if let Range::Byte(local) = fragment.range
+                && let (Ok(start), Ok(end)) = (
+                    usize::try_from(local.start_offset()),
+                    usize::try_from(local.end_offset()),
+                )
+            {
+                add_span(start..end);
+            }
         }
     }
     StructuralSource {

@@ -20,7 +20,7 @@ use zg_engine::{
         context::{
             ContextOptions,
             options::{ContextRoute, ContextRouteMode, QueryFilter, RefreshPolicy, SymbolType},
-            result::{ContextItemStatus, EntityMetadata},
+            result::{ContentRange, ContextItemStatus, EntityMetadata},
         },
         index::{IndexOptions, options::WorkspaceChange},
         info::InfoOptions,
@@ -29,6 +29,109 @@ use zg_engine::{
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+#[tokio::test]
+async fn projected_class_replacement_retries_without_stale_vectors_or_coordinates() -> TestResult {
+    let temporary = tempdir()?;
+    let root = temporary.path();
+    let server = EmbeddingServer::start()?;
+    configure_remote_model(root, server.address)?;
+    let file = root.join("codec.py");
+    let old = format!(
+        "class Codec:\n    field = '{}'\n    def removed(self): return stale_marker()\n    def moved(self): return moved_marker()",
+        "abcdef".repeat(6000)
+    );
+    fs::write(&file, old)?;
+    let engine = ZvecGrep::new();
+    engine.index(index_options(root)).await?;
+    let index = engine.info(info_options(root)).await?.index_path;
+    engine.close();
+    let initial = native_documents(&model_collections(&index)?[0])?;
+    assert!(initial.len() > 3, "old parent spans multiple chunks");
+    let id = u32::try_from(
+        native_file_records(&index)?[0]["id"]
+            .as_u64()
+            .expect("file id"),
+    )?;
+    set_native_file_status(&index, id, "not_indexed")?;
+    let parent = "class Codec:\r\n    label = '中文'\r\n    def first(self): return first_body()\r\n    def final_method(self): return final_body()";
+    fs::write(&file, parent)?;
+    fs::write(root.join("moved.py"), "def moved(): return moved_marker()")?;
+    let engine = ZvecGrep::new();
+    let pass = engine.index(index_options(root)).await?;
+    assert_eq!(pass.files_failed, 0);
+    engine.close();
+    let mut canonical = BTreeSet::new();
+    for doc in native_documents(&index.join("entities"))? {
+        let entity: Value = serde_json::from_str(&doc.get_string("payload")?.expect("payload"))?;
+        for fragment in entity["fragments"].as_array().expect("fragments") {
+            canonical.insert(fragment["id"].as_str().expect("id").to_owned());
+        }
+    }
+    let actual = native_documents(&model_collections(&index)?[0])?;
+    assert_eq!(actual.len(), 4);
+    for doc in actual {
+        assert!(canonical.remove(doc.get_pk().expect("fragment id")));
+        assert!(
+            !doc.get_string("text")?
+                .expect("FTS input")
+                .contains("stale_marker")
+        );
+    }
+    assert!(canonical.is_empty());
+    fs::remove_file(&file)?;
+    let engine = ZvecGrep::new();
+    let result = engine
+        .context(ContextOptions {
+            root: Some(root.to_owned()),
+            routes: vec![ContextRoute {
+                mode: ContextRouteMode::Fts,
+                query: "final_method".into(),
+            }],
+            filter: QueryFilter {
+                symbol_types: vec![SymbolType::Class],
+                ..QueryFilter::default()
+            },
+            auto_update: false,
+            ..ContextOptions::default()
+        })
+        .await?;
+    let item = result.items.first().expect("class from the snapshot");
+    assert_eq!(item.content, parent);
+    assert_eq!(
+        item.excerpt_range
+            .as_ref()
+            .and_then(ContentRange::start_line),
+        Some(4)
+    );
+    let dense = engine
+        .context(ContextOptions {
+            root: Some(root.to_owned()),
+            routes: vec![ContextRoute {
+                mode: ContextRouteMode::Vector,
+                query: "final_method".into(),
+            }],
+            filter: QueryFilter {
+                symbol_types: vec![SymbolType::Class],
+                ..QueryFilter::default()
+            },
+            auto_update: false,
+            allow_remote: true,
+            ..ContextOptions::default()
+        })
+        .await?;
+    let representative = dense.items.first().expect("dense class hit");
+    assert_eq!(representative.content, parent);
+    assert_eq!(
+        representative
+            .excerpt_range
+            .as_ref()
+            .and_then(ContentRange::start_line),
+        Some(1)
+    );
+    engine.close();
+    Ok(())
+}
 
 #[tokio::test]
 async fn unowned_callback_content_survives_reopen_for_fts_and_vector_search() -> TestResult {
@@ -303,28 +406,32 @@ async fn extensionless_scripts_preserve_outline_language_across_reopen() -> Test
         fs::write(root.join("bin").join(name), "#!/bin/sh\necho changed\n")?;
     }
     let engine = ZvecGrep::new();
-    let result = engine
-        .context(ContextOptions {
-            root: Some(root.to_path_buf()),
-            routes: vec![ContextRoute {
-                mode: ContextRouteMode::Fts,
-                query: "outline_probe".into(),
-            }],
-            auto_update: false,
-            allow_remote: true,
-            limit: Some(20),
-            ..ContextOptions::default()
-        })
-        .await?;
-    for (name, language) in [
-        ("python-tool", "python"),
-        ("node-tool", "javascript"),
-        ("uv-tool", "python"),
-        ("uv-options-tool", "python"),
+    for (kind, symbol, summary) in [
+        (SymbolType::Function, "outline_probe", "calls: stored_call"),
+        (SymbolType::Class, "Probe", "members:"),
     ] {
-        for (kind, symbol, summary) in [
-            (SymbolType::Function, "outline_probe", "calls: stored_call"),
-            (SymbolType::Class, "Probe", "members:"),
+        let result = engine
+            .context(ContextOptions {
+                root: Some(root.to_path_buf()),
+                routes: vec![ContextRoute {
+                    mode: ContextRouteMode::Fts,
+                    query: symbol.into(),
+                }],
+                filter: QueryFilter {
+                    symbol_types: vec![kind],
+                    ..QueryFilter::default()
+                },
+                auto_update: false,
+                allow_remote: true,
+                limit: Some(20),
+                ..ContextOptions::default()
+            })
+            .await?;
+        for (name, language) in [
+            ("python-tool", "python"),
+            ("node-tool", "javascript"),
+            ("uv-tool", "python"),
+            ("uv-options-tool", "python"),
         ] {
             let item = result.items.iter().find(|item| {
                 item.relative_path == Path::new("bin").join(name)
@@ -581,7 +688,7 @@ async fn one_text_model_indexes_text_and_skips_images_without_embedding_them() -
             .as_ref()
             .expect("workspace")
             .index_version,
-        Some(3)
+        Some(4)
     );
     let collections = model_collections(&info.index_path)?;
     assert_eq!(collections.len(), 1);
@@ -594,7 +701,7 @@ async fn one_text_model_indexes_text_and_skips_images_without_embedding_them() -
     let manifest: Value =
         serde_json::from_slice(&fs::read(root.join(".zvec-grep/manifest.json"))?)?;
     assert!(manifest.get("manifestVersion").is_none());
-    assert_eq!(manifest["indexVersion"], 3);
+    assert_eq!(manifest["indexVersion"], 4);
     assert_eq!(
         manifest["index"]["descriptor"]["defaultEmbeddingModel"]["model"]["name"],
         "text-embedding-v4"

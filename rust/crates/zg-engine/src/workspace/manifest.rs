@@ -127,9 +127,9 @@ pub(crate) fn inspect_workspace_manifest(
         }
     };
     if let Some(reason) = version_mismatch(version) {
-        // v2 has the same settings schema. Reuse only validated configuration
+        // v2 and v3 have the same settings schema. Reuse only validated configuration
         // during an explicit rebuild; ordinary readers still reject its data.
-        let rebuild_settings = if version == 2 {
+        let rebuild_settings = if matches!(version, 2 | 3) {
             serde_json::from_slice::<ManifestFields>(&bytes)
                 .ok()
                 .and_then(|fields| fields.into_workspace(source_root, layout).ok())

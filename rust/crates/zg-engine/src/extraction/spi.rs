@@ -68,6 +68,9 @@ pub(crate) struct ExtractedEntity {
 /// Full content or UTF-8 byte offsets in the owning entity's text.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct ExtractedEntityFragment {
+    /// Source selectors for a discontiguous code chunk. Its representative
+    /// source span is also available through the ordinary entity-relative range.
+    pub projection: Option<Box<crate::domain::CodeProjection>>,
     pub range: Range,
 }
 

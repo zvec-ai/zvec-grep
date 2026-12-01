@@ -224,6 +224,7 @@ pub(super) fn write_symbols(
             let id = EntityId::new(file_id, &content, &source_range).expect("entity identity");
             let fragments = (0..2)
                 .map(|ordinal| EntityFragment {
+                    projection: None,
                     id: FragmentId::new(&id, ordinal),
                     range: Range::Full,
                 })

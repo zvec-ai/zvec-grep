@@ -132,14 +132,15 @@ function validateCapture(capture, paths, mode, items, useBytes, sourceOffsets) {
     Object.keys(capture.files).every((path) => watched.has(path)),
     "unexpected watched file",
   );
-  const { merged, fused, loaded, selected } = capture.sizes;
+  const { merged, fused, loaded, distinct = loaded, selected } = capture.sizes;
   assert.ok(
-    [merged, fused, loaded, selected].every(
+    [merged, fused, loaded, distinct, selected].every(
       (size) => Number.isSafeInteger(size) && size >= 0,
     ),
   );
   assert.ok(
-    merged >= fused && fused >= loaded && selected === Math.min(LIMIT, loaded),
+    merged >= fused && fused >= loaded && loaded >= distinct &&
+      selected === Math.min(LIMIT, distinct),
     "invalid pool sizes",
   );
   assert.equal(

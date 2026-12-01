@@ -1102,6 +1102,7 @@ mod tests {
                         .filter(|found| found.hit.entity_id == hit.entity_id)
                         .filter(|found| seen.insert(found.hit.document_id.clone()))
                         .map(|found| EntityFragment {
+                            projection: None,
                             id: FragmentId::from_string(found.hit.document_id.clone()),
                             range: Range::Full,
                         })
@@ -2635,6 +2636,7 @@ mod tests {
         let content = content_kind(text.to_owned());
         let id = EntityId::new(file.id(), &content, &source_range).expect("entity id");
         let fragment = EntityFragment {
+            projection: None,
             id: FragmentId::new(&id, 0),
             range: Range::Full,
         };
@@ -2663,6 +2665,7 @@ mod tests {
                 score,
             },
             fragment: EntityFragment {
+                projection: None,
                 id: fragment_id,
                 range: Range::Full,
             },

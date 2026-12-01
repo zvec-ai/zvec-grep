@@ -1,5 +1,6 @@
 //! Shared domain types for source content, indexing, and search.
 
+mod code_projection;
 mod content;
 mod entity;
 mod glob;
@@ -16,6 +17,7 @@ pub use content::ContentKind;
 pub use content::ImageContent;
 
 // Entities.
+pub(crate) use code_projection::CodeProjection;
 pub(crate) use entity::Entity;
 pub(crate) use entity::EntityFragment;
 pub(crate) use entity::EntityId;

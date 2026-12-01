@@ -1,5 +1,6 @@
 mod adapter;
 mod outline;
+mod projection;
 
 pub(crate) use outline::code_outline;
 
@@ -218,11 +219,19 @@ fn assemble_output(
 ) -> ExtractionOutput {
     let mut output = Vec::new();
     let mut entity_heads = Vec::with_capacity(entities.len());
-    for entity in entities {
+    let children = projection::direct_children(entities);
+    for (entity, children) in entities.iter().zip(children) {
         // Fragments are appended contiguously in walk order, so the output
         // length before each append is that entity's head fragment index.
         entity_heads.push(output.len());
-        append_entity(source, entity, max_chars, overlap_chars, &mut output);
+        append_entity(
+            source,
+            entity,
+            &children,
+            max_chars,
+            overlap_chars,
+            &mut output,
+        );
     }
     // Anonymous retrieval chunks follow the symbols, preserving graph ordinals.
     append_code_gaps(
@@ -507,7 +516,14 @@ fn walk_entity_node<'tree>(
     for (ordinal, entity) in out.iter().enumerate().skip(start_index) {
         let entity_index = first_entity_index.expect("entity ordinal") + ordinal - start_index;
         let entity_scope = adapter.is_scope(entity.node);
-        let member_owned = |node: Node<'_>| adapter.is_entity(node) || adapter.is_scope(node);
+        // The inner declaration of a decorated Python function is the owner
+        // itself. Only definitions below that declaration are separate owners.
+        let decorated = (entity.node.kind() == "decorated_definition")
+            .then(|| entity.node.child_by_field_name("definition"))
+            .flatten();
+        let member_owned = |node: Node<'_>| {
+            Some(node) != decorated && (adapter.is_entity(node) || adapter.is_scope(node))
+        };
         let local_type = |node: Node<'_>| {
             matches!(
                 node.kind(),
@@ -714,6 +730,7 @@ fn walk_code_node<'tree>(
 fn append_entity(
     source: &TextSource,
     entity: &CodeEntity<'_>,
+    children: &[Node<'_>],
     max_chars: usize,
     overlap_chars: usize,
     output: &mut Vec<ExtractedEntity>,
@@ -741,7 +758,13 @@ fn append_entity(
         index: output.len(),
         source_range: Range::Text(range),
         source_map: None,
-        fragments: text_fragments(&content, content_max, content_overlap),
+        fragments: projection::fragments(
+            entity.node,
+            children,
+            &content,
+            content_max,
+            content_overlap,
+        ),
         content: Content::Text(content),
         metadata: Some(metadata),
     });
@@ -1223,6 +1246,10 @@ mod tests {
         );
         let mut covered = vec![false; content.len()];
         for fragment in &entity.fragments {
+            if let Some(projection) = &fragment.projection {
+                projection.validate(content).expect("mapped source ranges");
+                assert!(!projection.text(content).trim().is_empty());
+            }
             let (start, end) = match fragment.range {
                 Range::Full => (0, content.len()),
                 Range::Byte(local) => (
@@ -1245,13 +1272,14 @@ mod tests {
             covered[start..end].fill(true);
         }
         assert!(
-            content.char_indices().all(|(offset, character)| {
-                character.is_whitespace()
-                    || covered[offset..offset + character.len_utf8()]
-                        .iter()
-                        .all(|value| *value)
-            }),
-            "fragments cover all non-whitespace source, including delimiters"
+            entity.fragments.iter().all(|f| f.projection.is_some())
+                || content.char_indices().all(|(offset, character)| {
+                    character.is_whitespace()
+                        || covered[offset..offset + character.len_utf8()]
+                            .iter()
+                            .all(|value| *value)
+                }),
+            "unprojected fragments cover all non-whitespace source, including delimiters"
         );
     }
 
@@ -3362,7 +3390,8 @@ public class Service {
         )
         .expect("impl extraction");
         let owner = named(&fragments, "User");
-        assert!(owner.fragments.len() > 1);
+        assert_eq!(owner.fragments.len(), 1);
+        assert!(named(&fragments, "name").fragments.len() > 1);
         assert!(matches!(
             test_metadata(owner),
             Some(EntityMetadata::Code(CodeMetadata {
