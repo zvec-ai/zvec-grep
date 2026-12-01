@@ -11,7 +11,7 @@ use crate::{
     },
 };
 
-pub(crate) trait GraphSearchVisitor {
+pub(crate) trait SearchSnapshotVisitor {
     fn visit(&mut self, view: &ReadView<'_>) -> EngineResult<()>;
 }
 
@@ -25,7 +25,11 @@ pub(crate) trait SearchStorage: Send + Sync {
             "stage index observation unavailable",
         ))
     }
-    fn visit_graph(&self, _visitor: &mut dyn GraphSearchVisitor) -> EngineResult<bool> {
+    fn visit_snapshot(
+        &self,
+        _require_graph: bool,
+        _visitor: &mut dyn SearchSnapshotVisitor,
+    ) -> EngineResult<bool> {
         Ok(false)
     }
     fn search_fts(
@@ -64,9 +68,13 @@ impl SearchStorage for IndexStore {
         self.indexed_sources(paths)
     }
 
-    fn visit_graph(&self, visitor: &mut dyn GraphSearchVisitor) -> EngineResult<bool> {
+    fn visit_snapshot(
+        &self,
+        require_graph: bool,
+        visitor: &mut dyn SearchSnapshotVisitor,
+    ) -> EngineResult<bool> {
         self.read_snapshot(|view| {
-            if !view.has_graph() {
+            if require_graph && !view.has_graph() {
                 return Ok(false);
             }
             visitor.visit(view)?;

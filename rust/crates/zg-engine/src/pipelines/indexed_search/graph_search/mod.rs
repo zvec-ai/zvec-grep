@@ -1,5 +1,7 @@
 //! Bounded, pattern-constrained code-graph expansion and two-track fusion ranking.
 
+pub(super) mod anchor_tail;
+pub(super) mod appendix;
 pub(super) mod expand;
 pub(super) mod score;
 pub(super) mod seeds;
@@ -53,6 +55,7 @@ struct CandidatePath {
 /// Expanded graph evidence collected inside a single storage snapshot.
 #[derive(Default)]
 struct GraphExpansion {
+    anchor_tail: Option<anchor_tail::Selection>,
     pub anchors: HashSet<EntityId>,
     pub seeds: Vec<seeds::GraphSeed>,
     pub paths_by_target: HashMap<EntityId, Vec<CandidatePath>>,
@@ -67,10 +70,17 @@ struct GraphExpansion {
     pub truncated_by_budget: bool,
 }
 
+#[derive(Default)]
+struct ExpansionExperiment<'a> {
+    anchor_request: Option<&'a anchor_tail::Request>,
+    seed: Option<&'a seeds::DiagnosticSeed>,
+    same_scope_overload: bool,
+}
+
 /// Run graph expansion and two-track selection for the visible code slots.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_graph_ranking(
-    scored: Vec<Scored>,
+    scored: &[Scored],
     query: &QueryFeatures,
     code_ranks: &[usize],
     policy: Policy,
@@ -80,41 +90,35 @@ pub(super) fn run_graph_ranking(
     storage: &dyn SearchStorage,
     options: &GraphSearchOptions,
     pool_policy: PoolSelectionPolicy,
+    anchor_request: Option<&anchor_tail::Request>,
     observation: Option<&mut StageTraceCollector>,
-) -> EngineResult<Option<(Vec<SearchHit>, Vec<RelatedGraphItem>, GraphSearchDiagnostics)>> {
+) -> EngineResult<
+    Option<(
+        Vec<SearchHit>,
+        Vec<RelatedGraphItem>,
+        GraphSearchDiagnostics,
+    )>,
+> {
     if options.mode == GraphSearchMode::Off || scored.is_empty() || code_ranks.is_empty() {
         return Ok(None);
     }
 
-    let overrides = scored[0].overrides;
-    let in_pool_ids: HashSet<EntityId> = scored.iter().map(|s| s.hit.entity.id().clone()).collect();
-    let in_pool_files: HashMap<EntityId, crate::domain::FileRecord> = scored
-        .iter()
-        .map(|s| (s.hit.entity.id().clone(), s.hit.file.clone()))
-        .collect();
-
-    let mut visitor = expand::GraphExpansionVisitor::new(
-        &scored,
-        &in_pool_ids,
-        &in_pool_files,
+    let Some(expansion) = collect_expansion(
+        scored,
         query,
-        overrides,
         filter,
         storage_filter,
         workspace_root,
+        storage,
         options,
-    );
-
-    let graph_available = storage.visit_graph(&mut visitor)?;
-    if !graph_available {
-        if options.mode == GraphSearchMode::On {
-            return Err(EngineError::unsupported("graph support is disabled")
-                .with_help("Rebuild the index with `zg --index --rebuild --graph`."));
-        }
+        ExpansionExperiment {
+            anchor_request,
+            ..Default::default()
+        },
+    )?
+    else {
         return Ok(None);
-    }
-
-    let expansion = visitor.into_expansion();
+    };
     let policy_name = match options.policy {
         GraphRankingPolicy::PatternTwoTrack => "pattern_two_track",
         GraphRankingPolicy::InPoolRerankOnly => "in_pool_rerank_only",
@@ -122,7 +126,7 @@ pub(super) fn run_graph_ranking(
     };
 
     let (selected, related, diag) = score::select_two_track(
-        scored,
+        scored.to_vec(),
         expansion,
         query,
         code_ranks,
@@ -133,6 +137,49 @@ pub(super) fn run_graph_ranking(
         observation,
     );
     Ok(Some((selected, related, diag)))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_expansion(
+    scored: &[Scored],
+    query: &QueryFeatures,
+    filter: &QueryFilter,
+    storage_filter: Option<&StorageSearchFilter>,
+    workspace_root: &Path,
+    storage: &dyn SearchStorage,
+    options: &GraphSearchOptions,
+    experiment: ExpansionExperiment<'_>,
+) -> EngineResult<Option<GraphExpansion>> {
+    let overrides = scored[0].overrides;
+    let in_pool_ids: HashSet<EntityId> = scored.iter().map(|s| s.hit.entity.id().clone()).collect();
+    let in_pool_files: HashMap<EntityId, crate::domain::FileRecord> = scored
+        .iter()
+        .map(|s| (s.hit.entity.id().clone(), s.hit.file.clone()))
+        .collect();
+
+    let mut visitor = expand::GraphExpansionVisitor::new(
+        scored,
+        &in_pool_ids,
+        &in_pool_files,
+        query,
+        overrides,
+        filter,
+        storage_filter,
+        workspace_root,
+        options,
+    )
+    .with_experiment(experiment);
+
+    let graph_available = storage.visit_snapshot(true, &mut visitor)?;
+    if !graph_available {
+        if options.mode == GraphSearchMode::On {
+            return Err(EngineError::unsupported("graph support is disabled")
+                .with_help("Rebuild the index with `zg --index --rebuild --graph`."));
+        }
+        return Ok(None);
+    }
+
+    Ok(Some(visitor.into_expansion()))
 }
 
 /// Extract a concise human-readable symbol label for a stored entity.

@@ -24,7 +24,7 @@ use super::{
 use crate::pipelines::indexed_search::{
     format_filter::{compile_format_filter, matches_file_name},
     ranking::{QueryFeatures, Roles, Scored},
-    storage::GraphSearchVisitor,
+    storage::SearchSnapshotVisitor,
 };
 
 const GRAPH_BUDGET: Duration = Duration::from_millis(200);
@@ -74,6 +74,7 @@ pub(super) struct GraphExpansionVisitor<'a> {
     storage_filter: Option<&'a StorageSearchFilter>,
     workspace_root: &'a Path,
     options: &'a GraphSearchOptions,
+    experiment: super::ExpansionExperiment<'a>,
     expansion: GraphExpansion,
 }
 
@@ -100,12 +101,18 @@ impl<'a> GraphExpansionVisitor<'a> {
             storage_filter,
             workspace_root,
             options,
+            experiment: super::ExpansionExperiment::default(),
             expansion: GraphExpansion::default(),
         }
     }
 
     pub(super) fn into_expansion(self) -> GraphExpansion {
         self.expansion
+    }
+
+    pub(super) fn with_experiment(mut self, experiment: super::ExpansionExperiment<'a>) -> Self {
+        self.experiment = experiment;
+        self
     }
 
     fn effective_directions(&self) -> Vec<Direction> {
@@ -124,14 +131,35 @@ impl<'a> GraphExpansionVisitor<'a> {
     }
 }
 
-impl GraphSearchVisitor for GraphExpansionVisitor<'_> {
+impl SearchSnapshotVisitor for GraphExpansionVisitor<'_> {
     fn visit(&mut self, view: &ReadView<'_>) -> EngineResult<()> {
+        self.collect_patterns(view)?;
+        if let Some(request) = self.experiment.anchor_request {
+            self.expansion.anchor_tail = Some(request.collect(
+                view,
+                self.scored,
+                self.query,
+                self.filter,
+                self.storage_filter,
+                self.workspace_root,
+                self.options,
+            )?);
+        }
+        Ok(())
+    }
+}
+
+impl GraphExpansionVisitor<'_> {
+    fn collect_patterns(&mut self, view: &ReadView<'_>) -> EngineResult<()> {
         let started = Instant::now();
         let max_hops = self.options.max_hops.unwrap_or(2).clamp(1, 2);
         let directions = self.effective_directions();
 
-        let (anchors, seeds) =
+        let (mut anchors, mut seeds) =
             select_seeds(view, self.scored, self.query, self.storage_filter)?;
+        if let Some(seed) = self.experiment.seed {
+            seed.apply(view, self.storage_filter, &mut anchors, &mut seeds)?;
+        }
         self.expansion.anchors = anchors;
         self.expansion.seeds = seeds.clone();
         if seeds.is_empty() {
@@ -182,6 +210,7 @@ impl GraphSearchVisitor for GraphExpansionVisitor<'_> {
                     direction,
                     HOP1_PAGE_LIMIT,
                     &mut visible_files,
+                    self.experiment.same_scope_overload && direction == Direction::Out,
                 )?;
                 let branching1 = hop1_edges.len().max(1);
                 let mut hop1_targets = Vec::new();
@@ -228,7 +257,9 @@ impl GraphSearchVisitor for GraphExpansionVisitor<'_> {
                             pattern: "P1",
                             hops: vec![hop1.clone()],
                         });
-                    hop1_targets.push((target_id, hop1));
+                    if hop1.provenance != EdgeProvenance::ArityBound {
+                        hop1_targets.push((target_id, hop1));
+                    }
                 }
 
                 // P2: Monotonic 2-hop Calls (same direction only, hub degree < MAX_HUB_DEGREE).
@@ -258,6 +289,7 @@ impl GraphSearchVisitor for GraphExpansionVisitor<'_> {
                             direction,
                             HOP2_PAGE_LIMIT + 1,
                             &mut visible_files,
+                            false,
                         )?;
                         if hop2_edges.len() >= MAX_HUB_DEGREE {
                             continue;
@@ -762,11 +794,26 @@ fn admitted_call_edges(
     direction: Direction,
     limit: usize,
     visible_files: &mut HashMap<EntityId, FileRecord>,
+    allow_overload: bool,
 ) -> EngineResult<Vec<PagedEdge>> {
     let raw = view.neighborhood_paged(id, direction, &[GraphEdgeKind::Calls], 0, limit)?;
+    let overload_meta = if allow_overload {
+        let ids: Vec<_> = raw
+            .iter()
+            .filter(|edge| edge.edge.provenance == EdgeProvenance::ArityBound)
+            .flat_map(|edge| [&edge.edge.source, &edge.edge.target])
+            .map(|id| EntityId::from_string(id.clone()))
+            .collect();
+        view.fetch_code_metadata(&ids)?
+    } else {
+        HashMap::new()
+    };
     let high_prov: Vec<PagedEdge> = raw
         .into_iter()
-        .filter(|paged| is_high_confidence_provenance(paged.edge.provenance))
+        .filter(|paged| {
+            is_high_confidence_provenance(paged.edge.provenance)
+                || (allow_overload && is_same_scope_overload(paged, &overload_meta))
+        })
         .collect();
     if high_prov.is_empty() {
         return Ok(Vec::new());
@@ -791,6 +838,33 @@ fn admitted_call_edges(
                 && (is_file_endpoint(dst.as_str()) || visible_files.contains_key(&dst))
         })
         .collect())
+}
+
+fn is_same_scope_overload(
+    paged: &PagedEdge,
+    metadata: &HashMap<EntityId, (FileId, CodeMetadata)>,
+) -> bool {
+    let edge = &paged.edge;
+    if edge.provenance != EdgeProvenance::ArityBound || edge.source == edge.target {
+        return false;
+    }
+    let source = metadata.get(&EntityId::from_string(edge.source.clone()));
+    let target = metadata.get(&EntityId::from_string(edge.target.clone()));
+    source
+        .zip(target)
+        .is_some_and(|((source_file, source_meta), (target_file, target_meta))| {
+            source_file == target_file
+                && source_meta
+                    .scope
+                    .as_ref()
+                    .is_some_and(|scope| !scope.is_empty())
+                && source_meta.scope == target_meta.scope
+                && source_meta
+                    .symbol_name
+                    .as_ref()
+                    .is_some_and(|name| !name.is_empty())
+                && source_meta.symbol_name == target_meta.symbol_name
+        })
 }
 
 pub(super) const fn is_high_confidence_provenance(provenance: EdgeProvenance) -> bool {
@@ -837,7 +911,7 @@ fn is_file_endpoint(id: &str) -> bool {
     crate::storage::graph::parse_file_endpoint(id).is_some()
 }
 
-fn file_matches_query_filter(
+pub(super) fn file_matches_query_filter(
     filter: &QueryFilter,
     matcher: &GlobMatcher,
     types: &ignore::types::Types,

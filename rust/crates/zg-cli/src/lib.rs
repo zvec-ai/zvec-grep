@@ -50,8 +50,9 @@ use zg_engine::api::{
     context::{
         ContextOptions,
         options::{
-            ContextRoute, ContextRouteMode, FileCategory, FileFormat, GraphSearchDirection,
-            GraphSearchMode, GraphSearchOptions, QueryFilter, RgGlob, SymbolType,
+            ContextRoute, ContextRouteMode, ContextSourcePreview, FileCategory, FileFormat,
+            GraphSearchDirection, GraphSearchMode, GraphSearchOptions, QueryFilter, RgGlob,
+            SymbolType,
         },
     },
     files::FilesOptions,
@@ -1601,7 +1602,9 @@ fn query_plan(mut args: QueryArgs, current_dir: PathBuf) -> Result<CliPlan, CliE
             trace: args.trace,
             prefer_symbol: args.prefer_symbol,
             graph_search: GraphSearchOptions {
-                mode: args.graph_search.map_or_else(GraphSearchMode::default, Into::into),
+                mode: args
+                    .graph_search
+                    .map_or_else(GraphSearchMode::default, Into::into),
                 direction: args
                     .graph_direction
                     .map_or_else(GraphSearchDirection::default, Into::into),
@@ -1618,6 +1621,11 @@ fn query_plan(mut args: QueryArgs, current_dir: PathBuf) -> Result<CliPlan, CliE
         }
     };
     request.allow_remote = args.allow_remote;
+    request.source_preview = match output.preview {
+        PreviewMode::Short => ContextSourcePreview::Short,
+        PreviewMode::None => ContextSourcePreview::Minimal,
+        PreviewMode::Full | PreviewMode::Detail => ContextSourcePreview::Full,
+    };
     request.api_key = args.api_key;
     request.device = args.device.map(Into::into);
     request.model_cache = args

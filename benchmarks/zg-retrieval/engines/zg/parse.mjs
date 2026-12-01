@@ -224,6 +224,64 @@ export function parseVisibleResponse(response) {
   const text = visibleText(response);
   if (text.includes("\x1b") || text.includes("\r"))
     fail("Unexpected terminal escapes or line framing.");
+  const heading = "\nadditional evidence:\n";
+  const offset = text.indexOf(heading);
+  if (offset < 0) return parseRankedText(text);
+
+  const ranked = parseRankedText(text.slice(0, offset));
+  const suffix = text.slice(offset);
+  if (ranked.items.length === 0 || Buffer.byteLength(suffix) > 2048)
+    fail("Invalid additional evidence budget or missing ranked items.");
+  const entries = [];
+  let entry;
+  for (const line of suffix
+    .slice(heading.length)
+    .replace(/\n$/, "")
+    .split("\n")) {
+    const header = /^ {2}(\S.*):([1-9]\d*-[1-9]\d*) (\S.*)$/.exec(line);
+    if (header) {
+      if (!relativePath(header[1]) || entries.length >= 3)
+        fail("Invalid additional evidence path or item limit.");
+      entry = {
+        path: header[1],
+        range: parseRange(header[2]),
+        symbol: header[3],
+        via: [],
+        source_lines: [],
+      };
+      entries.push(entry);
+      continue;
+    }
+    if (
+      entry &&
+      entry.source_lines.length === 0 &&
+      line.startsWith("    via: ")
+    ) {
+      entry.via.push(line.slice(9));
+      continue;
+    }
+    const source = /^ {4}([1-9]\d*): (.*)$/.exec(line);
+    if (
+      !entry ||
+      !source ||
+      Number(source[1]) !== entry.range.start_line + entry.source_lines.length
+    )
+      fail("Invalid additional evidence source row.");
+    entry.source_lines.push({ line: Number(source[1]), text: source[2] });
+  }
+  if (
+    !entries.length ||
+    entries.some(
+      ({ range, source_lines }) =>
+        source_lines.length > 32 ||
+        source_lines.at(-1)?.line !== range.end_line,
+    )
+  )
+    fail("Additional evidence range disagrees with visible source.");
+  return { ...ranked, text, appendix: entries };
+}
+
+function parseRankedText(text) {
   const lines = text.split("\n");
   const first =
     /^freshness: (fresh|possibly_stale|served_from_current_index)$/.exec(

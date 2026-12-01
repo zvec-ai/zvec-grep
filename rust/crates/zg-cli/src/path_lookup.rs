@@ -468,6 +468,7 @@ mod tests {
             coverage: ContextCoverage::RgExhaustive,
             workspace_index: None,
             related: Vec::new(),
+            appendix: None,
             items: vec![ContextItem {
                 kind: ContextItemKind::LexicalMatch,
                 rank: 1,

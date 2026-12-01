@@ -74,6 +74,14 @@ determines which ranges qualify for the trailing `related:` section.
 In stage traces, `graph_rank` is the position before this step and
 `final_rank` is the returned position.
 
+For a limit of 10, `ZG_GRAPH_ANCHOR_TAIL=1` additionally enables one
+query-anchored substitution after policy C in `pattern_two_track`.
+Candidates come from named definitions, strong vector and symbol matches,
+and their bounded, resolved graph neighborhoods. Only code at ranks 8–10
+can be replaced. The selector retains strong direct hits, graph evidence,
+named-anchor coverage, query-token coverage, and the pre-C rendering budget.
+Both switches are read from the daemon environment.
+
 The tests exercise definition promotion before the result limit, symbol roles,
 path exceptions, deterministic ties, and dynamic file diversity. Validate
 weight changes by language and query intent; file-only labels can overstate

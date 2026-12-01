@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use crate::{
     api::context::{
         options::{
-            ContextRoute, ContextRouteMode, GraphRankingPolicy, GraphSearchMode,
-            GraphSearchOptions, QueryFilter,
+            ContextRoute, ContextRouteMode, ContextSourcePreview, GraphRankingPolicy,
+            GraphSearchMode, GraphSearchOptions, QueryFilter,
         },
         result::MatchedBy,
     },
@@ -28,6 +28,8 @@ use crate::{
     },
     utils::{line_byte_offsets, text_range_from_offsets},
 };
+
+use super::appendix::AppendixMode;
 
 fn test_model_info() -> EmbeddingModelInfo {
     EmbeddingModelInfo::new(
@@ -166,12 +168,7 @@ fn open_test_store(dir: &Path) -> IndexStore {
     .expect("open index store")
 }
 
-fn pending_ref(
-    kind: GraphEdgeKind,
-    owner: &Entity,
-    ref_name: &str,
-    line: usize,
-) -> PendingRef {
+fn pending_ref(kind: GraphEdgeKind, owner: &Entity, ref_name: &str, line: usize) -> PendingRef {
     PendingRef {
         owner_id: owner.id().as_str().to_owned(),
         ref_name: ref_name.to_owned(),
@@ -325,7 +322,12 @@ async fn p1_p2_and_p3_backfill_out_of_pool_targets_while_blocking_tests_and_zigz
         std::slice::from_ref(&e_p1),
         &[frag_p1],
         vec![],
-        vec![pending_ref(GraphEdgeKind::Calls, &e_p1, "persist_cursor", 2)],
+        vec![pending_ref(
+            GraphEdgeKind::Calls,
+            &e_p1,
+            "persist_cursor",
+            2,
+        )],
     );
     write_file_with_graph(&store, &f3, std::slice::from_ref(&e_p2), &[frag_p2], vec![]);
     write_file_with_graph_and_refs(
@@ -395,6 +397,7 @@ async fn p1_p2_and_p3_backfill_out_of_pool_targets_while_blocking_tests_and_zigz
             policy,
             ..GraphSearchOptions::default()
         },
+        appendix: None,
     };
 
     // Baseline Off: neither out-of-pool P1 nor P2 is returned.
@@ -412,7 +415,11 @@ async fn p1_p2_and_p3_backfill_out_of_pool_targets_while_blocking_tests_and_zigz
         "off hits unexpectedly contained e_p1: {:?}",
         off.hits
             .iter()
-            .map(|h| (h.rank, h.file.relative_path().display().to_string(), h.score))
+            .map(|h| (
+                h.rank,
+                h.file.relative_path().display().to_string(),
+                h.score
+            ))
             .collect::<Vec<_>>()
     );
     assert!(!off.hits.iter().any(|h| h.entity.id() == e_p2.id()));
@@ -455,7 +462,10 @@ async fn p1_p2_and_p3_backfill_out_of_pool_targets_while_blocking_tests_and_zigz
         "P2 monotonic 2-hop callee should backfill into results"
     );
     assert!(
-        !two_track.hits.iter().any(|h| h.entity.id() == e_zigzag.id()),
+        !two_track
+            .hits
+            .iter()
+            .any(|h| h.entity.id() == e_zigzag.id()),
         "zig-zag Out->In neighbor must never be traversed"
     );
     let p1_hit = two_track
@@ -469,6 +479,47 @@ async fn p1_p2_and_p3_backfill_out_of_pool_targets_while_blocking_tests_and_zigz
     assert_eq!(ev.pattern, "P1");
     assert_eq!(ev.hops.len(), 1);
     assert_eq!(ev.hops[0].direction, Direction::Out);
+
+    let primary_signature = |result: &super::super::pipeline::SearchPlanResult| {
+        result
+            .hits
+            .iter()
+            .map(|hit| {
+                (
+                    hit.entity.id().as_str().to_owned(),
+                    hit.rank,
+                    hit.score,
+                    hit.matched_by,
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    for (mode, baseline) in [
+        (GraphSearchMode::Off, &off),
+        (GraphSearchMode::On, &two_track),
+    ] {
+        let mut plan = make_plan(GraphRankingPolicy::PatternTwoTrack, mode);
+        plan.appendix = Some((AppendixMode::Graph, ContextSourcePreview::Short));
+        let with_appendix = search_workspace_index(dir.path(), plan, &store, &[])
+            .await
+            .expect("search with graph appendix");
+        assert_eq!(
+            primary_signature(baseline),
+            primary_signature(&with_appendix)
+        );
+        assert_eq!(
+            serde_json::to_value(&baseline.related).unwrap(),
+            serde_json::to_value(&with_appendix.related).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_value(&baseline.graph_diagnostics).unwrap(),
+            serde_json::to_value(&with_appendix.graph_diagnostics).unwrap()
+        );
+        if mode == GraphSearchMode::Off {
+            let appendix = with_appendix.appendix.unwrap();
+            assert!(appendix.text.is_empty() && appendix.seed_ids.is_empty());
+        }
+    }
 
     // LocalRwr ablation runs cleanly and surfaces the structurally reachable targets.
     let rwr = search_workspace_index(
@@ -573,7 +624,12 @@ async fn p3_polymorphic_override_recalls_only_matching_subclass_member() {
                 EdgeProvenance::FileLocal,
             ),
         ],
-        vec![pending_ref(GraphEdgeKind::Extends, &e_sub_cls, "Operation", 1)],
+        vec![pending_ref(
+            GraphEdgeKind::Extends,
+            &e_sub_cls,
+            "Operation",
+            1,
+        )],
     );
     resolve_all_pending(
         &store,
@@ -607,6 +663,7 @@ async fn p3_polymorphic_override_recalls_only_matching_subclass_member() {
             prefer_symbol: false,
             filter: QueryFilter::default(),
             graph_search: GraphSearchOptions::default(),
+            appendix: None,
         },
         &store as &dyn SearchStorage,
         &[],
@@ -693,6 +750,7 @@ async fn containment_dedup_frees_slot_when_parent_class_already_selected() {
             prefer_symbol: false,
             filter: QueryFilter::default(),
             graph_search: GraphSearchOptions::default(),
+            appendix: None,
         },
         &store as &dyn SearchStorage,
         &[],
@@ -783,6 +841,7 @@ async fn same_file_call_cluster_receives_decay_relief_and_boost() {
             prefer_symbol: false,
             filter: QueryFilter::default(),
             graph_search: GraphSearchOptions::default(),
+            appendix: None,
         },
         &store as &dyn SearchStorage,
         &[],

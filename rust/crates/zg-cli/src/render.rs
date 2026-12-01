@@ -1170,6 +1170,7 @@ mod output_tests {
             diagnostics: ContextDiagnostics::default(),
             items: vec![indexed_item()],
             related: vec![],
+            appendix: None,
         }
     }
 

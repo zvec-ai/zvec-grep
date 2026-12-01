@@ -12,12 +12,12 @@ use crate::{
     EngineError,
     api::context::{
         options::{
-            ContextRoute as SearchRoute, ContextRouteMode as SearchRouteMode, GraphRankingPolicy,
-            GraphSearchMode, GraphSearchOptions, QueryFilter,
+            ContextRoute as SearchRoute, ContextRouteMode as SearchRouteMode, ContextSourcePreview,
+            GraphRankingPolicy, GraphSearchMode, GraphSearchOptions, QueryFilter,
         },
         result::{
-            GraphEvidence, GraphSearchDiagnostics, MatchedBy, RelatedGraphItem, SearchFinalTrace,
-            SearchFusionTrace, SearchHitTrace, SearchRecallTrace, TimingEntry,
+            GraphEvidence, GraphSearchDiagnostics, MatchedBy, RelatedGraphItem, SearchAppendix,
+            SearchFinalTrace, SearchFusionTrace, SearchHitTrace, SearchRecallTrace, TimingEntry,
         },
         stage_trace::StageTrace,
     },
@@ -31,6 +31,7 @@ use crate::{
 
 use super::{
     format_filter::{compile_format_filter, matches_file_name},
+    graph_search::appendix::AppendixMode,
     path_filter::{all, resolve_glob_filter},
     stage_trace::{StageTraceCollector, configured_paths},
 };
@@ -51,6 +52,7 @@ pub(crate) struct SearchPlan {
     pub prefer_symbol: bool,
     pub filter: QueryFilter,
     pub graph_search: GraphSearchOptions,
+    pub(super) appendix: Option<(AppendixMode, ContextSourcePreview)>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -82,6 +84,7 @@ pub(crate) struct SearchPlanResult {
     pub routes: Vec<ResolvedSearchRoute>,
     pub hits: Vec<SearchHit>,
     pub related: Vec<RelatedGraphItem>,
+    pub appendix: Option<SearchAppendix>,
     pub timings: Vec<TimingEntry>,
     pub stage_trace: Option<StageTrace>,
     pub graph_diagnostics: Option<GraphSearchDiagnostics>,
@@ -265,6 +268,19 @@ async fn search_with_stage_trace(
     }
 
     let load_started = Instant::now();
+    let effective_graph_search = resolve_graph_search_options(&plan.graph_search);
+    let pool_policy = super::ranking::PoolSelectionPolicy::from_env();
+    let anchor_request = (limit == 10
+        && pool_policy == super::ranking::PoolSelectionPolicy::Complement
+        && effective_graph_search.mode != GraphSearchMode::Off
+        && effective_graph_search.policy == GraphRankingPolicy::PatternTwoTrack
+        && std::env::var_os("ZG_GRAPH_ANCHOR_TAIL").is_some_and(|v| v == "1"))
+        .then(|| {
+            super::graph_search::anchor_tail::Request::new(
+                &routes,
+                fused.iter().map(|c| (&c.id, c.recall.as_slice())),
+            )
+        });
     // Load past the cutoff so any recalled code definition can fill a visible code position.
     let hits = load_candidates(fused, limit, plan.trace, storage)?;
     let load_duration = load_started.elapsed();
@@ -276,8 +292,7 @@ async fn search_with_stage_trace(
         .iter()
         .map(|_| 1.0 / (RRF_K + 1.0))
         .sum();
-    let effective_graph_search = resolve_graph_search_options(&plan.graph_search);
-    let (hits, related, graph_diagnostics) = super::ranking::rank_with_graph(
+    let ranked = super::ranking::rank_with_graph(
         hits,
         &routes,
         &plan.filter,
@@ -287,17 +302,22 @@ async fn search_with_stage_trace(
         maximum_rrf,
         limit,
         &effective_graph_search,
+        pool_policy,
+        anchor_request.as_ref(),
+        plan.graph_search.mode,
+        plan.appendix,
         observation.as_mut(),
     )?;
     let ranking_duration = ranking_started.elapsed();
-    let stage_trace = observation.map(|observation| observation.finish(&hits));
+    let stage_trace = observation.map(|observation| observation.finish(&ranked.hits));
 
     Ok(SearchPlanResult {
         routes,
-        hits,
-        related,
+        hits: ranked.hits,
+        related: ranked.related,
+        appendix: ranked.appendix,
         stage_trace,
-        graph_diagnostics,
+        graph_diagnostics: ranked.graph_diagnostics,
         timings: vec![
             timing("search_plan", plan_duration),
             timing("search_filter", filter_duration),
@@ -2630,6 +2650,7 @@ mod tests {
             prefer_symbol: false,
             filter: QueryFilter::default(),
             graph_search: GraphSearchOptions::default(),
+            appendix: None,
         }
     }
 

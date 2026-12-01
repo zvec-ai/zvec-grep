@@ -30,10 +30,10 @@ const P4_SIBLING_BONUS: f64 = 0.04;
 const GRAPH_LINKED_FILE_DECAY: f64 = 0.15;
 const MAX_RELIEF_FILE_COUNT: u32 = 3;
 const OUT_OF_POOL_GATE: f64 = 0.35;
-const OUT_OF_POOL_RELEVANCE_GATE: f64 = 0.15;
-const OUT_OF_POOL_RELEVANCE_WEIGHT: f64 = 0.45;
-const RELATED_GRAPH_GATE: f64 = 0.38;
-const RELATED_SAME_FILE_HIGH_GATE: f64 = 0.65;
+pub(super) const OUT_OF_POOL_RELEVANCE_GATE: f64 = 0.15;
+pub(super) const OUT_OF_POOL_RELEVANCE_WEIGHT: f64 = 0.45;
+pub(super) const RELATED_GRAPH_GATE: f64 = 0.38;
+pub(super) const RELATED_SAME_FILE_HIGH_GATE: f64 = 0.65;
 const MAX_RELATED_ITEMS: usize = 3;
 const MAX_RELATED_PER_FILE: usize = 2;
 const TAIL_REPLACEABLE_THRESHOLD: f64 = 0.42;
@@ -59,7 +59,7 @@ pub(super) fn path_score(path: &CandidatePath) -> f64 {
 }
 
 /// Aggregate per-target structural score `G(v)` and strongest explanatory path.
-fn aggregate_path_scores(
+pub(super) fn aggregate_path_scores(
     paths_by_target: &HashMap<EntityId, Vec<CandidatePath>>,
 ) -> (HashMap<EntityId, f64>, HashMap<EntityId, CandidatePath>) {
     let mut scores = HashMap::with_capacity(paths_by_target.len());
@@ -541,7 +541,14 @@ pub(super) fn select_two_track(
     }
     if let Some(pool) = complement_pool {
         let ranks = &code_ranks[..selected_hits.len()];
+        let tail = expansion.anchor_tail.take().map(|selection| {
+            let budget = super::super::ranking::pool_select::total_rendered_bytes(&selected_hits, ranks);
+            (selection, budget)
+        });
         selected_hits = pool.apply(selected_hits, query, ranks, policy, pool_policy);
+        if let Some((selection, budget)) = tail {
+            selection.apply(&mut selected_hits, query, budget);
+        }
         selected_files.clear();
         selected_ranges_by_file.clear();
         for hit in &selected_hits {
@@ -756,7 +763,7 @@ fn build_backfilled_hit(
     }
 }
 
-fn build_graph_evidence(
+pub(super) fn build_graph_evidence(
     path: &CandidatePath,
     graph_score: f64,
     backfilled: bool,

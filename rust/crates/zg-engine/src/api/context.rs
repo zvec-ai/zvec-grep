@@ -5,6 +5,7 @@ mod projection;
 pub use options::ContextOptions;
 pub use result::ContextResult;
 
+pub mod preview;
 pub mod stage_trace;
 
 /// Options accepted by [`crate::ZvecGrep::context`].
@@ -108,6 +109,22 @@ pub mod options {
         }
     }
 
+    /// How the caller presents primary source when deduplicating appendix evidence.
+    #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum ContextSourcePreview {
+        #[default]
+        Full,
+        Short,
+        Minimal,
+    }
+
+    impl ContextSourcePreview {
+        fn is_full(&self) -> bool {
+            *self == Self::Full
+        }
+    }
+
     #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
     #[serde(deny_unknown_fields)]
     #[allow(clippy::struct_excessive_bools)]
@@ -131,6 +148,8 @@ pub mod options {
         /// Optional code-graph expansion and fusion controls for indexed search.
         #[serde(default, skip_serializing_if = "GraphSearchOptions::is_default")]
         pub graph_search: GraphSearchOptions,
+        #[serde(default, skip_serializing_if = "ContextSourcePreview::is_full")]
+        pub source_preview: ContextSourcePreview,
         /// Temporary filter over indexed files; does not alter workspace selection.
         #[serde(default)]
         pub filter: QueryFilter,
@@ -178,7 +197,11 @@ pub mod options {
 
     impl ContextOptions {
         pub(crate) fn validate_file_selection(&self) -> crate::EngineResult<()> {
-            if self.graph_search.max_hops.is_some_and(|hops| hops == 0 || hops > 2) {
+            if self
+                .graph_search
+                .max_hops
+                .is_some_and(|hops| hops == 0 || hops > 2)
+            {
                 return Err(crate::EngineError::invalid_argument(
                     "graph_search.max_hops must be 1 or 2",
                 ));
@@ -232,6 +255,7 @@ pub mod options {
                 trace: false,
                 prefer_symbol: false,
                 graph_search: GraphSearchOptions::default(),
+                source_preview: ContextSourcePreview::default(),
                 filter: QueryFilter::default(),
                 globs: Vec::new(),
                 insensitive_globs: Vec::new(),
@@ -443,6 +467,30 @@ pub mod result {
         pub graph_evidence: GraphEvidence,
     }
 
+    /// Retrieval experiment output kept separate from the search's ranked items.
+    #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+    pub struct SearchAppendix {
+        pub mode: String,
+        pub loaded_pool_sha256: String,
+        pub seed_ids: Vec<String>,
+        pub expansion_truncated: bool,
+        pub candidates: Vec<AppendixCandidateTrace>,
+        /// Exact UTF-8 suffix delivered in compact CLI and MCP output.
+        pub text: String,
+    }
+
+    #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+    pub struct AppendixCandidateTrace {
+        pub entity_id: String,
+        pub path: Option<PathBuf>,
+        pub range: Option<ContentRange>,
+        pub in_pool: bool,
+        pub score: f64,
+        pub decision: String,
+        pub provenance: Vec<String>,
+        pub graph_evidence: Option<GraphEvidence>,
+    }
+
     /// Diagnostics summarizing graph-assisted expansion and two-track fusion for a search.
     #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
     pub struct GraphSearchDiagnostics {
@@ -568,6 +616,8 @@ pub mod result {
         /// High-confidence structurally related out-of-pool symbols surfaced outside Top-K.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pub related: Vec<RelatedGraphItem>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub appendix: Option<SearchAppendix>,
         pub group_results: Vec<ContextGroupResult>,
         /// Opt-in stage observations for the caller, separate from displayed results.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]

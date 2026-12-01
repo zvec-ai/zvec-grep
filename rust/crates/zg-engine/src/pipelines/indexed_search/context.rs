@@ -1,7 +1,7 @@
 use super::storage::SearchStorage;
 use crate::pipelines::freshness::file_freshness_status;
 
-use std::{collections::HashSet, path::Path};
+use std::{borrow::Cow, collections::HashSet, path::Path};
 
 use crate::{
     EngineError,
@@ -19,6 +19,7 @@ use crate::{
     domain::{Content, Range, Workspace},
 };
 
+use super::graph_search::appendix::AppendixMode;
 use super::pipeline::{
     SearchEmbeddingRuntime, SearchHit, SearchPlan, SearchPlanResult, search_workspace_index,
 };
@@ -155,6 +156,12 @@ pub(crate) async fn context_from_index(
     } else {
         request.groups.clone()
     };
+    // The response has one shared appendix. Independent groups keep their normal results.
+    let appendix = if groups.len() == 1 {
+        AppendixMode::from_env()?.map(|mode| (mode, options.source_preview))
+    } else {
+        None
+    };
     let limit = context_group_limit(options.limit, groups.len());
     let mut searches = Vec::with_capacity(groups.len());
     for group in &groups {
@@ -168,6 +175,7 @@ pub(crate) async fn context_from_index(
                     prefer_symbol: options.prefer_symbol,
                     filter: options.filter.clone(),
                     graph_search: options.graph_search.clone(),
+                    appendix,
                 },
                 storage,
                 embedding_models,
@@ -253,6 +261,9 @@ fn build_context_result(
         .flat_map(|search| search.timings.iter().cloned())
         .collect();
     let hits_returned = items.len();
+    let appendix = searches
+        .first_mut()
+        .and_then(|search| search.appendix.take());
     let stage_traces = searches
         .iter_mut()
         .zip(groups)
@@ -278,6 +289,7 @@ fn build_context_result(
         }),
         items,
         related,
+        appendix,
         stage_traces,
         group_results: groups
             .iter()
@@ -349,7 +361,7 @@ fn search_plan_to_context_items(
                 excerpt_range: target.excerpt_range,
                 content_range: target.content_range,
                 match_ranges: Vec::new(),
-                content: target.content,
+                content: target.content.into_owned(),
                 outline: crate::extraction::code_outline(
                     hit.file.relative_path().as_ref(),
                     hit.entity.content(),
@@ -544,14 +556,14 @@ fn context_item_dedupe_key(item: &ContextItem) -> String {
     )
 }
 
-struct ContextItemTarget {
-    content: String,
-    content_range: ContentRange,
+pub(super) struct ContextItemTarget<'a> {
+    pub(super) content: Cow<'a, str>,
+    pub(super) content_range: ContentRange,
     content_role: ContextContentRole,
-    excerpt_range: Option<ContentRange>,
+    pub(super) excerpt_range: Option<ContentRange>,
 }
 
-fn context_item_target(hit: &SearchHit) -> Result<ContextItemTarget, EngineError> {
+pub(super) fn context_item_target(hit: &SearchHit) -> Result<ContextItemTarget<'_>, EngineError> {
     let Some(evidence) = hit.evidence.first() else {
         return Ok(ContextItemTarget {
             content: content_to_text(hit.entity.content()),
@@ -592,7 +604,7 @@ fn context_item_target(hit: &SearchHit) -> Result<ContextItemTarget, EngineError
             // Fragments locate evidence; full previews retain the complete entity.
             let whole =
                 ContentRange::project_text(&hit.entity, 0..text.len()).map_err(invalid_fragment)?;
-            (text.clone(), whole, Some(excerpt))
+            (Cow::Borrowed(text.as_str()), whole, Some(excerpt))
         }
         _ => {
             return Err(invalid_fragment(EngineError::invalid_argument(
@@ -612,14 +624,14 @@ fn rank_as_f64(rank: usize) -> f64 {
     f64::from(u32::try_from(rank).unwrap_or(u32::MAX))
 }
 
-fn content_to_text(content: &Content) -> String {
+fn content_to_text(content: &Content) -> Cow<'_, str> {
     match content {
-        Content::Text(text) | Content::Code(text) => text.clone(),
-        Content::Image(image) => format!(
+        Content::Text(text) | Content::Code(text) => Cow::Borrowed(text),
+        Content::Image(image) => Cow::Owned(format!(
             "[image:{} bytes={}]",
             image.format().as_str(),
             image.data().len()
-        ),
+        )),
     }
 }
 
@@ -820,6 +832,7 @@ mod tests {
             routes: Vec::new(),
             hits: vec![hit.clone()],
             related: Vec::new(),
+            appendix: None,
             timings: Vec::new(),
             stage_trace: None,
             graph_diagnostics: None,
@@ -997,6 +1010,7 @@ mod tests {
             stage_trace: None,
             graph_diagnostics: None,
             related: Vec::new(),
+            appendix: None,
             hits: vec![SearchHit {
                 entity: Entity::new(id, source.id(), source_range, content, None, vec![fragment])
                     .expect("entity"),

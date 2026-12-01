@@ -2,8 +2,12 @@
 
 use std::io::{self, Write};
 
-use zg_engine::api::context::result::{
-    ContentRange, ContextItem, ContextItemStatus, EntityMetadata, GraphEvidence, RelatedGraphItem,
+use zg_engine::api::context::{
+    preview::{compact_window, source_line_offset},
+    result::{
+        ContentRange, ContextItem, ContextItemStatus, EntityMetadata, GraphEvidence,
+        RelatedGraphItem,
+    },
 };
 use zg_engine::api::relationships::{Direction, GraphEdgeKind};
 
@@ -119,31 +123,28 @@ pub(super) fn write_item_preview(
         writeln!(writer, "{} {via}", theme.metadata_label("via:"))?;
     }
     let short = options.preview == PreviewMode::Short;
-    let max_lines = if short { 10 } else { usize::MAX };
     let first = item.content_range.start_line();
     let lines: Vec<_> = item.content.lines().collect();
-    let anchor = crate::preview::pdf_excerpt_position(item)
-        .map_or_else(
+    let window = if short {
+        let anchor = crate::preview::pdf_excerpt_position(item).map_or_else(
             || {
                 let focus_line = item
                     .graph_evidence
                     .as_ref()
                     .and_then(|ev| ev.source_focus.as_ref())
                     .map(|focus| focus.line);
-                focus_line
-                    .or_else(|| {
+                source_line_offset(
+                    &item.content_range,
+                    focus_line.or_else(|| {
                         item.excerpt_range
                             .as_ref()
                             .unwrap_or(&item.range)
                             .start_line()
-                    })
-                    .zip(first)
-                    .map_or(0, |(matched, first)| matched.saturating_sub(first))
+                    }),
+                )
             },
             |(line, _)| line,
-        )
-        .min(lines.len().saturating_sub(1));
-    let from = if short {
+        );
         let matched_lines = crate::preview::pdf_excerpt_lines(item)
             .map(|range| range.len())
             .or_else(|| {
@@ -152,17 +153,16 @@ pub(super) fn write_item_preview(
                     .and_then(ContentRange::line_count)
             })
             .unwrap_or(1);
-        // Surrounding context must not displace fragment lines within the limit.
-        let before = 3.min(max_lines.saturating_sub(matched_lines));
-        anchor.saturating_sub(before)
+        compact_window(lines.len(), anchor, matched_lines)
     } else {
-        0
+        0..lines.len()
     };
-    for (offset, line) in lines.iter().enumerate().skip(from).take(max_lines) {
+    for offset in window.clone() {
+        let line = lines[offset];
         let line = if short {
             short_source_line(item, offset, line)
         } else {
-            (*line).to_owned()
+            line.to_owned()
         };
         let line = highlighter.highlight(&line);
         if let Some(first) = first {
@@ -171,7 +171,7 @@ pub(super) fn write_item_preview(
             writeln!(writer, "  {line}")?;
         }
     }
-    if short && lines.len() > from + max_lines {
+    if lines.len() > window.end {
         writeln!(writer, "  …")?;
     }
     Ok(())

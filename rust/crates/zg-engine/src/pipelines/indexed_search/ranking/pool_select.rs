@@ -26,7 +26,7 @@ pub(in crate::pipelines::indexed_search) enum PoolSelectionPolicy {
 }
 
 impl PoolSelectionPolicy {
-    pub(super) fn from_env() -> Self {
+    pub(in crate::pipelines::indexed_search) fn from_env() -> Self {
         let Ok(raw) = std::env::var("ZG_SELECTION_POLICY") else {
             return Self::Baseline;
         };
@@ -60,7 +60,7 @@ pub(in crate::pipelines::indexed_search) struct SelectionPool {
 
 /// Apply opt-in fixed-pool selection policy (B or C) on top of the exact baseline A selection.
 pub(super) fn select_with_pool_policy(
-    scored: Vec<Scored>,
+    scored: &[Scored],
     query: &QueryFeatures,
     code_ranks: &[usize],
     policy: Policy,
@@ -79,7 +79,7 @@ pub(super) fn select_with_pool_policy(
             scored[b].static_score,
         )
     });
-    let pool = SelectionPool::from_order(&scored, &order);
+    let pool = SelectionPool::from_order(scored, &order);
     let baseline = super::select(scored, query, code_ranks, policy);
     pool.apply(baseline, query, code_ranks, policy, pool_policy)
 }
@@ -197,7 +197,9 @@ fn apply_dedup_backfill(
         return selected;
     }
 
-    let single_file = selected.iter().all(|h| h.file.id() == selected[0].file.id());
+    let single_file = selected
+        .iter()
+        .all(|h| h.file.id() == selected[0].file.id());
     let mut current_bytes = total_rendered_bytes(&selected, code_ranks);
 
     for slot_idx in redundant_indices {
@@ -236,7 +238,10 @@ fn apply_dedup_backfill(
             let count = if single_file {
                 0
             } else {
-                kept_file_counts.get(&cand.hit.file.id()).copied().unwrap_or(0)
+                kept_file_counts
+                    .get(&cand.hit.file.id())
+                    .copied()
+                    .unwrap_or(0)
             };
             let eff = cand.static_score / (1.0 + FILE_DECAY * f64::from(count));
             if best_cand.is_none_or(|(prev, prev_eff)| {
@@ -286,13 +291,13 @@ fn apply_complementary_swaps(
 
     let mut swaps_used = 0usize;
     let mut current_bytes = total_rendered_bytes(selected, code_ranks);
-    let single_file = selected.iter().all(|h| h.file.id() == selected[0].file.id());
+    let single_file = selected
+        .iter()
+        .all(|h| h.file.id() == selected[0].file.id());
 
     while swaps_used < MAX_COMPLEMENT_SWAPS {
-        let selected_ids: HashSet<EntityId> = selected
-            .iter()
-            .map(|h| h.entity.id().clone())
-            .collect();
+        let selected_ids: HashSet<EntityId> =
+            selected.iter().map(|h| h.entity.id().clone()).collect();
         let selected_ranges = collect_ranges(selected, &[]);
 
         // Precompute per-slot token coverage so net post-swap coverage is exact and fast.
@@ -300,10 +305,8 @@ fn apply_complementary_swaps(
             .iter()
             .map(|h| matched_query_tokens(h, query))
             .collect();
-        let before_global: HashSet<String> = slot_tokens
-            .iter()
-            .flat_map(|s| s.iter().cloned())
-            .collect();
+        let before_global: HashSet<String> =
+            slot_tokens.iter().flat_map(|s| s.iter().cloned()).collect();
         let mut per_file_covered = HashMap::<FileId, HashSet<String>>::new();
         for (hit, toks) in selected.iter().zip(&slot_tokens) {
             per_file_covered
@@ -408,7 +411,10 @@ fn apply_complementary_swaps(
                 let count = if single_file {
                     0
                 } else {
-                    kept_file_counts.get(&cand.hit.file.id()).copied().unwrap_or(0)
+                    kept_file_counts
+                        .get(&cand.hit.file.id())
+                        .copied()
+                        .unwrap_or(0)
                 };
                 let eff = cand.static_score / (1.0 + FILE_DECAY * f64::from(count));
                 selected[slot_idx] = materialize_candidate(
@@ -444,8 +450,9 @@ fn apply_complementary_swaps(
                         let freed = rendered_item_bytes(&selected[idx1], r1)
                             + rendered_item_bytes(&selected[idx2], r2);
                         let cand_bytes = rendered_item_bytes(&cand.hit, r2);
-                        let base_after_cand =
-                            current_bytes.saturating_sub(freed).saturating_add(cand_bytes);
+                        let base_after_cand = current_bytes
+                            .saturating_sub(freed)
+                            .saturating_add(cand_bytes);
                         if base_after_cand > byte_budget {
                             continue;
                         }
@@ -569,7 +576,7 @@ fn is_protected_slot(hit: &SearchHit, meta_by_id: &HashMap<EntityId, ScoredMeta>
 
 /// Exact compact rendered byte length matching `zg-cli/src/render/compact.rs` (header + metadata +
 /// numbered source lines). Guarantees post-swap output never exceeds baseline rendered bytes.
-fn rendered_item_bytes(hit: &SearchHit, rank: usize) -> usize {
+pub(in crate::pipelines::indexed_search) fn rendered_item_bytes(hit: &SearchHit, rank: usize) -> usize {
     let path_len = hit.file.relative_path().as_os_str().len();
     let range = ContentRange::from_entity(&hit.entity);
     let range_suffix_len = match (&range, range.start_line(), range.last_line()) {
@@ -612,7 +619,7 @@ fn rendered_item_bytes(hit: &SearchHit, rank: usize) -> usize {
     total
 }
 
-fn total_rendered_bytes(hits: &[SearchHit], code_ranks: &[usize]) -> usize {
+pub(in crate::pipelines::indexed_search) fn total_rendered_bytes(hits: &[SearchHit], code_ranks: &[usize]) -> usize {
     hits.iter()
         .zip(code_ranks)
         .map(|(h, &r)| rendered_item_bytes(h, r))
@@ -691,7 +698,7 @@ fn symbol_or_scope_matches_query(hit: &SearchHit, query: &QueryFeatures) -> bool
             .is_some_and(|s| query.has_informative_token_match(s))
 }
 
-fn matched_query_tokens(hit: &SearchHit, query: &QueryFeatures) -> HashSet<String> {
+pub(in crate::pipelines::indexed_search) fn matched_query_tokens(hit: &SearchHit, query: &QueryFeatures) -> HashSet<String> {
     let mut text = hit.file.relative_path().to_string_lossy().to_lowercase();
     if let Some(EntityMetadata::Code(code)) = hit.entity.metadata() {
         if let Some(n) = code.symbol_name.as_deref() {
@@ -817,9 +824,8 @@ mod tests {
         )
         .expect("file");
         let eid = EntityId::from_string(id.to_owned());
-        let range = Range::Byte(
-            crate::domain::ByteRange::new(start_byte, end_byte).expect("byte range"),
-        );
+        let range =
+            Range::Byte(crate::domain::ByteRange::new(start_byte, end_byte).expect("byte range"));
         let entity = Entity::new(
             eid.clone(),
             fid,
@@ -976,7 +982,7 @@ mod tests {
         ];
 
         let out = select_with_pool_policy(
-            scored,
+            &scored,
             &query,
             &[1, 2],
             Policy::CURRENT,
@@ -1037,7 +1043,7 @@ mod tests {
         ];
 
         let out = select_with_pool_policy(
-            scored,
+            &scored,
             &query,
             &[1, 2],
             Policy::CURRENT,
@@ -1097,7 +1103,7 @@ mod tests {
         ];
 
         let out = select_with_pool_policy(
-            scored,
+            &scored,
             &query,
             &[1, 2],
             Policy::CURRENT,
@@ -1172,7 +1178,7 @@ mod tests {
         ];
 
         let out = select_with_pool_policy(
-            scored,
+            &scored,
             &query,
             &[1, 2, 3],
             Policy::CURRENT,
@@ -1180,8 +1186,14 @@ mod tests {
         );
         // Should replace #2 (filler) instead of #3 (unique provider of "beta")!
         let ids: Vec<&str> = out.iter().map(|h| h.entity.id().as_str()).collect();
-        assert!(ids.contains(&"e3_unique_beta"), "must not drop unique token provider: {ids:?}");
-        assert!(ids.contains(&"e4_gamma_only"), "should swap into non-unique filler slot #2: {ids:?}");
+        assert!(
+            ids.contains(&"e3_unique_beta"),
+            "must not drop unique token provider: {ids:?}"
+        );
+        assert!(
+            ids.contains(&"e4_gamma_only"),
+            "should swap into non-unique filler slot #2: {ids:?}"
+        );
     }
 
     #[test]
@@ -1286,7 +1298,7 @@ mod tests {
         ];
 
         let baseline = select_with_pool_policy(
-            scored.clone(),
+            &scored,
             &query,
             &[1, 2, 3, 4],
             Policy::CURRENT,
@@ -1295,7 +1307,7 @@ mod tests {
         let baseline_bytes = total_rendered_bytes(&baseline, &[1, 2, 3, 4]);
 
         let out = select_with_pool_policy(
-            scored,
+            &scored,
             &query,
             &[1, 2, 3, 4],
             Policy::CURRENT,

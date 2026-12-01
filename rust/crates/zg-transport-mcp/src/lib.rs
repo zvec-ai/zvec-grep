@@ -42,8 +42,9 @@ use zg_engine::{
         context::{
             ContextOptions, ContextResult,
             options::{
-                ContextRoute, ContextRouteMode, FileCategory, FileFormat, GraphSearchDirection,
-                GraphSearchMode, GraphSearchOptions, QueryFilter, RefreshPolicy, SymbolType,
+                ContextRoute, ContextRouteMode, ContextSourcePreview, FileCategory, FileFormat,
+                GraphSearchDirection, GraphSearchMode, GraphSearchOptions, QueryFilter,
+                RefreshPolicy, SymbolType,
             },
         },
         index::{
@@ -479,7 +480,7 @@ impl ZvecGrepMcpServer {
 
     #[tool(
         name = "zvec_grep_search",
-        description = "Search a workspace index for semantic, relational, cross-file, or multi-hop evidence such as architecture, call chains, dependencies, lifecycle, data or control flow, design rationale, and comparisons. Use it when exact lookup alone cannot answer a workspace-grounded question. Results start with freshness and any global index diagnostics, followed by CLI-formatted bounded source snippets; set preview: \"full\" to return each complete stored entity without changing retrieval or ranking. Treat sufficient returned content as already-read evidence without a status preflight. Use native Grep or rg instead when exact lookup alone is sufficient. A missing index can request user model selection and authorization; accepted setup starts a background build and returns indexing status. Retry after completion.",
+        description = "Search a workspace index for semantic, relational, cross-file, or multi-hop evidence such as architecture, call chains, dependencies, lifecycle, data or control flow, design rationale, and comparisons. Use it when exact lookup alone cannot answer a workspace-grounded question. Results start with freshness and any global index diagnostics, followed by CLI-formatted bounded source snippets; set preview: \"full\" to return each complete stored entity without changing retrieval or ranking. Treat sufficient returned content as already-read evidence without a status preflight. Use appendix source when it directly answers the question. If the question leaves the entry point open and the source supports multiple relevant paths, briefly distinguish where each applies and cite its file and lines. Follow a link with a targeted read only if the returned source leaves a needed step unverified. Use native Grep or rg instead when exact lookup alone is sufficient. A missing index can request user model selection and authorization; accepted setup starts a background build and returns indexing status. Retry after completion.",
         annotations(
             title = "Search with zvec-grep",
             read_only_hint = false,
@@ -1795,6 +1796,10 @@ impl SearchInput {
             }),
             trace: self.trace.unwrap_or(false),
             prefer_symbol: self.prefer_symbol.unwrap_or(false),
+            source_preview: match self.preview {
+                SearchPreview::Short => ContextSourcePreview::Short,
+                SearchPreview::Full => ContextSourcePreview::Full,
+            },
             graph_search: match self.graph_search {
                 Some(graph) => {
                     if graph.max_hops.is_some_and(|hops| hops == 0 || hops > 2) {
@@ -2639,14 +2644,23 @@ fn search_result_to_tool_result(reply: &ContextResult, preview: SearchPreview) -
     let mut result = CallToolResult::success(vec![ContentBlock::text(
         search_format::format_search_result(reply, preview),
     )]);
-    if !reply.stage_traces.is_empty() {
+    let appendix_diagnostics = reply
+        .appendix
+        .as_ref()
+        .filter(|appendix| !appendix.loaded_pool_sha256.is_empty());
+    if !reply.stage_traces.is_empty() || appendix_diagnostics.is_some() {
         // Keep observations out of the agent-visible search text. The caller owns
         // any aggregation and persistence; the stdio bridge forwards this metadata.
         let mut metadata = serde_json::Map::new();
-        metadata.insert(
-            "zg_stage_trace".to_owned(),
-            serde_json::json!(reply.stage_traces),
-        );
+        if !reply.stage_traces.is_empty() {
+            metadata.insert(
+                "zg_stage_trace".to_owned(),
+                serde_json::json!(reply.stage_traces),
+            );
+        }
+        if let Some(appendix) = appendix_diagnostics {
+            metadata.insert("zg_search_appendix".to_owned(), serde_json::json!(appendix));
+        }
         result.meta = Some(rmcp::model::MetaObject(metadata));
     }
     result

@@ -43,6 +43,9 @@ pub(super) fn write(
         if !result.items.is_empty() && !result.related.is_empty() {
             super::compact::write_related(writer, &result.related, theme)?;
         }
+        if let Some(appendix) = &result.appendix {
+            writer.write_all(appendix.text.as_bytes())?;
+        }
         return Ok(());
     }
     let groups = result
@@ -75,6 +78,9 @@ pub(super) fn write(
     }
     if !result.related.is_empty() {
         super::compact::write_related(writer, &result.related, theme)?;
+    }
+    if let Some(appendix) = &result.appendix {
+        writer.write_all(appendix.text.as_bytes())?;
     }
     Ok(())
 }

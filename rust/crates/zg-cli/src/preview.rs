@@ -2,7 +2,10 @@
 
 use std::ops::Range;
 
-use zg_engine::api::context::result::{ContentRange, ContextItem};
+use zg_engine::api::context::{
+    preview::{short_line_range, text_excerpt_prefix},
+    result::{ContentRange, ContextItem},
+};
 
 /// Source lines and the selected window, before numbering, markers or highlighting.
 pub struct SourcePreview<'a> {
@@ -118,7 +121,16 @@ pub fn split_lines(content: &str) -> impl Iterator<Item = &str> {
 /// Keep the fragment's 160-character budget independently of restored line
 /// prefixes. Add at most 32 prefix characters and mark any omitted context.
 pub(crate) fn short_source_line(item: &ContextItem, offset: usize, line: &str) -> String {
-    bounded_source_line(item, offset, line, truncate_chars)
+    let range = short_line_range(line, excerpt_prefix(item, offset));
+    let mut text = String::new();
+    if range.start > 0 {
+        text.push_str("...");
+    }
+    text.push_str(&line[range.clone()]);
+    if range.end < line.len() {
+        text.push_str("...");
+    }
+    text
 }
 
 /// The single-line summary keeps its existing UTF-16 budget while using the
@@ -139,26 +151,7 @@ fn bounded_source_line(
     if ordinary == line {
         return ordinary;
     }
-    let prefix_bytes = match (&item.excerpt_range, &item.content_range) {
-        (
-            Some(ContentRange::Text {
-                start_line,
-                start_byte_column,
-                ..
-            }),
-            ContentRange::Text {
-                start_line: first,
-                start_byte_column: first_column,
-                ..
-            },
-        ) if first.checked_add(offset) == Some(*start_line) => {
-            start_byte_column.saturating_sub(if offset == 0 { *first_column } else { 0 })
-        }
-        (Some(ContentRange::Pdf { .. }), ContentRange::Pdf { .. }) => pdf_excerpt_position(item)
-            .filter(|(line, _)| *line == offset)
-            .map_or(0, |(_, column)| column),
-        _ => 0,
-    };
+    let prefix_bytes = excerpt_prefix(item, offset);
     // Invalid or mismatched coordinates retain the normal line-prefix preview.
     let prefix = line.get(..prefix_bytes).unwrap_or_default();
     if prefix.is_empty() {
@@ -179,13 +172,13 @@ fn bounded_source_line(
     text
 }
 
-fn truncate_chars(line: &str, max: usize) -> String {
-    let mut chars = line.chars();
-    let mut text: String = chars.by_ref().take(max).collect();
-    if chars.next().is_some() {
-        text.push_str("...");
+fn excerpt_prefix(item: &ContextItem, offset: usize) -> usize {
+    if matches!(item.content_range, ContentRange::Pdf { .. }) {
+        return pdf_excerpt_position(item)
+            .filter(|(line, _)| *line == offset)
+            .map_or(0, |(_, column)| column);
     }
-    text
+    text_excerpt_prefix(&item.content_range, item.excerpt_range.as_ref(), offset)
 }
 
 /// Applies the Node.js UTF-16 length limit without splitting a Unicode scalar.

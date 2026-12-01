@@ -517,8 +517,10 @@ async fn public_tool_preview_matches_cli_without_changing_retrieval() {
                 let requests = backend.requests.lock().expect("requests");
                 assert_eq!(requests.len(), 3);
                 assert_eq!(requests[0], requests[1]);
-                assert_eq!(requests[0], requests[2]);
-                assert!(requests[0].get("preview").is_none());
+                let mut short_request = requests[0].as_object().expect("short request").clone();
+                assert_eq!(short_request.remove("source_preview"), Some("short".into()));
+                assert_eq!(&short_request, requests[2].as_object().expect("full request"));
+                assert!(!short_request.contains_key("preview"));
                 assert_eq!(*backend.result.lock().expect("result"), original);
             }
             let before = backend.requests.lock().expect("requests").len();

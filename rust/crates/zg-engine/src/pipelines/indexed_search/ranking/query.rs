@@ -1,6 +1,6 @@
 //! Query-local structural signals; source text references are not name matches.
 use super::Policy;
-use crate::domain::{CodeMetadata, SymbolType};
+use crate::domain::{CodeMetadata, Entity, FileRecord, SymbolType};
 
 #[derive(Default)]
 // These independent features may all apply at once.
@@ -132,10 +132,15 @@ impl QueryFeatures {
         self.implementations
     }
 
-    pub(in crate::pipelines::indexed_search) fn has_informative_token_match(&self, name: &str) -> bool {
-        if self.explicit_names.iter().any(|explicit| {
-            explicit == name || explicit.eq_ignore_ascii_case(name)
-        }) {
+    pub(in crate::pipelines::indexed_search) fn has_informative_token_match(
+        &self,
+        name: &str,
+    ) -> bool {
+        if self
+            .explicit_names
+            .iter()
+            .any(|explicit| explicit == name || explicit.eq_ignore_ascii_case(name))
+        {
             return true;
         }
         tokens(name).into_iter().any(|token| {
@@ -152,8 +157,16 @@ impl QueryFeatures {
         &self,
         stored: &crate::storage::types::StoredEntity,
     ) -> f64 {
+        self.entity_relevance(&stored.entity, &stored.file)
+    }
+
+    pub(in crate::pipelines::indexed_search) fn entity_relevance(
+        &self,
+        entity: &Entity,
+        file: &FileRecord,
+    ) -> f64 {
         let mut sym_tokens = Vec::new();
-        if let Some(crate::domain::EntityMetadata::Code(code)) = stored.entity.metadata() {
+        if let Some(crate::domain::EntityMetadata::Code(code)) = entity.metadata() {
             if let Some(name) = code.symbol_name.as_deref() {
                 sym_tokens.extend(tokens(name).into_iter().filter(|t| informative(t)));
             }
@@ -161,7 +174,7 @@ impl QueryFeatures {
                 sym_tokens.extend(tokens(scope).into_iter().filter(|t| informative(t)));
             }
         }
-        let body_text = match stored.entity.content() {
+        let body_text = match entity.content() {
             crate::domain::Content::Code(s) | crate::domain::Content::Text(s) => {
                 let cap = s.floor_char_boundary(s.len().min(4096));
                 s[..cap].to_lowercase()
@@ -185,7 +198,7 @@ impl QueryFeatures {
             .count();
         let sym_score = (count_as_f64(sym_matched) / denom).min(1.0);
 
-        let path_score = self.path_affinity(&stored.file.relative_path().to_string_lossy());
+        let path_score = self.path_affinity(&file.relative_path().to_string_lossy());
 
         let body_matched = self
             .query_tokens
@@ -457,7 +470,7 @@ fn informative(s: &str) -> bool {
         )
 }
 
-fn tokens(s: &str) -> Vec<String> {
+pub(in crate::pipelines::indexed_search) fn tokens(s: &str) -> Vec<String> {
     let chars = s.chars().collect::<Vec<_>>();
     let mut result = Vec::new();
     let mut word = String::new();

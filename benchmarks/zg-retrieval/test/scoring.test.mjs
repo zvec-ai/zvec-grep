@@ -203,6 +203,31 @@ test("compact framing rejects malformed ranks, source coordinates and diagnostic
     );
 });
 
+test("additional source evidence has its own ranges and never consumes a native rank", () => {
+  const main = "#1 pkg/main.py:20-20\n  20: def wanted():\n";
+  const section = "\nadditional evidence:\n  pkg/helper.py:41-42 Helper\n";
+  const source =
+    "    via: Main -> Helper (pkg/main.py:21)\n    41: def helper():\n    42:     return '字'\n";
+  const parsed = parseVisibleResponse(compactResponse(main + section + source));
+  assert.deepEqual(
+    parsed.items,
+    parseVisibleResponse(compactResponse(main)).items,
+  );
+  assert.deepEqual(parsed.appendix[0].source_lines, [
+    { line: 41, text: "def helper():" },
+    { line: 42, text: "    return '字'" },
+  ]);
+  assert.deepEqual(parsed.appendix[0].via, ["Main -> Helper (pkg/main.py:21)"]);
+  for (const body of [
+    source.replace("    42:", "    43:"),
+    source + "字".repeat(700),
+  ])
+    assert.throws(
+      () => parseVisibleResponse(compactResponse(main + section + body)),
+      VisibleFormatError,
+    );
+});
+
 for (const [mode, routes] of [
   ["hybrid", ["fts", "vector", "fts+vector"]],
   ["fts", ["fts", "fts"]],
