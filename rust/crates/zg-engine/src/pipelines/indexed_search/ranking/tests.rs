@@ -300,16 +300,17 @@ fn two_route_support_discounts_only_disjoint_same_file_selections() {
     let file = hits[0].file.id();
     hits[2].matched_by = MatchedBy::FtsAndVector;
     let (_, mut scored) = score_code(hits, &[], &QueryFilter::default(), 1.0, Policy::CURRENT);
-    scored[0].record_selection(file, first);
+    scored[0].record_selection(file, first, "unpack");
     assert_eq!(scored[0].file_factor(1), 1.0 / 1.5);
     let method = &mut scored[2];
-    method.record_selection(FileId::new(2), first);
+    method.record_selection(FileId::new(2), first, "unpack");
+    method.record_selection(file, first, "save");
     assert_eq!(method.disjoint_selections, 0);
-    method.record_selection(file, owner);
+    method.record_selection(file, owner, "Codec");
     assert_eq!(method.file_factor(1), 1.0 / 1.5);
-    method.record_selection(file, first);
+    method.record_selection(file, first, "unpack");
     assert_eq!(method.file_factor(2), 1.0 / 1.75);
-    method.record_selection(file, (owner.1, owner.1 + 1));
+    method.record_selection(file, (owner.1, owner.1 + 1), "open");
     assert_eq!(method.disjoint_selections, 2);
     assert_eq!(
         method.file_factor(3),
@@ -331,7 +332,7 @@ fn two_route_support_discounts_only_disjoint_same_file_selections() {
             1.0,
             Policy::CURRENT,
         );
-        pool[0].record_selection(file, first);
+        pool[0].record_selection(file, first, "unpack");
         assert_eq!(
             pool[0].file_factor(1),
             1.0 / (1.0 + FILE_DECAY * (1.0 - 0.5 * expected))

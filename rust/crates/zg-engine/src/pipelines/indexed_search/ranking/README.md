@@ -63,7 +63,9 @@ reference in a recalled member's source disables the bonus for its owner.
 The members remain eligible for their own result slots.
 For multi-term searches, a candidate recalled by FTS and vector counts
 previous same-file selections with disjoint source ranges as `n/(1+n)`
-in total. Overlapping or unknown ranges count fully toward file decay.
+in total. Each distinct selected symbol name can contribute once, and only
+to candidates with a different name. Repeated overloads, anonymous spans
+and overlapping or unknown ranges pay the ordinary file penalty.
 A single requested route scales this discount by its squared normalized
 fusion score. A one-sided Hybrid hit receives the full file penalty.
 For multi-term queries, normalized fusion strength squared interpolates the

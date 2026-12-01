@@ -4,7 +4,10 @@ mod paths;
 mod query;
 mod support;
 
-use std::{cmp::Ordering, collections::HashMap};
+use std::{
+    cmp::Ordering,
+    collections::{HashMap, HashSet},
+};
 
 use super::{
     pipeline::{ResolvedSearchRoute, SearchHit},
@@ -240,9 +243,19 @@ fn compare(a: &Scored, b: &Scored, a_score: f64, b_score: f64) -> Ordering {
 }
 
 impl Scored {
-    fn record_selection(&mut self, file: FileId, span: (u64, u64)) {
+    fn symbol_name(&self) -> Option<&str> {
+        match self.hit.entity.metadata()? {
+            EntityMetadata::Code(code) => code.symbol_name.as_deref(),
+            _ => None,
+        }
+    }
+
+    fn record_selection(&mut self, file: FileId, span: (u64, u64), name: &str) {
         if self.hit.file.id() == file
             && self.independence_weight > 0.0
+            && self
+                .symbol_name()
+                .is_some_and(|candidate| candidate != name)
             && let Some((start, end)) = self.hit.entity.source_range().byte_offsets()
             && start < end
             && (span.1 <= start || end <= span.0)
@@ -271,6 +284,7 @@ fn select(
         .iter()
         .all(|s| s.hit.file.id() == scored[0].hit.file.id());
     let mut selected_per_file = HashMap::<FileId, u32>::new();
+    let mut selected_names = HashSet::new();
     let corroborated = query.multi_term && policy.support_weight > 0.0;
     let mut output = Vec::with_capacity(code_ranks.len());
     for &rank in code_ranks {
@@ -321,9 +335,11 @@ fn select(
             && !single_file
             && let Some(span) = item.hit.entity.source_range().byte_offsets()
             && span.0 < span.1
+            && let Some(name) = item.symbol_name()
+            && selected_names.insert((file_id, name.to_owned()))
         {
             for remaining in &mut scored {
-                remaining.record_selection(file_id, span);
+                remaining.record_selection(file_id, span, name);
             }
         }
         *count = count.saturating_add(1);
