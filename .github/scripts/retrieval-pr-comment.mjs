@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { lstat, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
   QA_DIAGNOSTICS,
   markdownVersionComparison,
+  validateQ09Scores,
 } from "../../benchmarks/zg-retrieval/expansion/compare.mjs";
 import { QUALITY_METRICS } from "../../benchmarks/zg-retrieval/reports/ci.mjs";
 import { QA_SCORING } from "../../benchmarks/zg-retrieval/core/suite.mjs";
@@ -21,19 +23,23 @@ import {
 // Read only the trusted checkout's frozen corpus definitions, never artifact paths.
 const trustedJson = (path) =>
   JSON.parse(readFileSync(new URL(path, import.meta.url), "utf8"));
+const pilotLocks = Object.fromEntries(
+  Object.entries(PILOT_SUITES).map(([name, { lockFile }]) => [
+    name,
+    trustedJson(`../../benchmarks/zg-retrieval/expansion/data/${lockFile}`),
+  ]),
+);
+const aacrSemanticTasks = pilotLocks.aacr.tasks.filter(
+  (task) => task.evaluation_role !== "lookup_control",
+).length;
 const expectedCorpusIds = {
   sweqa: trustedJson("../../benchmarks/zg-retrieval/data/source.lock.json")
     .repositories.map(({ repository, commit }) => `${repository}@${commit}`)
     .sort(),
   ...Object.fromEntries(
-    PILOT_NAMES.map((name) => [
+    Object.entries(pilotLocks).map(([name, lock]) => [
       name,
-      pilotCorpusIds({
-        name,
-        lock: trustedJson(
-          `../../benchmarks/zg-retrieval/expansion/data/${PILOT_SUITES[name].lockFile}`,
-        ),
-      }).sort(),
+      pilotCorpusIds({ name, lock }).sort(),
     ]),
   ),
 };
@@ -46,6 +52,7 @@ const sameRepo = (left, right) =>
   typeof right === "string" &&
   left.toLowerCase() === right.toLowerCase();
 const positiveInteger = (value) => Number.isSafeInteger(value) && value > 0;
+const legacyPilots = ["beir", "duretrieval", "quarry"];
 
 function validateRequest(request, run, repository) {
   assert.equal(request.schema_version, 1, "Unsupported PR context schema");
@@ -154,8 +161,32 @@ function validateDiagnostic(
   return { eligible_tasks: eligible, [level]: scores };
 }
 
-export function validateComparison(report, request) {
-  assert.equal(report.schema_version, 1, "Unsupported comparison schema");
+export function validateComparison(
+  report,
+  request,
+  { harnessCommit, includesAacr = true } = {},
+) {
+  assert.ok(
+    [1, 2].includes(report.schema_version),
+    "Unsupported comparison schema",
+  );
+  const hasControl = report.schema_version === 2;
+  if (hasControl) {
+    assert.ok(includesAacr, "Comparison schema 2 requires AACR");
+    assert.deepEqual(
+      report.aacr_scope,
+      {
+        run_queries: pilotLocks.aacr.tasks.length,
+        semantic_queries: aacrSemanticTasks,
+      },
+      "Invalid AACR query counts",
+    );
+  } else {
+    assert.ok(
+      !Object.hasOwn(report, "aacr_scope"),
+      "aacr_scope requires comparison schema 2",
+    );
+  }
   if (report.preview !== undefined)
     assert.equal(report.preview, "full", "Unsupported comparison preview");
   assert.equal(
@@ -169,6 +200,12 @@ export function validateComparison(report, request) {
     /^[a-f0-9]{40}$/,
     "Missing harness identity",
   );
+  if (harnessCommit !== undefined)
+    assert.equal(
+      report.harness_commit,
+      harnessCommit,
+      "Wrong benchmark harness",
+    );
   assert.deepEqual(report.errors, [], "Comparison contains errors");
   for (const side of ["baseline", "candidate"]) {
     assert.ok(
@@ -181,9 +218,10 @@ export function validateComparison(report, request) {
       "Wrong report commit",
     );
   }
+  const pilots = includesAacr ? PILOT_NAMES : legacyPilots;
+  const suites = ["sweqa", ...pilots];
   assert.ok(
-    Array.isArray(report.rows) &&
-      report.rows.length === (PILOT_NAMES.length + 1) * 3,
+    Array.isArray(report.rows) && report.rows.length === suites.length * 3,
     "Incomplete suite/mode coverage",
   );
   const hasQa =
@@ -199,7 +237,12 @@ export function validateComparison(report, request) {
       QA_SCORING,
       "Unsupported QA scoring rules; rescore both versions",
     );
-  const pilotQaGold = {};
+  const goldIdentities = report.pilot_qa_gold ?? {};
+  if (includesAacr)
+    assert.ok(
+      Object.hasOwn(goldIdentities, "aacr"),
+      "Missing AACR Gold identity",
+    );
   if (
     report.pilot_qa_gold !== undefined ||
     report.pilot_qa_scoring !== undefined
@@ -209,24 +252,24 @@ export function validateComparison(report, request) {
       PILOT_QA_SCORING,
       "Unsupported pilot QA scoring rules",
     );
-    const names = Object.keys(report.pilot_qa_gold ?? {});
     assert.ok(
-      names.length && names.every((name) => PILOT_NAMES.includes(name)),
-      "Missing or unknown pilot Gold identity",
+      Object.keys(goldIdentities).length,
+      "Missing pilot Gold identity",
     );
-    for (const name of names) {
-      const gold = report.pilot_qa_gold[name];
-      assert.equal(
-        gold?.id,
-        `${PILOT_SUITES[name].suite}-entity-v${PILOT_SUITES[name].goldVersion}`,
-      );
-      assert.match(
-        gold?.sha256 ?? "",
-        /^[a-f0-9]{64}$/,
-        "Invalid pilot Gold checksum",
-      );
-      pilotQaGold[name] = { id: gold.id, sha256: gold.sha256 };
-    }
+  }
+  const pilotQaGold = {};
+  for (const [name, gold] of Object.entries(goldIdentities)) {
+    assert.ok(pilots.includes(name), "Unknown pilot Gold identity");
+    assert.equal(
+      gold?.id,
+      `${PILOT_SUITES[name].suite}-entity-v${PILOT_SUITES[name].goldVersion}`,
+    );
+    assert.match(
+      gold?.sha256 ?? "",
+      /^[a-f0-9]{64}$/,
+      "Invalid pilot Gold checksum",
+    );
+    pilotQaGold[name] = { id: gold.id, sha256: gold.sha256 };
   }
   const rows = [];
   const indexCounts = {};
@@ -237,7 +280,7 @@ export function validateComparison(report, request) {
         !Array.isArray(report.index_counts),
       "Invalid indexed corpus counts",
     );
-    for (const suite of ["sweqa", ...PILOT_NAMES]) {
+    for (const suite of suites) {
       const pair = report.index_counts[suite];
       assert.ok(
         pair && typeof pair === "object" && !Array.isArray(pair),
@@ -265,7 +308,7 @@ export function validateComparison(report, request) {
         !Array.isArray(report.index_settings),
       "Invalid index settings",
     );
-    for (const suite of ["sweqa", ...PILOT_NAMES]) {
+    for (const suite of suites) {
       const pair = report.index_settings[suite];
       assert.ok(
         pair && typeof pair === "object" && !Array.isArray(pair),
@@ -293,7 +336,7 @@ export function validateComparison(report, request) {
       }
     }
   }
-  for (const suite of ["sweqa", ...PILOT_NAMES]) {
+  for (const suite of suites) {
     for (const mode of ["hybrid", "fts", "vector"]) {
       const matches = report.rows.filter(
         (row) => row?.suite === suite && row.mode === mode,
@@ -330,6 +373,23 @@ export function validateComparison(report, request) {
         };
       }
       const validated = { suite, mode, model, metrics };
+      if (hasControl && suite === "aacr") {
+        assert.equal(
+          row.lookup_control?.task_id,
+          "Q09",
+          "Missing Q09 lookup control",
+        );
+        validated.lookup_control = {
+          task_id: "Q09",
+          baseline: validateQ09Scores(row.lookup_control.baseline),
+          candidate: validateQ09Scores(row.lookup_control.candidate),
+        };
+      } else {
+        assert.ok(
+          !Object.hasOwn(row, "lookup_control"),
+          "lookup_control requires a schema 2 AACR row",
+        );
+      }
       if (suite === "sweqa")
         for (const [level, config] of Object.entries(QA_DIAGNOSTICS)) {
           const field = `${level}_diagnostic`;
@@ -340,19 +400,27 @@ export function validateComparison(report, request) {
           };
         }
       if (hasPilotQa) {
-        assert.ok(row.entity_diagnostic, "Missing pilot Entity diagnostic");
+        const diagnostic = row.entity_diagnostic;
+        const planned =
+          suite === "aacr" ? aacrSemanticTasks : PILOT_SUITES[suite].taskCount;
+        assert.ok(diagnostic, "Missing pilot Entity diagnostic");
+        if (suite === "aacr")
+          assert.ok(
+            diagnostic.baseline != null && diagnostic.candidate != null,
+            `Missing AACR ${mode} Entity diagnostic for baseline or candidate`,
+          );
         validated.entity_diagnostic = {
           baseline: validateDiagnostic(
-            row.entity_diagnostic.baseline,
+            diagnostic.baseline,
             "entity",
             QA_DIAGNOSTICS.entity,
-            PILOT_SUITES[suite].taskCount,
+            planned,
           ),
           candidate: validateDiagnostic(
-            row.entity_diagnostic.candidate,
+            diagnostic.candidate,
             "entity",
             QA_DIAGNOSTICS.entity,
-            PILOT_SUITES[suite].taskCount,
+            planned,
           ),
         };
       }
@@ -362,7 +430,8 @@ export function validateComparison(report, request) {
   // Whitelist data passed to the trusted renderer; artifact Markdown and URLs
   // are never published, interpreted as code, or used to choose the target PR.
   return {
-    schema_version: 1,
+    schema_version: report.schema_version,
+    ...(hasControl ? { aacr_scope: { ...report.aacr_scope } } : {}),
     ...(report.preview === "full" ? { preview: "full" } : {}),
     ...(hasQa ? { qa_scoring: { ...QA_SCORING } } : {}),
     ...(Object.keys(pilotQaGold).length
@@ -398,12 +467,13 @@ export function commentBody({
   serverUrl,
   repository,
   traceArtifactId,
+  comparisonVersion,
 }) {
   const runUrl = `${serverUrl}/${repository}/actions/runs/${run.id}/attempts/${run.run_attempt}`;
   let result;
-  if (run.conclusion === "success") {
+  if (run.conclusion === "success" && comparisonVersion) {
     try {
-      result = validateComparison(report, request);
+      result = validateComparison(report, request, comparisonVersion);
     } catch {
       /* Missing or invalid artifacts remain incomplete. */
     }
@@ -454,6 +524,65 @@ async function readJson(path) {
   } catch {
     return null;
   }
+}
+
+async function readComparisonVersion(github, repo, run) {
+  const path = ".github/workflows/retrieval-only.yml";
+  const workflowPrefix = `${repo.owner}/${repo.repo}/${path}@`.toLowerCase();
+  const commits = new Set(
+    (run.referenced_workflows ?? [])
+      .filter(({ path }) => path?.toLowerCase().startsWith(workflowPrefix))
+      .map(({ sha }) => sha),
+  );
+  const [harnessCommit] = commits;
+  assert.equal(commits.size, 1, "Ambiguous benchmark harness");
+  assert.match(
+    harnessCommit ?? "",
+    /^[a-f0-9]{40}$/,
+    "Missing benchmark harness",
+  );
+  const { data: file } = await github.rest.repos.getContent({
+    ...repo,
+    ref: harnessCommit,
+    path,
+  });
+  assert.ok(
+    file.type === "file" &&
+      file.encoding === "base64" &&
+      file.size <= 256 * 1024,
+    "Invalid benchmark workflow file",
+  );
+  // The pinned workflow is data. Read its job IDs and results dependencies
+  // with the runner's standard YAML parser, without loading any harness code.
+  const [jobs, needs] = JSON.parse(
+    execFileSync(
+      "ruby",
+      [
+        "-ryaml",
+        "-rjson",
+        "-e",
+        'jobs = YAML.safe_load(STDIN.read).fetch("jobs"); puts JSON.generate([jobs.keys, jobs.fetch("results").fetch("needs")])',
+      ],
+      {
+        input: Buffer.from(file.content, "base64"),
+        stdio: "pipe",
+        timeout: 5000,
+      },
+    ),
+  );
+  const includesAacr = jobs.includes("aacr");
+  const expected = ["sweqa", ...(includesAacr ? PILOT_NAMES : legacyPilots)];
+  assert.ok(
+    expected.every((suite) => jobs.includes(suite)),
+    "Missing suite job",
+  );
+  const setupJobs = ["authorize", "quality-contract", "package-candidate"];
+  assert.deepEqual(
+    needs.filter((job) => !setupJobs.includes(job)).sort(),
+    expected.sort(),
+    "Unsupported benchmark suite dependencies",
+  );
+  return { harnessCommit, includesAacr };
 }
 
 export async function publish({ github, context, core, directory }) {
@@ -533,8 +662,24 @@ export async function publish({ github, context, core, directory }) {
     core.info("A newer run already published this PR's results.");
     return;
   }
-  let traceArtifactId;
+  const report = await readJson(join(directory, "comparison/summary.json"));
+  let traceArtifactId, comparisonVersion;
   if (run.conclusion === "success") {
+    if (report) {
+      try {
+        comparisonVersion = await readComparisonVersion(
+          github,
+          context.repo,
+          run,
+        );
+      } catch (error) {
+        // Only a verified contract mismatch should turn the comment incomplete.
+        if (!(error instanceof assert.AssertionError)) throw error;
+        core.info(
+          "The source workflow does not match a supported benchmark contract.",
+        );
+      }
+    }
     try {
       const artifacts = await github.paginate(
         github.rest.actions.listWorkflowRunArtifacts,
@@ -558,10 +703,11 @@ export async function publish({ github, context, core, directory }) {
   const body = commentBody({
     run,
     request,
-    report: await readJson(join(directory, "comparison/summary.json")),
+    report,
     serverUrl: context.serverUrl,
     repository,
     traceArtifactId,
+    comparisonVersion,
   });
   // Recheck after reading artifacts/comments so a push during publication
   // cannot knowingly replace the current PR's result with an older version.

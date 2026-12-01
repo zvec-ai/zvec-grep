@@ -71,7 +71,22 @@ function result(commit, value = 0.5) {
           model: "local/multilingual",
           report: {
             preview: "full",
-            summary: structuredClone(rows),
+            summary: structuredClone(rows).map((row) =>
+              name === "aacr"
+                ? {
+                    ...row,
+                    completed: 7,
+                    qa_retrieval: { planned_tasks: 6 },
+                    lookup_control: {
+                      task_ids: ["Q09"],
+                      metrics: { file_recall_at_10: 1 },
+                      qa_retrieval: {
+                        diagnostic: { entity: { recall_at_10: 1 } },
+                      },
+                    },
+                  }
+                : row,
+            ),
             ...(name === "aacr"
               ? { source_audits: structuredClone(aacrAudits) }
               : {}),
@@ -142,6 +157,51 @@ test("all suites and modes retain exact deltas and render compact baseline-to-ca
     identical.rows.every((row) =>
       QUALITY_METRICS.every((metric) => row.metrics[metric].delta === 0),
     ),
+  );
+});
+
+test("a Q09 regression is visible independently of semantic scores", () => {
+  const before = result(baseSha);
+  const after = result(headSha);
+  const old = compareCombinedResults(before, after, metadata);
+  const control = after.pilots.aacr.report.summary[0].lookup_control;
+  control.metrics.file_recall_at_10 = 0.6;
+  control.qa_retrieval.diagnostic.entity.recall_at_10 = 0;
+  const comparison = compareCombinedResults(before, after, metadata);
+  assert.deepEqual(comparison.aacr_scope, {
+    run_queries: 7,
+    semantic_queries: 6,
+  });
+  const expected = structuredClone(old);
+  expected.rows.find(
+    (row) => row.suite === "aacr" && row.mode === "hybrid",
+  ).lookup_control.candidate = {
+    file_recall_at_10: 0.6,
+    entity_recall_at_10: 0,
+  };
+  assert.deepEqual(comparison, expected);
+  const markdown = markdownVersionComparison(comparison);
+  assert.match(
+    markdown,
+    /7 queries run per mode\. The semantic means cover 6 queries/,
+  );
+  assert.match(markdown, /#### Q09 exact-lookup control/);
+  assert.ok(
+    markdown.includes("| hybrid | 100.00% | 60.00% | 100.00% | 0.00% |"),
+  );
+  assert.ok(
+    markdown.includes("| fts | 100.00% | 100.00% | 100.00% | 100.00% |"),
+  );
+  after.pilots.aacr.report.summary[1].qa_retrieval.planned_tasks = 7;
+  assert.throws(
+    () => compareCombinedResults(before, after, metadata),
+    /semantic query count/,
+  );
+  after.pilots.aacr.report.summary[1].qa_retrieval.planned_tasks = 6;
+  control.task_ids = ["Q02"];
+  assert.throws(
+    () => compareCombinedResults(before, after, metadata),
+    /Missing Q09/,
   );
 });
 

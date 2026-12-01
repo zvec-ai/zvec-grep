@@ -33,6 +33,10 @@ const request = {
     ref: "feature",
   },
 };
+const workflow = await readFile(
+  new URL("../workflows/retrieval-only.yml", import.meta.url),
+  "utf8",
+);
 const models = {
   sweqa: "local/potion-code-16m-v2",
   ...Object.fromEntries(
@@ -67,6 +71,32 @@ const countsFor = (suite, entities = 1000, fragments = 2000) =>
       fragments: index === 0 ? fragments : 0,
     })),
   );
+
+function addPilotQa(payload, name, eligibleTasks = 1) {
+  const { suite, goldVersion } = PILOT_SUITES[name];
+  payload.pilot_qa_gold[name] = {
+    id: `${suite}-entity-v${goldVersion}`,
+    sha256: "a".repeat(64),
+  };
+  const diagnostic = {
+    eligible_tasks: eligibleTasks,
+    entity: {
+      ...Object.fromEntries(QA_ENTITY_METRICS.map(([, key]) => [key, 0.25])),
+      metric_task_counts: Object.fromEntries(
+        QA_ENTITY_METRICS.map(([, key]) => [key, eligibleTasks]),
+      ),
+    },
+  };
+  for (const row of payload.rows.filter((row) => row.suite === name)) {
+    for (const key of PILOT_FILE_RECALL_METRICS)
+      row.metrics[key] = { baseline: 0.25, candidate: 0.25, delta: 0 };
+    row.entity_diagnostic = {
+      baseline: structuredClone(diagnostic),
+      candidate: structuredClone(diagnostic),
+    };
+  }
+}
+
 const report = {
   schema_version: 1,
   kind: "retrieval-version-comparison",
@@ -75,6 +105,8 @@ const report = {
   candidate: { repository: request.candidate.repository, commit: head },
   harness_commit: "c".repeat(40),
   errors: [],
+  pilot_qa_gold: {},
+  pilot_qa_scoring: { ...PILOT_QA_SCORING },
   rows: Object.entries(models).flatMap(([suite, model]) =>
     ["hybrid", "fts", "vector"].map((mode) => ({
       suite,
@@ -95,6 +127,7 @@ const report = {
     })),
   ),
 };
+addPilotQa(report, "aacr", 6);
 
 async function fixture(t) {
   const directory = await mkdtemp(join(tmpdir(), "retrieval-pr-comment-"));
@@ -112,6 +145,12 @@ async function fixture(t) {
     head_sha: head,
     head_branch: "feature",
     pull_requests: [],
+    referenced_workflows: [
+      {
+        path: `Cuiyus/zvec-grep/.github/workflows/retrieval-only.yml@${report.harness_commit}`,
+        sha: report.harness_commit,
+      },
+    ],
   };
   const pr = {
     state: "open",
@@ -138,6 +177,7 @@ async function fixture(t) {
     info = [];
   let prReads = 0;
   const x = { context, directory, run, pr, calls, comments, artifacts, info };
+  x.workflow = workflow;
   x.github = {
     rest: {
       actions: {
@@ -149,6 +189,23 @@ async function fixture(t) {
         async getWorkflow(input) {
           assert.equal(input.workflow_id, "retrieval-pr.yml");
           return { data: { id: 99 } };
+        },
+      },
+      repos: {
+        async getContent(input) {
+          assert.deepEqual(input, {
+            ...context.repo,
+            ref: run.referenced_workflows[0].sha,
+            path: ".github/workflows/retrieval-only.yml",
+          });
+          return {
+            data: {
+              type: "file",
+              encoding: "base64",
+              size: Buffer.byteLength(x.workflow),
+              content: Buffer.from(x.workflow).toString("base64"),
+            },
+          };
         },
       },
       pulls: {
@@ -321,6 +378,215 @@ test("malformed rows in any suite are rejected instead of rendered as N/A", () =
         `${suite}: malformed row accepted`,
       );
     }
+});
+
+test("a five-suite report without AACR Gold publishes as incomplete", async (t) => {
+  const x = await fixture(t);
+  const invalid = structuredClone(report);
+  addPilotQa(invalid, "quarry");
+  assert.equal(validateComparison(invalid, request).status, "success");
+  delete invalid.pilot_qa_gold.aacr;
+  assert.throws(
+    () => validateComparison(invalid, request),
+    /Missing AACR Gold identity/,
+  );
+  await x.write("comparison/summary.json", invalid);
+  await publish(x);
+  const { body } = x.messages()[0][1];
+  assert.match(body, /Failed \/ incomplete/);
+  assert.doesNotMatch(body, /✅ Complete|\| (fts|vector|hybrid) \| Entity \|/);
+});
+
+function fourSuiteReport() {
+  const result = structuredClone(report);
+  result.rows = result.rows.filter(({ suite }) => suite !== "aacr");
+  delete result.pilot_qa_gold.aacr;
+  for (const name of ["beir", "duretrieval", "quarry"])
+    addPilotQa(result, name);
+  return result;
+}
+
+test("a valid legacy run publishes a complete four-suite comparison", async (t) => {
+  const x = await fixture(t);
+  x.workflow = `jobs:
+  sweqa: {}
+  beir: {}
+  duretrieval: {}
+  quarry: {}
+  results:
+    needs: [authorize, quality-contract, package-candidate, sweqa, beir, duretrieval, quarry]
+`;
+  const legacy = fourSuiteReport();
+  assert.equal(legacy.rows.length, 12);
+  await x.write("comparison/summary.json", legacy);
+  await publish(x);
+  const { body } = x.messages()[0][1];
+  assert.match(body, /✅ Complete/);
+  assert.equal((body.match(/^### /gm) ?? []).length, 4);
+  assert.doesNotMatch(body, /### AACR|Failed \/ incomplete/);
+});
+
+test("renaming the AACR job accepts all fifteen rows and still rejects a truncated comparison", async (t) => {
+  const x = await fixture(t);
+  x.workflow = workflow.replace(
+    "name: AACR / search traces",
+    "name: Code review searches",
+  );
+  assert.notEqual(x.workflow, workflow);
+  await publish(x);
+  assert.match(x.messages()[0][1].body, /✅ Complete/);
+  const truncated = fourSuiteReport();
+  assert.equal(truncated.rows.length, 12);
+  await x.write("comparison/summary.json", truncated);
+  await publish(x);
+  const { body } = x.messages()[1][1];
+  assert.match(body, /Failed \/ incomplete/);
+  assert.doesNotMatch(body, /✅ Complete|\| (fts|vector|hybrid) \| Entity \|/);
+});
+
+test("a declared AACR job missing from results dependencies cannot publish a legacy report", async (t) => {
+  const x = await fixture(t);
+  x.workflow = workflow.replace(/^ *aacr,$/m, "");
+  assert.notEqual(x.workflow, workflow);
+  await x.write("comparison/summary.json", fourSuiteReport());
+  await publish(x);
+  assert.match(x.messages()[0][1].body, /Failed \/ incomplete/);
+});
+
+test("a workflow API failure preserves the last complete comment until publication can retry", async (t) => {
+  const x = await fixture(t);
+  const repos = x.github.rest.repos;
+  const getContent = repos.getContent;
+  const unavailable = Object.assign(new Error("Service unavailable"), {
+    status: 503,
+  });
+  await publish(x);
+  const original = x.comments[0].body;
+  assert.match(original, /✅ Complete/);
+  repos.getContent = async () => {
+    throw unavailable;
+  };
+  await assert.rejects(publish(x), (error) => error === unavailable);
+  assert.deepEqual(
+    x.messages().map(([action]) => action),
+    ["create"],
+  );
+  assert.equal(x.comments[0].body, original);
+  repos.getContent = getContent;
+  await publish(x);
+  assert.deepEqual(
+    x.messages().map(([action]) => action),
+    ["create", "update"],
+  );
+  assert.match(x.comments[0].body, /✅ Complete/);
+});
+
+test("the publisher rejects an artifact that claims a different benchmark harness", async (t) => {
+  const x = await fixture(t);
+  await x.write("comparison/summary.json", {
+    ...report,
+    harness_commit: "d".repeat(40),
+  });
+  await publish(x);
+  assert.match(x.messages()[0][1].body, /Failed \/ incomplete/);
+});
+
+test("AACR requires both Entity diagnostic sides in every mode", () => {
+  for (const mode of ["hybrid", "fts", "vector"])
+    for (const side of ["baseline", "candidate"]) {
+      const invalid = structuredClone(report);
+      const row = invalid.rows.find(
+        (item) => item.suite === "aacr" && item.mode === mode,
+      );
+      const error = new RegExp(`Missing AACR ${mode} Entity diagnostic`);
+      row.entity_diagnostic[side] = null;
+      assert.throws(() => validateComparison(invalid, request), error);
+      delete row.entity_diagnostic[side];
+      assert.throws(() => validateComparison(invalid, request), error);
+    }
+  const valid = structuredClone(report);
+  const { baseline } = valid.rows.find(
+    (row) => row.suite === "aacr",
+  ).entity_diagnostic;
+  baseline.entity.recall_at_10 = null;
+  baseline.entity.metric_task_counts.recall_at_10 = 0;
+  assert.doesNotThrow(() => validateComparison(valid, request));
+});
+
+test("AACR Entity diagnostics exclude the lookup control on either side", () => {
+  for (const side of ["baseline", "candidate"]) {
+    const invalid = structuredClone(report);
+    const group = invalid.rows.find((row) => row.suite === "aacr")
+      .entity_diagnostic[side];
+    group.entity.metric_task_counts.recall_at_10 = 7;
+    assert.throws(() => validateComparison(invalid, request), /scored count/);
+    group.eligible_tasks = 7;
+    assert.throws(() => validateComparison(invalid, request), /eligible count/);
+  }
+});
+
+test("schema 1 rejects schema 2 fields even when only one is present", async (t) => {
+  const x = await fixture(t);
+  const invalid = structuredClone(report);
+  const row = invalid.rows.find((row) => row.suite === "aacr");
+  row.lookup_control = {
+    task_id: "Q09",
+    baseline: { file_recall_at_10: 1, entity_recall_at_10: 1 },
+    candidate: { file_recall_at_10: 0, entity_recall_at_10: 0 },
+  };
+  invalid.aacr_scope = { run_queries: 7, semantic_queries: 6 };
+  await x.write("comparison/summary.json", invalid);
+  await publish(x);
+  assert.match(x.comments[0].body, /Failed \/ incomplete/);
+  delete invalid.aacr_scope;
+  assert.throws(() => validateComparison(invalid, request), /lookup_control/);
+  delete row.lookup_control;
+  invalid.aacr_scope = null;
+  assert.throws(() => validateComparison(invalid, request), /aacr_scope/);
+});
+
+test("schema 2 publishes separate Q09 scores and requires both sides in every mode", async (t) => {
+  const x = await fixture(t);
+  const updated = structuredClone(report);
+  updated.schema_version = 2;
+  updated.aacr_scope = { run_queries: 7, semantic_queries: 6 };
+  const controls = updated.rows.filter((row) => row.suite === "aacr");
+  for (const row of controls)
+    row.lookup_control = {
+      task_id: "Q09",
+      baseline: { file_recall_at_10: 1, entity_recall_at_10: 1 },
+      candidate: { file_recall_at_10: 0, entity_recall_at_10: null },
+    };
+  await x.write("comparison/summary.json", updated);
+  await publish(x);
+  const { body } = x.messages()[0][1];
+  assert.match(body, /✅ Complete/);
+  assert.match(
+    body,
+    /7 queries run per mode\. The semantic means cover 6 queries/,
+  );
+  for (const row of controls) {
+    assert.ok(
+      body.includes(`| ${row.mode} | 100.00% | 0.00% | 100.00% | N/A |`),
+    );
+    for (const side of ["baseline", "candidate"]) {
+      const scores = row.lookup_control[side];
+      delete row.lookup_control[side];
+      assert.throws(() => validateComparison(updated, request));
+      row.lookup_control[side] = scores;
+    }
+  }
+  updated.aacr_scope.semantic_queries = 7;
+  assert.throws(
+    () => validateComparison(updated, request),
+    /Invalid AACR query counts/,
+  );
+  updated.aacr_scope.semantic_queries = 6;
+  controls[0].lookup_control.candidate.entity_recall_at_10 = 1.1;
+  assert.throws(
+    () => validateComparison(updated, request),
+    /Invalid Q09 Entity/,
+  );
 });
 
 test("the publisher labels validated full preview without relabeling historical results", async (t) => {
@@ -1090,33 +1356,10 @@ test("the read-only context job records the original fork PR event's exact versi
 
 test("trusted publisher validates and retains pilot QA comparison data", () => {
   const payload = structuredClone(report);
-  payload.pilot_qa_scoring = { ...PILOT_QA_SCORING };
-  payload.pilot_qa_gold = Object.fromEntries(
-    Object.entries(PILOT_SUITES).map(([name, config]) => [
-      name,
-      {
-        id: `${config.suite}-entity-v${config.goldVersion}`,
-        sha256: "a".repeat(64),
-      },
-    ]),
-  );
-  const diagnostic = {
-    eligible_tasks: 1,
-    entity: {
-      ...Object.fromEntries(QA_ENTITY_METRICS.map(([, key]) => [key, 0.25])),
-      metric_task_counts: Object.fromEntries(
-        QA_ENTITY_METRICS.map(([, key]) => [key, 1]),
-      ),
-    },
-  };
-  for (const row of payload.rows.filter((item) => item.suite !== "sweqa")) {
-    for (const key of PILOT_FILE_RECALL_METRICS)
-      row.metrics[key] = { baseline: 0.25, candidate: 0.25, delta: 0 };
-    row.entity_diagnostic = {
-      baseline: structuredClone(diagnostic),
-      candidate: structuredClone(diagnostic),
-    };
-  }
+  for (const name of Object.keys(PILOT_SUITES))
+    if (name !== "aacr") addPilotQa(payload, name);
+  const diagnostic = payload.rows.find((row) => row.suite === "quarry")
+    .entity_diagnostic.candidate;
   const validated = validateComparison(payload, request);
   assert.deepEqual(validated.pilot_qa_gold, payload.pilot_qa_gold);
   assert.deepEqual(

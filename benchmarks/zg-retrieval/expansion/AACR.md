@@ -25,6 +25,9 @@ partition.
 Q02–Q05, Q07 and E01 have sixteen File and twenty-three Entity targets. Q09 is an
 exact-lookup control with one File and one Entity target, reported separately
 and excluded from semantic means. Operational counts include all seven queries.
+The PR comparison lists Q09 File Recall@10 and Entity Recall@10 for baseline
+and candidate in each retrieval mode. In the comparison JSON, `aacr_scope`
+records the query counts and each AACR mode row carries its `lookup_control`.
 
 Gold uses the [shared authoring and matching rules](../../docs/benchmark-gold-authoring-and-matching.md):
 source byte ranges, full containment and any complete accepted evidence set.
