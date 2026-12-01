@@ -1,10 +1,10 @@
 //! Opt-in replay of local candidate snapshots through the production scorer.
 use super::{tests::hit, *};
-use crate::domain::{ByteRange, CodeMetadata, Entity, Range, SymbolType};
+use crate::domain::{ByteRange, CodeMetadata, Entity, Language, Range, SymbolType};
 use serde::Deserialize;
 
 #[derive(Deserialize)]
-struct Case {
+pub(super) struct Case {
     repo: String,
     query: String,
     hits: Vec<Candidate>,
@@ -18,6 +18,8 @@ struct Candidate {
     symbol: Option<String>,
     scope: Option<String>,
     package: Option<String>,
+    language: Option<Language>,
+    signature: Option<String>,
     kind: Option<String>,
     score: f64,
     rank: usize,
@@ -130,7 +132,7 @@ fn replay_rule_ablation() {
     .expect("write replay");
 }
 
-fn snapshot_candidates(case: &Case) -> Vec<SearchHit> {
+pub(super) fn snapshot_candidates(case: &Case) -> Vec<SearchHit> {
     let mut file_ids = HashMap::new();
     case.hits
         .iter()
@@ -152,10 +154,10 @@ fn snapshot_candidates(case: &Case) -> Vec<SearchHit> {
                 symbol_type: kind,
                 symbol_name: Some(name.clone()),
                 scope: candidate.scope.clone(),
-                signature: None,
+                signature: candidate.signature.clone(),
                 documentation: None,
                 visibility: None,
-                language: None,
+                language: candidate.language,
                 arity: None,
                 is_exported: false,
                 is_declaration: false,

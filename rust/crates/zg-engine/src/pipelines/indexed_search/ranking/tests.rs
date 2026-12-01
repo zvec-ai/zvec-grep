@@ -758,6 +758,15 @@ fn nested_types_and_explicit_calls_anchor_the_correct_owner() {
 
 #[test]
 fn old_go_scopes_use_the_generic_receiver_from_the_method_signature() {
+    let snapshot = serde_json::from_value(serde_json::json!({
+        "repo": "go", "query": "Queue", "hits": [
+            {"path": "collections.go", "start": 0, "end": 9, "symbol": "Put", "scope": "Item",
+             "kind": "function", "language": "go", "signature": "func (Queue[Item]) Put()", "score": 1.0, "rank": 1},
+            {"path": "collections.go", "start": 10, "end": 19, "symbol": "Take", "scope": "Item",
+             "kind": "function", "language": "go", "signature": "func (q *Queue[Key, Item]) Take()", "score": 0.9, "rank": 2},
+            {"path": "other.go", "start": 0, "end": 9, "score": 0.1, "rank": 3}
+        ]
+    })).expect("candidate snapshot");
     let method = |name, signature: &str| {
         let mut metadata = code(SymbolType::Function, name, Some("Item"));
         metadata.language = Some(crate::domain::Language::Go);
@@ -805,16 +814,26 @@ fn old_go_scopes_use_the_generic_receiver_from_the_method_signature() {
             3,
             None,
         );
-        let trace = out
-            .iter()
-            .find(|hit| hit.entity.id().as_str() == "take")
-            .and_then(|hit| hit.trace.as_ref())
-            .and_then(|trace| trace.ranking.as_ref())
-            .expect("second method's ranking trace");
-        assert_eq!(
-            (trace.file_count_at_selection, trace.diversity_factor),
-            (1, expected)
+        let replay = rank(
+            super::replay::snapshot_candidates(&snapshot),
+            &routes,
+            &QueryFilter::default(),
+            1.0,
+            3,
+            None,
         );
+        for (hits, second_method) in [(out, "take"), (replay, "1")] {
+            let trace = hits
+                .iter()
+                .find(|hit| hit.entity.id().as_str() == second_method)
+                .and_then(|hit| hit.trace.as_ref())
+                .and_then(|trace| trace.ranking.as_ref())
+                .expect("second method's ranking trace");
+            assert_eq!(
+                (trace.file_count_at_selection, trace.diversity_factor),
+                (1, expected)
+            );
+        }
     }
 }
 

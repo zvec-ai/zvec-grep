@@ -49,6 +49,11 @@ establish independence. Exempt functions still count toward subsequent file
 decay. A code pool from a single file skips this selection penalty. Context
 group coverage is handled outside this module.
 
+Go method scopes contain the declared receiver type. For a receiver `Widget`
+in package `demo`, `Widget.Value()` can anchor methods of that type. Matching
+`demo.Widget.Value()` requires package metadata that the Go extractor does
+not currently record.
+
 Before selection, a file's representative definition can gain up to 0.15 from
 at most two additional definitions. Support must have name or path evidence,
 distinct scoped names and non-overlapping source ranges. Values and unknown
@@ -84,3 +89,7 @@ scorer. Set `ZG_RANK_REPLAY` to the snapshot directory and explicitly run
 production direct/server behavior cannot be changed through it. Internal policy
 variants provide baseline, single-feature, and leave-one-out comparisons without
 creating a separate ranking implementation.
+
+Candidate entries in `pools.json` accept optional `language` and `signature`
+fields from the indexed code metadata. Include both when capturing Go methods
+from older indexes so replay can recover a generic receiver from its declaration.
