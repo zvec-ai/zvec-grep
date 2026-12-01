@@ -67,6 +67,7 @@ See [SWE-QA20 design](zg-retrieval-only-sweqa20-design.md), [pilot data and scor
 
 The [nested-entity experiment](nested-entity-retrieval-experiment.md) compares source projection and evidence-based entity selection with main and PR #461 on SWE-QA20 and Quarry20.
 The [ranking follow-up](nested-member-support-experiment.md) measures member support, explicit-reference protection and same-file decay on the same questions and snapshots.
+The [same-file and test-path experiment](nested-coverage-ranking-experiment.md) reports subsequent ablations on both suites and checks 14 additional Quarry questions.
 
 PR comparisons enable capture automatically. For a single-version run, enable `gold_stages`; locally, pass `--gold-stages` to the SWE-QA20 or expansion runner. **The engine must support stage capture. Older binaries, including a baseline without that support, show N/A.** Missing stage data does not invalidate otherwise valid retrieval scores.
 
