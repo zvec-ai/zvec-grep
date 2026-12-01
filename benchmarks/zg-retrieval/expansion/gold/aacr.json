@@ -523,18 +523,18 @@
                 {
                   "start_line": 174,
                   "end_line": 176,
-                  "start_byte": 8785,
-                  "end_byte": 8929,
-                  "sha256": "c1ca93545aea61217c06c06d14ebcf4c429f60cc2905ef17da6ac83dc318bebf",
-                  "source_text": "    public final void addListener(ActionListener<T> listener) {\n        addListener(listener, EsExecutors.DIRECT_EXECUTOR_SERVICE, null);\n    }\n"
+                  "start_byte": 8789,
+                  "end_byte": 8928,
+                  "sha256": "6bd0c58065920103ed376773dbc81af33e7b74f76778d12bb1ad2c585365db95",
+                  "source_text": "public final void addListener(ActionListener<T> listener) {\n        addListener(listener, EsExecutors.DIRECT_EXECUTOR_SERVICE, null);\n    }"
                 },
                 {
                   "start_line": 209,
                   "end_line": 214,
-                  "start_byte": 11427,
-                  "end_byte": 11732,
-                  "sha256": "681377884177a45d6567aed896dd4b4739e1ef4fda248b8777182b307d7b1c62",
-                  "source_text": "    public final void addListener(ActionListener<T> listener, Executor executor, @Nullable ThreadContext threadContext) {\n        if (tryComplete(state, listener)) {\n            return;\n        }\n\n        final ActionListener<T> wrappedListener = fork(executor, preserveContext(threadContext, listener));\n"
+                  "start_byte": 11431,
+                  "end_byte": 11731,
+                  "sha256": "58a4b65e0ca41f7f74ceb7c1b76280aff5ae0310df66615442ecce45320d6ac1",
+                  "source_text": "public final void addListener(ActionListener<T> listener, Executor executor, @Nullable ThreadContext threadContext) {\n        if (tryComplete(state, listener)) {\n            return;\n        }\n\n        final ActionListener<T> wrappedListener = fork(executor, preserveContext(threadContext, listener));"
                 }
               ]
             }
@@ -548,10 +548,10 @@
           "reason": "Dispatches an already-successful or already-failed terminal state.",
           "start_line": 312,
           "end_line": 322,
-          "start_byte": 15427,
-          "end_byte": 15845,
-          "sha256": "268a6ce5ffd6a490aefc2a3b924493d25eb979e120eac4eda7e4c385c12df1f3",
-          "source_text": "    private static <T> boolean tryComplete(Object currentState, ActionListener<T> listener) {\n        if (currentState instanceof SuccessResult successResult) {\n            successResult.complete(listener);\n            return true;\n        }\n        if (currentState instanceof FailureResult failureResult) {\n            failureResult.complete(listener);\n            return true;\n        }\n        return false;\n    }\n"
+          "start_byte": 15431,
+          "end_byte": 15844,
+          "sha256": "2029299fafcbb9787a61ccbf6e6c66ca83cb8045687f092199ab59309883f51c",
+          "source_text": "private static <T> boolean tryComplete(Object currentState, ActionListener<T> listener) {\n        if (currentState instanceof SuccessResult successResult) {\n            successResult.complete(listener);\n            return true;\n        }\n        if (currentState instanceof FailureResult failureResult) {\n            failureResult.complete(listener);\n            return true;\n        }\n        return false;\n    }"
         },
         {
           "source_id": "E01-F4",
@@ -566,18 +566,18 @@
                 {
                   "start_line": 391,
                   "end_line": 400,
-                  "start_byte": 18419,
-                  "end_byte": 18876,
-                  "sha256": "ebdebc2de579e51537f350308af07772b34a4e8896db38e23f0ad7c9bfa38fd3",
-                  "source_text": "    private record SuccessResult<T>(T result) {\n        public void complete(ActionListener<T> listener) {\n            try {\n                listener.onResponse(result);\n            } catch (Exception exception) {\n                logger.error(Strings.format(\"exception thrown while handling response in listener [%s]\", listener), exception);\n                assert false : exception;\n                // nothing more can be done here\n            }\n        }\n"
+                  "start_byte": 18423,
+                  "end_byte": 18875,
+                  "sha256": "338d51e19175810c9bbbc1321c3a8fc9d96effa4052de9b004ed140a6c65194b",
+                  "source_text": "private record SuccessResult<T>(T result) {\n        public void complete(ActionListener<T> listener) {\n            try {\n                listener.onResponse(result);\n            } catch (Exception exception) {\n                logger.error(Strings.format(\"exception thrown while handling response in listener [%s]\", listener), exception);\n                assert false : exception;\n                // nothing more can be done here\n            }\n        }"
                 },
                 {
                   "start_line": 403,
                   "end_line": 418,
-                  "start_byte": 18883,
-                  "end_byte": 19611,
-                  "sha256": "a808d8a487ecc120374e43826ee6b1aa62ba80a873b0fbe4af6e2b17f213f047",
-                  "source_text": "    private record FailureResult(Exception exception, Exception wrappedException) {\n        public void complete(ActionListener<?> listener) {\n            try {\n                listener.onFailure(wrappedException);\n            } catch (Exception innerException) {\n                if (wrappedException != innerException) {\n                    innerException.addSuppressed(wrappedException);\n                }\n                logger.error(\n                    Strings.format(\"exception thrown while handling another exception in listener [%s]\", listener),\n                    innerException\n                );\n                assert false : innerException;\n                // nothing more can be done here\n            }\n        }\n"
+                  "start_byte": 18887,
+                  "end_byte": 19610,
+                  "sha256": "ff742b8987b09f082ae61626c9790e403d5db4030efe7fe03aed61012094872f",
+                  "source_text": "private record FailureResult(Exception exception, Exception wrappedException) {\n        public void complete(ActionListener<?> listener) {\n            try {\n                listener.onFailure(wrappedException);\n            } catch (Exception innerException) {\n                if (wrappedException != innerException) {\n                    innerException.addSuppressed(wrappedException);\n                }\n                logger.error(\n                    Strings.format(\"exception thrown while handling another exception in listener [%s]\", listener),\n                    innerException\n                );\n                assert false : innerException;\n                // nothing more can be done here\n            }\n        }"
                 }
               ]
             }

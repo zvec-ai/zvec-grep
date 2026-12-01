@@ -453,11 +453,29 @@ test("E01 preserves its derived query and requires both spans of each evidence g
   const entry = pilot.gold.tasks.E01;
   const spans = entry.targets.flatMap((target) =>
     (target.evidence_sets?.[0].spans ?? [target]).map((span) => ({
+      sourceId: target.source_id,
       path: target.path,
       span,
     })),
   );
   assert.equal(spans.length, 6);
+  // Independent byte ranges from the pinned source for all five F2–F4 spans.
+  const evidenceBytes = new Map([
+    [174, { start_byte: 8789, end_byte: 8928 }],
+    [209, { start_byte: 11431, end_byte: 11731 }],
+    [312, { start_byte: 15431, end_byte: 15844 }],
+    [391, { start_byte: 18423, end_byte: 18875 }],
+    [403, { start_byte: 18887, end_byte: 19610 }],
+  ]);
+  for (const { sourceId, span } of spans) {
+    if (sourceId === "E01-F1") continue;
+    assert.equal(span.source_text, span.source_text.trim(), sourceId);
+    assert.deepEqual(
+      { start_byte: span.start_byte, end_byte: span.end_byte },
+      evidenceBytes.get(span.start_line),
+      sourceId,
+    );
+  }
   const items = spans.map(({ path, span }, index) => ({
     path,
     rank: index + 1,
@@ -466,7 +484,10 @@ test("E01 preserves its derived query and requires both spans of each evidence g
       start_line: span.start_line,
       end_line: span.end_line,
     },
-    source_bytes: { start_byte: span.start_byte, end_byte: span.end_byte },
+    source_bytes: {
+      start_byte: span.start_byte,
+      end_byte: span.end_byte,
+    },
   }));
   const score = (items) =>
     summarizePilotEntity(

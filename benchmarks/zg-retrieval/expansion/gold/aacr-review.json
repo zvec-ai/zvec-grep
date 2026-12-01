@@ -94,6 +94,7 @@
       "conditions": [
         "The four targets cover type identity, entry and completed fast path, terminal dispatch, and actual success and failure callback delivery.",
         "Both spans in each entry/fast-path or callback-delivery evidence set are required; finding only the success branch is insufficient.",
+        "F2, F3 and F4 use source spans trimmed to the first and last non-whitespace bytes. Interior whitespace and the required evidence groups are preserved.",
         "Concurrent completion retries, executor/context wrappers, documentation and tests are supplementary for this implementation query, not substitutes for the minimum implementation chain.",
         "The plain query is an explicitly selected mechanical decoding of the recorded one-element JSON-array-shaped string. Historical backend normalization and equivalence of the two forms remain unknown."
       ],
