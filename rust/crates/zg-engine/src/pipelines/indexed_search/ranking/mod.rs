@@ -61,6 +61,7 @@ struct Scored {
     path_bonus: f64,
     support_bonus: f64,
     support_count: u32,
+    member_bonus: f64,
     roles: Roles,
     overrides: Roles,
 }
@@ -192,6 +193,7 @@ fn score_code(
                 path_bonus,
                 support_bonus: 0.0,
                 support_count: 0,
+                member_bonus: 0.0,
                 roles,
                 overrides,
             }
@@ -199,6 +201,9 @@ fn score_code(
         .collect::<Vec<_>>();
     if policy.support_weight > 0.0 {
         support::apply(&mut scored, policy.support_weight);
+        if query.multi_term {
+            support::apply_member_support(&mut scored);
+        }
     }
     (query, scored)
 }
@@ -258,6 +263,7 @@ fn select(
                 path_bonus: item.path_bonus,
                 file_support_bonus: item.support_bonus,
                 file_support_count: item.support_count,
+                member_support_bonus: item.member_bonus,
                 path_roles: item.roles.names(),
                 path_overrides: item.overrides.names(),
                 path_factor: item.roles.factor(item.overrides),

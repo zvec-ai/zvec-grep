@@ -344,6 +344,8 @@ pub mod result {
         pub file_support_bonus: f64,
         #[serde(default)]
         pub file_support_count: u32,
+        #[serde(default)]
+        pub member_support_bonus: f64,
         pub path_roles: Vec<String>,
         pub path_overrides: Vec<String>,
         pub path_factor: f64,

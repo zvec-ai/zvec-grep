@@ -16,6 +16,7 @@ pub(super) struct QueryFeatures {
     pub(super) generated: bool,
     requested_kind: Option<SymbolType>,
     pure_symbol: bool,
+    pub(super) multi_term: bool,
     implementations: bool,
 }
 
@@ -59,6 +60,7 @@ impl QueryFeatures {
         .into_iter()
         .find_map(|(word, kind)| has(word).then_some(kind));
         Self {
+            multi_term: identifiers.len() >= 3,
             implementations: has("implementations")
                 || lower.contains("实现类")
                 || lower.contains("所有实现"),

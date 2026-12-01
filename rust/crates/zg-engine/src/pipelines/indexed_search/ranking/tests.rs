@@ -140,20 +140,19 @@ fn run(query: &str, hits: Vec<SearchHit>, filter: &QueryFilter, limit: usize) ->
     )
 }
 
-#[test]
-fn nested_evidence_collapses_shared_signatures_and_preserves_distinct_implementations() {
-    use crate::domain::{FileFormat, TextRange};
+fn extracted_hits(text: &str) -> Vec<SearchHit> {
+    use crate::domain::FileFormat;
     use crate::extraction::{ChunkOptions, TextSource, extract_for_indexing};
     use crate::pipelines::indexed_search::pipeline::SearchEvidence;
     let source = TextSource {
         relative_path: SourcePath::new("codec.py").expect("path"),
         formats: vec![FileFormat::Python],
-        text: "class Codec:\n    \"\"\"persist records\"\"\"\n    def decode(self): return unpack_wire()".into(),
+        text: text.into(),
     };
     let entities = extract_for_indexing(&source, ChunkOptions::default())
         .expect("extract")
         .fragments;
-    let hits: Vec<_> = entities
+    entities
         .into_iter()
         .enumerate()
         .map(|(i, entity)| {
@@ -197,7 +196,15 @@ fn nested_evidence_collapses_shared_signatures_and_preserves_distinct_implementa
             .expect("entity");
             hit
         })
-        .collect();
+        .collect()
+}
+
+#[test]
+fn nested_evidence_collapses_shared_signatures_and_preserves_distinct_implementations() {
+    use crate::domain::TextRange;
+    let hits = extracted_hits(
+        "class Codec:\n    \"\"\"persist records\"\"\"\n    def decode(self): return unpack_wire()",
+    );
     let shared = run("decode", hits.clone(), &QueryFilter::default(), 10);
     assert_eq!(shared.len(), 1);
     let Range::Text(span) = shared[0].entity.source_range() else {
@@ -206,6 +213,31 @@ fn nested_evidence_collapses_shared_signatures_and_preserves_distinct_implementa
     assert_eq!(TextRange::start_line(&span), 3);
     let separate = run("persist unpack_wire", hits, &QueryFilter::default(), 10);
     assert_eq!(separate.len(), 2);
+}
+
+#[test]
+fn projected_owner_needs_two_members_and_yields_to_a_named_member() {
+    let hits =
+        extracted_hits("class Codec:\n    def read(self): return 1\n    def write(self): return 2");
+    let owner = hits[0].entity.id().clone();
+    let bonus = |query, hits| {
+        run(query, hits, &QueryFilter::default(), 10)
+            .into_iter()
+            .find(|h| h.entity.id() == &owner)
+            .and_then(|h| h.trace?.ranking)
+            .map_or(0.0, |trace| trace.member_support_bonus)
+    };
+    assert_eq!(bonus("binary record persistence", hits.clone()), 0.25);
+    assert_eq!(bonus("binary record persistence", hits[..2].to_vec()), 0.0);
+    assert_eq!(
+        bonus(
+            "binary record persistence",
+            vec![hits[0].clone(), hits[1].clone(), hits[1].clone()]
+        ),
+        0.0
+    );
+    assert_eq!(bonus("explain `write` persistence", hits.clone()), 0.0);
+    assert_eq!(bonus("persistence", hits), 0.0);
 }
 
 #[test]

@@ -2,7 +2,7 @@
 use std::collections::{HashMap, HashSet};
 
 use super::Scored;
-use crate::domain::{EntityMetadata, FileId, Range, SymbolType};
+use crate::domain::{EntityMetadata, FileId, Language, Range, SymbolType};
 
 pub(super) fn apply(scored: &mut [Scored], weight: f64) {
     let mut files = HashMap::<FileId, Vec<usize>>::new();
@@ -78,6 +78,90 @@ pub(super) fn apply(scored: &mut [Scored], weight: f64) {
 
 fn interval(range: &Range) -> Option<(u64, u64)> {
     range.byte_offsets().filter(|(start, end)| start < end)
+}
+
+/// Corroborate a projected owner using two independently recalled members.
+/// Only the weaker member supplies a bonus. Multiple chunks or overlapping
+/// definitions therefore cannot turn a single implementation into two votes.
+pub(super) fn apply_member_support(scored: &mut [Scored]) {
+    struct Member {
+        start: u64,
+        end: u64,
+        base: f64,
+        named: bool,
+    }
+    let mut scopes = HashMap::<(FileId, String), Vec<Member>>::new();
+    for item in scored.iter() {
+        let Some(EntityMetadata::Code(code)) = item.hit.entity.metadata() else {
+            continue;
+        };
+        let (Some(scope), Some(_), Some((start, end))) = (
+            &code.scope,
+            &code.symbol_name,
+            interval(&item.hit.entity.source_range()),
+        ) else {
+            continue;
+        };
+        scopes
+            .entry((item.hit.file.id(), scope.clone()))
+            .or_default()
+            .push(Member {
+                start,
+                end,
+                base: item.base,
+                named: matches!(
+                    item.symbol_match,
+                    "exact" | "qualified_exact" | "case_folded"
+                ),
+            });
+    }
+    for members in scopes.values_mut() {
+        members.sort_by(|a, b| b.base.total_cmp(&a.base));
+    }
+    for item in scored {
+        if !item
+            .hit
+            .entity
+            .fragments()
+            .iter()
+            .any(|f| f.projection.is_some())
+        {
+            continue;
+        }
+        let Some(EntityMetadata::Code(code)) = item.hit.entity.metadata() else {
+            continue;
+        };
+        let (Some(name), Some((start, end))) =
+            (&code.symbol_name, interval(&item.hit.entity.source_range()))
+        else {
+            continue;
+        };
+        let separator = if code.language == Some(Language::Java) {
+            "."
+        } else {
+            "::"
+        };
+        let qualified = code
+            .scope
+            .as_ref()
+            .map_or_else(|| name.clone(), |s| format!("{s}{separator}{name}"));
+        let Some(members) = scopes.get(&(item.hit.file.id(), qualified)) else {
+            continue;
+        };
+        let mut contained = members
+            .iter()
+            .filter(|m| start <= m.start && m.end <= end && (m.start, m.end) != (start, end));
+        if contained.clone().any(|m| m.named) {
+            continue;
+        }
+        let Some(first) = contained.next() else {
+            continue;
+        };
+        if let Some(second) = contained.find(|m| m.end <= first.start || first.end <= m.start) {
+            item.member_bonus = 0.5 * second.base.min(1.0) * item.roles.factor(item.overrides);
+            item.static_score += item.member_bonus;
+        }
+    }
 }
 
 fn overlaps(a: &Range, b: &Range) -> bool {

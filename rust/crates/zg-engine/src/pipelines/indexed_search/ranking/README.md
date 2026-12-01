@@ -55,6 +55,11 @@ Trace preserves the original `fusion` rank and score for all hits. For code hits
 definition bonus, path roles/exemptions, static score, positive `path_bonus`,
 `file_support_bonus`, `file_support_count`, selected file count, diversity factor,
 and group-local final rank.
+`member_support_bonus` records corroboration for a recalled projected owner
+when a multi-term query also recalls two disjoint members of that scope.
+The weaker member contributes at most half its normalized fusion score,
+scaled by the owner's path factor. A directly named member disables this
+bonus for its owner. The members remain eligible for their own result slots.
 `path_overrides` lists roles exempted by query/scope, including those not present
 on a particular hit. Without trace, detailed explanation strings are not built.
 Serialized traces may omit `ranking`. Within a ranking trace, omitted
