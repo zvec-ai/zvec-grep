@@ -1,11 +1,58 @@
 // SPDX-License-Identifier: Apache-2.0
 import assert from "node:assert/strict";
-import { lstat } from "node:fs/promises";
+import { lstat, readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { prepareCorpus } from "../core/corpus.mjs";
-import { run, sha256 } from "../core/io.mjs";
+import { REMOTE_EMBEDDING_MODEL } from "../core/embedding.mjs";
+import { fileHash, objectHash, run, sha256 } from "../core/io.mjs";
 import { indexSelectionArguments } from "../engines/zg/run.mjs";
+
+const SHA256 = /^[a-f0-9]{64}$/;
+const EMPTY_MODEL_MANIFEST_SHA256 = objectHash([]);
+const AACR_MODEL_REPOSITORY = "minishlab--potion-code-16M-v2";
+const AACR_MODEL_FILES = [
+  ["model.safetensors", "model.safetensors"],
+  ["tokenizer.json", "tokenizer/tokenizer.json"],
+];
+
 export const aacrCorpusId = (repo) => `${repo.repository}@${repo.commit}`;
+
+function ignoreMissingFile(error) {
+  if (error.code !== "ENOENT") throw error;
+}
+
+export async function aacrModelArtifactManifest(cache) {
+  let manifest;
+  // Model2Vec loads only these files from the selected Hugging Face or
+  // ModelScope snapshot. Complete copies must agree because the CLI does not
+  // expose the selected revision.
+  for (const namespace of ["model2vec", "modelscope/model2vec"]) {
+    const repository = join(cache, namespace, AACR_MODEL_REPOSITORY);
+    const revisions = await readdir(repository, { withFileTypes: true }).catch(
+      ignoreMissingFile,
+    );
+    for (const revision of revisions ?? []) {
+      if (!revision.isDirectory()) continue;
+      const entries = await Promise.all(
+        AACR_MODEL_FILES.map(async ([path, localPath]) => ({
+          path,
+          sha256: await fileHash(join(repository, revision.name, localPath)),
+        })),
+      ).catch(ignoreMissingFile);
+      if (!entries) continue;
+      const digest = objectHash(entries);
+      manifest ??= { sha256: digest, entries };
+      assert.equal(
+        digest,
+        manifest.sha256,
+        "AACR local model snapshots disagree",
+      );
+    }
+  }
+  assert.ok(manifest, "AACR local model files are missing from the cache");
+  return manifest;
+}
+
 export function validateAacrLock(lock) {
   assert.equal(lock.suite, "aacr7");
   assert.deepEqual(
@@ -41,6 +88,63 @@ export function validateAacrLock(lock) {
   );
   assert.ok(!lock.index_selection.code_extensions.includes(".md"));
 }
+
+export function validateAacrSourceAudits(audits, lock, model) {
+  assert.ok(
+    audits && typeof audits === "object" && !Array.isArray(audits),
+    "Missing AACR source audits",
+  );
+  assert.deepEqual(
+    Object.keys(audits).sort(),
+    lock.repositories.map(aacrCorpusId).sort(),
+    "AACR source audits must cover the pinned repositories",
+  );
+  const remote = model === REMOTE_EMBEDDING_MODEL;
+  const validated = {};
+  const modelHashes = new Set();
+  for (const repo of lock.repositories) {
+    const id = aacrCorpusId(repo);
+    const { commit, source_sha256, model_sha256, verified } = audits[id] ?? {};
+    assert.equal(verified, true, `${id}: unverified AACR source audit`);
+    assert.equal(commit, repo.commit, `${id}: wrong AACR source commit`);
+    assert.match(
+      source_sha256 ?? "",
+      SHA256,
+      `${id}: invalid AACR source hash`,
+    );
+    if (remote) {
+      // Earlier remote reports could contain the hash of the empty local cache.
+      assert.ok(
+        model_sha256 === null || model_sha256 === EMPTY_MODEL_MANIFEST_SHA256,
+        `${id}: unexpected AACR model hash for remote embedding`,
+      );
+    } else {
+      assert.match(
+        model_sha256 ?? "",
+        SHA256,
+        `${id}: invalid AACR local model hash`,
+      );
+      assert.notEqual(
+        model_sha256,
+        EMPTY_MODEL_MANIFEST_SHA256,
+        `${id}: empty AACR local model manifest`,
+      );
+      modelHashes.add(model_sha256);
+    }
+    validated[id] = {
+      commit,
+      source_sha256,
+      model_sha256: remote ? null : model_sha256,
+      verified,
+    };
+  }
+  assert.ok(
+    modelHashes.size <= 1,
+    "AACR model hash differs across repositories",
+  );
+  return validated;
+}
+
 export async function prepareAacrRepository(pilot, repo, directory) {
   const root = await prepareCorpus(
     { ...repo, url: `https://github.com/${repo.repository}.git` },

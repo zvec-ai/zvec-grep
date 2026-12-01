@@ -9,7 +9,13 @@ import {
   pilotCorpusIds,
   targetsForTask,
 } from "../expansion/datasets.mjs";
-import { prepareAacrRepository, validateAacrLock } from "../expansion/aacr.mjs";
+import {
+  aacrCorpusId,
+  aacrModelArtifactManifest,
+  prepareAacrRepository,
+  validateAacrLock,
+  validateAacrSourceAudits,
+} from "../expansion/aacr.mjs";
 import {
   validatePilotGold,
   summarizePilotEntity,
@@ -29,10 +35,47 @@ import {
 } from "../expansion/config.mjs";
 import { scoreFileRetrieval } from "../metrics/files.mjs";
 import { scoreNdcg } from "../metrics/ndcg.mjs";
-import { run, sha256 } from "../core/io.mjs";
+import { objectHash, run, sha256 } from "../core/io.mjs";
 
 const data = new URL("../expansion/data/aacr.json", import.meta.url);
 const gold = new URL("../expansion/gold/aacr.json", import.meta.url);
+
+test("AACR model identity follows model file contents across mirrors", async (t) => {
+  const cache = await mkdtemp(join(tmpdir(), "aacr-model-identity-"));
+  t.after(() => rm(cache, { recursive: true, force: true }));
+  const snapshot = (namespace, revision) =>
+    join(cache, namespace, "minishlab--potion-code-16M-v2", revision);
+  const primary = snapshot("model2vec", "hf-revision");
+  const fallback = snapshot("modelscope/model2vec", "ms-revision");
+  const install = async (path) => {
+    await mkdir(join(path, "tokenizer"), { recursive: true });
+    await writeFile(join(path, "model.safetensors"), "weights");
+    await writeFile(join(path, "tokenizer/tokenizer.json"), "tokenizer");
+  };
+  await assert.rejects(
+    aacrModelArtifactManifest(cache),
+    /model files are missing/,
+  );
+  await install(primary);
+  const manifest = await aacrModelArtifactManifest(cache);
+  assert.deepEqual(manifest.entries, [
+    { path: "model.safetensors", sha256: sha256("weights") },
+    { path: "tokenizer.json", sha256: sha256("tokenizer") },
+  ]);
+  await writeFile(join(cache, "unrelated"), "ignored");
+  await writeFile(join(primary, "tokenizer/tokenizer_config.json"), "ignored");
+  await install(fallback);
+  assert.deepEqual(await aacrModelArtifactManifest(cache), manifest);
+  await writeFile(join(fallback, "model.safetensors"), "different weights");
+  await assert.rejects(aacrModelArtifactManifest(cache), /snapshots disagree/);
+  await rm(primary, { recursive: true });
+  assert.notEqual(
+    (await aacrModelArtifactManifest(cache)).sha256,
+    manifest.sha256,
+  );
+  await writeFile(join(fallback, "model.safetensors"), "weights");
+  assert.deepEqual(await aacrModelArtifactManifest(cache), manifest);
+});
 
 test("AACR reuses pilot contracts for seven inputs and their reviewed targets", async () => {
   const pilot = await loadPilot("aacr");
@@ -254,7 +297,7 @@ test("lookup control cannot lift semantic quality or alter native ranks", async 
   assert.equal(calls[0].items[10].rank, 11);
 });
 
-test("combined reports bind the control role and Gold identity to frozen inputs", async () => {
+async function successfulAacrReport() {
   const pilot = await loadPilot("aacr");
   const candidateCommit = "a".repeat(40);
   const rows = pilot.lock.tasks.flatMap((task) =>
@@ -268,6 +311,10 @@ test("combined reports bind the control role and Gold identity to frozen inputs"
       }));
       return {
         task_id: task.id,
+        corpus_id: aacrCorpusId({
+          repository: task.repository,
+          commit: task.revision,
+        }),
         query: task.query,
         evaluation_role: task.evaluation_role,
         mode,
@@ -286,7 +333,7 @@ test("combined reports bind the control role and Gold identity to frozen inputs"
       };
     }),
   );
-  const report = {
+  return {
     schema_version: 3,
     protocol: PILOT_PROTOCOL,
     preview: PILOT_PREVIEW,
@@ -297,19 +344,94 @@ test("combined reports bind the control role and Gold identity to frozen inputs"
     model: pilot.model,
     candidate_commit: candidateCommit,
     status: "success",
+    source_audits: Object.fromEntries(
+      pilot.lock.repositories.map((repo) => [
+        aacrCorpusId(repo),
+        {
+          commit: repo.commit,
+          source_sha256: sha256(repo.commit),
+          model_sha256: sha256(pilot.model),
+          verified: true,
+        },
+      ]),
+    ),
     rows,
     failures: [],
     summary: summarizePilotRows(rows, pilot.modes, 7),
     breakdown: summarizePilotBreakdown(pilot, rows),
   };
+}
+
+test("combined reports bind the control role and Gold identity to frozen inputs", async () => {
+  const report = await successfulAacrReport();
+  const { rows, candidate_commit: candidateCommit } = report;
   const check = async () =>
     (await buildCombined({ aacr: report, candidateCommit })).pilots.aacr;
   assert.equal((await check()).status, "success");
   rows.find((row) => row.task_id === "Q09").evaluation_role = "semantic";
   assert.match((await check()).error, /Changed query role/);
   rows.find((row) => row.task_id === "Q09").evaluation_role = "lookup_control";
-  report.qa_gold = { ...pilot.gold.identity, sha256: "0".repeat(64) };
+  report.qa_gold.sha256 = "0".repeat(64);
   assert.match((await check()).error, /Gold changed/);
+});
+
+test("successful AACR aggregates require pinned source audits and query corpus bindings", async () => {
+  const report = await successfulAacrReport();
+  const check = async (aacr) =>
+    (await buildCombined({ aacr, candidateCommit: report.candidate_commit }))
+      .pilots.aacr;
+  const audits = report.source_audits;
+  const [first, other] = Object.keys(audits);
+  const { [first]: audit, ...otherAudits } = audits;
+  const verified = await check(report);
+  assert.equal(verified.status, "success");
+  assert.deepEqual(verified.report.source_audits, audits);
+  const rejects = async (overrides, error) => {
+    const result = await check({ ...report, ...overrides });
+    assert.equal(result.status, "invalid");
+    assert.match(result.error, error);
+  };
+  await rejects({ source_audits: undefined }, /Missing AACR source audits/);
+  await rejects({ source_audits: otherAudits }, /pinned repositories/);
+  await rejects(
+    { source_audits: { ...audits, extra: audit } },
+    /pinned repositories/,
+  );
+  for (const [fields, error] of [
+    [{ verified: false }, /unverified AACR source audit/],
+    [{ commit: audits[other].commit }, /wrong AACR source commit/],
+    [{ source_sha256: "invalid" }, /invalid AACR source hash/],
+    [{ model_sha256: objectHash([]) }, /empty AACR local model manifest/],
+    [
+      { model_sha256: sha256("another model") },
+      /model hash differs across repositories/,
+    ],
+  ]) {
+    await rejects(
+      { source_audits: { ...audits, [first]: { ...audit, ...fields } } },
+      error,
+    );
+  }
+  const [row, ...otherRows] = report.rows;
+  await rejects(
+    { rows: [{ ...row, corpus_id: first }, ...otherRows] },
+    /Wrong AACR corpus for Q02/,
+  );
+});
+
+test("remote AACR reports leave the model artifact identity unavailable", async () => {
+  const { lock, model } = await loadPilot("aacr", { embedding: "remote" });
+  const { source_audits: audits } = await successfulAacrReport();
+  for (const audit of Object.values(audits))
+    audit.model_sha256 = objectHash([]);
+  const normalized = validateAacrSourceAudits(audits, lock, model);
+  assert.ok(
+    Object.values(normalized).every((audit) => audit.model_sha256 === null),
+  );
+  assert.deepEqual(
+    validateAacrSourceAudits(normalized, lock, model),
+    normalized,
+  );
 });
 
 test("E01 preserves its derived query and requires both spans of each evidence group", async () => {

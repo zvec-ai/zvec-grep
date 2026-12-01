@@ -15,6 +15,7 @@ import { QUALITY_METRICS } from "../reports/ci.mjs";
 import { QA_ENTITY_METRICS } from "../reports/zg.mjs";
 import { QA_SCORING } from "../core/suite.mjs";
 import { summarizeIndexSettings } from "../core/index-settings.mjs";
+import { REMOTE_EMBEDDING_MODEL } from "../core/embedding.mjs";
 import {
   PILOT_FILE_RECALL_METRICS,
   PILOT_NAMES,
@@ -28,6 +29,9 @@ const baseSha = "a".repeat(40),
 const metadata = {
   baseline: { repository: "upstream/zg", commit: baseSha },
   candidate: { repository: "fork/zg", commit: headSha },
+};
+const aacrAudits = {
+  corpus: { source_sha256: "a".repeat(64), model_sha256: "b".repeat(64) },
 };
 function tableRow(markdown, suite, mode, level) {
   const section = markdown.split(`### ${suite}\n`)[1]?.split("\n### ")[0];
@@ -65,7 +69,13 @@ function result(commit, value = 0.5) {
         {
           status: "success",
           model: "local/multilingual",
-          report: { preview: "full", summary: structuredClone(rows) },
+          report: {
+            preview: "full",
+            summary: structuredClone(rows),
+            ...(name === "aacr"
+              ? { source_audits: structuredClone(aacrAudits) }
+              : {}),
+          },
         },
       ]),
     ),
@@ -355,6 +365,24 @@ test("incomplete, mixed-harness, wrong-commit and mixed-model results are reject
       compareCombinedResults(before, result(headSha), metadata),
     );
   }
+});
+
+test("AACR version comparisons require equal source and local model identities", () => {
+  const before = result(baseSha);
+  const after = result(headSha);
+  const compare = () => compareCombinedResults(before, after, metadata);
+  assert.doesNotThrow(compare);
+  const { corpus } = after.pilots.aacr.report.source_audits;
+  for (const field of ["source_sha256", "model_sha256"]) {
+    corpus[field] = "c".repeat(64);
+    assert.throws(compare, /AACR source or local model identity differs/);
+    corpus[field] = aacrAudits.corpus[field];
+  }
+  before.pilots.aacr.model = after.pilots.aacr.model = REMOTE_EMBEDDING_MODEL;
+  assert.throws(compare, /requires verified local model artifacts/);
+  before.pilots.aacr.model = after.pilots.aacr.model = "local/multilingual";
+  delete after.pilots.aacr.report.source_audits;
+  assert.throws(compare, /Missing AACR source audits/);
 });
 
 test("File and Entity diagnostics retain their own scores and question counts", () => {

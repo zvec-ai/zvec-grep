@@ -4,6 +4,7 @@ import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { loadSuite } from "../core/lib.mjs";
+import { REMOTE_EMBEDDING_MODEL } from "../core/embedding.mjs";
 import { validateIndexCounts } from "../core/index-counts.mjs";
 import { validateIndexSettings } from "../core/index-settings.mjs";
 import { buildTraceData } from "../reports/trace-data.mjs";
@@ -103,6 +104,22 @@ export function compareCombinedResults(baseline, candidate, metadata) {
       after.model,
       `${name}: different embedding models`,
     );
+    if (name === "aacr") {
+      assert.notEqual(
+        before.model,
+        REMOTE_EMBEDDING_MODEL,
+        "AACR version comparison requires verified local model artifacts",
+      );
+      assert.ok(
+        before.report.source_audits && after.report.source_audits,
+        "Missing AACR source audits for version comparison",
+      );
+      assert.deepEqual(
+        after.report.source_audits,
+        before.report.source_audits,
+        "AACR source or local model identity differs between versions",
+      );
+    }
     const counts = (suite) => {
       const value = (name === "sweqa" ? suite : suite.report).index_counts;
       return value === undefined ? null : validateIndexCounts(value);

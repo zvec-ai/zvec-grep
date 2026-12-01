@@ -1,8 +1,9 @@
 # AACR code-review searches
 
-Seven selected queries from natural OCR searches over four public PRs. This is a small
-retrieval-only development suite, not a random sample or an OCR quality test.
-There is no reviewing agent, query rewrite, answer model or Judge.
+`aacr7` is a retrieval-only diagnostic suite of seven selected code-review
+searches from four public PRs. The runner sends the pinned queries directly to
+the search tool and scores File and Entity retrieval against reviewed source
+evidence.
 
 | ID | PR | Query |
 | --- | --- | --- |
@@ -14,13 +15,10 @@ There is no reviewing agent, query rewrite, answer model or Judge.
 | Q09 | Union #3414 | ExecutionPayload timestamp |
 | E01 | [Elasticsearch #124403](https://github.com/elastic/elasticsearch/pull/124403) | ListenableFuture addListener implementation already completed |
 
-`data/aacr.json` pins queries, commits, Git trees and index selection. Q07 is
-the first phrase decoded from a JSON-shaped natural tool input; the original
-is preserved in the source-review archive. Keep queries from the same PR in the
-same development/test partition. E01 likewise decodes its recorded one-element
-JSON-shaped string into an explicitly selected derived query. Both original
-inputs and transformations are retained in the review summary and archives;
-historical backend normalization is unknown.
+`data/aacr.json` pins queries, commits, Git trees and index selection. The
+source-review record documents how Q07 and E01 were decoded from JSON-shaped
+tool inputs. Keep queries from the same PR in the same development/test
+partition.
 
 ## Gold and scope
 
@@ -38,22 +36,19 @@ semantic coverage alone. Known retrieval misses remain diagnostic results.
 `gold/aacr-review.json` records independent source-review scope and limitations.
 Labels were reviewed by AI (exact model unknown), not a human; the sealed
 process does not guarantee perfect blindness or exhaustive answers. Q02 covers
-the local timestamp read/type chain, Q04 every local Aptos `block_timestamp`
-consumer (the Hubble conversion/import and both Movement reads), and Q05 one
-Rust type/field declaration. External time-unit specifications and
-conditional ABI/protobuf representations are not mandatory answers. Q07 covers
-new physical compressed chunks, not every historical or ALTER layout. E01
-covers type identity, entry/fast path, terminal dispatch, and success/failure
-callback delivery. Each two-span evidence group requires both spans.
-Concurrent-completion retries, wrappers, docs and tests are supplementary,
-not substitutes for this implementation chain.
+the local timestamp read/type chain, Q04 the Hubble conversion and import plus
+the `block_timestamp` reads in both Movement modules, and Q05 one Rust type/field
+declaration. External time-unit specifications and conditional ABI/protobuf
+representations are not mandatory answers. Q07 covers new physical compressed
+chunks. E01 covers type identity, entry/fast path, terminal dispatch, and
+success/failure callback delivery. Each two-span evidence group requires both
+spans. Concurrent-completion retries, wrappers, docs and tests are supplementary.
 
 The contributor retains the sealed review archive identified by filename and
 SHA-256 in that summary; obtain it to audit original findings and adjudications.
-Historical questions, Gold revisions and raw traces stay in that archive rather
-than becoming runtime dependencies. Public pinned sources suffice to reproduce
-retrieval. Source excerpts retain upstream licenses and notices in
-`gold/aacr-source-licenses.json`; Timescale includes its TSL terms.
+Public pinned sources suffice to reproduce retrieval. Source excerpts retain
+upstream licenses and notices in `gold/aacr-source-licenses.json`; Timescale
+includes its TSL terms.
 
 ## Reproduction
 
@@ -86,9 +81,12 @@ code extensions and the 1,000,000-byte limit remain. Index timeout is 60 minutes
 per repository; search timeout is 120 seconds per call. Missing calls and failed
 source/model/index identity checks are operational failures, not quality zeros.
 
-CI runs this suite through the existing retrieval workflow, report aggregation
-and PR publication. Reports and raw evidence artifacts are retained for 14 days;
-archive them separately for longer retention. Never relabel historical runs
-with a new input or Gold identity. The seven-query lock uses suite ID `aacr7`;
-older `aacr6` results retain their original identity and are not pooled with it.
-The earlier six queries and all their Gold targets are unchanged.
+The retrieval workflow publishes reports and raw evidence artifacts for 14 days.
+A successful aggregate requires verified source audits for all four pinned
+repositories and checks each query's corpus. PR comparisons use local embedding
+and require matching source and model hashes across baseline and candidate.
+The model hash covers the weights and tokenizer by logical filename. Identical
+copies from either mirror have the same hash. A cache with conflicting complete
+snapshots cannot establish a model identity.
+Manual remote runs record the source audit and leave the model artifact hash
+unavailable.

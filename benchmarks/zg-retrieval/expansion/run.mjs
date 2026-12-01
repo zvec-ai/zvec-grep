@@ -17,14 +17,14 @@ import {
   goldStagesMarkdown,
   writeGoldStages,
 } from "../reports/gold-stages.mjs";
-import { corpusManifest, modelArtifactManifest } from "../core/corpus.mjs";
+import { corpusManifest } from "../core/corpus.mjs";
 import { scoreFileRetrieval } from "../metrics/files.mjs";
 import { scoreNdcg } from "../metrics/ndcg.mjs";
 import {
   rankedLocations,
   summarizeRepeatedQuality,
 } from "../metrics/repetitions.mjs";
-import { prepareAacrRepository } from "./aacr.mjs";
+import { aacrModelArtifactManifest, prepareAacrRepository } from "./aacr.mjs";
 import { summarizeQaRetrieval } from "../metrics/entities.mjs";
 import { QA_ENTITY_METRICS, qaPercentCell } from "../reports/zg.mjs";
 import {
@@ -529,13 +529,14 @@ async function runGroup(pilot, group, candidate, options, report, mcp) {
         group.expectedIndexedFiles,
         `${pilot.name} corpus was not fully indexed`,
       );
-    const modelBefore = group.captureSourceInventory
-      ? await modelArtifactManifest(options.modelCache)
-      : null;
-    if (sourceBefore) {
+    const modelBefore =
+      sourceBefore && !embedding.remote
+        ? await aacrModelArtifactManifest(options.modelCache)
+        : null;
+    if (sourceBefore)
       await writeJson(join(evidence, "source-before.json"), sourceBefore);
+    if (modelBefore)
       await writeJson(join(evidence, "model-before.json"), modelBefore);
-    }
     const transport = new mcp.StdioClientTransport({
       command: command[0],
       args: command.slice(1),
@@ -677,17 +678,20 @@ async function runGroup(pilot, group, candidate, options, report, mcp) {
     );
     if (sourceBefore) {
       const sourceAfter = await corpusManifest(root);
-      const modelAfter = await modelArtifactManifest(options.modelCache);
       await writeJson(join(evidence, "source-after.json"), sourceAfter);
-      await writeJson(join(evidence, "model-after.json"), modelAfter);
+      const modelAfter = modelBefore
+        ? await aacrModelArtifactManifest(options.modelCache)
+        : null;
+      if (modelAfter)
+        await writeJson(join(evidence, "model-after.json"), modelAfter);
       assert.equal(
         sourceAfter.sha256,
         sourceBefore.sha256,
         "AACR source changed during retrieval",
       );
       assert.equal(
-        modelAfter.sha256,
-        modelBefore.sha256,
+        modelAfter?.sha256,
+        modelBefore?.sha256,
         "AACR embedding artifacts changed during retrieval",
       );
       assert.equal(
@@ -698,7 +702,7 @@ async function runGroup(pilot, group, candidate, options, report, mcp) {
       report.source_audits[group.id] = {
         commit: group.sourceCommit,
         source_sha256: sourceAfter.sha256,
-        model_sha256: modelAfter.sha256,
+        model_sha256: modelAfter?.sha256 ?? null,
         verified: true,
       };
     }
