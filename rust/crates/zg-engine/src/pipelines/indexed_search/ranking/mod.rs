@@ -11,7 +11,10 @@ use super::{
     stage_trace::StageTraceCollector,
 };
 use crate::{
-    api::context::{options::QueryFilter, result::SearchRankingTrace},
+    api::context::{
+        options::QueryFilter,
+        result::{MatchedBy, SearchRankingTrace},
+    },
     domain::{ContentKind, EntityMetadata, FileId},
 };
 use paths::Roles;
@@ -215,6 +218,32 @@ fn compare(a: &Scored, b: &Scored, a_score: f64, b_score: f64) -> Ordering {
         .then_with(|| a.hit.entity.id().as_str().cmp(b.hit.entity.id().as_str()))
 }
 
+#[derive(Default)]
+struct SelectedFile {
+    count: u32,
+    first_span: Option<(u64, u64)>,
+}
+
+impl SelectedFile {
+    fn factor(&self, item: &Scored, corroborated: bool) -> f64 {
+        let mut count = f64::from(self.count);
+        // Reserve some diversity pressure for the second result, even when
+        // both retrieval routes independently found a disjoint definition.
+        if self.count == 1
+            && corroborated
+            && item.hit.matched_by == MatchedBy::FtsAndVector
+            && let Some((a, b)) = self.first_span
+            && let Some((c, d)) = item.hit.entity.source_range().byte_offsets()
+            && a < b
+            && c < d
+            && (b <= c || d <= a)
+        {
+            count = 0.5;
+        }
+        1.0 / (1.0 + FILE_DECAY * count)
+    }
+}
+
 fn select(
     mut scored: Vec<Scored>,
     query: &QueryFeatures,
@@ -224,32 +253,28 @@ fn select(
     let single_file = scored
         .iter()
         .all(|s| s.hit.file.id() == scored[0].hit.file.id());
-    let mut selected_per_file = HashMap::<FileId, u32>::new();
+    let mut selected_per_file = HashMap::<FileId, SelectedFile>::new();
+    let corroborated = query.multi_term && policy.support_weight > 0.0;
     let mut output = Vec::with_capacity(code_ranks.len());
     for &rank in code_ranks {
-        let effective = |item: &Scored| {
-            let count = if single_file {
-                0
+        let factor = |item: &Scored| {
+            if single_file {
+                1.0
             } else {
                 selected_per_file
                     .get(&item.hit.file.id())
-                    .copied()
-                    .unwrap_or(0)
-            };
-            item.static_score / (1.0 + FILE_DECAY * f64::from(count))
+                    .map_or(1.0, |file| file.factor(item, corroborated))
+            }
         };
+        let effective = |item: &Scored| item.static_score * factor(item);
         let best = scored
             .iter()
             .enumerate()
             .min_by(|(_, a), (_, b)| compare(a, b, effective(a), effective(b)))
             .map_or(0, |(index, _)| index);
         let mut item = scored.swap_remove(best);
-        let count = selected_per_file.entry(item.hit.file.id()).or_default();
-        let factor = if single_file {
-            1.0
-        } else {
-            1.0 / (1.0 + FILE_DECAY * f64::from(*count))
-        };
+        let factor = factor(&item);
+        let file = selected_per_file.entry(item.hit.file.id()).or_default();
         item.hit.score = item.static_score * factor;
         item.hit.rank = rank;
         if let Some(trace) = item.hit.trace.as_mut() {
@@ -268,13 +293,16 @@ fn select(
                 path_overrides: item.overrides.names(),
                 path_factor: item.roles.factor(item.overrides),
                 static_score: item.static_score,
-                file_count_at_selection: *count,
+                file_count_at_selection: file.count,
                 diversity_factor: factor,
                 score: item.hit.score,
                 rank: item.hit.rank,
             });
         }
-        *count = count.saturating_add(1);
+        if file.count == 0 {
+            file.first_span = item.hit.entity.source_range().byte_offsets();
+        }
+        file.count = file.count.saturating_add(1);
         output.push(item.hit);
     }
     output

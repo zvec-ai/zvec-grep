@@ -272,6 +272,28 @@ fn documents_keep_fusion_order_and_scores_across_paths_and_repeated_files() {
 }
 
 #[test]
+fn two_route_support_qualifies_only_a_disjoint_second_result() {
+    let mut hits = extracted_hits(
+        "class Codec:\n    def unpack(self): return 1\n    def save(self): return 2",
+    );
+    let first = hits[1].entity.source_range().byte_offsets();
+    let mut file = SelectedFile {
+        count: 1,
+        first_span: first,
+    };
+    hits[2].matched_by = MatchedBy::FtsAndVector;
+    let (_, scored) = score_code(hits, &[], &QueryFilter::default(), 1.0, Policy::CURRENT);
+    assert_eq!(file.factor(&scored[2], true), 0.8);
+    assert_eq!(file.factor(&scored[2], false), 1.0 / 1.5);
+    assert_eq!(file.factor(&scored[1], true), 1.0 / 1.5);
+    file.first_span = scored[0].hit.entity.source_range().byte_offsets();
+    assert_eq!(file.factor(&scored[2], true), 1.0 / 1.5);
+    file.first_span = first;
+    file.count = 2;
+    assert_eq!(file.factor(&scored[2], true), 0.5);
+}
+
+#[test]
 fn mixed_results_promote_a_definition_from_below_cutoff_into_a_code_position() {
     let candidates = vec![
         document("guide", 1, "tests/guide.md", 1.0, 1),
