@@ -246,7 +246,7 @@ impl Scored {
     fn symbol_name(&self) -> Option<&str> {
         match self.hit.entity.metadata()? {
             EntityMetadata::Code(code) => code.symbol_name.as_deref(),
-            _ => None,
+            EntityMetadata::Markdown(_) => None,
         }
     }
 
@@ -265,8 +265,8 @@ impl Scored {
     }
 
     fn file_factor(&self, selected: u32) -> f64 {
-        // Count overlapping evidence in full. Independent code still pays a
-        // file penalty, but the total disjoint contribution stays below one.
+        // Fully corroborated distinct symbols contribute less than one in
+        // total. One-route evidence receives only part of this discount.
         let disjoint = f64::from(self.disjoint_selections);
         let discount = disjoint - disjoint / (1.0 + disjoint);
         let count = f64::from(selected) - self.independence_weight * discount;
