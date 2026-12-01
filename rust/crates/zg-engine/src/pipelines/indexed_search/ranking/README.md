@@ -61,9 +61,9 @@ The weaker member contributes at most half its normalized fusion score,
 scaled by the owner's path factor. An explicitly named member or a code
 reference in a recalled member's source disables the bonus for its owner.
 The members remain eligible for their own result slots.
-For multi-term searches, both FTS and vector support for a disjoint second
-code range in a file halve its usual file-count penalty. Later hits and
-overlapping ranges retain the normal decay.
+For multi-term searches, a candidate recalled by FTS and vector counts
+previous same-file selections with disjoint source ranges as `n/(1+n)`
+in total. Overlapping or unknown ranges count fully toward file decay.
 `path_overrides` lists roles exempted by query/scope, including those not present
 on a particular hit. Without trace, detailed explanation strings are not built.
 Serialized traces may omit `ranking`. Within a ranking trace, omitted

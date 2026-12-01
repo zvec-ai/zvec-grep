@@ -65,6 +65,7 @@ struct Scored {
     support_bonus: f64,
     support_count: u32,
     member_bonus: f64,
+    disjoint_selections: u32,
     roles: Roles,
     overrides: Roles,
 }
@@ -197,6 +198,7 @@ fn score_code(
                 support_bonus: 0.0,
                 support_count: 0,
                 member_bonus: 0.0,
+                disjoint_selections: 0,
                 roles,
                 overrides,
             }
@@ -218,28 +220,23 @@ fn compare(a: &Scored, b: &Scored, a_score: f64, b_score: f64) -> Ordering {
         .then_with(|| a.hit.entity.id().as_str().cmp(b.hit.entity.id().as_str()))
 }
 
-#[derive(Default)]
-struct SelectedFile {
-    count: u32,
-    first_span: Option<(u64, u64)>,
-}
-
-impl SelectedFile {
-    fn factor(&self, item: &Scored, corroborated: bool) -> f64 {
-        let mut count = f64::from(self.count);
-        // Reserve some diversity pressure for the second result, even when
-        // both retrieval routes independently found a disjoint definition.
-        if self.count == 1
-            && corroborated
-            && item.hit.matched_by == MatchedBy::FtsAndVector
-            && let Some((a, b)) = self.first_span
-            && let Some((c, d)) = item.hit.entity.source_range().byte_offsets()
-            && a < b
-            && c < d
-            && (b <= c || d <= a)
+impl Scored {
+    fn record_selection(&mut self, file: FileId, span: (u64, u64)) {
+        if self.hit.file.id() == file
+            && self.hit.matched_by == MatchedBy::FtsAndVector
+            && let Some((start, end)) = self.hit.entity.source_range().byte_offsets()
+            && start < end
+            && (span.1 <= start || end <= span.0)
         {
-            count = 0.5;
+            self.disjoint_selections += 1;
         }
+    }
+
+    fn file_factor(&self, selected: u32) -> f64 {
+        // Count overlapping evidence in full. Independent code still pays a
+        // file penalty, but the total disjoint contribution stays below one.
+        let disjoint = f64::from(self.disjoint_selections);
+        let count = f64::from(selected - self.disjoint_selections) + disjoint / (1.0 + disjoint);
         1.0 / (1.0 + FILE_DECAY * count)
     }
 }
@@ -253,7 +250,7 @@ fn select(
     let single_file = scored
         .iter()
         .all(|s| s.hit.file.id() == scored[0].hit.file.id());
-    let mut selected_per_file = HashMap::<FileId, SelectedFile>::new();
+    let mut selected_per_file = HashMap::<FileId, u32>::new();
     let corroborated = query.multi_term && policy.support_weight > 0.0;
     let mut output = Vec::with_capacity(code_ranks.len());
     for &rank in code_ranks {
@@ -263,7 +260,7 @@ fn select(
             } else {
                 selected_per_file
                     .get(&item.hit.file.id())
-                    .map_or(1.0, |file| file.factor(item, corroborated))
+                    .map_or(1.0, |&count| item.file_factor(count))
             }
         };
         let effective = |item: &Scored| item.static_score * factor(item);
@@ -274,7 +271,8 @@ fn select(
             .map_or(0, |(index, _)| index);
         let mut item = scored.swap_remove(best);
         let factor = factor(&item);
-        let file = selected_per_file.entry(item.hit.file.id()).or_default();
+        let file_id = item.hit.file.id();
+        let count = selected_per_file.entry(file_id).or_default();
         item.hit.score = item.static_score * factor;
         item.hit.rank = rank;
         if let Some(trace) = item.hit.trace.as_mut() {
@@ -293,16 +291,22 @@ fn select(
                 path_overrides: item.overrides.names(),
                 path_factor: item.roles.factor(item.overrides),
                 static_score: item.static_score,
-                file_count_at_selection: file.count,
+                file_count_at_selection: *count,
                 diversity_factor: factor,
                 score: item.hit.score,
                 rank: item.hit.rank,
             });
         }
-        if file.count == 0 {
-            file.first_span = item.hit.entity.source_range().byte_offsets();
+        if corroborated
+            && !single_file
+            && let Some(span) = item.hit.entity.source_range().byte_offsets()
+            && span.0 < span.1
+        {
+            for remaining in &mut scored {
+                remaining.record_selection(file_id, span);
+            }
         }
-        file.count = file.count.saturating_add(1);
+        *count = count.saturating_add(1);
         output.push(item.hit);
     }
     output

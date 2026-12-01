@@ -272,25 +272,38 @@ fn documents_keep_fusion_order_and_scores_across_paths_and_repeated_files() {
 }
 
 #[test]
-fn two_route_support_qualifies_only_a_disjoint_second_result() {
+fn two_route_support_discounts_only_disjoint_same_file_selections() {
     let mut hits = extracted_hits(
         "class Codec:\n    def unpack(self): return 1\n    def save(self): return 2",
     );
-    let first = hits[1].entity.source_range().byte_offsets();
-    let mut file = SelectedFile {
-        count: 1,
-        first_span: first,
-    };
+    let first = hits[1]
+        .entity
+        .source_range()
+        .byte_offsets()
+        .expect("method span");
+    let owner = hits[0]
+        .entity
+        .source_range()
+        .byte_offsets()
+        .expect("owner span");
+    let file = hits[0].file.id();
     hits[2].matched_by = MatchedBy::FtsAndVector;
-    let (_, scored) = score_code(hits, &[], &QueryFilter::default(), 1.0, Policy::CURRENT);
-    assert_eq!(file.factor(&scored[2], true), 0.8);
-    assert_eq!(file.factor(&scored[2], false), 1.0 / 1.5);
-    assert_eq!(file.factor(&scored[1], true), 1.0 / 1.5);
-    file.first_span = scored[0].hit.entity.source_range().byte_offsets();
-    assert_eq!(file.factor(&scored[2], true), 1.0 / 1.5);
-    file.first_span = first;
-    file.count = 2;
-    assert_eq!(file.factor(&scored[2], true), 0.5);
+    let (_, mut scored) = score_code(hits, &[], &QueryFilter::default(), 1.0, Policy::CURRENT);
+    scored[0].record_selection(file, first);
+    assert_eq!(scored[0].file_factor(1), 1.0 / 1.5);
+    let method = &mut scored[2];
+    method.record_selection(FileId::new(2), first);
+    assert_eq!(method.disjoint_selections, 0);
+    method.record_selection(file, owner);
+    assert_eq!(method.file_factor(1), 1.0 / 1.5);
+    method.record_selection(file, first);
+    assert_eq!(method.file_factor(2), 1.0 / 1.75);
+    method.record_selection(file, (owner.1, owner.1 + 1));
+    assert_eq!(method.disjoint_selections, 2);
+    assert_eq!(
+        method.file_factor(3),
+        1.0 / (1.0 + FILE_DECAY * (1.0 + 2.0 / 3.0))
+    );
 }
 
 #[test]
