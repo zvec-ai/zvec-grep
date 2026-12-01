@@ -2601,14 +2601,16 @@ mod tests {
         });
 
         super::merge_options(&mut pending, request(None));
-        let merged = pending.as_ref().unwrap();
+        let merged = pending
+            .as_ref()
+            .expect("queued request after repeating the model");
         assert_eq!(merged.endpoint.as_deref(), Some("https://a.test"));
         assert_eq!(merged.api_key.as_deref(), Some("saved-key"));
         assert_eq!(merged.runtime_api_key.as_deref(), Some("temporary-key"));
         assert!(merged.allow_remote);
 
         super::merge_options(&mut pending, request(Some("https://b.test")));
-        let merged = pending.unwrap();
+        let merged = pending.expect("queued request after changing the endpoint");
         assert_eq!(merged.endpoint.as_deref(), Some("https://b.test"));
         assert!(merged.api_key.is_none());
         assert!(merged.runtime_api_key.is_none());
