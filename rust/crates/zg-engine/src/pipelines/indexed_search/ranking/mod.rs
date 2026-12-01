@@ -1,6 +1,7 @@
 //! Rerank recalled code within the positions assigned to code by fusion.
 mod paths;
 mod pool_select;
+pub(super) use pool_select::{PoolSelectionPolicy, SelectionPool};
 mod query;
 mod support;
 
@@ -108,6 +109,7 @@ pub(super) fn rank_with_graph(
     graph_options: &GraphSearchOptions,
     mut observation: Option<&mut StageTraceCollector>,
 ) -> EngineResult<(Vec<SearchHit>, Vec<RelatedGraphItem>, Option<GraphSearchDiagnostics>)> {
+    let pool_policy = PoolSelectionPolicy::from_env();
     let result_count = limit.min(hits.len());
     let is_code = |hit: &SearchHit| hit.entity.content().kind() == ContentKind::Code;
     let slot_count = if observation.is_some() {
@@ -147,6 +149,7 @@ pub(super) fn rank_with_graph(
                 workspace_root,
                 storage,
                 graph_options,
+                pool_policy,
                 observation.as_deref_mut(),
             )? {
                 ranked_code = selected;
@@ -158,7 +161,7 @@ pub(super) fn rank_with_graph(
                     &query,
                     &code_ranks[..visible],
                     Policy::CURRENT,
-                    pool_select::PoolSelectionPolicy::from_env(),
+                    pool_policy,
                 );
             }
         } else {
@@ -167,7 +170,7 @@ pub(super) fn rank_with_graph(
                 &query,
                 &code_ranks[..visible],
                 Policy::CURRENT,
-                pool_select::PoolSelectionPolicy::from_env(),
+                pool_policy,
             );
         }
     }

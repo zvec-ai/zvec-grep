@@ -23,7 +23,7 @@ use crate::{
 
 use super::{
     pipeline::SearchHit,
-    ranking::{Policy, QueryFeatures, Roles, Scored},
+    ranking::{Policy, PoolSelectionPolicy, QueryFeatures, Roles, Scored},
     stage_trace::StageTraceCollector,
     storage::SearchStorage,
 };
@@ -79,6 +79,7 @@ pub(super) fn run_graph_ranking(
     workspace_root: &Path,
     storage: &dyn SearchStorage,
     options: &GraphSearchOptions,
+    pool_policy: PoolSelectionPolicy,
     observation: Option<&mut StageTraceCollector>,
 ) -> EngineResult<Option<(Vec<SearchHit>, Vec<RelatedGraphItem>, GraphSearchDiagnostics)>> {
     if options.mode == GraphSearchMode::Off || scored.is_empty() || code_ranks.is_empty() {
@@ -127,6 +128,7 @@ pub(super) fn run_graph_ranking(
         code_ranks,
         policy,
         options.policy,
+        pool_policy,
         policy_name,
         observation,
     );

@@ -20,7 +20,7 @@ use super::{
 };
 use crate::pipelines::indexed_search::{
     pipeline::SearchHit,
-    ranking::{FILE_DECAY, Policy, QueryFeatures, Scored, compare},
+    ranking::{FILE_DECAY, Policy, PoolSelectionPolicy, QueryFeatures, Scored, SelectionPool, compare},
     stage_trace::StageTraceCollector,
 };
 
@@ -213,6 +213,7 @@ pub(super) fn select_two_track(
     code_ranks: &[usize],
     policy: Policy,
     graph_policy: GraphRankingPolicy,
+    pool_policy: PoolSelectionPolicy,
     policy_name: &str,
     mut observation: Option<&mut StageTraceCollector>,
 ) -> (Vec<SearchHit>, Vec<RelatedGraphItem>, GraphSearchDiagnostics) {
@@ -245,6 +246,9 @@ pub(super) fn select_two_track(
                 .then(|| item.hit.entity.id().clone())
         })
         .collect();
+    let complement_pool = (graph_policy == GraphRankingPolicy::PatternTwoTrack
+        && pool_policy == PoolSelectionPolicy::Complement)
+        .then(|| SelectionPool::from_order(&scored, &static_order));
 
     // Compute Track 1 additive graph bonus for in-pool items.
     let mut in_pool_boosted = 0usize;
@@ -394,7 +398,7 @@ pub(super) fn select_two_track(
 
     // Track 2: Gated tail-slot backfill for high-confidence out-of-pool graph candidates.
     let mut backfilled_count = 0usize;
-    let selected_files: HashSet<FileId> =
+    let mut selected_files: HashSet<FileId> =
         selected_hits.iter().map(|hit| hit.file.id()).collect();
     let quota = tail_backfill_quota(code_ranks.len(), graph_policy);
     if quota > 0 && !expansion.out_of_pool_entities.is_empty() {
@@ -529,6 +533,28 @@ pub(super) fn select_two_track(
         }
     }
 
+    if let Some(obs) = observation {
+        for hit in &selected_hits {
+            let backfilled = hit.graph_evidence.as_ref().is_some_and(|ev| ev.backfilled);
+            obs.graph_rank(hit, hit.rank, backfilled);
+        }
+    }
+    if let Some(pool) = complement_pool {
+        let ranks = &code_ranks[..selected_hits.len()];
+        selected_hits = pool.apply(selected_hits, query, ranks, policy, pool_policy);
+        selected_files.clear();
+        selected_ranges_by_file.clear();
+        for hit in &selected_hits {
+            selected_files.insert(hit.file.id());
+            if let Some(span) = byte_interval(&hit.entity.source_range()) {
+                selected_ranges_by_file
+                    .entry(hit.file.id())
+                    .or_default()
+                    .push(span);
+            }
+        }
+    }
+
     // Trailing `related:` addendum: surface up to MAX_RELATED_ITEMS highest-confidence remaining
     // out-of-pool structural targets without evicting any Top-K hybrid hit.
     let mut related_items = Vec::new();
@@ -627,16 +653,6 @@ pub(super) fn select_two_track(
                 scope,
                 graph_evidence: build_graph_evidence(path, g, false, &expansion.node_labels),
             });
-        }
-    }
-
-    if let Some(obs) = observation.as_deref_mut() {
-        for hit in &selected_hits {
-            let backfilled = hit
-                .graph_evidence
-                .as_ref()
-                .is_some_and(|ev| ev.backfilled);
-            obs.graph_rank(hit, hit.rank, backfilled);
         }
     }
 

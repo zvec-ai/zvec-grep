@@ -19,7 +19,7 @@ const STATIC_WINDOW: usize = 20;
 const MAX_COMPLEMENT_SWAPS: usize = 2;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum PoolSelectionPolicy {
+pub(in crate::pipelines::indexed_search) enum PoolSelectionPolicy {
     Baseline,
     Dedup,
     Complement,
@@ -53,6 +53,11 @@ struct ScoredMeta {
     symbol_match: &'static str,
 }
 
+pub(in crate::pipelines::indexed_search) struct SelectionPool {
+    static_pool: Vec<Scored>,
+    meta_by_id: HashMap<EntityId, ScoredMeta>,
+}
+
 /// Apply opt-in fixed-pool selection policy (B or C) on top of the exact baseline A selection.
 pub(super) fn select_with_pool_policy(
     scored: Vec<Scored>,
@@ -65,73 +70,99 @@ pub(super) fn select_with_pool_policy(
         return super::select(scored, query, code_ranks, policy);
     }
 
-    // Build lightweight metadata table without cloning source strings.
-    let meta_by_id: HashMap<EntityId, ScoredMeta> = scored
-        .iter()
-        .map(|s| {
-            (
-                s.hit.entity.id().clone(),
-                ScoredMeta {
-                    base: s.base,
-                    symbol_match: s.symbol_match,
-                },
-            )
-        })
-        .collect();
-
-    // Identify static top-20 by index first, then clone ONLY those <= 20 items.
     let mut order: Vec<usize> = (0..scored.len()).collect();
-    order.sort_by(|&a, &b| compare(&scored[a], &scored[b], scored[a].static_score, scored[b].static_score));
-    order.truncate(STATIC_WINDOW);
-    let static_pool: Vec<Scored> = order.into_iter().map(|i| scored[i].clone()).collect();
+    order.sort_by(|&a, &b| {
+        compare(
+            &scored[a],
+            &scored[b],
+            scored[a].static_score,
+            scored[b].static_score,
+        )
+    });
+    let pool = SelectionPool::from_order(&scored, &order);
+    let baseline = super::select(scored, query, code_ranks, policy);
+    pool.apply(baseline, query, code_ranks, policy, pool_policy)
+}
 
-    // Group A: exact baseline selection and its exact rendered byte budget.
-    let baseline_hits = super::select(scored, query, code_ranks, policy);
-    let byte_budget = total_rendered_bytes(&baseline_hits, code_ranks);
+impl SelectionPool {
+    pub(in crate::pipelines::indexed_search) fn from_order(
+        scored: &[Scored],
+        order: &[usize],
+    ) -> Self {
+        let meta_by_id = scored
+            .iter()
+            .map(|s| {
+                (
+                    s.hit.entity.id().clone(),
+                    ScoredMeta {
+                        base: s.base,
+                        symbol_match: s.symbol_match,
+                    },
+                )
+            })
+            .collect();
 
-    // Group B: protect #1 and exact/high-confidence hits, release lower-ranked contained slots,
-    // and backfill from static top-20 within the exact rendered byte budget.
-    let mut selected = apply_dedup_backfill(
-        baseline_hits,
-        &static_pool,
-        &meta_by_id,
-        code_ranks,
-        byte_budget,
-        query,
-        policy,
-        pool_policy,
-    );
+        let static_pool = order
+            .iter()
+            .take(STATIC_WINDOW)
+            .map(|&i| scored[i].clone())
+            .collect();
+        Self {
+            static_pool,
+            meta_by_id,
+        }
+    }
 
-    if pool_policy == PoolSelectionPolicy::Complement {
-        apply_complementary_swaps(
-            &mut selected,
-            &static_pool,
-            &meta_by_id,
+    pub(in crate::pipelines::indexed_search) fn apply(
+        &self,
+        baseline_hits: Vec<SearchHit>,
+        query: &QueryFeatures,
+        code_ranks: &[usize],
+        policy: Policy,
+        pool_policy: PoolSelectionPolicy,
+    ) -> Vec<SearchHit> {
+        let byte_budget = total_rendered_bytes(&baseline_hits, code_ranks);
+
+        // Release covered slots before looking for complementary evidence.
+        let mut selected = apply_dedup_backfill(
+            baseline_hits,
+            &self.static_pool,
             code_ranks,
             byte_budget,
             query,
             policy,
             pool_policy,
         );
-    }
 
-    // Final safety guarantee: never exceed baseline rendered byte budget.
-    for (hit, &rank) in selected.iter_mut().zip(code_ranks) {
-        hit.rank = rank;
-        if let Some(trace) = hit.trace.as_mut()
-            && let Some(ranking) = trace.ranking.as_mut()
-        {
-            ranking.rank = rank;
+        if pool_policy == PoolSelectionPolicy::Complement {
+            apply_complementary_swaps(
+                &mut selected,
+                &self.static_pool,
+                &self.meta_by_id,
+                code_ranks,
+                byte_budget,
+                query,
+                policy,
+                pool_policy,
+            );
         }
+
+        for (hit, &rank) in selected.iter_mut().zip(code_ranks) {
+            hit.rank = rank;
+            if let Some(trace) = hit.trace.as_mut()
+                && let Some(ranking) = trace.ranking.as_mut()
+            {
+                ranking.rank = rank;
+            }
+        }
+        selected
     }
-    selected
 }
 
 #[allow(clippy::too_many_arguments)]
 fn apply_dedup_backfill(
     mut selected: Vec<SearchHit>,
     static_pool: &[Scored],
-    meta_by_id: &HashMap<EntityId, ScoredMeta>,
     code_ranks: &[usize],
     byte_budget: usize,
     query: &QueryFeatures,
@@ -143,6 +174,9 @@ fn apply_dedup_backfill(
     // evicted by lower-ranked parent classes because we require `i < j`.
     let mut redundant_indices = Vec::new();
     for j in 1..selected.len() {
+        if selected[j].graph_evidence.is_some() {
+            continue;
+        }
         let Some((s_j, e_j)) = byte_interval(&selected[j].entity.source_range()) else {
             continue;
         };
@@ -158,7 +192,6 @@ fn apply_dedup_backfill(
             redundant_indices.push(j);
         }
     }
-    let _ = meta_by_id;
 
     if redundant_indices.is_empty() {
         return selected;
@@ -525,6 +558,9 @@ fn net_coverage_preserves_all(
 }
 
 fn is_protected_slot(hit: &SearchHit, meta_by_id: &HashMap<EntityId, ScoredMeta>) -> bool {
+    if hit.graph_evidence.is_some() {
+        return true;
+    }
     let Some(meta) = meta_by_id.get(hit.entity.id()) else {
         return true;
     };
@@ -836,6 +872,56 @@ mod tests {
             roles: Roles::default(),
             overrides: Roles::default(),
         }
+    }
+
+    #[test]
+    fn graph_evidence_protects_a_contained_code_slot_after_graph_selection() {
+        let query = QueryFeatures::new("cumprod");
+        let make = |id, file, start, end, body, rank| {
+            make_scored(
+                id,
+                file,
+                "agg.py",
+                start,
+                end,
+                body,
+                "cumprod",
+                "none",
+                0.3,
+                1.0,
+                MatchedBy::Fts,
+                rank,
+            )
+        };
+        let scored = vec![
+            make("parent", 1, 0, 100, "class Aggregations", 1),
+            make("child", 1, 10, 40, "def cumprod(self): pass", 2),
+            make("other", 2, 0, 15, "cumprod", 3),
+        ];
+        let pool = SelectionPool::from_order(&scored, &[0, 1, 2]);
+        let mut initial = vec![scored[0].hit.clone(), scored[1].hit.clone()];
+        let apply = |hits| {
+            pool.apply(
+                hits,
+                &query,
+                &[2, 4],
+                Policy::CURRENT,
+                PoolSelectionPolicy::Complement,
+            )
+        };
+        assert_eq!(apply(initial.clone())[1].entity.id().as_str(), "other");
+        initial[1].graph_evidence = Some(crate::api::context::result::GraphEvidence {
+            hops: Vec::new(),
+            graph_score: 0.8,
+            pattern: "P1".into(),
+            backfilled: false,
+            source_focus: None,
+        });
+        assert!(is_protected_slot(&initial[1], &pool.meta_by_id));
+        let selected = apply(initial);
+        assert_eq!(selected[1].entity.id().as_str(), "child");
+        assert_eq!(selected[1].rank, 4);
+        assert!(selected[1].graph_evidence.is_some());
     }
 
     #[test]

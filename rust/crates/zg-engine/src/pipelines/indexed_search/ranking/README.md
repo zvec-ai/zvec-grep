@@ -65,6 +65,15 @@ ranking and selection. Monitor both `load_results` and `ranking` timings to
 account for candidate loading and scoring costs. Ranking uses stored metadata
 without scanning source files or widening recall.
 
+With `ZG_SELECTION_POLICY=C` (or `complement`) in the daemon environment,
+`pattern_two_track` applies fixed-pool selection after graph backfill. It
+uses the original static top 20 and the graph list's estimated rendering
+budget. Both containment deduplication and complementary swaps preserve the
+first code slot and hits carrying graph evidence. The final code selection
+determines which ranges qualify for the trailing `related:` section.
+In stage traces, `graph_rank` is the position before this step and
+`final_rank` is the returned position.
+
 The tests exercise definition promotion before the result limit, symbol roles,
 path exceptions, deterministic ties, and dynamic file diversity. Validate
 weight changes by language and query intent; file-only labels can overstate
