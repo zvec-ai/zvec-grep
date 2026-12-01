@@ -1,0 +1,4410 @@
+{
+  "schema_version": 1,
+  "suite": "vidore-v3-hr-text20",
+  "dataset": "vidore/vidore_v3_hr",
+  "revision": "0cdf0979f2c5a0fd3e335e6373b9da48a9fe3bc3",
+  "license": "CC-BY-4.0",
+  "attribution": "ViDoRe v3 authors; European Union source reports. See dataset card and per-document URLs.",
+  "selection": {
+    "documents": "Eight shortest complete documents sorted by (page_number, doc_id); first six query pool, final two distractors.",
+    "queries": "English; query content_type exactly Text; all positive qrels exactly Text, nonempty boxes, all target docs in query pool. Sort eligible query_id ascending, select floor(i*(n-1)/19) for i=0..19. No selection on retrieval outputs.",
+    "eligible_queries": 42,
+    "selected_indices": [
+      0, 2, 4, 6, 8, 10, 12, 15, 17, 19, 21, 23, 25, 28, 30, 32, 34, 36, 38, 41
+    ],
+    "native_text_audit": "pypdf 5.1.0 checks all source page counts and nonempty native text on each target page; human source annotations imported without changing relevance.",
+    "independent_visual_review": "Not yet independently reviewed against every original PDF; imported human gold plus mechanical file/page/coordinate/native-text audit. No new labels invented."
+  },
+  "source_files": [
+    {
+      "url": "https://huggingface.co/datasets/vidore/vidore_v3_hr/resolve/0cdf0979f2c5a0fd3e335e6373b9da48a9fe3bc3/queries/test-00000-of-00001.parquet",
+      "sha256": "bbf0bfa70498e036e93b4b4567e37ce23ad3a658f2b7dd3567bbd70285c03606"
+    },
+    {
+      "url": "https://huggingface.co/datasets/vidore/vidore_v3_hr/resolve/0cdf0979f2c5a0fd3e335e6373b9da48a9fe3bc3/qrels/test-00000-of-00001.parquet",
+      "sha256": "cebab8cba5e9c283de546a88ed1a99df2e4aa7fdfd6ea14e6332f94fda80040a"
+    },
+    {
+      "url": "https://huggingface.co/datasets/vidore/vidore_v3_hr/resolve/0cdf0979f2c5a0fd3e335e6373b9da48a9fe3bc3/documents_metadata/test-00000-of-00001.parquet",
+      "sha256": "f002723055c1dc73cf998bc9b5bd5fb8be315624e2f977b0b7a86811d9565c6c"
+    }
+  ],
+  "corpus_mapping_sha256": "f4e46a4071981ec614054b5036b2486fbcb6aad71ca98bc9c7c76f57f9606fcd",
+  "documents": [
+    {
+      "file_name": "a_demographic_perspective_on_the_future_of_european-KJ0125152ENN.pdf",
+      "doc_id": "a_demographic_perspective_on_the_future_of_european-KJ0125152ENN",
+      "url": "https://op.europa.eu/en/publication-detail/-/publication/a73475cb-f4d1-11ef-b7db-01aa75ed71a1",
+      "doc_type": "report",
+      "doc_language": "english",
+      "doc_year": 2024,
+      "visual_types": ["text", "chart"],
+      "page_number": 20,
+      "license": "cc-by-4.0",
+      "path": "a_demographic_perspective_on_the_future_of_european-KJ0125152ENN.pdf",
+      "pages": 20,
+      "download_url": "https://huggingface.co/datasets/vidore/vidore_v3_hr/resolve/0cdf0979f2c5a0fd3e335e6373b9da48a9fe3bc3/pdfs/a_demographic_perspective_on_the_future_of_european-KJ0125152ENN.pdf",
+      "sha256": "685ecfda8fa0c1ab537d8120a5dd1f04c703bde671de3c7104a992fd8edf26e0",
+      "bytes": 2040150,
+      "role": "query_pool"
+    },
+    {
+      "file_name": "employment_and_social_developments_in_europe-KE0125067ENN.pdf",
+      "doc_id": "employment_and_social_developments_in_europe-KE0125067ENN",
+      "url": "https://op.europa.eu/en/publication-detail/-/publication/0d3a6893-15b9-11f0-b1a3-01aa75ed71a1/language-en",
+      "doc_type": "report",
+      "doc_language": "english",
+      "doc_year": 2024,
+      "visual_types": ["text", "chart", "table"],
+      "page_number": 25,
+      "license": "cc-by-4.0",
+      "path": "employment_and_social_developments_in_europe-KE0125067ENN.pdf",
+      "pages": 25,
+      "download_url": "https://huggingface.co/datasets/vidore/vidore_v3_hr/resolve/0cdf0979f2c5a0fd3e335e6373b9da48a9fe3bc3/pdfs/employment_and_social_developments_in_europe-KE0125067ENN.pdf",
+      "sha256": "1b347c2b832740be3abf136eeedc6f7bbacbf162c33c0227fa611cbfb9e31615",
+      "bytes": 1809747,
+      "role": "query_pool"
+    },
+    {
+      "file_name": "european_network_of_public_employment_services_annual-KE0124024ENN.pdf",
+      "doc_id": "european_network_of_public_employment_services_annual-KE0124024ENN",
+      "url": "https://op.europa.eu/en/publication-detail/-/publication/4784df9c-ee71-11ef-b5e9-01aa75ed71a1/language-en",
+      "doc_type": "report",
+      "doc_language": "english",
+      "doc_year": 2024,
+      "visual_types": ["image", "text", "chart", "table"],
+      "page_number": 31,
+      "license": "cc-by-4.0",
+      "path": "european_network_of_public_employment_services_annual-KE0124024ENN.pdf",
+      "pages": 31,
+      "download_url": "https://huggingface.co/datasets/vidore/vidore_v3_hr/resolve/0cdf0979f2c5a0fd3e335e6373b9da48a9fe3bc3/pdfs/european_network_of_public_employment_services_annual-KE0124024ENN.pdf",
+      "sha256": "df8794d0bf1f00124e66a705f91915e824d4077ec0ac9edfb550608b1c08337f",
+      "bytes": 5987734,
+      "role": "query_pool"
+    },
+    {
+      "file_name": "research_perspectives_on_the_future_of_work-KI0124087ENN.pdf",
+      "doc_id": "research_perspectives_on_the_future_of_work-KI0124087ENN",
+      "url": "https://op.europa.eu/en/publication-detail/-/publication/56fbf6a4-defd-11ef-be2a-01aa75ed71a1/language-en",
+      "doc_type": "report",
+      "doc_language": "english",
+      "doc_year": 2024,
+      "visual_types": ["image", "text"],
+      "page_number": 38,
+      "license": "cc-by-4.0",
+      "path": "research_perspectives_on_the_future_of_work-KI0124087ENN.pdf",
+      "pages": 38,
+      "download_url": "https://huggingface.co/datasets/vidore/vidore_v3_hr/resolve/0cdf0979f2c5a0fd3e335e6373b9da48a9fe3bc3/pdfs/research_perspectives_on_the_future_of_work-KI0124087ENN.pdf",
+      "sha256": "1d2cfad34e3730be47abed627d0c97c706345a44324a5baee7ce350d9ed522d3",
+      "bytes": 762935,
+      "role": "query_pool"
+    },
+    {
+      "file_name": "estimating_labour_market_transitions_and_skills_investment-KE0125066ENN.pdf",
+      "doc_id": "estimating_labour_market_transitions_and_skills_investment-KE0125066ENN",
+      "url": "https://op.europa.eu/fr/publication-detail/-/publication/4826f429-0545-11f0-b1a3-01aa75ed71a1/language-en",
+      "doc_type": "report",
+      "doc_language": "english",
+      "doc_year": 2024,
+      "visual_types": ["image", "text", "chart", "table"],
+      "page_number": 47,
+      "license": "cc-by-4.0",
+      "path": "estimating_labour_market_transitions_and_skills_investment-KE0125066ENN.pdf",
+      "pages": 47,
+      "download_url": "https://huggingface.co/datasets/vidore/vidore_v3_hr/resolve/0cdf0979f2c5a0fd3e335e6373b9da48a9fe3bc3/pdfs/estimating_labour_market_transitions_and_skills_investment-KE0125066ENN.pdf",
+      "sha256": "0ea898b80b584e64a0d1c19ec5dc49873281e500a53f27c6d603584ed1cb9106",
+      "bytes": 3310414,
+      "role": "query_pool"
+    },
+    {
+      "file_name": "recruitment_working_conditions_career_development-KI0124000ENN.pdf",
+      "doc_id": "recruitment_working_conditions_career_development-KI0124000ENN",
+      "url": "https://op.europa.eu/en/publication-detail/-/publication/59cac2b3-70b0-11ef-a8ba-01aa75ed71a1/language-en",
+      "doc_type": "report",
+      "doc_language": "english",
+      "doc_year": 2024,
+      "visual_types": ["image", "text", "chart", "table"],
+      "page_number": 50,
+      "license": "cc-by-4.0",
+      "path": "recruitment_working_conditions_career_development-KI0124000ENN.pdf",
+      "pages": 50,
+      "download_url": "https://huggingface.co/datasets/vidore/vidore_v3_hr/resolve/0cdf0979f2c5a0fd3e335e6373b9da48a9fe3bc3/pdfs/recruitment_working_conditions_career_development-KI0124000ENN.pdf",
+      "sha256": "412ea0cd6a31a0fa3cade6952249583a3c6549fffc936b0690670994c62ccff7",
+      "bytes": 1071072,
+      "role": "query_pool"
+    },
+    {
+      "file_name": "future-oriented_occupations_in_the_eu-KE0125043ENN.pdf",
+      "doc_id": "future-oriented_occupations_in_the_eu-KE0125043ENN",
+      "url": "https://op.europa.eu/fr/publication-detail/-/publication/5ca1d094-08b0-11f0-b1a3-01aa75ed71a1/language-en",
+      "doc_type": "report",
+      "doc_language": "english",
+      "doc_year": 2024,
+      "visual_types": ["text", "chart", "table"],
+      "page_number": 51,
+      "license": "cc-by-4.0",
+      "path": "future-oriented_occupations_in_the_eu-KE0125043ENN.pdf",
+      "pages": 51,
+      "download_url": "https://huggingface.co/datasets/vidore/vidore_v3_hr/resolve/0cdf0979f2c5a0fd3e335e6373b9da48a9fe3bc3/pdfs/future-oriented_occupations_in_the_eu-KE0125043ENN.pdf",
+      "sha256": "5bf0319a97dbeb45b6941547912ceb19198841bd0f75d57a8a569ff4fe770965",
+      "bytes": 4693321,
+      "role": "distractor"
+    },
+    {
+      "file_name": "undeclared_care_work_in_the_eu-TJ0125004ENN.pdf",
+      "doc_id": "undeclared_care_work_in_the_eu-TJ0125004ENN",
+      "url": "https://op.europa.eu/en/publication-detail/-/publication/4d072e4f-0ac0-11f0-b1a3-01aa75ed71a1/language-en",
+      "doc_type": "report",
+      "doc_language": "english",
+      "doc_year": 2024,
+      "visual_types": ["text", "chart"],
+      "page_number": 52,
+      "license": "cc-by-4.0",
+      "path": "undeclared_care_work_in_the_eu-TJ0125004ENN.pdf",
+      "pages": 52,
+      "download_url": "https://huggingface.co/datasets/vidore/vidore_v3_hr/resolve/0cdf0979f2c5a0fd3e335e6373b9da48a9fe3bc3/pdfs/undeclared_care_work_in_the_eu-TJ0125004ENN.pdf",
+      "sha256": "77cd118bcda7694be496ced12a80c9f456f7131ecae5a4d0dbb94f3fe8c67f46",
+      "bytes": 544164,
+      "role": "distractor"
+    }
+  ],
+  "tasks": [
+    {
+      "id": "hr-4",
+      "query": "estimated skilled labor needs for EU green transition by 2030",
+      "original_query": {
+        "query_id": 4,
+        "query": "estimated skilled labor needs for EU green transition by 2030",
+        "language": "english",
+        "query_types": ["extractive", "numerical"],
+        "query_format": "keyword",
+        "content_type": ["Text"],
+        "raw_answers": [
+          "The estimated skilled labor needs for the EU's green transition by 2030 range from 130,000 to 145,000."
+        ],
+        "query_generator": "sdg",
+        "query_generation_pipeline": "custom_pipeline",
+        "source_type": "summary",
+        "query_type_for_generation": "extractive",
+        "answer": "The estimated skilled labor needs for the EU's green transition by 2030 range from 130,000 to 145,000."
+      },
+      "targets": [
+        {
+          "path": "estimating_labour_market_transitions_and_skills_investment-KE0125066ENN.pdf",
+          "page": 3,
+          "corpus_id": 12,
+          "image_size": [1654, 2339],
+          "score": 1,
+          "alternatives": [
+            {
+              "annotator": 0,
+              "boxes": [
+                [
+                  0.08585247883917775, 0.11030354852501069, 0.9165659008464329,
+                  0.6361693031209918
+                ]
+              ]
+            }
+          ],
+          "original_qrel": {
+            "query_id": 4,
+            "corpus_id": 12,
+            "score": 1,
+            "content_type": ["Text"],
+            "bounding_boxes": [
+              {
+                "annotator": 0,
+                "x1": 142,
+                "x2": 1516,
+                "y1": 258,
+                "y2": 1488
+              }
+            ]
+          }
+        },
+        {
+          "path": "estimating_labour_market_transitions_and_skills_investment-KE0125066ENN.pdf",
+          "page": 32,
+          "corpus_id": 25,
+          "image_size": [1654, 2339],
+          "score": 1,
+          "alternatives": [
+            {
+              "annotator": 0,
+              "boxes": [
+                [
+                  0.11910519951632406, 0.23899102180418982, 0.905683192261185,
+                  0.4681487815305686
+                ]
+              ]
+            }
+          ],
+          "original_qrel": {
+            "query_id": 4,
+            "corpus_id": 25,
+            "score": 1,
+            "content_type": ["Text"],
+            "bounding_boxes": [
+              {
+                "annotator": 0,
+                "x1": 197,
+                "x2": 1498,
+                "y1": 559,
+                "y2": 1095
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "hr-11",
+      "query": "Does the Regional Green Transition Vulnerability Index show that wealthier regions reliant on polluting sectors face greater risk than poorer regions with comparable industrial profiles?",
+      "original_query": {
+        "query_id": 11,
+        "query": "Does the Regional Green Transition Vulnerability Index show that wealthier regions reliant on polluting sectors face greater risk than poorer regions with comparable industrial profiles?",
+        "language": "english",
+        "query_types": ["boolean"],
+        "query_format": "question",
+        "content_type": ["Text"],
+        "raw_answers": [
+          "No, the Regional Green Transition Vulnerability Index does not show that wealthier regions face a greater risk. It shows that both wealthy and poor regions can be vulnerable, with the primary risk factor being a high concentration of polluting industries, regardless of the region's overall income level."
+        ],
+        "query_generator": "sdg",
+        "query_generation_pipeline": "custom_pipeline",
+        "source_type": "summary",
+        "query_type_for_generation": "boolean",
+        "answer": "No, the Regional Green Transition Vulnerability Index does not show that wealthier regions face greater risk than poorer regions with comparable industrial profiles. It shows that vulnerability is driven by a high concentration of polluting industries, regardless of the region's income level."
+      },
+      "targets": [
+        {
+          "path": "research_perspectives_on_the_future_of_work-KI0124087ENN.pdf",
+          "page": 22,
+          "corpus_id": 932,
+          "image_size": [1386, 1970],
+          "score": 2,
+          "alternatives": [
+            {
+              "annotator": 0,
+              "boxes": [
+                [
+                  0.1038961038961039, 0.2984771573604061, 0.898989898989899,
+                  0.5639593908629441
+                ]
+              ]
+            }
+          ],
+          "original_qrel": {
+            "query_id": 11,
+            "corpus_id": 932,
+            "score": 2,
+            "content_type": ["Text"],
+            "bounding_boxes": [
+              {
+                "annotator": 0,
+                "x1": 144,
+                "x2": 1246,
+                "y1": 588,
+                "y2": 1111
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "hr-24",
+      "query": "Compare the roles of public employment services in supporting green transition versus attracting third-country workers based on current initiatives and challenges.",
+      "original_query": {
+        "query_id": 24,
+        "query": "Compare the roles of public employment services in supporting green transition versus attracting third-country workers based on current initiatives and challenges.",
+        "language": "english",
+        "query_types": ["compare-contrast"],
+        "query_format": "instruction",
+        "content_type": ["Text"],
+        "raw_answers": [
+          "Public employment services support the green transition by implementing training programs, providing green jobs, and collaborating with experts. For attracting third-country workers, PES focuses on tasks like work permits, labour market tests, and also gets involved in recruiting under bilateral agreements."
+        ],
+        "query_generator": "sdg",
+        "query_generation_pipeline": "gretel",
+        "source_type": "summary",
+        "query_type_for_generation": "compare-contrast",
+        "answer": "Public employment services support the green transition by implementing training programs, creating green jobs, and collaborating with experts, while facing challenges such as defining green jobs. For attracting third-country workers, PES focus on work permits, labour market tests, and recruitment under bilateral agreements, often involving administrative tasks and labour market intelligence."
+      },
+      "targets": [
+        {
+          "path": "european_network_of_public_employment_services_annual-KE0124024ENN.pdf",
+          "page": 13,
+          "corpus_id": 1033,
+          "image_size": [1654, 2339],
+          "score": 2,
+          "alternatives": [
+            {
+              "annotator": 0,
+              "boxes": [
+                [
+                  0.5139056831922612, 0.6844805472424113, 0.8760580411124547,
+                  0.7811030354852501
+                ],
+                [
+                  0.12273276904474002, 0.6844805472424113, 0.4909310761789601,
+                  0.8820008550662677
+                ],
+                [
+                  0.1777509068923821, 0.5878580589995724, 0.848851269649335,
+                  0.6412997007268063
+                ],
+                [
+                  0.18440145102781136, 0.38862761864044465, 0.8500604594921403,
+                  0.51004702864472
+                ],
+                [
+                  0.12091898428053205, 0.10303548525010689, 0.4957678355501814,
+                  0.27233860624198375
+                ]
+              ]
+            }
+          ],
+          "original_qrel": {
+            "query_id": 24,
+            "corpus_id": 1033,
+            "score": 2,
+            "content_type": ["Text"],
+            "bounding_boxes": [
+              {
+                "annotator": 0,
+                "x1": 850,
+                "x2": 1449,
+                "y1": 1601,
+                "y2": 1827
+              },
+              {
+                "annotator": 0,
+                "x1": 203,
+                "x2": 812,
+                "y1": 1601,
+                "y2": 2063
+              },
+              {
+                "annotator": 0,
+                "x1": 294,
+                "x2": 1404,
+                "y1": 1375,
+                "y2": 1500
+              },
+              {
+                "annotator": 0,
+                "x1": 305,
+                "x2": 1406,
+                "y1": 909,
+                "y2": 1193
+              },
+              {
+                "annotator": 0,
+                "x1": 200,
+                "x2": 820,
+                "y1": 241,
+                "y2": 637
+              }
+            ]
+          }
+        },
+        {
+          "path": "european_network_of_public_employment_services_annual-KE0124024ENN.pdf",
+          "page": 26,
+          "corpus_id": 1047,
+          "image_size": [1654, 2339],
+          "score": 1,
+          "alternatives": [
+            {
+              "annotator": 0,
+              "boxes": [
+                [
+                  0.1154776299879081, 0.34031637451902524, 0.49758162031438935,
+                  0.44890979050876445
+                ]
+              ]
+            }
+          ],
+          "original_qrel": {
+            "query_id": 24,
+            "corpus_id": 1047,
+            "score": 1,
+            "content_type": ["Text"],
+            "bounding_boxes": [
+              {
+                "annotator": 0,
+                "x1": 191,
+                "x2": 823,
+                "y1": 796,
+                "y2": 1050
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "hr-39",
+      "query": "Does the reliability of Eurostat's data assessments influence the observed labor mobility trends in Ireland?",
+      "original_query": {
+        "query_id": 39,
+        "query": "Does the reliability of Eurostat's data assessments influence the observed labor mobility trends in Ireland?",
+        "language": "english",
+        "query_types": ["boolean"],
+        "query_format": "question",
+        "content_type": ["Text"],
+        "raw_answers": [
+          "Yes, the reliability of Eurostat data, particularly from the EU Labour Force Survey (EU-LFS), does influence observed labor mobility trends in Ireland."
+        ],
+        "query_generator": "sdg",
+        "query_generation_pipeline": "custom_pipeline",
+        "source_type": "summary",
+        "query_type_for_generation": "boolean",
+        "answer": "Yes, the reliability of Eurostat's data, particularly from the EU Labour Force Survey (EU-LFS), influences observed labor mobility trends in Ireland, as data reliability warnings and small sample sizes affect the display and interpretation of sectoral mobility results."
+      },
+      "targets": [
+        {
+          "path": "estimating_labour_market_transitions_and_skills_investment-KE0125066ENN.pdf",
+          "page": 21,
+          "corpus_id": 13,
+          "image_size": [1654, 2339],
+          "score": 1,
+          "alternatives": [
+            {
+              "annotator": 0,
+              "boxes": [
+                [
+                  0.14087061668681983, 0.1410859341598974, 0.8821039903264812,
+                  0.21419410004275333
+                ]
+              ]
+            }
+          ],
+          "original_qrel": {
+            "query_id": 39,
+            "corpus_id": 13,
+            "score": 1,
+            "content_type": ["Text"],
+            "bounding_boxes": [
+              {
+                "annotator": 0,
+                "x1": 233,
+                "x2": 1459,
+                "y1": 330,
+                "y2": 501
+              }
+            ]
+          }
+        },
+        {
+          "path": "estimating_labour_market_transitions_and_skills_investment-KE0125066ENN.pdf",
+          "page": 44,
+          "corpus_id": 38,
+          "image_size": [1654, 2339],
+          "score": 1,
+          "alternatives": [
+            {
+              "annotator": 0,
+              "boxes": [
+                [
+                  0.14207980652962515, 0.5404018811457888, 0.8845223700120919,
+                  0.7161179991449337
+                ]
+              ]
+            }
+          ],
+          "original_qrel": {
+            "query_id": 39,
+            "corpus_id": 38,
+            "score": 1,
+            "content_type": ["Text"],
+            "bounding_boxes": [
+              {
+                "annotator": 0,
+                "x1": 235,
+                "x2": 1463,
+                "y1": 1264,
+                "y2": 1675
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "hr-46",
+      "query": "factors contributing to EU labour market resilience amid economic slowdown",
+      "original_query": {
+        "query_id": 46,
+        "query": "factors contributing to EU labour market resilience amid economic slowdown",
+        "language": "english",
+        "query_types": ["open-ended"],
+        "query_format": "keyword",
+        "content_type": ["Text"],
+        "raw_answers": [
+          "The factors contributing to EU labor market resilience amid economic slowdown are labor hoarding and the labor force participation rate."
+        ],
+        "query_generator": "sdg",
+        "query_generation_pipeline": "gretel",
+        "source_type": "summary",
+        "query_type_for_generation": "open-ended",
+        "answer": "The factors contributing to EU labor market resilience amid economic slowdown are labor hoarding and the labor force participation rate."
+      },
+      "targets": [
+        {
+          "path": "employment_and_social_developments_in_europe-KE0125067ENN.pdf",
+          "page": 5,
+          "corpus_id": 861,
+          "image_size": [1654, 2339],
+          "score": 1,
+          "alternatives": [
+            {
+              "annotator": 1,
+              "boxes": [
+                [
+                  0.1124546553808948, 0.26849080803762293, 0.8893591293833132,
+                  0.32064985036340315
+                ]
+              ]
+            }
+          ],
+          "original_qrel": {
+            "query_id": 46,
+            "corpus_id": 861,
+            "score": 1,
+            "content_type": ["Text"],
+            "bounding_boxes": [
+              {
+                "annotator": 1,
+                "x1": 186,
+                "x2": 1471,
+                "y1": 628,
+                "y2": 750
+              }
+            ]
+          }
+        },
+        {
+          "path": "employment_and_social_developments_in_europe-KE0125067ENN.pdf",
+          "page": 7,
+          "corpus_id": 863,
+          "image_size": [1654, 2339],
+          "score": 1,
+          "alternatives": [
+            {
+              "annotator": 1,
+              "boxes": [
+                [
+                  0.10761789600967352, 0.2877297990594271, 0.8881499395405078,
+                  0.38948268490808036
+                ]
+              ]
+            }
+          ],
+          "original_qrel": {
+            "query_id": 46,
+            "corpus_id": 863,
+            "score": 1,
+            "content_type": ["Text"],
+            "bounding_boxes": [
+              {
+                "annotator": 1,
+                "x1": 178,
+                "x2": 1469,
+                "y1": 673,
+                "y2": 911
+              }
+            ]
+          }
+        },
+        {
+          "path": "employment_and_social_developments_in_europe-KE0125067ENN.pdf",
+          "page": 10,
+          "corpus_id": 866,
+          "image_size": [1654, 2339],
+          "score": 1,
+          "alternatives": [
+            {
+              "annotator": 1,
+              "boxes": [
+                [
+                  0.10882708585247884, 0.31637451902522445, 0.8929866989117291,
+                  0.5181701581872595
+                ]
+              ]
+            }
+          ],
+          "original_qrel": {
+            "query_id": 46,
+            "corpus_id": 866,
+            "score": 1,
+            "content_type": ["Text"],
+            "bounding_boxes": [
+              {
+                "annotator": 1,
+                "x1": 180,
+                "x2": 1477,
+                "y1": 740,
+                "y2": 1212
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "hr-57",
+      "query": "Determine the anticipated reduction in the labour force, in millions, projected for 2070 according to the static model scenario.",
+      "original_query": {
+        "query_id": 57,
+        "query": "Determine the anticipated reduction in the labour force, in millions, projected for 2070 according to the static model scenario.",
+        "language": "english",
+        "query_types": ["extractive", "numerical"],
+        "query_format": "instruction",
+        "content_type": ["Text"],
+        "raw_answers": [
+          "For 2070, according to the static model scenario, there is a decline of 42.8 million people by 2070.",
+          "According to the static model scenario, the anticipated reduction in the labour force by 2070 is 23.2 million people, which corresponds to a 11.10% decline."
+        ],
+        "query_generator": "sdg",
+        "query_generation_pipeline": "gretel",
+        "source_type": "summary",
+        "query_type_for_generation": "numerical",
+        "answer": "For 2070, according to the static model scenario, there is a decline of 42.8 million people by 2070."
+      },
+      "targets": [
+        {
+          "path": "a_demographic_perspective_on_the_future_of_european-KJ0125152ENN.pdf",
+          "page": 11,
+          "corpus_id": 1011,
+          "image_size": [1654, 2339],
+          "score": 2,
+          "alternatives": [
+            {
+              "annotator": 0,
+              "boxes": [
+                [
+                  0.4987908101571947, 0.3424540401881146, 0.9153567110036276,
+                  0.3903377511757161
+                ]
+              ]
+            }
+          ],
+          "original_qrel": {
+            "query_id": 57,
+            "corpus_id": 1011,
+            "score": 2,
+            "content_type": ["Text"],
+            "bounding_boxes": [
+              {
+                "annotator": 0,
+                "x1": 825,
+                "x2": 1514,
+                "y1": 801,
+                "y2": 913
+              }
+            ]
+          }
+        },
+        {
+          "path": "a_demographic_perspective_on_the_future_of_european-KJ0125152ENN.pdf",
+          "page": 12,
+          "corpus_id": 1012,
+          "image_size": [1654, 2339],
+          "score": 2,
+          "alternatives": [
+            {
+              "annotator": 1,
+              "boxes": [
+                [
+                  0.094316807738815, 0.354424967935015, 0.49818621523579204,
+                  0.39589568191534846
+                ]
+              ]
+            }
+          ],
+          "original_qrel": {
+            "query_id": 57,
+            "corpus_id": 1012,
+            "score": 2,
+            "content_type": ["Text"],
+            "bounding_boxes": [
+              {
+                "annotator": 1,
+                "x1": 156,
+                "x2": 824,
+                "y1": 829,
+                "y2": 926
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "hr-67",
+      "query": "Analyze how digitalization and AI are contributing to new forms of worker vulnerability in platform work",
+      "original_query": {
+        "query_id": 67,
+        "query": "Analyze how digitalization and AI are contributing to new forms of worker vulnerability in platform work",
+        "language": "english",
+        "query_types": ["open-ended"],
+        "query_format": "instruction",
+        "content_type": ["Text"],
+        "raw_answers": [
+          "Digitalization and AI have contributed to new forms of worker vulnerability in platform work. AI has widened the power imbalance, leading to more exploitation of workers by companies. AI-managed algorithms lead to invasive data collection, which employers use to maximize productivity. AI is also competing against human labor, lowering wages. Millions of AI workers are sometimes exposed to damaging content. Digitization has polarized the job market, with constant pressure to keep up with emerging technologies, putting the unskilled labor force at a high risk of joblessness.",
+          "Digitalization and AI create new risks for unskilled or vulnerable workers. People with disabilities and those in changing industries face job insecurity and digital exclusion. Inclusive training, fair technology, and stronger social protection can help them."
+        ],
+        "query_generator": "sdg",
+        "query_generation_pipeline": "gretel",
+        "source_type": "summary",
+        "query_type_for_generation": "open-ended",
+        "answer": "Digitalization and AI are contributing to new forms of worker vulnerability in platform work by widening the power imbalance between companies and workers, enabling invasive data collection through algorithmic management to maximize productivity, and acting as a 'new competitor' for human labor, which reduces workers' bargaining power. This creates new categories of vulnerable workers, including 'invisible' AI workers exposed to damaging content. Furthermore, fast-paced digitalization has polarized the job market, putting unskilled workers at a high risk of joblessness."
+      },
+      "targets": [
+        {
+          "path": "research_perspectives_on_the_future_of_work-KI0124087ENN.pdf",
+          "page": 14,
+          "corpus_id": 923,
+          "image_size": [1386, 1970],
+          "score": 1,
+          "alternatives": [
+            {
+              "annotator": 1,
+              "boxes": [
+                [
+                  0.10101010101010101, 0.07817258883248732, 0.9004329004329005,
+                  0.3431472081218274
+                ]
+              ]
+            }
+          ],
+          "original_qrel": {
+            "query_id": 67,
+            "corpus_id": 923,
+            "score": 1,
+            "content_type": ["Text"],
+            "bounding_boxes": [
+              {
+                "annotator": 1,
+                "x1": 140,
+                "x2": 1248,
+                "y1": 154,
+                "y2": 676
+              }
+            ]
+          }
+        },
+        {
+          "path": "research_perspectives_on_the_future_of_work-KI0124087ENN.pdf",
+          "page": 16,
+          "corpus_id": 925,
+          "image_size": [1386, 1970],
+          "score": 2,
+          "alternatives": [
+            {
+              "annotator": 0,
+              "boxes": [
+                [
+                  0.09668109668109669, 0.0751269035532995, 0.9004329004329005,
+                  0.666497461928934
+                ]
+              ]
+            },
+            {
+              "annotator": 1,
+              "boxes": [
+                [
+                  0.10461760461760462, 0.5695431472081218, 0.9004329004329005,
+                  0.6619289340101523
+                ],
+                [
+                  0.09668109668109669, 0.11573604060913706, 0.8968253968253969,
+                  0.44060913705583754
+                ]
+              ]
+            }
+          ],
+          "original_qrel": {
+            "query_id": 67,
+            "corpus_id": 925,
+            "score": 2,
+            "content_type": ["Text"],
+            "bounding_boxes": [
+              {
+                "annotator": 0,
+                "x1": 134,
+                "x2": 1248,
+                "y1": 148,
+                "y2": 1313
+              },
+              {
+                "annotator": 1,
+                "x1": 145,
+                "x2": 1248,
+                "y1": 1122,
+                "y2": 1304
+              },
+              {
+                "annotator": 1,
+                "x1": 134,
+                "x2": 1243,
+                "y1": 228,
+                "y2": 868
+              }
+            ]
+          }
+        },
+        {
+          "path": "research_perspectives_on_the_future_of_work-KI0124087ENN.pdf",
+          "page": 17,
+          "corpus_id": 926,
+          "image_size": [1386, 1970],
+          "score": 1,
+          "alternatives": [
+            {
+              "annotator": 0,
+              "boxes": [
+                [
+                  0.09812409812409813, 0.3619289340101523, 0.9011544011544012,
+                  0.533502538071066
+                ],
+                [
+                  0.10101010101010101, 0.17055837563451776, 0.9011544011544012,
+                  0.2700507614213198
+                ]
+              ]
+            },
+            {
+              "annotator": 1,
+              "boxes": [
+                [
+                  0.08874458874458875, 0.6025380710659899, 0.9047619047619048,
+                  0.8730964467005076
+                ],
+                [
+                  0.10678210678210678, 0.3604060913705584, 0.8968253968253969,
+                  0.5304568527918782
+                ],
+                [
+                  0.10678210678210678, 0.1934010152284264, 0.9025974025974026,
+                  0.267005076142132
+                ]
+              ]
+            }
+          ],
+          "original_qrel": {
+            "query_id": 67,
+            "corpus_id": 926,
+            "score": 1,
+            "content_type": ["Text"],
+            "bounding_boxes": [
+              {
+                "annotator": 0,
+                "x1": 136,
+                "x2": 1249,
+                "y1": 713,
+                "y2": 1051
+              },
+              {
+                "annotator": 0,
+                "x1": 140,
+                "x2": 1249,
+                "y1": 336,
+                "y2": 532
+              },
+              {
+                "annotator": 1,
+                "x1": 123,
+                "x2": 1254,
+                "y1": 1187,
+                "y2": 1720
+              },
+              {
+                "annotator": 1,
+                "x1": 148,
+                "x2": 1243,
+                "y1": 710,
+                "y2": 1045
+              },
+              {
+                "annotator": 1,
+                "x1": 148,
+                "x2": 1251,
+                "y1": 381,
+                "y2": 526
+              }
+            ]
+          }
+        },
+        {
+          "path": "research_perspectives_on_the_future_of_work-KI0124087ENN.pdf",
+          "page": 18,
+          "corpus_id": 927,
+          "image_size": [1386, 1970],
+          "score": 1,
+          "alternatives": [
+            {
+              "annotator": 1,
+              "boxes": [
+                [
+                  0.10461760461760462, 0.31675126903553297, 0.9025974025974026,
+                  0.4543147208121827
+                ],
+                [
+                  0.10461760461760462, 0.09847715736040609, 0.8924963924963925,
+                  0.15685279187817258
+                ]
+              ]
+            }
+          ],
+          "original_qrel": {
+            "query_id": 67,
+            "corpus_id": 927,
+            "score": 1,
+            "content_type": ["Text"],
+            "bounding_boxes": [
+              {
+                "annotator": 1,
+                "x1": 145,
+                "x2": 1251,
+                "y1": 624,
+                "y2": 895
+              },
+              {
+                "annotator": 1,
+                "x1": 145,
+                "x2": 1237,
+                "y1": 194,
+                "y2": 309
+              }
+            ]
+          }
+        },
+        {
+          "path": "research_perspectives_on_the_future_of_work-KI0124087ENN.pdf",
+          "page": 19,
+          "corpus_id": 928,
+          "image_size": [1386, 1970],
+          "score": 1,
+          "alternatives": [
+            {
+              "annotator": 1,
+              "boxes": [
+                [
+                  0.09884559884559885, 0.5213197969543147, 0.9069264069264069,
+                  0.6954314720812182
+                ]
+              ]
+            }
+          ],
+          "original_qrel": {
+            "query_id": 67,
+            "corpus_id": 928,
+            "score": 1,
+            "content_type": ["Text"],
+            "bounding_boxes": [
+              {
+                "annotator": 1,
+                "x1": 137,
+                "x2": 1257,
+                "y1": 1027,
+                "y2": 1370
+              }
+            ]
+          }
+        },
+        {
+          "path": "research_perspectives_on_the_future_of_work-KI0124087ENN.pdf",
+          "page": 20,
+          "corpus_id": 929,
+          "image_size": [1386, 1970],
+          "score": 1,
+          "alternatives": [
+            {
+              "annotator": 1,
+              "boxes": [
+                [
+                  0.10101010101010101, 0.31675126903553297, 0.8982683982683982,
+                  0.4131979695431472
+                ]
+              ]
+            }
+          ],
+          "original_qrel": {
+            "query_id": 67,
+            "corpus_id": 929,
+            "score": 1,
+            "content_type": ["Text"],
+            "bounding_boxes": [
+              {
+                "annotator": 1,
+                "x1": 140,
+                "x2": 1245,
+                "y1": 624,
+                "y2": 814
+              }
+            ]
+          }
+        },
+        {
+          "path": "research_perspectives_on_the_future_of_work-KI0124087ENN.pdf",
+          "page": 23,
+          "corpus_id": 933,
+          "image_size": [1386, 1970],
+          "score": 1,
+          "alternatives": [
+            {
+              "annotator": 1,
+              "boxes": [
+                [
+                  0.10894660894660894, 0.5639593908629441, 0.8946608946608947,
+                  0.6548223350253807
+                ],
+                [
+                  0.10245310245310245, 0.45076142131979696, 0.8946608946608947,
+                  0.5101522842639594
+                ],
+                [
+                  0.10101010101010101, 0.22588832487309646, 0.8968253968253969,
+                  0.3035532994923858
+                ]
+              ]
+            }
+          ],
+          "original_qrel": {
+            "query_id": 67,
+            "corpus_id": 933,
+            "score": 1,
+            "content_type": ["Text"],
+            "bounding_boxes": [
+              {
+                "annotator": 1,
+                "x1": 151,
+                "x2": 1240,
+                "y1": 1111,
+                "y2": 1290
+              },
+              {
+                "annotator": 1,
+                "x1": 142,
+                "x2": 1240,
+                "y1": 888,
+                "y2": 1005
+              },
+              {
+                "annotator": 1,
+                "x1": 140,
+                "x2": 1243,
+                "y1": 445,
+                "y2": 598
+              }
+            ]
+          }
+        },
+        {
+          "path": "research_perspectives_on_the_future_of_work-KI0124087ENN.pdf",
+          "page": 24,
+          "corpus_id": 934,
+          "image_size": [1386, 1970],
+          "score": 1,
+          "alternatives": [
+            {
+              "annotator": 1,
+              "boxes": [
+                [
+                  0.10245310245310245, 0.6675126903553299, 0.8903318903318903,
+                  0.8035532994923857
+                ],
+                [
+                  0.10678210678210678, 0.38426395939086294, 0.8982683982683982,
+                  0.5685279187817259
+                ],
+                [
+                  0.07864357864357864, 0.07360406091370558, 0.9069264069264069,
+                  0.25076142131979695
+                ]
+              ]
+            }
+          ],
+          "original_qrel": {
+            "query_id": 67,
+            "corpus_id": 934,
+            "score": 1,
+            "content_type": ["Text"],
+            "bounding_boxes": [
+              {
+                "annotator": 1,
+                "x1": 142,
+                "x2": 1234,
+                "y1": 1315,
+                "y2": 1583
+              },
+              {
+                "annotator": 1,
+                "x1": 148,
+                "x2": 1245,
+                "y1": 757,
+                "y2": 1120
+              },
+              {
+                "annotator": 1,
+                "x1": 109,
+                "x2": 1257,
+                "y1": 145,
+                "y2": 494
+              }
+            ]
+          }
+        },
+        {
+          "path": "research_perspectives_on_the_future_of_work-KI0124087ENN.pdf",
+          "page": 27,
+          "corpus_id": 937,
+          "image_size": [1386, 1970],
+          "score": 1,
+          "alternatives": [
+            {
+              "annotator": 0,
+              "boxes": [
+                [
+                  0.1378066378066378, 0.3771573604060914, 0.8961038961038961,
+                  0.4878172588832487
+                ]
+              ]
+            },
+            {
+              "annotator": 1,
+              "boxes": [
+                [
+                  0.06060606060606061, 0.0700507614213198, 0.9285714285714286,
+                  0.9208121827411168
+                ]
+              ]
+            }
+          ],
+          "original_qrel": {
+            "query_id": 67,
+            "corpus_id": 937,
+            "score": 1,
+            "content_type": ["Text"],
+            "bounding_boxes": [
+              {
+                "annotator": 0,
+                "x1": 191,
+                "x2": 1242,
+                "y1": 743,
+                "y2": 961
+              },
+              {
+                "annotator": 1,
+                "x1": 84,
+                "x2": 1287,
+                "y1": 138,
+                "y2": 1814
+              }
+            ]
+          }
+        },
+        {
+          "path": "research_perspectives_on_the_future_of_work-KI0124087ENN.pdf",
+          "page": 33,
+          "corpus_id": 944,
+          "image_size": [1386, 1970],
+          "score": 1,
+          "alternatives": [
+            {
+              "annotator": 0,
+              "boxes": [
+                [
+                  0.09812409812409813, 0.39238578680203046, 0.9011544011544012,
+                  0.5223350253807106
+                ]
+              ]
+            },
+            {
+              "annotator": 1,
+              "boxes": [
+                [
+                  0.10678210678210678, 0.8416243654822335, 0.8946608946608947,
+                  0.9208121827411168
+                ],
+                [
+                  0.09668109668109669, 0.4010152284263959, 0.8982683982683982,
+                  0.5172588832487309
+                ]
+              ]
+            }
+          ],
+          "original_qrel": {
+            "query_id": 67,
+            "corpus_id": 944,
+            "score": 1,
+            "content_type": ["Text"],
+            "bounding_boxes": [
+              {
+                "annotator": 0,
+                "x1": 136,
+                "x2": 1249,
+                "y1": 773,
+                "y2": 1029
+              },
+              {
+                "annotator": 1,
+                "x1": 148,
+                "x2": 1240,
+                "y1": 1658,
+                "y2": 1814
+              },
+              {
+                "annotator": 1,
+                "x1": 134,
+                "x2": 1245,
+                "y1": 790,
+                "y2": 1019
+              }
+            ]
+          }
+        },
+        {
+          "path": "research_perspectives_on_the_future_of_work-KI0124087ENN.pdf",
+          "page": 35,
+          "corpus_id": 946,
+          "image_size": [1386, 1970],
+          "score": 1,
+          "alternatives": [
+            {
+              "annotator": 0,
+              "boxes": [
+                [
+                  0.1414141414141414, 0.07411167512690356, 0.5577200577200577,
+                  0.11218274111675126
+                ],
+                [
+                  0.09812409812409813, 0.216751269035533, 0.9090909090909091,
+                  0.39441624365482236
+                ]
+              ]
+            }
+          ],
+          "original_qrel": {
+            "query_id": 67,
+            "corpus_id": 946,
+            "score": 1,
+            "content_type": ["Text"],
+            "bounding_boxes": [
+              {
+                "annotator": 0,
+                "x1": 196,
+                "x2": 773,
+                "y1": 146,
+                "y2": 221
+              },
+              {
+                "annotator": 0,
+                "x1": 136,
+                "x2": 1260,
+                "y1": 427,
+                "y2": 777
+              }
+            ]
+          }
+        },
+        {
+          "path": "research_perspectives_on_the_future_of_work-KI0124087ENN.pdf",
+          "page": 5,
+          "corpus_id": 950,
+          "image_size": [1386, 1970],
+          "score": 1,
+          "alternatives": [
+            {
+              "annotator": 0,
+              "boxes": [
+                [
+                  0.13997113997113997, 0.5101522842639594, 0.9090909090909091,
+                  0.5903553299492386
+                ]
+              ]
+            },
+            {
+              "annotator": 1,
+              "boxes": [
+                [
+                  0.09090909090909091, 0.7568527918781726, 0.9105339105339105,
+                  0.917258883248731
+                ],
+                [
+                  0.12265512265512266, 0.5025380710659898, 0.9069264069264069,
+                  0.6543147208121828
+                ],
+                [
+                  0.09884559884559885, 0.1304568527918782, 0.8946608946608947,
+                  0.3020304568527919
+                ]
+              ]
+            }
+          ],
+          "original_qrel": {
+            "query_id": 67,
+            "corpus_id": 950,
+            "score": 1,
+            "content_type": ["Text"],
+            "bounding_boxes": [
+              {
+                "annotator": 0,
+                "x1": 194,
+                "x2": 1260,
+                "y1": 1005,
+                "y2": 1163
+              },
+              {
+                "annotator": 1,
+                "x1": 126,
+                "x2": 1262,
+                "y1": 1491,
+                "y2": 1807
+              },
+              {
+                "annotator": 1,
+                "x1": 170,
+                "x2": 1257,
+                "y1": 990,
+                "y2": 1289
+              },
+              {
+                "annotator": 1,
+                "x1": 137,
+                "x2": 1240,
+                "y1": 257,
+                "y2": 595
+              }
+            ]
+          }
+        },
+        {
+          "path": "research_perspectives_on_the_future_of_work-KI0124087ENN.pdf",
+          "page": 8,
+          "corpus_id": 953,
+          "image_size": [1386, 1970],
+          "score": 1,
+          "alternatives": [
+            {
+              "annotator": 0,
+              "boxes": [
+                [
+                  0.12698412698412698, 0.28223350253807106, 0.4033189033189033,
+                  0.3116751269035533
+                ],
+                [
+                  0.13997113997113997, 0.583248730964467, 0.9112554112554112,
+                  0.7243654822335025
+                ]
+              ]
+            },
+            {
+              "annotator": 1,
+              "boxes": [
+                [
+                  0.1406926406926407, 0.5771573604060913, 0.9069264069264069,
+                  0.7233502538071066
+                ]
+              ]
+            }
+          ],
+          "original_qrel": {
+            "query_id": 67,
+            "corpus_id": 953,
+            "score": 1,
+            "content_type": ["Text"],
+            "bounding_boxes": [
+              {
+                "annotator": 0,
+                "x1": 176,
+                "x2": 559,
+                "y1": 556,
+                "y2": 614
+              },
+              {
+                "annotator": 0,
+                "x1": 194,
+                "x2": 1263,
+                "y1": 1149,
+                "y2": 1427
+              },
+              {
+                "annotator": 1,
+                "x1": 195,
+                "x2": 1257,
+                "y1": 1137,
+                "y2": 1425
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "hr-89",
+      "query": "Summarize the key factors influencing future EU labor force trends and the policy interventions proposed to address demographic challenges.",
+      "original_query": {
+        "query_id": 89,
+        "query": "Summarize the key factors influencing future EU labor force trends and the policy interventions proposed to address demographic challenges.",
+        "language": "english",
+        "query_types": ["open-ended"],
+        "query_format": "instruction",
+        "content_type": ["Text"],
+        "raw_answers": [
+          "Future EU labor force trends are proposed and shaped by an ageing population, rising education, increasing women's participation, migration, and retirement policies. Policy intervention focuses on extending work life, women's labor potential, and investing in skills. These measures can set the workforce decline and will also support long-term economic growth."
+        ],
+        "query_generator": "sdg",
+        "query_generation_pipeline": "custom_pipeline",
+        "source_type": "summary",
+        "query_type_for_generation": "open-ended",
+        "answer": "Future EU labor force trends are shaped by an ageing population, rising education levels, increasing women's participation, migration, and retirement policies. To address these demographic challenges, policy interventions focus on extending the working life, harnessing the labor potential of women, and investing in skills. These measures can mitigate the projected decline in the workforce and support long-term economic growth."
+      },
+      "targets": [
+        {
+          "path": "a_demographic_perspective_on_the_future_of_european-KJ0125152ENN.pdf",
+          "page": 11,
+          "corpus_id": 1011,
+          "image_size": [1654, 2339],
+          "score": 1,
+          "alternatives": [
+            {
+              "annotator": 1,
+              "boxes": [
+                [
+                  0.07376058041112454, 0.2612227447627191, 0.9117291414752116,
+                  0.5476699444206926
+                ]
+              ]
+            }
+          ],
+          "original_qrel": {
+            "query_id": 89,
+            "corpus_id": 1011,
+            "score": 1,
+            "content_type": ["Text"],
+            "bounding_boxes": [
+              {
+                "annotator": 1,
+                "x1": 122,
+                "x2": 1508,
+                "y1": 611,
+                "y2": 1281
+              }
+            ]
+          }
+        },
+        {
+          "path": "a_demographic_perspective_on_the_future_of_european-KJ0125152ENN.pdf",
+          "page": 12,
+          "corpus_id": 1012,
+          "image_size": [1654, 2339],
+          "score": 1,
+          "alternatives": [
+            {
+              "annotator": 1,
+              "boxes": [
+                [
+                  0.5054413542926239, 0.6011115861479265, 0.9183796856106409,
+                  0.8217186831979478
+                ],
+                [
+                  0.507255139056832, 0.12954253954681488, 0.905683192261185,
+                  0.38820008550662677
+                ],
+                [
+                  0.09613059250302297, 0.6562633604104318, 0.49939540507859737,
+                  0.7588713125267208
+                ],
+                [
+                  0.08464328899637243, 0.2697734074390765, 0.49274486094316805,
+                  0.41684480547242414
+                ]
+              ]
+            }
+          ],
+          "original_qrel": {
+            "query_id": 89,
+            "corpus_id": 1012,
+            "score": 1,
+            "content_type": ["Text"],
+            "bounding_boxes": [
+              {
+                "annotator": 1,
+                "x1": 836,
+                "x2": 1519,
+                "y1": 1406,
+                "y2": 1922
+              },
+              {
+                "annotator": 1,
+                "x1": 839,
+                "x2": 1498,
+                "y1": 303,
+                "y2": 908
+              },
+              {
+                "annotator": 1,
+                "x1": 159,
+                "x2": 826,
+                "y1": 1535,
+                "y2": 1775
+              },
+              {
+                "annotator": 1,
+                "x1": 140,
+                "x2": 815,
+                "y1": 631,
+                "y2": 975
+              }
+            ]
+          }
+        },
+        {
+          "path": "a_demographic_perspective_on_the_future_of_european-KJ0125152ENN.pdf",
+          "page": 13,
+          "corpus_id": 1013,
+          "image_size": [1654, 2339],
+          "score": 1,
+          "alternatives": [
+            {
+              "annotator": 1,
+              "boxes": [
+                [
+                  0.507255139056832, 0.4125694741342454, 0.9087061668681983,
+                  0.5211628901239846
+                ],
+                [
+                  0.507255139056832, 0.2599401453612655, 0.903869407496977,
+                  0.3745190252244549
+                ],
+                [
+                  0.08162031438935913, 0.09619495510902094, 0.49455864570737607,
+                  0.2817443351859769
+                ]
+              ]
+            }
+          ],
+          "original_qrel": {
+            "query_id": 89,
+            "corpus_id": 1013,
+            "score": 1,
+            "content_type": ["Text"],
+            "bounding_boxes": [
+              {
+                "annotator": 1,
+                "x1": 839,
+                "x2": 1503,
+                "y1": 965,
+                "y2": 1219
+              },
+              {
+                "annotator": 1,
+                "x1": 839,
+                "x2": 1495,
+                "y1": 608,
+                "y2": 876
+              },
+              {
+                "annotator": 1,
+                "x1": 135,
+                "x2": 818,
+                "y1": 225,
+                "y2": 659
+              }
+            ]
+          }
+        },
+        {
+          "path": "a_demographic_perspective_on_the_future_of_european-KJ0125152ENN.pdf",
+          "page": 15,
+          "corpus_id": 1015,
+          "image_size": [1654, 2339],
+          "score": 1,
+          "alternatives": [
+            {
+              "annotator": 1,
+              "boxes": [
+                [
+                  0.5042321644498187, 0.7725523728088927, 0.903869407496977,
+                  0.8879863189397178
+                ],
+                [
+                  0.507255139056832, 0.4322359982898675, 0.903869407496977,
+                  0.7037195382642155
+                ],
+                [
+                  0.09250302297460701, 0.7276613937580162, 0.4957678355501814,
+                  0.8315519452757588
+                ],
+                [
+                  0.0973397823458283, 0.4108593415989739, 0.49455864570737607,
+                  0.546387345019239
+                ]
+              ]
+            }
+          ],
+          "original_qrel": {
+            "query_id": 89,
+            "corpus_id": 1015,
+            "score": 1,
+            "content_type": ["Text"],
+            "bounding_boxes": [
+              {
+                "annotator": 1,
+                "x1": 834,
+                "x2": 1495,
+                "y1": 1807,
+                "y2": 2077
+              },
+              {
+                "annotator": 1,
+                "x1": 839,
+                "x2": 1495,
+                "y1": 1011,
+                "y2": 1646
+              },
+              {
+                "annotator": 1,
+                "x1": 153,
+                "x2": 820,
+                "y1": 1702,
+                "y2": 1945
+              },
+              {
+                "annotator": 1,
+                "x1": 161,
+                "x2": 818,
+                "y1": 961,
+                "y2": 1278
+              }
+            ]
+          }
+        },
+        {
+          "path": "a_demographic_perspective_on_the_future_of_european-KJ0125152ENN.pdf",
+          "page": 16,
+          "corpus_id": 1016,
+          "image_size": [1654, 2339],
+          "score": 1,
+          "alternatives": [
+            {
+              "annotator": 1,
+              "boxes": [
+                [
+                  0.08343409915356712, 0.4506199230440359, 0.9262394195888755,
+                  0.7280889268918341
+                ]
+              ]
+            }
+          ],
+          "original_qrel": {
+            "query_id": 89,
+            "corpus_id": 1016,
+            "score": 1,
+            "content_type": ["Text"],
+            "bounding_boxes": [
+              {
+                "annotator": 1,
+                "x1": 138,
+                "x2": 1532,
+                "y1": 1054,
+                "y2": 1703
+              }
+            ]
+          }
+        },
+        {
+          "path": "a_demographic_perspective_on_the_future_of_european-KJ0125152ENN.pdf",
+          "page": 17,
+          "corpus_id": 1017,
+          "image_size": [1654, 2339],
+          "score": 1,
+          "alternatives": [
+            {
+              "annotator": 1,
+              "boxes": [
+                [
+                  0.5042321644498187, 0.5237280889268918, 0.9068923821039904,
+                  0.5917058572039333
+                ],
+                [
+                  0.08162031438935913, 0.22530996152201796, 0.49455864570737607,
+                  0.5737494655835828
+                ]
+              ]
+            }
+          ],
+          "original_qrel": {
+            "query_id": 89,
+            "corpus_id": 1017,
+            "score": 1,
+            "content_type": ["Text"],
+            "bounding_boxes": [
+              {
+                "annotator": 1,
+                "x1": 834,
+                "x2": 1500,
+                "y1": 1225,
+                "y2": 1384
+              },
+              {
+                "annotator": 1,
+                "x1": 135,
+                "x2": 818,
+                "y1": 527,
+                "y2": 1342
+              }
+            ]
+          }
+        },
+        {
+          "path": "a_demographic_perspective_on_the_future_of_european-KJ0125152ENN.pdf",
+          "page": 4,
+          "corpus_id": 1022,
+          "image_size": [1654, 2339],
+          "score": 1,
+          "alternatives": [
+            {
+              "annotator": 1,
+              "boxes": [
+                [
+                  0.07980652962515115, 0.1658828559213339, 0.9189842805320435,
+                  0.3514322359982899
+                ]
+              ]
+            }
+          ],
+          "original_qrel": {
+            "query_id": 89,
+            "corpus_id": 1022,
+            "score": 1,
+            "content_type": ["Text"],
+            "bounding_boxes": [
+              {
+                "annotator": 1,
+                "x1": 132,
+                "x2": 1520,
+                "y1": 388,
+                "y2": 822
+              }
+            ]
+          }
+        },
+        {
+          "path": "a_demographic_perspective_on_the_future_of_european-KJ0125152ENN.pdf",
+          "page": 5,
+          "corpus_id": 1023,
+          "image_size": [1654, 2339],
+          "score": 1,
+          "alternatives": [
+            {
+              "annotator": 1,
+              "boxes": [
+                [
+                  0.5042321644498187, 0.4433518597691321, 0.9117291414752116,
+                  0.5023514322359983
+                ],
+                [
+                  0.507255139056832, 0.3437366395895682, 0.9117291414752116,
+                  0.4198375374091492
+                ],
+                [
+                  0.08464328899637243, 0.5416844805472424, 0.49758162031438935,
+                  0.6900384779820437
+                ],
+                [
+                  0.09250302297460701, 0.2394185549380077, 0.4909310761789601,
+                  0.374091492090637
+                ]
+              ]
+            }
+          ],
+          "original_qrel": {
+            "query_id": 89,
+            "corpus_id": 1023,
+            "score": 1,
+            "content_type": ["Text"],
+            "bounding_boxes": [
+              {
+                "annotator": 1,
+                "x1": 834,
+                "x2": 1508,
+                "y1": 1037,
+                "y2": 1175
+              },
+              {
+                "annotator": 1,
+                "x1": 839,
+                "x2": 1508,
+                "y1": 804,
+                "y2": 982
+              },
+              {
+                "annotator": 1,
+                "x1": 140,
+                "x2": 823,
+                "y1": 1267,
+                "y2": 1614
+              },
+              {
+                "annotator": 1,
+                "x1": 153,
+                "x2": 812,
+                "y1": 560,
+                "y2": 875
+              }
+            ]
+          }
+        },
+        {
+          "path": "a_demographic_perspective_on_the_future_of_european-KJ0125152ENN.pdf",
+          "page": 7,
+          "corpus_id": 1025,
+          "image_size": [1654, 2339],
+          "score": 1,
+          "alternatives": [
+            {
+              "annotator": 1,
+              "boxes": [
+                [
+                  0.507255139056832, 0.5981188542112014, 0.9117291414752116,
+                  0.6725096194955109
+                ],
+                [
+                  0.5024183796856106, 0.413852073535699, 0.9068923821039904,
+                  0.5177426250534416
+                ],
+                [
+                  0.08948004836759371, 0.4429243266353142, 0.49455864570737607,
+                  0.6284737067122702
+                ],
+                [
+                  0.08827085852478839, 0.27105600684053016, 0.49455864570737607,
+                  0.37708422402736214
+                ]
+              ]
+            }
+          ],
+          "original_qrel": {
+            "query_id": 89,
+            "corpus_id": 1025,
+            "score": 1,
+            "content_type": ["Text"],
+            "bounding_boxes": [
+              {
+                "annotator": 1,
+                "x1": 839,
+                "x2": 1508,
+                "y1": 1399,
+                "y2": 1573
+              },
+              {
+                "annotator": 1,
+                "x1": 831,
+                "x2": 1500,
+                "y1": 968,
+                "y2": 1211
+              },
+              {
+                "annotator": 1,
+                "x1": 148,
+                "x2": 818,
+                "y1": 1036,
+                "y2": 1470
+              },
+              {
+                "annotator": 1,
+                "x1": 146,
+                "x2": 818,
+                "y1": 634,
+                "y2": 882
+              }
+            ]
+          }
+        },
+        {
+          "path": "a_demographic_perspective_on_the_future_of_european-KJ0125152ENN.pdf",
+          "page": 8,
+          "corpus_id": 1026,
+          "image_size": [1654, 2339],
+          "score": 1,
+          "alternatives": [
+            {
+              "annotator": 1,
+              "boxes": [
+                [
+                  0.5054413542926239, 0.7712697734074391, 0.9153567110036276,
+                  0.9525438221462164
+                ],
+                [
+                  0.5090689238210399, 0.5583582727661394, 0.9068923821039904,
+                  0.6883283454467721
+                ],
+                [
+                  0.08464328899637243, 0.6011115861479265, 0.49455864570737607,
+                  0.8328345446772125
+                ]
+              ]
+            }
+          ],
+          "original_qrel": {
+            "query_id": 89,
+            "corpus_id": 1026,
+            "score": 1,
+            "content_type": ["Text"],
+            "bounding_boxes": [
+              {
+                "annotator": 1,
+                "x1": 836,
+                "x2": 1514,
+                "y1": 1804,
+                "y2": 2228
+              },
+              {
+                "annotator": 1,
+                "x1": 842,
+                "x2": 1500,
+                "y1": 1306,
+                "y2": 1610
+              },
+              {
+                "annotator": 1,
+                "x1": 140,
+                "x2": 818,
+                "y1": 1406,
+                "y2": 1948
+              }
+            ]
+          }
+        },
+        {
+          "path": "a_demographic_perspective_on_the_future_of_european-KJ0125152ENN.pdf",
+          "page": 9,
+          "corpus_id": 1027,
+          "image_size": [1654, 2339],
+          "score": 1,
+          "alternatives": [
+            {
+              "annotator": 1,
+              "boxes": [
+                [
+                  0.09613059250302297, 0.5138948268490808, 0.4957678355501814,
+                  0.6340316374519025
+                ]
+              ]
+            }
+          ],
+          "original_qrel": {
+            "query_id": 89,
+            "corpus_id": 1027,
+            "score": 1,
+            "content_type": ["Text"],
+            "bounding_boxes": [
+              {
+                "annotator": 1,
+                "x1": 159,
+                "x2": 820,
+                "y1": 1202,
+                "y2": 1483
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "hr-98",
+      "query": "Identify factors contributing to gender disparities in green energy sector employment and their impact on workforce composition",
+      "original_query": {
+        "query_id": 98,
+        "query": "Identify factors contributing to gender disparities in green energy sector employment and their impact on workforce composition",
+        "language": "english",
+        "query_types": ["multi-hop"],
+        "query_format": "instruction",
+        "content_type": ["Text"],
+        "raw_answers": [
+          "Gender disparities in the green energy sector are driven by male-dominated industries, and women leave the workforce due to caring responsibilities, which results in women having low participation and only a few transitions within the industries, particularly in mining, construction, and energy-intensive sectors. Increasing women's employment is important for a clean and balanced workforce composition."
+        ],
+        "query_generator": "sdg",
+        "query_generation_pipeline": "gretel",
+        "source_type": "summary",
+        "query_type_for_generation": "multi-hop",
+        "answer": "Gender disparities in the green energy sector are driven by male-dominated industries, with women making up only 20% of the workforce in 'transforming sectors' and 26.7% in the total energy workforce. Women are less likely to transition into another job within the same industry and are more likely to drop out of the labor force due to caring responsibilities, resulting in low participation and few transitions, particularly in mining, construction, and energy-intensive sectors. Increasing women's employment is important for a clean and balanced workforce composition."
+      },
+      "targets": [
+        {
+          "path": "estimating_labour_market_transitions_and_skills_investment-KE0125066ENN.pdf",
+          "page": 15,
+          "corpus_id": 6,
+          "image_size": [1654, 2339],
+          "score": 1,
+          "alternatives": [
+            {
+              "annotator": 0,
+              "boxes": [
+                [
+                  0.13119709794437726, 0.4989311671654553, 0.8990326481257558,
+                  0.7545959811885421
+                ],
+                [
+                  0.12454655380894801, 0.07823856348867037, 0.8941958887545345,
+                  0.17999144933732364
+                ]
+              ]
+            }
+          ],
+          "original_qrel": {
+            "query_id": 98,
+            "corpus_id": 6,
+            "score": 1,
+            "content_type": ["Text"],
+            "bounding_boxes": [
+              {
+                "annotator": 0,
+                "x1": 217,
+                "x2": 1487,
+                "y1": 1167,
+                "y2": 1765
+              },
+              {
+                "annotator": 0,
+                "x1": 206,
+                "x2": 1479,
+                "y1": 183,
+                "y2": 421
+              }
+            ]
+          }
+        },
+        {
+          "path": "estimating_labour_market_transitions_and_skills_investment-KE0125066ENN.pdf",
+          "page": 17,
+          "corpus_id": 8,
+          "image_size": [1654, 2339],
+          "score": 1,
+          "alternatives": [
+            {
+              "annotator": 0,
+              "boxes": [
+                [
+                  0.13119709794437726, 0.23514322359982898, 0.8881499395405078,
+                  0.32877297990594273
+                ]
+              ]
+            }
+          ],
+          "original_qrel": {
+            "query_id": 98,
+            "corpus_id": 8,
+            "score": 1,
+            "content_type": ["Text"],
+            "bounding_boxes": [
+              {
+                "annotator": 0,
+                "x1": 217,
+                "x2": 1469,
+                "y1": 550,
+                "y2": 769
+              }
+            ]
+          }
+        },
+        {
+          "path": "estimating_labour_market_transitions_and_skills_investment-KE0125066ENN.pdf",
+          "page": 3,
+          "corpus_id": 12,
+          "image_size": [1654, 2339],
+          "score": 1,
+          "alternatives": [
+            {
+              "annotator": 0,
+              "boxes": [
+                [
+                  0.10519951632406288, 0.44848225737494657, 0.8929866989117291,
+                  0.4950833689610945
+                ]
+              ]
+            }
+          ],
+          "original_qrel": {
+            "query_id": 98,
+            "corpus_id": 12,
+            "score": 1,
+            "content_type": ["Text"],
+            "bounding_boxes": [
+              {
+                "annotator": 0,
+                "x1": 174,
+                "x2": 1477,
+                "y1": 1049,
+                "y2": 1158
+              }
+            ]
+          }
+        },
+        {
+          "path": "estimating_labour_market_transitions_and_skills_investment-KE0125066ENN.pdf",
+          "page": 21,
+          "corpus_id": 13,
+          "image_size": [1654, 2339],
+          "score": 1,
+          "alternatives": [
+            {
+              "annotator": 0,
+              "boxes": [
+                [
+                  0.13603385731559856, 0.7161179991449337, 0.8814993954050786,
+                  0.814878153056862
+                ]
+              ]
+            }
+          ],
+          "original_qrel": {
+            "query_id": 98,
+            "corpus_id": 13,
+            "score": 1,
+            "content_type": ["Text"],
+            "bounding_boxes": [
+              {
+                "annotator": 0,
+                "x1": 225,
+                "x2": 1458,
+                "y1": 1675,
+                "y2": 1906
+              }
+            ]
+          }
+        },
+        {
+          "path": "estimating_labour_market_transitions_and_skills_investment-KE0125066ENN.pdf",
+          "page": 32,
+          "corpus_id": 25,
+          "image_size": [1654, 2339],
+          "score": 1,
+          "alternatives": [
+            {
+              "annotator": 0,
+              "boxes": [
+                [
+                  0.1293833131801693, 0.11628901239846089, 0.8911729141475212,
+                  0.1611799914493373
+                ]
+              ]
+            }
+          ],
+          "original_qrel": {
+            "query_id": 98,
+            "corpus_id": 25,
+            "score": 1,
+            "content_type": ["Text"],
+            "bounding_boxes": [
+              {
+                "annotator": 0,
+                "x1": 214,
+                "x2": 1474,
+                "y1": 272,
+                "y2": 377
+              }
+            ]
+          }
+        },
+        {
+          "path": "estimating_labour_market_transitions_and_skills_investment-KE0125066ENN.pdf",
+          "page": 9,
+          "corpus_id": 45,
+          "image_size": [1654, 2339],
+          "score": 1,
+          "alternatives": [
+            {
+              "annotator": 0,
+              "boxes": [
+                [
+                  0.1293833131801693, 0.07866609662248825, 0.8923821039903265,
+                  0.14621633176571183
+                ]
+              ]
+            }
+          ],
+          "original_qrel": {
+            "query_id": 98,
+            "corpus_id": 45,
+            "score": 1,
+            "content_type": ["Text"],
+            "bounding_boxes": [
+              {
+                "annotator": 0,
+                "x1": 214,
+                "x2": 1476,
+                "y1": 184,
+                "y2": 342
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "hr-106",
+      "query": "Can increasing labor force participation among underutilized groups fully offset the projected annual loss of 2 million workers by 2040?",
+      "original_query": {
+        "query_id": 106,
+        "query": "Can increasing labor force participation among underutilized groups fully offset the projected annual loss of 2 million workers by 2040?",
+        "language": "english",
+        "query_types": ["boolean"],
+        "query_format": "question",
+        "content_type": ["Text"],
+        "raw_answers": [
+          "Yes, increasing labor force participation among underutilized groups can fully offset the projected annual loss of 2 million workers by 2040."
+        ],
+        "query_generator": "sdg",
+        "query_generation_pipeline": "custom_pipeline",
+        "source_type": "summary",
+        "query_type_for_generation": "boolean",
+        "answer": "The document indicates that increasing labor force participation among underutilized groups could help mitigate the projected annual loss of 2 million workers by 2040, but it does not confirm that such measures would fully offset the loss."
+      },
+      "targets": [
+        {
+          "path": "a_demographic_perspective_on_the_future_of_european-KJ0125152ENN.pdf",
+          "page": 5,
+          "corpus_id": 1023,
+          "image_size": [1654, 2339],
+          "score": 2,
+          "alternatives": [
+            {
+              "annotator": 0,
+              "boxes": [
+                [
+                  0.08464328899637243, 0.31252672082086363, 0.49818621523579204,
+                  0.6139375801624626
+                ]
+              ]
+            }
+          ],
+          "original_qrel": {
+            "query_id": 106,
+            "corpus_id": 1023,
+            "score": 2,
+            "content_type": ["Text"],
+            "bounding_boxes": [
+              {
+                "annotator": 0,
+                "x1": 140,
+                "x2": 824,
+                "y1": 731,
+                "y2": 1436
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "hr-129",
+      "query": "Which principle of the European Pillar of Social Rights specifically supports the inclusion of people with disabilities in the workforce?",
+      "original_query": {
+        "query_id": 129,
+        "query": "Which principle of the European Pillar of Social Rights specifically supports the inclusion of people with disabilities in the workforce?",
+        "language": "english",
+        "query_types": ["extractive"],
+        "query_format": "question",
+        "content_type": ["Text"],
+        "raw_answers": [
+          "Principle 17 of the European Pillar of Social Rights specifically supports the inclusion of people with disabilities in the workforce."
+        ],
+        "query_generator": "sdg",
+        "query_generation_pipeline": "custom_pipeline",
+        "source_type": "summary",
+        "query_type_for_generation": "extractive",
+        "answer": "Principle 17 of the European Pillar of Social Rights specifically supports the inclusion of people with disabilities in the workforce."
+      },
+      "targets": [
+        {
+          "path": "research_perspectives_on_the_future_of_work-KI0124087ENN.pdf",
+          "page": 20,
+          "corpus_id": 929,
+          "image_size": [1386, 1970],
+          "score": 2,
+          "alternatives": [
+            {
+              "annotator": 0,
+              "boxes": [
+                [
+                  0.09956709956709957, 0.2598984771573604, 0.9126984126984127,
+                  0.34060913705583756
+                ]
+              ]
+            }
+          ],
+          "original_qrel": {
+            "query_id": 129,
+            "corpus_id": 929,
+            "score": 2,
+            "content_type": ["Text"],
+            "bounding_boxes": [
+              {
+                "annotator": 0,
+                "x1": 138,
+                "x2": 1265,
+                "y1": 512,
+                "y2": 671
+              }
+            ]
+          }
+        },
+        {
+          "path": "research_perspectives_on_the_future_of_work-KI0124087ENN.pdf",
+          "page": 30,
+          "corpus_id": 940,
+          "image_size": [1386, 1970],
+          "score": 1,
+          "alternatives": [
+            {
+              "annotator": 0,
+              "boxes": [
+                [
+                  0.10101010101010101, 0.6406091370558376, 0.8961038961038961,
+                  0.701015228426396
+                ],
+                [
+                  0.09884559884559885, 0.3431472081218274, 0.9004329004329005,
+                  0.40761421319796953
+                ]
+              ]
+            }
+          ],
+          "original_qrel": {
+            "query_id": 129,
+            "corpus_id": 940,
+            "score": 1,
+            "content_type": ["Text"],
+            "bounding_boxes": [
+              {
+                "annotator": 0,
+                "x1": 140,
+                "x2": 1242,
+                "y1": 1262,
+                "y2": 1381
+              },
+              {
+                "annotator": 0,
+                "x1": 137,
+                "x2": 1248,
+                "y1": 676,
+                "y2": 803
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "hr-137",
+      "query": "Explain the long-term economic implications of shifting education levels in the EU labor force",
+      "original_query": {
+        "query_id": 137,
+        "query": "Explain the long-term economic implications of shifting education levels in the EU labor force",
+        "language": "english",
+        "query_types": ["open-ended"],
+        "query_format": "instruction",
+        "content_type": ["Text"],
+        "raw_answers": [
+          "The shifting education levels in the EU labor force drive long-term economic benefits along with new challenges. The long-term benefits include an increase in productivity, growth, wages, and innovation. The challenges include skill mismatch, inequality, and a decrease in the labor force.",
+          "A shift toward higher education levels in the EU labor force boosts long-term economic growth by increasing Productivity and labor force participation, while a decline can lead to slower growth, reduced competitiveness, and higher unemployment."
+        ],
+        "query_generator": "sdg",
+        "query_generation_pipeline": "custom_pipeline",
+        "source_type": "summary",
+        "query_type_for_generation": "open-ended",
+        "answer": "Shifting education levels in the EU labor force has significant long-term economic implications. A rise in educational attainment drives long-term economic benefits, including increased productivity, economic growth, wages, and innovation, as human capital is a key driver of long-run growth. Conversely, a decline in education levels can lead to slower growth, reduced competitiveness, and higher unemployment. While the shift offers benefits, it also presents challenges such as skill mismatch and inequality. The document emphasizes that investing in skills is crucial for the EU's future competitiveness and can mitigate the adverse effects of demographic decline."
+      },
+      "targets": [
+        {
+          "path": "a_demographic_perspective_on_the_future_of_european-KJ0125152ENN.pdf",
+          "page": 12,
+          "corpus_id": 1012,
+          "image_size": [1654, 2339],
+          "score": 1,
+          "alternatives": [
+            {
+              "annotator": 0,
+              "boxes": [
+                [
+                  0.09492140266021766, 0.427105600684053, 0.4939540507859734,
+                  0.6507054296707995
+                ]
+              ]
+            },
+            {
+              "annotator": 1,
+              "boxes": [
+                [
+                  0.5006045949214026, 0.09448482257374946, 0.9099153567110037,
+                  0.5865754595981189
+                ]
+              ]
+            }
+          ],
+          "original_qrel": {
+            "query_id": 137,
+            "corpus_id": 1012,
+            "score": 1,
+            "content_type": ["Text"],
+            "bounding_boxes": [
+              {
+                "annotator": 0,
+                "x1": 157,
+                "x2": 817,
+                "y1": 999,
+                "y2": 1522
+              },
+              {
+                "annotator": 1,
+                "x1": 828,
+                "x2": 1505,
+                "y1": 221,
+                "y2": 1372
+              }
+            ]
+          }
+        },
+        {
+          "path": "a_demographic_perspective_on_the_future_of_european-KJ0125152ENN.pdf",
+          "page": 13,
+          "corpus_id": 1013,
+          "image_size": [1654, 2339],
+          "score": 1,
+          "alternatives": [
+            {
+              "annotator": 1,
+              "boxes": [
+                [
+                  0.5108827085852479, 0.07866609662248825, 0.8990326481257558,
+                  0.40872167592988456
+                ],
+                [
+                  0.07799274486094317, 0.07866609662248825, 0.5030229746070133,
+                  0.2804617357845233
+                ]
+              ]
+            }
+          ],
+          "original_qrel": {
+            "query_id": 137,
+            "corpus_id": 1013,
+            "score": 1,
+            "content_type": ["Text"],
+            "bounding_boxes": [
+              {
+                "annotator": 1,
+                "x1": 845,
+                "x2": 1487,
+                "y1": 184,
+                "y2": 956
+              },
+              {
+                "annotator": 1,
+                "x1": 129,
+                "x2": 832,
+                "y1": 184,
+                "y2": 656
+              }
+            ]
+          }
+        },
+        {
+          "path": "a_demographic_perspective_on_the_future_of_european-KJ0125152ENN.pdf",
+          "page": 15,
+          "corpus_id": 1015,
+          "image_size": [1654, 2339],
+          "score": 1,
+          "alternatives": [
+            {
+              "annotator": 0,
+              "boxes": [
+                [
+                  0.5030229746070133, 0.7139803334758443, 0.9068923821039904,
+                  0.8909790508764429
+                ],
+                [
+                  0.5078597339782346, 0.23129542539546816, 0.9099153567110037,
+                  0.4189824711415135
+                ],
+                [
+                  0.09068923821039904, 0.8255664814023087, 0.4939540507859734,
+                  0.8961094484822574
+                ]
+              ]
+            },
+            {
+              "annotator": 1,
+              "boxes": [
+                [
+                  0.09008464328899637, 0.5566481402308678, 0.5006045949214026,
+                  0.8948268490808038
+                ]
+              ]
+            }
+          ],
+          "original_qrel": {
+            "query_id": 137,
+            "corpus_id": 1015,
+            "score": 1,
+            "content_type": ["Text"],
+            "bounding_boxes": [
+              {
+                "annotator": 0,
+                "x1": 832,
+                "x2": 1500,
+                "y1": 1670,
+                "y2": 2084
+              },
+              {
+                "annotator": 0,
+                "x1": 840,
+                "x2": 1505,
+                "y1": 541,
+                "y2": 980
+              },
+              {
+                "annotator": 0,
+                "x1": 150,
+                "x2": 817,
+                "y1": 1931,
+                "y2": 2096
+              },
+              {
+                "annotator": 1,
+                "x1": 149,
+                "x2": 828,
+                "y1": 1302,
+                "y2": 2093
+              }
+            ]
+          }
+        },
+        {
+          "path": "a_demographic_perspective_on_the_future_of_european-KJ0125152ENN.pdf",
+          "page": 17,
+          "corpus_id": 1017,
+          "image_size": [1654, 2339],
+          "score": 1,
+          "alternatives": [
+            {
+              "annotator": 0,
+              "boxes": [
+                [
+                  0.5169286577992744, 0.22573749465583584, 0.9081015719467956,
+                  0.39290294997862335
+                ],
+                [
+                  0.09492140266021766, 0.5848653270628473, 0.4987908101571947,
+                  0.6913210773834972
+                ]
+              ]
+            },
+            {
+              "annotator": 1,
+              "boxes": [
+                [
+                  0.5030229746070133, 0.39675074818298417, 0.9238210399032648,
+                  0.6015391192817443
+                ]
+              ]
+            }
+          ],
+          "original_qrel": {
+            "query_id": 137,
+            "corpus_id": 1017,
+            "score": 1,
+            "content_type": ["Text"],
+            "bounding_boxes": [
+              {
+                "annotator": 0,
+                "x1": 855,
+                "x2": 1502,
+                "y1": 528,
+                "y2": 919
+              },
+              {
+                "annotator": 0,
+                "x1": 157,
+                "x2": 825,
+                "y1": 1368,
+                "y2": 1617
+              },
+              {
+                "annotator": 1,
+                "x1": 832,
+                "x2": 1528,
+                "y1": 928,
+                "y2": 1407
+              }
+            ]
+          }
+        },
+        {
+          "path": "a_demographic_perspective_on_the_future_of_european-KJ0125152ENN.pdf",
+          "page": 4,
+          "corpus_id": 1022,
+          "image_size": [1654, 2339],
+          "score": 1,
+          "alternatives": [
+            {
+              "annotator": 1,
+              "boxes": [
+                [
+                  0.09915356711003627, 0.07994869602394186, 0.9244256348246674,
+                  0.3834972210346302
+                ]
+              ]
+            }
+          ],
+          "original_qrel": {
+            "query_id": 137,
+            "corpus_id": 1022,
+            "score": 1,
+            "content_type": ["Text"],
+            "bounding_boxes": [
+              {
+                "annotator": 1,
+                "x1": 164,
+                "x2": 1529,
+                "y1": 187,
+                "y2": 897
+              }
+            ]
+          }
+        },
+        {
+          "path": "a_demographic_perspective_on_the_future_of_european-KJ0125152ENN.pdf",
+          "page": 5,
+          "corpus_id": 1023,
+          "image_size": [1654, 2339],
+          "score": 1,
+          "alternatives": [
+            {
+              "annotator": 0,
+              "boxes": [
+                [
+                  0.4987908101571947, 0.5104745617785378, 0.9117291414752116,
+                  0.6643864899529713
+                ]
+              ]
+            },
+            {
+              "annotator": 1,
+              "boxes": [
+                [
+                  0.5048367593712213, 0.4241128687473279, 0.9159613059250302,
+                  0.5087644292432664
+                ]
+              ]
+            }
+          ],
+          "original_qrel": {
+            "query_id": 137,
+            "corpus_id": 1023,
+            "score": 1,
+            "content_type": ["Text"],
+            "bounding_boxes": [
+              {
+                "annotator": 0,
+                "x1": 825,
+                "x2": 1508,
+                "y1": 1194,
+                "y2": 1554
+              },
+              {
+                "annotator": 1,
+                "x1": 835,
+                "x2": 1515,
+                "y1": 992,
+                "y2": 1190
+              }
+            ]
+          }
+        },
+        {
+          "path": "a_demographic_perspective_on_the_future_of_european-KJ0125152ENN.pdf",
+          "page": 8,
+          "corpus_id": 1026,
+          "image_size": [1654, 2339],
+          "score": 1,
+          "alternatives": [
+            {
+              "annotator": 0,
+              "boxes": [
+                [
+                  0.5048367593712213, 0.5438221462163317, 0.9081015719467956,
+                  0.8909790508764429
+                ],
+                [
+                  0.08887545344619105, 0.539974348011971, 0.4987908101571947,
+                  0.6797776827704147
+                ]
+              ]
+            },
+            {
+              "annotator": 1,
+              "boxes": [
+                [
+                  0.5066505441354293, 0.5288584865327063, 0.9280532043530835,
+                  0.7729799059427106
+                ],
+                [
+                  0.09673518742442563, 0.5275758871312527, 0.5030229746070133,
+                  0.9705002137665669
+                ]
+              ]
+            }
+          ],
+          "original_qrel": {
+            "query_id": 137,
+            "corpus_id": 1026,
+            "score": 1,
+            "content_type": ["Text"],
+            "bounding_boxes": [
+              {
+                "annotator": 0,
+                "x1": 835,
+                "x2": 1502,
+                "y1": 1272,
+                "y2": 2084
+              },
+              {
+                "annotator": 0,
+                "x1": 147,
+                "x2": 825,
+                "y1": 1263,
+                "y2": 1590
+              },
+              {
+                "annotator": 1,
+                "x1": 838,
+                "x2": 1535,
+                "y1": 1237,
+                "y2": 1808
+              },
+              {
+                "annotator": 1,
+                "x1": 160,
+                "x2": 832,
+                "y1": 1234,
+                "y2": 2270
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "hr-152",
+      "query": "Overview of the European Commission's findings from the ERA4FutureWork Initiative",
+      "original_query": {
+        "query_id": 152,
+        "query": "Overview of the European Commission's findings from the ERA4FutureWork Initiative",
+        "language": "english",
+        "query_types": ["open-ended"],
+        "query_format": "keyword",
+        "content_type": ["Text"],
+        "raw_answers": [
+          "The European Commission launched an ERA4FutureWork initiative to foster stakeholder dialogue to identify research and innovation (R & I) priorities. Under this framework, the Commission organized four workshops to discuss key areas: the green transition and working life, the digital world of work, the twin transitions and vulnerable groups, and the future of work in EU public administrations. This policy brief builds on the insight of the workshops and highlights gaps in the current R & I agenda. The framework provides information on the potential impact of the green transition on working conditions and working life, paying specific attention to balancing employment policies, crucial for reaching green and industrial targets, with social ones."
+        ],
+        "query_generator": "human",
+        "query_generation_pipeline": null,
+        "source_type": "summary",
+        "query_type_for_generation": "open-ended",
+        "answer": "The European Commission launched the ERA4FutureWork initiative to foster stakeholder dialogue and identify research and innovation priorities. Under this framework, the Commission organized four workshops to discuss key areas: the green transition and working life, the digital world of work, the twin transitions and vulnerable groups, and the future of work in EU public administrations. This policy brief builds on the insights from these workshops and highlights gaps in the current R & I agenda."
+      },
+      "targets": [
+        {
+          "path": "research_perspectives_on_the_future_of_work-KI0124087ENN.pdf",
+          "page": 15,
+          "corpus_id": 924,
+          "image_size": [1386, 1970],
+          "score": 1,
+          "alternatives": [
+            {
+              "annotator": 1,
+              "boxes": [
+                [
+                  0.09523809523809523, 0.6954314720812182, 0.9393939393939394,
+                  0.8208121827411168
+                ]
+              ]
+            }
+          ],
+          "original_qrel": {
+            "query_id": 152,
+            "corpus_id": 924,
+            "score": 1,
+            "content_type": ["Text"],
+            "bounding_boxes": [
+              {
+                "annotator": 1,
+                "x1": 132,
+                "x2": 1302,
+                "y1": 1370,
+                "y2": 1617
+              }
+            ]
+          }
+        },
+        {
+          "path": "research_perspectives_on_the_future_of_work-KI0124087ENN.pdf",
+          "page": 24,
+          "corpus_id": 934,
+          "image_size": [1386, 1970],
+          "score": 1,
+          "alternatives": [
+            {
+              "annotator": 1,
+              "boxes": [
+                [
+                  0.07575757575757576, 0.2609137055837564, 0.9184704184704184,
+                  0.4939086294416244
+                ]
+              ]
+            }
+          ],
+          "original_qrel": {
+            "query_id": 152,
+            "corpus_id": 934,
+            "score": 1,
+            "content_type": ["Text"],
+            "bounding_boxes": [
+              {
+                "annotator": 1,
+                "x1": 105,
+                "x2": 1273,
+                "y1": 514,
+                "y2": 973
+              }
+            ]
+          }
+        },
+        {
+          "path": "research_perspectives_on_the_future_of_work-KI0124087ENN.pdf",
+          "page": 28,
+          "corpus_id": 938,
+          "image_size": [1386, 1970],
+          "score": 1,
+          "alternatives": [
+            {
+              "annotator": 1,
+              "boxes": [
+                [
+                  0.05483405483405483, 0.2548223350253807, 0.943001443001443,
+                  0.4649746192893401
+                ]
+              ]
+            }
+          ],
+          "original_qrel": {
+            "query_id": 152,
+            "corpus_id": 938,
+            "score": 1,
+            "content_type": ["Text"],
+            "bounding_boxes": [
+              {
+                "annotator": 1,
+                "x1": 76,
+                "x2": 1307,
+                "y1": 502,
+                "y2": 916
+              }
+            ]
+          }
+        },
+        {
+          "path": "research_perspectives_on_the_future_of_work-KI0124087ENN.pdf",
+          "page": 35,
+          "corpus_id": 946,
+          "image_size": [1386, 1970],
+          "score": 1,
+          "alternatives": [
+            {
+              "annotator": 1,
+              "boxes": [
+                [
+                  0.10245310245310245, 0.0649746192893401, 0.9574314574314574,
+                  0.3964467005076142
+                ]
+              ]
+            }
+          ],
+          "original_qrel": {
+            "query_id": 152,
+            "corpus_id": 946,
+            "score": 1,
+            "content_type": ["Text"],
+            "bounding_boxes": [
+              {
+                "annotator": 1,
+                "x1": 142,
+                "x2": 1327,
+                "y1": 128,
+                "y2": 781
+              }
+            ]
+          }
+        },
+        {
+          "path": "research_perspectives_on_the_future_of_work-KI0124087ENN.pdf",
+          "page": 38,
+          "corpus_id": 949,
+          "image_size": [1386, 1969],
+          "score": 1,
+          "alternatives": [
+            {
+              "annotator": 1,
+              "boxes": [
+                [
+                  0.0707070707070707, 0.18537328593194516, 0.696969696969697,
+                  0.462671406805485
+                ]
+              ]
+            }
+          ],
+          "original_qrel": {
+            "query_id": 152,
+            "corpus_id": 949,
+            "score": 1,
+            "content_type": ["Text"],
+            "bounding_boxes": [
+              {
+                "annotator": 1,
+                "x1": 98,
+                "x2": 966,
+                "y1": 365,
+                "y2": 911
+              }
+            ]
+          }
+        },
+        {
+          "path": "research_perspectives_on_the_future_of_work-KI0124087ENN.pdf",
+          "page": 5,
+          "corpus_id": 950,
+          "image_size": [1386, 1970],
+          "score": 1,
+          "alternatives": [
+            {
+              "annotator": 1,
+              "boxes": [
+                [
+                  0.07864357864357864, 0.07055837563451776, 0.9588744588744589,
+                  0.7568527918781726
+                ]
+              ]
+            }
+          ],
+          "original_qrel": {
+            "query_id": 152,
+            "corpus_id": 950,
+            "score": 1,
+            "content_type": ["Text"],
+            "bounding_boxes": [
+              {
+                "annotator": 1,
+                "x1": 109,
+                "x2": 1329,
+                "y1": 139,
+                "y2": 1491
+              }
+            ]
+          }
+        },
+        {
+          "path": "research_perspectives_on_the_future_of_work-KI0124087ENN.pdf",
+          "page": 7,
+          "corpus_id": 952,
+          "image_size": [1386, 1970],
+          "score": 1,
+          "alternatives": [
+            {
+              "annotator": 1,
+              "boxes": [
+                [
+                  0.08297258297258298, 0.47715736040609136, 0.93001443001443,
+                  0.6888324873096446
+                ]
+              ]
+            }
+          ],
+          "original_qrel": {
+            "query_id": 152,
+            "corpus_id": 952,
+            "score": 1,
+            "content_type": ["Text"],
+            "bounding_boxes": [
+              {
+                "annotator": 1,
+                "x1": 115,
+                "x2": 1289,
+                "y1": 940,
+                "y2": 1357
+              }
+            ]
+          }
+        },
+        {
+          "path": "research_perspectives_on_the_future_of_work-KI0124087ENN.pdf",
+          "page": 8,
+          "corpus_id": 953,
+          "image_size": [1386, 1970],
+          "score": 1,
+          "alternatives": [
+            {
+              "annotator": 1,
+              "boxes": [
+                [
+                  0.08585858585858586, 0.1350253807106599, 0.8975468975468975,
+                  0.9081218274111675
+                ]
+              ]
+            }
+          ],
+          "original_qrel": {
+            "query_id": 152,
+            "corpus_id": 953,
+            "score": 1,
+            "content_type": ["Text"],
+            "bounding_boxes": [
+              {
+                "annotator": 1,
+                "x1": 119,
+                "x2": 1244,
+                "y1": 266,
+                "y2": 1789
+              }
+            ]
+          }
+        },
+        {
+          "path": "research_perspectives_on_the_future_of_work-KI0124087ENN.pdf",
+          "page": 9,
+          "corpus_id": 954,
+          "image_size": [1386, 1970],
+          "score": 1,
+          "alternatives": [
+            {
+              "annotator": 1,
+              "boxes": [
+                [
+                  0.10173160173160173, 0.2949238578680203, 0.9271284271284271,
+                  0.682233502538071
+                ]
+              ]
+            }
+          ],
+          "original_qrel": {
+            "query_id": 152,
+            "corpus_id": 954,
+            "score": 1,
+            "content_type": ["Text"],
+            "bounding_boxes": [
+              {
+                "annotator": 1,
+                "x1": 141,
+                "x2": 1285,
+                "y1": 581,
+                "y2": 1344
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "hr-162",
+      "query": "Determine the key challenges faced by PES in implementing AI technologies effectively.",
+      "original_query": {
+        "query_id": 162,
+        "query": "Determine the key challenges faced by PES in implementing AI technologies effectively.",
+        "language": "english",
+        "query_types": ["enumerative", "open-ended"],
+        "query_format": "instruction",
+        "content_type": ["Text"],
+        "raw_answers": [
+          "The key challenges faced by PES in implementing AI technologies are as follows:\nPES is developing organizational practices to support its implementation,\nPES are learning and gaining experience from AI initiatives and focus on aspects such as innovation,\nPES is reporting positive outcomes from Al initiatives, based on soft indicators.\nAl tools are positioned as a supplement to human judgment and aid decision-making.\nStakeholder involvement is crucial for the success of Al initiatives, from leadership to incorporating end-user feedback. Transitioning from experimental Al to production-ready systems poses challenges for PES,\nPES is optimistic about Al's potential to transform business processes."
+        ],
+        "query_generator": "human",
+        "query_generation_pipeline": null,
+        "source_type": "summary",
+        "query_type_for_generation": "enumerative",
+        "answer": "The key challenges faced by PES in implementing AI technologies are developing organizational practices to support implementation, learning from AI initiatives with a focus on innovation, reporting positive outcomes based on soft indicators, positioning AI tools as a supplement to human judgment, ensuring stakeholder involvement from leadership to end-users, balancing business priorities with legal/ethical requirements and explainability, and transitioning from experimental AI to production-ready systems."
+      },
+      "targets": [
+        {
+          "path": "european_network_of_public_employment_services_annual-KE0124024ENN.pdf",
+          "page": 16,
+          "corpus_id": 1036,
+          "image_size": [1654, 2339],
+          "score": 1,
+          "alternatives": [
+            {
+              "annotator": 0,
+              "boxes": [
+                [
+                  0.5090689238210399, 0.599401453612655, 0.871825876662636,
+                  0.6908935442496793
+                ],
+                [
+                  0.11789600967351874, 0.5814450619923044, 0.4915356711003628,
+                  0.7460453185121847
+                ]
+              ]
+            }
+          ],
+          "original_qrel": {
+            "query_id": 162,
+            "corpus_id": 1036,
+            "score": 1,
+            "content_type": ["Text"],
+            "bounding_boxes": [
+              {
+                "annotator": 0,
+                "x1": 842,
+                "x2": 1442,
+                "y1": 1402,
+                "y2": 1616
+              },
+              {
+                "annotator": 0,
+                "x1": 195,
+                "x2": 813,
+                "y1": 1360,
+                "y2": 1745
+              }
+            ]
+          }
+        },
+        {
+          "path": "european_network_of_public_employment_services_annual-KE0124024ENN.pdf",
+          "page": 19,
+          "corpus_id": 1039,
+          "image_size": [1654, 2339],
+          "score": 1,
+          "alternatives": [
+            {
+              "annotator": 0,
+              "boxes": [
+                [
+                  0.507255139056832, 0.7887986318939718, 0.8706166868198307,
+                  0.8969645147498931
+                ],
+                [
+                  0.5060459492140266, 0.6194955109020949, 0.8688029020556227,
+                  0.7144078666096623
+                ],
+                [
+                  0.12091898428053205, 0.6199230440359128, 0.4951632406287787,
+                  0.8533561351004703
+                ]
+              ]
+            }
+          ],
+          "original_qrel": {
+            "query_id": 162,
+            "corpus_id": 1039,
+            "score": 1,
+            "content_type": ["Text"],
+            "bounding_boxes": [
+              {
+                "annotator": 0,
+                "x1": 839,
+                "x2": 1440,
+                "y1": 1845,
+                "y2": 2098
+              },
+              {
+                "annotator": 0,
+                "x1": 837,
+                "x2": 1437,
+                "y1": 1449,
+                "y2": 1671
+              },
+              {
+                "annotator": 0,
+                "x1": 200,
+                "x2": 819,
+                "y1": 1450,
+                "y2": 1996
+              }
+            ]
+          }
+        },
+        {
+          "path": "european_network_of_public_employment_services_annual-KE0124024ENN.pdf",
+          "page": 20,
+          "corpus_id": 1040,
+          "image_size": [1654, 2339],
+          "score": 1,
+          "alternatives": [
+            {
+              "annotator": 0,
+              "boxes": [
+                [
+                  0.14631197097944376, 0.4719965797349295, 0.8694074969770254,
+                  0.5690466011115861
+                ]
+              ]
+            }
+          ],
+          "original_qrel": {
+            "query_id": 162,
+            "corpus_id": 1040,
+            "score": 1,
+            "content_type": ["Text"],
+            "bounding_boxes": [
+              {
+                "annotator": 0,
+                "x1": 242,
+                "x2": 1438,
+                "y1": 1104,
+                "y2": 1331
+              }
+            ]
+          }
+        },
+        {
+          "path": "european_network_of_public_employment_services_annual-KE0124024ENN.pdf",
+          "page": 21,
+          "corpus_id": 1042,
+          "image_size": [1654, 2339],
+          "score": 1,
+          "alternatives": [
+            {
+              "annotator": 0,
+              "boxes": [
+                [
+                  0.5084643288996372, 0.43266353142368535, 0.8742442563482467,
+                  0.5113296280461735
+                ],
+                [
+                  0.13301088270858524, 0.09320222317229586, 0.49455864570737607,
+                  0.18127404873877725
+                ]
+              ]
+            }
+          ],
+          "original_qrel": {
+            "query_id": 162,
+            "corpus_id": 1042,
+            "score": 1,
+            "content_type": ["Text"],
+            "bounding_boxes": [
+              {
+                "annotator": 0,
+                "x1": 841,
+                "x2": 1446,
+                "y1": 1012,
+                "y2": 1196
+              },
+              {
+                "annotator": 0,
+                "x1": 220,
+                "x2": 818,
+                "y1": 218,
+                "y2": 424
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "hr-175",
+      "query": "Compare the impact of unpaid care work on women’s and men’s labour market access and representation in STEM sectors.",
+      "original_query": {
+        "query_id": 175,
+        "query": "Compare the impact of unpaid care work on women’s and men’s labour market access and representation in STEM sectors.",
+        "language": "english",
+        "query_types": ["compare-contrast"],
+        "query_format": "instruction",
+        "content_type": ["Text"],
+        "raw_answers": [
+          "Women do much more unpaid care work, almost 92% regular carers, 81% daily carers, in comparison with 68% and 48% of men. It is difficult for women to join and stay in the labour market because of a lack of access to science and technology knowledge. COVID-19 made the problem worse by adding stress and risks."
+        ],
+        "query_generator": "human",
+        "query_generation_pipeline": null,
+        "source_type": "summary",
+        "query_type_for_generation": "compare-contrast",
+        "answer": "Women do significantly more unpaid care work than men, with 92% of women being regular carers and 81% daily carers compared to 68% and 48% of men, respectively. This burden limits women's access to and participation in the labour market. Additionally, women lag behind men in science, technology, engineering, and mathematics skills, which hinders their representation in STEM sectors. The COVID-19 pandemic has worsened these inequalities by increasing care responsibilities and mental health risks."
+      },
+      "targets": [
+        {
+          "path": "research_perspectives_on_the_future_of_work-KI0124087ENN.pdf",
+          "page": 17,
+          "corpus_id": 926,
+          "image_size": [1386, 1970],
+          "score": 1,
+          "alternatives": [
+            {
+              "annotator": 1,
+              "boxes": [
+                [
+                  0.09956709956709957, 0.5994923857868021, 0.9105339105339105,
+                  0.7228426395939086
+                ]
+              ]
+            }
+          ],
+          "original_qrel": {
+            "query_id": 175,
+            "corpus_id": 926,
+            "score": 1,
+            "content_type": ["Text"],
+            "bounding_boxes": [
+              {
+                "annotator": 1,
+                "x1": 138,
+                "x2": 1262,
+                "y1": 1181,
+                "y2": 1424
+              }
+            ]
+          }
+        },
+        {
+          "path": "research_perspectives_on_the_future_of_work-KI0124087ENN.pdf",
+          "page": 20,
+          "corpus_id": 929,
+          "image_size": [1386, 1970],
+          "score": 1,
+          "alternatives": [
+            {
+              "annotator": 1,
+              "boxes": [
+                [
+                  0.09956709956709957, 0.41269035532994924, 0.8975468975468975,
+                  0.9309644670050762
+                ]
+              ]
+            }
+          ],
+          "original_qrel": {
+            "query_id": 175,
+            "corpus_id": 929,
+            "score": 1,
+            "content_type": ["Text"],
+            "bounding_boxes": [
+              {
+                "annotator": 1,
+                "x1": 138,
+                "x2": 1244,
+                "y1": 813,
+                "y2": 1834
+              }
+            ]
+          }
+        },
+        {
+          "path": "research_perspectives_on_the_future_of_work-KI0124087ENN.pdf",
+          "page": 21,
+          "corpus_id": 931,
+          "image_size": [1386, 1970],
+          "score": 1,
+          "alternatives": [
+            {
+              "annotator": 1,
+              "boxes": [
+                [
+                  0.09235209235209235, 0.3050761421319797, 0.8953823953823954,
+                  0.4715736040609137
+                ],
+                [
+                  0.09090909090909091, 0.5538071065989848, 0.9054834054834054,
+                  0.6700507614213198
+                ],
+                [
+                  0.09812409812409813, 0.06598984771573604, 0.9191919191919192,
+                  0.2847715736040609
+                ]
+              ]
+            }
+          ],
+          "original_qrel": {
+            "query_id": 175,
+            "corpus_id": 931,
+            "score": 1,
+            "content_type": ["Text"],
+            "bounding_boxes": [
+              {
+                "annotator": 1,
+                "x1": 128,
+                "x2": 1241,
+                "y1": 601,
+                "y2": 929
+              },
+              {
+                "annotator": 1,
+                "x1": 126,
+                "x2": 1255,
+                "y1": 1091,
+                "y2": 1320
+              },
+              {
+                "annotator": 1,
+                "x1": 136,
+                "x2": 1274,
+                "y1": 130,
+                "y2": 561
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "hr-184",
+      "query": "Summarize how ERA4FutureWork and the Green transition have benefited research and innovation for the betterment of work in the EU.",
+      "original_query": {
+        "query_id": 184,
+        "query": "Summarize how ERA4FutureWork and the Green transition have benefited research and innovation for the betterment of work in the EU.",
+        "language": "english",
+        "query_types": ["multi-hop"],
+        "query_format": "instruction",
+        "content_type": ["Text"],
+        "raw_answers": [
+          "The ERA4FutureWork benefits the betterment of work in the EU by discussing research and innovation priorities, such as best practices and research priorities, through a dialogue between various organizations and individuals. As for the green transition, by exploring various ways to integrate economic goals with environmental and social sustainability, and innovation to address the inequalities among workers and reduce the industry's environmental footprint, it also benefits the betterment of work in the EU.",
+          "Through the  ERA4FutureWork initiative, the EU facilitates a dialogue between policymakers, social partners, and stakeholders from academia, vocational education and training providers at both the member state and European levels, discussing best practices and research priorities for the future work. \nThe green transition explores ways to combine economic goals with environmental and social sustainability and innovation to reduce industry's environmental footprint and to address rising inequalities among workers."
+        ],
+        "query_generator": "human",
+        "query_generation_pipeline": null,
+        "source_type": "summary",
+        "query_type_for_generation": "multi-hop",
+        "answer": "The ERA4FutureWork initiative benefits research and innovation for the betterment of work in the EU by facilitating a dialogue between policymakers, social partners, and stakeholders from academia and vocational education to discuss best practices and research priorities for the future of work. The green transition benefits research and innovation by exploring ways to combine economic goals with environmental and social sustainability, using innovation to reduce the industry's environmental footprint and address rising inequalities among workers."
+      },
+      "targets": [
+        {
+          "path": "research_perspectives_on_the_future_of_work-KI0124087ENN.pdf",
+          "page": 11,
+          "corpus_id": 920,
+          "image_size": [1386, 1970],
+          "score": 1,
+          "alternatives": [
+            {
+              "annotator": 1,
+              "boxes": [
+                [
+                  0.10317460317460317, 0.33908629441624366, 0.9256854256854257,
+                  0.5121827411167512
+                ]
+              ]
+            }
+          ],
+          "original_qrel": {
+            "query_id": 184,
+            "corpus_id": 920,
+            "score": 1,
+            "content_type": ["Text"],
+            "bounding_boxes": [
+              {
+                "annotator": 1,
+                "x1": 143,
+                "x2": 1283,
+                "y1": 668,
+                "y2": 1009
+              }
+            ]
+          }
+        },
+        {
+          "path": "research_perspectives_on_the_future_of_work-KI0124087ENN.pdf",
+          "page": 15,
+          "corpus_id": 924,
+          "image_size": [1386, 1970],
+          "score": 1,
+          "alternatives": [
+            {
+              "annotator": 1,
+              "boxes": [
+                [
+                  0.08585858585858586, 0.7035532994923858, 0.9242424242424242,
+                  0.8203045685279188
+                ]
+              ]
+            }
+          ],
+          "original_qrel": {
+            "query_id": 184,
+            "corpus_id": 924,
+            "score": 1,
+            "content_type": ["Text"],
+            "bounding_boxes": [
+              {
+                "annotator": 1,
+                "x1": 119,
+                "x2": 1281,
+                "y1": 1386,
+                "y2": 1616
+              }
+            ]
+          }
+        },
+        {
+          "path": "research_perspectives_on_the_future_of_work-KI0124087ENN.pdf",
+          "page": 28,
+          "corpus_id": 938,
+          "image_size": [1386, 1970],
+          "score": 1,
+          "alternatives": [
+            {
+              "annotator": 0,
+              "boxes": [
+                [
+                  0.10317460317460317, 0.26345177664974617, 0.8982683982683982,
+                  0.4746192893401015
+                ]
+              ]
+            },
+            {
+              "annotator": 1,
+              "boxes": [
+                [
+                  0.07431457431457432, 0.25583756345177666, 0.9126984126984127,
+                  0.4700507614213198
+                ]
+              ]
+            }
+          ],
+          "original_qrel": {
+            "query_id": 184,
+            "corpus_id": 938,
+            "score": 1,
+            "content_type": ["Text"],
+            "bounding_boxes": [
+              {
+                "annotator": 0,
+                "x1": 143,
+                "x2": 1245,
+                "y1": 519,
+                "y2": 935
+              },
+              {
+                "annotator": 1,
+                "x1": 103,
+                "x2": 1265,
+                "y1": 504,
+                "y2": 926
+              }
+            ]
+          }
+        },
+        {
+          "path": "research_perspectives_on_the_future_of_work-KI0124087ENN.pdf",
+          "page": 38,
+          "corpus_id": 949,
+          "image_size": [1386, 1969],
+          "score": 1,
+          "alternatives": [
+            {
+              "annotator": 0,
+              "boxes": [
+                [
+                  0.09812409812409813, 0.20010157440325038, 0.6544011544011544,
+                  0.457592686642966
+                ]
+              ]
+            },
+            {
+              "annotator": 1,
+              "boxes": [
+                [
+                  0.0873015873015873, 0.19705434230573896, 0.6637806637806638,
+                  0.40832910106653125
+                ]
+              ]
+            }
+          ],
+          "original_qrel": {
+            "query_id": 184,
+            "corpus_id": 949,
+            "score": 1,
+            "content_type": ["Text"],
+            "bounding_boxes": [
+              {
+                "annotator": 0,
+                "x1": 136,
+                "x2": 907,
+                "y1": 394,
+                "y2": 901
+              },
+              {
+                "annotator": 1,
+                "x1": 121,
+                "x2": 920,
+                "y1": 388,
+                "y2": 804
+              }
+            ]
+          }
+        },
+        {
+          "path": "research_perspectives_on_the_future_of_work-KI0124087ENN.pdf",
+          "page": 5,
+          "corpus_id": 950,
+          "image_size": [1386, 1970],
+          "score": 2,
+          "alternatives": [
+            {
+              "annotator": 0,
+              "boxes": [
+                [
+                  0.17965367965367965, 0.40964467005076144, 0.8953823953823954,
+                  0.4857868020304569
+                ],
+                [
+                  0.10606060606060606, 0.132994923857868, 0.8924963924963925,
+                  0.3822335025380711
+                ]
+              ]
+            },
+            {
+              "annotator": 1,
+              "boxes": [
+                [
+                  0.10101010101010101, 0.12690355329949238, 0.911976911976912,
+                  0.4873096446700508
+                ]
+              ]
+            }
+          ],
+          "original_qrel": {
+            "query_id": 184,
+            "corpus_id": 950,
+            "score": 2,
+            "content_type": ["Text"],
+            "bounding_boxes": [
+              {
+                "annotator": 0,
+                "x1": 249,
+                "x2": 1241,
+                "y1": 807,
+                "y2": 957
+              },
+              {
+                "annotator": 0,
+                "x1": 147,
+                "x2": 1237,
+                "y1": 262,
+                "y2": 753
+              },
+              {
+                "annotator": 1,
+                "x1": 140,
+                "x2": 1264,
+                "y1": 250,
+                "y2": 960
+              }
+            ]
+          }
+        },
+        {
+          "path": "research_perspectives_on_the_future_of_work-KI0124087ENN.pdf",
+          "page": 7,
+          "corpus_id": 952,
+          "image_size": [1386, 1970],
+          "score": 1,
+          "alternatives": [
+            {
+              "annotator": 0,
+              "boxes": [
+                [
+                  0.10822510822510822, 0.4903553299492386, 0.8903318903318903,
+                  0.6791878172588832
+                ]
+              ]
+            },
+            {
+              "annotator": 1,
+              "boxes": [
+                [
+                  0.08946608946608947, 0.4842639593908629, 0.9271284271284271,
+                  0.7857868020304568
+                ]
+              ]
+            }
+          ],
+          "original_qrel": {
+            "query_id": 184,
+            "corpus_id": 952,
+            "score": 1,
+            "content_type": ["Text"],
+            "bounding_boxes": [
+              {
+                "annotator": 0,
+                "x1": 150,
+                "x2": 1234,
+                "y1": 966,
+                "y2": 1338
+              },
+              {
+                "annotator": 1,
+                "x1": 124,
+                "x2": 1285,
+                "y1": 954,
+                "y2": 1548
+              }
+            ]
+          }
+        },
+        {
+          "path": "research_perspectives_on_the_future_of_work-KI0124087ENN.pdf",
+          "page": 8,
+          "corpus_id": 953,
+          "image_size": [1386, 1970],
+          "score": 1,
+          "alternatives": [
+            {
+              "annotator": 0,
+              "boxes": [
+                [
+                  0.18253968253968253, 0.45076142131979696, 0.8903318903318903,
+                  0.5680203045685279
+                ]
+              ]
+            },
+            {
+              "annotator": 1,
+              "boxes": [
+                [
+                  0.12193362193362194, 0.4446700507614213, 0.963924963924964,
+                  0.5796954314720812
+                ]
+              ]
+            }
+          ],
+          "original_qrel": {
+            "query_id": 184,
+            "corpus_id": 953,
+            "score": 1,
+            "content_type": ["Text"],
+            "bounding_boxes": [
+              {
+                "annotator": 0,
+                "x1": 253,
+                "x2": 1234,
+                "y1": 888,
+                "y2": 1119
+              },
+              {
+                "annotator": 1,
+                "x1": 169,
+                "x2": 1336,
+                "y1": 876,
+                "y2": 1142
+              }
+            ]
+          }
+        },
+        {
+          "path": "research_perspectives_on_the_future_of_work-KI0124087ENN.pdf",
+          "page": 9,
+          "corpus_id": 954,
+          "image_size": [1386, 1970],
+          "score": 1,
+          "alternatives": [
+            {
+              "annotator": 0,
+              "boxes": [
+                [
+                  0.10173160173160173, 0.5228426395939086, 0.8968253968253969,
+                  0.8243654822335026
+                ]
+              ]
+            },
+            {
+              "annotator": 1,
+              "boxes": [
+                [
+                  0.09090909090909091, 0.5177664974619289, 0.9466089466089466,
+                  0.8289340101522843
+                ]
+              ]
+            }
+          ],
+          "original_qrel": {
+            "query_id": 184,
+            "corpus_id": 954,
+            "score": 1,
+            "content_type": ["Text"],
+            "bounding_boxes": [
+              {
+                "annotator": 0,
+                "x1": 141,
+                "x2": 1243,
+                "y1": 1030,
+                "y2": 1624
+              },
+              {
+                "annotator": 1,
+                "x1": 126,
+                "x2": 1312,
+                "y1": 1020,
+                "y2": 1633
+              }
+            ]
+          }
+        },
+        {
+          "path": "research_perspectives_on_the_future_of_work-KI0124087ENN.pdf",
+          "page": 10,
+          "corpus_id": 955,
+          "image_size": [1386, 1970],
+          "score": 1,
+          "alternatives": [
+            {
+              "annotator": 0,
+              "boxes": [
+                [
+                  0.10822510822510822, 0.5725888324873096, 0.8968253968253969,
+                  0.6558375634517767
+                ]
+              ]
+            }
+          ],
+          "original_qrel": {
+            "query_id": 184,
+            "corpus_id": 955,
+            "score": 1,
+            "content_type": ["Text"],
+            "bounding_boxes": [
+              {
+                "annotator": 0,
+                "x1": 150,
+                "x2": 1243,
+                "y1": 1128,
+                "y2": 1292
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "hr-240",
+      "query": "By how many percentage points did the share of households experiencing financial distress change between August 2023 and March 2025?",
+      "original_query": {
+        "query_id": 240,
+        "query": "By how many percentage points did the share of households experiencing financial distress change between August 2023 and March 2025?",
+        "language": "english",
+        "query_types": ["numerical"],
+        "query_format": "question",
+        "content_type": ["Text"],
+        "raw_answers": [
+          "The share of households experiencing financial distress in August 2023 = 17.5% \nThe share of households experiencing financial distress in March 2025 = 15.7% \n\nChange = 17.5 - 15.7 = 1.8 percentage points. \n\nTherefore, the share of households experiencing financial distress decreased by 1.8 percentage points between August 2023 and March 2025."
+        ],
+        "query_generator": "human",
+        "query_generation_pipeline": null,
+        "source_type": "image",
+        "query_type_for_generation": "numerical",
+        "answer": "The share of households experiencing financial distress decreased by 1.8 percentage points between August 2023 and March 2025."
+      },
+      "targets": [
+        {
+          "path": "employment_and_social_developments_in_europe-KE0125067ENN.pdf",
+          "page": 11,
+          "corpus_id": 844,
+          "image_size": [1654, 2339],
+          "score": 2,
+          "alternatives": [
+            {
+              "annotator": 0,
+              "boxes": [
+                [
+                  0.10580411124546554, 0.672082086361693, 0.9105199516324063,
+                  0.7960666951688756
+                ]
+              ]
+            }
+          ],
+          "original_qrel": {
+            "query_id": 240,
+            "corpus_id": 844,
+            "score": 2,
+            "content_type": ["Text"],
+            "bounding_boxes": [
+              {
+                "annotator": 0,
+                "x1": 175,
+                "x2": 1506,
+                "y1": 1572,
+                "y2": 1862
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "hr-270",
+      "query": "What was the topic for the Annual Stakeholder Conference held in November 2024?",
+      "original_query": {
+        "query_id": 270,
+        "query": "What was the topic for the Annual Stakeholder Conference held in November 2024?",
+        "language": "english",
+        "query_types": ["extractive"],
+        "query_format": "question",
+        "content_type": ["Text"],
+        "raw_answers": [
+          "The topic for the Annual Stakeholder Conference held in November 2024 was \"Rethinking support for those furthest from the labour market.\""
+        ],
+        "query_generator": "human",
+        "query_generation_pipeline": null,
+        "source_type": "image",
+        "query_type_for_generation": "extractive",
+        "answer": "The topic for the Annual Stakeholder Conference held in November 2024 was 'Rethinking support for those furthest from the labour market.'"
+      },
+      "targets": [
+        {
+          "path": "european_network_of_public_employment_services_annual-KE0124024ENN.pdf",
+          "page": 15,
+          "corpus_id": 1035,
+          "image_size": [1654, 2339],
+          "score": 2,
+          "alternatives": [
+            {
+              "annotator": 0,
+              "boxes": [
+                [
+                  0.12877871825876663, 0.17101325352714836, 0.20435308343409916,
+                  0.19281744335185977
+                ],
+                [
+                  0.12575574365175332, 0.4031637451902522, 0.4909310761789601,
+                  0.4553227875160325
+                ]
+              ]
+            }
+          ],
+          "original_qrel": {
+            "query_id": 270,
+            "corpus_id": 1035,
+            "score": 2,
+            "content_type": ["Text"],
+            "bounding_boxes": [
+              {
+                "annotator": 0,
+                "x1": 213,
+                "x2": 338,
+                "y1": 400,
+                "y2": 451
+              },
+              {
+                "annotator": 0,
+                "x1": 208,
+                "x2": 812,
+                "y1": 943,
+                "y2": 1065
+              }
+            ]
+          }
+        },
+        {
+          "path": "european_network_of_public_employment_services_annual-KE0124024ENN.pdf",
+          "page": 16,
+          "corpus_id": 1036,
+          "image_size": [1654, 2339],
+          "score": 1,
+          "alternatives": [
+            {
+              "annotator": 0,
+              "boxes": [
+                [
+                  0.12454655380894801, 0.9333048311244121, 0.19044740024183796,
+                  0.9657973492945703
+                ],
+                [
+                  0.13663845223700122, 0.15604959384352288, 0.46009673518742444,
+                  0.20735356990166737
+                ],
+                [
+                  0.12454655380894801, 0.11073108165882856, 0.871825876662636,
+                  0.14749893116716545
+                ]
+              ]
+            }
+          ],
+          "original_qrel": {
+            "query_id": 270,
+            "corpus_id": 1036,
+            "score": 1,
+            "content_type": ["Text"],
+            "bounding_boxes": [
+              {
+                "annotator": 0,
+                "x1": 206,
+                "x2": 315,
+                "y1": 2183,
+                "y2": 2259
+              },
+              {
+                "annotator": 0,
+                "x1": 226,
+                "x2": 761,
+                "y1": 365,
+                "y2": 485
+              },
+              {
+                "annotator": 0,
+                "x1": 206,
+                "x2": 1442,
+                "y1": 259,
+                "y2": 345
+              }
+            ]
+          }
+        },
+        {
+          "path": "european_network_of_public_employment_services_annual-KE0124024ENN.pdf",
+          "page": 17,
+          "corpus_id": 1037,
+          "image_size": [1654, 2339],
+          "score": 2,
+          "alternatives": [
+            {
+              "annotator": 0,
+              "boxes": [
+                [
+                  0.1795646916565901, 0.6879008123129543, 0.847037484885127,
+                  0.7268063274903805
+                ]
+              ]
+            }
+          ],
+          "original_qrel": {
+            "query_id": 270,
+            "corpus_id": 1037,
+            "score": 2,
+            "content_type": ["Text"],
+            "bounding_boxes": [
+              {
+                "annotator": 0,
+                "x1": 297,
+                "x2": 1401,
+                "y1": 1609,
+                "y2": 1700
+              }
+            ]
+          }
+        },
+        {
+          "path": "european_network_of_public_employment_services_annual-KE0124024ENN.pdf",
+          "page": 5,
+          "corpus_id": 1054,
+          "image_size": [1654, 2339],
+          "score": 1,
+          "alternatives": [
+            {
+              "annotator": 0,
+              "boxes": [
+                [
+                  0.12877871825876663, 0.23984608807182556, 0.20737605804111245,
+                  0.26378794356562635
+                ],
+                [
+                  0.12454655380894801, 0.6135100470286448, 0.4909310761789601,
+                  0.648995297135528
+                ]
+              ]
+            }
+          ],
+          "original_qrel": {
+            "query_id": 270,
+            "corpus_id": 1054,
+            "score": 1,
+            "content_type": ["Text"],
+            "bounding_boxes": [
+              {
+                "annotator": 0,
+                "x1": 213,
+                "x2": 343,
+                "y1": 561,
+                "y2": 617
+              },
+              {
+                "annotator": 0,
+                "x1": 206,
+                "x2": 812,
+                "y1": 1435,
+                "y2": 1518
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "hr-286",
+      "query": "Which three factors are considered in the 'triple transitions'?",
+      "original_query": {
+        "query_id": 286,
+        "query": "Which three factors are considered in the 'triple transitions'?",
+        "language": "english",
+        "query_types": ["enumerative", "extractive"],
+        "query_format": "question",
+        "content_type": ["Text"],
+        "raw_answers": [
+          "The three factors considered in the triple transitions are demographic, green, and digital."
+        ],
+        "query_generator": "human",
+        "query_generation_pipeline": null,
+        "source_type": "summary",
+        "query_type_for_generation": "enumerative",
+        "answer": "The three factors considered in the 'triple transitions' are demographic, green, and digital."
+      },
+      "targets": [
+        {
+          "path": "european_network_of_public_employment_services_annual-KE0124024ENN.pdf",
+          "page": 8,
+          "corpus_id": 1057,
+          "image_size": [1654, 2339],
+          "score": 1,
+          "alternatives": [
+            {
+              "annotator": 0,
+              "boxes": [
+                [
+                  0.5133010882708585, 0.7725523728088927, 0.8730350665054414,
+                  0.8264215476699445
+                ]
+              ]
+            }
+          ],
+          "original_qrel": {
+            "query_id": 286,
+            "corpus_id": 1057,
+            "score": 1,
+            "content_type": ["Text"],
+            "bounding_boxes": [
+              {
+                "annotator": 0,
+                "x1": 849,
+                "x2": 1444,
+                "y1": 1807,
+                "y2": 1933
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "hr-1807",
+      "query": "Who are the main contributors to Part I of the Employment and Social Developments Quarterly Review, and what is the forecast for EU real GDP in 2024 and 2025?",
+      "original_query": {
+        "query_id": 1807,
+        "query": "Who are the main contributors to Part I of the Employment and Social Developments Quarterly Review, and what is the forecast for EU real GDP in 2024 and 2025?",
+        "language": "english",
+        "query_types": ["multi-hop", "numerical"],
+        "query_format": "question",
+        "content_type": ["Text"],
+        "raw_answers": [
+          "Rafael Martins Resende and Marieke Delanghe are the main contributors to Part I of the Employment and Social Developments Quarterly Review. The review forecasts that EU real GDP will grow by 0.9% in 2024, rising to 1.5% in 2025."
+        ],
+        "query_generator": "human",
+        "query_generation_pipeline": null,
+        "source_type": "image",
+        "query_type_for_generation": "multi-hop",
+        "answer": "Rafael Martins Resende and Marieke Delanghe are the main contributors to Part I of the Employment and Social Developments Quarterly Review. The review forecasts that EU real GDP will grow by 0.9% in 2024, rising to 1.5% in 2025."
+      },
+      "targets": [
+        {
+          "path": "employment_and_social_developments_in_europe-KE0125067ENN.pdf",
+          "page": 3,
+          "corpus_id": 854,
+          "image_size": [1654, 2339],
+          "score": 1,
+          "alternatives": [
+            {
+              "annotator": 0,
+              "boxes": [
+                [
+                  0.11729141475211609, 0.12013681060282172, 0.9286577992744861,
+                  0.21034630183839248
+                ]
+              ]
+            }
+          ],
+          "original_qrel": {
+            "query_id": 1807,
+            "corpus_id": 854,
+            "score": 1,
+            "content_type": ["Text"],
+            "bounding_boxes": [
+              {
+                "annotator": 0,
+                "x1": 194,
+                "x2": 1536,
+                "y1": 281,
+                "y2": 492
+              }
+            ]
+          }
+        },
+        {
+          "path": "employment_and_social_developments_in_europe-KE0125067ENN.pdf",
+          "page": 5,
+          "corpus_id": 861,
+          "image_size": [1654, 2339],
+          "score": 1,
+          "alternatives": [
+            {
+              "annotator": 0,
+              "boxes": [
+                [
+                  0.10580411124546554, 0.735356990166738, 0.8917775090689238,
+                  0.8242838820008551
+                ]
+              ]
+            }
+          ],
+          "original_qrel": {
+            "query_id": 1807,
+            "corpus_id": 861,
+            "score": 1,
+            "content_type": ["Text"],
+            "bounding_boxes": [
+              {
+                "annotator": 0,
+                "x1": 175,
+                "x2": 1475,
+                "y1": 1720,
+                "y2": 1928
+              }
+            ]
+          }
+        }
+      ]
+    }
+  ],
+  "source_audit": {
+    "tool": "pypdf==5.1.0",
+    "documents": [
+      {
+        "path": "a_demographic_perspective_on_the_future_of_european-KJ0125152ENN.pdf",
+        "pages_verified": 20,
+        "gold_page_native_text_characters": {
+          "4": 1428,
+          "5": 3865,
+          "7": 4418,
+          "8": 3814,
+          "9": 3517,
+          "11": 2721,
+          "12": 6452,
+          "13": 4028,
+          "15": 5185,
+          "16": 3746,
+          "17": 2796
+        },
+        "rotated_pages": [],
+        "different_crop_media_pages": []
+      },
+      {
+        "path": "employment_and_social_developments_in_europe-KE0125067ENN.pdf",
+        "pages_verified": 25,
+        "gold_page_native_text_characters": {
+          "3": 2271,
+          "5": 3754,
+          "7": 3616,
+          "10": 3138,
+          "11": 3201
+        },
+        "rotated_pages": [],
+        "different_crop_media_pages": []
+      },
+      {
+        "path": "european_network_of_public_employment_services_annual-KE0124024ENN.pdf",
+        "pages_verified": 31,
+        "gold_page_native_text_characters": {
+          "5": 3305,
+          "8": 1754,
+          "13": 3793,
+          "15": 2620,
+          "16": 1853,
+          "17": 1163,
+          "19": 3533,
+          "20": 3037,
+          "21": 3105,
+          "26": 2272
+        },
+        "rotated_pages": [],
+        "different_crop_media_pages": []
+      },
+      {
+        "path": "research_perspectives_on_the_future_of_work-KI0124087ENN.pdf",
+        "pages_verified": 38,
+        "gold_page_native_text_characters": {
+          "5": 3051,
+          "7": 3164,
+          "8": 2797,
+          "9": 3213,
+          "10": 3049,
+          "11": 3508,
+          "14": 3524,
+          "15": 3523,
+          "16": 3511,
+          "17": 3137,
+          "18": 3651,
+          "19": 3403,
+          "20": 3566,
+          "21": 3575,
+          "22": 3625,
+          "23": 3023,
+          "24": 3504,
+          "27": 2664,
+          "28": 2793,
+          "30": 3279,
+          "33": 3128,
+          "35": 3299,
+          "38": 791
+        },
+        "rotated_pages": [],
+        "different_crop_media_pages": []
+      },
+      {
+        "path": "estimating_labour_market_transitions_and_skills_investment-KE0125066ENN.pdf",
+        "pages_verified": 47,
+        "gold_page_native_text_characters": {
+          "3": 2371,
+          "9": 5583,
+          "15": 2141,
+          "17": 4124,
+          "21": 3695,
+          "32": 4499,
+          "44": 2408
+        },
+        "rotated_pages": [],
+        "different_crop_media_pages": []
+      },
+      {
+        "path": "recruitment_working_conditions_career_development-KI0124000ENN.pdf",
+        "pages_verified": 50,
+        "gold_page_native_text_characters": {},
+        "rotated_pages": [],
+        "different_crop_media_pages": []
+      },
+      {
+        "path": "future-oriented_occupations_in_the_eu-KE0125043ENN.pdf",
+        "pages_verified": 51,
+        "gold_page_native_text_characters": {},
+        "rotated_pages": [],
+        "different_crop_media_pages": []
+      },
+      {
+        "path": "undeclared_care_work_in_the_eu-TJ0125004ENN.pdf",
+        "pages_verified": 52,
+        "gold_page_native_text_characters": {},
+        "rotated_pages": [],
+        "different_crop_media_pages": []
+      }
+    ]
+  }
+}

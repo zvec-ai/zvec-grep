@@ -2,6 +2,17 @@
 
 Compare FTS, Vector and Hybrid search on four frozen suites. Each request uses the original question through the Rust public MCP search interface; there is no answering agent, query rewriting or LLM judge.
 
+The independent [ViDoRe v3 PDF pilot](pdf/README.md) adds 8 complete PDFs,
+314 pages and 20 frozen text-evidence queries for PDF regression testing. It
+reuses shared execution, candidate installation, index audits and file scoring;
+public CLI detail supplies actual Source text plus diagnostic page/box metadata.
+The current result uses Bekko and complete Gold text containment. Run it
+separately; it does not alter the four existing suites or CI.
+
+The [dataset-independent PDF page evaluator](pdf/page-evaluation.md) adds a
+separate page-ranking protocol and a pinned CPU `pytrec_eval` scorer. It accepts
+explicit manifests, original queries and qrels without choosing a dataset.
+
 ## Run
 
 | Entry point | What to select |
