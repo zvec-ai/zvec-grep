@@ -50,9 +50,9 @@ These instructions apply to `zg-engine/src/models/**`.
 - Layout inference reuses the shared compute runtime and ORT environment. Keep
   PP-S admission at one operation per cached model unless explicitly changed;
   embedding concurrency settings must not implicitly change layout concurrency.
-- PP-S currently uses a pinned Hugging Face ONNX export through the shared
-  artifact resolver. Add a ModelScope fallback only after verifying an identical
-  mirror: pin its revision and retain the same file size and SHA-256 hash.
+- PP-S uses pinned Hugging Face and ModelScope sources through the shared
+  artifact resolver. Keep the mirror byte-identical: pin each source revision
+  and retain the same file size and SHA-256 hash.
   Do not substitute a different model export as a mirror.
 - Preserve cancellation and progress through every layer, including artifact
   acquisition and backend initialization.
