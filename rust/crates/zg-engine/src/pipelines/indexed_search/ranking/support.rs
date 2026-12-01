@@ -1,8 +1,8 @@
 //! Bounded support from independent definitions within a file.
 use std::collections::{HashMap, HashSet};
 
-use super::Scored;
-use crate::domain::{EntityMetadata, FileId, Language, Range, SymbolType};
+use super::{QueryFeatures, Scored};
+use crate::domain::{Content, EntityMetadata, FileId, Language, Range, SymbolType};
 
 pub(super) fn apply(scored: &mut [Scored], weight: f64) {
     let mut files = HashMap::<FileId, Vec<usize>>::new();
@@ -83,12 +83,12 @@ fn interval(range: &Range) -> Option<(u64, u64)> {
 /// Corroborate a projected owner using two independently recalled members.
 /// Only the weaker member supplies a bonus. Multiple chunks or overlapping
 /// definitions therefore cannot turn a single implementation into two votes.
-pub(super) fn apply_member_support(scored: &mut [Scored]) {
+pub(super) fn apply_member_support(scored: &mut [Scored], query: &QueryFeatures) {
     struct Member {
         start: u64,
         end: u64,
         base: f64,
-        named: bool,
+        explicit_reference: bool,
     }
     let mut scopes = HashMap::<(FileId, String), Vec<Member>>::new();
     for item in scored.iter() {
@@ -109,10 +109,10 @@ pub(super) fn apply_member_support(scored: &mut [Scored]) {
                 start,
                 end,
                 base: item.base,
-                named: matches!(
+                explicit_reference: matches!(
                     item.symbol_match,
                     "exact" | "qualified_exact" | "case_folded"
-                ),
+                ) || matches!(item.hit.entity.content(), Content::Code(text) if query.references_member_text(text)),
             });
     }
     for members in scopes.values_mut() {
@@ -151,7 +151,7 @@ pub(super) fn apply_member_support(scored: &mut [Scored]) {
         let mut contained = members
             .iter()
             .filter(|m| start <= m.start && m.end <= end && (m.start, m.end) != (start, end));
-        if contained.clone().any(|m| m.named) {
+        if contained.clone().any(|m| m.explicit_reference) {
             continue;
         }
         let Some(first) = contained.next() else {

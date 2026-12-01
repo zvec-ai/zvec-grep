@@ -146,6 +146,22 @@ impl QueryFeatures {
         features
     }
 
+    /// Recognize explicit code references in a member body. Sentence-initial
+    /// capitalization alone is too weak to identify a code reference.
+    pub(super) fn references_member_text(&self, text: &str) -> bool {
+        self.explicit_names.iter().any(|name| {
+            let code_like = name.contains(['_', ':', '.'])
+                || name.starts_with(char::is_lowercase)
+                || name.chars().skip(1).any(char::is_uppercase);
+            code_like
+                && text.match_indices(name.as_str()).any(|(start, _)| {
+                    let identifier = |c: char| c.is_alphanumeric() || c == '_';
+                    !text[..start].ends_with(identifier)
+                        && !text[start + name.len()..].starts_with(identifier)
+                })
+        })
+    }
+
     #[cfg(test)]
     pub(super) fn symbol_bonus(&self, code: &CodeMetadata) -> (&'static str, f64, f64) {
         self.symbol_bonus_with(code, Policy::CURRENT)

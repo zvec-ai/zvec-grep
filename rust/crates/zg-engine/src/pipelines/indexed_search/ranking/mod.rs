@@ -202,7 +202,7 @@ fn score_code(
     if policy.support_weight > 0.0 {
         support::apply(&mut scored, policy.support_weight);
         if query.multi_term {
-            support::apply_member_support(&mut scored);
+            support::apply_member_support(&mut scored, &query);
         }
     }
     (query, scored)

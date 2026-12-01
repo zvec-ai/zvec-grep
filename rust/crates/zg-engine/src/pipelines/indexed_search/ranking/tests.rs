@@ -211,14 +211,17 @@ fn nested_evidence_collapses_shared_signatures_and_preserves_distinct_implementa
         panic!("range")
     };
     assert_eq!(TextRange::start_line(&span), 3);
+    let named_pair = run("Codec decode", hits.clone(), &QueryFilter::default(), 10);
+    assert_eq!(named_pair.len(), 2);
     let separate = run("persist unpack_wire", hits, &QueryFilter::default(), 10);
     assert_eq!(separate.len(), 2);
 }
 
 #[test]
 fn projected_owner_needs_two_members_and_yields_to_a_named_member() {
-    let hits =
-        extracted_hits("class Codec:\n    def read(self): return 1\n    def write(self): return 2");
+    let hits = extracted_hits(
+        "class Codec:\n    def read(self): return unpack_wire_v3()\n    def write(self): return 2",
+    );
     let owner = hits[0].entity.id().clone();
     let bonus = |query, hits| {
         run(query, hits, &QueryFilter::default(), 10)
@@ -237,6 +240,14 @@ fn projected_owner_needs_two_members_and_yields_to_a_named_member() {
         0.0
     );
     assert_eq!(bonus("explain `write` persistence", hits.clone()), 0.0);
+    assert_eq!(
+        bonus("Which function calls unpack_wire_v3?", hits.clone()),
+        0.0
+    );
+    assert_eq!(
+        bonus("Which function calls unpack_wire?", hits.clone()),
+        0.25
+    );
     assert_eq!(bonus("persistence", hits), 0.0);
 }
 

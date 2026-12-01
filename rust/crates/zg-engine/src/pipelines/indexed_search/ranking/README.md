@@ -58,8 +58,9 @@ and group-local final rank.
 `member_support_bonus` records corroboration for a recalled projected owner
 when a multi-term query also recalls two disjoint members of that scope.
 The weaker member contributes at most half its normalized fusion score,
-scaled by the owner's path factor. A directly named member disables this
-bonus for its owner. The members remain eligible for their own result slots.
+scaled by the owner's path factor. An explicitly named member or a code
+reference in a recalled member's source disables the bonus for its owner.
+The members remain eligible for their own result slots.
 `path_overrides` lists roles exempted by query/scope, including those not present
 on a particular hit. Without trace, detailed explanation strings are not built.
 Serialized traces may omit `ranking`. Within a ranking trace, omitted

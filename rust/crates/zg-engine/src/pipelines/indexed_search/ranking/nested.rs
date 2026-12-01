@@ -7,10 +7,10 @@ use crate::{
     domain::{Content, EntityMetadata, FileId, Range},
 };
 
-struct Evidence {
+struct Evidence<'a> {
     index: usize,
     extent: std::ops::Range<usize>,
-    named: bool,
+    named: Option<&'a str>,
     /// Absolute source offsets of matching identifiers in recalled fragments.
     anchors: BTreeSet<usize>,
 }
@@ -27,7 +27,7 @@ fn extent(hit: &SearchHit) -> Option<std::ops::Range<usize>> {
     Some(range.start_byte_offset()..range.end_byte_offset())
 }
 
-fn evidence(index: usize, hit: &SearchHit, terms: &HashSet<String>) -> Option<Evidence> {
+fn evidence<'a>(index: usize, hit: &'a SearchHit, terms: &HashSet<String>) -> Option<Evidence<'a>> {
     let Content::Code(source) = hit.entity.content() else {
         return None;
     };
@@ -82,7 +82,7 @@ fn evidence(index: usize, hit: &SearchHit, terms: &HashSet<String>) -> Option<Ev
     (!anchors.is_empty()).then_some(Evidence {
         index,
         extent,
-        named,
+        named: named.then_some(name),
         anchors,
     })
 }
@@ -135,15 +135,24 @@ pub(super) fn distinct_hits(
         // the narrower owner. A discarded hit never suppresses another hit.
         candidates.sort_by_key(|e| {
             (
-                !e.named,
+                e.named.is_none(),
                 std::cmp::Reverse(e.anchors.len()),
                 e.extent.len(),
                 e.index,
             )
         });
-        let mut kept: Vec<Evidence> = Vec::new();
+        let mut kept: Vec<Evidence<'_>> = Vec::new();
         for candidate in candidates {
             if kept.iter().any(|other| {
+                // A query can name both a type and its member. Each definition
+                // answers that request even when their signature evidence overlaps.
+                if candidate
+                    .named
+                    .zip(other.named)
+                    .is_some_and(|(a, b)| !a.eq_ignore_ascii_case(b))
+                {
+                    return false;
+                }
                 (contains(&other.extent, &candidate.extent)
                     || contains(&candidate.extent, &other.extent))
                     && candidate.anchors.is_subset(&other.anchors)
