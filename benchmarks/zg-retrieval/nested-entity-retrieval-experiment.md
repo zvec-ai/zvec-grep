@@ -1,5 +1,7 @@
 # 嵌套实体检索实验
 
+后续版本在相同语料上调整了排序，SWE-QA20 与 Quarry20 的 Hybrid Entity Recall@10 分别提高到 44.28% 和 43.94%。[后续复测与消融](nested-member-support-experiment.md)
+
 在相同基线上比较三种实现。main 固定为 `587240d377bc`。#461 使用同一基线应用 PR 的 `aeb3e373b8d0`。独立方案使用 `697b36cbb9ba`，包含源码投影索引和基于共同源码证据的实体去重。
 
 如果目标是通用代码问答的 Top 10 召回，建议优先保留 main 或评估 #461。独立方案把输入字节减少近三分之一，并在精确归属样例中保住了内层方法，但两个基准的 Hybrid Entity Recall@10 都下降，SWE-QA20 尤其明显。
