@@ -348,7 +348,8 @@ jobs:
           pathlib.Path("target").mkdir(exist_ok=True)
           # Keep targets/features/profile identical to nextest; this JSON also
           # identifies the active model tests and plugins for no-build GPU checks.
-          command = ["cargo", "test", "--locked", "--workspace", "--all-targets", "--no-run", "--message-format=json"]
+          # Keep artifact records on stdout and show rustc/linker errors in the job log.
+          command = ["cargo", "test", "--locked", "--workspace", "--all-targets", "--no-run", "--message-format=json-render-diagnostics"]
           if os.environ["CUDA_VERIFY"] == "true":
               command += ["--features", "zg/cuda"]
           # Direct file output also avoids PowerShell 5's UTF-16 redirection.

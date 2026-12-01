@@ -86,7 +86,7 @@
  
    size_t current_physical_doc_count = 0;
    size_t current_live_doc_count = 0;
-@@ -1662,7 +1697,7 @@
+@@ -1596,7 +1631,7 @@
    }
  
    // TODO: The granularity of the write_lock is too coarse.
@@ -95,7 +95,7 @@
  
    WriteResults results;
    // validate write batch size
-@@ -1672,8 +1707,10 @@
+@@ -1606,8 +1641,10 @@
          kMaxWriteBatchSize));
    }
  
@@ -106,7 +106,7 @@
        auto s = switch_to_new_segment_for_writing();
        CHECK_RETURN_STATUS_EXPECTED(s);
      }
-@@ -1697,6 +1734,14 @@
+@@ -1631,6 +1668,14 @@
      results.push_back(s);
    }
  
@@ -121,7 +121,7 @@
    return results;
  }
  
-@@ -1769,6 +1814,9 @@
+@@ -1705,6 +1750,9 @@
    }
  
    Version version = version_manager_->get_current_version();
@@ -131,7 +131,7 @@
    auto writing_segment_meta = writing_segment_->meta();
    writing_segment_->remove_writing_forward_block();
    s = version.add_persisted_segment_meta(writing_segment_meta);
-@@ -2350,6 +2398,7 @@
+@@ -2294,6 +2342,7 @@
    version_manager_ = version_manager.value();
    const auto v = version_manager_->get_current_version();
    schema_ = std::make_shared<CollectionSchema>(v.schema());
