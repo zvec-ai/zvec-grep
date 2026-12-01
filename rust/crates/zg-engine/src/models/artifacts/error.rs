@@ -70,6 +70,10 @@ impl ArtifactDownloadError {
         self.kind == FailureKind::Cancelled
     }
 
+    pub(super) fn is_filesystem(&self) -> bool {
+        self.kind == FailureKind::Filesystem
+    }
+
     pub(super) fn ipv4_retry_allowed(&self) -> bool {
         self.retry_ipv4
     }

@@ -9,6 +9,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+mod cache_preflight;
 mod live_sources;
 mod network;
 mod proxy;
