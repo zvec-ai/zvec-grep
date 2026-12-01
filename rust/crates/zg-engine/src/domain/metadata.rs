@@ -73,7 +73,7 @@ pub struct CodeMetadata {
     /// the only known location and stays bindable.
     #[serde(default)]
     pub is_declaration: bool,
-    /// A dictionary or map literal retained for retrieval outside the graph's
+    /// A Python dictionary literal retained for retrieval outside the graph's
     /// symbol walk. Its binding cannot be a call or inheritance target.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_literal_table: bool,

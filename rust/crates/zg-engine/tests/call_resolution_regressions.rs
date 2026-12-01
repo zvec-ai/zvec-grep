@@ -28,14 +28,6 @@ async fn literal_tables_do_not_become_call_targets() {
                     "    return catalog.normalize(n)\n",
                 ),
             },
-            SourceFile {
-                path: "labels/tables.go",
-                source: "package labels\nvar len = map[string]int{\"low\": 1}\nfunc marker() {}\n",
-            },
-            SourceFile {
-                path: "client/size.go",
-                source: "package client\nfunc size(items []int) int { return len(items) }\n",
-            },
         ],
         queries: vec![
             Query {
@@ -48,12 +40,6 @@ async fn literal_tables_do_not_become_call_targets() {
                 operation: "callees",
                 symbol: "bound",
                 expected: json!([{"name": "bound", "edges": [{"symbol": {"name": "normalize"}, "line": 7}]}]),
-                ..Query::default()
-            },
-            Query {
-                operation: "callees",
-                symbol: "size",
-                expected: json!([{"name": "size", "edges": []}]),
                 ..Query::default()
             },
         ],

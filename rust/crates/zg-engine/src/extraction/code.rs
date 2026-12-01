@@ -233,16 +233,6 @@ fn assemble_output(
             &mut output,
         );
     }
-    // Anonymous retrieval chunks follow the symbols, preserving graph ordinals.
-    append_code_gaps(
-        source,
-        entities,
-        tree.root_node(),
-        code_format,
-        max_chars,
-        overlap_chars,
-        &mut output,
-    );
     if output.is_empty() {
         // A file that declares no entity the walk could bound still describes
         // its translation units when it carries preprocessor directives — a
@@ -260,6 +250,17 @@ fn assemble_output(
     }
     data_tables::append(
         source,
+        tree.root_node(),
+        code_format,
+        max_chars,
+        overlap_chars,
+        &mut output,
+    );
+    // Collect gaps after tables so even a catalog indexed by label owns its
+    // complete declaration. All retrieval-only entities follow the graph heads.
+    append_code_gaps(
+        source,
+        entities,
         tree.root_node(),
         code_format,
         max_chars,
@@ -765,11 +766,8 @@ fn append_code_entity(
     });
 }
 
-// PHP retains all code outside declarations. JS/TS also needs the bodies of
-// callbacks with no symbol owner: excluding their local variables must not
-// remove their contents from retrieval. C/C++ keeps the text no entity bounded
-// — a file whose only entity owns a call still has to answer for the constants,
-// macros and includes beside it. Existing entities remain authoritative.
+// Python, PHP and C/C++ keep the source between declarations. JS/TS keeps
+// callbacks whose bodies have no symbol owner.
 fn append_code_gaps(
     source: &TextSource,
     entities: &[CodeEntity<'_>],
@@ -779,25 +777,28 @@ fn append_code_gaps(
     overlap_chars: usize,
     output: &mut Vec<ExtractedEntity>,
 ) {
-    if output.is_empty()
-        || !matches!(
-            format,
-            FileFormat::C
-                | FileFormat::Cpp
-                | FileFormat::JavaScript
-                | FileFormat::Php
-                | FileFormat::TypeScript
-        )
-    {
+    if !matches!(
+        format,
+        FileFormat::C
+            | FileFormat::Cpp
+            | FileFormat::JavaScript
+            | FileFormat::Php
+            | FileFormat::Python
+            | FileFormat::TypeScript
+    ) {
         return;
     }
-    let mut covered = Vec::with_capacity(entities.len() * 2);
+    let mut covered: Vec<_> = output
+        .iter()
+        .filter_map(|entity| match entity.source_range {
+            Range::Text(range) => Some((range.start_byte_offset(), range.end_byte_offset())),
+            _ => None,
+        })
+        .collect();
     for entity in entities {
-        covered.push((entity.node.start_byte(), entity.node.end_byte()));
-        // Comments stored as documentation count as covered. Split elements
-        // inherit theirs from the statement, so walk back from there, as
-        // `extract_doc` does, leaving comments between elements searchable.
-        if entity.documentation.is_some() {
+        // Python keeps source comments verbatim. Other adapters count attached
+        // documentation as covered, including docs inherited by split elements.
+        if format != FileFormat::Python && entity.documentation.is_some() {
             let declaration = if format == FileFormat::Php {
                 php_declaration(entity.node)
             } else {
@@ -828,8 +829,7 @@ fn append_code_gaps(
 
     // A JS/TS gap is a statement of a body no entity owns; only callbacks
     // carry contents worth searching, and indexing the rest would duplicate
-    // the statements between declarations. C/C++ and PHP gaps are the whole
-    // uncovered text, so they are taken as they are.
+    // the statements between declarations.
     if matches!(format, FileFormat::JavaScript | FileFormat::TypeScript) {
         let mut callbacks = Vec::new();
         collect_uncovered_callbacks(root, &gaps, &mut callbacks);
@@ -844,23 +844,28 @@ fn append_code_gaps(
             })
             .collect();
     }
-    if gaps.is_empty() {
-        return;
-    }
-
-    let line_offsets = line_byte_offsets(&source.text);
-    let mut gap_source = source.clone();
+    let mut line_offsets = None;
+    let mut gap_source = TextSource {
+        relative_path: source.relative_path.clone(),
+        formats: source.formats.clone(),
+        text: String::new(),
+    };
     for (start, end) in gaps {
         let gap = &source.text[start..end];
         let text = gap.trim();
-        if !has_searchable_text(text) {
+        let searchable = match format {
+            FileFormat::Python => text.chars().any(|ch| !ch.is_whitespace() && ch != ';'),
+            _ => has_searchable_text(text),
+        };
+        if !searchable {
             continue;
         }
         let text_start = start + (gap.len() - gap.trim_start().len());
         text.clone_into(&mut gap_source.text);
         let chunks = fallback(&gap_source, max_chars, overlap_chars);
+        let offsets = line_offsets.get_or_insert_with(|| line_byte_offsets(&source.text));
         let remapped =
-            remap_script_block_entities(source, chunks, output.len(), &line_offsets, text_start);
+            remap_script_block_entities(source, chunks, output.len(), offsets, text_start);
         output.extend(remapped);
     }
 }
@@ -4386,8 +4391,7 @@ public class Service {
     #[test]
     fn python_data_tables_require_a_static_module_binding() {
         let declaration = "SINGLE = {'one': 1}";
-        let body = [
-            declaration,
+        let other_statements = [
             "EMPTY = {}",
             "COMPUTED = {'key': factory()}",
             "FORMATTED = {'key': f'value {factory()}'}",
@@ -4399,6 +4403,11 @@ public class Service {
             "FIRST = SECOND = {'one': 1}",
             "target.table = {'one': 1}",
             "if enabled: CONDITIONAL = {'one': 1}",
+        ]
+        .join("\n");
+        let body = [
+            declaration,
+            &other_statements,
             "class Owner:",
             "    BY_NAME = {'one': 1}",
             "def owner():",
@@ -4407,31 +4416,83 @@ public class Service {
         .join("\n");
         let source = test_source(FileFormat::Python, "tables.py", &body);
         let entities = extract(&source, ChunkOptions::default()).expect("Python extraction");
-        assert_eq!(entities.len(), 3);
         assert_eq!(named(&entities, "Owner").index, 0);
         assert_eq!(named(&entities, "owner").index, 1);
         assert_data_table(&source, &entities[2], "SINGLE", declaration);
+        assert_eq!(plain_chunks(&entities), [other_statements]);
+        assert_eq!(entities.len(), 4);
     }
 
     #[test]
-    fn go_data_tables_preserve_only_their_own_package_var_spec() {
-        let single = "var Words = (map[int]string{1: `one`})";
-        let grouped = "ByCode = map[string][]int{\n        \"ok\": {1, 2},\n    }";
-        let body = format!(
-            "package demo\n{single}\nvar (\n    {grouped}\n    Empty = map[int]int{{}}\n\
-             Dynamic = map[int]int{{1: compute()}}\n\
-             TypeCall = map[int]any{{1: [unsafe.Sizeof(probe())]byte{{}}}}\n\
-             ComputedKey = map[int]int{{key(): 2}}\n\
-             A, B = map[int]int{{1: 2}}, map[int]int{{3: 4}}\n\
-             _ = map[int]int{{1: 2}}\n)\n\
-             func owner() {{ local := map[int]int{{1: 2}}; _ = local }}\n"
+    fn python_module_gaps_keep_source_coordinates_and_exclude_owned_declarations() {
+        let source = test_source(
+            FileFormat::Python,
+            "module.py",
+            &[
+                "from app import register",
+                "LIMIT = 8",
+                "TABLE = {'x': ('description only in preview', 'short-label')}; register('启动🍇')",
+                "if enabled:",
+                "    @decorate",
+                "    def worker(): return 'inside worker'",
+                "    finish()",
+                "class Owner:",
+                "    labels = TABLE",
+                "if __name__ == '__main__':",
+                "    run()",
+            ]
+            .join("\r\n"),
         );
-        let source = test_source(FileFormat::Go, "tables.go", &body);
-        let entities = extract(&source, ChunkOptions::default()).expect("Go extraction");
-        assert_eq!(entities.len(), 3);
-        assert_eq!(named(&entities, "owner").index, 0);
-        assert_data_table(&source, &entities[1], "Words", single);
-        assert_data_table(&source, &entities[2], "ByCode", grouped);
+        let options = ChunkOptions {
+            max_chunk_chars: Some(48),
+            chunk_overlap_chars: Some(6),
+        };
+        for collect_graph in [false, true] {
+            let output = super::extract_for_indexing(&source, options, collect_graph)
+                .expect("Python extraction");
+            let gaps = plain_chunks(&output.fragments).join("\n");
+            for expected in [
+                "from app import register",
+                "LIMIT = 8",
+                "register('启动🍇')",
+                "if enabled:",
+                "finish()",
+                "if __name__ == '__main__':",
+                "run()",
+            ] {
+                assert!(gaps.contains(expected), "missing {expected}");
+            }
+            for owned in [
+                "description only in preview",
+                "short-label",
+                "@decorate",
+                "inside worker",
+                "labels = TABLE",
+            ] {
+                assert!(!gaps.contains(owned), "duplicated {owned}");
+            }
+            for chunk in output
+                .fragments
+                .iter()
+                .filter(|entity| entity.metadata.is_none())
+            {
+                assert_source_backed(&source, chunk);
+            }
+            let registration = output.fragments.iter().find(|entity| {
+                matches!(&entity.content, Content::Code(text) if text.contains("register('启动🍇')"))
+            }).expect("registration chunk");
+            let Range::Text(range) = registration.source_range else {
+                panic!("expected text coordinates")
+            };
+            assert_eq!(range.start_line(), 3);
+            assert_eq!(
+                range.start_byte_column(),
+                "TABLE = {'x': ('description only in preview', 'short-label')}".len()
+            );
+            if let Some(graph) = output.graph {
+                assert_eq!(graph.head_fragment_indices, [0, 1]);
+            }
+        }
     }
 
     #[test]
@@ -4462,36 +4523,45 @@ public class Service {
     }
 
     #[test]
-    fn package_data_tables_keep_nested_references_but_skip_calls() {
-        for (format, path, declaration, rejected, symbol) in [
-            (
-                FileFormat::Python,
-                "labels.py",
-                "Labels = {status.codes.OK: [defaults.text.LABEL]}",
-                "dynamic = {'key': factory().text.LABEL}",
-                "def owner(): pass",
+    fn python_data_tables_keep_nested_references_but_skip_calls() {
+        let declaration = "Labels = {status.codes.OK: [defaults.text.LABEL]}";
+        let source = test_source(
+            FileFormat::Python,
+            "labels.py",
+            &format!(
+                "{declaration}\ndynamic = {{'key': factory().text.LABEL}}\ndef owner(): pass\n"
             ),
-            (
-                FileFormat::Go,
-                "labels.go",
-                "var Labels = map[int]string{status.Codes.OK: defaults.Text.Label}",
-                "var dynamic = map[int]string{1: factory().Text.Label}",
-                "func owner() {}",
+        );
+        let entities = extract(&source, ChunkOptions::default()).expect("Python extraction");
+        let names: Vec<_> = entities
+            .iter()
+            .filter_map(|entity| match test_metadata(entity) {
+                Some(EntityMetadata::Code(metadata)) => metadata.symbol_name.as_deref(),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(names, ["owner", "Labels"]);
+        assert_data_table(&source, named(&entities, "Labels"), "Labels", declaration);
+    }
+
+    #[test]
+    fn go_maps_do_not_add_entities_beside_package_functions() {
+        let source = test_source(
+            FileFormat::Go,
+            "lookup.go",
+            concat!(
+                "package lookup\n",
+                "var One = map[int]string{1: \"one\"}\n",
+                "var (\n    Two = map[int]string{2: \"two\"}\n)\n",
+                "func owner() {}\n",
             ),
-        ] {
-            let prefix = if format == FileFormat::Go {
-                "package demo\n"
-            } else {
-                ""
-            };
-            let source = test_source(
-                format,
-                path,
-                &format!("{prefix}{declaration}\n{rejected}\n{symbol}\n"),
-            );
-            let entities = extract(&source, ChunkOptions::default()).expect("code extraction");
-            assert_eq!(entities.len(), 2);
-            assert_data_table(&source, &entities[1], "Labels", declaration);
+        );
+        for collect_graph in [false, true] {
+            let output =
+                super::extract_for_indexing(&source, ChunkOptions::default(), collect_graph)
+                    .expect("Go extraction");
+            assert_eq!(output.fragments.len(), 1);
+            assert_eq!(named(&output.fragments, "owner").index, 0);
         }
     }
 
