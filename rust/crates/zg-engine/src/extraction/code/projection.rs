@@ -138,10 +138,12 @@ fn omitted(node: Node<'_>, source: &str, origin: usize) -> Option<Range<usize>> 
             kept += line.len();
         }
         start + kept.min(crate::utils::take_utf16(literal, 320).len())
-    } else if node.kind() == "function_item"
-        && let Some(first) = body
-            .named_child(0)
-            .filter(|n| n.child_by_field_name("inner").is_some())
+    } else if matches!(
+        node.kind(),
+        "function_item" | "mod_item" | "impl_item" | "trait_item"
+    ) && let Some(first) = body
+        .named_child(0)
+        .filter(|n| n.child_by_field_name("inner").is_some())
     {
         let mut last = first;
         while let Some(next) = last
@@ -175,7 +177,8 @@ fn preceding_doc_tail(node: Node<'_>, source: &str, origin: usize) -> Option<Ran
         if !matches!(
             comment.kind(),
             "comment" | "line_comment" | "block_comment" | "documentation_comment"
-        ) {
+        ) || comment.child_by_field_name("inner").is_some()
+        {
             break;
         }
         let start = comment.start_byte().checked_sub(origin)?;
@@ -327,5 +330,28 @@ mod tests {
                 assert!(!body.contains("More details"));
             }
         }
+    }
+
+    #[test]
+    fn rust_inner_documentation_before_the_first_child_belongs_to_the_owner() {
+        let source = test_source(
+            FileFormat::Rust,
+            "codec.rs",
+            "mod api {\n//! First paragraph.\n//!\n//! Outer detail.\nfn run() { private_marker(); }\n}",
+        );
+        let entities = extract_without_graph(&source, ChunkOptions::default())
+            .expect("extracted")
+            .fragments;
+        let owner = &entities[0];
+        let Content::Code(text) = &owner.content else {
+            panic!("code")
+        };
+        let projected = owner.fragments[0]
+            .projection
+            .as_ref()
+            .expect("projected module")
+            .text(text);
+        assert!(projected.contains("Outer detail."));
+        assert!(!projected.contains("private_marker"));
     }
 }
