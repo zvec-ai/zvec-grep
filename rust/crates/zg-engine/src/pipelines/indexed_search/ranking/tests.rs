@@ -632,6 +632,71 @@ fn explicit_paths_do_not_contribute_standalone_names() {
 }
 
 #[test]
+fn path_components_are_never_independent_targets() {
+    for (literal, target, other) in [
+        (
+            "`./src/Third Party/Router.cpp`",
+            "src/Third Party/Router.cpp",
+            "legacy/Party/Router.cpp",
+        ),
+        (
+            "./app/[userId]/route.ts",
+            "app/[userId]/route.ts",
+            "src/user_id.ts",
+        ),
+    ] {
+        let query = QueryFeatures::new(&format!("inspect {literal} with OtherService"));
+        assert_eq!(query.path_affinity(target), 1.0);
+        assert!(query.path_affinity(other) < 1.0);
+        assert!(query.names_function_file_or_scope(target, None, None));
+        assert!(!query.names_function_file_or_scope(other, Some("Router"), None));
+        assert!(query.names_function_file_or_scope("other_service.rs", None, None));
+    }
+}
+
+#[test]
+fn known_configuration_filenames_and_calls_have_distinct_targets() {
+    let file = QueryFeatures::new("inspect Gateway.yaml");
+    assert!(file.names_function_file_or_scope("config/Gateway.yaml", None, None));
+    assert!(!file.names_function_file_or_scope("src/service.py", Some("Gateway"), None));
+    let call = QueryFeatures::new("Gateway.yaml()");
+    assert!(call.names_function_file_or_scope("src/service.py", Some("Gateway"), None));
+    assert!(!call.names_function_file_or_scope("config/Gateway.yaml", None, None));
+}
+
+#[test]
+fn php_namespace_calls_keep_the_qualified_owner() {
+    for text in [r"App\BaseCharger::make()", r"\App\BaseCharger::make()"] {
+        let query = QueryFeatures::new(text);
+        assert!(query.names_function_file_or_scope(
+            "service.php",
+            Some("App::BaseCharger"),
+            Some("make")
+        ));
+        assert!(!query.names_function_file_or_scope(
+            "service.php",
+            Some("Other::BaseCharger"),
+            Some("make")
+        ));
+    }
+    let path = QueryFeatures::new(r".\App\BaseCharger.php");
+    assert!(path.names_function_file_or_scope("App/BaseCharger.php", None, None));
+    assert!(!path.names_function_file_or_scope("service.php", Some("App::BaseCharger"), None));
+}
+
+#[test]
+fn quoted_identifiers_survive_comparisons() {
+    for text in [
+        "Compare x<lo and `Router` when x>hi",
+        "Compare x < lo and `Router` when x > hi",
+    ] {
+        let query = QueryFeatures::new(text);
+        assert!(query.names_function_file_or_scope("dispatch.rs", Some("Router"), None));
+        assert!(!query.names_function_file_or_scope("compare.rs", None, None));
+    }
+}
+
+#[test]
 fn workspace_relative_paths_match_only_at_the_root() {
     for literal in ["./src/dispatch.py", r".\src\dispatch.py"] {
         let query = QueryFeatures::new(&format!("lookup {literal}"));

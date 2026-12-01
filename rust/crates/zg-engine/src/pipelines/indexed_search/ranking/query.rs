@@ -2,7 +2,7 @@
 use std::{borrow::Cow, collections::HashSet};
 
 use super::Policy;
-use crate::domain::{CodeMetadata, FileCategory, FileFormat, SymbolType};
+use crate::domain::{CodeMetadata, FileFormat, SymbolType};
 
 #[derive(Default)]
 // These independent features may all apply at once.
@@ -32,9 +32,7 @@ impl QueryFeatures {
     pub(super) fn from_queries(queries: &[&str]) -> Self {
         let mut features = Self::from_text(&queries.join("\n"));
         for query in queries {
-            let (scopes, stems) = function_anchor_names(query);
-            features.scope_names.extend(scopes);
-            features.file_stems.extend(stems);
+            features.collect_anchors(query);
         }
         features
     }
@@ -92,12 +90,7 @@ impl QueryFeatures {
                 .flat_map(|s| tokens(s))
                 .filter(|s| informative(s))
                 .collect(),
-            paths: query
-                .split_whitespace()
-                .map(|s| s.trim_matches(['`', '\'', '"', ',', ';']))
-                .filter(|s| s.contains(['/', '\\', '.']))
-                .map(str::to_owned)
-                .collect(),
+            paths: Vec::new(),
             scope_names: HashSet::new(),
             file_stems: HashSet::new(),
             explicit_names,
@@ -300,16 +293,14 @@ impl QueryFeatures {
             return true;
         }
         let path = path.replace('\\', "/");
-        self.paths.iter().any(|query| {
-            let literal = query
-                .trim_start_matches(['(', '[', '{'])
-                .trim_end_matches([')', ']', '}', '.', '?', '!', ':', '`', '\'', '"']);
-            path_matches(&path, literal)
-        }) || (!self.file_stems.is_empty()
-            && std::path::Path::new(&path)
-                .file_stem()
-                .and_then(|stem| stem.to_str())
-                .is_some_and(|stem| self.file_stems.contains(&normalized_stem(stem))))
+        self.paths
+            .iter()
+            .any(|literal| path_matches(&path, literal))
+            || (!self.file_stems.is_empty()
+                && std::path::Path::new(&path)
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .is_some_and(|stem| self.file_stems.contains(&normalized_stem(stem))))
     }
 
     /// Match query terms against the file stem and nearby directories, once per term.
@@ -359,73 +350,125 @@ impl QueryFeatures {
             .sum::<f64>();
         sum / count_as_f64(query_tokens.len()).max(1.0)
     }
-}
-
-fn function_anchor_names(query: &str) -> (HashSet<String>, HashSet<String>) {
-    let mut generic_names = HashSet::new();
-    let query = without_anchor_arguments(query, Some(&mut generic_names));
-    let is_word = |c: char| c.is_alphanumeric() || c == '_';
-    let mut scope_names = HashSet::new();
-    let mut standalone_names: HashSet<&str> = query
-        .split('`')
-        .skip(1)
-        .step_by(2)
-        .filter(|word| !word.is_empty() && word.chars().all(is_word))
-        .collect();
-    let delimiter = |c: char| c.is_whitespace() || "`'\"(),;[]{}".contains(c);
-    let terms = query.split_inclusive(delimiter).filter_map(|part| {
-        let term = part.trim_end_matches(delimiter);
-        (!term.is_empty()).then_some((term, part.ends_with('(')))
-    });
-    for (i, (term, is_call)) in terms.enumerate() {
-        // Paths and recognized source filenames are matched literally, as a whole.
-        let literal = term.trim_end_matches(['.', '?', '!', ':']);
-        if term.contains(['/', '\\'])
-            || (!is_call
-                && literal.contains('.')
-                && FileFormat::from_file_name(literal.as_ref())
-                    .iter()
-                    .any(|format| format.categories().contains(&FileCategory::Code)))
-        {
-            continue;
-        }
-        let words = term.split(|c| !is_word(c) && !matches!(c, ':' | '.'));
-        for (j, raw) in words.filter(|word| word.chars().any(is_word)).enumerate() {
-            let word = raw.trim_matches([':', '.']);
-            if raw.contains("::") || word.contains('.') {
-                let qualified = word.replace('.', "::");
-                // An explicit call identifies its owner regardless of method capitalization.
-                // An uncalled qualified type (Outer.Inner) retains its full scope.
-                if let Some((owner, member)) = qualified.rsplit_once("::")
-                    && !raw.ends_with("::")
-                    && (is_call
-                        || (member.starts_with(char::is_lowercase)
-                            && owner
-                                .rsplit("::")
-                                .next()
-                                .is_some_and(|name| name.starts_with(char::is_uppercase))))
-                {
-                    scope_names.insert(owner.to_owned());
+    fn collect_anchors(&mut self, query: &str) {
+        // Quoted spans are atomic: spaces in a path and comparisons outside the
+        // span must not change what the user explicitly named.
+        for (index, span) in query.split('`').enumerate() {
+            let quoted = index % 2 == 1;
+            if quoted && let Some(path) = literal_path(span) {
+                self.paths.push(path.to_owned());
+                continue;
+            }
+            let delimiter = |c: char| c.is_whitespace() || matches!(c, ',' | ';');
+            let mut start = 0;
+            let mut end = 0;
+            let mut initial_query = (index == 0).then_some(query.trim());
+            for chunk in span.split_inclusive(delimiter) {
+                let previous = end;
+                end += chunk.len();
+                if let Some(path) = literal_path(chunk.trim_end_matches(delimiter)) {
+                    self.collect_names(&span[start..previous], quoted, initial_query.take());
+                    self.paths.push(path.to_owned());
+                    start = end;
                 }
-                scope_names.insert(qualified);
-            } else if generic_names.contains(word)
+            }
+            self.collect_names(&span[start..], quoted, initial_query);
+        }
+    }
+
+    fn collect_names(&mut self, query: &str, quoted: bool, initial_query: Option<&str>) {
+        let mut generic_names = HashSet::new();
+        let query = without_anchor_arguments(query, Some(&mut generic_names));
+        let is_word = |c: char| c.is_alphanumeric() || c == '_';
+        let mut standalone_names = HashSet::new();
+        let delimiter = |c: char| c.is_whitespace() || "`'\"(),;[]{}".contains(c);
+        let terms = query.split_inclusive(delimiter).filter_map(|part| {
+            let term = part.trim_end_matches(delimiter);
+            (!term.is_empty()).then_some((term, part.ends_with('(')))
+        });
+        for (i, (term, is_call)) in terms.enumerate() {
+            // Paths and recognized filenames have already been matched as a whole.
+            let php = is_call && php_method(term);
+            let words =
+                term.split(|c| !(is_word(c) || matches!(c, ':' | '.') || (php && c == '\\')));
+            for (j, raw) in words.filter(|word| word.chars().any(is_word)).enumerate() {
+                let word = raw.trim_matches([':', '.']);
+                if raw.contains("::") || word.contains('.') {
+                    // An unknown dotted name can denote either a literal filename or a member.
+                    if !is_call && word.contains('.') && !word.contains("::") {
+                        self.paths.push(word.to_owned());
+                    }
+                    let qualified = word.trim_start_matches('\\').replace(['.', '\\'], "::");
+                    // An explicit call identifies its owner regardless of method capitalization.
+                    // An uncalled qualified type (Outer.Inner) retains its full scope.
+                    if let Some((owner, member)) = qualified.rsplit_once("::")
+                        && !raw.ends_with("::")
+                        && (is_call
+                            || (member.starts_with(char::is_lowercase)
+                                && owner
+                                    .rsplit("::")
+                                    .next()
+                                    .is_some_and(|name| name.starts_with(char::is_uppercase))))
+                    {
+                        self.scope_names.insert(owner.to_owned());
+                    }
+                    self.scope_names.insert(qualified);
+                } else if (quoted && query.trim() == word) || generic_names.contains(word)
                 || word.contains('_')
                 || word.chars().skip(1).any(char::is_uppercase)
                 // A capitalized first word in a sentence is often just prose.
-                || ((i > 0 || j > 0 || query.trim() == word) && word.starts_with(char::is_uppercase))
-            {
-                standalone_names.insert(word);
+                || ((initial_query.is_none_or(|route| route == word) || i > 0 || j > 0) && word.starts_with(char::is_uppercase))
+                {
+                    standalone_names.insert(word);
+                }
             }
         }
+        for name in standalone_names {
+            if name.chars().count() >= 3 {
+                let stem = normalized_stem(name);
+                if !stem.is_empty() {
+                    self.file_stems.insert(stem);
+                }
+            }
+            self.scope_names.insert(name.to_owned());
+        }
     }
-    let file_stems = standalone_names
-        .iter()
-        .filter(|word| word.chars().count() >= 3)
-        .map(|word| normalized_stem(word))
-        .filter(|stem| !stem.is_empty())
-        .collect();
-    scope_names.extend(standalone_names.into_iter().map(str::to_owned));
-    (scope_names, file_stems)
+}
+
+fn php_method(name: &str) -> bool {
+    let identifier =
+        |word: &str| !word.is_empty() && word.chars().all(|c| c.is_alphanumeric() || c == '_');
+    name.contains('\\')
+        && name.rsplit_once("::").is_some_and(|(owner, member)| {
+            identifier(member)
+                && owner
+                    .strip_prefix('\\')
+                    .unwrap_or(owner)
+                    .split('\\')
+                    .all(identifier)
+        })
+}
+
+fn literal_path(term: &str) -> Option<&str> {
+    let term = term
+        .trim()
+        .trim_matches(['\'', '"'])
+        .trim_end_matches(['.', '?', '!', ':', ',', ';']);
+    let term = [('(', ')'), ('[', ']'), ('{', '}')]
+        .into_iter()
+        .find_map(|(open, close)| term.strip_prefix(open)?.strip_suffix(close))
+        .unwrap_or(term);
+    if term
+        .split_once('(')
+        .is_some_and(|(name, _)| php_method(name))
+    {
+        return None;
+    }
+    (term.contains(['/', '\\'])
+        || (term.contains('.')
+            && !term.contains('(')
+            && FileFormat::from_file_name(term.as_ref()) != [FileFormat::Unknown]))
+    .then_some(term)
 }
 
 /// Keep the qualified type name from extracted scopes such as `jsonc::Parser<'a>`.
