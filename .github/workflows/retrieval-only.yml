@@ -21,11 +21,9 @@ on:
         default: false
         type: boolean
       graph_indexing:
+        description: Build graph indexes and run two-track ranking with complement selection and anchor-tail substitution
         default: false
         type: boolean
-      selection_policy:
-        default: baseline
-        type: string
     secrets:
       QWEN_EMBEDDING_API_KEY:
         required: false
@@ -54,7 +52,9 @@ permissions:
 
 env:
   RETRIEVAL_EMBEDDING: ${{ inputs.embedding }}
-  ZG_SELECTION_POLICY: ${{ inputs.selection_policy || 'baseline' }}
+  ZG_GRAPH_SEARCH_POLICY: ${{ inputs.graph_indexing && 'pattern_two_track' || 'off' }}
+  ZG_SELECTION_POLICY: ${{ inputs.graph_indexing && 'complement' || 'baseline' }}
+  ZG_GRAPH_ANCHOR_TAIL: ${{ inputs.graph_indexing && '1' || '0' }}
 
 concurrency:
   group: retrieval-only-${{ github.ref }}-${{ inputs.candidate_ref }}-${{ inputs.embedding }}-${{ inputs.artifact_prefix || 'retrieval' }}

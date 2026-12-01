@@ -39,7 +39,6 @@ jobs:
       artifact_prefix: retrieval-head
       gold_stages: true
       graph_indexing: true
-      selection_policy: complement
 
   compare:
     needs: [baseline, candidate]
