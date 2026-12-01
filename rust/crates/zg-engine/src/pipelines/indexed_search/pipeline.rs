@@ -1557,58 +1557,38 @@ mod tests {
         }
     }
 
-    #[test]
-    fn refills_crowded_routes_without_losing_filters_or_resetting_ranks() {
+    #[tokio::test]
+    async fn refills_crowded_routes_without_losing_filters_or_resetting_ranks() {
         let source = file(1, "catalog.py", 100);
         let table = entity(&source, "CATALOG", Content::Code);
         let consumer = entity(&source, "class Registry", Content::Code);
         let other = entity(&file(2, "other.py", 100), "out of scope", Content::Code);
-        let mut storage = pushdown_storage();
-        let mut routes = Vec::new();
-        for (mode, path, prefix, tail, id) in [
-            (
-                SearchRouteMode::Fts,
-                StorageSearchPath::Fts,
-                &table,
-                &consumer,
-                "fts",
-            ),
-            (
-                SearchRouteMode::Vector,
-                StorageSearchPath::Vector,
-                &consumer,
-                &table,
-                "vector",
-            ),
-        ] {
+        let crowded = |prefix: &StoredEntity, tail: &StoredEntity, path| {
             let mut hits = (0..2006)
                 .map(|i| hit(prefix, i, path, 1.0))
                 .collect::<Vec<_>>();
             hits.push(hit(&other, 0, path, 0.9));
             hits.push(hit(tail, 0, path, 0.8));
-            match mode {
-                SearchRouteMode::Fts => {
-                    storage.fts.insert("CATALOG".to_owned(), hits);
-                }
-                SearchRouteMode::Vector => storage.vector = hits,
-            }
-            routes.push(super::ResolvedSearchRoute {
-                id: id.to_owned(),
-                mode,
-                query: "CATALOG".to_owned(),
-            });
-        }
+            hits
+        };
+        let mut storage = pushdown_storage();
+        storage.fts.insert(
+            "CATALOG".into(),
+            crowded(&table, &consumer, StorageSearchPath::Fts),
+        );
+        storage.vector = crowded(&consumer, &table, StorageSearchPath::Vector);
+        let routes = [SearchRouteMode::Fts, SearchRouteMode::Vector].map(|mode| SearchRoute {
+            mode,
+            query: "CATALOG".into(),
+        });
+        let routes = super::resolve_routes(&routes).expect("hybrid routes");
+        let vectors = super::embed_vector_routes(&routes, &FixtureModel::new())
+            .await
+            .expect("query vector");
         let filter = StorageSearchFilter {
             file_ids: Some(vec![source.id()]),
             ..Default::default()
         };
-        let vectors = HashMap::from([(
-            "vector".to_owned(),
-            super::ModelQueryVector {
-                model: "fixture".to_owned(),
-                values: vec![1.0],
-            },
-        )]);
         let mut candidates = HashMap::new();
         super::collect_adaptive_recall(
             &routes,
@@ -1623,16 +1603,14 @@ mod tests {
         .expect("recall large catalog and its consumer");
         assert_eq!(candidates.len(), 2);
         for (owner, prefix, tail) in [(&table, "fts", "vector"), (&consumer, "vector", "fts")] {
-            let ranks = &candidates[owner.entity.id()].recall;
-            assert!(
-                ranks
-                    .iter()
-                    .any(|r| r.route_id == prefix && r.rank == Some(1))
-            );
-            assert!(
-                ranks
-                    .iter()
-                    .any(|r| r.route_id == tail && r.rank == Some(super::RECALL_MAX_DEPTH + 1))
+            let ranks: HashMap<_, _> = candidates[owner.entity.id()]
+                .recall
+                .iter()
+                .map(|hit| (hit.route_id.as_str(), hit.rank))
+                .collect();
+            assert_eq!(
+                ranks,
+                HashMap::from([(prefix, Some(1)), (tail, Some(super::RECALL_MAX_DEPTH + 1))])
             );
         }
     }

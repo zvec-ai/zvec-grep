@@ -21,28 +21,20 @@ async fn literal_tables_do_not_become_call_targets() {
                 source: concat!(
                     "import labels as catalog\n",
                     "from labels import abs as label_lookup\n",
-                    "def magnitude(n): return abs(n)\n",
                     "def bound(n):\n",
+                    "    abs(n)\n",
                     "    label_lookup(n)\n",
                     "    catalog.abs(n)\n",
                     "    return catalog.normalize(n)\n",
                 ),
             },
         ],
-        queries: vec![
-            Query {
-                operation: "callees",
-                symbol: "magnitude",
-                expected: json!([{"name": "magnitude", "edges": []}]),
-                ..Query::default()
-            },
-            Query {
-                operation: "callees",
-                symbol: "bound",
-                expected: json!([{"name": "bound", "edges": [{"symbol": {"name": "normalize"}, "line": 7}]}]),
-                ..Query::default()
-            },
-        ],
+        queries: vec![Query {
+            operation: "callees",
+            symbol: "bound",
+            expected: json!([{"name": "bound", "edges": [{"symbol": {"name": "normalize"}, "line": 7}]}]),
+            ..Query::default()
+        }],
     })
     .await;
 }

@@ -128,84 +128,106 @@ fn identifier_like(value: &str) -> bool {
 mod tests {
     use super::*;
     use crate::{
-        domain::{Content, EntityMetadata, FileFormat, SymbolType},
-        extraction::{ChunkOptions, ExtractedEntity, code, test_source},
+        domain::{Content, EntityMetadata, FileFormat},
+        extraction::{ChunkOptions, code, test_source},
     };
 
-    fn extract_table(declaration: &str, usage: &str) -> ExtractedEntity {
-        let source = test_source(
-            FileFormat::Python,
-            "library.py",
-            &format!("# header 🍇\n{declaration}\nclass Owner:\n    {usage}\n"),
-        );
-        let output = code::extract_for_indexing(&source, ChunkOptions::default(), true)
-            .expect("table extraction");
-        let table = output.fragments.into_iter().find(|entity|
-            matches!(&entity.metadata, Some(EntityMetadata::Code(m)) if m.symbol_name.as_deref() == Some("TABLE") && m.symbol_type == Some(SymbolType::Value))
-        ).expect("original table entity");
-        assert_eq!(table.content, Content::Code(declaration.to_owned()));
-        table
-    }
-
-    #[test]
-    fn forwarded_record_catalog_projects_exact_key_and_value_source_ranges() {
-        let declaration = concat!(
-            "TABLE = {\n",
-            "  'E1': ('🍇 long message', 'not-callable', cfg.labels.EXAMPLE),\n",
-            "  'E2': {'summary': 'another message', 'name': 'a.b'},\n",
-            "  r'ENC': {'name': 'iso-8859-1', 'message': 'Unsupported text encoding',\n",
-            "           'severity': Severity.WARNING},\n}"
-        );
-        let table = extract_table(declaration, "msgs = {**TABLE}");
-        let texts: Vec<_> = table
+    fn searchable_parts<'a>(body: &str, declaration: &'a str) -> Vec<&'a str> {
+        let source = test_source(FileFormat::Python, "library.py", body);
+        let expected = Content::Code(declaration.to_owned());
+        let output = code::extract_for_indexing(&source, ChunkOptions::default(), false)
+            .expect("Python extraction");
+        let table = output
             .fragments
             .iter()
-            .map(|fragment| {
-                let Range::Byte(r) = fragment.range else {
-                    panic!("expected catalog source range")
-                };
-                &declaration[usize::try_from(r.start_offset()).expect("start")
-                    ..usize::try_from(r.end_offset()).expect("end")]
-            })
-            .collect();
+            .find(|entity| entity.content == expected)
+            .expect("complete table entity");
+        assert!(matches!(&table.metadata, Some(EntityMetadata::Code(m)) if m.is_literal_table));
+        let Range::Text(span) = table.source_range else {
+            panic!("expected table coordinates");
+        };
         assert_eq!(
-            texts,
-            [
-                "E1",
-                "not-callable",
-                "cfg.labels.EXAMPLE",
-                "E2",
-                "a.b",
-                "ENC",
-                "iso-8859-1",
-                "Severity.WARNING"
-            ]
+            &body[span.start_byte_offset()..span.end_byte_offset()],
+            declaration
         );
+        table
+            .fragments
+            .iter()
+            .map(|fragment| match fragment.range {
+                Range::Full => declaration,
+                Range::Byte(range) => {
+                    let start = usize::try_from(range.start_offset()).expect("start");
+                    let end = usize::try_from(range.end_offset()).expect("end");
+                    &declaration[start..end]
+                }
+                _ => panic!("expected a source-backed table fragment"),
+            })
+            .collect()
     }
 
     #[test]
-    fn ordinary_and_label_free_tables_keep_their_normal_fragments() {
-        for (declaration, usage) in [
-            ("TABLE = {'a': 'an-alias'}", "items = TABLE"),
-            ("TABLE = {'a': ('name', 'another-name')}", "items = TABLE"),
-            (
-                "TABLE = {'a': ('some prose', 'some more prose')}",
-                "items = TABLE",
-            ),
-            ("TABLE = {'a': ('some prose', 'a-label')}", "items = None"),
-            ("TABLE = {'a': ('some prose', 'one--2')}", "items = TABLE"),
-            (
-                "TABLE = {b'PING': ('Check marigold availability', 'ping')}",
-                "items = TABLE",
-            ),
-            (
-                "TABLE = {'GET': ('Fetch a value', 'get'), rB'PUT': ('Save a value', 'put')}",
-                "items = TABLE",
-            ),
-        ] {
-            let table = extract_table(declaration, usage);
-            assert_eq!(table.fragments.len(), 1);
-            assert_eq!(table.fragments[0].range, Range::Full);
+    fn direct_and_spread_catalogs_project_source_keys_labels_and_references() {
+        let table = concat!(
+            "TABLE = {\n",
+            "    'E1': ('🍇 long message', 'not-callable', cfg.labels.EXAMPLE),\n",
+            "    r'ENC': {'name': 'iso-8859-1', 'message': 'Unsupported text encoding',\n",
+            "             'alias': 'v.2', 'severity': Severity.WARNING},\n}",
+        );
+        for binding in ["(TABLE)", "{**(TABLE)}"] {
+            let body = format!("# header 🍇\n{table}\nclass Owner:\n    msgs: dict = {binding}\n");
+            assert_eq!(
+                searchable_parts(&body, table),
+                [
+                    "E1",
+                    "not-callable",
+                    "cfg.labels.EXAMPLE",
+                    "ENC",
+                    "iso-8859-1",
+                    "v.2",
+                    "Severity.WARNING"
+                ],
+            );
         }
+    }
+
+    #[test]
+    fn ordinary_records_and_bytes_keys_preserve_the_full_declaration() {
+        for entry in [
+            "'a': 'an-alias'",
+            "'a': ('name', 'another-name')",
+            "'a': ('some prose', 'one--2')",
+            "b'PING': ('Check availability', 'ping')",
+            "'GET': ('Fetch a value', 'get'), rB'PUT': ('Save a value', 'put')",
+        ] {
+            let table = format!("TABLE = {{{entry}}}");
+            let body = format!("{table}\nclass Owner:\n    items = TABLE\n");
+            assert_eq!(searchable_parts(&body, &table), [table.as_str()], "{entry}");
+        }
+    }
+
+    #[test]
+    fn ambiguous_bindings_preserve_catalog_prose() {
+        let table = "TABLE = {'key': ('some prose', 'label')}";
+        for other in [
+            "def shadow(TABLE): pass",
+            "TABLE = {3: 4}",
+            "__all__ = ['TABLE']",
+            "from provider import *",
+            "def read(): return TABLE['key']",
+            "class Other:\n    derived = {'key': TABLE}",
+            "class Other:\n    if enabled: alias = TABLE",
+        ] {
+            let body = format!("{table}\nclass Owner:\n    catalog = TABLE\n{other}\n");
+            assert_eq!(searchable_parts(&body, table), [table], "{other}");
+        }
+    }
+
+    #[test]
+    fn class_read_before_the_table_does_not_establish_forwarding() {
+        let table = "dict = {'E1': ('some prose', 'tag')}";
+        let body = format!("class Factory:\n    make = dict\n{table}\n");
+        assert_eq!(searchable_parts(&body, table), [table]);
+        let with_owner = format!("{body}class Owner:\n    catalog = dict\n");
+        assert_eq!(searchable_parts(&with_owner, table), ["E1", "tag"]);
     }
 }

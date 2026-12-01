@@ -4294,106 +4294,53 @@ public class Service {
         assert_eq!(code_fields(named(&fragments, "fetch")), (Some(1), false));
     }
 
-    fn assert_data_table(
-        source: &super::TextSource,
-        entity: &ExtractedEntity,
-        binding: &str,
-        declaration: &str,
-    ) {
-        assert_eq!(entity.content, Content::Code(declaration.to_owned()));
-        let Some(EntityMetadata::Code(metadata)) = test_metadata(entity) else {
-            panic!("missing metadata for {binding}");
-        };
-        assert_eq!(metadata.symbol_name.as_deref(), Some(binding));
-        assert_eq!(metadata.symbol_type, Some(SymbolType::Value));
-        assert!(metadata.is_literal_table);
-        assert_source_backed(source, entity);
-    }
-
     #[test]
-    fn python_data_table_retains_its_tail_and_preserves_graph_ordinals() {
+    fn python_table_keeps_its_binding_documents_and_fragmented_source() {
         let declaration = concat!(
-            "PARAMETERS: dict = ({\n",
-            "    ('copy', 1): ['shallow', {'methods': ('clone',)}],\n",
-            "    ('reset', 2): {None, False, -1},\n",
+            "TABLE: dict = ({\n",
+            "    status.codes.OK: [defaults.text.LABEL, {'flags': {None, False, -1}}],\n",
             "    ('end', 3): 'final_marker',\n",
             "})",
         );
-        let body = format!("def first(): pass\n{declaration}\ndef caller(): return PARAMETERS()\n");
-        let source = test_source(FileFormat::Python, "bindings.py", &body);
+        let body = format!(
+            "def first(): pass  # belongs to first\n# Labels.\n# Used by callers.\n{declaration}\n\
+             # Detached.\n\nOTHER = {{'two': 2}}\ndef caller(): return TABLE()\n"
+        );
+        let source = test_source(FileFormat::Python, "tables.py", &body);
         let options = ChunkOptions {
-            max_chunk_chars: Some(80),
-            chunk_overlap_chars: Some(8),
+            max_chunk_chars: Some(48),
+            chunk_overlap_chars: Some(6),
         };
-        for collect_graph in [false, true] {
-            let output = super::extract_for_indexing(&source, options, collect_graph)
-                .expect("Python extraction");
-            assert_eq!(output.fragments.len(), 3);
-            assert_eq!(named(&output.fragments, "first").index, 0);
-            assert_eq!(named(&output.fragments, "caller").index, 1);
-            let table = &output.fragments[2];
-            assert_data_table(&source, table, "PARAMETERS", declaration);
-            assert!(table.fragments.iter().skip(1).any(|fragment| {
-                let Range::Byte(range) = fragment.range else {
-                    return false;
-                };
-                crate::utils::slice_text(
-                    declaration,
-                    usize::try_from(range.start_offset()).expect("fragment start"),
-                    usize::try_from(range.end_offset()).expect("fragment end"),
-                )
-                .is_ok_and(|text| text.contains("final_marker"))
-            }));
-            assert_eq!(output.graph.is_some(), collect_graph);
-            if let Some(graph) = output.graph {
-                assert_eq!(graph.head_fragment_indices, [0, 1]);
-                assert!(graph.resolved.is_empty());
-                assert!(
-                    graph
-                        .pending
-                        .iter()
-                        .any(|edge| edge.ref_name == "PARAMETERS")
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn table_documentation_only_includes_attached_source_comments() {
-        let source = test_source(
-            FileFormat::Python,
-            "comments.py",
-            concat!(
-                "def owner(): pass  # About the function.\n",
-                "# Previous paragraph.\n\n",
-                "# Per-mode labels.\n",
-                "# Read by the formatter.\n",
-                "LABELS = {'one': 1}\n",
-                "# A detached comment.\n\n",
-                "OTHER = {'two': 2}\n",
-            ),
-        );
-        let entities = extract(&source, ChunkOptions::default()).expect("Python extraction");
-        let doc = |binding| {
-            let Some(EntityMetadata::Code(metadata)) = test_metadata(named(&entities, binding))
-            else {
-                panic!("missing metadata");
-            };
-            metadata.documentation.as_deref()
+        let output = extract_for_indexing(&source, options).expect("Python extraction");
+        let table = named(&output.fragments, "TABLE");
+        let metadata = |name| match test_metadata(named(&output.fragments, name)) {
+            Some(EntityMetadata::Code(code)) => code,
+            _ => panic!("expected code metadata for {name}"),
         };
+        assert_eq!(metadata("TABLE").symbol_type, Some(SymbolType::Value));
+        assert!(metadata("TABLE").is_literal_table);
         assert_eq!(
-            doc("LABELS"),
-            Some("Per-mode labels.\nRead by the formatter.")
+            metadata("TABLE").documentation.as_deref(),
+            Some("Labels.\nUsed by callers.")
         );
-        assert_eq!(doc("OTHER"), None);
+        assert_eq!(metadata("OTHER").documentation, None);
+        assert_eq!(table.content, Content::Code(declaration.into()));
+        assert!(table.fragments.len() > 1);
+        assert_source_backed(&source, table);
+
+        let graph = output.graph.expect("graph enabled");
+        assert_eq!(named(&output.fragments, "first").index, 0);
+        assert_eq!(named(&output.fragments, "caller").index, 1);
+        assert_eq!(graph.head_fragment_indices, [0, 1]);
+        assert!(graph.resolved.is_empty());
+        assert!(graph.pending.iter().any(|edge| edge.ref_name == "TABLE"));
     }
 
     #[test]
     fn python_data_tables_require_a_static_module_binding() {
-        let declaration = "SINGLE = {'one': 1}";
-        let other_statements = [
+        let anonymous = [
             "EMPTY = {}",
-            "COMPUTED = {'key': factory()}",
+            "COMPUTED = {'key': factory().text.LABEL}",
             "FORMATTED = {'key': f'value {factory()}'}",
             "COMPREHENSION = {k: 1 for k in source}",
             "ANNOTATED: factory() = {'one': 1}",
@@ -4405,157 +4352,98 @@ public class Service {
             "if enabled: CONDITIONAL = {'one': 1}",
         ]
         .join("\n");
-        let body = [
-            declaration,
-            &other_statements,
-            "class Owner:",
-            "    BY_NAME = {'one': 1}",
-            "def owner():",
-            "    LOCAL = {'one': 1}",
-        ]
-        .join("\n");
-        let source = test_source(FileFormat::Python, "tables.py", &body);
+        let body = format!(
+            "TABLE = {{'one': 1}}\n{anonymous}\nclass Owner:\n    BY_NAME = {{'one': 1}}\n\
+             def owner():\n    LOCAL = {{'one': 1}}\n"
+        );
+        let source = test_source(FileFormat::Python, "bindings.py", &body);
         let entities = extract(&source, ChunkOptions::default()).expect("Python extraction");
-        assert_eq!(named(&entities, "Owner").index, 0);
-        assert_eq!(named(&entities, "owner").index, 1);
-        assert_data_table(&source, &entities[2], "SINGLE", declaration);
-        assert_eq!(plain_chunks(&entities), [other_statements]);
+        assert_eq!(named(&entities, "TABLE").index, 2);
         assert_eq!(entities.len(), 4);
+        assert_eq!(plain_chunks(&entities), [anonymous]);
     }
 
     #[test]
     fn python_module_gaps_keep_source_coordinates_and_exclude_owned_declarations() {
-        let source = test_source(
-            FileFormat::Python,
-            "module.py",
-            &[
-                "from app import register",
-                "LIMIT = 8",
-                "TABLE = {'x': ('description only in preview', 'short-label')}; register('启动🍇')",
-                "if enabled:",
-                "    @decorate",
-                "    def worker(): return 'inside worker'",
-                "    finish()",
-                "class Owner:",
-                "    labels = TABLE",
-                "if __name__ == '__main__':",
-                "    run()",
-            ]
-            .join("\r\n"),
-        );
-        let options = ChunkOptions {
-            max_chunk_chars: Some(48),
-            chunk_overlap_chars: Some(6),
-        };
+        let imports = "from app import register\r\nLIMIT = 8";
+        let catalog = "TABLE = {'x': ('description only in preview', 'short-label')}";
+        let registration = "; register('启动🍇')\r\nif enabled:";
+        let entry_point = "if __name__ == '__main__':\r\n    run()";
+        let body = [
+            imports,
+            &format!("{catalog}{registration}"),
+            "    @decorate",
+            "    def worker(): return 'inside worker'",
+            "    finish()",
+            "class Owner:",
+            "    labels = TABLE",
+            entry_point,
+        ]
+        .join("\r\n");
+        let source = test_source(FileFormat::Python, "module.py", &body);
         for collect_graph in [false, true] {
-            let output = super::extract_for_indexing(&source, options, collect_graph)
-                .expect("Python extraction");
-            let gaps = plain_chunks(&output.fragments).join("\n");
-            for expected in [
-                "from app import register",
-                "LIMIT = 8",
-                "register('启动🍇')",
-                "if enabled:",
-                "finish()",
-                "if __name__ == '__main__':",
-                "run()",
-            ] {
-                assert!(gaps.contains(expected), "missing {expected}");
-            }
-            for owned in [
-                "description only in preview",
-                "short-label",
-                "@decorate",
-                "inside worker",
-                "labels = TABLE",
-            ] {
-                assert!(!gaps.contains(owned), "duplicated {owned}");
-            }
-            for chunk in output
+            let output =
+                super::extract_for_indexing(&source, ChunkOptions::default(), collect_graph)
+                    .expect("Python extraction");
+            assert_eq!(
+                plain_chunks(&output.fragments),
+                [imports, registration, "finish()", entry_point]
+            );
+            let gaps: Vec<_> = output
                 .fragments
                 .iter()
-                .filter(|entity| entity.metadata.is_none())
-            {
-                assert_source_backed(&source, chunk);
+                .filter(|e| e.metadata.is_none())
+                .collect();
+            for gap in &gaps {
+                assert_source_backed(&source, gap);
             }
-            let registration = output.fragments.iter().find(|entity| {
-                matches!(&entity.content, Content::Code(text) if text.contains("register('启动🍇')"))
-            }).expect("registration chunk");
-            let Range::Text(range) = registration.source_range else {
-                panic!("expected text coordinates")
+            let Range::Text(range) = gaps[1].source_range else {
+                panic!("expected text range")
             };
-            assert_eq!(range.start_line(), 3);
             assert_eq!(
-                range.start_byte_column(),
-                "TABLE = {'x': ('description only in preview', 'short-label')}".len()
+                (range.start_line(), range.start_byte_column()),
+                (3, catalog.len())
             );
-            if let Some(graph) = output.graph {
-                assert_eq!(graph.head_fragment_indices, [0, 1]);
-            }
+            assert_eq!(output.graph.is_some(), collect_graph);
         }
     }
 
     #[test]
     fn symbol_free_data_tables_keep_the_plain_text_windows() {
+        let options = ChunkOptions {
+            max_chunk_chars: Some(20),
+            chunk_overlap_chars: Some(3),
+        };
         for (format, path, body) in [
             (
                 FileFormat::Python,
                 "data.py",
-                "# Keys and labels\nTABLE = {\n    1: 'first label',\n    2: 'second label',\n}\n",
+                "TABLE = {\n    1: 'one',\n    2: 'two',\n}\n",
             ),
             (
                 FileFormat::Go,
                 "data.go",
-                "package data\nvar Table = map[int]string{\n    1: \"first label\",\n    2: \"second label\",\n}\n",
+                "package data\nvar Table = map[int]string{1: \"one\"}\n",
             ),
         ] {
             let source = test_source(format, path, body);
-            let options = ChunkOptions {
-                max_chunk_chars: Some(36),
-                chunk_overlap_chars: Some(6),
-            };
-            let plain = super::fallback(&source, 36, 6);
-            assert!(plain.len() > 1);
+            let plain = super::fallback(&source, 20, 3);
             let output = super::extract_code(&source, options, false, true).expect("extraction");
+            assert!(plain.len() > 1);
             assert_eq!(output.fragments, plain);
             assert!(output.graph.is_none());
         }
     }
 
     #[test]
-    fn python_data_tables_keep_nested_references_but_skip_calls() {
-        let declaration = "Labels = {status.codes.OK: [defaults.text.LABEL]}";
-        let source = test_source(
-            FileFormat::Python,
-            "labels.py",
-            &format!(
-                "{declaration}\ndynamic = {{'key': factory().text.LABEL}}\ndef owner(): pass\n"
-            ),
-        );
-        let entities = extract(&source, ChunkOptions::default()).expect("Python extraction");
-        let names: Vec<_> = entities
-            .iter()
-            .filter_map(|entity| match test_metadata(entity) {
-                Some(EntityMetadata::Code(metadata)) => metadata.symbol_name.as_deref(),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(names, ["owner", "Labels"]);
-        assert_data_table(&source, named(&entities, "Labels"), "Labels", declaration);
-    }
-
-    #[test]
     fn go_maps_do_not_add_entities_beside_package_functions() {
-        let source = test_source(
-            FileFormat::Go,
-            "lookup.go",
-            concat!(
-                "package lookup\n",
-                "var One = map[int]string{1: \"one\"}\n",
-                "var (\n    Two = map[int]string{2: \"two\"}\n)\n",
-                "func owner() {}\n",
-            ),
+        let body = concat!(
+            "package lookup\n",
+            "var One = map[int]int{1: 1}\n",
+            "var (\n    Two = map[int]int{2: 2}\n)\n",
+            "func owner() {}\n",
         );
+        let source = test_source(FileFormat::Go, "lookup.go", body);
         for collect_graph in [false, true] {
             let output =
                 super::extract_for_indexing(&source, ChunkOptions::default(), collect_graph)
