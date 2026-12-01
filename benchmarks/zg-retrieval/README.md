@@ -65,6 +65,8 @@ See [SWE-QA20 design](zg-retrieval-only-sweqa20-design.md), [pilot data and scor
 
 ## Gold coverage by retrieval stage
 
+The [nested-entity experiment](nested-entity-retrieval-experiment.md) compares source projection and evidence-based entity selection with main and PR #461 on SWE-QA20 and Quarry20.
+
 PR comparisons enable capture automatically. For a single-version run, enable `gold_stages`; locally, pass `--gold-stages` to the SWE-QA20 or expansion runner. **The engine must support stage capture. Older binaries, including a baseline without that support, show N/A.** Missing stage data does not invalidate otherwise valid retrieval scores.
 
 | HTML row | Meaning |
@@ -72,9 +74,9 @@ PR comparisons enable capture automatically. For a single-version run, enable `g
 | Gold covered by index | Gold has a searchable indexed Entity. |
 | Gold recalled by FTS / Vector | Coverage in the route's complete recall pool, across adaptive attempts. |
 | Before rule ranking (RRF) | Gold within Top K of the loaded candidate pool in RRF order. |
-| After rule ranking (actual) | Gold within the actual Top K after static rules and same-file decay. |
+| After rule ranking (actual) | Gold within the actual Top K after nested-entity selection, static rules and same-file decay. |
 
-Both ranking rows use the **same loaded pool**, with K = 10. Rules act on the full pool before selecting results. The HTML also shows candidate-pool sizes and per-call Gold ranks; complete intermediate Gold coverage remains in `gold-stages.json`.
+Both ranking rows start from the **same loaded pool**, with K = 10. Newer traces report `sizes.distinct` after suppressing nested hits with shared source evidence. Older traces omit this field. The HTML also shows candidate-pool sizes and per-call Gold ranks; complete intermediate Gold coverage remains in `gold-stages.json`.
 
 Stage counts average each question's five observations, then sum across questions. Each question's Gold enters the denominator **once**: five identical observations of 45/88 display **45/88**, not 225/440. Varying observations may produce fractional counts; unknown coverage remains explicit. Formal, diagnostic and ineligible Gold are kept separate.
 
