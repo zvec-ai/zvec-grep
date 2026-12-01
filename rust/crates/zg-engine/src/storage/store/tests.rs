@@ -697,6 +697,7 @@ fn fixture(
                 object_members: Vec::new(),
                 overwritten_by: None,
                 exported_as: Vec::new(),
+                is_literal_table: false,
             })),
         ),
         vector,
@@ -742,11 +743,11 @@ fn persists_filters_and_replaces_complete_files() {
         .expect("second file");
 
     let filter = StorageSearchFilter {
-        path: None,
         file_ids: Some(vec![first.id()]),
         entity_ids: Some(vec![entry.entity.id().clone()]),
         symbol_names: Some(vec!["quoted'\\name\0suffix".to_owned()]),
         symbol_types: Some(vec![SymbolType::Function]),
+        ..StorageSearchFilter::default()
     };
     for query in ["orchard", "数据库", "orchard\0"] {
         let hits = storage
@@ -780,6 +781,10 @@ fn persists_filters_and_replaces_complete_files() {
         entry.entity.fragments()[0]
     );
     for rejected in [
+        StorageSearchFilter {
+            excluded_entity_ids: [entry.entity.id().clone()].into(),
+            ..filter.clone()
+        },
         StorageSearchFilter {
             file_ids: Some(vec![second.id()]),
             ..filter.clone()
@@ -2002,6 +2007,7 @@ fn index_code_file(
             object_members: Vec::new(),
             overwritten_by: None,
             exported_as: Vec::new(),
+            is_literal_table: false,
         })),
     );
     let graph = FileGraphResult {

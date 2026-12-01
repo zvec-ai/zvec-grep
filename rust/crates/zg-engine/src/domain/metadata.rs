@@ -73,6 +73,10 @@ pub struct CodeMetadata {
     /// the only known location and stays bindable.
     #[serde(default)]
     pub is_declaration: bool,
+    /// A dictionary or map literal retained for retrieval outside the graph's
+    /// symbol walk. Its binding cannot be a call or inheritance target.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_literal_table: bool,
     /// The `package` a Java source declares, empty for the default package.
     /// `None` for languages without the declaration and for indexes written
     /// before the field existed. Import binding needs it because a Java
@@ -234,7 +238,8 @@ mod tests {
     /// The facts only the resolver reads. Retrieval never looks at them, so
     /// storing a default for each of them would cost every record the fields of
     /// the few files that use them.
-    const GRAPH_FACTS: [&str; 6] = [
+    const GRAPH_FACTS: [&str; 7] = [
+        "is_literal_table",
         "has_internal_linkage",
         "declares_type",
         "alias_of",
@@ -267,6 +272,7 @@ mod tests {
         let stated = CodeMetadata {
             symbol_type: Some(SymbolType::Value),
             symbol_name: Some("api".to_owned()),
+            is_literal_table: true,
             has_internal_linkage: true,
             declares_type: true,
             alias_of: Some("send".to_owned()),

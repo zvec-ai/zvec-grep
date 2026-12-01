@@ -105,6 +105,7 @@ fn metadata_fragments(
             object_members: Vec::new(),
             overwritten_by: None,
             exported_as: Vec::new(),
+            is_literal_table: false,
         })),
         vec![
             EntityFragment {

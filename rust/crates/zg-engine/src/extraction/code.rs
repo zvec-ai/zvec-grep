@@ -882,6 +882,7 @@ fn code_entity_metadata(entity: &CodeEntity<'_>) -> EntityMetadata {
         object_members: entity.object_members.clone(),
         overwritten_by: entity.overwritten_by.clone(),
         exported_as: entity.exported_as.clone(),
+        is_literal_table: false,
     })
 }
 
@@ -1271,15 +1272,7 @@ mod tests {
                 language: Some(CodeLanguage::TypeScript),
                 documentation: Some("Adds one.".to_owned()),
                 arity: Some(1),
-                is_exported: false,
-                is_declaration: false,
-                package: None,
-                has_internal_linkage: false,
-                declares_type: false,
-                alias_of: None,
-                object_members: Vec::new(),
-                overwritten_by: None,
-                exported_as: Vec::new(),
+                ..CodeMetadata::default()
             }))
         );
         assert!(matches!(
@@ -1297,15 +1290,7 @@ mod tests {
                 language: Some(CodeLanguage::TypeScript),
                 documentation: None,
                 arity: Some(0),
-                is_exported: false,
-                is_declaration: false,
-                package: None,
-                has_internal_linkage: false,
-                declares_type: false,
-                alias_of: None,
-                object_members: Vec::new(),
-                overwritten_by: None,
-                exported_as: Vec::new(),
+                ..CodeMetadata::default()
             }))
         );
         assert!(matches!(
@@ -1521,6 +1506,7 @@ mod tests {
                     object_members: Vec::new(),
                     overwritten_by: None,
                     exported_as: Vec::new(),
+                    is_literal_table: false,
                 })),
                 "{name}"
             );
@@ -1737,6 +1723,7 @@ mod tests {
                 object_members: Vec::new(),
                 overwritten_by: None,
                 exported_as: Vec::new(),
+                is_literal_table: false,
             }))
         );
         assert!(matches!(
@@ -1776,6 +1763,7 @@ mod tests {
                 object_members: Vec::new(),
                 overwritten_by: None,
                 exported_as: Vec::new(),
+                is_literal_table: false,
             }))
         );
         assert!(matches!(
@@ -1816,6 +1804,7 @@ mod tests {
                 object_members: Vec::new(),
                 overwritten_by: None,
                 exported_as: Vec::new(),
+                is_literal_table: false,
             }))
         );
     }
@@ -4191,6 +4180,7 @@ public class Service {
         };
         assert_eq!(metadata.symbol_name.as_deref(), Some(binding));
         assert_eq!(metadata.symbol_type, Some(SymbolType::Value));
+        assert!(metadata.is_literal_table);
         assert_source_backed(source, entity);
     }
 

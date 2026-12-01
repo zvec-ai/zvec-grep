@@ -401,39 +401,101 @@ fn collect_adaptive_recall(
     mut observation: Option<&mut StageTraceCollector>,
 ) -> Result<(), EngineError> {
     let recall_routes = build_recall_routes(routes, filter, prefer_symbol);
-    let target = (limit * RECALL_TARGET_FACTOR).max(RECALL_MIN_TARGET_CANDIDATES);
+    let target = limit
+        .saturating_mul(RECALL_TARGET_FACTOR)
+        .max(RECALL_MIN_TARGET_CANDIDATES);
     let mut depth = RECALL_INITIAL_DEPTH;
     loop {
-        let mut saturated = false;
+        let mut saturated = Vec::new();
         for route in &recall_routes {
-            let hits = match route.route.mode {
-                SearchRouteMode::Fts => {
-                    storage.search_fts(&route.route.query, depth, route.filter.as_ref())?
-                }
-                SearchRouteMode::Vector => vectors
-                    .get(route.vector_route_id.as_deref().unwrap_or(&route.route.id))
-                    .map_or_else(
-                        || Ok(Vec::new()),
-                        |vector| {
-                            storage.search_vector(
-                                &vector.model,
-                                &vector.values,
-                                depth,
-                                route.filter.as_ref(),
-                            )
-                        },
-                    )?,
-            };
-            saturated |= hits.len() >= depth;
+            let hits = route.search(storage, vectors, depth, route.filter.as_ref())?;
             if let Some(observation) = observation.as_deref_mut() {
-                observation.recall(&route.route.id, depth, &hits);
+                observation.recall(&route.route.id, depth, 0, &hits);
             }
-            add_recall_hits(candidates, &hits, route)?;
+            add_recall_hits(candidates, &hits, route, 0)?;
+            if hits.len() >= depth {
+                saturated.push(route);
+            }
         }
-        if candidates.len() >= target || !saturated || depth >= RECALL_MAX_DEPTH {
+        if candidates.len() >= target || saturated.is_empty() {
+            return Ok(());
+        }
+        if depth == RECALL_MAX_DEPTH {
+            for route in saturated {
+                // A prefix of entirely distinct entities already uses the full recall budget.
+                route.refill(
+                    storage,
+                    vectors,
+                    target.min(RECALL_MAX_DEPTH),
+                    candidates,
+                    observation.as_deref_mut(),
+                )?;
+            }
             return Ok(());
         }
         depth = (depth * RECALL_GROWTH_FACTOR).min(RECALL_MAX_DEPTH);
+    }
+}
+
+impl RecallRoute {
+    // One owner's fragments can occupy the whole prefix. Keep their original ranks
+    // and spend at most one more prefix's worth of fragments on other owners.
+    fn refill(
+        &self,
+        storage: &dyn SearchStorage,
+        vectors: &HashMap<String, ModelQueryVector>,
+        target: usize,
+        candidates: &mut HashMap<EntityId, Candidate>,
+        mut observation: Option<&mut StageTraceCollector>,
+    ) -> Result<(), EngineError> {
+        let mut filter = self.filter.clone().unwrap_or_default();
+        filter.excluded_entity_ids.extend(
+            candidates
+                .values()
+                .filter(|candidate| {
+                    candidate
+                        .recall
+                        .iter()
+                        .any(|hit| hit.route_id == self.route.id)
+                })
+                .map(|candidate| candidate.id.clone()),
+        );
+        for extra in (0..RECALL_MAX_DEPTH).step_by(RECALL_INITIAL_DEPTH) {
+            if filter.excluded_entity_ids.len() >= target {
+                break;
+            }
+            let hits = self.search(storage, vectors, RECALL_INITIAL_DEPTH, Some(&filter))?;
+            let offset = RECALL_MAX_DEPTH + extra;
+            if let Some(observation) = observation.as_deref_mut() {
+                observation.recall(&self.route.id, RECALL_INITIAL_DEPTH, offset, &hits);
+            }
+            add_recall_hits(candidates, &hits, self, offset)?;
+            if hits.len() < RECALL_INITIAL_DEPTH {
+                break;
+            }
+            filter
+                .excluded_entity_ids
+                .extend(hits.into_iter().map(|hit| hit.entity_id));
+        }
+        Ok(())
+    }
+
+    fn search(
+        &self,
+        storage: &dyn SearchStorage,
+        vectors: &HashMap<String, ModelQueryVector>,
+        depth: usize,
+        filter: Option<&StorageSearchFilter>,
+    ) -> Result<Vec<StorageSearchHit>, EngineError> {
+        match self.route.mode {
+            SearchRouteMode::Fts => storage.search_fts(&self.route.query, depth, filter),
+            SearchRouteMode::Vector => vectors
+                .get(self.vector_route_id.as_deref().unwrap_or(&self.route.id))
+                .map_or_else(
+                    || Ok(Vec::new()),
+                    |vector| storage.search_vector(&vector.model, &vector.values, depth, filter),
+                ),
+        }
     }
 }
 
@@ -489,11 +551,12 @@ fn add_recall_hits(
     candidates: &mut HashMap<EntityId, Candidate>,
     hits: &[StorageSearchHit],
     recall_route: &RecallRoute,
+    offset: usize,
 ) -> Result<(), EngineError> {
     let route = &recall_route.route;
     // Increasing top-k can change its prefix, including which fragments appear there.
     for (index, hit) in hits.iter().enumerate() {
-        let rank = index + 1;
+        let rank = offset + index + 1;
         let candidate = candidates
             .entry(hit.entity_id.clone())
             .or_insert_with(|| Candidate {
@@ -1014,6 +1077,9 @@ mod tests {
                         .is_none_or(|ids| ids.contains(&hit.hit.entity_id))
                 })
                 .filter(|hit| {
+                    filter.is_none_or(|f| !f.excluded_entity_ids.contains(&hit.hit.entity_id))
+                })
+                .filter(|hit| {
                     filter
                         .and_then(|filter| filter.path.as_ref())
                         .is_none_or(|predicate| {
@@ -1492,6 +1558,86 @@ mod tests {
     }
 
     #[test]
+    fn refills_crowded_routes_without_losing_filters_or_resetting_ranks() {
+        let source = file(1, "catalog.py", 100);
+        let table = entity(&source, "CATALOG", Content::Code);
+        let consumer = entity(&source, "class Registry", Content::Code);
+        let other = entity(&file(2, "other.py", 100), "out of scope", Content::Code);
+        let mut storage = pushdown_storage();
+        let mut routes = Vec::new();
+        for (mode, path, prefix, tail, id) in [
+            (
+                SearchRouteMode::Fts,
+                StorageSearchPath::Fts,
+                &table,
+                &consumer,
+                "fts",
+            ),
+            (
+                SearchRouteMode::Vector,
+                StorageSearchPath::Vector,
+                &consumer,
+                &table,
+                "vector",
+            ),
+        ] {
+            let mut hits = (0..2006)
+                .map(|i| hit(prefix, i, path, 1.0))
+                .collect::<Vec<_>>();
+            hits.push(hit(&other, 0, path, 0.9));
+            hits.push(hit(tail, 0, path, 0.8));
+            match mode {
+                SearchRouteMode::Fts => {
+                    storage.fts.insert("CATALOG".to_owned(), hits);
+                }
+                SearchRouteMode::Vector => storage.vector = hits,
+            }
+            routes.push(super::ResolvedSearchRoute {
+                id: id.to_owned(),
+                mode,
+                query: "CATALOG".to_owned(),
+            });
+        }
+        let filter = StorageSearchFilter {
+            file_ids: Some(vec![source.id()]),
+            ..Default::default()
+        };
+        let vectors = HashMap::from([(
+            "vector".to_owned(),
+            super::ModelQueryVector {
+                model: "fixture".to_owned(),
+                values: vec![1.0],
+            },
+        )]);
+        let mut candidates = HashMap::new();
+        super::collect_adaptive_recall(
+            &routes,
+            Some(&filter),
+            false,
+            &vectors,
+            10,
+            &storage,
+            &mut candidates,
+            None,
+        )
+        .expect("recall large catalog and its consumer");
+        assert_eq!(candidates.len(), 2);
+        for (owner, prefix, tail) in [(&table, "fts", "vector"), (&consumer, "vector", "fts")] {
+            let ranks = &candidates[owner.entity.id()].recall;
+            assert!(
+                ranks
+                    .iter()
+                    .any(|r| r.route_id == prefix && r.rank == Some(1))
+            );
+            assert!(
+                ranks
+                    .iter()
+                    .any(|r| r.route_id == tail && r.rank == Some(super::RECALL_MAX_DEPTH + 1))
+            );
+        }
+    }
+
+    #[test]
     fn keeps_best_recall_evidence_separate_for_each_route() {
         let owner = entity(&file(1, "src/lib.rs", 100), "source", Content::Code);
         let first = hit(&owner, 0, StorageSearchPath::Fts, 3.0).hit;
@@ -1514,13 +1660,14 @@ mod tests {
             [improved.clone(), first.clone()],
             [first, later],
         ] {
-            super::add_recall_hits(&mut candidates, &hits, &first_route).expect("recall round");
+            super::add_recall_hits(&mut candidates, &hits, &first_route, 0).expect("recall round");
         }
         let other_route = route("second", "second query");
         super::add_recall_hits(
             &mut candidates,
             std::slice::from_ref(&improved),
             &other_route,
+            0,
         )
         .expect("independent route");
 

@@ -1,9 +1,8 @@
 use std::collections::{HashMap, HashSet};
 use tree_sitter::Node;
 
-#[derive(Default)]
-struct Uses {
-    declaration: usize,
+struct Uses<'tree> {
+    declaration: Node<'tree>,
     forwarded: bool,
     ambiguous: bool,
 }
@@ -24,8 +23,9 @@ pub(super) fn forwarded<'tree>(
         uses.insert(
             &source[name.byte_range()],
             Uses {
-                declaration: name.id(),
-                ..Uses::default()
+                declaration: name,
+                forwarded: false,
+                ambiguous: false,
             },
         );
     }
@@ -38,10 +38,11 @@ pub(super) fn forwarded<'tree>(
         if matches!(node.kind(), "identifier" | "string_content")
             && let Some(usage) = uses.get_mut(&source[node.byte_range()])
             && !usage.ambiguous
-            && node.id() != usage.declaration
+            && node != usage.declaration
         {
             if node.kind() == "identifier" && is_class_attribute_input(node) {
-                usage.forwarded = true;
+                // An earlier class body can read a builtin before this binding exists.
+                usage.forwarded |= node.start_byte() > usage.declaration.start_byte();
             } else {
                 usage.ambiguous = true;
             }
@@ -54,7 +55,7 @@ pub(super) fn forwarded<'tree>(
                 return uses
                     .into_values()
                     .filter(|usage| usage.forwarded && !usage.ambiguous)
-                    .map(|usage| usage.declaration)
+                    .map(|usage| usage.declaration.id())
                     .collect();
             }
         }
@@ -130,6 +131,14 @@ mod tests {
             class Owner:\n    one = (Direct)\n    two: dict = {**(Spread), **Mixed}\n\
             def lookup(): return Mixed[1]\n";
         assert_eq!(kept(body), ["External", "Mixed"]);
+    }
+
+    #[test]
+    fn class_read_before_the_table_does_not_establish_forwarding() {
+        let body = "class Factory:\n    make = dict\ndict = {'E1': ('some prose', 'tag')}\n";
+        assert_eq!(kept(body), ["dict"]);
+        let with_later_class = format!("{body}class Owner:\n    catalog = dict\n");
+        assert!(kept(&with_later_class).is_empty());
     }
 
     #[test]

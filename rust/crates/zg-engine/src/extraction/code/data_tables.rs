@@ -27,6 +27,7 @@ pub(super) fn append(
         let metadata = EntityMetadata::Code(CodeMetadata {
             symbol_name: Some(source.text[name.byte_range()].to_owned()),
             symbol_type: Some(SymbolType::Value),
+            is_literal_table: true,
             language: Some(adapter.language()),
             is_exported: adapter.is_exported(node, false),
             documentation: adjacent_documentation(node, &source.text),

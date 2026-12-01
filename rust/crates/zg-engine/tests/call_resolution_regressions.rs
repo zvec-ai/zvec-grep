@@ -8,6 +8,60 @@ use support::{EmbeddingServer, configure_remote_model, index_options};
 use zg_engine::{ZvecGrep, api::relationships::RelationshipOptions};
 
 #[tokio::test]
+async fn literal_tables_do_not_become_call_targets() {
+    check_case(Case {
+        name: "literal_tables_do_not_become_call_targets",
+        files: vec![
+            SourceFile {
+                path: "labels.py",
+                source: "abs = {'low': 1}\ndef normalize(n): return n\n",
+            },
+            SourceFile {
+                path: "client.py",
+                source: concat!(
+                    "import labels as catalog\n",
+                    "from labels import abs as label_lookup\n",
+                    "def magnitude(n): return abs(n)\n",
+                    "def bound(n):\n",
+                    "    label_lookup(n)\n",
+                    "    catalog.abs(n)\n",
+                    "    return catalog.normalize(n)\n",
+                ),
+            },
+            SourceFile {
+                path: "labels/tables.go",
+                source: "package labels\nvar len = map[string]int{\"low\": 1}\nfunc marker() {}\n",
+            },
+            SourceFile {
+                path: "client/size.go",
+                source: "package client\nfunc size(items []int) int { return len(items) }\n",
+            },
+        ],
+        queries: vec![
+            Query {
+                operation: "callees",
+                symbol: "magnitude",
+                expected: json!([{"name": "magnitude", "edges": []}]),
+                ..Query::default()
+            },
+            Query {
+                operation: "callees",
+                symbol: "bound",
+                expected: json!([{"name": "bound", "edges": [{"symbol": {"name": "normalize"}, "line": 7}]}]),
+                ..Query::default()
+            },
+            Query {
+                operation: "callees",
+                symbol: "size",
+                expected: json!([{"name": "size", "edges": []}]),
+                ..Query::default()
+            },
+        ],
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn go_narrowed_receiver_does_not_escape_its_branch_or_loop() {
     check_case(Case {
         name: "go_narrowed_receiver_does_not_escape_its_branch_or_loop",

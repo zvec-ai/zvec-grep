@@ -1,7 +1,7 @@
 //! Data exchanged with index storage operations.
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     path::{Path, PathBuf},
 };
 
@@ -94,6 +94,7 @@ pub(crate) struct StorageSearchFilter {
     pub path: Option<StoragePathFilter>,
     pub file_ids: Option<Vec<FileId>>,
     pub entity_ids: Option<Vec<EntityId>>,
+    pub excluded_entity_ids: BTreeSet<EntityId>,
     pub symbol_names: Option<Vec<String>>,
     pub symbol_types: Option<Vec<SymbolType>>,
 }

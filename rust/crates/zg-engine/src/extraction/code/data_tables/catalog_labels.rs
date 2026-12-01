@@ -36,7 +36,7 @@ pub(super) fn fragments(
         .named_children(&mut table.walk())
         .filter(|n| !n.is_extra())
     {
-        let key = plain_string(pair.child_by_field_name("key")?)?;
+        let key = plain_string(pair.child_by_field_name("key")?, source)?;
         emit(key)?;
         let record = unparenthesize(pair.child_by_field_name("value")?)?;
         if !matches!(record.kind(), "tuple" | "dictionary") {
@@ -48,7 +48,7 @@ pub(super) fn fragments(
             .filter(|n| !n.is_extra())
         {
             if record.kind() == "dictionary" {
-                plain_string(field.child_by_field_name("key")?)?;
+                plain_string(field.child_by_field_name("key")?, source)?;
                 pending.push(field.child_by_field_name("value")?);
             } else {
                 pending.push(field);
@@ -62,7 +62,7 @@ pub(super) fn fragments(
         while let Some(field) = pending.pop() {
             match field.kind() {
                 "string" => {
-                    if let Some(content) = plain_string(field) {
+                    if let Some(content) = plain_string(field, source) {
                         let value = &source[content.byte_range()];
                         if identifier_like(value) {
                             emit(content)?;
@@ -80,7 +80,7 @@ pub(super) fn fragments(
                 "concatenated_string" => {
                     has_prose |= field
                         .named_children(&mut field.walk())
-                        .filter_map(plain_string)
+                        .filter_map(|part| plain_string(part, source))
                         .any(|s| source[s.byte_range()].split_whitespace().nth(1).is_some());
                 }
                 // Index nested record values, leaving structural field names out.
@@ -103,26 +103,25 @@ pub(super) fn fragments(
     (!labels.is_empty()).then_some(labels)
 }
 
-fn plain_string(node: Node<'_>) -> Option<Node<'_>> {
+fn plain_string<'tree>(node: Node<'tree>, source: &str) -> Option<Node<'tree>> {
     if node.kind() != "string" {
         return None;
     }
     let mut cursor = node.walk();
-    let mut parts = node
-        .named_children(&mut cursor)
-        .filter(|n| !matches!(n.kind(), "string_start" | "string_end"));
+    let mut parts = node.named_children(&mut cursor);
+    let opening = parts.next()?;
+    if source[opening.byte_range()].contains(['b', 'B']) {
+        return None;
+    }
     let content = parts.next()?;
-    (content.kind() == "string_content" && parts.next().is_none()).then_some(content)
+    (content.kind() == "string_content" && parts.next()?.kind() == "string_end").then_some(content)
 }
 
 fn identifier_like(value: &str) -> bool {
-    value.split(['-', '.']).all(|part| {
-        let mut chars = part.chars();
-        chars
-            .next()
-            .is_some_and(|ch| ch == '_' || ch.is_alphabetic())
-            && chars.all(|ch| ch == '_' || ch.is_alphanumeric())
-    })
+    value.starts_with(|ch: char| ch == '_' || ch.is_alphabetic())
+        && value.split(['-', '.']).all(|part| {
+            !part.is_empty() && part.chars().all(|ch| ch == '_' || ch.is_alphanumeric())
+        })
 }
 
 #[cfg(test)]
@@ -153,7 +152,9 @@ mod tests {
         let declaration = concat!(
             "TABLE = {\n",
             "  'E1': ('🍇 long message', 'not-callable', cfg.labels.EXAMPLE),\n",
-            "  'E2': {'summary': 'another message', 'name': 'a.b'},\n}"
+            "  'E2': {'summary': 'another message', 'name': 'a.b'},\n",
+            "  r'ENC': {'name': 'iso-8859-1', 'message': 'Unsupported text encoding',\n",
+            "           'severity': Severity.WARNING},\n}"
         );
         let table = extract_table(declaration, "msgs = {**TABLE}");
         let texts: Vec<_> = table
@@ -169,7 +170,16 @@ mod tests {
             .collect();
         assert_eq!(
             texts,
-            ["E1", "not-callable", "cfg.labels.EXAMPLE", "E2", "a.b"]
+            [
+                "E1",
+                "not-callable",
+                "cfg.labels.EXAMPLE",
+                "E2",
+                "a.b",
+                "ENC",
+                "iso-8859-1",
+                "Severity.WARNING"
+            ]
         );
     }
 
@@ -183,6 +193,15 @@ mod tests {
                 "items = TABLE",
             ),
             ("TABLE = {'a': ('some prose', 'a-label')}", "items = None"),
+            ("TABLE = {'a': ('some prose', 'one--2')}", "items = TABLE"),
+            (
+                "TABLE = {b'PING': ('Check marigold availability', 'ping')}",
+                "items = TABLE",
+            ),
+            (
+                "TABLE = {'GET': ('Fetch a value', 'get'), rB'PUT': ('Save a value', 'put')}",
+                "items = TABLE",
+            ),
         ] {
             let table = extract_table(declaration, usage);
             assert_eq!(table.fragments.len(), 1);

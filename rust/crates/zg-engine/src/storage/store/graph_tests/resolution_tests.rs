@@ -20,6 +20,7 @@ fn target_metadata(index: usize) -> CodeMetadata {
         object_members: Vec::new(),
         overwritten_by: None,
         exported_as: Vec::new(),
+        is_literal_table: false,
     }
 }
 
