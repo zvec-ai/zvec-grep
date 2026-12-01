@@ -47,7 +47,10 @@ preview shows the entire class. Each fused route can name a symbol to keep,
 including qualified names and names such as `#decrypt` or `~Widget`.
 The selector fills the freed slots from the remaining pool and skips symbols
 whose source contains or is contained by an existing selection in the same file.
-It then ranks the retained code hits using only those hits for file diversity.
+For final ranking, an enclosing symbol uses the highest static score among
+itself and the shortlisted symbols it contains. The file diversity factor
+applies once to that score using only retained hits. A selected method keeps
+its own score when it suppresses its enclosing class.
 Sibling methods can still appear together. Once distinct code hits run out,
 subsequent documents can move up, and the result can be shorter than the limit.
 Across query groups, group coverage and global rank determine which of two
@@ -66,7 +69,8 @@ Trace preserves the original `fusion` rank and score for all hits. For code hits
 `ranking` records the policy identifier, query features, name match/bonus,
 definition bonus, path roles/exemptions, static score, positive `path_bonus`,
 `file_support_bonus`, `file_support_count`, selected file count, diversity factor,
-and group-local final rank.
+and group-local final rank. When a covered child raises the enclosing hit's
+score, `nested_score` records the child's static score before file diversity.
 `path_overrides` lists roles exempted by query/scope, including those not present
 on a particular hit. Without trace, detailed explanation strings are not built.
 Serialized traces may omit `ranking`. Within a ranking trace, omitted

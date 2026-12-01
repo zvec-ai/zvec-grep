@@ -141,7 +141,18 @@ fn run(query: &str, hits: Vec<SearchHit>, filter: &QueryFilter, limit: usize) ->
 }
 
 fn symbol_at(id: &str, rank: usize, kind: SymbolType, start: u64, end: u64) -> SearchHit {
-    let mut candidate = hit(id, 1, "example.py", 1.0, rank, Some(code(kind, id, None)));
+    scored_symbol_at(id, rank, kind, start, end, 1.0)
+}
+
+fn scored_symbol_at(
+    id: &str,
+    rank: usize,
+    kind: SymbolType,
+    start: u64,
+    end: u64,
+    score: f64,
+) -> SearchHit {
+    let mut candidate = hit(id, 1, "example.py", score, rank, Some(code(kind, id, None)));
     let entity = &candidate.entity;
     candidate.entity = Entity::new(
         entity.id().clone(),
@@ -294,6 +305,44 @@ fn a_broader_query_keeps_the_enclosing_source_only_if_it_earned_a_slot() {
         ["Coordinates", "materialize"]
     );
     assert_eq!(out[0].trace.as_ref().expect("trace").fusion.rank, 2);
+}
+
+#[test]
+fn enclosing_class_ranks_with_its_strongest_covered_method_after_file_decay() {
+    let function = SymbolType::Function;
+    let hits = vec![
+        symbol_at("standalone", 1, function, 100, 120),
+        scored_symbol_at("parse", 2, function, 10, 20, 0.90),
+        hit("peer", 2, "other.py", 0.55, 3, None),
+        scored_symbol_at("validate", 4, function, 30, 40, 0.70),
+        scored_symbol_at("Parser", 5, SymbolType::Class, 0, 100, 0.45),
+    ];
+    let out = run("behavior", hits, &QueryFilter::default(), 5);
+    let names: Vec<_> = out.iter().map(|hit| hit.entity.id().as_str()).collect();
+    assert_eq!(names, ["standalone", "Parser", "peer"]);
+    let parent = &out[1];
+    let trace = parent.trace.as_ref().expect("parent trace");
+    let ranking = trace.ranking.as_ref().expect("parent ranking");
+    assert_eq!(ranking.static_score, 0.45);
+    assert_eq!(ranking.nested_score, Some(0.90));
+    assert_eq!(ranking.diversity_factor, 1.0 / 1.5);
+    assert_eq!(parent.score, 0.90 * ranking.diversity_factor);
+    assert_eq!(ranking.score, parent.score);
+}
+
+#[test]
+fn a_literal_method_keeps_its_own_score_when_its_class_scores_higher() {
+    let hits = vec![
+        symbol_at("Store", 1, SymbolType::Class, 0, 100),
+        scored_symbol_at("get", 2, SymbolType::Function, 10, 20, 0.40),
+    ];
+    let out = run("get", hits, &QueryFilter::default(), 2);
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].entity.id().as_str(), "get");
+    assert_eq!(out[0].score, 0.40);
+    let trace = out[0].trace.as_ref().expect("method trace");
+    let ranking = trace.ranking.as_ref().expect("method ranking");
+    assert_eq!(ranking.nested_score, None);
 }
 
 #[test]

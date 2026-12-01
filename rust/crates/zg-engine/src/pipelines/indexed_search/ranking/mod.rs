@@ -60,6 +60,7 @@ struct Scored {
     hit: SearchHit,
     base: f64,
     static_score: f64,
+    nested_score: Option<f64>,
     symbol_match: &'static str,
     symbol_bonus: f64,
     definition_bonus: f64,
@@ -68,6 +69,12 @@ struct Scored {
     support_count: u32,
     roles: Roles,
     overrides: Roles,
+}
+
+impl Scored {
+    fn selection_base(&self) -> f64 {
+        self.nested_score.unwrap_or(self.static_score)
+    }
 }
 
 /// Rank without widening recall, inspecting source files, or loading a model.
@@ -186,6 +193,7 @@ fn score_code(
                 hit,
                 base,
                 static_score,
+                nested_score: None,
                 symbol_match,
                 symbol_bonus,
                 definition_bonus,
@@ -217,7 +225,7 @@ fn take_best(
 ) -> Option<Scored> {
     let score = |item: &Scored| {
         let count = counts.get(&item.hit.file.id()).copied().unwrap_or(0);
-        item.static_score / diversity_divisor(single_file, count)
+        item.selection_base() / diversity_divisor(single_file, count)
     };
     let (best, _) = pool
         .iter()
@@ -261,16 +269,21 @@ fn retain_representatives(shortlist: &mut Vec<Scored>, query: &QueryFeatures) {
         .collect();
     // Stable ties keep the original selection order for identical ranges.
     priority.sort_by_key(|&(_, direct, width)| (Reverse(direct), Reverse(width)));
-    let mut winners = Vec::<(usize, bool)>::new();
+    let mut winners = Vec::<(usize, bool, u64)>::new();
     let mut covered_by = vec![None; shortlist.len()];
-    for (index, direct, _) in priority {
-        if let Some(&winner) = winners
+    for (index, direct, width) in priority {
+        if let Some(&(winner, winner_direct, winner_width)) = winners
             .iter()
-            .find(|&&(other, _)| nested_symbols(&shortlist[index], &shortlist[other]))
+            .find(|&&(other, _, _)| nested_symbols(&shortlist[index], &shortlist[other]))
         {
-            covered_by[index] = Some(winner);
+            covered_by[index] = Some((winner, winner_direct));
+            // Only an enclosing result can stand in for the stronger hit.
+            let score = shortlist[index].static_score;
+            if winner_width > width && score > shortlist[winner].selection_base() {
+                shortlist[winner].nested_score = Some(score);
+            }
         } else {
-            winners.push((index, direct));
+            winners.push((index, direct, width));
         }
     }
 
@@ -346,7 +359,7 @@ fn select(
     for (mut item, &rank) in selected.into_iter().zip(code_ranks) {
         let count = selected_per_file.entry(item.hit.file.id()).or_default();
         let factor = 1.0 / diversity_divisor(single_file, *count);
-        item.hit.score = item.static_score * factor;
+        item.hit.score = item.selection_base() * factor;
         item.hit.rank = rank;
         if let Some(trace) = item.hit.trace.as_mut() {
             trace.ranking = Some(SearchRankingTrace {
@@ -363,6 +376,7 @@ fn select(
                 path_overrides: item.overrides.names(),
                 path_factor: item.roles.factor(item.overrides),
                 static_score: item.static_score,
+                nested_score: item.nested_score,
                 file_count_at_selection: *count,
                 diversity_factor: factor,
                 score: item.hit.score,

@@ -348,6 +348,9 @@ pub mod result {
         pub path_overrides: Vec<String>,
         pub path_factor: f64,
         pub static_score: f64,
+        /// Strongest covered child's static score, when it raises the enclosing result's score.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub nested_score: Option<f64>,
         pub file_count_at_selection: u32,
         pub diversity_factor: f64,
         pub score: f64,
