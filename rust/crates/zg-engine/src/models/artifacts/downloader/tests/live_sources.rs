@@ -14,7 +14,11 @@ use super::{
 };
 use crate::models::{
     artifacts::ArtifactDownloadConfig,
-    catalog::{EmbeddingCatalogEntry, list_embedding_models},
+    catalog::{
+        EmbeddingCatalogEntry,
+        layout::{PP_S_DOWNLOAD, PP_S_REFERENCE},
+        list_embedding_models,
+    },
 };
 
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_mins(10);
@@ -45,6 +49,7 @@ fn local_models() -> Vec<(&'static str, &'static ArtifactDownloadConfig)> {
             };
             Some((entry.reference(), download))
         })
+        .chain(std::iter::once((PP_S_REFERENCE, &PP_S_DOWNLOAD)))
         .collect()
 }
 
@@ -224,6 +229,10 @@ fn live_source_catalog_covers_every_local_model_and_pinned_weights() {
         .collect::<HashSet<_>>();
     assert!(!models.is_empty());
     assert_eq!(references.len(), models.len(), "unique local model entries");
+    assert!(
+        references.contains(PP_S_REFERENCE),
+        "layout models are covered"
+    );
     for entry in list_embedding_models() {
         let reference = entry.reference();
         if matches!(entry, EmbeddingCatalogEntry::Qwen(_)) {
