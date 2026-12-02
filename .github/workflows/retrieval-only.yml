@@ -20,6 +20,10 @@ on:
       gold_stages:
         default: false
         type: boolean
+      graph_indexing:
+        description: Build graph indexes and run two-track ranking with complement selection and anchor-tail substitution
+        default: false
+        type: boolean
     secrets:
       QWEN_EMBEDDING_API_KEY:
         required: false
@@ -48,6 +52,9 @@ permissions:
 
 env:
   RETRIEVAL_EMBEDDING: ${{ inputs.embedding }}
+  ZG_GRAPH_SEARCH_POLICY: ${{ inputs.graph_indexing && 'pattern_two_track' || 'off' }}
+  ZG_SELECTION_POLICY: ${{ inputs.graph_indexing && 'complement' || 'baseline' }}
+  ZG_GRAPH_ANCHOR_TAIL: ${{ inputs.graph_indexing && '1' || '0' }}
 
 concurrency:
   group: retrieval-only-${{ github.ref }}-${{ inputs.candidate_ref }}-${{ inputs.embedding }}-${{ inputs.artifact_prefix || 'retrieval' }}
@@ -165,6 +172,7 @@ jobs:
             --corpus "$RUNNER_TEMP/corpus" \
             --model-cache "$RUNNER_TEMP/model-cache" \
             --candidate-commit "${{ needs.package-candidate.outputs.candidate-commit }}" \
+            ${{ inputs.graph_indexing && '--graph-indexing' || '' }} \
             ${{ inputs.gold_stages && '--gold-stages' || '' }}
       - name: Build the SWE-QA20 conclusion report
         if: ${{ always() && steps.access.outcome == 'success' }}
@@ -253,6 +261,7 @@ jobs:
             --output "$RUNNER_TEMP/beir" \
             --model-cache "$RUNNER_TEMP/beir-model-cache" \
             --candidate-commit "${{ needs.package-candidate.outputs.candidate-commit }}" \
+            ${{ inputs.graph_indexing && '--graph-indexing' || '' }} \
             ${{ inputs.gold_stages && '--gold-stages' || '' }}
       - name: Publish BEIR results for this job
         if: ${{ always() && steps.access.outcome == 'success' }}
@@ -331,6 +340,7 @@ jobs:
             --output "$RUNNER_TEMP/duretrieval" \
             --model-cache "$RUNNER_TEMP/duretrieval-model-cache" \
             --candidate-commit "${{ needs.package-candidate.outputs.candidate-commit }}" \
+            ${{ inputs.graph_indexing && '--graph-indexing' || '' }} \
             ${{ inputs.gold_stages && '--gold-stages' || '' }}
       - name: Publish DuRetrieval results for this job
         if: ${{ always() && steps.access.outcome == 'success' }}
@@ -402,6 +412,7 @@ jobs:
             --output "$RUNNER_TEMP/quarry" \
             --model-cache "$RUNNER_TEMP/quarry-model-cache" \
             --candidate-commit "${{ needs.package-candidate.outputs.candidate-commit }}" \
+            ${{ inputs.graph_indexing && '--graph-indexing' || '' }} \
             ${{ inputs.gold_stages && '--gold-stages' || '' }}
       - name: Publish Quarry results for this job
         if: ${{ always() && steps.access.outcome == 'success' }}

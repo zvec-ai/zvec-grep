@@ -12,6 +12,8 @@ Compare FTS, Vector and Hybrid search on four frozen suites. Each request uses t
 
 All runs include all three modes. Paired runs use the same harness and configured local models, build separate fresh indexes, and enable stage capture on both versions. They do not run answering-agent E2E tests or receive remote model credentials.
 
+Paired PR runs build graph indexes for the candidate and use `pattern_two_track` ranking with `complement` selection. For Top-10 code searches the candidate also enables one guarded anchor-tail substitution. The baseline builds without graph indexing and uses ordinary ranking. These settings belong to the benchmark workflow.
+
 Manual and comment runs require maintain/admin access for both the original actor and the re-run actor. See [benchmark setup](../README.md) for repository configuration. The [PR result publisher](../../.github/workflows/retrieval-pr-comment.yml) must be merged into the default branch before it can update comments; it ignores cancelled or outdated runs.
 
 ## Read the results

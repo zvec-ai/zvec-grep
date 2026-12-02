@@ -137,9 +137,23 @@ function parseCompactResponse(text, lines, freshness) {
   const header =
     /^#([1-9]\d*) (?!matchedBy=)(.+?):((?:[1-9]\d*(?:-[1-9]\d*)?)|file|page:[1-9]\d*|bytes:\d+-\d+)$/;
   const items = [];
+  const related = [];
   let item;
   let sourceStarted = false;
+  let inRelated = false;
   for (const line of lines) {
+    if (line === "related:" && items.length > 0) {
+      inRelated = true;
+      continue;
+    }
+    if (inRelated) {
+      if (line === "") continue;
+      if (line.startsWith("  ")) {
+        related.push(line.trim());
+        continue;
+      }
+      fail(`Unknown line in related section: ${line.slice(0, 80)}`);
+    }
     const match = header.exec(line);
     if (match) {
       const rank = Number(match[1]);
@@ -172,7 +186,7 @@ function parseCompactResponse(text, lines, freshness) {
     if (line === "" || line === "  …") continue;
     if (
       !sourceStarted &&
-      /^(?:status: possibly_stale$|symbol: |heading: |heading_level: \d+$|scope: )/.test(
+      /^(?:status: possibly_stale$|symbol: |via: |heading: |heading_level: \d+$|scope: )/.test(
         line,
       )
     ) {
@@ -210,6 +224,64 @@ export function parseVisibleResponse(response) {
   const text = visibleText(response);
   if (text.includes("\x1b") || text.includes("\r"))
     fail("Unexpected terminal escapes or line framing.");
+  const heading = "\nadditional evidence:\n";
+  const offset = text.indexOf(heading);
+  if (offset < 0) return parseRankedText(text);
+
+  const ranked = parseRankedText(text.slice(0, offset));
+  const suffix = text.slice(offset);
+  if (ranked.items.length === 0 || Buffer.byteLength(suffix) > 2048)
+    fail("Invalid additional evidence budget or missing ranked items.");
+  const entries = [];
+  let entry;
+  for (const line of suffix
+    .slice(heading.length)
+    .replace(/\n$/, "")
+    .split("\n")) {
+    const header = /^ {2}(\S.*):([1-9]\d*-[1-9]\d*) (\S.*)$/.exec(line);
+    if (header) {
+      if (!relativePath(header[1]) || entries.length >= 3)
+        fail("Invalid additional evidence path or item limit.");
+      entry = {
+        path: header[1],
+        range: parseRange(header[2]),
+        symbol: header[3],
+        via: [],
+        source_lines: [],
+      };
+      entries.push(entry);
+      continue;
+    }
+    if (
+      entry &&
+      entry.source_lines.length === 0 &&
+      line.startsWith("    via: ")
+    ) {
+      entry.via.push(line.slice(9));
+      continue;
+    }
+    const source = /^ {4}([1-9]\d*): (.*)$/.exec(line);
+    if (
+      !entry ||
+      !source ||
+      Number(source[1]) !== entry.range.start_line + entry.source_lines.length
+    )
+      fail("Invalid additional evidence source row.");
+    entry.source_lines.push({ line: Number(source[1]), text: source[2] });
+  }
+  if (
+    !entries.length ||
+    entries.some(
+      ({ range, source_lines }) =>
+        source_lines.length > 32 ||
+        source_lines.at(-1)?.line !== range.end_line,
+    )
+  )
+    fail("Additional evidence range disagrees with visible source.");
+  return { ...ranked, text, appendix: entries };
+}
+
+function parseRankedText(text) {
   const lines = text.split("\n");
   const first =
     /^freshness: (fresh|possibly_stale|served_from_current_index)$/.exec(
@@ -229,7 +301,7 @@ export function parseVisibleResponse(response) {
   let item;
   let section = "metadata";
   const header =
-    /^#([1-9]\d*)(?: \[(?:group_coverage: [^\]\n]+|global_fill)\])? matchedBy=(fts\+vector|fts|vector|lexical)(?: score=(-?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?))? (.+?):((?:[1-9]\d*(?:-[1-9]\d*)?)|file|page:[1-9]\d*|bytes:\d+-\d+)$/;
+    /^#([1-9]\d*)(?: \[(?:group_coverage: [^\]\n]+|global_fill)\])? matchedBy=(fts\+vector|fts|vector|lexical|graph)(?: score=(-?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?))? (.+?):((?:[1-9]\d*(?:-[1-9]\d*)?)|file|page:[1-9]\d*|bytes:\d+-\d+)$/;
   if (!lines.some((line) => header.test(line)))
     return parseCompactResponse(text, lines, first[1]);
   for (const line of lines) {
@@ -280,7 +352,7 @@ export function parseVisibleResponse(response) {
     }
     if (
       section === "metadata" &&
-      /^(?:groups: |status: possibly_stale$|symbol: |heading: |heading_level: \d+$|scope: )/.test(
+      /^(?:groups: |status: possibly_stale$|symbol: |via: |heading: |heading_level: \d+$|scope: )/.test(
         line,
       )
     ) {

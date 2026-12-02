@@ -274,6 +274,7 @@ async function runRepository({ suite, repo, tasks, candidate, options }) {
     preview: protocol.preview,
     planned_calls: planned.length,
     ...(options.goldStages ? { gold_stages: true } : {}),
+    ...(options.graphIndexing ? { graph_indexing: true } : {}),
     invalid_reasons: [],
     preparation_status: "pending",
     stage_availability: "pending",
@@ -382,6 +383,7 @@ async function runRepository({ suite, repo, tasks, candidate, options }) {
           ...(!embedding.remote ? ["--device", protocol.device] : []),
           ...embedding.indexArguments,
           ...indexSelectionArguments(protocol),
+          ...(options.graphIndexing ? ["--graph"] : []),
           "--debug",
         ],
         { env, cwd: root, timeout: 2_400_000 },
@@ -694,6 +696,7 @@ export async function main(args = process.argv.slice(2)) {
       tasks: { type: "string" },
       "model-cache": { type: "string" },
       "gold-stages": { type: "boolean", default: false },
+      "graph-indexing": { type: "boolean", default: false },
       "candidate-commit": { type: "string", default: "unrecorded" },
     },
   });
@@ -724,6 +727,7 @@ export async function main(args = process.argv.slice(2)) {
     ),
     candidateCommit: values["candidate-commit"],
     goldStages: values["gold-stages"],
+    graphIndexing: values["graph-indexing"],
     runId: new Date().toISOString(),
   };
   await mkdir(options.output, { recursive: false }); // Never overwrite a prior run.

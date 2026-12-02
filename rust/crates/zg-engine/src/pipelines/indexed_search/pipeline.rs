@@ -11,10 +11,13 @@ use async_trait::async_trait;
 use crate::{
     EngineError,
     api::context::{
-        options::{ContextRoute as SearchRoute, ContextRouteMode as SearchRouteMode, QueryFilter},
+        options::{
+            ContextRoute as SearchRoute, ContextRouteMode as SearchRouteMode, ContextSourcePreview,
+            GraphRankingPolicy, GraphSearchMode, GraphSearchOptions, QueryFilter,
+        },
         result::{
-            MatchedBy, SearchFinalTrace, SearchFusionTrace, SearchHitTrace, SearchRecallTrace,
-            TimingEntry,
+            GraphEvidence, GraphSearchDiagnostics, MatchedBy, RelatedGraphItem, SearchAppendix,
+            SearchFinalTrace, SearchFusionTrace, SearchHitTrace, SearchRecallTrace, TimingEntry,
         },
         stage_trace::StageTrace,
     },
@@ -28,6 +31,7 @@ use crate::{
 
 use super::{
     format_filter::{compile_format_filter, matches_file_name},
+    graph_search::appendix::AppendixMode,
     path_filter::{all, resolve_glob_filter},
     stage_trace::{StageTraceCollector, configured_paths},
 };
@@ -47,6 +51,8 @@ pub(crate) struct SearchPlan {
     pub trace: bool,
     pub prefer_symbol: bool,
     pub filter: QueryFilter,
+    pub graph_search: GraphSearchOptions,
+    pub(super) appendix: Option<(AppendixMode, ContextSourcePreview)>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -70,14 +76,18 @@ pub(crate) struct SearchHit {
     pub score: f64,
     pub matched_by: MatchedBy,
     pub trace: Option<SearchHitTrace>,
+    pub graph_evidence: Option<GraphEvidence>,
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct SearchPlanResult {
     pub routes: Vec<ResolvedSearchRoute>,
     pub hits: Vec<SearchHit>,
+    pub related: Vec<RelatedGraphItem>,
+    pub appendix: Option<SearchAppendix>,
     pub timings: Vec<TimingEntry>,
     pub stage_trace: Option<StageTrace>,
+    pub graph_diagnostics: Option<GraphSearchDiagnostics>,
 }
 
 #[async_trait]
@@ -258,6 +268,19 @@ async fn search_with_stage_trace(
     }
 
     let load_started = Instant::now();
+    let effective_graph_search = resolve_graph_search_options(&plan.graph_search);
+    let pool_policy = super::ranking::PoolSelectionPolicy::from_env();
+    let anchor_request = (limit == 10
+        && pool_policy == super::ranking::PoolSelectionPolicy::Complement
+        && effective_graph_search.mode != GraphSearchMode::Off
+        && effective_graph_search.policy == GraphRankingPolicy::PatternTwoTrack
+        && std::env::var_os("ZG_GRAPH_ANCHOR_TAIL").is_some_and(|v| v == "1"))
+        .then(|| {
+            super::graph_search::anchor_tail::Request::new(
+                &routes,
+                fused.iter().map(|c| (&c.id, c.recall.as_slice())),
+            )
+        });
     // Load past the cutoff so any recalled code definition can fill a visible code position.
     let hits = load_candidates(fused, limit, plan.trace, storage)?;
     let load_duration = load_started.elapsed();
@@ -269,21 +292,32 @@ async fn search_with_stage_trace(
         .iter()
         .map(|_| 1.0 / (RRF_K + 1.0))
         .sum();
-    let hits = super::ranking::rank(
+    let ranked = super::ranking::rank_with_graph(
         hits,
         &routes,
         &plan.filter,
+        filter.as_ref(),
+        workspace_root,
+        storage,
         maximum_rrf,
         limit,
+        &effective_graph_search,
+        pool_policy,
+        anchor_request.as_ref(),
+        plan.graph_search.mode,
+        plan.appendix,
         observation.as_mut(),
-    );
+    )?;
     let ranking_duration = ranking_started.elapsed();
-    let stage_trace = observation.map(|observation| observation.finish(&hits));
+    let stage_trace = observation.map(|observation| observation.finish(&ranked.hits));
 
     Ok(SearchPlanResult {
         routes,
-        hits,
+        hits: ranked.hits,
+        related: ranked.related,
+        appendix: ranked.appendix,
         stage_trace,
+        graph_diagnostics: ranked.graph_diagnostics,
         timings: vec![
             timing("search_plan", plan_duration),
             timing("search_filter", filter_duration),
@@ -685,7 +719,32 @@ fn candidate_to_hit(
                 cutoff_rank: limit,
             },
         }),
+        graph_evidence: None,
     }))
+}
+
+fn resolve_graph_search_options(options: &GraphSearchOptions) -> GraphSearchOptions {
+    if !options.is_default() {
+        return options.clone();
+    }
+    let Ok(policy) = std::env::var("ZG_GRAPH_SEARCH_POLICY") else {
+        return options.clone();
+    };
+    let mut resolved = options.clone();
+    match policy.trim().to_ascii_lowercase().as_str() {
+        "off" => resolved.mode = GraphSearchMode::Off,
+        "in_pool" | "in_pool_rerank_only" => {
+            resolved.policy = GraphRankingPolicy::InPoolRerankOnly;
+        }
+        "local_rwr" | "rwr" => {
+            resolved.policy = GraphRankingPolicy::LocalRwr;
+        }
+        "pattern_two_track" | "two_track" => {
+            resolved.policy = GraphRankingPolicy::PatternTwoTrack;
+        }
+        _ => {}
+    }
+    resolved
 }
 
 fn derive_matched_by(sources: &HashSet<SearchRouteMode>) -> MatchedBy {
@@ -924,8 +983,8 @@ mod tests {
     };
 
     use super::{
-        MatchedBy, QueryFilter, SearchEmbeddingRuntime, SearchPlan, SearchRoute, SearchRouteMode,
-        SearchStorage, search_workspace_index,
+        GraphSearchOptions, MatchedBy, QueryFilter, SearchEmbeddingRuntime, SearchPlan,
+        SearchRoute, SearchRouteMode, SearchStorage, search_workspace_index,
     };
 
     struct FixtureModel {
@@ -2590,6 +2649,8 @@ mod tests {
             trace: true,
             prefer_symbol: false,
             filter: QueryFilter::default(),
+            graph_search: GraphSearchOptions::default(),
+            appendix: None,
         }
     }
 

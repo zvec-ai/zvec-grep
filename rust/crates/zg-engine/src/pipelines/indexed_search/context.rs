@@ -1,7 +1,7 @@
 use super::storage::SearchStorage;
 use crate::pipelines::freshness::file_freshness_status;
 
-use std::{collections::HashSet, path::Path};
+use std::{borrow::Cow, collections::HashSet, path::Path};
 
 use crate::{
     EngineError,
@@ -19,6 +19,7 @@ use crate::{
     domain::{Content, Range, Workspace},
 };
 
+use super::graph_search::appendix::AppendixMode;
 use super::pipeline::{
     SearchEmbeddingRuntime, SearchHit, SearchPlan, SearchPlanResult, search_workspace_index,
 };
@@ -155,6 +156,12 @@ pub(crate) async fn context_from_index(
     } else {
         request.groups.clone()
     };
+    // The response has one shared appendix. Independent groups keep their normal results.
+    let appendix = if groups.len() == 1 {
+        AppendixMode::from_env()?.map(|mode| (mode, options.source_preview))
+    } else {
+        None
+    };
     let limit = context_group_limit(options.limit, groups.len());
     let mut searches = Vec::with_capacity(groups.len());
     for group in &groups {
@@ -167,6 +174,8 @@ pub(crate) async fn context_from_index(
                     trace: options.trace,
                     prefer_symbol: options.prefer_symbol,
                     filter: options.filter.clone(),
+                    graph_search: options.graph_search.clone(),
+                    appendix,
                 },
                 storage,
                 embedding_models,
@@ -199,11 +208,62 @@ fn build_context_result(
         group_items.iter().flatten().cloned().collect(),
         &coverage_groups,
     );
+    let selected_item_keys: HashSet<(std::path::PathBuf, Option<usize>, Option<usize>)> = items
+        .iter()
+        .map(|item| {
+            (
+                item.relative_path.clone(),
+                item.range.start_line(),
+                item.range.last_line(),
+            )
+        })
+        .collect();
+    let mut seen_related = HashSet::new();
+    let mut related = Vec::new();
+    for item in searches.iter().flat_map(|search| search.related.iter()) {
+        let key = (
+            item.relative_path.clone(),
+            item.range.start_line(),
+            item.range.last_line(),
+        );
+        if selected_item_keys.contains(&key) || !seen_related.insert(key) {
+            continue;
+        }
+        related.push(item.clone());
+        if related.len() >= 3 {
+            break;
+        }
+    }
+    let graph_diagnostics = searches
+        .iter()
+        .filter_map(|search| search.graph_diagnostics.as_ref())
+        .fold(
+            None::<crate::api::context::result::GraphSearchDiagnostics>,
+            |acc, diag| {
+                Some(match acc {
+                    None => diag.clone(),
+                    Some(mut merged) => {
+                        merged.active |= diag.active;
+                        merged.seed_count += diag.seed_count;
+                        merged.anchor_count += diag.anchor_count;
+                        merged.expanded_candidates += diag.expanded_candidates;
+                        merged.in_pool_boosted += diag.in_pool_boosted;
+                        merged.backfilled_count += diag.backfilled_count;
+                        merged.containment_deduped += diag.containment_deduped;
+                        merged.truncated_by_budget |= diag.truncated_by_budget;
+                        merged
+                    }
+                })
+            },
+        );
     let timings = searches
         .iter()
         .flat_map(|search| search.timings.iter().cloned())
         .collect();
     let hits_returned = items.len();
+    let appendix = searches
+        .first_mut()
+        .and_then(|search| search.appendix.take());
     let stage_traces = searches
         .iter_mut()
         .zip(groups)
@@ -228,6 +288,8 @@ fn build_context_result(
             path: workspace.layout().storage_dir().to_path_buf(),
         }),
         items,
+        related,
+        appendix,
         stage_traces,
         group_results: groups
             .iter()
@@ -263,6 +325,7 @@ fn build_context_result(
             }),
             rg: None,
             structure: None,
+            graph: graph_diagnostics,
             timings,
         },
     })
@@ -298,7 +361,7 @@ fn search_plan_to_context_items(
                 excerpt_range: target.excerpt_range,
                 content_range: target.content_range,
                 match_ranges: Vec::new(),
-                content: target.content,
+                content: target.content.into_owned(),
                 outline: crate::extraction::code_outline(
                     hit.file.relative_path().as_ref(),
                     hit.entity.content(),
@@ -323,6 +386,7 @@ fn search_plan_to_context_items(
                 }],
                 selection_reason: None,
                 coverage_group: None,
+                graph_evidence: hit.graph_evidence.clone(),
             })
         })
         .collect()
@@ -360,7 +424,11 @@ fn select_and_rank_context_items(
             .filter(|item| query_group_match(item, group_id).is_some())
             .cloned()
             .collect::<Vec<_>>();
-        candidates.sort_by(|left, right| compare_group_rank(left, right, group_id));
+        candidates.sort_by(|left, right| {
+            (left.matched_by == MatchedBy::Graph)
+                .cmp(&(right.matched_by == MatchedBy::Graph))
+                .then_with(|| compare_group_rank(left, right, group_id))
+        });
         if let Some(mut candidate) = candidates.into_iter().next() {
             selected.insert(context_item_dedupe_key(&candidate));
             candidate.selection_reason = Some(ContextSelectionReason::Coverage);
@@ -413,10 +481,15 @@ fn merged_matched_by(matches: &[ContextQueryGroupMatch]) -> MatchedBy {
     let has_vector = matches
         .iter()
         .any(|item| matches!(item.matched_by, MatchedBy::Vector | MatchedBy::FtsAndVector));
-    match (has_fts, has_vector) {
-        (true, true) => MatchedBy::FtsAndVector,
-        (false, true) => MatchedBy::Vector,
-        (true | false, false) => MatchedBy::Fts,
+    let has_graph = matches
+        .iter()
+        .any(|item| item.matched_by == MatchedBy::Graph);
+    match (has_fts, has_vector, has_graph) {
+        (true, true, _) => MatchedBy::FtsAndVector,
+        (false, true, _) => MatchedBy::Vector,
+        (true, false, _) => MatchedBy::Fts,
+        (false, false, true) => MatchedBy::Graph,
+        (false, false, false) => MatchedBy::Fts,
     }
 }
 
@@ -483,14 +556,14 @@ fn context_item_dedupe_key(item: &ContextItem) -> String {
     )
 }
 
-struct ContextItemTarget {
-    content: String,
-    content_range: ContentRange,
+pub(super) struct ContextItemTarget<'a> {
+    pub(super) content: Cow<'a, str>,
+    pub(super) content_range: ContentRange,
     content_role: ContextContentRole,
-    excerpt_range: Option<ContentRange>,
+    pub(super) excerpt_range: Option<ContentRange>,
 }
 
-fn context_item_target(hit: &SearchHit) -> Result<ContextItemTarget, EngineError> {
+pub(super) fn context_item_target(hit: &SearchHit) -> Result<ContextItemTarget<'_>, EngineError> {
     let Some(evidence) = hit.evidence.first() else {
         return Ok(ContextItemTarget {
             content: content_to_text(hit.entity.content()),
@@ -531,7 +604,7 @@ fn context_item_target(hit: &SearchHit) -> Result<ContextItemTarget, EngineError
             // Fragments locate evidence; full previews retain the complete entity.
             let whole =
                 ContentRange::project_text(&hit.entity, 0..text.len()).map_err(invalid_fragment)?;
-            (text.clone(), whole, Some(excerpt))
+            (Cow::Borrowed(text.as_str()), whole, Some(excerpt))
         }
         _ => {
             return Err(invalid_fragment(EngineError::invalid_argument(
@@ -551,14 +624,14 @@ fn rank_as_f64(rank: usize) -> f64 {
     f64::from(u32::try_from(rank).unwrap_or(u32::MAX))
 }
 
-fn content_to_text(content: &Content) -> String {
+fn content_to_text(content: &Content) -> Cow<'_, str> {
     match content {
-        Content::Text(text) | Content::Code(text) => text.clone(),
-        Content::Image(image) => format!(
+        Content::Text(text) | Content::Code(text) => Cow::Borrowed(text),
+        Content::Image(image) => Cow::Owned(format!(
             "[image:{} bytes={}]",
             image.format().as_str(),
             image.data().len()
-        ),
+        )),
     }
 }
 
@@ -660,6 +733,7 @@ mod tests {
             score: 1.0,
             matched_by: MatchedBy::Fts,
             trace: None,
+            graph_evidence: None,
         };
         let target = super::context_item_target(&hit).expect("context");
         assert_eq!(target.content, text);
@@ -743,6 +817,7 @@ mod tests {
             score: 1.0,
             matched_by: MatchedBy::Fts,
             trace: None,
+            graph_evidence: None,
         };
         let target = super::context_item_target(&hit).expect("fragment content");
         assert_eq!(target.content_role, ContextContentRole::Source);
@@ -756,8 +831,11 @@ mod tests {
         let search = SearchPlanResult {
             routes: Vec::new(),
             hits: vec![hit.clone()],
+            related: Vec::new(),
+            appendix: None,
             timings: Vec::new(),
             stage_trace: None,
+            graph_diagnostics: None,
         };
         let request = normalize_context_request(&ContextOptions {
             query: Some("source".into()),
@@ -855,6 +933,7 @@ mod tests {
                 score: 1.0,
                 matched_by: MatchedBy::Fts,
                 trace: None,
+                graph_evidence: None,
             };
             let target = super::context_item_target(&hit).expect("source fragment");
             let start = usize::try_from(bytes.start_offset()).expect("start");
@@ -929,6 +1008,9 @@ mod tests {
         let search = SearchPlanResult {
             routes: Vec::new(),
             stage_trace: None,
+            graph_diagnostics: None,
+            related: Vec::new(),
+            appendix: None,
             hits: vec![SearchHit {
                 entity: Entity::new(id, source.id(), source_range, content, None, vec![fragment])
                     .expect("entity"),
@@ -938,6 +1020,7 @@ mod tests {
                 score: 1.0,
                 matched_by: MatchedBy::Fts,
                 trace: None,
+                graph_evidence: None,
             }],
             timings: Vec::new(),
         };
@@ -1176,6 +1259,7 @@ mod tests {
             query_groups: vec![query_group],
             selection_reason: None,
             coverage_group: None,
+            graph_evidence: None,
         }
     }
 }

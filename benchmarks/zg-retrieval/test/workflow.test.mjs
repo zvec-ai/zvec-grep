@@ -78,6 +78,25 @@ test("Retrieval-only retains its reusable and manual candidate/embedding inputs"
     6,
   );
   assert.match(reusableGoldStages, /^ {8}type: boolean$/m);
+  const graphIndexing = block(
+    block(workflow, "workflow_call", 2),
+    "graph_indexing",
+    6,
+  );
+  assert.match(graphIndexing, /^ {8}type: boolean$/m);
+  assert.match(graphIndexing, /^ {8}default: false$/m);
+  const workflowEnv = block(workflow, "env", 0);
+  for (const [name, enabled, disabled] of [
+    ["ZG_GRAPH_SEARCH_POLICY", "pattern_two_track", "off"],
+    ["ZG_SELECTION_POLICY", "complement", "baseline"],
+    ["ZG_GRAPH_ANCHOR_TAIL", "1", "0"],
+  ]) {
+    assert.ok(
+      workflowEnv.includes(
+        `${name}: \${{ inputs.graph_indexing && '${enabled}' || '${disabled}' }}`,
+      ),
+    );
+  }
   assert.equal((dispatch.match(/^ {6}[a-z_]+:$/gm) ?? []).length, 3);
   const files = await readdir(new URL(".github/workflows/", repository));
   assert.deepEqual(
@@ -168,6 +187,10 @@ test("version comparison keeps artifact namespaces separate and uses local model
     assert.match(source, /embedding: local/);
     assert.ok(source.includes(`artifact_prefix: ${prefix}`));
     assert.match(source, /^ {6}gold_stages: true$/m);
+    assert.match(
+      source,
+      new RegExp(`^ {6}graph_indexing: ${job === "candidate"}$`, "m"),
+    );
   }
   assert.doesNotMatch(
     comparisonWorkflow,
@@ -259,10 +282,11 @@ test("the four suites run in independent jobs using one candidate package", asyn
   assert.ok(runner);
   assert.doesNotMatch(
     runner,
-    /--(?:modes|preview)\b|RETRIEVAL_MODES|inputs\.(?!gold_stages\b)/,
+    /--(?:modes|preview)\b|RETRIEVAL_MODES|inputs\.(?!(?:gold_stages|graph_indexing)\b)/,
   );
   for (const suite of ["sweqa", "beir", "duretrieval", "quarry"]) {
     assert.match(jobs[suite], /inputs\.gold_stages && '--gold-stages'/);
+    assert.match(jobs[suite], /inputs\.graph_indexing && '--graph-indexing'/);
     assert.match(jobs[suite], /gold-stages\.json/);
   }
   assert.doesNotMatch(runner, /--repository\b/);

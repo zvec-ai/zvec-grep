@@ -46,6 +46,7 @@ fn hit_with_fragment(source: &str, start: usize, end: usize) -> SearchHit {
         score: 1.0,
         matched_by: MatchedBy::Fts,
         trace: None,
+        graph_evidence: None,
     }
 }
 
@@ -133,8 +134,8 @@ fn overlapping_python_fragments_preserve_the_entire_entity() {
             };
             let start = usize::try_from(bytes.start_offset()).expect("start");
             let end = usize::try_from(bytes.end_offset()).expect("end");
-            let target = super::context_item_target(&hit_with_fragment(&text, start, end))
-                .expect("source fragment");
+            let hit = hit_with_fragment(&text, start, end);
+            let target = super::context_item_target(&hit).expect("source fragment");
             let selected = crate::utils::text_range_from_offsets(
                 &text,
                 &crate::utils::line_byte_offsets(&text),

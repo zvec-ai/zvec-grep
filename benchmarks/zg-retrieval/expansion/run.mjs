@@ -428,6 +428,7 @@ async function runGroup(pilot, group, candidate, options, report, mcp) {
           "1000000",
           "--iglob",
           group.indexGlob,
+          ...(options.graphIndexing ? ["--graph"] : []),
           "--debug",
         ],
         {
@@ -651,6 +652,7 @@ export async function main(args = process.argv.slice(2)) {
       output: { type: "string" },
       "model-cache": { type: "string" },
       "gold-stages": { type: "boolean", default: false },
+      "graph-indexing": { type: "boolean", default: false },
       "candidate-commit": { type: "string", default: "unrecorded" },
     },
   });
@@ -664,6 +666,7 @@ export async function main(args = process.argv.slice(2)) {
   const options = {
     output,
     goldStages: values["gold-stages"],
+    graphIndexing: values["graph-indexing"],
     stageCaptures: new Map(),
     modelCache: resolve(values["model-cache"] ?? join(output, "model-cache")),
   };
@@ -679,6 +682,7 @@ export async function main(args = process.argv.slice(2)) {
     label: pilot.config.report.title,
     model: pilot.model,
     candidate_commit: values["candidate-commit"],
+    ...(options.graphIndexing ? { graph_indexing: true } : {}),
     environment: {
       platform: platform(),
       architecture: arch(),

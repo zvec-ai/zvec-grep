@@ -6,10 +6,14 @@ use crate::{
     EngineError, EngineResult,
     domain::FileId,
     storage::{
-        IndexStore, IndexedSourceFile,
+        IndexStore, IndexedSourceFile, ReadView,
         types::{StorageSearchFilter, StorageSearchHit, StoredFileAttributes, StoredSearchData},
     },
 };
+
+pub(crate) trait SearchSnapshotVisitor {
+    fn visit(&mut self, view: &ReadView<'_>) -> EngineResult<()>;
+}
 
 pub(crate) trait SearchStorage: Send + Sync {
     fn list_file_paths(&self) -> EngineResult<Vec<(FileId, PathBuf)>>;
@@ -20,6 +24,13 @@ pub(crate) trait SearchStorage: Send + Sync {
         Err(EngineError::unsupported(
             "stage index observation unavailable",
         ))
+    }
+    fn visit_snapshot(
+        &self,
+        _require_graph: bool,
+        _visitor: &mut dyn SearchSnapshotVisitor,
+    ) -> EngineResult<bool> {
+        Ok(false)
     }
     fn search_fts(
         &self,
@@ -55,6 +66,20 @@ impl SearchStorage for IndexStore {
 
     fn indexed_sources(&self, paths: &HashSet<PathBuf>) -> EngineResult<Vec<IndexedSourceFile>> {
         self.indexed_sources(paths)
+    }
+
+    fn visit_snapshot(
+        &self,
+        require_graph: bool,
+        visitor: &mut dyn SearchSnapshotVisitor,
+    ) -> EngineResult<bool> {
+        self.read_snapshot(|view| {
+            if require_graph && !view.has_graph() {
+                return Ok(false);
+            }
+            visitor.visit(view)?;
+            Ok(true)
+        })
     }
 
     fn search_fts(
