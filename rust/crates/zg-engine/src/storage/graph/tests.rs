@@ -2027,3 +2027,34 @@ fn pending_call_names_lists_only_bare_pending_calls() {
         vec!["TRACE".to_owned()]
     );
 }
+
+#[test]
+fn indexing_snapshot_rejects_retained_wal_and_preserves_escaped_paths() {
+    let directory = tempfile::tempdir().expect("workspace");
+    let path = directory.path().join("graph #%.sqlite");
+    let mut writer = create(&path);
+    writer
+        .write_file_graph(
+            1,
+            None,
+            &graph(&["owner"], vec![], vec![reference("owner", "target")]),
+            &[],
+            false,
+        )
+        .expect("uncheckpointed graph");
+    assert!(SqliteGraphStorage::open_indexing_snapshot(&path).is_err());
+    writer.close().expect("checkpoint graph");
+    let reader = SqliteGraphStorage::open_indexing_snapshot(&path).expect("clean snapshot");
+    assert!(reader.has_pending_index_work().expect("pending work"));
+    assert_eq!(
+        reader
+            .list_pending_refs(1, 0)
+            .expect("pending references")
+            .refs
+            .len(),
+        1
+    );
+    reader.close().expect("close snapshot");
+    assert!(!directory.path().join("graph #%.sqlite-wal").exists());
+    assert!(!directory.path().join("graph #%.sqlite-shm").exists());
+}

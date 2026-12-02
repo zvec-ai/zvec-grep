@@ -62,6 +62,7 @@ struct StoreState {
     graph: Result<SqliteGraphStorage, crate::ErrorReport>,
     optimize_marker: PathBuf,
     optimize_debt: OptimizeDebt,
+    recovered_wal: bool,
     closed: bool,
 }
 
@@ -207,6 +208,28 @@ impl IndexStore {
     }
 
     pub(crate) fn open(options: WorkspaceIndexStorageOptions) -> EngineResult<Self> {
+        Self::open_with_graph_snapshot(options, false)
+    }
+
+    /// The caller holds the exclusive workspace lock until this snapshot closes.
+    pub(crate) fn open_indexing_snapshot(
+        storage_path: &Path,
+        graph_enabled: bool,
+    ) -> EngineResult<Self> {
+        Self::open_with_graph_snapshot(
+            WorkspaceIndexStorageOptions::ReadOnly {
+                storage_path: storage_path.to_path_buf(),
+                graph_enabled,
+            },
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn open_with_graph_snapshot(
+        options: WorkspaceIndexStorageOptions,
+        graph_snapshot: bool,
+    ) -> EngineResult<Self> {
         let graph_enabled = options.graph_enabled();
         validate_write_options(&options)?;
         initialize()?;
@@ -253,7 +276,11 @@ impl IndexStore {
             } else {
                 OpenMode::ReadWrite
             };
-            let graph = open_graph(&graph_path, mode);
+            let graph = if graph_snapshot {
+                SqliteGraphStorage::open_indexing_snapshot(&graph_path).map_err(graph_error)
+            } else {
+                open_graph(&graph_path, mode)
+            };
             if read_only {
                 // Graph failures do not prevent canonical text/vector reads.
                 graph
@@ -267,11 +294,13 @@ impl IndexStore {
             Err(graph_disabled())
         }
         .map_err(EngineError::into_report);
+        let mut recovered_wal = false;
         let tables = open_tables(&path, &schema, read_only);
         let (files, directories, entities, fragments) = match tables {
             Err(error) if read_only && error.code() == WAL_RECOVERY_REQUIRED => {
                 // open_tables has dropped every partial native reader.
                 (lock, schema) = recover_wal(&path, options, lock)?;
+                recovered_wal = true;
                 open_tables(&path, &schema, true)?
             }
             result => result?,
@@ -289,6 +318,7 @@ impl IndexStore {
                 graph,
                 optimize_marker,
                 optimize_debt,
+                recovered_wal,
                 closed: false,
             }),
             schema: schema.embeddings,
@@ -581,6 +611,28 @@ impl IndexStore {
                 return Ok(0);
             };
             graph.requeue_stale_resolutions().map_err(graph_error)
+        })
+    }
+
+    /// Includes repairs that can remain after an interrupted pass.
+    pub(crate) fn needs_indexing_maintenance(&self) -> EngineResult<bool> {
+        let graph_enabled = self.shared()?.graph_enabled;
+        self.read(|state| {
+            if state.recovered_wal || state.optimize_debt.is_due() {
+                return Ok(true);
+            }
+            // Deferred numeric debt waits for changed files, like finalize_writes.
+            if state.optimize_debt.files == 0 && state.fragments.needs_optimize()? {
+                return Ok(true);
+            }
+            if graph_enabled {
+                return match &state.graph {
+                    // Let the writer validate or repair a graph the probe cannot read.
+                    Ok(graph) => Ok(graph.has_pending_index_work().unwrap_or(true)),
+                    Err(_) => Ok(true),
+                };
+            }
+            Ok(false)
         })
     }
 

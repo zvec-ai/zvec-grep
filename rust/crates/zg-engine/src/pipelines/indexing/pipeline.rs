@@ -236,6 +236,54 @@ pub(crate) async fn index_workspace(
     Ok(result)
 }
 
+/// Plans under the service's exclusive workspace lock without reserving file IDs.
+pub(super) async fn unchanged_index_result(
+    context: &IndexingContext<'_>,
+) -> Result<Option<IndexResult>, EngineError> {
+    throw_if_cancelled(context.signal.as_ref())?;
+    let started = Instant::now();
+    let stored = context.storage.list_files()?;
+    let root = context.workspace.source_root();
+    let mut scope = ChangeScope::from_changes(root, context.changes)?;
+    scope.include_unfinished(root, &stored);
+    if stored.iter().any(|file| {
+        scope.contains(&root.join(file.relative_path())) && !file.index_status().is_indexed()
+    }) {
+        return Ok(None);
+    }
+    let control = task_control(context.signal.clone());
+    let snapshot = context
+        .scanner
+        .discover(
+            &ScanRequest {
+                roots: vec![host_root(context.workspace)?],
+                scope_paths: scope.scan_paths(),
+            },
+            &control,
+        )
+        .await
+        .map_err(map_host_error)?;
+    let (scanned, classification_skips) =
+        classify_files(context.workspace, snapshot.files, &stored, &control).await?;
+    let diff = compute_diff(
+        scope.filter_scanned(root, scanned),
+        &scope.filter_stored(root, &stored),
+    );
+    if !diff.candidates.is_empty() || !diff.deleted.is_empty() {
+        return Ok(None);
+    }
+    throw_if_cancelled(context.signal.as_ref())?;
+    let (skipped, skipped_counts) = collect_skips(&snapshot.diagnostics, classification_skips);
+    Ok(Some(IndexResult {
+        files_scanned: diff.files_scanned,
+        files_unchanged: diff.unchanged,
+        duration_micros: started.elapsed().as_micros().try_into().unwrap_or(u64::MAX),
+        skipped,
+        skipped_counts,
+        ..IndexResult::default()
+    }))
+}
+
 pub(crate) async fn get_workspace_index_status(
     workspace: &Workspace,
     storage: &dyn IndexStorage,
