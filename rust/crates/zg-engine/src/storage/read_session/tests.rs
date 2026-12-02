@@ -20,6 +20,7 @@ use crate::{
 
 use super::*;
 
+mod idle_limit;
 mod wal_recovery;
 
 struct Fixture {
@@ -256,7 +257,10 @@ fn measure_idle_cache_residency() {
             metrics()
         );
     }
+    std::thread::sleep(Duration::from_secs(3));
+    println!("residency settled {:?}", metrics());
     cache.close();
+    std::thread::sleep(Duration::from_secs(3));
     println!("residency closed {:?}", metrics());
 }
 
