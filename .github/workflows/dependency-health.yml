@@ -121,6 +121,9 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: read
+    env:
+      # Hosted jobs exercise CPU inference; do not fetch optional CUDA binaries.
+      ONNXRUNTIME_NODE_INSTALL_CUDA: skip
     strategy:
       fail-fast: false
       matrix:
