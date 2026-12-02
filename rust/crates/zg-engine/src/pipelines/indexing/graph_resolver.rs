@@ -2652,6 +2652,11 @@ fn choose_overload(stored: &StoredPendingRef, found: &[&NameIndexEntry]) -> Opti
 ///
 /// # Errors
 /// Propagates graph storage failures of the include-chain read.
+// The walk's evidence is what each caller already holds: the store, snapshot
+// and caches of one pass, the pending reference, its candidates, the caller's
+// own scope, the scopes to search and whether the hierarchy branched. Folding
+// them into a struct would only relocate the verbosity to every call site.
+#[allow(clippy::too_many_arguments)]
 fn bind_hierarchy_member(
     store: &IndexStore,
     snapshot: &ResolutionSnapshot,
@@ -2782,7 +2787,7 @@ fn resolve_receiver_class(
         // whole chain a fixed number of hops out.
         if superclass { 1 } else { 8 },
     )?;
-    Ok(bind_hierarchy_member(
+    bind_hierarchy_member(
         store,
         snapshot,
         caches,
@@ -2791,7 +2796,7 @@ fn resolve_receiver_class(
         (!superclass).then_some(&root),
         &scopes,
         branched,
-    )?)
+    )
 }
 
 /// Rust impl blocks in different files may share a type through an import,
@@ -2875,7 +2880,7 @@ fn resolve_receiver_typed(
     let mut scopes = vec![root.clone()];
     let branched =
         collect_base_scopes(store, snapshot, &root, &mut scopes, &mut HashSet::new(), 8)?;
-    Ok(bind_hierarchy_member(
+    bind_hierarchy_member(
         store,
         snapshot,
         caches,
@@ -2884,7 +2889,7 @@ fn resolve_receiver_typed(
         Some(&root),
         &scopes,
         branched,
-    )?)
+    )
 }
 
 /// A bare call written inside a class body reaches that class's own member

@@ -941,7 +941,7 @@ fn resolve_member(
         })
         .copied()
         .collect();
-    Ok(bind_hierarchy_member(
+    bind_hierarchy_member(
         store,
         snapshot,
         caches,
@@ -950,7 +950,7 @@ fn resolve_member(
         Some(&root),
         &scopes,
         branched,
-    )?)
+    )
 }
 
 fn named_import(
