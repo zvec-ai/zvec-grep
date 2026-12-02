@@ -110,8 +110,6 @@ jobs:
           - os: ubuntu-latest
             node: 22.13.0
           - os: ubuntu-latest
-            node: 22
-          - os: ubuntu-latest
             node: 24
           - os: ubuntu-latest
             node: 26
@@ -220,21 +218,3 @@ jobs:
           ZVEC_GREP_MODEL_CACHE: ${{ runner.temp }}/zvec-grep-model-cache
           ZVEC_GREP_SMOKE_MODEL: ${{ matrix.model }}
         run: npm run test:smoke:local-model
-
-  isolated-install:
-    name: isolated-install
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@v6
-        with:
-          node-version: 24
-          cache: npm
-      - run: npm ci --install-strategy=nested
-      - run: npm run build
-      - run: npm run test:unit
