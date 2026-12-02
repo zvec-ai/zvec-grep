@@ -43,6 +43,7 @@ fn hit_with_fragment(source: &str, start: usize, end: usize) -> SearchHit {
         .expect("file"),
         evidence: vec![SearchEvidence { fragment }],
         nested_excerpt: None,
+        covered_hits: Vec::new(),
         rank: 1,
         score: 1.0,
         matched_by: MatchedBy::Fts,

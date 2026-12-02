@@ -57,7 +57,13 @@ its own score when it suppresses its enclosing class.
 Sibling methods can still appear together. Once distinct code hits run out,
 subsequent documents can move up, and the result can be shorter than the limit.
 Across query groups, group coverage and global rank determine which of two
-nested group results appears in the merged list.
+nested group results appears in the merged list. If that merge drops a class,
+methods it covered in its group's original shortlist can fill the group's
+remaining slots. For example, if one group keeps `Cache.get` and another
+keeps `Cache` over `Cache.put`, the merged list can return both methods.
+When one slot remains, a method that adds new source takes precedence over
+another match for a method already shown.
+Each group's own results and stage trace still describe its original selection.
 
 Before selection, a file's representative definition can gain up to 0.15 from
 at most two additional definitions. Support must have name or path evidence,

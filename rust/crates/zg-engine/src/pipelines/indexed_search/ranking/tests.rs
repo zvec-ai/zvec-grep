@@ -106,6 +106,7 @@ fn fixture_hit(
         .expect("file"),
         evidence: vec![],
         nested_excerpt: None,
+        covered_hits: Vec::new(),
         rank,
         score,
         matched_by: MatchedBy::Fts,
@@ -135,7 +136,10 @@ fn run(query: &str, hits: Vec<SearchHit>, filter: &QueryFilter, limit: usize) ->
         }],
         filter,
         1.0,
-        limit,
+        GroupSelection {
+            limit,
+            retain_covered_hits: false,
+        },
         None,
     )
 }
@@ -190,6 +194,61 @@ fn a_class_replaces_its_nested_method_and_backfills_the_top_ten() {
     assert_eq!(last.entity.id().as_str(), "other_8");
     let trace = last.trace.as_ref().expect("trace");
     assert_eq!((trace.fusion.rank, last.rank), (11, 10));
+}
+
+#[test]
+fn covered_hits_keep_their_original_shortlist_rank_and_score() {
+    let function = SymbolType::Function;
+    let class = SymbolType::Class;
+    let hits = vec![
+        symbol_at("Cache", 1, class, 0, 100),
+        document("guide", 2, "guide.md", 1.0, 2),
+        hit("peer", 3, "other.py", 0.9, 3, None),
+        scored_symbol_at("put", 4, function, 10, 20, 0.8),
+        scored_symbol_at("remove", 5, function, 30, 40, 0.7),
+        scored_symbol_at("same_range", 6, class, 0, 100, 0.6),
+        scored_symbol_at("below_cutoff", 7, function, 50, 60, 0.1),
+    ];
+    let route = ResolvedSearchRoute {
+        id: "fts".into(),
+        mode: ContextRouteMode::Fts,
+        query: "behavior".into(),
+    };
+    for retain_covered_hits in [false, true] {
+        let out = rank(
+            hits.clone(),
+            std::slice::from_ref(&route),
+            &QueryFilter::default(),
+            1.0,
+            GroupSelection {
+                limit: 6,
+                retain_covered_hits,
+            },
+            None,
+        );
+        let covered = &out[0].covered_hits;
+        if !retain_covered_hits {
+            assert!(covered.is_empty());
+            continue;
+        }
+        assert_eq!(covered.len(), 2);
+        for (child, (name, rank, count, score)) in covered
+            .iter()
+            .zip([("put", 4, 1, 0.8 / 1.5), ("remove", 5, 2, 0.7 / 2.0)])
+        {
+            assert_eq!((child.entity.id().as_str(), child.rank), (name, rank));
+            assert_eq!(child.score, score);
+            let trace = child.trace.as_ref().expect("child trace");
+            let ranking = trace.ranking.as_ref().expect("child ranking");
+            assert_eq!(
+                (ranking.rank, ranking.file_count_at_selection),
+                (rank, count)
+            );
+            assert_eq!(ranking.score, score);
+            assert!(!trace.final_selection.returned_by_limit);
+            assert_eq!(trace.final_selection.cutoff_rank, 6);
+        }
+    }
 }
 
 #[test]
@@ -559,7 +618,17 @@ fn fused_literal_routes_keep_the_requested_methods() {
         symbol_at("~Widget", 2, SymbolType::Function, 10, 20),
         symbol_at("get", 3, SymbolType::Function, 30, 40),
     ];
-    let out = rank(hits, &routes, &QueryFilter::default(), 1.0, 3, None);
+    let out = rank(
+        hits,
+        &routes,
+        &QueryFilter::default(),
+        1.0,
+        GroupSelection {
+            limit: 3,
+            retain_covered_hits: false,
+        },
+        None,
+    );
     let mut names: Vec<_> = out.iter().map(|hit| hit.entity.id().as_str()).collect();
     names.sort_unstable();
     assert_eq!(names, ["get", "~Widget"]);
@@ -1008,7 +1077,10 @@ fn file_support_requires_independent_definitions_and_is_bounded() {
         &routes,
         &QueryFilter::default(),
         1.0,
-        3,
+        GroupSelection {
+            limit: 3,
+            retain_covered_hits: false,
+        },
         policy,
         None,
     );
@@ -1036,7 +1108,10 @@ fn file_support_requires_independent_definitions_and_is_bounded() {
         &routes,
         &QueryFilter::default(),
         1.0,
-        3,
+        GroupSelection {
+            limit: 3,
+            retain_covered_hits: false,
+        },
         policy,
         None,
     );

@@ -44,9 +44,19 @@ const RECALL_MIN_TARGET_CANDIDATES: usize = 50;
 pub(crate) struct SearchPlan {
     pub routes: Vec<SearchRoute>,
     pub limit: Option<usize>,
+    pub retain_covered_hits: bool,
     pub trace: bool,
     pub prefer_symbol: bool,
     pub filter: QueryFilter,
+}
+
+impl SearchPlan {
+    fn group_selection(&self) -> super::ranking::GroupSelection {
+        super::ranking::GroupSelection {
+            limit: self.limit.unwrap_or(DEFAULT_LIMIT),
+            retain_covered_hits: self.retain_covered_hits,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -68,6 +78,8 @@ pub(crate) struct SearchHit {
     pub evidence: Vec<SearchEvidence>,
     /// Source coordinates of a nested result represented by this hit.
     pub nested_excerpt: Option<ContentRange>,
+    /// Shortlisted descendants to reconsider if another group displaces this hit.
+    pub covered_hits: Vec<SearchHit>,
     pub rank: usize,
     pub score: f64,
     pub matched_by: MatchedBy,
@@ -202,7 +214,8 @@ async fn search_with_stage_trace(
     let plan_started = Instant::now();
     let routes = resolve_routes(&plan.routes)?;
     validate_modified_range(&plan)?;
-    let limit = plan.limit.unwrap_or(DEFAULT_LIMIT);
+    let selection = plan.group_selection();
+    let limit = selection.limit;
     let plan_duration = plan_started.elapsed();
 
     let filter_started = Instant::now();
@@ -276,7 +289,7 @@ async fn search_with_stage_trace(
         &routes,
         &plan.filter,
         maximum_rrf,
-        limit,
+        selection,
         observation.as_mut(),
     );
     let ranking_duration = ranking_started.elapsed();
@@ -672,6 +685,7 @@ fn candidate_to_hit(
         file: stored.file,
         evidence: loaded_evidence,
         nested_excerpt: None,
+        covered_hits: Vec::new(),
         rank: candidate.rank,
         score: candidate.score,
         matched_by,
@@ -2590,6 +2604,7 @@ mod tests {
         SearchPlan {
             routes,
             limit: Some(10),
+            retain_covered_hits: false,
             trace: true,
             prefer_symbol: false,
             filter: QueryFilter::default(),

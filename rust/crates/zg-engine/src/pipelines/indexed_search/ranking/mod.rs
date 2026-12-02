@@ -24,6 +24,12 @@ use query::QueryFeatures;
 
 const FILE_DECAY: f64 = 0.50;
 
+#[derive(Clone, Copy)]
+pub(super) struct GroupSelection {
+    pub limit: usize,
+    pub retain_covered_hits: bool,
+}
+
 /// Internal policy values also provide a fixed-pool ablation seam for tests.
 #[derive(Clone, Copy)]
 struct Policy {
@@ -58,6 +64,7 @@ impl Policy {
 
 struct Scored {
     hit: SearchHit,
+    file_count_at_selection: u32,
     base: f64,
     static_score: f64,
     nested_score: Option<f64>,
@@ -75,6 +82,41 @@ impl Scored {
     fn selection_base(&self) -> f64 {
         self.nested_score.unwrap_or(self.static_score)
     }
+
+    fn into_ranked_hit(
+        mut self,
+        rank: usize,
+        single_file: bool,
+        query: &QueryFeatures,
+        policy: Policy,
+    ) -> SearchHit {
+        let factor = 1.0 / diversity_divisor(single_file, self.file_count_at_selection);
+        self.hit.score = self.selection_base() * factor;
+        self.hit.rank = rank;
+        if let Some(trace) = self.hit.trace.as_mut() {
+            trace.ranking = Some(SearchRankingTrace {
+                policy: policy.name.to_owned(),
+                query_features: query.describe(),
+                normalized_base: self.base,
+                symbol_match: self.symbol_match.to_owned(),
+                symbol_bonus: self.symbol_bonus,
+                definition_bonus: self.definition_bonus,
+                path_bonus: self.path_bonus,
+                file_support_bonus: self.support_bonus,
+                file_support_count: self.support_count,
+                path_roles: self.roles.names(),
+                path_overrides: self.overrides.names(),
+                path_factor: self.roles.factor(self.overrides),
+                static_score: self.static_score,
+                nested_score: self.nested_score,
+                file_count_at_selection: self.file_count_at_selection,
+                diversity_factor: factor,
+                score: self.hit.score,
+                rank,
+            });
+        }
+        self.hit
+    }
 }
 
 /// Rank without widening recall, inspecting source files, or loading a model.
@@ -83,7 +125,7 @@ pub(super) fn rank(
     routes: &[ResolvedSearchRoute],
     filter: &QueryFilter,
     maximum_rrf: f64,
-    limit: usize,
+    selection: GroupSelection,
     observation: Option<&mut StageTraceCollector>,
 ) -> Vec<SearchHit> {
     rank_with_policy(
@@ -91,7 +133,7 @@ pub(super) fn rank(
         routes,
         filter,
         maximum_rrf,
-        limit,
+        selection,
         Policy::CURRENT,
         observation,
     )
@@ -102,11 +144,11 @@ fn rank_with_policy(
     routes: &[ResolvedSearchRoute],
     filter: &QueryFilter,
     maximum_rrf: f64,
-    limit: usize,
+    selection: GroupSelection,
     policy: Policy,
     observation: Option<&mut StageTraceCollector>,
 ) -> Vec<SearchHit> {
-    let result_count = limit.min(hits.len());
+    let result_count = selection.limit.min(hits.len());
     let is_code = |hit: &SearchHit| hit.entity.content().kind() == ContentKind::Code;
     // Stage diagnostics also report static ranks below the result cutoff.
     let slot_count = if observation.is_some() {
@@ -134,7 +176,7 @@ fn rank_with_policy(
                 observation.static_rank(&item.hit, rank);
             }
         }
-        ranked_code = select(scored, &query, &code_ranks[..visible], policy);
+        ranked_code = select(scored, &query, &code_ranks[..visible], policy, selection);
     }
     let mut ranked_code = ranked_code.into_iter().peekable();
     let mut documents = hits.into_iter();
@@ -146,7 +188,7 @@ fn rank_with_policy(
             hit.rank = rank;
             if let Some(trace) = &mut hit.trace {
                 trace.final_selection.returned_by_limit = true;
-                trace.final_selection.cutoff_rank = limit;
+                trace.final_selection.cutoff_rank = selection.limit;
             }
             Some(hit)
         })
@@ -191,6 +233,7 @@ fn score_code(
                 * roles.factor(overrides);
             Scored {
                 hit,
+                file_count_at_selection: 0,
                 base,
                 static_score,
                 nested_score: None,
@@ -231,8 +274,10 @@ fn take_best(
         .iter()
         .enumerate()
         .min_by(|(_, a), (_, b)| compare(a, b, score(a), score(b)))?;
-    let best = pool.swap_remove(best);
-    *counts.entry(best.hit.file.id()).or_default() += 1;
+    let mut best = pool.swap_remove(best);
+    let count = counts.entry(best.hit.file.id()).or_default();
+    best.file_count_at_selection = *count;
+    *count += 1;
     Some(best)
 }
 
@@ -253,7 +298,14 @@ fn nested_symbols(left: &Scored, right: &Scored) -> bool {
 }
 
 /// Resolve conflicts only between candidates that made the original cutoff.
-fn retain_representatives(shortlist: &mut Vec<Scored>, query: &QueryFeatures) {
+fn retain_representatives(
+    shortlist: &mut Vec<Scored>,
+    query: &QueryFeatures,
+    code_ranks: &[usize],
+    single_file: bool,
+    policy: Policy,
+    selection: GroupSelection,
+) {
     let mut priority: Vec<_> = shortlist
         .iter()
         .enumerate()
@@ -276,7 +328,7 @@ fn retain_representatives(shortlist: &mut Vec<Scored>, query: &QueryFeatures) {
             .iter()
             .find(|&&(other, _, _)| nested_symbols(&shortlist[index], &shortlist[other]))
         {
-            covered_by[index] = Some((winner, winner_direct));
+            covered_by[index] = Some((winner, winner_direct, winner_width > width));
             // Only an enclosing result can stand in for the stronger hit.
             let score = shortlist[index].static_score;
             if winner_width > width && score > shortlist[winner].selection_base() {
@@ -290,7 +342,7 @@ fn retain_representatives(shortlist: &mut Vec<Scored>, query: &QueryFeatures) {
     // An exact symbol keeps its own preview. Otherwise use the earliest covered
     // hit unless the representative already has a higher-ranked fragment.
     for (index, &winner) in covered_by.iter().enumerate() {
-        let Some((parent, false)) = winner else {
+        let Some((parent, false, _)) = winner else {
             continue;
         };
         let hit = &shortlist[parent].hit;
@@ -306,13 +358,38 @@ fn retain_representatives(shortlist: &mut Vec<Scored>, query: &QueryFeatures) {
             shortlist[parent].hit.nested_excerpt = Some(excerpt.unwrap_or(source));
         }
     }
-    let mut covered_by = covered_by.into_iter();
-    shortlist.retain(|_| {
-        covered_by
-            .next()
-            .expect("one coverage entry per hit")
-            .is_none()
-    });
+    if selection.retain_covered_hits && covered_by.iter().flatten().any(|&(_, _, inside)| inside) {
+        // A child may precede or follow its representative in the original shortlist.
+        let mut entries: Vec<_> = shortlist.drain(..).map(Some).collect();
+        for (index, covered) in covered_by.into_iter().enumerate() {
+            if let Some((winner, _, inside)) = covered {
+                let entry = entries[index].take().expect("covered candidate");
+                if inside {
+                    let mut child =
+                        entry.into_ranked_hit(code_ranks[index], single_file, query, policy);
+                    if let Some(trace) = child.trace.as_mut() {
+                        trace.final_selection.returned_by_limit = false;
+                        trace.final_selection.cutoff_rank = selection.limit;
+                    }
+                    entries[winner]
+                        .as_mut()
+                        .expect("enclosing representative")
+                        .hit
+                        .covered_hits
+                        .push(child);
+                }
+            }
+        }
+        shortlist.extend(entries.into_iter().flatten());
+    } else {
+        let mut covered_by = covered_by.into_iter();
+        shortlist.retain(|_| {
+            covered_by
+                .next()
+                .expect("one coverage entry per hit")
+                .is_none()
+        });
+    }
 }
 
 fn select(
@@ -320,6 +397,7 @@ fn select(
     query: &QueryFeatures,
     code_ranks: &[usize],
     policy: Policy,
+    selection: GroupSelection,
 ) -> Vec<SearchHit> {
     let single_file = scored
         .iter()
@@ -330,7 +408,14 @@ fn select(
         .map_while(|_| take_best(&mut scored, &mut selected_per_file, single_file))
         .collect();
     let original_len = selected.len();
-    retain_representatives(&mut selected, query);
+    retain_representatives(
+        &mut selected,
+        query,
+        code_ranks,
+        single_file,
+        policy,
+        selection,
+    );
     if selected.len() < original_len {
         selected_per_file.clear();
         for item in &selected {
@@ -354,39 +439,11 @@ fn select(
                 .collect();
     }
 
-    selected_per_file.clear();
-    let mut output = Vec::with_capacity(selected.len());
-    for (mut item, &rank) in selected.into_iter().zip(code_ranks) {
-        let count = selected_per_file.entry(item.hit.file.id()).or_default();
-        let factor = 1.0 / diversity_divisor(single_file, *count);
-        item.hit.score = item.selection_base() * factor;
-        item.hit.rank = rank;
-        if let Some(trace) = item.hit.trace.as_mut() {
-            trace.ranking = Some(SearchRankingTrace {
-                policy: policy.name.to_owned(),
-                query_features: query.describe(),
-                normalized_base: item.base,
-                symbol_match: item.symbol_match.to_owned(),
-                symbol_bonus: item.symbol_bonus,
-                definition_bonus: item.definition_bonus,
-                path_bonus: item.path_bonus,
-                file_support_bonus: item.support_bonus,
-                file_support_count: item.support_count,
-                path_roles: item.roles.names(),
-                path_overrides: item.overrides.names(),
-                path_factor: item.roles.factor(item.overrides),
-                static_score: item.static_score,
-                nested_score: item.nested_score,
-                file_count_at_selection: *count,
-                diversity_factor: factor,
-                score: item.hit.score,
-                rank: item.hit.rank,
-            });
-        }
-        *count = count.saturating_add(1);
-        output.push(item.hit);
-    }
-    output
+    selected
+        .into_iter()
+        .zip(code_ranks)
+        .map(|(item, &rank)| item.into_ranked_hit(rank, single_file, query, policy))
+        .collect()
 }
 
 #[cfg(test)]
