@@ -318,16 +318,21 @@ jobs:
           subprocess.run([sys.executable, "scripts/cuda/runtime.py", "--cargo-messages", "target/cargo-cli.json",
                           "--cargo-cli-archive", "target/cargo-cli.tgz"], check=True)
       - name: Compile workspace tests once
-        if: ${{ !matrix.cuda || runner.os != 'Linux' }}
+        if: ${{ !matrix.cuda }}
+        shell: bash
+        run: |
+          mkdir -p target
+          cargo nextest list --locked --workspace --all-targets --list-type binaries-only \
+            --message-format json > target/nextest-binaries.json
+      - name: Compile Windows CUDA workspace tests and record plugin locations
+        if: matrix.cuda && runner.os == 'Windows'
         shell: python
         run: |
-          import os, pathlib, subprocess
+          import pathlib, subprocess
           pathlib.Path("target").mkdir(exist_ok=True)
-          # Keep targets/features/profile identical to nextest; this JSON also
-          # identifies the active model tests and plugins for no-build GPU checks.
-          command = ["cargo", "test", "--locked", "--workspace", "--all-targets", "--no-run", "--message-format=json"]
-          if os.environ["CUDA_VERIFY"] == "true":
-              command += ["--features", "zg/cuda"]
+          # Keep Cargo's build-script records for staging the no-build GPU checks.
+          command = ["cargo", "test", "--locked", "--workspace", "--all-targets",
+                     "--features", "zg/cuda", "--no-run", "--message-format=json"]
           # Direct file output also avoids PowerShell 5's UTF-16 redirection.
           with pathlib.Path("target/ci-tests.json").open("w", encoding="utf-8") as output:
               subprocess.run(command, stdout=output, check=True)
@@ -372,14 +377,11 @@ jobs:
               with open(os.environ["GITHUB_PATH"], "a", encoding="utf-8") as search_path:
                   search_path.write("\n".join(directories) + "\n")
       - name: Run workspace tests
-        if: ${{ !matrix.cuda || runner.os != 'Linux' }}
-        shell: python
-        run: |
-          import os, subprocess
-          command = ["cargo", "nextest", "run", "--locked", "--workspace", "--all-targets", "--no-fail-fast"]
-          if os.environ["CUDA_VERIFY"] == "true":
-              command += ["--features", "zg/cuda"]
-          subprocess.run(command, check=True)
+        if: ${{ !matrix.cuda }}
+        run: cargo nextest run --binaries-metadata target/nextest-binaries.json --no-fail-fast
+      - name: Run Windows CUDA workspace tests
+        if: matrix.cuda && runner.os == 'Windows'
+        run: cargo nextest run --locked --workspace --all-targets --features zg/cuda --no-fail-fast
       - name: Smoke test the compiled CLI
         if: ${{ !matrix.cuda || runner.os != 'Linux' }}
         shell: python
@@ -426,19 +428,15 @@ jobs:
         shell: python
         run: |
           import json, os, pathlib
-          records = [json.loads(line) for line in pathlib.Path("target/ci-tests.json").read_text(encoding="utf-8").splitlines()]
           if os.environ["CUDA_VERIFY"] == "true":
               # Run the exact transferable test payload, not the original OUT_DIR.
-              binaries = ([str(pathlib.Path("target/cuda-tests/bin/zg_engine.exe").resolve())]
-                          if os.name == "nt" else ["/work/rust/target/cuda-tests/bin/zg_engine"])
+              binary = (str(pathlib.Path("target/cuda-tests/bin/zg_engine.exe").resolve())
+                        if os.name == "nt" else "/work/rust/target/cuda-tests/bin/zg_engine")
           else:
-              binaries = [record["executable"] for record in records
-                          if record.get("reason") == "compiler-artifact"
-                          and record["target"]["name"] == "zg_engine"
-                          and record["profile"]["test"] and record.get("executable")]
-          assert len(binaries) == 1, f"Expected one zg-engine test executable: {binaries}"
+              metadata = json.loads(pathlib.Path("target/nextest-binaries.json").read_text(encoding="utf-8"))
+              binary = metadata["rust-binaries"]["zg-engine"]["binary-path"]
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
-              output.write(f"path={binaries[0]}\n")
+              output.write(f"path={binary}\n")
       - name: Verify every local model from its configured live sources independently
         if: ${{ !matrix.cuda && matrix.platform == 'linux' }}
         shell: python
@@ -447,7 +445,7 @@ jobs:
         run: |
           import json, os, pathlib, re, subprocess
           # Each suite downloads every model configured for its selected source
-          # into its own fresh temporary cache, retaining the full local catalog.
+          # into its own fresh temporary cache, so the two suites can run concurrently.
           # Reuse the CPU test executable; no inference or extra build is needed.
           logs = pathlib.Path("model-logs")
           logs.mkdir(exist_ok=True)
@@ -456,7 +454,7 @@ jobs:
               with log_path.open("w", encoding="utf-8") as log:
                   subprocess.run([os.environ["MODEL_TEST_BINARY"],
                       "models::artifacts::downloader::tests::live_sources::",
-                      "--ignored", "--nocapture", "--test-threads=1"],
+                      "--ignored", "--nocapture", "--test-threads=2"],
                       stdout=log, stderr=subprocess.STDOUT, timeout=3600, check=True)
               output = log_path.read_text(encoding="utf-8", errors="replace")
               if not re.search(r"test result: ok\. 2 passed; 0 failed; 0 ignored;", output):
