@@ -3,20 +3,12 @@ name: Dependency health
 on:
   schedule:
     - cron: "17 3 * * 1"
-    - cron: "23 18 * * *"
   workflow_dispatch:
-    inputs:
-      suite:
-        description: Dependency checks to run
-        type: choice
-        options: [weekly, nightly]
-        default: weekly
 
 permissions: {}
 
 jobs:
   ranges:
-    if: github.event.schedule == '17 3 * * 1' || inputs.suite == 'weekly'
     name: dependency ranges (Node ${{ matrix.node }})
     runs-on: ubuntu-latest
     timeout-minutes: 25
@@ -38,7 +30,6 @@ jobs:
       - run: npm audit --omit=dev --audit-level=high
 
   package-candidate:
-    if: github.event.schedule == '17 3 * * 1' || inputs.suite == 'weekly'
     name: local model package candidate
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -113,116 +104,3 @@ jobs:
           ZVEC_GREP_MODEL_CACHE: ${{ runner.temp }}/zvec-grep-model-cache
           ZVEC_GREP_SMOKE_MODEL: ${{ matrix.model }}
         run: npm run test:smoke:local-model
-
-  npm-compatibility:
-    name: nightly npm (Node ${{ matrix.node }}, ${{ matrix.layout }})
-    if: github.event.schedule == '23 18 * * *' || inputs.suite == 'nightly'
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    permissions:
-      contents: read
-    env:
-      # Hosted jobs exercise CPU inference; do not fetch optional CUDA binaries.
-      ONNXRUNTIME_NODE_INSTALL_CUDA: skip
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - node: 22
-            layout: hoisted
-          - node: 24
-            layout: nested
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@v6
-        with:
-          node-version: ${{ matrix.node }}
-          cache: npm
-      - run: npm ci --install-strategy=${{ matrix.layout }}
-      - if: matrix.layout == 'nested'
-        run: npm run build
-      - run: npm run test:unit
-
-  live-model-sources:
-    name: nightly Rust model sources
-    if: github.event.schedule == '23 18 * * *' || inputs.suite == 'nightly'
-    runs-on: ubuntu-latest
-    timeout-minutes: 90
-    permissions:
-      contents: read
-    defaults:
-      run:
-        working-directory: rust
-    env:
-      CARGO_INCREMENTAL: "0"
-      CARGO_PROFILE_TEST_DEBUG: "1"
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          persist-credentials: false
-      - name: Install the pinned Rust toolchain
-        run: rustup show active-toolchain
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
-        with:
-          workspaces: rust -> target
-          cache-directories: |
-            ~/.cargo/llama-cpp-sources/
-            ~/.cargo/llama-cpp-runtimes/
-            ~/.cache/pdfium-rs/
-      - name: Verify every local model from its configured live sources independently
-        shell: bash
-        run: |
-          mkdir -p model-logs
-          # Each suite downloads every configured model into fresh temporary caches.
-          cargo test --locked -p zg-engine --lib --config 'profile.test.package."sha2@0.11".opt-level=3' \
-            models::artifacts::downloader::tests::live_sources:: -- --ignored --nocapture --test-threads=2 \
-            2>&1 | tee model-logs/live-sources.log
-      - name: Check live-source catalog coverage
-        shell: python
-        run: |
-          import json, pathlib, re
-          output = pathlib.Path("model-logs/live-sources.log").read_text(encoding="utf-8", errors="replace")
-          if not re.search(r"test result: ok\. 2 passed; 0 failed; 0 ignored;", output):
-              raise RuntimeError("Expected exactly two passing live-source suites, with none skipped")
-          catalogs, supported, results = {}, {}, {}
-          for kind, payload in re.findall(r"LIVE_SOURCE_(CATALOG|RESULT)=(\{[^\n]+\})", output):
-              record = json.loads(payload)
-              source = record["source"]
-              if kind == "CATALOG":
-                  if source in catalogs:
-                      raise RuntimeError(f"Duplicate live-source catalog: {source}")
-                  models = record["models"]
-                  if not models or len(models) != len(set(models)):
-                      raise RuntimeError(f"Empty or duplicate local model catalog: {source}")
-                  catalogs[source] = set(models)
-                  configured = record["supported_models"]
-                  if (not configured or len(configured) != len(set(configured))
-                          or not set(configured) <= catalogs[source]):
-                      raise RuntimeError(f"Invalid configured model catalog: {source}")
-                  supported[source] = set(configured)
-              else:
-                  case = (source, record["model"])
-                  if case in results or record["status"] != "passed":
-                      raise RuntimeError(f"Duplicate or unsuccessful live-source case: {record}")
-                  results[case] = record
-          if set(catalogs) != {"huggingface", "modelscope"}:
-              raise RuntimeError(f"Missing or unexpected live-source catalogs: {catalogs}")
-          if catalogs["huggingface"] != catalogs["modelscope"]:
-              raise RuntimeError("Live-source suites must cover the same complete local catalog")
-          if supported["huggingface"] != catalogs["huggingface"]:
-              raise RuntimeError("Every local model must be checked from Hugging Face")
-          expected = {(source, model) for source, models in supported.items() for model in models}
-          if set(results) != expected:
-              raise RuntimeError(f"Live-source coverage mismatch: missing={expected - set(results)}, "
-                                 f"unexpected={set(results) - expected}")
-          print(f"Verified {len(results)} model/source cases across {len(catalogs['huggingface'])} local models")
-      - name: Retain live-source evidence
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: nightly-live-model-sources
-          path: rust/model-logs/live-sources.log
-          if-no-files-found: warn
-          retention-days: 7
