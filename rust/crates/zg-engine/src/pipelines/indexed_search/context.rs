@@ -1,7 +1,10 @@
 use super::storage::SearchStorage;
 use crate::pipelines::freshness::file_freshness_status;
 
-use std::{collections::BTreeSet, path::Path};
+use std::{
+    collections::{BTreeSet, HashMap},
+    path::Path,
+};
 
 use crate::{
     EngineError,
@@ -10,14 +13,14 @@ use crate::{
         options::{ContextRoute, ContextRouteMode, QueryImage},
         result::{
             ContentRange, ContextContentRole, ContextCoverage, ContextDiagnostics,
-            ContextGroupResult, ContextItem, ContextItemKind, ContextQueryGroupMatch,
-            ContextQueryGroupRole, ContextSelectionReason, ContextSource, ContextWorkspaceIndex,
-            EmptyReason, IndexDiagnostics, IndexQueryGroupDiagnostics, IndexResultGroup,
-            IndexRouteDiagnostics, MatchedBy,
+            ContextGroupResult, ContextItem, ContextItemKind, ContextItemStatus,
+            ContextQueryGroupMatch, ContextQueryGroupRole, ContextSelectionReason, ContextSource,
+            ContextWorkspaceIndex, EmptyReason, IndexDiagnostics, IndexQueryGroupDiagnostics,
+            IndexResultGroup, IndexRouteDiagnostics, MatchedBy,
         },
     },
     domain::{
-        CollectionKind, Content, ContentIndex, ContentKind, EntityMetadata, ImageContent,
+        CollectionKind, Content, ContentIndex, ContentKind, EntityMetadata, FileId, ImageContent,
         IndexDescriptor, Range, Workspace,
     },
 };
@@ -346,6 +349,7 @@ fn search_group_items(
     searches: &[SearchPlanResult],
     groups: &[NormalizedContextGroup],
     root: &Path,
+    freshness: &mut HashMap<(FileId, ContentKind), ContextItemStatus>,
 ) -> Result<Vec<Vec<ContextItem>>, EngineError> {
     searches
         .iter()
@@ -354,7 +358,7 @@ fn search_group_items(
             search
                 .hits
                 .iter()
-                .map(|hit| context_item_from_hit(hit, root, group))
+                .map(|hit| context_item_from_hit(hit, root, group, freshness))
                 .collect()
         })
         .collect()
@@ -374,14 +378,17 @@ fn build_context_result(
     let mut routes = Vec::new();
     let mut stage_traces = Vec::new();
     let mut result_groups = Vec::with_capacity(bundles.len());
+    let mut freshness = HashMap::new();
     for (mut pool, searches) in bundles {
-        let group_items = search_group_items(&searches, groups, workspace.source_root())?;
+        let group_items =
+            search_group_items(&searches, groups, workspace.source_root(), &mut freshness)?;
         let merged = merge_group_items(
             &group_items,
             &searches,
             groups,
             workspace.source_root(),
             group_limit,
+            &mut freshness,
         )?;
         pool.item_start = items.len();
         pool.item_count = merged.len();
@@ -481,6 +488,7 @@ fn context_item_from_hit(
     hit: &SearchHit,
     workspace_root: &Path,
     group: &NormalizedContextGroup,
+    freshness: &mut HashMap<(FileId, ContentKind), ContextItemStatus>,
 ) -> Result<ContextItem, EngineError> {
     let target = context_item_target(hit)?;
     Ok(ContextItem {
@@ -501,7 +509,11 @@ fn context_item_from_hit(
         content_windows: Vec::new(),
         pdf_boxes: crate::api::context::result::PdfBox::from_entity(&hit.entity),
         content_role: Some(target.content_role),
-        status: file_freshness_status(workspace_root, &hit.file, hit.entity.content().kind()),
+        status: *freshness
+            .entry((hit.file.id(), hit.entity.content().kind()))
+            .or_insert_with(|| {
+                file_freshness_status(workspace_root, &hit.file, hit.entity.content().kind())
+            }),
         score: Some(hit.score),
         matched_by: hit.matched_by,
         metadata: hit.entity.metadata().cloned(),
@@ -528,6 +540,7 @@ fn merge_group_items(
     groups: &[NormalizedContextGroup],
     workspace_root: &Path,
     group_limit: usize,
+    freshness: &mut HashMap<(FileId, ContentKind), ContextItemStatus>,
 ) -> Result<Vec<ContextItem>, EngineError> {
     let coverage_groups = groups
         .iter()
@@ -585,7 +598,12 @@ fn merge_group_items(
             {
                 continue;
             }
-            recovered.push(context_item_from_hit(hit, workspace_root, group)?);
+            recovered.push(context_item_from_hit(
+                hit,
+                workspace_root,
+                group,
+                freshness,
+            )?);
             selected_ids.insert(id);
             available -= 1;
         }
@@ -828,6 +846,9 @@ fn content_to_text(content: &Content<crate::domain::ImageSummary>) -> String {
 mod fragment_tests;
 
 #[cfg(test)]
+mod freshness_tests;
+
+#[cfg(test)]
 mod tests {
     use std::path::PathBuf;
 
@@ -1011,14 +1032,15 @@ mod tests {
             ..ContextOptions::default()
         })
         .expect("request");
-        let item =
-            super::context_item_from_hit(&hit, std::path::Path::new("."), &request.groups[0])
-                .expect("context item");
+        let item = super::context_item_from_hit(
+            &hit,
+            std::path::Path::new("."),
+            &request.groups[0],
+            &mut std::collections::HashMap::new(),
+        )
+        .expect("context item");
         assert_eq!(item.range, source_range.clone().into());
-        assert_eq!(
-            item.excerpt_range,
-            Some(fragment_source_range.clone().into())
-        );
+        assert_eq!(item.excerpt_range, Some(fragment_source_range.into()));
         assert_eq!(item.content_range, source_range.clone().into());
         assert_eq!(item.content, source);
         hit.evidence.reverse();
