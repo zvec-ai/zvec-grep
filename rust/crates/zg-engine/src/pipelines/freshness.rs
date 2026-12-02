@@ -18,7 +18,7 @@ pub(super) fn file_freshness_status(workspace_root: &Path, file: &FileRecord) ->
             };
         }
     };
-    if !metadata.is_file() {
+    if !metadata.is_file() || metadata.len() != file.snapshot().size_bytes {
         return ContextItemStatus::PossiblyStale;
     }
     let modified = metadata
@@ -26,29 +26,82 @@ pub(super) fn file_freshness_status(workspace_root: &Path, file: &FileRecord) ->
         .ok()
         .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
         .and_then(|duration| duration.as_millis().try_into().ok());
-    if metadata.len() == file.snapshot().size_bytes
-        && modified.is_some()
-        && modified == file.snapshot().modified_epoch_ms
-    {
+    if modified.is_some() && modified == file.snapshot().modified_epoch_ms {
         return ContextItemStatus::Fresh;
     }
     if let Some(expected) = &file.snapshot().content_hash
         && let Ok(bytes) = fs::read(&absolute_path)
     {
+        #[cfg(test)]
+        tests::SOURCE_READS.with(|reads| {
+            let (count, total) = reads.get();
+            reads.set((count + 1, total + bytes.len()));
+        });
         return if sha256_hex(&bytes) == *expected {
             ContextItemStatus::Fresh
         } else {
             ContextItemStatus::PossiblyStale
         };
     }
-    let metadata_changed = metadata.len() != file.snapshot().size_bytes
-        || modified
-            .zip(file.snapshot().modified_epoch_ms)
-            .is_some_and(|(current, indexed)| current != indexed);
+    let metadata_changed = modified
+        .zip(file.snapshot().modified_epoch_ms)
+        .is_some_and(|(current, indexed)| current != indexed);
     if metadata_changed {
         ContextItemStatus::PossiblyStale
     } else {
         // Missing index, timestamp or hash information is not proof of an update.
         ContextItemStatus::Fresh
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::*;
+    use crate::domain::{FileId, FileIndexStatus, FileSnapshot, SourcePath};
+
+    thread_local! {
+        pub(super) static SOURCE_READS: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+    }
+
+    fn fixture() -> (tempfile::TempDir, FileRecord) {
+        let directory = tempfile::tempdir().expect("workspace");
+        let bytes = vec![b'a'; 4 * 1024 * 1024];
+        fs::write(directory.path().join("source.txt"), &bytes).expect("source");
+        let file = FileRecord::new(
+            FileId::new(1),
+            SourcePath::new("source.txt").expect("source path"),
+            FileSnapshot {
+                size_bytes: bytes.len() as u64,
+                modified_epoch_ms: Some(1),
+                content_hash: Some(sha256_hex(&bytes)),
+            },
+            FileIndexStatus::Indexed {
+                indexed_epoch_ms: 1,
+                entity_count: 20,
+            },
+        )
+        .expect("file");
+        (directory, file)
+    }
+
+    #[test]
+    fn size_change_is_stale_without_source_reads() {
+        use std::io::Write;
+
+        let (directory, file) = fixture();
+        fs::OpenOptions::new()
+            .append(true)
+            .open(directory.path().join("source.txt"))
+            .expect("source")
+            .write_all(b"b")
+            .expect("append");
+        SOURCE_READS.set((0, 0));
+        assert_eq!(
+            file_freshness_status(directory.path(), &file),
+            ContextItemStatus::PossiblyStale
+        );
+        assert_eq!(SOURCE_READS.get(), (0, 0));
     }
 }
