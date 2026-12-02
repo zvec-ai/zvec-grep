@@ -204,7 +204,7 @@ impl SymbolIndex {
             // Unnamed entities cannot be referenced by name, so they stay out
             // of both views, matching the file graph's name index. Entities
             // without code metadata keep their ownership entry above.
-            let Some(metadata) = metadata else {
+            let Some(metadata) = metadata.filter(|m| !m.is_python_module_value()) else {
                 continue;
             };
             let Some(name) = metadata.symbol_name else {

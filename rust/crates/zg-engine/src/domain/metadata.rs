@@ -127,6 +127,13 @@ pub struct MemberAlias {
 impl CodeMetadata {
     pub(crate) const SYMBOL_NAME: IndexField = IndexField::String("symbol_name");
     pub(crate) const SYMBOL_TYPE: IndexField = IndexField::String("symbol_type");
+
+    /// Python module values are added for retrieval after the graph walk.
+    pub(crate) fn is_python_module_value(&self) -> bool {
+        self.language == Some(Language::Python)
+            && self.symbol_type == Some(SymbolType::Value)
+            && self.scope.is_none()
+    }
 }
 
 impl IndexedMetadata for CodeMetadata {
