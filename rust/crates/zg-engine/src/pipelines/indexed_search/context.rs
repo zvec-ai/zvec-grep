@@ -1,7 +1,7 @@
 use super::storage::SearchStorage;
 use crate::pipelines::freshness::file_freshness_status;
 
-use std::{collections::HashSet, path::Path};
+use std::path::Path;
 
 use crate::{
     EngineError,
@@ -16,7 +16,7 @@ use crate::{
             MatchedBy,
         },
     },
-    domain::{Content, Range, Workspace},
+    domain::{Content, EntityMetadata, Range, Workspace},
 };
 
 use super::pipeline::{
@@ -166,6 +166,7 @@ pub(crate) async fn context_from_index(
                     limit: Some(limit),
                     trace: options.trace,
                     prefer_symbol: options.prefer_symbol,
+                    retain_covered_hits: groups.len() > 1,
                     filter: options.filter.clone(),
                 },
                 storage,
@@ -175,7 +176,7 @@ pub(crate) async fn context_from_index(
         );
     }
 
-    build_context_result(root, workspace, request, &groups, searches)
+    build_context_result(root, workspace, request, &groups, searches, limit)
 }
 
 fn build_context_result(
@@ -184,21 +185,26 @@ fn build_context_result(
     request: &NormalizedContextRequest,
     groups: &[NormalizedContextGroup],
     mut searches: Vec<SearchPlanResult>,
+    group_limit: usize,
 ) -> Result<ContextResult, EngineError> {
     let group_items = searches
         .iter()
         .zip(groups)
-        .map(|(search, group)| search_plan_to_context_items(search, workspace.source_root(), group))
+        .map(|(search, group)| {
+            search
+                .hits
+                .iter()
+                .map(|hit| context_item_from_hit(hit, workspace.source_root(), group))
+                .collect::<Result<Vec<_>, _>>()
+        })
         .collect::<Result<Vec<_>, _>>()?;
-    let coverage_groups = groups
-        .iter()
-        .filter(|group| group.role == ContextQueryGroupRole::Primary)
-        .map(|group| group.id.clone())
-        .collect::<Vec<_>>();
-    let items = select_and_rank_context_items(
-        group_items.iter().flatten().cloned().collect(),
-        &coverage_groups,
-    );
+    let items = merge_group_items(
+        &group_items,
+        &searches,
+        groups,
+        workspace.source_root(),
+        group_limit,
+    )?;
     let timings = searches
         .iter()
         .flat_map(|search| search.timings.iter().cloned())
@@ -279,53 +285,124 @@ fn context_group_limit(limit: Option<usize>, group_count: usize) -> usize {
     })
 }
 
-fn search_plan_to_context_items(
-    result: &SearchPlanResult,
+fn context_item_from_hit(
+    hit: &SearchHit,
     workspace_root: &Path,
     group: &NormalizedContextGroup,
+) -> Result<ContextItem, EngineError> {
+    let target = context_item_target(hit)?;
+    Ok(ContextItem {
+        kind: ContextItemKind::IndexedEntity,
+        rank: hit.rank,
+        absolute_path: workspace_root.join(hit.file.relative_path()),
+        relative_path: hit.file.relative_path().to_path_buf(),
+        range: ContentRange::from_entity(&hit.entity),
+        excerpt_range: target.excerpt_range,
+        content_range: target.content_range,
+        match_ranges: Vec::new(),
+        content: target.content,
+        outline: crate::extraction::code_outline(
+            hit.file.relative_path().as_ref(),
+            hit.entity.content(),
+            hit.entity.metadata(),
+        ),
+        content_windows: Vec::new(),
+        pdf_boxes: crate::api::context::result::PdfBox::from_entity(&hit.entity),
+        content_role: Some(target.content_role),
+        status: file_freshness_status(workspace_root, &hit.file),
+        score: Some(hit.score),
+        matched_by: hit.matched_by,
+        metadata: hit.entity.metadata().cloned(),
+        entity_id: Some(hit.entity.id().as_str().to_owned()),
+        container: None,
+        trace: hit.trace.clone(),
+        query_groups: vec![ContextQueryGroupMatch {
+            id: group.id.clone(),
+            query: group.query.clone(),
+            role: group.role,
+            rank: hit.rank,
+            matched_by: hit.matched_by,
+        }],
+        selection_reason: None,
+        coverage_group: None,
+    })
+}
+
+/// A group can omit a shortlisted method because its class contains it. If
+/// another group displaces that class, reconsider the group's original methods.
+fn merge_group_items(
+    group_items: &[Vec<ContextItem>],
+    searches: &[SearchPlanResult],
+    groups: &[NormalizedContextGroup],
+    workspace_root: &Path,
+    group_limit: usize,
 ) -> Result<Vec<ContextItem>, EngineError> {
-    result
-        .hits
+    let coverage_groups = groups
         .iter()
-        .map(|hit| {
-            let target = context_item_target(hit)?;
-            Ok(ContextItem {
-                kind: ContextItemKind::IndexedEntity,
-                rank: hit.rank,
-                absolute_path: workspace_root.join(hit.file.relative_path()),
-                relative_path: hit.file.relative_path().to_path_buf(),
-                range: ContentRange::from_entity(&hit.entity),
-                excerpt_range: target.excerpt_range,
-                content_range: target.content_range,
-                match_ranges: Vec::new(),
-                content: target.content,
-                outline: crate::extraction::code_outline(
-                    hit.file.relative_path().as_ref(),
-                    hit.entity.content(),
-                    hit.entity.metadata(),
-                ),
-                content_windows: Vec::new(),
-                pdf_boxes: crate::api::context::result::PdfBox::from_entity(&hit.entity),
-                content_role: Some(target.content_role),
-                status: file_freshness_status(workspace_root, &hit.file),
-                score: Some(hit.score),
-                matched_by: hit.matched_by,
-                metadata: hit.entity.metadata().cloned(),
-                entity_id: Some(hit.entity.id().as_str().to_owned()),
-                container: None,
-                trace: hit.trace.clone(),
-                query_groups: vec![ContextQueryGroupMatch {
-                    id: group.id.clone(),
-                    query: group.query.clone(),
-                    role: group.role,
-                    rank: hit.rank,
-                    matched_by: hit.matched_by,
-                }],
-                selection_reason: None,
-                coverage_group: None,
+        .filter(|group| group.role == ContextQueryGroupRole::Primary)
+        .map(|group| group.id.clone())
+        .collect::<Vec<_>>();
+    let mut selected = select_and_rank_context_items(
+        group_items.iter().flatten().cloned().collect(),
+        &coverage_groups,
+    );
+    if groups.len() <= 1
+        || !searches
+            .iter()
+            .flat_map(|search| &search.hits)
+            .any(|hit| !hit.covered_hits.is_empty())
+    {
+        return Ok(selected);
+    }
+    let mut selected_ids: std::collections::HashSet<_> = selected
+        .iter()
+        .filter_map(|item| item.entity_id.as_deref())
+        .collect();
+    let mut recovered = Vec::new();
+    for (search, group) in searches.iter().zip(groups) {
+        let mut candidates: Vec<_> = search
+            .hits
+            .iter()
+            .filter(|hit| {
+                !hit.covered_hits.is_empty() && !selected_ids.contains(hit.entity.id().as_str())
             })
-        })
-        .collect()
+            .flat_map(|hit| &hit.covered_hits)
+            .collect();
+        if candidates.is_empty() {
+            continue;
+        }
+        // Fill a vacancy with new source before adding another group's evidence
+        // to an entity already in the merged list.
+        candidates.sort_by_key(|hit| (selected_ids.contains(hit.entity.id().as_str()), hit.rank));
+        let kept = search
+            .hits
+            .iter()
+            .filter(|hit| selected_ids.contains(hit.entity.id().as_str()))
+            .count();
+        let mut available = group_limit.saturating_sub(kept);
+        for hit in candidates {
+            if available == 0 {
+                break;
+            }
+            let path = workspace_root.join(hit.file.relative_path());
+            let range = ContentRange::from_entity(&hit.entity);
+            let id = hit.entity.id().as_str();
+            if !selected_ids.contains(id)
+                && (nested_code_range(&path, &range, &selected)
+                    || nested_code_range(&path, &range, &recovered))
+            {
+                continue;
+            }
+            recovered.push(context_item_from_hit(hit, workspace_root, group)?);
+            selected_ids.insert(id);
+            available -= 1;
+        }
+    }
+    if recovered.is_empty() {
+        return Ok(selected);
+    }
+    selected.extend(recovered);
+    Ok(select_and_rank_context_items(selected, &coverage_groups))
 }
 
 fn select_and_rank_context_items(
@@ -345,49 +422,52 @@ fn select_and_rank_context_items(
             deduped.push(item);
         }
     }
-    let mut globally_ranked = deduped.clone();
-    globally_ranked.sort_by(compare_global_rank);
-    let mut selected = HashSet::<String>::new();
+    deduped.sort_by(compare_global_rank);
     let mut prioritized = Vec::new();
 
     for group_id in coverage_group_ids {
         if prioritized.len() >= DEFAULT_CONTEXT_PRIORITY_LIMIT {
             break;
         }
-        let mut candidates = deduped
+        let best = deduped
             .iter()
-            .filter(|item| !selected.contains(&context_item_dedupe_key(item)))
-            .filter(|item| query_group_match(item, group_id).is_some())
-            .cloned()
-            .collect::<Vec<_>>();
-        candidates.sort_by(|left, right| compare_group_rank(left, right, group_id));
-        if let Some(mut candidate) = candidates.into_iter().next() {
-            selected.insert(context_item_dedupe_key(&candidate));
+            .enumerate()
+            .filter(|(_, item)| query_group_match(item, group_id).is_some())
+            .filter(|(_, item)| !nested_in_selection(item, &prioritized))
+            .min_by(|(_, left), (_, right)| compare_group_rank(left, right, group_id));
+        if let Some((index, _)) = best {
+            let mut candidate = deduped.remove(index);
             candidate.selection_reason = Some(ContextSelectionReason::Coverage);
             candidate.coverage_group = Some(group_id.clone());
             prioritized.push(candidate);
         }
     }
-    for mut candidate in globally_ranked.iter().cloned() {
-        if prioritized.len() >= DEFAULT_CONTEXT_PRIORITY_LIMIT {
-            break;
+    for mut candidate in deduped {
+        if nested_in_selection(&candidate, &prioritized) {
+            continue;
         }
-        let key = context_item_dedupe_key(&candidate);
-        if selected.insert(key) {
-            candidate.selection_reason = Some(ContextSelectionReason::GlobalFill);
-            candidate.coverage_group = None;
-            prioritized.push(candidate);
-        }
+        candidate.selection_reason = (prioritized.len() < DEFAULT_CONTEXT_PRIORITY_LIMIT)
+            .then_some(ContextSelectionReason::GlobalFill);
+        candidate.coverage_group = None;
+        prioritized.push(candidate);
     }
-    prioritized.extend(
-        globally_ranked
-            .into_iter()
-            .filter(|item| !selected.contains(&context_item_dedupe_key(item))),
-    );
     for (index, item) in prioritized.iter_mut().enumerate() {
         item.rank = index + 1;
     }
     prioritized
+}
+
+fn nested_in_selection(item: &ContextItem, selected: &[ContextItem]) -> bool {
+    matches!(item.metadata, Some(EntityMetadata::Code(_)))
+        && nested_code_range(&item.absolute_path, &item.range, selected)
+}
+
+fn nested_code_range(path: &Path, range: &ContentRange, selected: &[ContextItem]) -> bool {
+    selected.iter().any(|other| {
+        other.absolute_path == path
+            && matches!(other.metadata, Some(EntityMetadata::Code(_)))
+            && range.is_nested_with(&other.range)
+    })
 }
 
 fn merge_query_group_matches(
@@ -491,13 +571,20 @@ struct ContextItemTarget {
 }
 
 fn context_item_target(hit: &SearchHit) -> Result<ContextItemTarget, EngineError> {
+    let (content_range, excerpt) = hit_source_ranges(hit)?;
+    Ok(ContextItemTarget {
+        content: content_to_text(hit.entity.content()),
+        content_range,
+        content_role: ContextContentRole::Source,
+        excerpt_range: hit.nested_excerpt.clone().or(excerpt),
+    })
+}
+
+pub(super) fn hit_source_ranges(
+    hit: &SearchHit,
+) -> Result<(ContentRange, Option<ContentRange>), EngineError> {
     let Some(evidence) = hit.evidence.first() else {
-        return Ok(ContextItemTarget {
-            content: content_to_text(hit.entity.content()),
-            content_range: ContentRange::from_entity(&hit.entity),
-            content_role: ContextContentRole::Source,
-            excerpt_range: None,
-        });
+        return Ok((ContentRange::from_entity(&hit.entity), None));
     };
     let fragment = &evidence.fragment;
     let invalid_fragment = |error| {
@@ -506,15 +593,8 @@ fn context_item_target(hit: &SearchHit) -> Result<ContextItemTarget, EngineError
             fragment.id.as_str()
         ))
     };
-    let (content, content_range, excerpt_range) = match (
-        fragment.range.clone(),
-        hit.entity.content(),
-    ) {
-        (Range::Full, content) => (
-            content_to_text(content),
-            ContentRange::from_entity(&hit.entity),
-            None,
-        ),
+    match (&fragment.range, hit.entity.content()) {
+        (Range::Full, _) => Ok((ContentRange::from_entity(&hit.entity), None)),
         (Range::Byte(range), Content::Text(text) | Content::Code(text)) => {
             let start = usize::try_from(range.start_offset()).map_err(|_| {
                 invalid_fragment(EngineError::invalid_argument(
@@ -531,20 +611,12 @@ fn context_item_target(hit: &SearchHit) -> Result<ContextItemTarget, EngineError
             // Fragments locate evidence; full previews retain the complete entity.
             let whole =
                 ContentRange::project_text(&hit.entity, 0..text.len()).map_err(invalid_fragment)?;
-            (text.clone(), whole, Some(excerpt))
+            Ok((whole, Some(excerpt)))
         }
-        _ => {
-            return Err(invalid_fragment(EngineError::invalid_argument(
-                "fragments use Full or entity-relative byte ranges for text and code; images require Full",
-            )));
-        }
-    };
-    Ok(ContextItemTarget {
-        content,
-        content_range,
-        content_role: ContextContentRole::Source,
-        excerpt_range,
-    })
+        _ => Err(invalid_fragment(EngineError::invalid_argument(
+            "fragments use Full or entity-relative byte ranges for text and code; images require Full",
+        ))),
+    }
 }
 
 fn rank_as_f64(rank: usize) -> f64 {
@@ -656,6 +728,8 @@ mod tests {
             )
             .expect("file"),
             evidence: vec![SearchEvidence { fragment }],
+            nested_excerpt: None,
+            covered_hits: Vec::new(),
             rank: 1,
             score: 1.0,
             matched_by: MatchedBy::Fts,
@@ -683,17 +757,13 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "End-to-end assertions for fragment and entity boundaries"
-    )]
     fn best_fragment_preserves_evidence_and_returns_the_complete_entity() {
         use crate::{
             domain::{
                 ByteRange, Content, Entity, EntityFragment, EntityId, FileId, FileIndexStatus,
                 FileRecord, FileSnapshot, FragmentId, Range, TextRange,
             },
-            pipelines::indexed_search::pipeline::{SearchEvidence, SearchHit, SearchPlanResult},
+            pipelines::indexed_search::pipeline::{SearchEvidence, SearchHit},
         };
         let file_id = FileId::new(1);
         let source = "A中😀\r\nβeta\n尾";
@@ -739,6 +809,8 @@ mod tests {
                 SearchEvidence { fragment },
                 SearchEvidence { fragment: full },
             ],
+            nested_excerpt: None,
+            covered_hits: Vec::new(),
             rank: 1,
             score: 1.0,
             matched_by: MatchedBy::Fts,
@@ -753,30 +825,21 @@ mod tests {
         );
         assert_eq!(target.content_range, source_range.clone().into());
         assert_eq!(hit.entity.content(), &Content::Text(source.into()));
-        let search = SearchPlanResult {
-            routes: Vec::new(),
-            hits: vec![hit.clone()],
-            timings: Vec::new(),
-            stage_trace: None,
-        };
         let request = normalize_context_request(&ContextOptions {
             query: Some("source".into()),
             ..ContextOptions::default()
         })
         .expect("request");
-        let items = super::search_plan_to_context_items(
-            &search,
-            std::path::Path::new("."),
-            &request.groups[0],
-        )
-        .expect("context items");
-        assert_eq!(items[0].range, source_range.clone().into());
+        let item =
+            super::context_item_from_hit(&hit, std::path::Path::new("."), &request.groups[0])
+                .expect("context item");
+        assert_eq!(item.range, source_range.clone().into());
         assert_eq!(
-            items[0].excerpt_range,
+            item.excerpt_range,
             Some(fragment_source_range.clone().into())
         );
-        assert_eq!(items[0].content_range, source_range.clone().into());
-        assert_eq!(items[0].content, source);
+        assert_eq!(item.content_range, source_range.clone().into());
+        assert_eq!(item.content, source);
         hit.evidence.reverse();
         let target = super::context_item_target(&hit).expect("full content");
         assert_eq!(target.content, source);
@@ -851,6 +914,8 @@ mod tests {
                 )
                 .expect("file"),
                 evidence: vec![SearchEvidence { fragment }],
+                nested_excerpt: None,
+                covered_hits: Vec::new(),
                 rank: 1,
                 score: 1.0,
                 matched_by: MatchedBy::Fts,
@@ -934,6 +999,8 @@ mod tests {
                     .expect("entity"),
                 file: file.clone(),
                 evidence: Vec::new(),
+                nested_excerpt: None,
+                covered_hits: Vec::new(),
                 rank: 1,
                 score: 1.0,
                 matched_by: MatchedBy::Fts,
@@ -998,6 +1065,7 @@ mod tests {
                 &request,
                 &request.groups,
                 vec![search.clone()],
+                10,
             )
             .expect("context result");
             assert_eq!(result.root, requested_root);
@@ -1125,6 +1193,71 @@ mod tests {
             selected.iter().map(|item| item.rank).collect::<Vec<_>>(),
             [1, 2, 3]
         );
+    }
+
+    #[test]
+    fn coverage_skips_a_nested_parent_and_selects_the_next_group_hit() {
+        let items = vec![
+            code_item("first_method", "Q1", 1, 10, 20),
+            code_item("class", "Q2", 1, 0, 100),
+            code_item("other_function", "Q2", 2, 100, 120),
+        ];
+        let selected = select_and_rank_context_items(items, &["Q1".into(), "Q2".into()]);
+
+        assert_eq!(selected.len(), 2);
+        assert_eq!(selected[0].entity_id.as_deref(), Some("first_method"));
+        assert_eq!(selected[0].query_groups.len(), 1);
+        assert_eq!(selected[0].query_groups[0].id, "Q1");
+        assert_eq!(selected[1].entity_id.as_deref(), Some("other_function"));
+        assert_eq!(selected[1].coverage_group.as_deref(), Some("Q2"));
+        assert_eq!(selected[1].query_groups[0].rank, 2);
+    }
+
+    #[test]
+    fn global_fill_and_tail_skip_nested_code_only_in_the_same_file() {
+        let mut other_file = code_item("other_file", "Q2", 3, 10, 20);
+        other_file.absolute_path = "/workspace/other.rs".into();
+        other_file.relative_path = "other.rs".into();
+        let mut items = vec![
+            code_item("class", "Q1", 1, 0, 100),
+            code_item("early_method", "Q2", 1, 10, 20),
+            item("document", group("Q2", 2, MatchedBy::Fts)),
+            other_file,
+            code_item("late_method", "Q2", 10, 80, 90),
+        ];
+        for rank in 2..=8 {
+            items.push(item(
+                &format!("hit-{rank}"),
+                group("Q1", rank, MatchedBy::Fts),
+            ));
+        }
+        let selected = select_and_rank_context_items(items, &[]);
+        let ids: Vec<_> = selected
+            .iter()
+            .filter_map(|item| item.entity_id.as_deref())
+            .collect();
+
+        assert_eq!(ids.len(), 10);
+        assert_eq!(ids[0], "class");
+        assert!(!ids.contains(&"early_method") && !ids.contains(&"late_method"));
+        assert!(ids.contains(&"document") && ids.contains(&"other_file"));
+        assert_eq!(
+            selected[5].selection_reason,
+            Some(ContextSelectionReason::GlobalFill)
+        );
+        assert_eq!(selected[6].selection_reason, None);
+    }
+
+    fn code_item(id: &str, query_group: &str, rank: usize, start: u64, end: u64) -> ContextItem {
+        let mut result = item(id, group(query_group, rank, MatchedBy::Fts));
+        result.range = ContentRange::Byte {
+            start_offset: start,
+            end_offset: end,
+        };
+        result.metadata = Some(crate::domain::EntityMetadata::Code(
+            crate::domain::CodeMetadata::default(),
+        ));
+        result
     }
 
     fn group(id: &str, rank: usize, matched_by: MatchedBy) -> ContextQueryGroupMatch {
