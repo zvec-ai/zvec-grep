@@ -261,9 +261,6 @@ impl IndexStore {
                 // Existing files will skip extraction when unchanged, so an empty
                 // replacement graph cannot restore their missing relationships.
                 let graph = graph?;
-                if new_storage {
-                    sync_directory(&path.join("graph"))?;
-                }
                 Ok(graph)
             }
         } else {
@@ -281,13 +278,7 @@ impl IndexStore {
         };
         if !read_only {
             directories.load()?;
-        }
-        if !read_only {
-            // Repeat the same range after failures that leave directories in place.
-            sync_directory(&path)?;
-            if let Some(outer) = outer {
-                sync_directory(&outer)?;
-            }
+            complete_initialization(&path, outer.as_deref(), graph_enabled, &sync_directory)?;
         }
         let shared = Arc::new(SharedStore {
             state: Mutex::new(StoreState {
@@ -672,6 +663,31 @@ impl IndexStore {
         .map_or(Ok(()), |graph| graph.close().map_err(graph_error));
         flush_result.and(graph_close)
     }
+}
+
+fn complete_initialization(
+    path: &Path,
+    outer: Option<&Path>,
+    graph_enabled: bool,
+    sync: &impl Fn(&Path) -> EngineResult<()>,
+) -> EngineResult<()> {
+    let marker = path.join("initialization.complete");
+    if file_exists(&marker)? {
+        let contents = fs::read(&marker)
+            .map_err(|error| io_error("read initialization marker", &marker, &error))?;
+        if contents == b"ready\n" {
+            return Ok(());
+        }
+    }
+    // Failed opens can leave every directory in place without making them durable.
+    if graph_enabled {
+        sync(&path.join("graph"))?;
+    }
+    sync(path)?;
+    if let Some(outer) = outer {
+        sync(outer)?;
+    }
+    write_record(&marker, b"ready\n")
 }
 
 fn open_tables(

@@ -649,6 +649,104 @@ fn initializes_schema_only_in_empty_storage() {
 }
 
 #[test]
+fn initialization_barriers_retry_each_interruption_and_skip_completed_opens() {
+    use std::cell::RefCell;
+
+    for graph_enabled in [false, true] {
+        for fail_at in 0..if graph_enabled { 3 } else { 2 } {
+            let directory = tempfile::tempdir().expect("fixture directory");
+            let path = directory.path().join("index");
+            fs::create_dir(&path).expect("index directory");
+            if graph_enabled {
+                fs::create_dir(path.join("graph")).expect("graph directory");
+            }
+            let marker = path.join("initialization.complete");
+            let mut expected = Vec::new();
+            if graph_enabled {
+                expected.push(path.join("graph"));
+            }
+            expected.extend([path.clone(), directory.path().to_path_buf()]);
+            let calls = RefCell::new(Vec::new());
+            complete_initialization(&path, Some(directory.path()), graph_enabled, &|dir| {
+                let mut calls = calls.borrow_mut();
+                calls.push(dir.to_path_buf());
+                if calls.len() - 1 == fail_at {
+                    return Err(EngineError::storage_failure(
+                        "injected initialization failure",
+                    ));
+                }
+                sync_directory(dir)
+            })
+            .expect_err("interrupted initialization");
+            assert!(!marker.exists());
+            assert_eq!(*calls.borrow(), expected[..=fail_at]);
+            calls.borrow_mut().clear();
+            complete_initialization(&path, Some(directory.path()), graph_enabled, &|dir| {
+                calls.borrow_mut().push(dir.to_path_buf());
+                sync_directory(dir)
+            })
+            .expect("retry all initialization barriers");
+            assert_eq!(*calls.borrow(), expected);
+            assert_eq!(fs::read(&marker).expect("durable marker"), b"ready\n");
+            complete_initialization(&path, Some(directory.path()), graph_enabled, &|_| {
+                panic!("completed initialization must skip directory barriers")
+            })
+            .expect("clean reopen");
+        }
+    }
+}
+
+#[test]
+fn writable_reopen_repairs_absent_or_incomplete_initialization_markers() {
+    let directory = tempfile::tempdir().expect("fixture directory");
+    let path = directory.path();
+    let marker = path.join("initialization.complete");
+    open(path, false).close().expect("initialize storage");
+    assert_eq!(
+        fs::read(&marker).expect("completed initialization"),
+        b"ready\n"
+    );
+    fs::remove_file(&marker).expect("simulate interrupted or legacy initialization");
+    for incomplete in [None, Some(b"".as_slice()), Some(b"incomplete".as_slice())] {
+        if let Some(bytes) = incomplete {
+            fs::write(&marker, bytes).expect("incomplete marker");
+        }
+        open(path, false)
+            .close()
+            .expect("retry initialization of existing storage");
+        assert_eq!(fs::read(&marker).expect("repaired marker"), b"ready\n");
+    }
+}
+
+#[test]
+fn failed_initialization_marker_publication_repeats_directory_barriers() {
+    use std::cell::Cell;
+
+    let directory = tempfile::tempdir().expect("fixture directory");
+    let path = directory.path().join("index");
+    fs::create_dir(&path).expect("index directory");
+    let marker = path.join("initialization.complete");
+    complete_initialization(&path, Some(directory.path()), false, &|dir| {
+        sync_directory(dir)?;
+        if dir == directory.path() {
+            fs::create_dir(&marker).expect("block marker publication after barriers");
+        }
+        Ok(())
+    })
+    .expect_err("marker publication fails");
+    assert!(!marker.is_file());
+    fs::remove_dir(&marker).expect("clear injected failure");
+    let barriers = Cell::new(0);
+    complete_initialization(&path, Some(directory.path()), false, &|dir| {
+        barriers.set(barriers.get() + 1);
+        sync_directory(dir)
+    })
+    .expect("retry marker publication");
+    assert_eq!(barriers.get(), 2);
+    assert_eq!(fs::read(marker).expect("durable marker"), b"ready\n");
+}
+
+#[test]
 fn rejects_existing_collections_without_schema_before_opening_them() {
     for collection in ["files", "directories", "entities", "fragments_existing"] {
         let directory = tempfile::tempdir().expect("fixture directory");
