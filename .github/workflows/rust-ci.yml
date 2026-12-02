@@ -322,7 +322,9 @@ jobs:
         shell: bash
         run: |
           mkdir -p target
+          # Installer tests repeatedly hash the CLI and native libraries during bundle verification.
           cargo nextest list --locked --workspace --all-targets --list-type binaries-only \
+            --config 'profile.test.package."sha2@0.11".opt-level=3' \
             --message-format json > target/nextest-binaries.json
       - name: Compile Windows CUDA workspace tests and record plugin locations
         if: matrix.cuda && runner.os == 'Windows'
