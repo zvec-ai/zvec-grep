@@ -1,10 +1,10 @@
 //! Opt-in replay of local candidate snapshots through the production scorer.
 use super::{tests::hit, *};
-use crate::domain::{ByteRange, CodeMetadata, Entity, Range, SymbolType};
+use crate::domain::{ByteRange, CodeMetadata, Entity, Language, Range, SymbolType};
 use serde::Deserialize;
 
 #[derive(Deserialize)]
-struct Case {
+pub(super) struct Case {
     repo: String,
     query: String,
     hits: Vec<Candidate>,
@@ -17,10 +17,18 @@ struct Candidate {
     end: u64,
     symbol: Option<String>,
     scope: Option<String>,
+    package: Option<String>,
+    language: Option<Language>,
+    signature: Option<String>,
     kind: Option<String>,
     score: f64,
     rank: usize,
 }
+
+const BEFORE_FUNCTION_ANCHORS: Policy = Policy {
+    anchored_functions: false,
+    ..Policy::CURRENT
+};
 
 #[test]
 #[ignore = "requires local fixed candidate snapshots"]
@@ -61,6 +69,7 @@ fn replay_rule_ablation() {
             },
         ),
         ("all", Policy::CURRENT),
+        ("no_function_anchors", BEFORE_FUNCTION_ANCHORS),
         (
             "no_weak",
             Policy {
@@ -86,6 +95,7 @@ fn replay_rule_ablation() {
             "path_weak_intent",
             Policy {
                 support_weight: 0.0,
+                anchored_functions: false,
                 ..Policy::CURRENT
             },
         ),
@@ -122,7 +132,7 @@ fn replay_rule_ablation() {
     .expect("write replay");
 }
 
-fn snapshot_candidates(case: &Case) -> Vec<SearchHit> {
+pub(super) fn snapshot_candidates(case: &Case) -> Vec<SearchHit> {
     let mut file_ids = HashMap::new();
     case.hits
         .iter()
@@ -144,14 +154,14 @@ fn snapshot_candidates(case: &Case) -> Vec<SearchHit> {
                 symbol_type: kind,
                 symbol_name: Some(name.clone()),
                 scope: candidate.scope.clone(),
-                signature: None,
+                signature: candidate.signature.clone(),
                 documentation: None,
                 visibility: None,
-                language: None,
+                language: candidate.language,
                 arity: None,
                 is_exported: false,
                 is_declaration: false,
-                package: None,
+                package: candidate.package.clone(),
                 has_internal_linkage: false,
                 declares_type: false,
                 alias_of: None,

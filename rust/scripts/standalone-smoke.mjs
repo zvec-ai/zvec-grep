@@ -61,18 +61,36 @@ export async function smokeStandalone({ directory, prefixRoot, expectCuda = fals
     await writeFile(path, profileContent);
   }
   const requests = [];
+  const transfers = [];
   let corrupt = false;
   const allowed = new Set(["manifest.tsv", ...inventory.assets.filter((asset) => asset.target === entry.target).map((asset) => asset.file)]);
   const server = createServer((request, response) => {
     requests.push(request.url);
+    const started = performance.now();
+    const transfer = { path: request.url, startedAt: new Date().toISOString(), bodyBytes: 0, status: "in_progress" };
+    transfers.push(transfer);
+    let stream;
+    const finish = (status) => {
+      if (transfer.status !== "in_progress") return;
+      Object.assign(transfer, { status, statusCode: response.statusCode, durationMs: Math.round(performance.now() - started) });
+    };
+    response.once("finish", () => finish("complete"));
+    response.once("close", () => { finish("interrupted"); stream?.destroy(); });
     const match = request.url.match(/^\/(?:latest\/download|download\/[^/]+)\/([^/]+)$/);
     const file = match?.[1];
     if (!allowed.has(file) || (request.url.startsWith("/download/") && !request.url.startsWith(`/download/${inventory.tag}/`))) {
       response.writeHead(404).end(); return;
     }
-    if (corrupt && /\.(zip|gz)$/.test(file)) { response.end("corrupt archive"); return; }
-    const stream = createReadStream(join(directory, file));
-    stream.on("error", () => response.destroy());
+    transfer.expectedBytes = inventory.assets.find((asset) => asset.file === file)?.bytes;
+    if (corrupt && /\.(zip|gz)$/.test(file)) {
+      transfer.bodyBytes = Buffer.byteLength("corrupt archive");
+      response.end("corrupt archive"); return;
+    }
+    stream = createReadStream(join(directory, file));
+    // Count body bytes streamed by this server; finish means flushed to the OS,
+    // not that the installer has finished hashing or extracting the archive.
+    stream.on("data", (chunk) => { transfer.bodyBytes += chunk.length; });
+    stream.on("error", (error) => { transfer.error = error.message; response.destroy(); });
     stream.pipe(response);
   });
   await new Promise((accept, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", accept); });
@@ -81,13 +99,16 @@ export async function smokeStandalone({ directory, prefixRoot, expectCuda = fals
   const nativeBinary = join(installDir, inventory.version, `${entry.target}-cpu`, "bin", entry.binary);
   const binary = process.platform === "win32" ? join(installDir, "bin", entry.binary) : join(env.HOME, ".local/bin/zg");
   const log = [];
-  const invoke = async (command, args, environment = env) => {
+  const invoke = async (command, args, environment = env, timeoutMs = 180_000) => {
+    const started = performance.now();
+    const invocation = { command, args, startedAt: new Date().toISOString(), timeoutMs };
     try {
-      const result = await execute(command, args, { env: environment, timeout: 180_000, maxBuffer: 8 * 1024 * 1024, windowsHide: true });
-      log.push({ command, args, stdout: result.stdout, stderr: result.stderr });
+      const result = await execute(command, args, { env: environment, timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024, windowsHide: true });
+      log.push({ ...invocation, durationMs: Math.round(performance.now() - started), stdout: result.stdout, stderr: result.stderr });
       return result.stdout;
     } catch (error) {
-      log.push({ command, args, code: error.code, signal: error.signal, stdout: error.stdout, stderr: error.stderr });
+      log.push({ ...invocation, durationMs: Math.round(performance.now() - started), code: error.code,
+        signal: error.signal, killed: error.killed, stdout: error.stdout, stderr: error.stderr });
       throw error;
     }
   };
@@ -101,7 +122,11 @@ export async function smokeStandalone({ directory, prefixRoot, expectCuda = fals
     if (accelerator) option("--accelerator", "-Accelerator", accelerator);
     if (uninstall) option("--uninstall", "-Uninstall");
     const environment = { ...env, ...(onPath ? { PATH: `${dirname(binary)}${delimiter}${env.PATH}` } : {}), ...(shell ? { SHELL: shell } : {}) };
-    return invoke(process.platform === "win32" ? "powershell.exe" : "sh", args, environment);
+    // Large Windows CUDA ZIPs need time for download, hashing and extraction.
+    // Keep CLI probes, CPU installs and retained-version operations bounded as before.
+    const timeoutMs = process.platform === "win32" && expectCuda && accelerator !== "cpu" && !activate && !uninstall
+      ? 900_000 : 180_000;
+    return invoke(process.platform === "win32" ? "powershell.exe" : "sh", args, environment, timeoutMs);
   };
   let running = false;
   try {
@@ -164,13 +189,13 @@ export async function smokeStandalone({ directory, prefixRoot, expectCuda = fals
       assert.equal(await readFile(data, "utf8"), "preserve configuration and indexes");
     }
     for (const profile of profiles) assert.equal(await readFile(join(env.HOME, profile), "utf8"), profileContent);
-    await writeFile(join(prefixRoot, "results.json"), `${JSON.stringify({ passed: true, target: entry.target, version: inventory.version, expectCuda, requests, log }, null, 2)}\n`);
+    await writeFile(join(prefixRoot, "results.json"), `${JSON.stringify({ passed: true, target: entry.target, version: inventory.version, expectCuda, requests, transfers, log }, null, 2)}\n`);
     return { bundle: join(installDir, inventory.version, `${entry.target}-${expectCuda ? "cuda" : "cpu"}`), version: inventory.version };
   } finally {
     if (running && existsSync(binary)) await invoke(binary, ["--server", "off", "--home", env.ZVEC_GREP_HOME]).catch(() => {});
     server.closeAllConnections();
     await new Promise((accept) => server.close(accept));
-    await writeFile(join(prefixRoot, "commands.json"), `${JSON.stringify({ requests, log }, null, 2)}\n`);
+    await writeFile(join(prefixRoot, "commands.json"), `${JSON.stringify({ requests, transfers, log }, null, 2)}\n`);
   }
 }
 

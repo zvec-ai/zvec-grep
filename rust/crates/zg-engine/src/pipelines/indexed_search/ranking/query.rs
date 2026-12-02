@@ -1,12 +1,16 @@
 //! Query-local structural signals; source text references are not name matches.
+use std::{borrow::Cow, collections::HashSet};
+
 use super::Policy;
-use crate::domain::{CodeMetadata, SymbolType};
+use crate::domain::{CodeMetadata, FileFormat, SymbolType};
 
 #[derive(Default)]
 // These independent features may all apply at once.
 #[allow(clippy::struct_excessive_bools)]
 pub(super) struct QueryFeatures {
-    query_tokens: std::collections::HashSet<String>,
+    query_tokens: HashSet<String>,
+    scope_names: HashSet<String>,
+    file_stems: HashSet<String>,
     pub(super) paths: Vec<String>,
     explicit_names: Vec<String>,
     pub(super) usages: bool,
@@ -20,7 +24,20 @@ pub(super) struct QueryFeatures {
 }
 
 impl QueryFeatures {
+    #[cfg(test)]
     pub(super) fn new(query: &str) -> Self {
+        Self::from_queries(&[query])
+    }
+
+    pub(super) fn from_queries(queries: &[&str]) -> Self {
+        let mut features = Self::from_text(&queries.join("\n"));
+        for query in queries {
+            features.collect_anchors(query);
+        }
+        features
+    }
+
+    fn from_text(query: &str) -> Self {
         let identifiers = identifiers(query);
         let lower = query.to_lowercase();
         let words = identifiers
@@ -73,12 +90,9 @@ impl QueryFeatures {
                 .flat_map(|s| tokens(s))
                 .filter(|s| informative(s))
                 .collect(),
-            paths: query
-                .split_whitespace()
-                .map(|s| s.trim_matches(['`', '\'', '"', ',', ';']))
-                .filter(|s| s.contains(['/', '\\', '.']))
-                .map(str::to_owned)
-                .collect(),
+            paths: Vec::new(),
+            scope_names: HashSet::new(),
+            file_stems: HashSet::new(),
             explicit_names,
             requested_kind,
             usages: ["usage", "usages", "callers", "references"]
@@ -157,7 +171,10 @@ impl QueryFeatures {
         let Some(name) = code.symbol_name.as_deref().filter(|s| !s.is_empty()) else {
             return ("none", 0.0, 0.0);
         };
-        let scope = code.scope.as_deref().unwrap_or_default().replace('.', "::");
+        let scope = code
+            .declaring_scope()
+            .unwrap_or_default()
+            .replace('.', "::");
         let name = name.replace('.', "::");
         let qualified = if scope.is_empty() {
             name.clone()
@@ -253,14 +270,47 @@ impl QueryFeatures {
         (best.0, best.1, definition)
     }
 
+    pub(super) fn names_function_file_or_scope(
+        &self,
+        path: &str,
+        scope: Option<&str>,
+        symbol: Option<&str>,
+    ) -> bool {
+        if scope.is_some_and(|scope| {
+            let scope = scope_type_name(scope);
+            let matches = |target: &str| {
+                scope
+                    .strip_suffix(target)
+                    .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with("::"))
+            };
+            self.scope_names.iter().any(|target| {
+                matches(target)
+                    || target
+                        .rsplit_once("::")
+                        .is_some_and(|(owner, member)| Some(member) == symbol && matches(owner))
+            })
+        }) {
+            return true;
+        }
+        let path = path.replace('\\', "/");
+        self.paths
+            .iter()
+            .any(|literal| path_matches(&path, literal))
+            || (!self.file_stems.is_empty()
+                && std::path::Path::new(&path)
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .is_some_and(|stem| self.file_stems.contains(&normalized_stem(stem))))
+    }
+
     /// Match query terms against the file stem and nearby directories, once per term.
     pub(super) fn path_affinity(&self, path: &str) -> f64 {
         let normalized = path.replace('\\', "/");
-        if self.paths.iter().any(|query| {
-            let query = query.replace('\\', "/");
-            let query = query.strip_prefix("./").unwrap_or(&query);
-            normalized == query || normalized.ends_with(&format!("/{query}"))
-        }) {
+        if self
+            .paths
+            .iter()
+            .any(|query| path_matches(&normalized, query))
+        {
             return 1.0;
         }
         let parts = normalized.split('/').collect::<Vec<_>>();
@@ -300,6 +350,225 @@ impl QueryFeatures {
             .sum::<f64>();
         sum / count_as_f64(query_tokens.len()).max(1.0)
     }
+    fn collect_anchors(&mut self, query: &str) {
+        // Quoted spans are atomic: spaces in a path and comparisons outside the
+        // span must not change what the user explicitly named.
+        for (index, span) in query.split('`').enumerate() {
+            let quoted = index % 2 == 1;
+            if quoted && let Some(path) = literal_path(span) {
+                self.paths.push(path.to_owned());
+                continue;
+            }
+            let delimiter = |c: char| c.is_whitespace() || matches!(c, ',' | ';');
+            let mut start = 0;
+            let mut end = 0;
+            let mut initial_query = (index == 0).then_some(query.trim());
+            for chunk in span.split_inclusive(delimiter) {
+                let previous = end;
+                end += chunk.len();
+                if let Some(path) = literal_path(chunk.trim_end_matches(delimiter)) {
+                    self.collect_names(&span[start..previous], quoted, initial_query.take());
+                    self.paths.push(path.to_owned());
+                    start = end;
+                }
+            }
+            self.collect_names(&span[start..], quoted, initial_query);
+        }
+    }
+
+    fn collect_names(&mut self, query: &str, quoted: bool, initial_query: Option<&str>) {
+        let mut generic_names = HashSet::new();
+        let query = without_anchor_arguments(query, Some(&mut generic_names));
+        let is_word = |c: char| c.is_alphanumeric() || c == '_';
+        let mut standalone_names = HashSet::new();
+        let delimiter = |c: char| c.is_whitespace() || "`'\"(),;[]{}".contains(c);
+        let terms = query.split_inclusive(delimiter).filter_map(|part| {
+            let term = part.trim_end_matches(delimiter);
+            (!term.is_empty()).then_some((term, part.ends_with('(')))
+        });
+        for (i, (term, is_call)) in terms.enumerate() {
+            // Paths and recognized filenames have already been matched as a whole.
+            let php = is_call && php_method(term);
+            let words =
+                term.split(|c| !(is_word(c) || matches!(c, ':' | '.') || (php && c == '\\')));
+            for (j, raw) in words.filter(|word| word.chars().any(is_word)).enumerate() {
+                let word = raw.trim_matches([':', '.']);
+                if raw.contains("::") || word.contains('.') {
+                    // An unknown dotted name can denote either a literal filename or a member.
+                    if !is_call && word.contains('.') && !word.contains("::") {
+                        self.paths.push(word.to_owned());
+                    }
+                    let qualified = word.trim_start_matches('\\').replace(['.', '\\'], "::");
+                    // An explicit call identifies its owner regardless of method capitalization.
+                    // An uncalled qualified type (Outer.Inner) retains its full scope.
+                    if let Some((owner, member)) = qualified.rsplit_once("::")
+                        && !raw.ends_with("::")
+                        && (is_call
+                            || (member.starts_with(char::is_lowercase)
+                                && owner
+                                    .rsplit("::")
+                                    .next()
+                                    .is_some_and(|name| name.starts_with(char::is_uppercase))))
+                    {
+                        self.scope_names.insert(owner.to_owned());
+                    }
+                    self.scope_names.insert(qualified);
+                } else if (quoted && query.trim() == word) || generic_names.contains(word)
+                || word.contains('_')
+                || word.chars().skip(1).any(char::is_uppercase)
+                // A capitalized first word in a sentence is often just prose.
+                || ((initial_query.is_none_or(|route| route == word) || i > 0 || j > 0) && word.starts_with(char::is_uppercase))
+                {
+                    standalone_names.insert(word);
+                }
+            }
+        }
+        for name in standalone_names {
+            if name.chars().count() >= 3 {
+                let stem = normalized_stem(name);
+                if !stem.is_empty() {
+                    self.file_stems.insert(stem);
+                }
+            }
+            self.scope_names.insert(name.to_owned());
+        }
+    }
+}
+
+fn php_method(name: &str) -> bool {
+    let identifier =
+        |word: &str| !word.is_empty() && word.chars().all(|c| c.is_alphanumeric() || c == '_');
+    name.contains('\\')
+        && name.rsplit_once("::").is_some_and(|(owner, member)| {
+            identifier(member)
+                && owner
+                    .strip_prefix('\\')
+                    .unwrap_or(owner)
+                    .split('\\')
+                    .all(identifier)
+        })
+}
+
+fn literal_path(term: &str) -> Option<&str> {
+    let term = term
+        .trim()
+        .trim_matches(['\'', '"'])
+        .trim_end_matches(['.', '?', '!', ':', ',', ';']);
+    let term = [('(', ')'), ('[', ']'), ('{', '}')]
+        .into_iter()
+        .find_map(|(open, close)| term.strip_prefix(open)?.strip_suffix(close))
+        .unwrap_or(term);
+    if term
+        .split_once('(')
+        .is_some_and(|(name, _)| php_method(name))
+    {
+        return None;
+    }
+    (term.contains(['/', '\\'])
+        || (term.contains('.')
+            && !term.contains('(')
+            && FileFormat::from_file_name(term.as_ref()) != [FileFormat::Unknown]))
+    .then_some(term)
+}
+
+/// Keep the qualified type name from extracted scopes such as `jsonc::Parser<'a>`.
+fn scope_type_name(scope: &str) -> Cow<'_, str> {
+    let name = without_anchor_arguments(scope, None);
+    if name.contains('.') {
+        Cow::Owned(name.replace('.', "::"))
+    } else {
+        name
+    }
+}
+
+/// Keep the owner of type arguments and grouped selectors (e.g. `Router::{send, recv}`).
+/// Record explicit types so the sentence-initial filter accepts `Vec<T>` and `Repo[T]`.
+fn without_anchor_arguments<'a>(
+    text: &'a str,
+    mut query_names: Option<&mut HashSet<&'a str>>,
+) -> Cow<'a, str> {
+    if !text.contains(['<', '[', '{']) {
+        return Cow::Borrowed(text);
+    }
+    let mut result = String::new();
+    let mut copied = 0;
+    let mut prefix = "";
+    let mut name = "";
+    let mut closers = Vec::new();
+    for (i, ch) in text.char_indices() {
+        match ch {
+            '<' | '[' | '{' => {
+                let closer = match ch {
+                    '<' => '>',
+                    '[' => ']',
+                    _ => '}',
+                };
+                if !closers.is_empty() {
+                    closers.push(closer);
+                    continue;
+                }
+                let before = &text[copied..i];
+                if ch == '{' && !before.ends_with("::") {
+                    continue;
+                }
+                prefix = if ch == '{' {
+                    before
+                } else {
+                    before.trim_end().trim_end_matches("::")
+                };
+                name = prefix
+                    .trim_end_matches("::")
+                    .rsplit(|c: char| !c.is_alphanumeric() && c != '_')
+                    .next()
+                    .unwrap_or_default();
+                // A spaced comparison in prose should leave the following terms visible.
+                if query_names.is_none()
+                    || (!name.is_empty()
+                        && (!before.ends_with(char::is_whitespace)
+                            || name.starts_with(char::is_uppercase)))
+                {
+                    closers.push(closer);
+                }
+            }
+            '>' | ']' | '}'
+                if closers.last() == Some(&ch) && !(ch == '>' && text[..i].ends_with('-')) =>
+            {
+                closers.pop();
+                if closers.is_empty() {
+                    if let Some(names) = query_names.as_deref_mut() {
+                        names.insert(name);
+                    }
+                    result.push_str(prefix);
+                    copied = i + 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    if copied == 0 {
+        Cow::Borrowed(text)
+    } else {
+        result.push_str(&text[copied..]);
+        Cow::Owned(result)
+    }
+}
+
+fn normalized_stem(name: &str) -> String {
+    name.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn path_matches(normalized: &str, query: &str) -> bool {
+    let query = query.replace('\\', "/");
+    if let Some(relative) = query.strip_prefix("./") {
+        return normalized.strip_prefix("./").unwrap_or(normalized) == relative;
+    }
+    normalized == query
+        || normalized
+            .strip_suffix(&query)
+            .is_some_and(|prefix| prefix.ends_with('/'))
 }
 
 fn count_as_f64(count: usize) -> f64 {
