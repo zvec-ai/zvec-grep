@@ -66,14 +66,13 @@ struct StoreState {
 }
 
 // Optimize seals and merges zvec segments, rewriting up to a full segment, so
-// small incremental passes defer it until enough changes accumulate.
+// small incremental passes defer it until enough changed files accumulate.
+// A pass count would not bound the cost: one merge on a large index can rewrite tens of GB.
 const DEFER_OPTIMIZE_FILES: u64 = 1000;
-const DEFER_OPTIMIZE_PASSES: u64 = 32;
 
 #[derive(Default)]
 struct OptimizeDebt {
     files: u64,
-    passes: u64,
     // Files written since the last finalize; not persisted.
     pass_files: u64,
     // Set for new storage and for an interrupted optimize; never deferred.
@@ -88,14 +87,12 @@ impl OptimizeDebt {
         }
         let text = fs::read_to_string(marker)
             .map_err(|error| io_error("read pending optimization", marker, &error))?;
-        let mut parts = text.split_whitespace().map(str::parse::<u64>);
-        Ok(match (parts.next(), parts.next(), parts.next()) {
-            (Some(Ok(files)), Some(Ok(passes)), None) => Self {
+        Ok(match text.trim().parse::<u64>() {
+            Ok(files) => Self {
                 files,
-                passes,
                 ..Self::default()
             },
-            _ => Self {
+            Err(_) => Self {
                 forced: true,
                 ..Self::default()
             },
@@ -103,7 +100,7 @@ impl OptimizeDebt {
     }
 
     fn is_due(&self) -> bool {
-        self.forced || self.files >= DEFER_OPTIMIZE_FILES || self.passes >= DEFER_OPTIMIZE_PASSES
+        self.forced || self.files >= DEFER_OPTIMIZE_FILES
     }
 }
 
@@ -620,8 +617,7 @@ impl IndexStore {
             let wrote = debt.pass_files > 0;
             if wrote {
                 debt.files += std::mem::take(&mut debt.pass_files);
-                debt.passes += 1;
-            } else if debt.passes == 0 && !debt.forced {
+            } else if debt.files == 0 && !debt.forced {
                 // Also finish indexes created by versions that only flushed writes.
                 if !state.fragments.needs_optimize()? {
                     return Ok(());
@@ -632,8 +628,8 @@ impl IndexStore {
                 if wrote {
                     // Flush so separate read sessions see the rows; persist the debt across restarts.
                     flush(state)?;
-                    let OptimizeDebt { files, passes, .. } = state.optimize_debt;
-                    write_record(&state.optimize_marker, format!("{files} {passes}").as_bytes())?;
+                    let files = state.optimize_debt.files;
+                    write_record(&state.optimize_marker, files.to_string().as_bytes())?;
                 }
                 return Ok(());
             }
