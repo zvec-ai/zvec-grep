@@ -107,10 +107,6 @@ pub(crate) fn sync_directory(path: &Path) -> EngineResult<()> {
 }
 
 /// Prepare a complete file, atomically publish it, then sync its parent.
-#[expect(
-    clippy::too_many_lines,
-    reason = "keep publication stages and error context together"
-)]
 pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> EngineResult<()> {
     let failure = |operation: &str, source: &io::Error, cleanup: Option<io::Error>| {
         let cleanup = cleanup.map_or_else(String::new, |error| {
@@ -177,14 +173,6 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> EngineResult<()> {
             None,
         )
     })?;
-    directory.sync_all().map_err(|e| {
-        failure(
-            "during directory sync preflight (destination not published)",
-            &e,
-            None,
-        )
-    })?;
-
     let mut temporary = create_temporary(&parent).map_err(|e| {
         failure(
             "while creating temporary file (destination not published)",
@@ -625,6 +613,18 @@ mod tests {
         error.file.close().expect("clean up unpublished file");
         assert_eq!(error.error.kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(fs::read(&path).expect("competitor contents"), b"competitor");
+        assert_entries(root.path(), &["record"]);
+    }
+
+    #[test]
+    fn interrupted_preparation_leaves_the_previous_publication_readable() {
+        let root = tempfile::tempdir().expect("temporary directory");
+        let path = root.path().join("record");
+        atomic_write(&path, b"committed").expect("publish original");
+        let mut temporary = create_temporary(root.path()).expect("temporary file");
+        prepare(temporary.as_file_mut(), b"unpublished", None).expect("sync replacement");
+        assert_eq!(fs::read(&path).expect("previous publication"), b"committed");
+        temporary.close().expect("discard interrupted replacement");
         assert_entries(root.path(), &["record"]);
     }
 
