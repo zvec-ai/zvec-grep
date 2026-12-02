@@ -565,7 +565,8 @@ pub(super) fn select_two_track(
     // Trailing `related:` addendum: surface up to MAX_RELATED_ITEMS highest-confidence remaining
     // out-of-pool structural targets without evicting any Top-K hybrid hit.
     let mut related_items = Vec::new();
-    if graph_policy != GraphRankingPolicy::InPoolRerankOnly
+    if std::env::var_os("ZG_SEARCH_SUPPLEMENTS_OFF").is_none_or(|value| value != "1")
+        && graph_policy != GraphRankingPolicy::InPoolRerankOnly
         && !expansion.out_of_pool_entities.is_empty()
     {
         let mut related_candidates: Vec<(EntityId, f64, f64)> = expansion
@@ -666,6 +667,7 @@ pub(super) fn select_two_track(
     let diagnostics = GraphSearchDiagnostics {
         active: true,
         policy: policy_name.to_owned(),
+        anchor_tail_eligible: false,
         seed_count: expansion.seeds.len(),
         anchor_count: expansion.anchors.len(),
         expanded_candidates: expansion.paths_by_target.len(),

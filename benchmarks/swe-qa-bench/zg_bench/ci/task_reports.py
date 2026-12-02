@@ -59,6 +59,7 @@ def run_identity(env: Mapping[str, str]) -> dict[str, Any]:
         "scope": env["BENCH_SCOPE"],
         "agent": "opencode",
         "model": env["SWE_QA_MODEL"],
+        "graph_ranking": env.get("BENCH_GRAPH_RANKING") == "1",
         "embedding_runtime": runtime,
         "embedding_model": env["BENCH_EMBEDDING_MODEL"],
         "trials_per_profile": config["trials_per_profile"],
@@ -90,6 +91,22 @@ def _validated_task(report_path: Path, identity: dict[str, Any]) -> str:
         raise SweQaError("task report uses a different judge model")
     if case.get("trial_count") != config["trials_per_profile"]:
         raise SweQaError("task report uses a different trial count")
+    if config.get("graph_ranking"):
+        trials = case["profiles"]["zvec-grep"].get("trials")
+        if not trials:
+            raise SweQaError("graph ranking task has no trial evidence")
+        for trial in trials:
+            counts = trial.get("graph_search")
+            if not isinstance(counts, dict):
+                raise SweQaError("graph ranking trial has no search observations")
+            searches = counts.get("searches")
+            active = counts.get("graph_active")
+            eligible = counts.get("anchor_tail_eligible")
+            if (
+                any(type(value) is not int for value in (searches, active, eligible))
+                or not 0 <= eligible <= active <= searches
+            ):
+                raise SweQaError("graph ranking trial has invalid search counts")
     return case["task_id"]
 
 

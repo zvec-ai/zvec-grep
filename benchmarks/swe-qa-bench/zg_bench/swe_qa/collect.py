@@ -18,6 +18,7 @@ from zg_bench.metrics.usage import (
     compatible_usage_scope,
     validate_session_usage,
 )
+from zg_bench.settings import ZVEC_GREP_GRAPH_TRACE_FILENAME
 
 
 def _task_slug(task: str) -> str:
@@ -215,6 +216,31 @@ def _session_usage_for_trial(
     return usage
 
 
+def _graph_search_counts(trial_dir: Path) -> dict[str, int]:
+    counts = {"searches": 0, "graph_active": 0, "anchor_tail_eligible": 0}
+    path = trial_dir / "agent" / ZVEC_GREP_GRAPH_TRACE_FILENAME
+    try:
+        with path.open(encoding="utf-8") as trace:
+            for line in trace:
+                row = json.loads(line)
+                if (
+                    not isinstance(row, dict)
+                    or row.get("version") != 1
+                    or type(row.get("graph_active")) is not bool
+                    or type(row.get("anchor_tail_eligible")) is not bool
+                    or (row["anchor_tail_eligible"] and not row["graph_active"])
+                    or row.get("related_count") != 0
+                    or row.get("appendix_present") is not False
+                ):
+                    raise SweQaError(f"invalid graph search observation in {path}")
+                counts["searches"] += 1
+                counts["graph_active"] += row["graph_active"]
+                counts["anchor_tail_eligible"] += row["anchor_tail_eligible"]
+    except (OSError, ValueError) as error:
+        raise SweQaError(f"could not read graph search observations in {path}: {error}") from error
+    return counts
+
+
 def _profile_result(
     *,
     profile: str,
@@ -222,6 +248,7 @@ def _profile_result(
     trial_dir: Path,
     result: dict[str, Any],
     trial_index: int,
+    require_graph_trace: bool = False,
 ) -> dict[str, Any]:
     if result.get("exception_info") is not None:
         raise SweQaError(f"{profile} trial ended with an exception: {trial_dir.name}")
@@ -322,6 +349,7 @@ def _profile_result(
         "tool_calls": trajectory_values["tool_calls"],
         "agent_wall_seconds": wall_seconds,
         "cost_usd": cost_usd,
+        **({"graph_search": _graph_search_counts(trial_dir)} if require_graph_trace else {}),
         **usage_metrics,
     }
 
@@ -332,6 +360,7 @@ def collect_pair(
     task: str,
     output: Path,
     expected_trials: int = 1,
+    require_graph_trace: bool = False,
 ) -> dict[str, Any]:
     """Collect and validate the expected trials for both task profiles."""
     task = task.strip()
@@ -372,6 +401,7 @@ def collect_pair(
                 trial_dir=trial_dir,
                 result=result,
                 trial_index=index,
+                require_graph_trace=require_graph_trace and profile == "zvec-grep",
             )
             for index, (trial_dir, result) in enumerate(trials, start=1)
         ]

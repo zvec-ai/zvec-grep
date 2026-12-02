@@ -157,7 +157,9 @@ pub(crate) async fn context_from_index(
         request.groups.clone()
     };
     // The response has one shared appendix. Independent groups keep their normal results.
-    let appendix = if groups.len() == 1 {
+    let appendix = if groups.len() == 1
+        && std::env::var_os("ZG_SEARCH_SUPPLEMENTS_OFF").is_none_or(|value| value != "1")
+    {
         AppendixMode::from_env()?.map(|mode| (mode, options.source_preview))
     } else {
         None
@@ -244,6 +246,7 @@ fn build_context_result(
                     None => diag.clone(),
                     Some(mut merged) => {
                         merged.active |= diag.active;
+                        merged.anchor_tail_eligible |= diag.anchor_tail_eligible;
                         merged.seed_count += diag.seed_count;
                         merged.anchor_count += diag.anchor_count;
                         merged.expanded_candidates += diag.expanded_candidates;

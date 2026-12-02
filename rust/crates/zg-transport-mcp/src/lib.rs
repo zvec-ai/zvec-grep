@@ -527,7 +527,15 @@ impl ZvecGrepMcpServer {
         .await;
 
         Ok(match result {
-            Ok(reply) => search_result_to_tool_result(&reply, preview).into(),
+            Ok(reply) => {
+                if let Err(error) = write_graph_benchmark_observation(&reply) {
+                    return Err(ErrorData::internal_error(
+                        format!("could not record graph benchmark observation: {error}"),
+                        None,
+                    ));
+                }
+                search_result_to_tool_result(&reply, preview).into()
+            }
             Err(error) if error.code() == EngineError::NOT_FOUND => {
                 return self
                     .setup_state
@@ -2664,6 +2672,29 @@ fn search_result_to_tool_result(reply: &ContextResult, preview: SearchPreview) -
         result.meta = Some(rmcp::model::MetaObject(metadata));
     }
     result
+}
+
+// This opt-in file belongs to the harness, outside the tool response seen by the agent.
+fn write_graph_benchmark_observation(reply: &ContextResult) -> std::io::Result<()> {
+    use std::io::Write as _;
+
+    let Some(path) = std::env::var_os("ZG_BENCH_GRAPH_TRACE_FILE") else {
+        return Ok(());
+    };
+    let graph = reply.diagnostics.graph.as_ref();
+    let line = serde_json::json!({
+        "version": 1,
+        "graph_active": graph.is_some_and(|diag| diag.active),
+        "policy": graph.map(|diag| diag.policy.as_str()),
+        "expanded_candidates": graph.map_or(0, |diag| diag.expanded_candidates),
+        "anchor_tail_eligible": graph.is_some_and(|diag| diag.anchor_tail_eligible),
+        "related_count": reply.related.len(),
+        "appendix_present": reply.appendix.is_some(),
+    });
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(path)?
+        .write_all(format!("{line}\n").as_bytes())
 }
 
 #[cfg(test)]

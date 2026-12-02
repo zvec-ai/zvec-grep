@@ -125,7 +125,7 @@ pub(super) fn run_graph_ranking(
         GraphRankingPolicy::LocalRwr => "local_rwr",
     };
 
-    let (selected, related, diag) = score::select_two_track(
+    let (selected, related, mut diag) = score::select_two_track(
         scored.to_vec(),
         expansion,
         query,
@@ -136,6 +136,7 @@ pub(super) fn run_graph_ranking(
         policy_name,
         observation,
     );
+    diag.anchor_tail_eligible = anchor_request.is_some();
     Ok(Some((selected, related, diag)))
 }
 

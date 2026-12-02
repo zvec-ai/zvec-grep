@@ -496,6 +496,8 @@ pub mod result {
     pub struct GraphSearchDiagnostics {
         pub active: bool,
         pub policy: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        pub anchor_tail_eligible: bool,
         pub seed_count: usize,
         pub anchor_count: usize,
         pub expanded_candidates: usize,

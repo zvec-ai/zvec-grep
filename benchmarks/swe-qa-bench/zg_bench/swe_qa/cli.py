@@ -10,6 +10,7 @@ from pathlib import Path
 
 from zg_bench.core.protocol import JUDGE_MODELS
 from zg_bench.reports.aggregate import aggregate_reports
+from zg_bench.settings import DEFAULT_SWE_QA_MODEL
 
 from . import SweQaError
 from .collect import collect_pair
@@ -41,6 +42,7 @@ def _parser() -> argparse.ArgumentParser:
     collect.add_argument("--task", required=True)
     collect.add_argument("--output", type=Path, required=True)
     collect.add_argument("--expected-trials", type=int, default=1)
+    collect.add_argument("--require-graph-trace", action="store_true")
 
     judge = commands.add_parser("judge", help="judge pairs and render the report")
     judge.add_argument("--pairs-root", type=Path, required=True)
@@ -48,7 +50,7 @@ def _parser() -> argparse.ArgumentParser:
     judge.add_argument("--output-dir", type=Path, required=True)
     judge.add_argument("--expected", nargs="+", action="append", required=True)
     judge.add_argument("--attempts", type=int, default=3)
-    judge.add_argument("--model", choices=JUDGE_MODELS, default="glm-5.2")
+    judge.add_argument("--model", choices=JUDGE_MODELS, default=DEFAULT_SWE_QA_MODEL)
 
     aggregate = commands.add_parser(
         "aggregate", help="combine already judged per-task reports"
@@ -82,6 +84,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 task=args.task,
                 output=args.output,
                 expected_trials=args.expected_trials,
+                require_graph_trace=args.require_graph_trace,
             )
             print(
                 json.dumps(

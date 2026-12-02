@@ -95,8 +95,14 @@ class ManualBenchmarkAuthorizationTests(unittest.TestCase):
             set(self.workflow["on"]), {"workflow_dispatch", "workflow_call"}
         )
         model = self.workflow["on"]["workflow_dispatch"]["inputs"]["model"]
-        self.assertEqual(model["default"], "glm-5.2")
-        self.assertEqual(set(model["options"]), {"glm-5.2", "qwen3.8-max"})
+        self.assertEqual(model["default"], "qwen4-max")
+        callable_model = self.workflow["on"]["workflow_call"]["inputs"]["model"]
+        self.assertEqual(callable_model["default"], model["default"])
+        wrapper = yaml.load(
+            (ROOT / ".github/workflows/zg-bench.yml").read_text(), Loader=yaml.BaseLoader
+        )
+        self.assertNotIn("model", wrapper["jobs"]["e2e"]["with"])
+        self.assertEqual(set(model["options"]), {"glm-5.2", "qwen3.8-max", "qwen4-max"})
         embedding = self.workflow["on"]["workflow_dispatch"]["inputs"]["embedding"]
         self.assertEqual(embedding["default"], "local")
         self.assertEqual(set(embedding["options"]), {"local", "remote"})
@@ -106,6 +112,16 @@ class ManualBenchmarkAuthorizationTests(unittest.TestCase):
             ],
             "main",
         )
+        for trigger in ("workflow_dispatch", "workflow_call"):
+            graph = self.workflow["on"][trigger]["inputs"]["graph_ranking"]
+            self.assertEqual(graph["default"], "false")
+            self.assertEqual(graph["type"], "boolean")
+        pair = next(
+            step for step in self.workflow["jobs"]["run-pair"]["steps"]
+            if step.get("name") == "Run baseline and zvec-grep on the same runner"
+        )
+        self.assertIn("inputs.graph_ranking", pair["env"]["ZG_BENCH_GRAPH_RANKING"])
+        self.assertIn("--profile all", pair["run"])
 
     def test_every_job_checks_current_permissions_before_checkout_or_model_secrets(
         self,

@@ -220,6 +220,33 @@ def render_report(report: dict[str, Any]) -> str:
                 )
             )
 
+    graph_rows = []
+    for case in report["cases"]:
+        observed = [
+            trial["graph_search"]
+            for trial in case["profiles"]["zvec-grep"].get("trials", [])
+            if "graph_search" in trial
+        ]
+        if observed:
+            total = sum(row["searches"] for row in observed)
+            active = sum(row["graph_active"] for row in observed)
+            eligible = sum(row["anchor_tail_eligible"] for row in observed)
+            graph_rows.append(f"| {case['task_id']} | {total} | {active} | {eligible} |")
+    if graph_rows:
+        lines.extend(
+            (
+                "### Observed graph search",
+                "",
+                "Counts cover successful ZG search calls for all completed tasks. "
+                "Anchor eligibility counts calls that met the conditions for tail replacement.",
+                "",
+                "| Case | Searches | Graph ranking ran | Anchor tail eligible |",
+                "|---|---:|---:|---:|",
+                *graph_rows,
+                "",
+            )
+        )
+
     completion_statement = (
         "The completion gate failed because one or more expected tasks did not produce a valid judged pair. "
         "The displayed Aggregate covers completed tasks only."

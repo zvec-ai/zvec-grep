@@ -11,7 +11,11 @@ from typing import Any
 from unittest.mock import patch
 
 from zg_bench.agents.zvec_grep import ZvecGrepMixin
-from zg_bench.settings import ZVEC_GREP_INDEX_SEED_ENV
+from zg_bench.settings import (
+    ZVEC_GREP_GRAPH_INDEXING_ENV,
+    ZVEC_GREP_GRAPH_RANKING_ENV,
+    ZVEC_GREP_INDEX_SEED_ENV,
+)
 
 
 @dataclass
@@ -110,8 +114,10 @@ class _SetupHarness(ZvecGrepMixin, _SetupBase):
         *,
         secret: str | None = None,
         index_ignore_file: Path | None = None,
+        mcp_target: str | None = None,
     ) -> None:
         self.agent_commands: list[str] = []
+        self.mcp_install_env: dict[str, str] = {}
         self.root_commands: list[str] = []
         self.setup_metadata: dict[str, Any] = {}
         with patch.dict(
@@ -126,6 +132,7 @@ class _SetupHarness(ZvecGrepMixin, _SetupBase):
                     str(index_ignore_file) if index_ignore_file is not None else None
                 ),
                 zvec_grep_package_sha256="a" * 64,
+                mcp_target=mcp_target,
             )
         self._embedding_api_key = secret
 
@@ -168,6 +175,15 @@ class _SetupHarness(ZvecGrepMixin, _SetupBase):
             return _Result(stdout="index built")
         if command == "zg --status --check-ready":
             return _Result(stdout="\N{CHECK MARK} Workspace index is ready")
+        if "graphIndexing" in command or command.startswith("zg --server off && "):
+            return _Result()
+        if command == "zg --install --target opencode --yes":
+            self.mcp_install_env = kwargs.get("env", {})
+            return _Result()
+        if command == "zg --server status --check-ready":
+            return _Result(stdout="Server: ready\n")
+        if "graph-probe.mjs --create-fixture" in command:
+            return _Result(stdout='[{"version":1}]\n')
         if command == "rm -rf -- .zvec-grep":
             shutil.rmtree(index_dir, ignore_errors=True)
             return _Result()
@@ -219,6 +235,10 @@ class InstallZvecGrepTests(unittest.IsolatedAsyncioTestCase):
             "zg --index --embedding qwen/text-embedding-v4",
         )
         self.assertNotIn("--allow-remote", index_command)
+        self.assertEqual(
+            ZvecGrepMixin._index_command("local/potion-code-16m-v2", graph=True),
+            "zg --index --embedding local/potion-code-16m-v2 --graph",
+        )
         self.assertIsNone(
             ZvecGrepMixin._authorization_command("local/embeddinggemma-300m")
         )
@@ -387,6 +407,89 @@ class InstallZvecGrepTests(unittest.IsolatedAsyncioTestCase):
                     "index_ignore_sha256"
                 ],
             )
+
+    async def test_graph_indexing_opt_in_indexes_with_graph_and_changes_seed_identity(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            with patch.dict(os.environ, {ZVEC_GREP_GRAPH_INDEXING_ENV: "1"}):
+                environment = _FakeEnvironment(root / "container")
+                harness = _SetupHarness(root / "seed-cache")
+
+                await harness.setup(environment)
+
+            self.assertIn(
+                "zg --index --embedding local/potion-code-16m-v2 --graph",
+                harness.agent_commands,
+            )
+            self.assertTrue(harness.setup_metadata["graph_indexing"])
+            self.assertIs(
+                harness.setup_metadata["index_seed_identity"]["graph_indexing"], True
+            )
+
+            # without the opt-in the identity keeps its previous shape, so
+            # existing graph-less seeds stay valid
+            without = dict(harness.setup_metadata["index_seed_identity"])
+            without.pop("graph_indexing")
+            self.assertNotEqual(
+                ZvecGrepMixin._index_seed_key(without),
+                harness.setup_metadata["index_seed_key"],
+            )
+            plain = _SetupHarness(root / "seed-cache-other")
+            self.assertFalse(plain._graph_indexing)
+            self.assertNotIn("--graph", ZvecGrepMixin._index_command("local/m"))
+
+    async def test_graph_ranking_starts_mcp_with_the_candidate_policies(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            with patch.dict(os.environ, {ZVEC_GREP_GRAPH_RANKING_ENV: "1"}):
+                harness = _SetupHarness(root / "seed-cache", mcp_target="opencode")
+                await harness.setup(_FakeEnvironment(root / "container"))
+
+        self.assertTrue(harness.setup_metadata["graph_indexing"])
+        self.assertIn(
+            "zg --index --embedding local/potion-code-16m-v2 --graph",
+            harness.agent_commands,
+        )
+        stop = next(i for i, cmd in enumerate(harness.agent_commands) if cmd.startswith("zg --server off"))
+        self.assertLess(next(i for i, cmd in enumerate(harness.agent_commands) if "graphIndexing" in cmd), stop)
+        self.assertLess(
+            stop,
+            harness.agent_commands.index("zg --install --target opencode --yes"),
+        )
+        self.assertEqual(
+            harness.mcp_install_env,
+            {
+                "ZG_GRAPH_SEARCH_POLICY": "pattern_two_track",
+                "ZG_SELECTION_POLICY": "complement",
+                "ZG_GRAPH_ANCHOR_TAIL": "1",
+                "ZG_SEARCH_SUPPLEMENTS_OFF": "1",
+                "ZG_SEARCH_APPENDIX": "",
+                "ZG_BENCH_GRAPH_TRACE_FILE": "/logs/agent/zvec-grep-graph-search.jsonl",
+            },
+        )
+        self.assertEqual(
+            harness.setup_metadata["graph_ranking_environment"], harness.mcp_install_env
+        )
+        self.assertEqual(harness.setup_metadata["graph_ranking_probe"], [{"version": 1}])
+
+    async def test_explicit_graph_off_overrides_legacy_indexing(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            with patch.dict(os.environ, {
+                ZVEC_GREP_GRAPH_RANKING_ENV: "0",
+                ZVEC_GREP_GRAPH_INDEXING_ENV: "1",
+            }):
+                harness = _SetupHarness(root / "seed-cache", mcp_target="opencode")
+                await harness.setup(_FakeEnvironment(root / "container"))
+
+        self.assertFalse(harness.setup_metadata["graph_indexing"])
+        self.assertIn(
+            "zg --index --embedding local/potion-code-16m-v2", harness.agent_commands
+        )
+        self.assertNotIn("graph_ranking_probe", harness.setup_metadata)
+        self.assertEqual(harness.mcp_install_env, {})
 
     async def test_host_seed_roundtrip_restores_and_skips_cold_index(self) -> None:
         secret = "embedding-secret-must-not-be-persisted"

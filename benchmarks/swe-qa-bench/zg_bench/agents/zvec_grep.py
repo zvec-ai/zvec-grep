@@ -21,6 +21,9 @@ from ..settings import (
     ZVEC_GREP_BINDING_PACKAGE,
     ZVEC_GREP_EMBEDDING,
     ZVEC_GREP_EMBEDDING_ENDPOINT,
+    ZVEC_GREP_GRAPH_INDEXING_ENV,
+    ZVEC_GREP_GRAPH_RANKING_ENV,
+    ZVEC_GREP_GRAPH_TRACE_FILENAME,
     ZVEC_GREP_INDEX_SEED_ENV,
     ZVEC_GREP_INDEX_SEED_FORMAT_VERSION,
     ZVEC_GREP_PACKAGE,
@@ -28,6 +31,7 @@ from ..settings import (
 )
 
 _SETUP_METADATA_FILENAME = "zvec-grep-setup.json"
+_GRAPH_TRACE_PATH = f"/logs/agent/{ZVEC_GREP_GRAPH_TRACE_FILENAME}"
 _INDEX_IGNORE_TARGET = ".zg-bench-index.ignore"
 _MAX_METADATA_OUTPUT_CHARS = 20_000
 _NVM_INIT = 'if [ -s "$HOME/.nvm/nvm.sh" ]; then . "$HOME/.nvm/nvm.sh"; fi;'
@@ -35,6 +39,11 @@ _NVM_INIT = 'if [ -s "$HOME/.nvm/nvm.sh" ]; then . "$HOME/.nvm/nvm.sh"; fi;'
 
 class ZvecGrepMixin:
     """Provision zvec-grep before an installed Harbor agent starts."""
+
+    # `zg --index` does not build the code graph unless asked; the graph search
+    # path then falls back silently. Only the graph-capable candidate honours this.
+    _graph_indexing = False
+    _graph_ranking = False
 
     def __init__(
         self,
@@ -106,6 +115,17 @@ class ZvecGrepMixin:
         )
         self._index_ignore_file = resolved_index_ignore_file
         self._mcp_target = mcp_target
+        graph_ranking = os.environ.get(ZVEC_GREP_GRAPH_RANKING_ENV)
+        if graph_ranking is not None:
+            graph_ranking = graph_ranking.strip()
+            if graph_ranking not in ("0", "1"):
+                raise ValueError(f"{ZVEC_GREP_GRAPH_RANKING_ENV} must be 0 or 1")
+        self._graph_ranking = graph_ranking == "1"
+        self._graph_indexing = (
+            self._graph_ranking
+            if graph_ranking is not None
+            else os.environ.get(ZVEC_GREP_GRAPH_INDEXING_ENV, "").strip() == "1"
+        )
         self._zvec_grep_package_sha256 = zvec_grep_package_sha256
         self._api_key_source = api_key_source
         self._embedding_api_key = api_key
@@ -131,6 +151,7 @@ class ZvecGrepMixin:
             "binding_package": self._zvec_binding_package,
             "embedding_model": self._embedding_model,
             "api_key_source": self._api_key_source,
+            "graph_indexing": self._graph_indexing,
         }
         if self._embedding_endpoint is not None:
             metadata["embedding_endpoint"] = self._embedding_endpoint
@@ -242,6 +263,7 @@ class ZvecGrepMixin:
                             if self._index_ignore_file is not None
                             else None
                         ),
+                        graph=self._graph_indexing,
                     ),
                     cwd=workdir,
                 )
@@ -359,6 +381,7 @@ class ZvecGrepMixin:
             "binding_package": self._zvec_binding_package,
             "embedding_model": self._embedding_model,
             "index_ignore_sha256": self._index_ignore_sha256(),
+            **({"graph_indexing": True} if self._graph_indexing else {}),
             "platform": "linux/amd64",
             "workdir": workdir,
         }
@@ -524,6 +547,36 @@ class ZvecGrepMixin:
         mcp_started = time.monotonic()
         install_kwargs: dict[str, Any] = {"cwd": workdir}
         install_environment = self._mcp_install_environment()
+        if self._graph_ranking:
+            await self.exec_as_agent(
+                environment,
+                command=(
+                    "node -e 'const manifest = require(\"./.zvec-grep/manifest.json\"); "
+                    "if (manifest.index.descriptor.graphIndexing !== true) "
+                    "throw new Error(\"graph index required\")' && "
+                    "test -s .zvec-grep/index/graph/graph.sqlite"
+                ),
+                cwd=workdir,
+            )
+            ranking_environment = {
+                "ZG_GRAPH_SEARCH_POLICY": "pattern_two_track",
+                "ZG_SELECTION_POLICY": "complement",
+                "ZG_GRAPH_ANCHOR_TAIL": "1",
+                "ZG_SEARCH_SUPPLEMENTS_OFF": "1",
+                "ZG_SEARCH_APPENDIX": "",
+                "ZG_BENCH_GRAPH_TRACE_FILE": _GRAPH_TRACE_PATH,
+            }
+            install_environment = {
+                **(install_environment or {}),
+                **ranking_environment,
+            }
+            metadata["graph_ranking_environment"] = ranking_environment
+            # Indexing can start a daemon before the search policies are set.
+            await self.exec_as_agent(
+                environment,
+                command=f"zg --server off && : > {shlex.quote(_GRAPH_TRACE_PATH)}",
+                cwd=workdir,
+            )
         if install_environment is not None:
             install_kwargs["env"] = install_environment
         mcp_result = await self.exec_as_agent(
@@ -558,6 +611,33 @@ class ZvecGrepMixin:
             raise RuntimeError(
                 "zvec-grep MCP setup completed but the server did not report ready"
             )
+        if self._graph_ranking:
+            metadata["graph_ranking_probe"] = await self._verify_graph_ranking(
+                environment
+            )
+
+    async def _verify_graph_ranking(
+        self, environment: BaseEnvironment
+    ) -> list[dict[str, Any]]:
+        script = "/tmp/zg-bench-graph-probe.mjs"
+        await environment.upload_file(
+            Path(__file__).with_name("graph_probe.mjs"), script
+        )
+        result = await self.exec_as_agent(
+            environment,
+            command=(
+                "set -e\n"
+                "probe_root=$(mktemp -d)\n"
+                f"trap 'rm -rf -- \"$probe_root\" {script}' EXIT\n"
+                f"node {script} --create-fixture \"$probe_root\"\n"
+                'zg --index "$probe_root" --mode direct --graph '
+                "--embedding local/potion-code-16m-v2 --device cpu >&2\n"
+                f'node {script} "$probe_root" {shlex.quote(_GRAPH_TRACE_PATH)}\n'
+                f": > {shlex.quote(_GRAPH_TRACE_PATH)}"
+            ),
+            timeout_sec=180,
+        )
+        return json.loads(result.stdout)
 
     def _mcp_install_environment(self) -> dict[str, str] | None:
         """Return target-specific environment for `zg --install`."""
@@ -750,11 +830,13 @@ class ZvecGrepMixin:
 
     @staticmethod
     def _index_command(
-        embedding_model: str, *, ignore_file: str | None = None
+        embedding_model: str, *, ignore_file: str | None = None, graph: bool = False
     ) -> str:
         command = f"zg --index --embedding {shlex.quote(embedding_model)}"
         if ignore_file is not None:
             command += f" --ignore-file {shlex.quote(ignore_file)}"
+        if graph:
+            command += " --graph"
         return command
 
     def _index_ignore_sha256(self) -> str | None:

@@ -106,6 +106,30 @@ class TaskReportAttemptTests(unittest.TestCase):
         self.assertEqual(result["selected"][0]["attempt"], 1)
         self.assertIn("checksum mismatch", result["ignored"][0]["reason"])
 
+    def test_graph_report_requires_trial_counts_and_retains_them(self):
+        task = EXPECTED_TASK_IDS[0]
+        directory = self.report(task, 2)
+        self.identity = run_identity({**self.env, "BENCH_GRAPH_RANKING": "1"})
+        with self.assertRaisesRegex(SweQaError, "no search observations"):
+            stamp_report(directory, self.identity)
+
+        path = directory / "report.json"
+        report = json.loads(path.read_text())
+        trials = report["cases"][0]["profiles"]["zvec-grep"]["trials"]
+        for trial in trials:
+            trial["graph_search"] = {"searches": 3, "graph_active": 2, "anchor_tail_eligible": 1}
+        _write_json(path, report)
+        stamp_report(directory, self.identity)
+        self.select([task])
+
+        output = self.root / "aggregate"
+        result = aggregate_reports(
+            reports_root=self.root / "selected", output_dir=output, expected=[task]
+        )
+        collected = result["cases"][0]["profiles"]["zvec-grep"]["trials"]
+        self.assertEqual(collected[0]["graph_search"], trials[0]["graph_search"])
+        self.assertIn(f"| {task} | 15 | 10 | 5 |", (output / "report.md").read_text())
+
     def test_other_candidates_runs_or_configurations_are_not_reused(self):
         task = EXPECTED_TASK_IDS[0]
         changes = {

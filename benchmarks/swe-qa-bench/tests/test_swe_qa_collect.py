@@ -21,9 +21,42 @@ from swe_qa_fixtures import (
 )
 from zg_bench.swe_qa import SweQaError
 from zg_bench.swe_qa.collect import collect_pair
+from zg_bench.settings import ZVEC_GREP_GRAPH_TRACE_FILENAME
 
 
 class CollectTests(unittest.TestCase):
+    def test_graph_trace_is_required_and_counts_effective_searches(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            for profile in ("baseline", "zvec-grep"):
+                _write_harbor_job(
+                    root, profile=profile, trials=[_harbor_trial(
+                        f"reflex-6-{profile}-a", answer="answer", input_tokens=100,
+                        output_tokens=10, tool_calls=3, agent_wall_seconds=10, cost_usd=None,
+                    )],
+                )
+            args = dict(runs_dir=root, task="reflex:6", output=root / "pair.json",
+                        require_graph_trace=True)
+            with self.assertRaisesRegex(SweQaError, "could not read graph search observations"):
+                collect_pair(**args)
+
+            trace = (root / "fixture-reflex-6-zvec-grep" / "reflex-6-zvec-grep-a"
+                     / "agent" / ZVEC_GREP_GRAPH_TRACE_FILENAME)
+            rows = [{"version": 1, "related_count": 0, "appendix_present": False,
+                     "graph_active": active, "anchor_tail_eligible": eligible}
+                    for active, eligible in [(True, False), (True, True), (False, False)]]
+            trace.write_text("".join(json.dumps(row) + "\n" for row in rows))
+            pair = collect_pair(**args)
+            self.assertNotIn("graph_search", pair["profiles"]["baseline"]["trials"][0])
+            self.assertEqual(pair["profiles"]["zvec-grep"]["trials"][0]["graph_search"], {
+                "searches": 3, "graph_active": 2, "anchor_tail_eligible": 1,
+            })
+
+            rows[0]["related_count"] = 1
+            trace.write_text("".join(json.dumps(row) + "\n" for row in rows))
+            with self.assertRaisesRegex(SweQaError, "invalid graph search observation"):
+                collect_pair(**args)
+
     def test_collects_three_sorted_trials_from_each_harbor_job(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
