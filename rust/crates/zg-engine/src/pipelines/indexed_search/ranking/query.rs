@@ -9,6 +9,7 @@ pub(in crate::pipelines::indexed_search) struct QueryFeatures {
     query_tokens: std::collections::HashSet<String>,
     pub(super) paths: Vec<String>,
     explicit_names: Vec<String>,
+    whole_queries: Vec<String>,
     pub(in crate::pipelines::indexed_search) usages: bool,
     pub(super) tests: bool,
     pub(super) examples: bool,
@@ -80,6 +81,16 @@ impl QueryFeatures {
                 .map(str::to_owned)
                 .collect(),
             explicit_names,
+            whole_queries: query
+                .lines()
+                .map(|line| {
+                    let text = line.trim();
+                    text.strip_prefix('`')
+                        .and_then(|text| text.strip_suffix('`'))
+                        .unwrap_or(text)
+                        .replace('.', "::")
+                })
+                .collect(),
             requested_kind,
             usages: ["usage", "usages", "callers", "references"]
                 .iter()
@@ -118,6 +129,39 @@ impl QueryFeatures {
                 || lower.contains("第三方"),
             generated: lower.contains("generated code") || lower.contains("生成代码"),
         }
+    }
+
+    pub(super) fn directly_names_symbol(&self, code: &CodeMetadata) -> bool {
+        let Some(name) = code.symbol_name.as_deref().filter(|name| !name.is_empty()) else {
+            return false;
+        };
+        let name = name.replace('.', "::");
+        let qualified = code
+            .scope
+            .as_deref()
+            .filter(|scope| !scope.is_empty())
+            .map(|scope| format!("{}::{name}", scope.replace('.', "::")));
+        let package_qualified = code
+            .package
+            .as_deref()
+            .filter(|package| !package.is_empty())
+            .map(|package| {
+                format!(
+                    "{}::{}",
+                    package.replace('.', "::"),
+                    qualified.as_deref().unwrap_or(&name)
+                )
+            });
+        self.whole_queries.iter().any(|query| {
+            let query = if code.symbol_type == Some(SymbolType::Function) {
+                query.strip_suffix("()").unwrap_or(query)
+            } else {
+                query.as_str()
+            };
+            query == name
+                || qualified.as_deref() == Some(query)
+                || package_qualified.as_deref() == Some(query)
+        })
     }
 
     pub(in crate::pipelines::indexed_search) fn explicit_names(&self) -> &[String] {

@@ -310,6 +310,7 @@ impl Request {
                     matched_by: MatchedBy::Graph,
                     trace: None,
                     graph_evidence: None,
+                    nested_excerpt: None,
                 }
             };
             if anchors.get(&id) == Some(&true) {

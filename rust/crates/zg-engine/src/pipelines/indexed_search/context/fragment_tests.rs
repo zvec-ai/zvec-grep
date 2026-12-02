@@ -47,6 +47,7 @@ fn hit_with_fragment(source: &str, start: usize, end: usize) -> SearchHit {
         matched_by: MatchedBy::Fts,
         trace: None,
         graph_evidence: None,
+        nested_excerpt: None,
     }
 }
 

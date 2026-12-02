@@ -122,6 +122,7 @@ fn fixture_hit(
             },
         }),
         graph_evidence: None,
+        nested_excerpt: None,
     }
 }
 

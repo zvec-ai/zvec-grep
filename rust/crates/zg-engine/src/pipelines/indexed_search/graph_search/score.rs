@@ -247,8 +247,8 @@ pub(super) fn select_two_track(
         })
         .collect();
     let complement_pool = (graph_policy == GraphRankingPolicy::PatternTwoTrack
-        && pool_policy == PoolSelectionPolicy::Complement)
-        .then(|| SelectionPool::from_order(&scored, &static_order));
+        && pool_policy.uses_complement())
+    .then(|| SelectionPool::from_order(&scored, &static_order));
 
     // Compute Track 1 additive graph bonus for in-pool items.
     let mut in_pool_boosted = 0usize;
@@ -284,6 +284,12 @@ pub(super) fn select_two_track(
         // Drop any remaining candidates whose span is 100% contained in an already-selected item.
         let before = scored.len();
         scored.retain(|candidate| {
+            if pool_policy == PoolSelectionPolicy::ComplementNested
+                && graph_policy == GraphRankingPolicy::PatternTwoTrack
+                && super::super::ranking::pool_select::directly_named(query, &candidate.hit)
+            {
+                return true;
+            }
             !is_contained_in_selected(
                 candidate.hit.file.id(),
                 &candidate.hit.entity.source_range(),
@@ -762,6 +768,7 @@ fn build_backfilled_hit(
         matched_by: MatchedBy::Graph,
         trace,
         graph_evidence: Some(evidence),
+        nested_excerpt: None,
     }
 }
 

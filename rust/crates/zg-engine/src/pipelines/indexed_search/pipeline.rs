@@ -77,6 +77,7 @@ pub(crate) struct SearchHit {
     pub matched_by: MatchedBy,
     pub trace: Option<SearchHitTrace>,
     pub graph_evidence: Option<GraphEvidence>,
+    pub nested_excerpt: Option<crate::api::context::result::ContentRange>,
 }
 
 #[derive(Clone, Debug)]
@@ -271,7 +272,7 @@ async fn search_with_stage_trace(
     let effective_graph_search = resolve_graph_search_options(&plan.graph_search);
     let pool_policy = super::ranking::PoolSelectionPolicy::from_env();
     let anchor_request = (limit == 10
-        && pool_policy == super::ranking::PoolSelectionPolicy::Complement
+        && pool_policy.uses_complement()
         && effective_graph_search.mode != GraphSearchMode::Off
         && effective_graph_search.policy == GraphRankingPolicy::PatternTwoTrack
         && std::env::var_os("ZG_GRAPH_ANCHOR_TAIL").is_some_and(|v| v == "1"))
@@ -720,6 +721,7 @@ fn candidate_to_hit(
             },
         }),
         graph_evidence: None,
+        nested_excerpt: None,
     }))
 }
 

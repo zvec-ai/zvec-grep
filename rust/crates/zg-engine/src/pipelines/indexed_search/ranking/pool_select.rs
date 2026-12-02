@@ -4,6 +4,7 @@
 //!   static top-20 within exact rendered byte budget
 //! - `complement` (C): B + up to 2 net-coverage-verified complementary swaps (1-for-1 or
 //!   feasible 2-slot combinations) within exact rendered byte budget
+//! - `complement_nested`: C with query-aware nested representatives
 
 use std::collections::{HashMap, HashSet};
 
@@ -23,6 +24,7 @@ pub(in crate::pipelines::indexed_search) enum PoolSelectionPolicy {
     Baseline,
     Dedup,
     Complement,
+    ComplementNested,
 }
 
 impl PoolSelectionPolicy {
@@ -33,8 +35,13 @@ impl PoolSelectionPolicy {
         match raw.trim().to_ascii_lowercase().as_str() {
             "b" | "dedup" => Self::Dedup,
             "c" | "complement" => Self::Complement,
+            "complement_nested" => Self::ComplementNested,
             _ => Self::Baseline,
         }
+    }
+
+    pub(in crate::pipelines::indexed_search) const fn uses_complement(self) -> bool {
+        matches!(self, Self::Complement | Self::ComplementNested)
     }
 
     const fn suffix(self) -> &'static str {
@@ -42,6 +49,7 @@ impl PoolSelectionPolicy {
             Self::Baseline => "",
             Self::Dedup => "+pool_dedup",
             Self::Complement => "+pool_complement",
+            Self::ComplementNested => "+pool_complement_nested",
         }
     }
 }
@@ -134,7 +142,7 @@ impl SelectionPool {
             pool_policy,
         );
 
-        if pool_policy == PoolSelectionPolicy::Complement {
+        if pool_policy.uses_complement() {
             apply_complementary_swaps(
                 &mut selected,
                 &self.static_pool,
@@ -169,6 +177,11 @@ fn apply_dedup_backfill(
     policy: Policy,
     pool_policy: PoolSelectionPolicy,
 ) -> Vec<SearchHit> {
+    let nested = pool_policy == PoolSelectionPolicy::ComplementNested;
+    if nested {
+        prioritize_nested_representatives(&mut selected, query);
+    }
+
     // Only release a slot `j > 0` (always protecting #1) when a higher-ranked item `i < j`
     // in the same file 100% covers `j`'s byte span. Higher-ranked exact methods are never
     // evicted by lower-ranked parent classes because we require `i < j`.
@@ -181,15 +194,21 @@ fn apply_dedup_backfill(
             continue;
         };
         let f_j = selected[j].file.id();
-        let covered_by_higher = (0..j).any(|i| {
-            if selected[i].file.id() != f_j {
+        let representative = (0..j).find(|&i| {
+            let earlier = &selected[i];
+            if nested && directly_named(query, &selected[j]) {
                 return false;
             }
-            byte_interval(&selected[i].entity.source_range())
-                .is_some_and(|(s_i, e_i)| s_i <= s_j && e_j <= e_i)
+            if earlier.file.id() != f_j {
+                return false;
+            }
+            byte_interval(&earlier.entity.source_range()).is_some_and(|(s_i, e_i)| {
+                (s_i <= s_j && e_j <= e_i)
+                    || (nested && directly_named(query, earlier) && s_j <= s_i && e_i <= e_j)
+            })
         });
-        if covered_by_higher {
-            redundant_indices.push(j);
+        if let Some(representative) = representative {
+            redundant_indices.push((j, representative));
         }
     }
 
@@ -202,7 +221,14 @@ fn apply_dedup_backfill(
         .all(|h| h.file.id() == selected[0].file.id());
     let mut current_bytes = total_rendered_bytes(&selected, code_ranks);
 
-    for slot_idx in redundant_indices {
+    for (slot_idx, representative) in redundant_indices {
+        if nested
+            && !covers(&selected[representative], &selected[slot_idx])
+            && !(directly_named(query, &selected[representative])
+                && covers(&selected[slot_idx], &selected[representative]))
+        {
+            continue;
+        }
         let rank = code_ranks[slot_idx];
         let old_bytes = rendered_item_bytes(&selected[slot_idx], rank);
         let kept_ids: HashSet<EntityId> = selected
@@ -225,6 +251,13 @@ fn apply_dedup_backfill(
                 &cand.hit.entity.source_range(),
                 &kept_ranges,
             ) {
+                continue;
+            }
+            if nested
+                && selected.iter().enumerate().any(|(index, hit)| {
+                    index != slot_idx && directly_named(query, hit) && covers(&cand.hit, hit)
+                })
+            {
                 continue;
             }
             let cand_bytes = rendered_item_bytes(&cand.hit, rank);
@@ -254,6 +287,10 @@ fn apply_dedup_backfill(
         if let Some((cand, eff)) = best_cand {
             let cand_bytes = rendered_item_bytes(&cand.hit, rank);
             let want_trace = selected[slot_idx].trace.is_some();
+            if nested {
+                let (kept, replaced) = selected.split_at_mut(slot_idx);
+                inherit_nested_excerpt(&mut kept[representative], &replaced[0], query);
+            }
             selected[slot_idx] = materialize_candidate(
                 cand,
                 eff,
@@ -272,6 +309,78 @@ fn apply_dedup_backfill(
     }
 
     selected
+}
+
+fn covers(outer: &SearchHit, inner: &SearchHit) -> bool {
+    outer.file.id() == inner.file.id()
+        && matches!(outer.entity.metadata(), Some(EntityMetadata::Code(_)))
+        && matches!(inner.entity.metadata(), Some(EntityMetadata::Code(_)))
+        && outer
+            .entity
+            .source_range()
+            .byte_offsets()
+            .zip(inner.entity.source_range().byte_offsets())
+            .is_some_and(|((start, end), (inner_start, inner_end))| {
+                start <= inner_start && inner_end <= end
+            })
+}
+
+pub(in crate::pipelines::indexed_search) fn directly_named(
+    query: &QueryFeatures,
+    hit: &SearchHit,
+) -> bool {
+    match hit.entity.metadata() {
+        Some(EntityMetadata::Code(code)) => query.directly_names_symbol(code),
+        _ => false,
+    }
+}
+
+/// Let a covering result inherit the earliest slot in the shortlist while
+/// keeping an explicitly requested symbol or a result that carries graph evidence.
+fn prioritize_nested_representatives(selected: &mut [SearchHit], query: &QueryFeatures) {
+    for index in 0..selected.len() {
+        let current = &selected[index];
+        if current.graph_evidence.is_some() || directly_named(query, current) {
+            continue;
+        }
+        let preferred = (index + 1..selected.len())
+            .filter(|&other| {
+                let candidate = &selected[other];
+                if directly_named(query, candidate) {
+                    return covers(current, candidate) || covers(candidate, current);
+                }
+                covers(candidate, current) && !covers(current, candidate)
+            })
+            .max_by_key(|&other| {
+                let candidate = &selected[other];
+                let width = candidate
+                    .entity
+                    .source_range()
+                    .byte_offsets()
+                    .map_or(0, |(start, end)| end.saturating_sub(start));
+                (
+                    directly_named(query, candidate),
+                    width,
+                    std::cmp::Reverse(other),
+                )
+            });
+        if let Some(other) = preferred {
+            selected.swap(index, other);
+            // The representative still holds the earlier slot when no refill fits.
+            let (earlier, later) = selected.split_at_mut(other);
+            inherit_nested_excerpt(&mut earlier[index], &later[0], query);
+        }
+    }
+}
+
+fn inherit_nested_excerpt(parent: &mut SearchHit, child: &SearchHit, query: &QueryFeatures) {
+    if parent.nested_excerpt.is_none()
+        && !directly_named(query, parent)
+        && covers(parent, child)
+        && let Ok(target) = super::super::context::context_item_target(child)
+    {
+        parent.nested_excerpt = Some(target.excerpt_range.unwrap_or(target.content_range));
+    }
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -368,7 +477,11 @@ fn apply_complementary_swaps(
         // dropping unique query evidence while allowing positive complementary swaps.
         let replaceable: Vec<usize> = (1..selected.len())
             .rev()
-            .filter(|&idx| !is_protected_slot(&selected[idx], meta_by_id))
+            .filter(|&idx| {
+                !is_protected_slot(&selected[idx], meta_by_id)
+                    && !(pool_policy == PoolSelectionPolicy::ComplementNested
+                        && directly_named(query, &selected[idx]))
+            })
             .collect();
         if replaceable.is_empty() {
             break;
@@ -866,6 +979,7 @@ mod tests {
                 matched_by,
                 trace: None,
                 graph_evidence: None,
+                nested_excerpt: None,
             },
             base,
             static_score,
@@ -878,6 +992,132 @@ mod tests {
             roles: Roles::default(),
             overrides: Roles::default(),
         }
+    }
+
+    #[test]
+    fn nested_representative_keeps_earlier_slot_and_projects_child_excerpt() {
+        let child = make_scored(
+            "child",
+            1,
+            "src/a.py",
+            4,
+            12,
+            "def run",
+            "run",
+            "none",
+            0.7,
+            0.7,
+            MatchedBy::Fts,
+            1,
+        );
+        let parent = make_scored(
+            "parent",
+            1,
+            "src/a.py",
+            0,
+            20,
+            "class Parent\n    def run",
+            "Parent",
+            "none",
+            0.5,
+            0.5,
+            MatchedBy::Fts,
+            2,
+        );
+        let refill = make_scored(
+            "new",
+            2,
+            "b.py",
+            0,
+            1,
+            "x",
+            "x",
+            "none",
+            0.3,
+            0.3,
+            MatchedBy::Fts,
+            3,
+        );
+        let query = QueryFeatures::new("How does execution work?");
+        for (candidates, expected_second) in [(&[refill][..], "new"), (&[][..], "child")] {
+            let hits = apply_dedup_backfill(
+                vec![child.hit.clone(), parent.hit.clone()],
+                candidates,
+                &[1, 2],
+                usize::MAX,
+                &query,
+                Policy::CURRENT,
+                PoolSelectionPolicy::ComplementNested,
+            );
+            assert_eq!(hits[0].entity.id().as_str(), "parent");
+            assert_eq!(hits[1].entity.id().as_str(), expected_second);
+            assert_eq!(
+                hits[0].nested_excerpt,
+                Some(ContentRange::Byte {
+                    start_offset: 4,
+                    end_offset: 12,
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn directly_requested_method_wins_against_its_container() {
+        let parent = make_scored(
+            "parent",
+            1,
+            "src/a.py",
+            0,
+            20,
+            "class Parent\n    def run",
+            "Parent",
+            "none",
+            0.7,
+            0.7,
+            MatchedBy::Fts,
+            1,
+        );
+        let child = make_scored(
+            "child",
+            1,
+            "src/a.py",
+            4,
+            12,
+            "def run",
+            "run",
+            "exact",
+            0.5,
+            0.5,
+            MatchedBy::Fts,
+            2,
+        );
+        let refill = make_scored(
+            "new",
+            2,
+            "b.py",
+            0,
+            1,
+            "x",
+            "x",
+            "none",
+            0.3,
+            0.3,
+            MatchedBy::Fts,
+            3,
+        );
+        let query = QueryFeatures::new("run()");
+        let hits = apply_dedup_backfill(
+            vec![parent.hit.clone(), child.hit],
+            &[parent, refill],
+            &[1, 2],
+            usize::MAX,
+            &query,
+            Policy::CURRENT,
+            PoolSelectionPolicy::ComplementNested,
+        );
+        assert_eq!(hits[0].entity.id().as_str(), "child");
+        assert_eq!(hits[1].entity.id().as_str(), "new");
+        assert!(hits[0].nested_excerpt.is_none());
     }
 
     #[test]

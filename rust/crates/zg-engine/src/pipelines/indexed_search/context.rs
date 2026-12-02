@@ -572,7 +572,7 @@ pub(super) fn context_item_target(hit: &SearchHit) -> Result<ContextItemTarget<'
             content: content_to_text(hit.entity.content()),
             content_range: ContentRange::from_entity(&hit.entity),
             content_role: ContextContentRole::Source,
-            excerpt_range: None,
+            excerpt_range: hit.nested_excerpt.clone(),
         });
     };
     let fragment = &evidence.fragment;
@@ -619,7 +619,7 @@ pub(super) fn context_item_target(hit: &SearchHit) -> Result<ContextItemTarget<'
         content,
         content_range,
         content_role: ContextContentRole::Source,
-        excerpt_range,
+        excerpt_range: hit.nested_excerpt.clone().or(excerpt_range),
     })
 }
 
@@ -737,6 +737,7 @@ mod tests {
             matched_by: MatchedBy::Fts,
             trace: None,
             graph_evidence: None,
+            nested_excerpt: None,
         };
         let target = super::context_item_target(&hit).expect("context");
         assert_eq!(target.content, text);
@@ -821,6 +822,7 @@ mod tests {
             matched_by: MatchedBy::Fts,
             trace: None,
             graph_evidence: None,
+            nested_excerpt: None,
         };
         let target = super::context_item_target(&hit).expect("fragment content");
         assert_eq!(target.content_role, ContextContentRole::Source);
@@ -937,6 +939,7 @@ mod tests {
                 matched_by: MatchedBy::Fts,
                 trace: None,
                 graph_evidence: None,
+                nested_excerpt: None,
             };
             let target = super::context_item_target(&hit).expect("source fragment");
             let start = usize::try_from(bytes.start_offset()).expect("start");
@@ -1024,6 +1027,7 @@ mod tests {
                 matched_by: MatchedBy::Fts,
                 trace: None,
                 graph_evidence: None,
+                nested_excerpt: None,
             }],
             timings: Vec::new(),
         };

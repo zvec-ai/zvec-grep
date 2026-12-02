@@ -1170,6 +1170,7 @@ mod tests {
             matched_by: MatchedBy::Fts,
             trace: None,
             graph_evidence: None,
+            nested_excerpt: None,
         };
         let primary = std::slice::from_ref(&hit);
         let short = primary_source_spans(primary, ContextSourcePreview::Short).unwrap();
@@ -1260,6 +1261,7 @@ mod tests {
             matched_by: MatchedBy::Fts,
             trace: None,
             graph_evidence: None,
+            nested_excerpt: None,
         };
         let caller = || OverloadCaller {
             root: root.path(),
