@@ -61,7 +61,7 @@ use super::{
     input_budget::embedding_input_budget,
     pipeline::{
         IndexEmbeddingRuntime, IndexingContext, TimedScan, get_workspace_index_status,
-        index_workspace_with_snapshot, workspace_index_status_from_files,
+        index_workspace_with_snapshot, unchanged_index_result, workspace_index_status_from_files,
     },
 };
 
@@ -75,6 +75,8 @@ pub(crate) struct WorkspaceIndexService {
     fragment_count_reads: Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(test)]
     fail_fragment_count: bool,
+    #[cfg(test)]
+    writable_store_opens: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl WorkspaceIndexService {
@@ -88,6 +90,8 @@ impl WorkspaceIndexService {
             fragment_count_reads: Arc::default(),
             #[cfg(test)]
             fail_fragment_count: false,
+            #[cfg(test)]
+            writable_store_opens: Arc::default(),
         }
     }
 
@@ -317,6 +321,30 @@ impl WorkspaceIndexService {
             scan,
             rebuilding,
         )?;
+        let extractor = crate::extraction::ExtractionService::new(models.clone(), extraction_cache);
+        if !rebuilding
+            && existing.as_ref().is_some_and(|previous| {
+                let mut unchanged = workspace.clone();
+                unchanged.record_update(previous.updated_epoch_ms());
+                previous == &unchanged
+            })
+            && let Some(indexed) = self
+                .unchanged_index(&workspace, &extractor, &options)
+                .await?
+        {
+            if let Some(reporter) = &options.on_progress {
+                reporter.report(IndexProgress {
+                    phase: IndexProgressPhase::Done,
+                    files_total: Some(0),
+                    files_indexed: Some(0),
+                    files_failed: Some(0),
+                    detail: Some(crate::api::index::progress::DETAIL_INDEXING_COMPLETE.to_owned()),
+                    setup_warning: None,
+                    embedding: None,
+                });
+            }
+            return Ok(indexed);
+        }
         if rebuilding {
             options.changes.clear();
             if let Err(error) = prepare_build(&workspace) {
@@ -326,7 +354,6 @@ impl WorkspaceIndexService {
                 return Err(error);
             }
         }
-        let extractor = crate::extraction::ExtractionService::new(models.clone(), extraction_cache);
         let result = self
             .run_index(
                 &workspace,
@@ -390,6 +417,43 @@ impl WorkspaceIndexService {
         Ok(indexed)
     }
 
+    async fn unchanged_index(
+        &self,
+        workspace: &Workspace,
+        extractor: &crate::extraction::ExtractionService,
+        options: &IndexOptions,
+    ) -> Result<Option<IndexResult>, EngineError> {
+        let storage = IndexStore::open_indexing_snapshot(
+            workspace.layout().index_dir(),
+            workspace
+                .index()
+                .descriptor()
+                .is_some_and(IndexDescriptor::graph),
+        )?;
+        let result = async {
+            if storage.needs_indexing_maintenance()? {
+                return Ok(None);
+            }
+            unchanged_index_result(&IndexingContext {
+                workspace,
+                storage: &storage,
+                scanner: self.scanner.as_ref(),
+                extractor,
+                embedding_models: &[],
+                embedding_concurrency: options.embedding_concurrency,
+                on_progress: options.on_progress.clone(),
+                signal: options.signal.clone(),
+                changes: &options.changes,
+            })
+            .await
+        }
+        .await;
+        let close = storage.close();
+        let result = result?;
+        close?;
+        Ok(result)
+    }
+
     /// Opens the pass storage, runs the pipeline, sweeps cross-file references,
     /// and publishes. The steps are order-dependent — storage closes before the
     /// manifest selects the new generation — so they stay visible in one place.
@@ -410,6 +474,9 @@ impl WorkspaceIndexService {
             workspace.layout().index_dir()
         };
         let descriptor = workspace.index().descriptor().expect("indexed workspace");
+        #[cfg(test)]
+        self.writable_store_opens
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let storage = IndexStore::open(WorkspaceIndexStorageOptions::ReadWrite {
             graph_enabled: descriptor.graph(),
             storage_path: storage_path.to_path_buf(),
@@ -2530,6 +2597,10 @@ mod tests {
             after.source_root(),
             moved.canonicalize().expect("moved root")
         );
+        assert_eq!(
+            serde_json::to_value(&after).expect("saved workspace")["sourceRoot"]["recordedPath"],
+            serde_json::json!(moved.canonicalize().expect("moved root"))
+        );
         models.close();
     }
 
@@ -3096,7 +3167,7 @@ mod tests {
         models.close();
     }
 
-    fn empty_index_options(root: &Path) -> IndexOptions {
+    pub(super) fn empty_index_options(root: &Path) -> IndexOptions {
         IndexOptions {
             root: Some(root.to_path_buf()),
             embedding: Some(EmbeddingModelSpec {
@@ -5072,3 +5143,6 @@ mod tests {
         models.close();
     }
 }
+
+#[cfg(test)]
+mod noop_tests;
