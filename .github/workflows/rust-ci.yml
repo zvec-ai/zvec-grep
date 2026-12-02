@@ -27,6 +27,10 @@ on:
         description: Run only the nightly Linux checks for all configured live model sources
         type: boolean
         default: false
+      nightly_windows_call_resolution:
+        description: Run the full Rust call-resolution suite on Windows
+        type: boolean
+        default: false
       cuda_verify:
         description: Build CUDA-enabled tests and verify real GPU inference on trusted Linux/Windows GPU runners
         type: boolean
@@ -44,7 +48,7 @@ on:
 permissions: {}
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.sha }}-${{ inputs.nightly_model_sources && 'model-sources' || inputs.platform || 'all' }}-${{ inputs.cuda_verify && 'cuda' || 'default' }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.sha }}-${{ inputs.nightly_model_sources && 'model-sources' || inputs.nightly_windows_call_resolution && 'windows-call-resolution' || inputs.platform || 'all' }}-${{ inputs.cuda_verify && 'cuda' || 'default' }}
   cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
 
 defaults:
@@ -138,7 +142,7 @@ jobs:
 
   source:
     name: Resolve source and test platforms
-    if: github.event_name != 'schedule' && !inputs.nightly_model_sources
+    if: github.event_name != 'schedule' && !inputs.nightly_model_sources && !inputs.nightly_windows_call_resolution
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -255,7 +259,8 @@ jobs:
           node-version: 24
       - name: Test installed npm command lifecycle on this OS
         run: node --test scripts/npm-installed-cli.test.mjs scripts/standalone-installer.test.mjs
-      - name: Use a short Windows Cargo home
+      - &windows-cargo-home
+        name: Use a short Windows Cargo home
         if: runner.os == 'Windows'
         shell: python
         run: |
@@ -297,17 +302,19 @@ jobs:
         with:
           prefix-key: rust-ci-v4-test
           workspaces: rust -> target
-          cache-directories: |
+          cache-directories: &test-cache-directories |
             ${{ runner.os == 'Windows' && env.CARGO_HOME || '~/.cargo' }}/llama-cpp-sources/
             ${{ runner.os == 'Windows' && env.CARGO_HOME || '~/.cargo' }}/llama-cpp-runtimes/
             ${{ runner.os == 'macOS' && '~/Library/Caches' || runner.os == 'Windows' && '~/AppData/Local' || '~/.cache' }}/pdfium-rs/
           save-if: ${{ github.event_name != 'pull_request' }}
-      - name: Install cargo-nextest
+      - &install-nextest
+        name: Install cargo-nextest
         uses: taiki-e/install-action@8cca0918f8471c33515202b73f56ab27f2bed283 # v2.87.29
         with:
           tool: cargo-nextest@0.9.148
       # Keep Windows tests on the fast workspace drive, including GPU runners.
-      - name: Keep test temp files on the workspace drive
+      - &windows-test-temp
+        name: Keep test temp files on the workspace drive
         if: runner.os == 'Windows'
         shell: bash
         run: |
@@ -444,7 +451,7 @@ jobs:
       - name: Prepare native library lookup for the compiled executables
         if: ${{ !matrix.cuda || runner.os != 'Linux' }}
         shell: python
-        run: |
+        run: &prepare-native-lookup |
           import os, pathlib, subprocess, sys
           if os.environ["CUDA_VERIFY"] == "true":
               subprocess.run([sys.executable, "scripts/cuda/runtime.py", "--cargo-messages",
@@ -464,7 +471,18 @@ jobs:
                   search_path.write("\n".join(directories) + "\n")
       - name: Run workspace tests
         if: ${{ !matrix.cuda }}
-        run: cargo nextest run --binaries-metadata target/nextest-binaries.json --no-fail-fast
+        shell: bash
+        run: |
+          filter='all()'
+          if [[ "$RUNNER_OS" == Windows && "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            # Exercise path resolution on Windows PRs. The full language suite also runs on Windows nightly.
+            filter='not binary_id(=zg-engine::call_resolution_regressions)
+              or test(=go_subdirectory_module_and_major_version_imports)
+              or test(=typescript_config_comments_inheritance_and_invalid_boundaries)
+              or test(=java_wildcard_imports_respect_package_and_explicit_import_precedence)
+              or test(=rust_split_impls_resolve_relative_modules_within_each_cargo_crate)'
+          fi
+          cargo nextest run --binaries-metadata target/nextest-binaries.json --no-fail-fast -E "$filter"
       - name: Run Windows CUDA workspace tests
         if: matrix.cuda && runner.os == 'Windows'
         run: cargo nextest run --locked --workspace --all-targets --features zg/cuda --no-fail-fast
@@ -676,6 +694,44 @@ jobs:
           path: rust/model-logs/
           if-no-files-found: warn
           retention-days: 7
+
+  windows-call-resolution:
+    name: nightly Rust call resolution on Windows
+    if: github.event_name == 'schedule' || inputs.nightly_windows_call_resolution
+    runs-on: windows-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    env:
+      CUDA_VERIFY: "false"
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          persist-credentials: false
+      - *windows-cargo-home
+      - name: Install the pinned Rust toolchain
+        run: rustup show active-toolchain
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+        with:
+          prefix-key: rust-ci-v4-test
+          shared-key: test
+          workspaces: rust -> target
+          cache-directories: *test-cache-directories
+          save-if: false
+      - *install-nextest
+      - *windows-test-temp
+      - name: Build the Rust call-resolution tests
+        shell: bash
+        run: |
+          mkdir -p target
+          cargo nextest list --locked -p zg-engine --test call_resolution_regressions --list-type binaries-only \
+            --config 'profile.test.package."sha2@0.11".opt-level=3' --message-format json > target/nextest-binaries.json
+      - name: Prepare native library lookup for the compiled executables
+        shell: python
+        run: *prepare-native-lookup
+      - name: Run all call-resolution tests
+        run: cargo nextest run --binaries-metadata target/nextest-binaries.json --no-fail-fast
 
   cuda:
     name: rust CUDA models (${{ matrix.platform }}, no compilation)
