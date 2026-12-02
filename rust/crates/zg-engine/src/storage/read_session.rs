@@ -19,7 +19,7 @@ use crate::{
 
 use super::{IndexStore, types::WorkspaceIndexStorageOptions};
 
-const REAP_INTERVAL: Duration = Duration::from_millis(50);
+const REAP_INTERVAL: Duration = Duration::from_millis(250);
 static CACHES: OnceLock<Mutex<Vec<Weak<CacheInner>>>> = OnceLock::new();
 
 #[derive(Clone)]
