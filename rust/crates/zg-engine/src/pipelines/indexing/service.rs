@@ -2483,7 +2483,15 @@ mod tests {
     mod query_status {
         mod shared_scanner;
 
-        use std::{fs::File, path::Path, sync::Arc, time::Duration};
+        use std::{
+            fs::File,
+            path::{Path, PathBuf},
+            sync::{
+                Arc,
+                atomic::{AtomicUsize, Ordering},
+            },
+            time::Duration,
+        };
         use tempfile::tempdir;
         use tokio::sync::Notify;
         use zg_host_native::{
@@ -2494,12 +2502,26 @@ mod tests {
         use super::{
             ModelRuntimeManager, WorkspaceIndexService, WorkspaceLayout, empty_index_options,
         };
-        use crate::api::context::{
-            ContextOptions,
-            options::{ContextRoute, ContextRouteMode},
+        use crate::api::{
+            context::{
+                ContextOptions,
+                options::{ContextRoute, ContextRouteMode},
+            },
+            index::progress::IndexProgressReporter,
         };
         use crate::{
-            pipelines::indexed_search::service::context,
+            domain::{
+                Content,
+                model::{EmbeddingModelInfo, EmbeddingResult},
+            },
+            models::{
+                EmbeddingConcurrencyDefaults, EmbeddingOptions, EmbeddingPrepareOptions, ModelError,
+            },
+            pipelines::{
+                indexed_search::service::context,
+                indexing::pipeline::{IndexEmbeddingRuntime, IndexingContext, index_workspace},
+            },
+            storage::{IndexStore, types::WorkspaceIndexStorageOptions},
             workspace::{
                 lock::{LockMode, LockWait},
                 manifest::read_workspace_manifest,
@@ -2597,6 +2619,146 @@ mod tests {
             assert_eq!(
                 (status.state.as_str(), status.completed, status.total),
                 ("idle", Some(0), Some(1))
+            );
+        }
+
+        struct FixtureEmbedding(EmbeddingModelInfo);
+
+        #[async_trait::async_trait]
+        impl IndexEmbeddingRuntime for FixtureEmbedding {
+            fn info(&self) -> &EmbeddingModelInfo {
+                &self.0
+            }
+
+            fn concurrency_defaults(&self) -> EmbeddingConcurrencyDefaults {
+                EmbeddingConcurrencyDefaults {
+                    initial: 1,
+                    maximum: 1,
+                }
+            }
+
+            async fn prepare(
+                &self,
+                _options: EmbeddingPrepareOptions,
+                _progress: Option<IndexProgressReporter>,
+            ) -> Result<(), ModelError> {
+                Ok(())
+            }
+
+            async fn embed(
+                &self,
+                contents: &[Vec<Content>],
+                _options: EmbeddingOptions,
+                _progress: Option<IndexProgressReporter>,
+            ) -> Result<EmbeddingResult, ModelError> {
+                let dims = self.0.dimension();
+                Ok(EmbeddingResult {
+                    vectors: contents.iter().map(|_| vec![1.0; dims]).collect(),
+                    truncated: Vec::new(),
+                })
+            }
+        }
+
+        struct ResavingScanner {
+            note: PathBuf,
+            second_edit: &'static str,
+            reads: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl WorkspaceScannerPort for ResavingScanner {
+            async fn discover(
+                &self,
+                request: &ScanRequest,
+                control: &TaskControl,
+            ) -> Result<ScanSnapshot, HostError> {
+                let snapshot = NativeScanner::new().discover(request, control).await?;
+                // Simulate a second save landing between discovery and hash verification.
+                std::fs::write(&self.note, self.second_edit).expect("concurrent save");
+                Ok(snapshot)
+            }
+
+            async fn read_batch(
+                &self,
+                request: &ReadBatchRequest,
+                control: &TaskControl,
+            ) -> Result<Vec<SourceFile>, HostError> {
+                self.reads.fetch_add(1, Ordering::AcqRel);
+                NativeScanner::new().read_batch(request, control).await
+            }
+        }
+
+        #[tokio::test]
+        async fn direct_query_retains_hits_and_stale_status_when_modified_file_is_resaved() {
+            let directory = tempdir().expect("workspace");
+            let root = directory.path();
+            let note = root.join("notes.md");
+            let mut service = WorkspaceIndexService::new();
+            let models = ModelRuntimeManager::new();
+            service
+                .index(&models, empty_index_options(root))
+                .await
+                .expect("empty index");
+            std::fs::write(root.join("main.rs"), "fn needle() {}\n").expect("source");
+            std::fs::write(&note, "initial\n").expect("note");
+            let layout = WorkspaceLayout::new(root.join(".zvec-grep")).expect("layout");
+            let workspace = read_workspace_manifest(root, &layout)
+                .expect("manifest")
+                .expect("workspace");
+            let model_info = workspace
+                .index()
+                .descriptor()
+                .expect("descriptor")
+                .default_embedding_model()
+                .clone();
+            let storage = IndexStore::open(WorkspaceIndexStorageOptions::ReadWrite {
+                graph_enabled: false,
+                storage_path: workspace.layout().index_dir().to_path_buf(),
+                embeddings: vec![model_info.clone()],
+            })
+            .expect("seed storage");
+            let model = FixtureEmbedding(model_info);
+            let native_scanner = NativeScanner::new();
+            let indexed = index_workspace(&IndexingContext {
+                workspace: &workspace,
+                storage: &storage,
+                scanner: &native_scanner,
+                extractor: &crate::extraction::ExtractionService::default(),
+                embedding_models: &[&model],
+                embedding_concurrency: None,
+                on_progress: None,
+                signal: None,
+                changes: &[],
+            })
+            .await
+            .expect("seed index");
+            assert_eq!((indexed.files_added, indexed.files_failed), (2, 0));
+            storage.close().expect("close seed storage");
+
+            std::fs::write(&note, "first edit\n").expect("first edit");
+            let scanner = Arc::new(ResavingScanner {
+                note,
+                second_edit: "longer second edit\n",
+                reads: AtomicUsize::new(0),
+            });
+            service.scanner = scanner.clone();
+            let options = inspected_fts(root);
+            let result = context(&service, &models, &options, None, false)
+                .await
+                .expect("query must keep hits across concurrent save");
+            assert_eq!(scanner.reads.load(Ordering::Acquire), 1);
+            assert_eq!(
+                result
+                    .items
+                    .iter()
+                    .map(|item| item.relative_path.as_path())
+                    .collect::<Vec<_>>(),
+                vec![Path::new("main.rs")]
+            );
+            let status = result.indexing.expect("stale index status");
+            assert_eq!(
+                (status.state.as_str(), status.completed, status.total),
+                ("idle", Some(1), Some(2))
             );
         }
 
