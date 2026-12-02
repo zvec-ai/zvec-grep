@@ -61,8 +61,48 @@ struct StoreState {
     // A failed graph reader must not prevent canonical text/vector reads.
     graph: Result<SqliteGraphStorage, crate::ErrorReport>,
     optimize_marker: PathBuf,
-    needs_optimize: bool,
+    optimize_debt: OptimizeDebt,
     closed: bool,
+}
+
+// Optimize seals and merges zvec segments, rewriting up to a full segment, so
+// small incremental passes defer it until enough changes accumulate.
+const DEFER_OPTIMIZE_FILES: u64 = 1000;
+const DEFER_OPTIMIZE_PASSES: u64 = 32;
+
+#[derive(Default)]
+struct OptimizeDebt {
+    files: u64,
+    passes: u64,
+    // Set for new storage and for an interrupted optimize; never deferred.
+    forced: bool,
+}
+
+impl OptimizeDebt {
+    // An empty or unknown marker is the legacy retry intent and forces an optimize.
+    fn read(marker: &Path) -> EngineResult<Self> {
+        if !file_exists(marker)? {
+            return Ok(Self::default());
+        }
+        let text = fs::read_to_string(marker)
+            .map_err(|error| io_error("read pending optimization", marker, &error))?;
+        let mut parts = text.split_whitespace().map(str::parse::<u64>);
+        Ok(match (parts.next(), parts.next(), parts.next()) {
+            (Some(Ok(files)), Some(Ok(passes)), None) => Self {
+                files,
+                passes,
+                forced: false,
+            },
+            _ => Self {
+                forced: true,
+                ..Self::default()
+            },
+        })
+    }
+
+    fn is_due(&self) -> bool {
+        self.forced || self.files >= DEFER_OPTIMIZE_FILES || self.passes >= DEFER_OPTIMIZE_PASSES
+    }
 }
 
 pub(crate) struct IndexStore {
@@ -203,7 +243,8 @@ impl IndexStore {
         }
         let (mut lock, mut schema, new_storage) = prepare_storage(&path, options.clone())?;
         let optimize_marker = path.join("optimize.pending");
-        let needs_optimize = file_exists(&optimize_marker)?;
+        let mut optimize_debt = OptimizeDebt::read(&optimize_marker)?;
+        optimize_debt.forced |= new_storage;
         let graph_path = path.join("graph").join("graph.sqlite");
         let graph = if graph_enabled {
             let mode = if read_only {
@@ -257,7 +298,7 @@ impl IndexStore {
                 fragments,
                 graph,
                 optimize_marker,
-                needs_optimize,
+                optimize_debt,
                 closed: false,
             }),
             schema: schema.embeddings,
@@ -515,7 +556,7 @@ impl IndexStore {
 
     pub(crate) fn delete_file(&self, file_id: FileId) -> EngineResult<()> {
         self.write(|state| {
-            state.needs_optimize = true;
+            state.optimize_debt.files += 1;
             let old_ids = invalidation_entity_ids(state, file_id)?;
             state.files.mark_deleting(file_id)?;
             if let Ok(graph) = state.graph.as_mut() {
@@ -573,19 +614,36 @@ impl IndexStore {
             return Ok(());
         }
         self.write(|state| {
-            // Also finish indexes created by versions that only flushed writes.
-            if state.needs_optimize || state.fragments.needs_optimize()? {
-                state.needs_optimize = true;
-                // Fragments can finish before another collection fails. Persist retry
-                // intent before starting any worker so reopening retains that work.
-                write_record(&state.optimize_marker, b"")?;
-                optimize(state)?;
-                fs::remove_file(&state.optimize_marker).map_err(|error| {
-                    io_error("clear pending optimization", &state.optimize_marker, &error)
-                })?;
-                // A crash before this removal persists can only cause a safe extra retry.
-                state.needs_optimize = false;
+            let debt = &mut state.optimize_debt;
+            let wrote = debt.files > 0;
+            if wrote {
+                debt.passes += 1;
+            } else if debt.passes == 0 && !debt.forced {
+                // Also finish indexes created by versions that only flushed writes.
+                if !state.fragments.needs_optimize()? {
+                    return Ok(());
+                }
+                state.optimize_debt.forced = true;
             }
+            if !state.optimize_debt.is_due() {
+                if wrote {
+                    // Flush so separate read sessions see the rows; persist the debt across restarts.
+                    flush(state)?;
+                    let OptimizeDebt { files, passes, .. } = state.optimize_debt;
+                    write_record(&state.optimize_marker, format!("{files} {passes}").as_bytes())?;
+                }
+                return Ok(());
+            }
+            state.optimize_debt.forced = true;
+            // Fragments can finish before another collection fails. Persist retry
+            // intent before starting any worker so reopening retains that work.
+            write_record(&state.optimize_marker, b"")?;
+            optimize(state)?;
+            fs::remove_file(&state.optimize_marker).map_err(|error| {
+                io_error("clear pending optimization", &state.optimize_marker, &error)
+            })?;
+            // A crash before this removal persists can only cause a safe extra retry.
+            state.optimize_debt = OptimizeDebt::default();
             Ok(())
         })
     }
@@ -699,7 +757,7 @@ fn replace_file(
         .remove(&file.id())
         .is_some_and(|previous| previous.index_status().is_indexed());
     let paths_changed = previous_indexed != file.index_status().is_indexed();
-    state.needs_optimize = true;
+    state.optimize_debt.files += 1;
     let directories = state.directories.ensure(file.relative_path())?;
     // Encode every projection before removing any of the previous file's data.
     let entity_docs = Entities::prepare(entities)?;

@@ -1631,11 +1631,11 @@ fn finalization_preserves_replacements_and_deletions_after_reopen() {
         .replace_fixture_file(&replacement, &[entry])
         .expect("replacement");
     writer.delete_file(second.id()).expect("deletion");
-    writer.finalize_writes().expect("optimize changed indexes");
+    writer.finalize_writes().expect("defer optimize for a small change");
     writer.close().expect("close writer");
 
     let reader = open(home.path(), true);
-    assert!(vector_index_completeness(&reader, "fixture/fixture-model") >= 1.0);
+    assert!(vector_index_completeness(&reader, "fixture/fixture-model") < 1.0);
     for removed in ["orchard", "vineyard"] {
         assert!(
             reader
@@ -2581,4 +2581,49 @@ fn resolver_keeps_self_receiver_pending_when_the_member_belongs_to_another_class
         .expect("queue");
     assert_eq!(page.refs.len(), 1, "the receiver call stays queued");
     assert!(resolved_edges(&storage, id).is_empty());
+}
+
+#[test]
+fn small_incremental_writes_defer_optimize_and_stay_searchable() {
+    let home = tempfile::tempdir().expect("workspace");
+    let model = "fixture/fixture-model";
+    let writer = open(home.path(), false);
+    let (file, entry) = fixture(Some(&writer), "first", "orchard", vec![1.0, 0.0, 0.0]);
+    writer.replace_fixture_file(&file, &[entry]).expect("first file");
+    writer.finalize_writes().expect("first build optimizes");
+    assert!(vector_index_completeness(&writer, model) >= 1.0);
+    writer.close().expect("close first build");
+
+    let writer = open(home.path(), false);
+    let (second, entry) = fixture(Some(&writer), "second", "vineyard", vec![0.0, 1.0, 0.0]);
+    writer.replace_fixture_file(&second, &[entry]).expect("second file");
+    writer.finalize_writes().expect("deferred optimize");
+    assert!(vector_index_completeness(&writer, model) < 1.0);
+    writer.close().expect("close deferred pass");
+    assert_eq!(
+        fs::read_to_string(home.path().join("optimize.pending")).expect("debt marker"),
+        "1 1"
+    );
+
+    let reader = open(home.path(), true);
+    assert_eq!(reader.search_fts("vineyard", 10, None).expect("FTS").len(), 1);
+    let hits = reader
+        .search_vector(model, &[0.0, 1.0, 0.0], 10, None)
+        .expect("ANN");
+    assert_eq!(hits.len(), 2);
+    assert_eq!(hits[0].file_id, second.id());
+    reader.close().expect("close reader");
+
+    let writer = open(home.path(), false);
+    writer
+        .write(|state| {
+            state.optimize_debt.passes = DEFER_OPTIMIZE_PASSES - 1;
+            Ok(())
+        })
+        .expect("near the pass limit");
+    let (third, entry) = fixture(Some(&writer), "third", "harvest", vec![0.0, 0.0, 1.0]);
+    writer.replace_fixture_file(&third, &[entry]).expect("third file");
+    writer.finalize_writes().expect("due optimize");
+    assert!(vector_index_completeness(&writer, model) >= 1.0);
+    assert!(!home.path().join("optimize.pending").exists());
 }
