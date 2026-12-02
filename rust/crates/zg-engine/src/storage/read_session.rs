@@ -20,6 +20,8 @@ use crate::{
 use super::{IndexStore, types::WorkspaceIndexStorageOptions};
 
 const REAP_INTERVAL: Duration = Duration::from_millis(250);
+// Eight lab readers added 280 FDs and 466 MiB RSS; four fits the usual four-workspace load.
+const MAX_IDLE_SESSIONS: usize = 4;
 static CACHES: OnceLock<Mutex<Vec<Weak<CacheInner>>>> = OnceLock::new();
 
 #[derive(Clone)]
@@ -238,6 +240,7 @@ impl CacheInner {
             .iter()
             .map(|(home, slot)| (home.clone(), Arc::clone(slot)))
             .collect::<Vec<_>>();
+        let mut idle = Vec::new();
         for (home, slot) in entries {
             // A cold open or another retirement must not stall maintenance of
             // other workspaces. It will be considered on the next pass.
@@ -253,10 +256,34 @@ impl CacheInner {
                 if now.saturating_duration_since(cached.last_used) < self.idle_timeout
                     && can_retain_read_cache(&cached.layout)
                 {
+                    idle.push((cached.last_used, home, Arc::clone(&slot)));
                     continue;
                 }
                 entry.take();
             }
+            drop(entry);
+            let mut state = lock(&self.state);
+            if Arc::strong_count(&slot) == 2
+                && state
+                    .entries
+                    .get(&home)
+                    .is_some_and(|current| Arc::ptr_eq(current, &slot))
+            {
+                state.entries.remove(&home);
+            }
+        }
+        let excess = idle.len().saturating_sub(MAX_IDLE_SESSIONS);
+        idle.sort_unstable_by_key(|(last_used, _, _)| *last_used);
+        for (last_used, home, slot) in idle.into_iter().take(excess) {
+            let Ok(mut entry) = slot.entry.try_lock() else {
+                continue;
+            };
+            if !entry.as_ref().is_some_and(|cached| {
+                Arc::strong_count(&cached.session) == 1 && cached.last_used == last_used
+            }) {
+                continue;
+            }
+            entry.take();
             drop(entry);
             let mut state = lock(&self.state);
             if Arc::strong_count(&slot) == 2
