@@ -1163,11 +1163,11 @@ fn normalize_event(
         };
         let depth = relative.components().count();
         if metadata.is_dir() {
-            normalized.refresh_registration |= topology_event;
             if root.recursive
                 && root.max_depth.is_none_or(|maximum| depth < maximum)
                 && root.policy.can_descend(path)?
             {
+                normalized.refresh_registration |= topology_event;
                 normalized
                     .changes
                     .push(WorkspaceChange::RescanDirectory(relative));
@@ -1665,6 +1665,18 @@ mod tests {
             result.changes,
             vec![WorkspaceChange::RescanDirectory(PathBuf::new())]
         );
+    }
+
+    #[test]
+    fn excluded_directory_creation_does_not_reenumerate_all_watch_directories() {
+        let temporary = tempfile::tempdir().expect("fixture");
+        let path = temporary.path().join("blocked");
+        fs::create_dir(&path).expect("excluded directory");
+        let spec = test_root(temporary.path(), temporary.path().join(".rules"));
+        let event = Event::new(EventKind::Create(CreateKind::Folder)).add_path(path);
+        let result = normalize_event(&spec, false, &event).expect("excluded creation");
+        assert!(result.changes.is_empty());
+        assert!(!result.refresh_registration);
     }
 
     #[test]
