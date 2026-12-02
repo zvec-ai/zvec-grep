@@ -55,17 +55,17 @@ pub(super) fn file_freshness_status(workspace_root: &Path, file: &FileRecord) ->
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::cell::Cell;
 
     use super::*;
     use crate::domain::{FileId, FileIndexStatus, FileSnapshot, SourcePath};
 
     thread_local! {
-        pub(super) static SOURCE_READS: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+        pub(crate) static SOURCE_READS: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
     }
 
-    fn fixture() -> (tempfile::TempDir, FileRecord) {
+    pub(crate) fn fixture() -> (tempfile::TempDir, FileRecord) {
         let directory = tempfile::tempdir().expect("workspace");
         let bytes = vec![b'a'; 4 * 1024 * 1024];
         fs::write(directory.path().join("source.txt"), &bytes).expect("source");
