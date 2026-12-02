@@ -19,6 +19,13 @@ MODELS = (
 MARKER = "cuda_cli_e2e_marker"
 
 
+def configure_utf8_stdio():
+    """Keep redirected Windows diagnostics independent of the active code page."""
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8")
+
+
 def cargo_environment(binary, environment):
     """Do not let test/packaging overrides repair a Cargo executable's lookup.
 
@@ -48,6 +55,7 @@ def cargo_environment(binary, environment):
 
 def configure_windows_cuda_paths(root):
     """CUDA 13 puts runtime DLLs in bin/x64; older toolkits use bin."""
+    configure_utf8_stdio()
     root = Path(root).resolve(strict=True)
     directories = [directory for directory in (root / "bin" / "x64", root / "bin")
                    if directory.is_dir()]
@@ -67,12 +75,14 @@ def configure_windows_cuda_paths(root):
 
 def verify_windows_cuda_plugin(plugin, cuda_major, logs, library_directories=()):
     """Load each dependency and the plugin in separate processes, without inference."""
+    configure_utf8_stdio()
     if os.name != "nt":
         raise RuntimeError("Windows CUDA DLL validation requires Windows")
     plugin = Path(plugin).resolve()
     logs = Path(logs)
     logs.mkdir(parents=True, exist_ok=True)
     environment = dict(os.environ)
+    environment["PYTHONIOENCODING"] = "utf-8"
     # Packaged zg adds its sibling lib directory through its Windows DLL hook.
     # Rust test executables instead inherit the directories prepared by Rust CI.
     paths = [str(Path(directory).resolve()) for directory in library_directories]
@@ -105,7 +115,7 @@ print(path.value)
             try:
                 result = subprocess.run([sys.executable, "-c", probe, library,
                                          "plugin" if library == str(plugin) else "runtime"],
-                                        env=environment, capture_output=True, text=True,
+                                        env=environment, capture_output=True, encoding="utf-8",
                                         timeout=60, check=False)
                 check = {"library": library, "returncode": result.returncode,
                          "stdout": result.stdout, "stderr": result.stderr}
@@ -293,6 +303,7 @@ def run_case(binary, model_cache, work, logs, backend, model, expected_gguf_cuda
 
 
 def main():
+    configure_utf8_stdio()
     parser = argparse.ArgumentParser(description=__doc__)
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--bundle", type=Path)

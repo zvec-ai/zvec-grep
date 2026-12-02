@@ -17,7 +17,7 @@ use crate::{
         options::QueryFilter,
         result::{ContentRange, SearchRankingTrace},
     },
-    domain::{ContentKind, EntityMetadata, FileId, Range},
+    domain::{ContentKind, EntityMetadata, FileId, Range, SymbolType},
 };
 use paths::Roles;
 use query::QueryFeatures;
@@ -39,6 +39,7 @@ struct Policy {
     definition_intent: bool,
     support_weight: f64,
     bonus_cap: f64,
+    anchored_functions: bool,
 }
 
 impl Policy {
@@ -49,6 +50,7 @@ impl Policy {
         definition_intent: true,
         support_weight: 0.15,
         bonus_cap: 1.25,
+        anchored_functions: true,
     };
 
     #[cfg(test)]
@@ -59,6 +61,7 @@ impl Policy {
         definition_intent: false,
         support_weight: 0.0,
         bonus_cap: 0.50,
+        anchored_functions: false,
     };
 }
 
@@ -68,6 +71,9 @@ struct Scored {
     base: f64,
     static_score: f64,
     nested_score: Option<f64>,
+    anchored_function: bool,
+    /// Number of same-file selections applied to this candidate's score in this pass.
+    decay_count: u32,
     symbol_match: &'static str,
     symbol_bonus: f64,
     definition_bonus: f64,
@@ -83,14 +89,13 @@ impl Scored {
         self.nested_score.unwrap_or(self.static_score)
     }
 
-    fn into_ranked_hit(
-        mut self,
-        rank: usize,
-        single_file: bool,
-        query: &QueryFeatures,
-        policy: Policy,
-    ) -> SearchHit {
-        let factor = 1.0 / diversity_divisor(single_file, self.file_count_at_selection);
+    fn reset_selection(&mut self) {
+        self.decay_count = 0;
+        self.hit.score = self.selection_base();
+    }
+
+    fn into_ranked_hit(mut self, rank: usize, query: &QueryFeatures, policy: Policy) -> SearchHit {
+        let factor = 1.0 / diversity_divisor(self.decay_count);
         self.hit.score = self.selection_base() * factor;
         self.hit.rank = rank;
         if let Some(trace) = self.hit.trace.as_mut() {
@@ -217,13 +222,26 @@ fn score_code(
         .into_iter()
         .zip(roles)
         .map(|(hit, roles)| {
-            let (symbol_match, symbol_bonus, definition_bonus) = match hit.entity.metadata() {
-                Some(EntityMetadata::Code(code)) => query.symbol_bonus_with(code, policy),
-                _ => ("none", 0.0, 0.0),
-            };
+            let path = hit.file.relative_path().display().to_string();
+            let (symbol_match, symbol_bonus, definition_bonus, anchored_function) =
+                match hit.entity.metadata() {
+                    Some(EntityMetadata::Code(code)) => {
+                        let (kind, symbol, definition) = query.symbol_bonus_with(code, policy);
+                        let anchored = policy.anchored_functions
+                            && code.symbol_type == Some(SymbolType::Function)
+                            && code.symbol_name.as_ref().is_some_and(|s| !s.is_empty())
+                            && support::interval(&hit.entity.source_range()).is_some()
+                            && query.names_function_file_or_scope(
+                                &path,
+                                code.qualified_scope().as_deref(),
+                                code.symbol_name.as_deref(),
+                            );
+                        (kind, symbol, definition, anchored)
+                    }
+                    _ => ("none", 0.0, 0.0, false),
+                };
             let base = hit.score / maximum_rrf;
-            let mut path_bonus = policy.path_weight
-                * query.path_affinity(&hit.file.relative_path().display().to_string());
+            let mut path_bonus = policy.path_weight * query.path_affinity(&path);
             // Weak lexical coverage is one signal even when repeated in the path.
             if symbol_match == "tokens" {
                 path_bonus = (path_bonus - symbol_bonus).max(0.0);
@@ -237,6 +255,8 @@ fn score_code(
                 base,
                 static_score,
                 nested_score: None,
+                anchored_function,
+                decay_count: 0,
                 symbol_match,
                 symbol_bonus,
                 definition_bonus,
@@ -266,27 +286,52 @@ fn take_best(
     counts: &mut HashMap<FileId, u32>,
     single_file: bool,
 ) -> Option<Scored> {
-    let score = |item: &Scored| {
-        let count = counts.get(&item.hit.file.id()).copied().unwrap_or(0);
-        item.selection_base() / diversity_divisor(single_file, count)
-    };
     let (best, _) = pool
         .iter()
         .enumerate()
-        .min_by(|(_, a), (_, b)| compare(a, b, score(a), score(b)))?;
+        .min_by(|(_, a), (_, b)| compare(a, b, a.hit.score, b.hit.score))?;
     let mut best = pool.swap_remove(best);
-    let count = counts.entry(best.hit.file.id()).or_default();
-    best.file_count_at_selection = *count;
-    *count += 1;
+    best.file_count_at_selection = record_selection(&best, pool, counts, single_file);
     Some(best)
 }
 
-fn diversity_divisor(single_file: bool, count: u32) -> f64 {
-    if single_file {
-        1.0
-    } else {
-        1.0 + FILE_DECAY * f64::from(count)
+/// Update only candidates in the newly selected file. A targeted function
+/// keeps its waiver until a selection overlaps it or shares its scoped name.
+fn record_selection(
+    selected: &Scored,
+    pool: &mut [Scored],
+    counts: &mut HashMap<FileId, u32>,
+    single_file: bool,
+) -> u32 {
+    let file = selected.hit.file.id();
+    let count = counts.entry(file).or_default();
+    let previous = *count;
+    *count = count.saturating_add(1);
+    if !single_file {
+        let divisor = diversity_divisor(*count);
+        for other in pool.iter_mut().filter(|other| other.hit.file.id() == file) {
+            if other.anchored_function && other.decay_count == 0 {
+                let same_symbol = matches!((other.hit.entity.metadata(), selected.hit.entity.metadata()),
+                    (Some(EntityMetadata::Code(a)), Some(EntityMetadata::Code(b)))
+                    if a.symbol_name == b.symbol_name && a.declaring_scope() == b.declaring_scope());
+                if !same_symbol
+                    && !support::overlaps(
+                        &other.hit.entity.source_range(),
+                        &selected.hit.entity.source_range(),
+                    )
+                {
+                    continue;
+                }
+            }
+            other.decay_count = *count;
+            other.hit.score = other.selection_base() / divisor;
+        }
     }
+    previous
+}
+
+fn diversity_divisor(count: u32) -> f64 {
+    1.0 + FILE_DECAY * f64::from(count)
 }
 
 fn nested_symbols(left: &Scored, right: &Scored) -> bool {
@@ -302,7 +347,6 @@ fn retain_representatives(
     shortlist: &mut Vec<Scored>,
     query: &QueryFeatures,
     code_ranks: &[usize],
-    single_file: bool,
     policy: Policy,
     selection: GroupSelection,
 ) {
@@ -365,8 +409,7 @@ fn retain_representatives(
             if let Some((winner, _, inside)) = covered {
                 let entry = entries[index].take().expect("covered candidate");
                 if inside {
-                    let mut child =
-                        entry.into_ranked_hit(code_ranks[index], single_file, query, policy);
+                    let mut child = entry.into_ranked_hit(code_ranks[index], query, policy);
                     if let Some(trace) = child.trace.as_mut() {
                         trace.final_selection.returned_by_limit = false;
                         trace.final_selection.cutoff_rank = selection.limit;
@@ -403,25 +446,24 @@ fn select(
         .iter()
         .all(|s| s.hit.file.id() == scored[0].hit.file.id());
     let mut selected_per_file = HashMap::<FileId, u32>::new();
+    for item in &mut scored {
+        item.reset_selection();
+    }
     let mut selected: Vec<_> = code_ranks
         .iter()
         .map_while(|_| take_best(&mut scored, &mut selected_per_file, single_file))
         .collect();
     let original_len = selected.len();
-    retain_representatives(
-        &mut selected,
-        query,
-        code_ranks,
-        single_file,
-        policy,
-        selection,
-    );
+    retain_representatives(&mut selected, query, code_ranks, policy, selection);
     if selected.len() < original_len {
         selected_per_file.clear();
-        for item in &selected {
-            *selected_per_file.entry(item.hit.file.id()).or_default() += 1;
-        }
         scored.retain(|other| !selected.iter().any(|item| nested_symbols(item, other)));
+        for item in &mut scored {
+            item.reset_selection();
+        }
+        for item in &selected {
+            record_selection(item, &mut scored, &mut selected_per_file, single_file);
+        }
         while selected.len() < code_ranks.len() {
             let Some(item) = take_best(&mut scored, &mut selected_per_file, single_file) else {
                 break;
@@ -433,6 +475,9 @@ fn select(
         // The removed symbols influenced the original per-file penalties.
         // Rank the surviving and backfilled hits with only their own counts.
         let mut finalists = selected;
+        for item in &mut finalists {
+            item.reset_selection();
+        }
         selected_per_file.clear();
         selected =
             std::iter::from_fn(|| take_best(&mut finalists, &mut selected_per_file, single_file))
@@ -442,7 +487,7 @@ fn select(
     selected
         .into_iter()
         .zip(code_ranks)
-        .map(|(item, &rank)| item.into_ranked_hit(rank, single_file, query, policy))
+        .map(|(item, &rank)| item.into_ranked_hit(rank, query, policy))
         .collect()
 }
 
