@@ -244,6 +244,23 @@ pub(crate) async fn get_workspace_index_status(
     detailed: bool,
 ) -> Result<IndexStats, EngineError> {
     let stored_files = storage.list_files()?;
+    workspace_index_status_from_files(
+        workspace,
+        async { Ok(stored_files) },
+        scanner,
+        signal,
+        detailed,
+    )
+    .await
+}
+
+pub(super) async fn workspace_index_status_from_files(
+    workspace: &Workspace,
+    stored_files: impl Future<Output = Result<Vec<FileRecord>, EngineError>>,
+    scanner: &dyn WorkspaceScannerPort,
+    signal: Option<CancellationToken>,
+    detailed: bool,
+) -> Result<IndexStats, EngineError> {
     let control = task_control(signal);
     let snapshot = scanner
         .discover(
@@ -255,6 +272,7 @@ pub(crate) async fn get_workspace_index_status(
         )
         .await
         .map_err(map_host_error)?;
+    let stored_files = stored_files.await?;
     let (discovered_files, _) =
         classify_files(workspace, snapshot.files, &stored_files, &control).await?;
     let mut diff = compute_diff(discovered_files, &stored_files);
@@ -618,7 +636,15 @@ async fn resolve_status_modifications(
         {
             continue;
         }
-        let source = read_source(scanner, control, &candidate.scanned.discovered).await?;
+        let source = match read_source(scanner, control, &candidate.scanned.discovered).await {
+            Ok(source) => source,
+            // The diff already counts this file as modified. A racing save cannot prove it unchanged.
+            Err(error) if error.code() == EngineError::RESOURCE_BUSY => {
+                throw_if_cancelled(Some(&control.cancellation))?;
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
         let hash = sha256_hex(&source.bytes);
         if candidate.existing.as_ref().is_some_and(|existing| {
             existing.snapshot().size_bytes == candidate.scanned.discovered.size_bytes
@@ -2480,6 +2506,9 @@ pub(crate) fn throw_if_cancelled(signal: Option<&CancellationToken>) -> Result<(
 
 pub(crate) fn map_host_error(error: HostError) -> EngineError {
     match error {
+        HostError::SourceChanged { message, origin } => {
+            host_engine_error(EngineError::RESOURCE_BUSY, message, origin)
+        }
         HostError::InvalidArgument { message, origin } => {
             host_engine_error(EngineError::INVALID_ARGUMENT, message, origin)
         }
@@ -3580,6 +3609,7 @@ mod tests {
         requests: Mutex<Vec<ScanRequest>>,
         reads: AtomicUsize,
         cancel_reads: AtomicBool,
+        fail_reads: AtomicBool,
     }
 
     impl RecordingScanner {
@@ -3589,6 +3619,7 @@ mod tests {
                 requests: Mutex::new(Vec::new()),
                 reads: AtomicUsize::new(0),
                 cancel_reads: AtomicBool::new(false),
+                fail_reads: AtomicBool::new(false),
             }
         }
     }
@@ -3615,6 +3646,12 @@ mod tests {
             self.reads.fetch_add(1, Ordering::AcqRel);
             if self.cancel_reads.load(Ordering::Acquire) {
                 return Err(HostError::cancelled("cancelled while reading source"));
+            }
+            if self.fail_reads.load(Ordering::Acquire) {
+                return Err(HostError::storage_failure(
+                    "test-scanner",
+                    "permission denied while reading source",
+                ));
             }
             self.inner.read_batch(request, control).await
         }
@@ -4571,6 +4608,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn status_preserves_modified_files_resaved_after_discovery() {
+        let directory = tempdir().expect("workspace");
+        let note = directory.path().join("notes.md");
+        std::fs::write(directory.path().join("main.rs"), "fn needle() {}").expect("source");
+        std::fs::write(&note, "initial").expect("note");
+        let workspace = workspace(directory.path());
+        let scanner = RecordingScanner::new();
+        let storage = MemoryStorage::default();
+        let model = ConcurrentModel::new();
+        let context = IndexingContext {
+            workspace: &workspace,
+            storage: &storage,
+            scanner: &scanner,
+            extractor: &crate::extraction::ExtractionService::default(),
+            embedding_models: &[&model],
+            embedding_concurrency: None,
+            on_progress: None,
+            signal: None,
+            changes: &[],
+        };
+        index_workspace(&context).await.expect("initial index");
+        std::fs::write(&note, "first edit").expect("edit before discovery");
+        let stats = workspace_index_status_from_files(
+            &workspace,
+            async {
+                // The file records are consumed after discovery and before hash verification.
+                std::fs::write(&note, "longer second edit").expect("concurrent save");
+                storage.list_files()
+            },
+            &scanner,
+            None,
+            true,
+        )
+        .await
+        .expect("status after concurrent edit");
+        assert_eq!(
+            (
+                stats.files_scanned,
+                stats.files_unchanged,
+                stats.files_modified
+            ),
+            (2, 1, 1)
+        );
+        scanner.cancel_reads.store(true, Ordering::Release);
+        let cancelled = get_workspace_index_status(&workspace, &storage, &scanner, None, true)
+            .await
+            .expect_err("cancellation must still propagate");
+        assert_eq!(cancelled.code(), EngineError::CANCELLED);
+        scanner.cancel_reads.store(false, Ordering::Release);
+        scanner.fail_reads.store(true, Ordering::Release);
+        let failed = get_workspace_index_status(&workspace, &storage, &scanner, None, true)
+            .await
+            .expect_err("non-change read failures must still propagate");
+        assert_eq!(failed.code(), EngineError::STORAGE_FAILURE);
+    }
+
+    #[tokio::test]
     async fn unchanged_content_updates_snapshot_and_lightweight_status_skips_reads() {
         let directory = tempdir().expect("workspace");
         std::fs::write(directory.path().join("file.txt"), "unchanged source").expect("source");
@@ -5505,5 +5599,7 @@ mod tests {
         assert_eq!(error.origin().line, origin_line);
         let invalid = map_host_error(HostError::invalid_argument("bad root"));
         assert_eq!(invalid.code(), EngineError::INVALID_ARGUMENT);
+        let changed = map_host_error(HostError::source_changed("source changed while reading"));
+        assert_eq!(changed.code(), EngineError::RESOURCE_BUSY);
     }
 }

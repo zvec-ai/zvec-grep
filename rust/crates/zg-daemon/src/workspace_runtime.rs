@@ -1395,6 +1395,9 @@ fn map_change(change: WorkspaceChange) -> IndexChange {
 
 fn map_host_error(error: HostError) -> EngineError {
     match error {
+        HostError::SourceChanged { message, origin } => {
+            host_engine_error(EngineError::resource_busy(message), origin)
+        }
         HostError::InvalidArgument { message, origin } => {
             host_engine_error(EngineError::invalid_argument(message), origin)
         }
