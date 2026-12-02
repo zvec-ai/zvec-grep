@@ -114,7 +114,10 @@ fn replay_rule_ablation() {
                 &routes,
                 &QueryFilter::default(),
                 2.0 / 61.0,
-                10,
+                GroupSelection {
+                    limit: 10,
+                    retain_covered_hits: false,
+                },
                 policy,
                 None,
             );

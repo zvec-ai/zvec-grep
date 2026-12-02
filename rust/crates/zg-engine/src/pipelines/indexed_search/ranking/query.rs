@@ -2,7 +2,7 @@
 use std::{borrow::Cow, collections::HashSet};
 
 use super::Policy;
-use crate::domain::{CodeMetadata, FileFormat, SymbolType};
+use crate::domain::{CodeMetadata, FileFormat, Language, SymbolType};
 
 #[derive(Default)]
 // These independent features may all apply at once.
@@ -20,6 +20,7 @@ pub(super) struct QueryFeatures {
     pub(super) generated: bool,
     requested_kind: Option<SymbolType>,
     pure_symbol: bool,
+    whole_queries: Vec<String>,
     implementations: bool,
 }
 
@@ -33,6 +34,7 @@ impl QueryFeatures {
         let mut features = Self::from_text(&queries.join("\n"));
         for query in queries {
             features.collect_anchors(query);
+            features.whole_queries.push(normalize_literal(query));
         }
         features
     }
@@ -85,6 +87,7 @@ impl QueryFeatures {
                         || name.contains(['_', ':', '.'])
                         || name.chars().any(char::is_uppercase)
                 }),
+            whole_queries: Vec::new(),
             query_tokens: identifiers
                 .iter()
                 .flat_map(|s| tokens(s))
@@ -156,6 +159,44 @@ impl QueryFeatures {
             }
         }
         features
+    }
+
+    /// Match an entire route against the symbol's declaration or call-site spelling.
+    pub(super) fn directly_names_symbol(&self, code: &CodeMetadata) -> bool {
+        let Some(name) = code.symbol_name.as_deref().filter(|name| !name.is_empty()) else {
+            return false;
+        };
+        let matches = |spelling: &str| {
+            self.whole_queries.iter().any(|query| {
+                query == spelling
+                    || (code.symbol_type == Some(SymbolType::Function)
+                        && query.strip_suffix("()") == Some(spelling))
+            })
+        };
+        let name = name.replace('.', "::");
+        if matches(&name) {
+            return true;
+        }
+        let qualified = if let Some(scope) = code.declaring_scope() {
+            let scope = scope.replace('.', "::");
+            if code.language == Some(Language::Rust) && scope.contains('<') {
+                let owner = rust_scope_without_arguments(&scope);
+                if !owner.is_empty() && matches(&format!("{owner}::{name}")) {
+                    return true;
+                }
+            }
+            let qualified = format!("{scope}::{name}");
+            if matches(&qualified) {
+                return true;
+            }
+            qualified
+        } else {
+            name
+        };
+        code.package
+            .as_deref()
+            .filter(|p| !p.is_empty())
+            .is_some_and(|package| matches(&format!("{}::{qualified}", package.replace('.', "::"))))
     }
 
     #[cfg(test)]
@@ -609,6 +650,31 @@ fn related(a: &str, b: &str) -> bool {
     short.chars().count() >= 4
         && long.starts_with(short)
         && long.chars().count() - short.chars().count() <= 3
+}
+
+// An impl scope can contain nested type arguments, e.g. `Cache<Vec<T>>`.
+fn rust_scope_without_arguments(scope: &str) -> String {
+    let mut depth = 0_usize;
+    let mut owner = String::new();
+    for (offset, ch) in scope.char_indices() {
+        match ch {
+            '<' => depth += 1,
+            // A function pointer can appear inside a type argument.
+            '>' if !scope[..offset].ends_with('-') => depth = depth.saturating_sub(1),
+            _ if depth == 0 => owner.push(ch),
+            _ => {}
+        }
+    }
+    owner
+}
+
+fn normalize_literal(query: &str) -> String {
+    let query = query.trim();
+    query
+        .strip_prefix('`')
+        .and_then(|quoted| quoted.strip_suffix('`'))
+        .unwrap_or(query)
+        .replace('.', "::")
 }
 
 fn identifiers(query: &str) -> Vec<String> {

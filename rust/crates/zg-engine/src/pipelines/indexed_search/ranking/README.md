@@ -3,9 +3,9 @@
 The shared indexed-search engine uses RRF fusion to assign result positions for
 direct, server, and MCP queries. With `--prefer-symbol`, hits from an exact-symbol
 recall route win RRF ties, then entity ID breaks any remaining ties.
-Non-code entities keep their fusion positions
-among loaded hits and their raw RRF scores. Positions occupied by code within
-the result limit are filled by ranking all recalled, loaded `ContentKind::Code`
+Non-code entities keep their fusion order and raw RRF scores. They keep their
+positions while distinct code candidates are available. Positions occupied by
+code within the result limit are filled by ranking all recalled, loaded `ContentKind::Code`
 entities, including those below the cutoff and those without symbol metadata.
 The engine skips rule ranking when the visible results contain no code.
 
@@ -54,6 +54,30 @@ in package `demo`, `Widget.Value()` can anchor methods of that type. Matching
 `demo.Widget.Value()` requires package metadata that the Go extractor does
 not currently record.
 
+If a class and its method both earn a result slot, the enclosing symbol covers
+both source spans. Its short preview can show the matched method while its full
+preview shows the entire class. When a route's entire query names a method,
+the selector keeps that method. For example, `Parser::parse` matches the method
+in `impl<'a> Parser<'a>`, `example.store.Cache.put` includes the Java package,
+and `Coordinates.update()` includes the empty call parentheses. Literal names
+such as `#decrypt` and `~Widget` are also supported.
+The selector fills the freed slots from the remaining pool and skips symbols
+whose source contains or is contained by an existing selection in the same file.
+For final ranking, an enclosing symbol uses the highest static score among
+itself and the shortlisted symbols it contains. The file diversity factor
+applies once to that score using only retained hits. A selected method keeps
+its own score when it suppresses its enclosing class.
+Sibling methods can still appear together. Once distinct code hits run out,
+subsequent documents can move up, and the result can be shorter than the limit.
+Across query groups, group coverage and global rank determine which of two
+nested group results appears in the merged list. If that merge drops a class,
+methods it covered in its group's original shortlist can fill the group's
+remaining slots. For example, if one group keeps `Cache.get` and another
+keeps `Cache` over `Cache.put`, the merged list can return both methods.
+When one slot remains, a method that adds new source takes precedence over
+another match for a method already shown.
+Each group's own results and stage trace still describe its original selection.
+
 Before selection, a file's representative definition can gain up to 0.15 from
 at most two additional definitions. Support must have name or path evidence,
 distinct scoped names and non-overlapping source ranges. Values and unknown
@@ -67,7 +91,8 @@ Trace preserves the original `fusion` rank and score for all hits. For code hits
 `ranking` records the policy identifier, query features, name match/bonus,
 definition bonus, path roles/exemptions, static score, positive `path_bonus`,
 `file_support_bonus`, `file_support_count`, selected file count, diversity factor,
-and group-local final rank.
+and group-local final rank. When a covered child raises the enclosing hit's
+score, `nested_score` records the child's static score before file diversity.
 `path_overrides` lists roles exempted by query/scope, including those not present
 on a particular hit. Without trace, detailed explanation strings are not built.
 Serialized traces may omit `ranking`. Within a ranking trace, omitted

@@ -3,20 +3,32 @@ mod paths;
 mod query;
 mod support;
 
-use std::{cmp::Ordering, collections::HashMap};
+use std::{
+    cmp::{Ordering, Reverse},
+    collections::HashMap,
+};
 
 use super::{
     pipeline::{ResolvedSearchRoute, SearchHit},
     stage_trace::StageTraceCollector,
 };
 use crate::{
-    api::context::{options::QueryFilter, result::SearchRankingTrace},
-    domain::{ContentKind, EntityMetadata, FileId, SymbolType},
+    api::context::{
+        options::QueryFilter,
+        result::{ContentRange, SearchRankingTrace},
+    },
+    domain::{ContentKind, EntityMetadata, FileId, Range, SymbolType},
 };
 use paths::Roles;
 use query::QueryFeatures;
 
 const FILE_DECAY: f64 = 0.50;
+
+#[derive(Clone, Copy)]
+pub(super) struct GroupSelection {
+    pub limit: usize,
+    pub retain_covered_hits: bool,
+}
 
 /// Internal policy values also provide a fixed-pool ablation seam for tests.
 #[derive(Clone, Copy)]
@@ -55,9 +67,13 @@ impl Policy {
 
 struct Scored {
     hit: SearchHit,
+    file_count_at_selection: u32,
     base: f64,
     static_score: f64,
-    independent_anchor: bool,
+    nested_score: Option<f64>,
+    anchored_function: bool,
+    /// Number of same-file selections applied to this candidate's score in this pass.
+    decay_count: u32,
     symbol_match: &'static str,
     symbol_bonus: f64,
     definition_bonus: f64,
@@ -68,13 +84,53 @@ struct Scored {
     overrides: Roles,
 }
 
+impl Scored {
+    fn selection_base(&self) -> f64 {
+        self.nested_score.unwrap_or(self.static_score)
+    }
+
+    fn reset_selection(&mut self) {
+        self.decay_count = 0;
+        self.hit.score = self.selection_base();
+    }
+
+    fn into_ranked_hit(mut self, rank: usize, query: &QueryFeatures, policy: Policy) -> SearchHit {
+        let factor = 1.0 / diversity_divisor(self.decay_count);
+        self.hit.score = self.selection_base() * factor;
+        self.hit.rank = rank;
+        if let Some(trace) = self.hit.trace.as_mut() {
+            trace.ranking = Some(SearchRankingTrace {
+                policy: policy.name.to_owned(),
+                query_features: query.describe(),
+                normalized_base: self.base,
+                symbol_match: self.symbol_match.to_owned(),
+                symbol_bonus: self.symbol_bonus,
+                definition_bonus: self.definition_bonus,
+                path_bonus: self.path_bonus,
+                file_support_bonus: self.support_bonus,
+                file_support_count: self.support_count,
+                path_roles: self.roles.names(),
+                path_overrides: self.overrides.names(),
+                path_factor: self.roles.factor(self.overrides),
+                static_score: self.static_score,
+                nested_score: self.nested_score,
+                file_count_at_selection: self.file_count_at_selection,
+                diversity_factor: factor,
+                score: self.hit.score,
+                rank,
+            });
+        }
+        self.hit
+    }
+}
+
 /// Rank without widening recall, inspecting source files, or loading a model.
 pub(super) fn rank(
     hits: Vec<SearchHit>,
     routes: &[ResolvedSearchRoute],
     filter: &QueryFilter,
     maximum_rrf: f64,
-    limit: usize,
+    selection: GroupSelection,
     observation: Option<&mut StageTraceCollector>,
 ) -> Vec<SearchHit> {
     rank_with_policy(
@@ -82,7 +138,7 @@ pub(super) fn rank(
         routes,
         filter,
         maximum_rrf,
-        limit,
+        selection,
         Policy::CURRENT,
         observation,
     )
@@ -93,11 +149,11 @@ fn rank_with_policy(
     routes: &[ResolvedSearchRoute],
     filter: &QueryFilter,
     maximum_rrf: f64,
-    limit: usize,
+    selection: GroupSelection,
     policy: Policy,
     observation: Option<&mut StageTraceCollector>,
 ) -> Vec<SearchHit> {
-    let result_count = limit.min(hits.len());
+    let result_count = selection.limit.min(hits.len());
     let is_code = |hit: &SearchHit| hit.entity.content().kind() == ContentKind::Code;
     // Stage diagnostics also report static ranks below the result cutoff.
     let slot_count = if observation.is_some() {
@@ -125,22 +181,21 @@ fn rank_with_policy(
                 observation.static_rank(&item.hit, rank);
             }
         }
-        ranked_code = select(scored, &query, &code_ranks[..visible], policy);
+        ranked_code = select(scored, &query, &code_ranks[..visible], policy, selection);
     }
     let mut ranked_code = ranked_code.into_iter().peekable();
     let mut documents = hits.into_iter();
     (1..=result_count)
-        .map(|rank| {
+        .map_while(|rank| {
             let mut hit = ranked_code
                 .next_if(|hit| hit.rank == rank)
-                .or_else(|| documents.next())
-                .expect("each result position has a loaded hit");
+                .or_else(|| documents.next())?;
             hit.rank = rank;
             if let Some(trace) = &mut hit.trace {
                 trace.final_selection.returned_by_limit = true;
-                trace.final_selection.cutoff_rank = limit;
+                trace.final_selection.cutoff_rank = selection.limit;
             }
-            hit
+            Some(hit)
         })
         .collect()
 }
@@ -168,7 +223,7 @@ fn score_code(
         .zip(roles)
         .map(|(hit, roles)| {
             let path = hit.file.relative_path().display().to_string();
-            let (symbol_match, symbol_bonus, definition_bonus, independent_anchor) =
+            let (symbol_match, symbol_bonus, definition_bonus, anchored_function) =
                 match hit.entity.metadata() {
                     Some(EntityMetadata::Code(code)) => {
                         let (kind, symbol, definition) = query.symbol_bonus_with(code, policy);
@@ -196,9 +251,12 @@ fn score_code(
                 * roles.factor(overrides);
             Scored {
                 hit,
+                file_count_at_selection: 0,
                 base,
                 static_score,
-                independent_anchor,
+                nested_score: None,
+                anchored_function,
+                decay_count: 0,
                 symbol_match,
                 symbol_bonus,
                 definition_bonus,
@@ -223,84 +281,214 @@ fn compare(a: &Scored, b: &Scored, a_score: f64, b_score: f64) -> Ordering {
         .then_with(|| a.hit.entity.id().as_str().cmp(b.hit.entity.id().as_str()))
 }
 
+fn take_best(
+    pool: &mut Vec<Scored>,
+    counts: &mut HashMap<FileId, u32>,
+    single_file: bool,
+) -> Option<Scored> {
+    let (best, _) = pool
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| compare(a, b, a.hit.score, b.hit.score))?;
+    let mut best = pool.swap_remove(best);
+    best.file_count_at_selection = record_selection(&best, pool, counts, single_file);
+    Some(best)
+}
+
+/// Update only candidates in the newly selected file. A targeted function
+/// keeps its waiver until a selection overlaps it or shares its scoped name.
+fn record_selection(
+    selected: &Scored,
+    pool: &mut [Scored],
+    counts: &mut HashMap<FileId, u32>,
+    single_file: bool,
+) -> u32 {
+    let file = selected.hit.file.id();
+    let count = counts.entry(file).or_default();
+    let previous = *count;
+    *count = count.saturating_add(1);
+    if !single_file {
+        let divisor = diversity_divisor(*count);
+        for other in pool.iter_mut().filter(|other| other.hit.file.id() == file) {
+            if other.anchored_function && other.decay_count == 0 {
+                let same_symbol = matches!((other.hit.entity.metadata(), selected.hit.entity.metadata()),
+                    (Some(EntityMetadata::Code(a)), Some(EntityMetadata::Code(b)))
+                    if a.symbol_name == b.symbol_name && a.declaring_scope() == b.declaring_scope());
+                if !same_symbol
+                    && !support::overlaps(
+                        &other.hit.entity.source_range(),
+                        &selected.hit.entity.source_range(),
+                    )
+                {
+                    continue;
+                }
+            }
+            other.decay_count = *count;
+            other.hit.score = other.selection_base() / divisor;
+        }
+    }
+    previous
+}
+
+fn diversity_divisor(count: u32) -> f64 {
+    1.0 + FILE_DECAY * f64::from(count)
+}
+
+fn nested_symbols(left: &Scored, right: &Scored) -> bool {
+    left.hit.file.id() == right.hit.file.id()
+        && matches!(left.hit.entity.metadata(), Some(EntityMetadata::Code(_)))
+        && matches!(right.hit.entity.metadata(), Some(EntityMetadata::Code(_)))
+        && ContentRange::from(left.hit.entity.source_range())
+            .is_nested_with(&right.hit.entity.source_range().into())
+}
+
+/// Resolve conflicts only between candidates that made the original cutoff.
+fn retain_representatives(
+    shortlist: &mut Vec<Scored>,
+    query: &QueryFeatures,
+    code_ranks: &[usize],
+    policy: Policy,
+    selection: GroupSelection,
+) {
+    let mut priority: Vec<_> = shortlist
+        .iter()
+        .enumerate()
+        .filter_map(|(index, item)| {
+            let Some(EntityMetadata::Code(code)) = item.hit.entity.metadata() else {
+                return None;
+            };
+            let range = ContentRange::from(item.hit.entity.source_range());
+            let (start, end) = range.byte_interval()?;
+            let direct = query.directly_names_symbol(code);
+            Some((index, direct, end - start))
+        })
+        .collect();
+    // Stable ties keep the original selection order for identical ranges.
+    priority.sort_by_key(|&(_, direct, width)| (Reverse(direct), Reverse(width)));
+    let mut winners = Vec::<(usize, bool, u64)>::new();
+    let mut covered_by = vec![None; shortlist.len()];
+    for (index, direct, width) in priority {
+        if let Some(&(winner, winner_direct, winner_width)) = winners
+            .iter()
+            .find(|&&(other, _, _)| nested_symbols(&shortlist[index], &shortlist[other]))
+        {
+            covered_by[index] = Some((winner, winner_direct, winner_width > width));
+            // Only an enclosing result can stand in for the stronger hit.
+            let score = shortlist[index].static_score;
+            if winner_width > width && score > shortlist[winner].selection_base() {
+                shortlist[winner].nested_score = Some(score);
+            }
+        } else {
+            winners.push((index, direct, width));
+        }
+    }
+
+    // An exact symbol keeps its own preview. Otherwise use the earliest covered
+    // hit unless the representative already has a higher-ranked fragment.
+    for (index, &winner) in covered_by.iter().enumerate() {
+        let Some((parent, false, _)) = winner else {
+            continue;
+        };
+        let hit = &shortlist[parent].hit;
+        let has_fragment = hit
+            .evidence
+            .first()
+            .is_some_and(|e| matches!(e.fragment.range, Range::Byte(_)));
+        if hit.nested_excerpt.is_none()
+            && (index < parent || !has_fragment)
+            && let Ok((source @ ContentRange::Text { .. }, excerpt)) =
+                super::context::hit_source_ranges(&shortlist[index].hit)
+        {
+            shortlist[parent].hit.nested_excerpt = Some(excerpt.unwrap_or(source));
+        }
+    }
+    if selection.retain_covered_hits && covered_by.iter().flatten().any(|&(_, _, inside)| inside) {
+        // A child may precede or follow its representative in the original shortlist.
+        let mut entries: Vec<_> = shortlist.drain(..).map(Some).collect();
+        for (index, covered) in covered_by.into_iter().enumerate() {
+            if let Some((winner, _, inside)) = covered {
+                let entry = entries[index].take().expect("covered candidate");
+                if inside {
+                    let mut child = entry.into_ranked_hit(code_ranks[index], query, policy);
+                    if let Some(trace) = child.trace.as_mut() {
+                        trace.final_selection.returned_by_limit = false;
+                        trace.final_selection.cutoff_rank = selection.limit;
+                    }
+                    entries[winner]
+                        .as_mut()
+                        .expect("enclosing representative")
+                        .hit
+                        .covered_hits
+                        .push(child);
+                }
+            }
+        }
+        shortlist.extend(entries.into_iter().flatten());
+    } else {
+        let mut covered_by = covered_by.into_iter();
+        shortlist.retain(|_| {
+            covered_by
+                .next()
+                .expect("one coverage entry per hit")
+                .is_none()
+        });
+    }
+}
+
 fn select(
     mut scored: Vec<Scored>,
     query: &QueryFeatures,
     code_ranks: &[usize],
     policy: Policy,
+    selection: GroupSelection,
 ) -> Vec<SearchHit> {
     let single_file = scored
         .iter()
         .all(|s| s.hit.file.id() == scored[0].hit.file.id());
     let mut selected_per_file = HashMap::<FileId, u32>::new();
-    let mut output = Vec::with_capacity(code_ranks.len());
     for item in &mut scored {
-        item.hit.score = item.static_score;
+        item.reset_selection();
     }
-    for &rank in code_ranks {
-        let best = scored
-            .iter()
-            .enumerate()
-            .min_by(|(_, a), (_, b)| compare(a, b, a.hit.score, b.hit.score))
-            .map_or(0, |(index, _)| index);
-        let mut item = scored.swap_remove(best);
-        let file = item.hit.file.id();
-        let count = selected_per_file.entry(file).or_default();
-        let factor = if single_file || item.independent_anchor {
-            1.0
-        } else {
-            1.0 / (1.0 + FILE_DECAY * f64::from(*count))
-        };
-        item.hit.score = item.static_score * factor;
-        item.hit.rank = rank;
-        if let Some(trace) = item.hit.trace.as_mut() {
-            trace.ranking = Some(SearchRankingTrace {
-                policy: policy.name.to_owned(),
-                query_features: query.describe(),
-                normalized_base: item.base,
-                symbol_match: item.symbol_match.to_owned(),
-                symbol_bonus: item.symbol_bonus,
-                definition_bonus: item.definition_bonus,
-                path_bonus: item.path_bonus,
-                file_support_bonus: item.support_bonus,
-                file_support_count: item.support_count,
-                path_roles: item.roles.names(),
-                path_overrides: item.overrides.names(),
-                path_factor: item.roles.factor(item.overrides),
-                static_score: item.static_score,
-                file_count_at_selection: *count,
-                diversity_factor: factor,
-                score: item.hit.score,
-                rank: item.hit.rank,
-            });
+    let mut selected: Vec<_> = code_ranks
+        .iter()
+        .map_while(|_| take_best(&mut scored, &mut selected_per_file, single_file))
+        .collect();
+    let original_len = selected.len();
+    retain_representatives(&mut selected, query, code_ranks, policy, selection);
+    if selected.len() < original_len {
+        selected_per_file.clear();
+        scored.retain(|other| !selected.iter().any(|item| nested_symbols(item, other)));
+        for item in &mut scored {
+            item.reset_selection();
         }
-        *count = count.saturating_add(1);
-        if !single_file && output.len() + 1 < code_ranks.len() {
-            // Only this file's scores can change. Once a selected result covers a
-            // function or shares its scoped name, the waiver stays disabled.
-            let divisor = 1.0 + FILE_DECAY * f64::from(*count);
-            for other in scored
-                .iter_mut()
-                .filter(|other| other.hit.file.id() == file)
-            {
-                if other.independent_anchor {
-                    let same_symbol = matches!((other.hit.entity.metadata(), item.hit.entity.metadata()),
-                        (Some(EntityMetadata::Code(a)), Some(EntityMetadata::Code(b)))
-                        if a.symbol_name == b.symbol_name && a.declaring_scope() == b.declaring_scope());
-                    other.independent_anchor = !same_symbol
-                        && !support::overlaps(
-                            &other.hit.entity.source_range(),
-                            &item.hit.entity.source_range(),
-                        );
-                }
-                if !other.independent_anchor {
-                    other.hit.score = other.static_score / divisor;
-                }
-            }
+        for item in &selected {
+            record_selection(item, &mut scored, &mut selected_per_file, single_file);
         }
-        output.push(item.hit);
+        while selected.len() < code_ranks.len() {
+            let Some(item) = take_best(&mut scored, &mut selected_per_file, single_file) else {
+                break;
+            };
+            scored.retain(|other| !nested_symbols(&item, other));
+            selected.push(item);
+        }
+
+        // The removed symbols influenced the original per-file penalties.
+        // Rank the surviving and backfilled hits with only their own counts.
+        let mut finalists = selected;
+        for item in &mut finalists {
+            item.reset_selection();
+        }
+        selected_per_file.clear();
+        selected =
+            std::iter::from_fn(|| take_best(&mut finalists, &mut selected_per_file, single_file))
+                .collect();
     }
-    output
+
+    selected
+        .into_iter()
+        .zip(code_ranks)
+        .map(|(item, &rank)| item.into_ranked_hit(rank, query, policy))
+        .collect()
 }
 
 #[cfg(test)]
