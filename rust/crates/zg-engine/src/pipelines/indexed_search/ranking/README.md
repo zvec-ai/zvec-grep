@@ -43,8 +43,11 @@ penalty.
 
 If a class and its method both earn a result slot, the enclosing symbol covers
 both source spans. Its short preview can show the matched method while its full
-preview shows the entire class. Each fused route can name a symbol to keep,
-including qualified names and names such as `#decrypt` or `~Widget`.
+preview shows the entire class. When a route's entire query names a method,
+the selector keeps that method. For example, `Parser::parse` matches the method
+in `impl<'a> Parser<'a>`, `example.store.Cache.put` includes the Java package,
+and `Coordinates.update()` includes the empty call parentheses. Literal names
+such as `#decrypt` and `~Widget` are also supported.
 The selector fills the freed slots from the remaining pool and skips symbols
 whose source contains or is contained by an existing selection in the same file.
 For final ranking, an enclosing symbol uses the highest static score among

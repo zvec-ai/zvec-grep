@@ -1,6 +1,6 @@
 //! Query-local structural signals; source text references are not name matches.
 use super::Policy;
-use crate::domain::{CodeMetadata, SymbolType};
+use crate::domain::{CodeMetadata, Language, SymbolType};
 
 #[derive(Default)]
 // These independent features may all apply at once.
@@ -152,19 +152,42 @@ impl QueryFeatures {
         features
     }
 
-    /// Match an entire route against the stored name, including language-specific punctuation.
+    /// Match an entire route against the symbol's declaration or call-site spelling.
     pub(super) fn directly_names_symbol(&self, code: &CodeMetadata) -> bool {
         let Some(name) = code.symbol_name.as_deref().filter(|name| !name.is_empty()) else {
             return false;
         };
+        let matches = |spelling: &str| {
+            self.whole_queries.iter().any(|query| {
+                query == spelling
+                    || (code.symbol_type == Some(SymbolType::Function)
+                        && query.strip_suffix("()") == Some(spelling))
+            })
+        };
         let name = name.replace('.', "::");
-        if self.whole_queries.contains(&name) {
+        if matches(&name) {
             return true;
         }
-        code.scope.as_deref().is_some_and(|scope| {
-            let qualified = format!("{}::{name}", scope.replace('.', "::"));
-            self.whole_queries.contains(&qualified)
-        })
+        let qualified = if let Some(scope) = &code.scope {
+            let scope = scope.replace('.', "::");
+            if code.language == Some(Language::Rust) && scope.contains('<') {
+                let owner = rust_scope_without_arguments(&scope);
+                if matches(&format!("{owner}::{name}")) {
+                    return true;
+                }
+            }
+            let qualified = format!("{scope}::{name}");
+            if matches(&qualified) {
+                return true;
+            }
+            qualified
+        } else {
+            name
+        };
+        code.package
+            .as_deref()
+            .filter(|p| !p.is_empty())
+            .is_some_and(|package| matches(&format!("{}::{qualified}", package.replace('.', "::"))))
     }
 
     #[cfg(test)]
@@ -363,6 +386,22 @@ fn related(a: &str, b: &str) -> bool {
     short.chars().count() >= 4
         && long.starts_with(short)
         && long.chars().count() - short.chars().count() <= 3
+}
+
+// An impl scope can contain nested type arguments, e.g. `Cache<Vec<T>>`.
+fn rust_scope_without_arguments(scope: &str) -> String {
+    let mut depth = 0_usize;
+    let mut owner = String::new();
+    for (offset, ch) in scope.char_indices() {
+        match ch {
+            '<' => depth += 1,
+            // A function pointer can appear inside a type argument.
+            '>' if !scope[..offset].ends_with('-') => depth = depth.saturating_sub(1),
+            _ if depth == 0 => owner.push(ch),
+            _ => {}
+        }
+    }
+    owner
 }
 
 fn normalize_literal(query: &str) -> String {

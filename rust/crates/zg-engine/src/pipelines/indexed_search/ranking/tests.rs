@@ -285,6 +285,100 @@ fn a_named_method_keeps_its_siblings_and_documents_can_fill_vacancies() {
     }
 }
 
+fn assert_extracted_selection(
+    path: &str,
+    format: crate::domain::FileFormat,
+    source: &str,
+    cases: &[(&str, &str)],
+) {
+    use crate::extraction::{ChunkOptions, TextSource, extract_for_indexing};
+
+    let source = TextSource {
+        relative_path: SourcePath::new(path).expect("fixture path"),
+        formats: vec![format],
+        text: source.to_owned(),
+    };
+    let extracted = extract_for_indexing(&source, ChunkOptions::default()).expect("extraction");
+    let mut hits = Vec::new();
+    for entity in extracted.fragments {
+        let Some(EntityMetadata::Code(ref code)) = entity.metadata else {
+            continue;
+        };
+        let Some(name) = &code.symbol_name else {
+            continue;
+        };
+        let mut candidate = hit(name, 1, path, 1.0, hits.len() + 1, None);
+        candidate.entity = Entity::new(
+            candidate.entity.id().clone(),
+            candidate.file.id(),
+            entity.source_range,
+            entity.content,
+            entity.metadata,
+            candidate.entity.fragments().to_vec(),
+        )
+        .expect("extracted symbol");
+        hits.push(candidate);
+    }
+    assert_eq!(
+        hits.len(),
+        2,
+        "both enclosing symbol and method are recalled"
+    );
+    for &(query, expected) in cases {
+        let out = run(query, hits.clone(), &QueryFilter::default(), 2);
+        assert_eq!(out.len(), 1, "{query}");
+        assert_eq!(out[0].entity.id().as_str(), expected, "{query}");
+    }
+}
+
+#[test]
+fn whole_query_keeps_extracted_method_in_generic_rust_impl() {
+    assert_extracted_selection(
+        "jsonc.rs",
+        crate::domain::FileFormat::Rust,
+        "impl<'a> Parser<'a> { fn parse(source: &'a str) {} }",
+        &[
+            ("Parser::parse", "parse"),
+            ("Parser<'a>::parse", "parse"),
+            ("Parser<'other>::parse", "Parser<'a>"),
+            ("Other::parse", "Parser<'a>"),
+        ],
+    );
+    assert_extracted_selection(
+        "parser.rs",
+        crate::domain::FileFormat::Rust,
+        "impl Parser<fn() -> Option<bool>> { fn parse() {} }",
+        &[("Parser::parse", "parse")],
+    );
+}
+
+#[test]
+fn whole_query_keeps_extracted_method_in_java_package() {
+    assert_extracted_selection(
+        "Cache.java",
+        crate::domain::FileFormat::Java,
+        "package example.store; class Cache { void put() {} }",
+        &[
+            ("example.store.Cache.put", "put"),
+            ("other.Cache.put", "Cache"),
+        ],
+    );
+}
+
+#[test]
+fn whole_query_keeps_extracted_method_with_call_parentheses() {
+    assert_extracted_selection(
+        "coordinates.py",
+        crate::domain::FileFormat::Python,
+        "class Coordinates:\n    def update(self):\n        pass\n",
+        &[
+            ("Coordinates.update()", "update"),
+            ("`Coordinates.update()`", "update"),
+            ("how does Coordinates.update() work", "Coordinates"),
+        ],
+    );
+}
+
 #[test]
 fn a_broader_query_keeps_the_enclosing_source_only_if_it_earned_a_slot() {
     let hits = vec![
@@ -482,6 +576,10 @@ fn exact_routes_match_whole_stored_names_including_punctuation() {
     }
     let overload = code(SymbolType::Function, "operator bool", Some("Widget"));
     assert!(QueryFeatures::new("Widget::operator bool").directly_names_symbol(&overload));
+    let call_operator = code(SymbolType::Function, "operator()", Some("Widget"));
+    for query in ["Widget::operator()", "Widget::operator()()"] {
+        assert!(QueryFeatures::new(query).directly_names_symbol(&call_operator));
+    }
 
     let queries = QueryFeatures::from_queries(&["get", "explain `~Widget`"]);
     assert!(queries.directly_names_symbol(&code(SymbolType::Function, "get", None)));
