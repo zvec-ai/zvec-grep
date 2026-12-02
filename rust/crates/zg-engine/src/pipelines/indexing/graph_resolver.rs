@@ -2518,32 +2518,49 @@ impl ClassScope {
 /// qualified name extraction builds from the declaring breadcrumb. A candidate
 /// whose declaring class is a namesake declared in another file is not a member
 /// of `scope` at all, however equal the two names look.
+///
+/// # Errors
+/// Propagates graph storage failures of the include-chain read.
 fn declarations_in<'a>(
+    store: &IndexStore,
     snapshot: &ResolutionSnapshot,
+    caches: &mut RuleCaches,
+    language: &str,
     hits: &[&'a NameIndexEntry],
     scope: &ClassScope,
-) -> Vec<&'a NameIndexEntry> {
-    hits.iter()
-        .filter(|hit| {
-            let Some((declaring, _)) = hit.qualified_name.rsplit_once("::") else {
-                return false;
-            };
-            // A class template's name is one name however its arguments are
-            // spelled: `omt_node<omtdata_t, true>::get_marked` is a member of
-            // `omt_node`, the scope the bound type names.
-            if type_head(declaring) != type_head(&scope.name) {
-                return false;
+) -> crate::EngineResult<Vec<&'a NameIndexEntry>> {
+    let mut found = Vec::new();
+    for hit in hits {
+        let Some((declaring, _)) = hit.qualified_name.rsplit_once("::") else {
+            continue;
+        };
+        // A class template's name is one name however its arguments are
+        // spelled: `omt_node<omtdata_t, true>::get_marked` is a member of
+        // `omt_node`, the scope the bound type names.
+        if type_head(declaring) != type_head(&scope.name) {
+            continue;
+        }
+        let keep = match (
+            scope.declared_in,
+            class_declaration_file(snapshot, declaring, Some(hit.file_id)),
+        ) {
+            (Some(expected), Some(actual)) => actual == expected,
+            // The body is written where the index cannot place its class:
+            // an out-of-line definition in a `.cc` that reads its header.
+            // Only a unit that reads the declaring file defines that
+            // class's member; a body in a namesake class's unit belongs to
+            // the other class, and keeping it here would let it displace
+            // the declaration this scope owns.
+            (Some(expected), None) if language == "cpp" => {
+                unit_includes(store, snapshot, caches, language, hit.file_id, expected)?
             }
-            match (
-                scope.declared_in,
-                class_declaration_file(snapshot, declaring, Some(hit.file_id)),
-            ) {
-                (Some(expected), Some(actual)) => actual == expected,
-                _ => true,
-            }
-        })
-        .copied()
-        .collect()
+            _ => true,
+        };
+        if keep {
+            found.push(*hit);
+        }
+    }
+    Ok(found)
 }
 
 /// The resolution a member rule writes: the declaring scope came from the
@@ -2568,21 +2585,31 @@ fn member_resolution(stored: &StoredPendingRef, hit: &NameIndexEntry) -> Resolut
 /// spellings of one member, and the pair is one symbol: it is settled before
 /// the overload count, which would otherwise see two members accepting the
 /// same call and decline.
+///
+/// # Errors
+/// Propagates graph storage failures of the include-chain read.
 fn bind_nearest_member(
+    store: &IndexStore,
     snapshot: &ResolutionSnapshot,
+    caches: &mut RuleCaches,
     stored: &StoredPendingRef,
     hits: &[&NameIndexEntry],
     scopes: &[ClassScope],
-) -> Option<Resolution> {
+) -> crate::EngineResult<Option<Resolution>> {
     for scope in scopes {
-        let found = declarations_in(snapshot, hits, scope);
+        let found = declarations_in(store, snapshot, caches, &stored.language, hits, scope)?;
         match found.len() {
             0 => {}
-            1 => return Some(member_resolution(stored, found[0])),
-            _ => return choose_overload(stored, &prefer_definitions(snapshot, found)),
+            1 => return Ok(Some(member_resolution(stored, found[0]))),
+            _ => {
+                return Ok(choose_overload(
+                    stored,
+                    &prefer_definitions(snapshot, found),
+                ));
+            }
         }
     }
-    None
+    Ok(None)
 }
 
 /// Narrows several same-named members of one scope — a C++ overload set — to
@@ -2622,18 +2649,23 @@ fn choose_overload(stored: &StoredPendingRef, found: &[&NameIndexEntry]) -> Opti
 /// `Child, A, Grand, B` while this walk offers `Child, A, B, Grand` and would
 /// bind `B.save` over `Grand.save`. Where the walk cannot reproduce that
 /// order it declines to choose between the bases.
+///
+/// # Errors
+/// Propagates graph storage failures of the include-chain read.
 fn bind_hierarchy_member(
+    store: &IndexStore,
     snapshot: &ResolutionSnapshot,
+    caches: &mut RuleCaches,
     stored: &StoredPendingRef,
     hits: &[&NameIndexEntry],
     caller: Option<&ClassScope>,
     scopes: &[ClassScope],
     branched: bool,
-) -> Option<Resolution> {
+) -> crate::EngineResult<Option<Resolution>> {
     if branched && stored.language == "python" {
-        return bind_sole_declaration(snapshot, stored, hits, caller, scopes);
+        return bind_sole_declaration(store, snapshot, caches, stored, hits, caller, scopes);
     }
-    bind_nearest_member(snapshot, stored, hits, scopes)
+    bind_nearest_member(store, snapshot, caches, stored, hits, scopes)
 }
 
 /// Binds a member call whose language searches the hierarchy in an order this
@@ -2643,18 +2675,23 @@ fn bind_hierarchy_member(
 /// one base declares is reached by every order too, so both still bind. Only
 /// several bases declaring it make the answer a function of the order, which
 /// stays pending rather than binding the base the walk happens to reach first.
+///
+/// # Errors
+/// Propagates graph storage failures of the include-chain read.
 fn bind_sole_declaration(
+    store: &IndexStore,
     snapshot: &ResolutionSnapshot,
+    caches: &mut RuleCaches,
     stored: &StoredPendingRef,
     hits: &[&NameIndexEntry],
     caller: Option<&ClassScope>,
     scopes: &[ClassScope],
-) -> Option<Resolution> {
+) -> crate::EngineResult<Option<Resolution>> {
     if let Some(caller) = caller {
-        match declarations_in(snapshot, hits, caller).as_slice() {
+        match declarations_in(store, snapshot, caches, &stored.language, hits, caller)?.as_slice() {
             [] => {}
-            [hit] => return Some(member_resolution(stored, hit)),
-            _ => return None,
+            [hit] => return Ok(Some(member_resolution(stored, hit))),
+            _ => return Ok(None),
         }
     }
     let mut declaration: Option<&NameIndexEntry> = None;
@@ -2662,18 +2699,18 @@ fn bind_sole_declaration(
         if caller.is_some_and(|caller| caller.same_as(scope)) {
             continue;
         }
-        match declarations_in(snapshot, hits, scope).as_slice() {
+        match declarations_in(store, snapshot, caches, &stored.language, hits, scope)?.as_slice() {
             [] => {}
             [hit] => {
                 if declaration.is_some() {
-                    return None;
+                    return Ok(None);
                 }
                 declaration = Some(hit);
             }
-            _ => return None,
+            _ => return Ok(None),
         }
     }
-    declaration.map(|hit| member_resolution(stored, hit))
+    Ok(declaration.map(|hit| member_resolution(stored, hit)))
 }
 
 /// Resolves a receiver call that names the enclosing instance (`self`,
@@ -2746,13 +2783,15 @@ fn resolve_receiver_class(
         if superclass { 1 } else { 8 },
     )?;
     Ok(bind_hierarchy_member(
+        store,
         snapshot,
+        caches,
         stored,
         hits,
         (!superclass).then_some(&root),
         &scopes,
         branched,
-    ))
+    )?)
 }
 
 /// Rust impl blocks in different files may share a type through an import,
@@ -2837,13 +2876,15 @@ fn resolve_receiver_typed(
     let branched =
         collect_base_scopes(store, snapshot, &root, &mut scopes, &mut HashSet::new(), 8)?;
     Ok(bind_hierarchy_member(
+        store,
         snapshot,
+        caches,
         stored,
         hits,
         Some(&root),
         &scopes,
         branched,
-    ))
+    )?)
 }
 
 /// A bare call written inside a class body reaches that class's own member
@@ -2902,11 +2943,13 @@ fn resolve_implicit_this_member(
         return Ok(None);
     }
     let resolution = bind_nearest_member(
+        store,
         snapshot,
+        caches,
         stored,
         &callable,
         &owner_class_scopes(store, snapshot, stored)?,
-    );
+    )?;
     Ok(resolution.map(|resolution| Outcome::Resolved {
         resolution,
         rule: Rule::Receiver,

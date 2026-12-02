@@ -16,13 +16,13 @@ use crate::{
         SymbolDefinition, SymbolRelationships,
     },
     domain::{
-        CodeMetadata, EdgeProvenance, Entity, EntityId, EntityMetadata, FileEdge, FileRecord,
-        GraphEdgeKind, Language, Range,
+        CodeMetadata, EdgeProvenance, Entity, EntityId, EntityMetadata, FileEdge, FileId,
+        FileRecord, GraphEdgeKind, Language, Range,
     },
     pipelines::indexed_search::path_filter::resolve_glob_filter,
     storage::{
         ReadView,
-        graph::Direction,
+        graph::{Direction, parse_file_endpoint},
         parameter_evidence, qualifier_evidence,
         types::{StorageSearchFilter, StoredEntity},
     },
@@ -98,19 +98,22 @@ fn collect_relationships(
         check_cancelled(options.signal.as_ref())?;
         view.ensure_graph()?;
         let definitions = find_symbols(view, name, scope, filter)?;
-        if definitions.is_empty()
+        let definitions = if definitions.is_empty()
             && name
                 .rsplit_once('.')
                 .is_some_and(|(scope, name)| !scope.is_empty() && !name.is_empty())
         {
             name = &dotted.0;
             scope = dotted.1.as_deref();
-            find_symbols(view, name, scope, filter)
+            find_symbols(view, name, scope, filter)?
         } else {
-            Ok(definitions)
-        }
+            definitions
+        };
+        // Which class a prototype belongs to is read from the same snapshot as
+        // the entities themselves: the two together decide which locations an
+        // answer reports.
+        prefer_definitions(view, definitions)
     })?;
-    let definitions = prefer_definitions(definitions);
     let mut matches = Vec::new();
     for stored in &definitions {
         check_cancelled(options.signal.as_ref())?;
@@ -183,37 +186,61 @@ fn check_cancelled(signal: Option<&CancellationToken>) -> EngineResult<()> {
 /// belongs to that spelling: a pure virtual `S0::v5` and the `S2::v5` that
 /// overrides it name different members, so the base declaration stays an
 /// answer of its own even while a body of the same bare name exists.
-fn prefer_definitions(definitions: Vec<StoredEntity>) -> Vec<StoredEntity> {
+///
+/// The class the two belong to is the last part of that identity. Two targets
+/// may declare one qualified class name, and the body of one is not the
+/// declaration of the other: dropping the declaration there would answer the
+/// calls that reach it with a location they never call.
+///
+/// # Errors
+/// Propagates graph storage failures of the class reads.
+fn prefer_definitions(
+    storage: &ReadView<'_>,
+    definitions: Vec<StoredEntity>,
+) -> EngineResult<Vec<StoredEntity>> {
     /// One definition's evidence: the symbol its qualified name spells, the
-    /// parameters it counts and the list its signature states.
-    type Evidence = (String, Option<usize>, Option<String>);
-    let defined: Vec<Evidence> = definitions
-        .iter()
-        .filter(|stored| !is_declaration(stored))
-        .filter_map(|stored| {
-            let metadata = code_metadata(stored)?;
-            Some((
-                qualified_symbol(stored)?,
-                metadata.arity,
-                parameter_evidence(metadata.signature.as_deref()),
-            ))
-        })
-        .collect();
-    definitions
-        .into_iter()
-        .filter(|stored| {
-            if !is_declaration(stored) {
-                return true;
-            }
+    /// parameters it counts, the list its signature states and the class the
+    /// member belongs to.
+    type Evidence = (String, Option<usize>, Option<String>, Option<MemberClass>);
+    // Without a bodyless declaration there is nothing to supersede. Most
+    // names only have definitions; avoid rebuilding their parameter map for
+    // every reference to the same name.
+    if !definitions.iter().any(is_declaration) {
+        return Ok(definitions);
+    }
+    let mut defined: Vec<Evidence> = Vec::new();
+    for stored in &definitions {
+        if is_declaration(stored) {
+            continue;
+        }
+        let Some(metadata) = code_metadata(stored) else {
+            continue;
+        };
+        let Some(symbol) = qualified_symbol(stored) else {
+            continue;
+        };
+        defined.push((
+            symbol,
+            metadata.arity,
+            parameter_evidence(metadata.signature.as_deref()),
+            member_class(storage, stored)?,
+        ));
+    }
+    let mut kept = Vec::with_capacity(definitions.len());
+    for stored in definitions {
+        let superseded = {
+            let (Some(metadata), Some(symbol)) =
+                (code_metadata(&stored), qualified_symbol(&stored))
+            else {
+                kept.push(stored);
+                continue;
+            };
+            let parameters = parameter_evidence(metadata.signature.as_deref());
+            let class = member_class(storage, &stored)?;
             // A qualified name does not identify a C++ overload, so the pair
             // also matches the parameters: `void f(int);` and `void f() {}`
             // share a scope without naming one member.
-            let (Some(metadata), Some(symbol)) = (code_metadata(stored), qualified_symbol(stored))
-            else {
-                return true;
-            };
-            let parameters = parameter_evidence(metadata.signature.as_deref());
-            !defined.iter().any(|(defined, arity, list)| {
+            defined.iter().any(|(defined, arity, list, owner)| {
                 *defined == symbol
                     && same_parameters(
                         metadata.arity,
@@ -221,9 +248,142 @@ fn prefer_definitions(definitions: Vec<StoredEntity>) -> Vec<StoredEntity> {
                         *arity,
                         list.as_deref(),
                     )
+                    && same_class(owner.as_ref(), class.as_ref())
             })
+        };
+        if !is_declaration(&stored) || !superseded {
+            kept.push(stored);
+        }
+    }
+    Ok(kept)
+}
+
+/// The class one member's scope names, as the workspace can place it.
+///
+/// A declaration states the member but not where its body is written, so the
+/// pair with a body also needs the class both spellings belong to.
+struct MemberClass {
+    /// The qualified class name the member's scope spells.
+    name: String,
+    /// The class body the member belongs to, when one can be placed.
+    entity: Option<EntityId>,
+    /// Whether the workspace declares that name in one class only.
+    unique: bool,
+}
+
+fn member_class(
+    storage: &ReadView<'_>,
+    stored: &StoredEntity,
+) -> EngineResult<Option<MemberClass>> {
+    let Some(metadata) = code_metadata(stored) else {
+        return Ok(None);
+    };
+    // A scope-less symbol is free-standing: no class holds it.
+    let Some(scope) = metadata.scope.as_deref().filter(|scope| !scope.is_empty()) else {
+        return Ok(None);
+    };
+    let classes = classes_named(storage, scope, None)?;
+    let entity = match classes.as_slice() {
+        [] => None,
+        [only] => Some(only.clone()),
+        _ => placed_class(storage, &classes, stored.file.id())?,
+    };
+    Ok(Some(MemberClass {
+        name: scope.replace('.', "::"),
+        entity,
+        unique: classes.len() <= 1,
+    }))
+}
+
+/// The one class body among `classes` a member written in `file` belongs to:
+/// the class its own file declares, or — for an out-of-line body — the one
+/// class its translation unit reads.
+fn placed_class(
+    storage: &ReadView<'_>,
+    classes: &[EntityId],
+    file: FileId,
+) -> EngineResult<Option<EntityId>> {
+    let records = storage.visible_endpoint_files(classes)?;
+    let here: Vec<&EntityId> = classes
+        .iter()
+        .filter(|class| {
+            records
+                .get(*class)
+                .is_some_and(|record| record.id() == file)
         })
-        .collect()
+        .collect();
+    if !here.is_empty() {
+        return Ok(match here.as_slice() {
+            [only] => Some((*only).clone()),
+            _ => None,
+        });
+    }
+    let reached = unit_files(storage, file)?;
+    let via_unit: Vec<&EntityId> = classes
+        .iter()
+        .filter(|class| {
+            records
+                .get(*class)
+                .is_some_and(|record| reached.contains(&record.id()))
+        })
+        .collect();
+    Ok(match via_unit.as_slice() {
+        [only] => Some((*only).clone()),
+        _ => None,
+    })
+}
+
+/// The files one file's translation unit reads: its resolved imports, followed
+/// transitively. An import that bound an entity instead of a module names no
+/// file and is skipped, which is what keeps a name binding out of the walk.
+fn unit_files(storage: &ReadView<'_>, file: FileId) -> EngineResult<HashSet<FileId>> {
+    let mut reached = HashSet::new();
+    let mut frontier = vec![file];
+    while let Some(current) = frontier.pop() {
+        let targets: Vec<String> = storage.neighborhood(
+            &format!("f{current}"),
+            Direction::Out,
+            Some(&[GraphEdgeKind::Imports]),
+            |rows| {
+                rows.map(|edge| edge.map(|edge| edge.target))
+                    .collect::<EngineResult<Vec<String>>>()
+            },
+        )?;
+        let candidates: Vec<FileId> = targets
+            .iter()
+            .filter_map(|target| parse_file_endpoint(target).map(FileId::new))
+            .filter(|target| *target != file && !reached.contains(target))
+            .collect();
+        if candidates.is_empty() {
+            continue;
+        }
+        let files = storage.fetch_files(&candidates)?;
+        for target in candidates {
+            if files.contains_key(&target) && reached.insert(target) {
+                frontier.push(target);
+            }
+        }
+    }
+    Ok(reached)
+}
+
+/// Whether a definition and a declaration name one member's class.
+///
+/// Two targets may declare one qualified class name, and the members of one
+/// are not the members of the other. A placed class body decides; a name only
+/// one class declares leaves nothing to confuse.
+fn same_class(declared: Option<&MemberClass>, defined: Option<&MemberClass>) -> bool {
+    match (declared, defined) {
+        (Some(declared), Some(defined)) => {
+            declared.name == defined.name
+                && match (&declared.entity, &defined.entity) {
+                    (Some(left), Some(right)) => left == right,
+                    _ => declared.unique && defined.unique,
+                }
+        }
+        // A member whose qualified name carries no class is no class's member.
+        _ => true,
+    }
 }
 
 fn code_metadata(stored: &StoredEntity) -> Option<&CodeMetadata> {
@@ -616,20 +776,43 @@ fn classes_named(
     signal: Option<&CancellationToken>,
 ) -> EngineResult<Vec<EntityId>> {
     check_cancelled(signal)?;
-    let (class_name, class_scope) = split_symbol(qualified);
+    // A scope may spell its separators either way, so both sides of the
+    // comparison below are read in the one form the qualified name states.
+    let qualified = qualified.replace('.', "::");
+    let (class_name, class_scope) = split_symbol(&qualified);
     if class_name.is_empty() {
         return Ok(Vec::new());
     }
-    Ok(select_symbols(
+    let matched = select_symbols(
         storage,
         &class_name,
         class_scope.as_deref(),
         None,
         MAX_SYMBOL_MATCHES,
-    )?
-    .into_iter()
-    .map(|(id, _)| id)
-    .collect())
+    )?;
+    // `select_symbols` reads a missing scope as "any scope", which is what a
+    // name-only query wants. The qualified name here states the scope, so the
+    // global `Base` must not count the `other::Base` a second target declares:
+    // that namesake would look like an ambiguity the workspace does not have.
+    let metadata: HashMap<EntityId, CodeMetadata> = storage
+        .fetch_code_metadata(&matched.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>())?
+        .into_iter()
+        .map(|(id, (_, metadata))| (id, metadata))
+        .collect();
+    Ok(matched
+        .into_iter()
+        .filter(|(id, _)| {
+            metadata.get(id).is_some_and(|metadata| {
+                // Rust reaches a named item through its modules, so the
+                // spelling alone does not place it; `select_symbols` already
+                // answered that question there.
+                metadata.language == Some(Language::Rust)
+                    || qualified_metadata(metadata)
+                        .is_some_and(|spelled| spelled.replace('.', "::") == qualified)
+            })
+        })
+        .map(|(id, _)| id)
+        .collect())
 }
 
 /// The qualified name of one stored symbol, as a scope spells it.

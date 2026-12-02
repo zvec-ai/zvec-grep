@@ -891,13 +891,14 @@ pub(super) fn resolve(
         };
         owner = next;
     }
-    resolve_member(store, snapshot, stored, hits, &owner)
+    resolve_member(store, snapshot, stored, caches, hits, &owner)
 }
 
 fn resolve_member(
     store: &IndexStore,
     snapshot: &ResolutionSnapshot,
     stored: &StoredPendingRef,
+    caches: &mut RuleCaches,
     hits: &[&NameIndexEntry],
     owner: &NameIndexEntry,
 ) -> crate::EngineResult<Option<Resolution>> {
@@ -941,13 +942,15 @@ fn resolve_member(
         .copied()
         .collect();
     Ok(bind_hierarchy_member(
+        store,
         snapshot,
+        caches,
         stored,
         &hierarchy_hits,
         Some(&root),
         &scopes,
         branched,
-    ))
+    )?)
 }
 
 fn named_import(

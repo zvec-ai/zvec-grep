@@ -2182,6 +2182,8 @@ async fn review450_base_reference_call_from_the_override_is_a_caller() {
 // PR 450 review follow-up: two targets declare their own `S`, and the only
 // indexed body belongs to the second. A caller that includes the first's
 // header names that declaration; the namesake's implementation is not its body.
+// The call inside `S` is written where no receiver spells the class, so it is
+// the declaring class's unit that decides whose body it reaches.
 #[tokio::test]
 async fn review450_namesake_body_outside_the_unit_does_not_pair() {
     check_case(Case {
@@ -2189,7 +2191,7 @@ async fn review450_namesake_body_outside_the_unit_does_not_pair() {
         files: vec![
             SourceFile {
                 path: "a/s.h",
-                source: "struct S {\n  void f();\n};\n",
+                source: "struct S {\n  void f();\n  void run() { f(); }\n};\n",
             },
             SourceFile {
                 path: "b/s.h",
@@ -2204,15 +2206,44 @@ async fn review450_namesake_body_outside_the_unit_does_not_pair() {
                 source: "#include \"a/s.h\"\nvoid run(S& s) { s.f(); }\n",
             },
         ],
-        queries: vec![Query {
-            operation: "callees",
-            symbol: "run",
-            expected: json!([{
-                "name": "run", "filePath": "caller.cc", "startLine": 2,
-                "edges": [{"symbol": {"name": "S::f", "filePath": "a/s.h"}, "line": 2}],
-            }]),
-            ..Query::default()
-        }],
+        queries: vec![
+            Query {
+                operation: "callees",
+                symbol: "run",
+                file: Some("caller.cc"),
+                expected: json!([{
+                    "name": "run", "filePath": "caller.cc", "startLine": 2,
+                    "edges": [{"symbol": {"name": "S::f", "filePath": "a/s.h"}, "line": 2}],
+                }]),
+            },
+            Query {
+                operation: "callees",
+                symbol: "S::run",
+                expected: json!([{
+                    "name": "S::run", "filePath": "a/s.h", "startLine": 3,
+                    "edges": [{"symbol": {"name": "S::f", "filePath": "a/s.h"}, "line": 3}],
+                }]),
+                ..Query::default()
+            },
+            // The reverse query keeps the declaration that owns `run`: the
+            // body in `b/s.cc` belongs to the namesake class, so it does not
+            // supersede the declaration `run` reaches.
+            Query {
+                operation: "callers",
+                symbol: "S::f",
+                expected: json!([
+                    {
+                        "name": "S::f", "filePath": "a/s.h", "startLine": 2,
+                        "edges": [
+                            {"symbol": {"name": "S::run", "filePath": "a/s.h"}, "line": 3},
+                            {"symbol": {"name": "run", "filePath": "caller.cc"}, "line": 2},
+                        ],
+                    },
+                    {"name": "S::f", "filePath": "b/s.cc", "startLine": 2, "edges": []},
+                ]),
+                ..Query::default()
+            },
+        ],
     })
     .await;
 }
@@ -2297,6 +2328,49 @@ async fn review450_namesake_base_of_another_target_is_not_overridden() {
             operation: "callers",
             symbol: "Derived::f",
             expected: json!([{"name": "Derived::f", "filePath": "a_derived.h", "startLine": 2, "edges": []}]),
+            ..Query::default()
+        }],
+    })
+    .await;
+}
+
+// PR 450 review follow-up: a global class and a namespaced namesake share one
+// bare name. The qualified name of the global class spells no scope, so the
+// namesake must not count as a second owner: `Base::f` is one class's member,
+// and its out-of-line body carries the calls a base reference dispatches.
+#[tokio::test]
+async fn review450_namespaced_namesake_is_not_a_second_owner_of_a_global_class() {
+    check_case(Case {
+        name: "review450_namespaced_namesake_is_not_a_second_owner_of_a_global_class",
+        files: vec![
+            SourceFile {
+                path: "a.h",
+                source: "struct Base {\n  virtual void f();\n};\n",
+            },
+            SourceFile {
+                path: "base.cc",
+                source: "#include \"a.h\"\nvoid Base::f() {}\n",
+            },
+            SourceFile {
+                path: "derived.h",
+                source: "#include \"a.h\"\nstruct Derived : Base {\n  void f() override {}\n};\n",
+            },
+            SourceFile {
+                path: "caller.cc",
+                source: "#include \"a.h\"\nvoid run(Base& base) { base.f(); }\n",
+            },
+            SourceFile {
+                path: "other.h",
+                source: "namespace other { struct Base {}; }\n",
+            },
+        ],
+        queries: vec![Query {
+            operation: "callers",
+            symbol: "Derived::f",
+            expected: json!([{
+                "name": "Derived::f", "filePath": "derived.h", "startLine": 3,
+                "edges": [{"symbol": {"name": "run", "filePath": "caller.cc"}, "line": 2}],
+            }]),
             ..Query::default()
         }],
     })

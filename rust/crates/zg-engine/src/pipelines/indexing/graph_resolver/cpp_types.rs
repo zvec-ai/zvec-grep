@@ -417,7 +417,8 @@ fn member(
         // spellings that class declares are its members: a namesake class in a
         // file the unit never pulls in declares members of its own under the
         // very same qualified name.
-        let members: Vec<&NameIndexEntry> = super::declarations_in(snapshot, &hits, &scope);
+        let members: Vec<&NameIndexEntry> =
+            super::declarations_in(store, snapshot, caches, "cpp", &hits, &scope)?;
         let hit = match members.as_slice() {
             [] => continue,
             _ => member_spelling(store, snapshot, caches, context, &members, arity)?,
