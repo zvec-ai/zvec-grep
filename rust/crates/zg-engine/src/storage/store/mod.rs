@@ -74,6 +74,8 @@ const DEFER_OPTIMIZE_PASSES: u64 = 32;
 struct OptimizeDebt {
     files: u64,
     passes: u64,
+    // Files written since the last finalize; not persisted.
+    pass_files: u64,
     // Set for new storage and for an interrupted optimize; never deferred.
     forced: bool,
 }
@@ -91,7 +93,7 @@ impl OptimizeDebt {
             (Some(Ok(files)), Some(Ok(passes)), None) => Self {
                 files,
                 passes,
-                forced: false,
+                ..Self::default()
             },
             _ => Self {
                 forced: true,
@@ -556,7 +558,7 @@ impl IndexStore {
 
     pub(crate) fn delete_file(&self, file_id: FileId) -> EngineResult<()> {
         self.write(|state| {
-            state.optimize_debt.files += 1;
+            state.optimize_debt.pass_files += 1;
             let old_ids = invalidation_entity_ids(state, file_id)?;
             state.files.mark_deleting(file_id)?;
             if let Ok(graph) = state.graph.as_mut() {
@@ -615,8 +617,9 @@ impl IndexStore {
         }
         self.write(|state| {
             let debt = &mut state.optimize_debt;
-            let wrote = debt.files > 0;
+            let wrote = debt.pass_files > 0;
             if wrote {
+                debt.files += std::mem::take(&mut debt.pass_files);
                 debt.passes += 1;
             } else if debt.passes == 0 && !debt.forced {
                 // Also finish indexes created by versions that only flushed writes.
@@ -757,7 +760,7 @@ fn replace_file(
         .remove(&file.id())
         .is_some_and(|previous| previous.index_status().is_indexed());
     let paths_changed = previous_indexed != file.index_status().is_indexed();
-    state.optimize_debt.files += 1;
+    state.optimize_debt.pass_files += 1;
     let directories = state.directories.ensure(file.relative_path())?;
     // Encode every projection before removing any of the previous file's data.
     let entity_docs = Entities::prepare(entities)?;

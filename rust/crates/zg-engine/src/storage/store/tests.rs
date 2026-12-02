@@ -2599,6 +2599,7 @@ fn small_incremental_writes_defer_optimize_and_stay_searchable() {
     writer.replace_fixture_file(&second, &[entry]).expect("second file");
     writer.finalize_writes().expect("deferred optimize");
     assert!(vector_index_completeness(&writer, model) < 1.0);
+    writer.finalize_writes().expect("no-op pass");
     writer.close().expect("close deferred pass");
     assert_eq!(
         fs::read_to_string(home.path().join("optimize.pending")).expect("debt marker"),
