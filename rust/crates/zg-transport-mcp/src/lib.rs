@@ -981,6 +981,7 @@ pub struct IndexInput {
     /// Ordered native full-text filter names replacing the saved list. An empty list disables filters.
     pub fts_filters: Option<Vec<String>>,
     /// Extra full-text analysis parameters replacing the saved object. Use an empty object to clear parameters.
+    /// Jieba dictionary paths must be absolute.
     pub fts_extra_params: Option<serde_json::Map<String, serde_json::Value>>,
     /// Persist graph indexing; omitted keeps the saved setting. Changes require rebuild.
     #[schemars(extend("type" = "boolean"))]
@@ -1357,6 +1358,7 @@ struct IndexedEmbeddingOutput {
 struct IndexedFtsOutput {
     tokenizer: String,
     filters: Vec<String>,
+    extra_params: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Clone, Debug, JsonSchema, Serialize)]
@@ -2383,6 +2385,7 @@ impl From<InfoResult> for IndexStatusOutput {
             fts: info.fts.map(|fts| IndexedFtsOutput {
                 tokenizer: fts.tokenizer,
                 filters: fts.filters,
+                extra_params: fts.extra_params,
             }),
             index_version: info.index_version,
             created_time: info.created_epoch_ms,
@@ -2842,9 +2845,12 @@ mod tests {
                 policy: super::WorkspaceIndexPolicy::Enabled,
                 embedding: None,
                 fts: Some(zg_engine::api::info::result::WorkspaceIndexFts {
-                    extra_params: serde_json::Map::new(),
-                    tokenizer: "jieba".into(),
-                    filters: vec!["lowercase".into()],
+                    extra_params: serde_json::Map::from_iter([(
+                        "stemmer_lang".into(),
+                        "russian".into(),
+                    )]),
+                    tokenizer: "standard".into(),
+                    filters: vec!["lowercase".into(), "stemmer".into()],
                 }),
                 index_version: Some(2),
                 created_epoch_ms: 1,
@@ -2869,10 +2875,13 @@ mod tests {
         let workspace = &output["persistent"]["workspace_index"];
         assert!(workspace.get("name").is_none());
         assert_eq!(workspace["root"], test_root().display().to_string());
-        assert_eq!(workspace["fts"]["tokenizer"], "jieba");
         assert_eq!(
-            workspace["fts"]["filters"],
-            serde_json::json!(["lowercase"])
+            workspace["fts"],
+            serde_json::json!({
+                "tokenizer": "standard",
+                "filters": ["lowercase", "stemmer"],
+                "extra_params": {"stemmer_lang": "russian"}
+            })
         );
         assert!(workspace.get("id").is_none());
         assert!(workspace.get("embeddings").is_none());

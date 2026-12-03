@@ -219,6 +219,7 @@ pub struct FtsArgs {
     #[arg(long = "fts-filter", value_name = "FILTERS")]
     pub filters: Option<String>,
     /// JSON object replacing all extra analysis parameters; {} clears them.
+    /// Jieba dictionary paths must be absolute.
     #[arg(long = "fts-extra-params", value_name = "JSON", value_parser = parse_fts_extra_params)]
     pub extra_params: Option<serde_json::Map<String, serde_json::Value>>,
 }

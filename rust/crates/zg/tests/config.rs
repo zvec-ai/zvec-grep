@@ -372,6 +372,68 @@ fn fts_upgrade_preserves_historical_analysis_on_refresh_and_rebuild() {
 }
 
 #[test]
+fn fts_jieba_dictionary_paths_must_be_absolute_before_saving_or_indexing() {
+    let fixture = Fixture::new();
+    let dictionary = fixture.root.path().join("user.dict");
+    fs::write(&dictionary, "自定义词 10 n\n").expect("valid dictionary");
+    let absolute = dictionary.display().to_string();
+    for delimiter in [";", "|"] {
+        let params = json!({"user_dict_path": format!("{absolute}{delimiter}{absolute}")});
+        fixture.success(&[
+            "--config",
+            "fts",
+            "set",
+            "--fts-lang",
+            "zh",
+            "--fts-extra-params",
+            &params.to_string(),
+        ]);
+    }
+    let defaults = fixture.user.path().join(".zvec-grep/fts.json");
+    let saved = fs::read(&defaults).expect("absolute dictionary defaults");
+    let _cleanup = ServerCleanup(&fixture);
+    fixture.success(&[
+        "--server",
+        "on",
+        "--listen",
+        &format!("127.0.0.1:{}", available_port()),
+    ]);
+    for (key, value) in [
+        ("jieba_dict_dir", "dict".to_owned()),
+        ("user_dict_path", "user.dict".to_owned()),
+        ("user_dict_path", format!("{absolute};user.dict")),
+        ("user_dict_path", format!("{absolute}|user.dict")),
+    ] {
+        let params = json!({(key): value}).to_string();
+        for args in [
+            ["--config", "fts", "set"],
+            ["--index", "--mode", "direct"],
+            ["--index", "--mode", "server"],
+        ] {
+            let output = fixture
+                .command(&args)
+                .args(["--fts-lang", "zh", "--fts-extra-params", &params])
+                .output()
+                .expect("run CLI");
+            let error = String::from_utf8_lossy(&output.stderr);
+            assert!(!output.status.success(), "{args:?}");
+            assert!(
+                error.contains(key) && error.contains("absolute path"),
+                "{error}"
+            );
+        }
+    }
+    assert_eq!(fs::read(defaults).expect("preserved defaults"), saved);
+    assert!(
+        !fixture
+            .root
+            .path()
+            .join(".zvec-grep/manifest.json")
+            .exists()
+    );
+}
+
+#[test]
 fn fts_global_configuration_replaces_lists_and_parameter_objects() {
     let fixture = Fixture::new();
     fixture.success(&[
