@@ -54,6 +54,7 @@ tempfile.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "process", "rt", "sync", "time"] }
 tokio-util = { workspace = true, features = ["rt"] }
+model2vec-rs = { version = "=0.5.1", default-features = false, features = ["local-only", "fancy-regex"] }
 tokenizers = { version = "0.23.1", default-features = false, features = ["fancy-regex"] }
 tower-service = "0.3.3"
 tracing.workspace = true
