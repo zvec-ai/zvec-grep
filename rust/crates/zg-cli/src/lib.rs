@@ -622,7 +622,7 @@ pub struct QueryArgs {
     pub fuse: bool,
     #[arg(long, value_enum)]
     pub refresh: Option<RefreshMode>,
-    /// Report workspace freshness using a direct scan or the daemon watcher in auto mode.
+    /// Report workspace freshness from a direct scan or the connected daemon's watcher.
     #[arg(long)]
     pub check_workspace: bool,
     #[arg(long = "prefer-symbol")]
@@ -923,10 +923,6 @@ pub enum CliError {
     InvalidFileCategory(String),
     #[error("--force-direct requires --mode direct")]
     ForceDirectMode,
-    #[error(
-        "--check-workspace is unavailable in server mode. Use --mode direct for a full scan or --mode auto for watcher status when online"
-    )]
-    WorkspaceCheckInServerMode,
     #[error("--json is not supported; use --preview none, short, full, or detail for text output")]
     RemovedJson,
     #[error("--human has been removed; use --preview detail for detailed output")]
@@ -1543,9 +1539,6 @@ fn validate_query(args: &QueryArgs, mode: ClientMode) -> Result<(), CliError> {
     if args.check_workspace && args.rg {
         return Err(CliError::WorkspaceCheckWithRg);
     }
-    if args.check_workspace && mode == ClientMode::Server {
-        return Err(CliError::WorkspaceCheckInServerMode);
-    }
     if args.force_direct && mode != ClientMode::Direct {
         return Err(CliError::ForceDirectMode);
     }
@@ -2069,27 +2062,12 @@ mod tests {
     }
 
     #[test]
-    fn workspace_checks_reject_server_and_rg_queries() {
-        for (args, hint) in [
-            (
-                vec![
-                    "zg",
-                    "--mode",
-                    "server",
-                    "--fts",
-                    "needle",
-                    "--check-workspace",
-                ],
-                "--mode direct",
-            ),
-            (vec!["zg", "--check-workspace", "--rg", "needle"], "--rg"),
-        ] {
-            let error = Cli::try_parse_from(args)
-                .expect("query syntax")
-                .into_plan(std::env::temp_dir())
-                .expect_err("unsupported workspace check");
-            assert!(error.to_string().contains(hint), "{error}");
-        }
+    fn workspace_checks_reject_rg_queries() {
+        let error = Cli::try_parse_from(["zg", "--check-workspace", "--rg", "needle"])
+            .expect("query syntax")
+            .into_plan(std::env::temp_dir())
+            .expect_err("unsupported workspace check");
+        assert!(matches!(error, CliError::WorkspaceCheckWithRg));
     }
 
     #[test]

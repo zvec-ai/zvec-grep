@@ -881,7 +881,7 @@ async fn direct_queries_skip_workspace_discovery_unless_checked() {
 }
 
 #[test]
-fn auto_workspace_check_uses_the_watcher_only_when_the_daemon_is_online() {
+fn workspace_checks_follow_the_selected_transport() {
     let mut fixture = Fixture::new();
     let rules = fixture.user.path().join("scan.ignore");
     fs::write(&rules, "").expect("valid scan rules");
@@ -895,17 +895,10 @@ fn auto_workspace_check_uses_the_watcher_only_when_the_daemon_is_online() {
         rules.to_str().expect("ignore file path"),
     ]);
     fs::write(&rules, [0xff]).expect("invalidate scan rules");
-    let args = [
-        "--mode",
-        "auto",
-        "--fts",
-        "needle",
-        "--refresh",
-        "off",
-        "--check-workspace",
-    ];
+    let args = |mode| ["--mode", mode, "--fts", "needle", "--refresh", "off"];
     let offline = fixture
-        .command(&args)
+        .command(&args("auto"))
+        .arg("--check-workspace")
         .output()
         .expect("auto without daemon");
     assert!(!offline.status.success());
@@ -913,13 +906,34 @@ fn auto_workspace_check_uses_the_watcher_only_when_the_daemon_is_online() {
         String::from_utf8_lossy(&offline.stderr).contains("scan.ignore"),
         "{offline:?}"
     );
+    let server = fixture
+        .command(&args("server"))
+        .output()
+        .expect("offline server");
+    let checked = fixture
+        .command(&args("server"))
+        .arg("--check-workspace")
+        .output()
+        .expect("offline server check");
+    assert!(!server.status.success());
+    assert_eq!(checked.status, server.status);
+    assert_eq!(checked.stderr, server.stderr);
+
     fixture.start_server();
-    let unchecked = fixture.success(&args[..args.len() - 1]);
-    assert_eq!(unchecked.stdout, b"No matches.\n");
-    assert!(unchecked.stderr.is_empty(), "{unchecked:?}");
-    let checked = fixture.success(&args);
-    assert_eq!(checked.stdout, unchecked.stdout);
-    assert_eq!(checked.stderr, b"status: fresh\n");
+    for mode in ["server", "auto"] {
+        let unchecked = fixture.success(&args(mode));
+        assert_eq!(unchecked.stdout, b"No matches.\n");
+        assert!(unchecked.stderr.is_empty(), "{unchecked:?}");
+        let checked = success(
+            fixture
+                .command(&args(mode))
+                .arg("--check-workspace")
+                .output()
+                .expect("online check"),
+        );
+        assert_eq!(checked.stdout, unchecked.stdout);
+        assert_eq!(checked.stderr, b"status: fresh\n");
+    }
 }
 
 #[test]

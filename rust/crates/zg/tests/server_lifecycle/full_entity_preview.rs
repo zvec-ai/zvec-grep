@@ -224,7 +224,12 @@ fn verify_previews(
     for (path, prefix, entity, _) in fixtures() {
         for preview in ["none", "short", "full", "detail"] {
             let mut outputs = Vec::new();
-            for (mode, check_workspace) in [("direct", false), ("server", false), ("auto", true)] {
+            for (mode, check_workspace) in [
+                ("direct", false),
+                ("server", false),
+                ("auto", true),
+                ("server", true),
+            ] {
                 let mut args = vec![
                     "--mode",
                     mode,
@@ -286,6 +291,10 @@ fn verify_previews(
                 outputs.push(text);
             }
             assert_eq!(outputs[0], outputs[1], "{path}/{preview}");
+            assert_eq!(
+                outputs[2], outputs[3],
+                "checked auto/server {path}/{preview}"
+            );
             if matches!(preview, "short" | "full") {
                 let reply = bridge.request(&json!({
                     "jsonrpc": "2.0", "id": 2, "method": "tools/call",
