@@ -735,19 +735,23 @@ async fn execute_context(
     if server {
         let home = zg_daemon::resolve_home(home.map(Path::to_owned))?;
         let reply = zg_daemon::execute_command(&home, DaemonCommand::Context(request)).await?;
-        let DaemonReply::Context(result) = reply else {
+        let DaemonReply::Context(reply) = reply else {
             return Err(protocol_mismatch("context"));
         };
+        let result = &reply.result;
         zg_cli::write_context_with_options(
             zg_cli::stdout(),
-            &result,
+            result,
             output,
             zg_cli::stdout_supports_ansi(),
         )?;
         if output.workspace_status == zg_cli::WorkspaceStatus::Check {
             // The daemon reports watcher and hit evidence. Cached scan counts may predate this read.
-            let freshness = result.freshness.as_deref().unwrap_or("possibly_stale");
-            writeln!(io::stderr().lock(), "status: {freshness}")?;
+            writeln!(
+                io::stderr().lock(),
+                "status: {}",
+                reply.checked_workspace_status()
+            )?;
         }
         if output.debug {
             eprintln!(
@@ -755,7 +759,7 @@ async fn execute_context(
                 serde_json::to_string(&result.diagnostics)?
             );
         }
-        let _ = write_stage_traces(&result);
+        let _ = write_stage_traces(result);
         return Ok(());
     }
     execute_direct_context(request, output).await

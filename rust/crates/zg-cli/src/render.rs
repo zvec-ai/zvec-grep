@@ -540,7 +540,7 @@ Result options:
   --refresh <background|wait|off>   Refresh policy (defaults: server=background, direct=off)
                                     In direct mode, background warns and falls back to off
   --check-workspace                 Report workspace freshness on stderr (default: off)
-                                    Direct scans the workspace. Server reports the daemon watcher's status.
+                                    Direct scans the workspace. Server uses watcher coverage and index health.
                                     Auto uses the daemon when online and scans directly when offline.
   --mode <direct|server|auto>       Select indexed query transport (default: auto)
 

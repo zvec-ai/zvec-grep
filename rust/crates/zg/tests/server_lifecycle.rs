@@ -1727,6 +1727,29 @@ fn assert_status_coverage(output: &str, expected: &str) {
     assert!(coverage.ends_with(expected), "{output}");
 }
 
+fn assert_incomplete_index(
+    run: &impl Fn(&[&str]) -> std::io::Result<Output>,
+    mode: &str,
+) -> Result<(), Box<dyn Error>> {
+    let status = status_after_index(run, mode)?;
+    assert_eq!(status.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&status.stdout);
+    assert_status_coverage(&stdout, "50%  1 / 2 files (failed files)");
+    if mode == "server" {
+        let checked = run(&[
+            "--fts",
+            "absentword",
+            "--refresh",
+            "off",
+            "--check-workspace",
+        ])?;
+        assert_command_success(&checked);
+        assert_eq!(checked.stdout, b"No matches.\n");
+        assert_eq!(checked.stderr, b"status: possibly_stale\n");
+    }
+    Ok(())
+}
+
 fn index_failures_match_readiness_and_recover(mode: &str) -> Result<(), Box<dyn Error>> {
     let binary = PathBuf::from(env!("CARGO_BIN_EXE_zg"));
     let home = TempDir::new()?;
@@ -1794,10 +1817,7 @@ fn index_failures_match_readiness_and_recover(mode: &str) -> Result<(), Box<dyn 
             stdout.contains(&format!("failed\t{failed_path}:")),
             "{stdout}"
         );
-        let status = status_after_index(&run, mode)?;
-        assert_eq!(status.status.code(), Some(1));
-        let stdout = String::from_utf8_lossy(&status.stdout);
-        assert_status_coverage(&stdout, "50%  1 / 2 files (failed files)");
+        assert_incomplete_index(&run, mode)?;
         std::fs::write(&broken, "Recovered readable nebula documentation.\n")?;
         embedding.fail.store(false, Ordering::Release);
         let recovered = run(&index_args)?;

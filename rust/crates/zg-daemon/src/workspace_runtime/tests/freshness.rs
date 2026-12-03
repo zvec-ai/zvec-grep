@@ -733,6 +733,34 @@ async fn background_scheduling_failure_does_not_imply_changed_files() {
 }
 
 #[tokio::test]
+async fn parent_watcher_cannot_confirm_an_independent_child_index() {
+    let workspace = tempdir().expect("workspace");
+    let root = workspace.path().canonicalize().expect("root");
+    let child = root.join("child");
+    std::fs::create_dir(&child).expect("child workspace");
+    let engine = empty_search_engine(&root).await;
+    let (manager, _sender) = fixture(Arc::new(RecordingExecutor::default()));
+    let inherited = manager
+        .search_with_watcher(&engine, lexical_search(&child, RefreshPolicy::Wait))
+        .await
+        .expect("parent index");
+    assert_eq!(inherited.result.root, root);
+    assert_eq!(inherited.checked_workspace_status(), "fresh");
+
+    let child_engine = empty_search_engine(&child).await;
+    let independent = manager
+        .search_with_watcher(&child_engine, lexical_search(&child, RefreshPolicy::Off))
+        .await
+        .expect("independent child index");
+    assert_eq!(independent.result.root, child);
+    assert_eq!(independent.result.freshness.as_deref(), Some("fresh"));
+    assert_eq!(independent.checked_workspace_status(), "possibly_stale");
+    manager.shutdown_all().await.expect("shutdown");
+    child_engine.close();
+    engine.close();
+}
+
+#[tokio::test]
 async fn restarting_a_watcher_requires_a_new_reconciliation() {
     let workspace = tempdir().expect("workspace");
     let root = workspace.path().canonicalize().expect("root");
@@ -746,6 +774,9 @@ async fn restarting_a_watcher_requires_a_new_reconciliation() {
         .refresh_index(options.clone(), true)
         .await
         .expect("initial refresh");
+    let runtime = manager.runtime(root.clone(), &options).expect("runtime");
+    let before = runtime.search_freshness();
+    assert!(before.watcher_reconciled_since(before, &root));
     manager.stop_watching(&root).await.expect("watcher stopped");
     assert!(
         manager
@@ -753,6 +784,9 @@ async fn restarting_a_watcher_requires_a_new_reconciliation() {
             .await
             .expect("repair watcher gap")
     );
+    let after = runtime.search_freshness();
+    assert!(after.watcher_reconciled_since(after, &root));
+    assert!(!after.watcher_reconciled_since(before, &root));
     assert_eq!(executor.calls.lock().expect("calls").len(), 2);
     manager.shutdown_all().await.expect("shutdown");
 }
@@ -872,11 +906,15 @@ async fn failed_health_repairs_keep_cli_warnings_until_full_repair() {
             .expect("background retry");
         runtime.settle_jobs(&manager.inner.scheduler, None).await;
         let failed = manager
-            .search(&engine, lexical_search(&root, RefreshPolicy::Off))
+            .search_with_watcher(&engine, lexical_search(&root, RefreshPolicy::Off))
             .await
             .expect("search after failed retry");
-        assert_eq!(failed.freshness.as_deref(), Some("fresh"));
-        let indexing = failed.indexing.expect("unrepaired health still warns");
+        assert_eq!(failed.checked_workspace_status(), "possibly_stale");
+        assert_eq!(failed.result.freshness.as_deref(), Some("fresh"));
+        let indexing = failed
+            .result
+            .indexing
+            .expect("unrepaired health still warns");
         assert_eq!(indexing.state, "failed");
     }
     executor.fail.store(false, Ordering::Release);

@@ -172,9 +172,10 @@ fn verify_fragmented_entities(listen: &str, root: &Path) -> Result<(), Box<dyn E
     let response = read_http_response(&mut stream)?;
     let (headers, body) = response.split_once("\r\n\r\n").ok_or("missing body")?;
     assert!(headers.starts_with("HTTP/1.1 200"), "{response}");
-    let ExecutionResult::Success(DaemonReply::Context(result)) = serde_json::from_str(body)? else {
+    let ExecutionResult::Success(DaemonReply::Context(reply)) = serde_json::from_str(body)? else {
         return Err(format!("unexpected context reply: {body}").into());
     };
+    let result = reply.result;
     assert_eq!(result.items.len(), fixtures().len());
     for (path, prefix, entity, _) in fixtures() {
         let item = result

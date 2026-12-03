@@ -919,6 +919,8 @@ fn workspace_checks_follow_the_selected_transport() {
     assert_eq!(checked.status, server.status);
     assert_eq!(checked.stderr, server.stderr);
 
+    let added = fixture.root.path().join("added.txt");
+    fs::write(&added, "needle").expect("add a searchable file before the daemon starts");
     fixture.start_server();
     for mode in ["server", "auto"] {
         let unchecked = fixture.success(&args(mode));
@@ -932,8 +934,30 @@ fn workspace_checks_follow_the_selected_transport() {
                 .expect("online check"),
         );
         assert_eq!(checked.stdout, unchecked.stdout);
-        assert_eq!(checked.stderr, b"status: fresh\n");
+        assert_eq!(checked.stderr, b"status: possibly_stale\n");
     }
+    fs::write(&rules, "").expect("restore scan rules");
+    fs::remove_file(added).expect("restore the empty workspace");
+    let reconciled = fixture.success(&[
+        "--mode",
+        "server",
+        "--fts",
+        "needle",
+        "--refresh",
+        "wait",
+        "--check-workspace",
+    ]);
+    assert_eq!(reconciled.stdout, b"No matches.\n");
+    assert_eq!(reconciled.stderr, b"status: fresh\n");
+    let checked = success(
+        fixture
+            .command(&args("auto"))
+            .arg("--check-workspace")
+            .output()
+            .expect("online check after reconciliation"),
+    );
+    assert_eq!(checked.stdout, reconciled.stdout);
+    assert_eq!(checked.stderr, reconciled.stderr);
 }
 
 #[test]
