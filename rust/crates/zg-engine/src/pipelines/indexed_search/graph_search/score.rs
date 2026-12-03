@@ -1,15 +1,12 @@
-//! Structural scoring (Path-Decay and Local RWR ablation), containment deduplication,
+//! Path-decay scoring, containment deduplication,
 //! graph-linked same-file decay relief, and two-track guardrailed selection.
 
 use std::collections::{HashMap, HashSet};
 
 use crate::{
-    api::context::{
-        options::GraphRankingPolicy,
-        result::{
-            GraphEvidence, GraphHop, GraphSearchDiagnostics, MatchedBy, SearchRankingTrace,
-            SourceFocus, SourceFocusKind,
-        },
+    api::context::result::{
+        GraphEvidence, GraphHop, GraphSearchDiagnostics, MatchedBy, SearchRankingTrace,
+        SourceFocus, SourceFocusKind,
     },
     domain::{Direction, EntityId, FileId, Range},
 };
@@ -35,8 +32,7 @@ pub(super) const OUT_OF_POOL_RELEVANCE_WEIGHT: f64 = 0.45;
 const TAIL_REPLACEABLE_THRESHOLD: f64 = 0.42;
 const TAIL_RELATIVE_REPLACEABLE: f64 = 0.45;
 const BACKFILL_ADVANTAGE_FACTOR: f64 = 0.85;
-const RWR_RESTART_ALPHA: f64 = 0.30;
-const RWR_ITERATIONS: usize = 15;
+const GRAPH_POLICY: &str = "pattern_two_track";
 
 /// Path-decay structural score for a single candidate path.
 pub(super) fn path_score(path: &CandidatePath) -> f64 {
@@ -95,112 +91,6 @@ pub(super) fn aggregate_path_scores(
     (scores, best_paths)
 }
 
-/// Local Personalized PageRank / Random Walk with Restart ablation over the expanded subgraph.
-fn compute_local_rwr_scores(expansion: &GraphExpansion) -> HashMap<EntityId, f64> {
-    if expansion.seeds.is_empty() || expansion.paths_by_target.is_empty() {
-        return HashMap::new();
-    }
-    let mut nodes: Vec<EntityId> = Vec::new();
-    let mut index_of: HashMap<EntityId, usize> = HashMap::new();
-    let mut ensure_node = |id: &EntityId| -> usize {
-        if let Some(&idx) = index_of.get(id) {
-            idx
-        } else {
-            let idx = nodes.len();
-            nodes.push(id.clone());
-            index_of.insert(id.clone(), idx);
-            idx
-        }
-    };
-
-    for seed in &expansion.seeds {
-        ensure_node(&seed.id);
-    }
-    let mut raw_edges: Vec<(usize, usize, f64)> = Vec::new();
-    for paths in expansion.paths_by_target.values() {
-        for path in paths {
-            for hop in &path.hops {
-                let u = ensure_node(&hop.from_id);
-                let v = ensure_node(&hop.to_id);
-                raw_edges.push((u, v, provenance_weight(hop.provenance)));
-            }
-        }
-    }
-    drop(ensure_node);
-    let n = nodes.len();
-    if n == 0 {
-        return HashMap::new();
-    }
-    let mut adj: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
-    for (u, v, w) in raw_edges {
-        adj[u].push((v, w));
-    }
-
-    let mut restart = vec![0.0_f64; n];
-    let mut seed_sum = 0.0_f64;
-    for seed in &expansion.seeds {
-        if let Some(&idx) = index_of.get(&seed.id) {
-            restart[idx] += seed.score;
-            seed_sum += seed.score;
-        }
-    }
-    if seed_sum <= 0.0 {
-        return HashMap::new();
-    }
-    for r in &mut restart {
-        *r /= seed_sum;
-    }
-
-    let mut state = restart.clone();
-    let mut next = vec![0.0_f64; n];
-    for _ in 0..RWR_ITERATIONS {
-        for slot in &mut next {
-            *slot = 0.0;
-        }
-        for (u, neighbors) in adj.iter().enumerate() {
-            let mass = state[u];
-            if mass == 0.0 {
-                continue;
-            }
-            let total_w: f64 = neighbors.iter().map(|(_, w)| *w).sum();
-            if total_w > 0.0 {
-                for &(v, w) in neighbors {
-                    next[v] += (1.0 - RWR_RESTART_ALPHA) * mass * (w / total_w);
-                }
-            } else {
-                // Dangling node teleports back to restart distribution.
-                for (i, &r) in restart.iter().enumerate() {
-                    next[i] += (1.0 - RWR_RESTART_ALPHA) * mass * r;
-                }
-            }
-        }
-        for (i, &r) in restart.iter().enumerate() {
-            next[i] += RWR_RESTART_ALPHA * r;
-        }
-        std::mem::swap(&mut state, &mut next);
-    }
-
-    let seed_set: HashSet<EntityId> = expansion.seeds.iter().map(|s| s.id.clone()).collect();
-    let max_non_seed = nodes
-        .iter()
-        .enumerate()
-        .filter(|(_, id)| !seed_set.contains(*id))
-        .map(|(i, _)| state[i])
-        .fold(0.0_f64, f64::max);
-    if max_non_seed <= 0.0 {
-        return HashMap::new();
-    }
-    nodes
-        .into_iter()
-        .enumerate()
-        .filter_map(|(i, id)| {
-            let normalized = (state[i] / max_non_seed).min(1.0);
-            (normalized > 0.0 && expansion.paths_by_target.contains_key(&id))
-                .then_some((id, normalized))
-        })
-        .collect()
-}
-
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(super) fn select_two_track(
     mut scored: Vec<Scored>,
@@ -208,16 +98,10 @@ pub(super) fn select_two_track(
     query: &QueryFeatures,
     code_ranks: &[usize],
     policy: Policy,
-    graph_policy: GraphRankingPolicy,
     pool_policy: PoolSelectionPolicy,
-    policy_name: &str,
     mut observation: Option<&mut StageTraceCollector>,
 ) -> (Vec<SearchHit>, GraphSearchDiagnostics) {
-    let (path_scores, best_paths) = aggregate_path_scores(&expansion.paths_by_target);
-    let structural_scores = match graph_policy {
-        GraphRankingPolicy::LocalRwr => compute_local_rwr_scores(&expansion),
-        GraphRankingPolicy::PatternTwoTrack | GraphRankingPolicy::InPoolRerankOnly => path_scores,
-    };
+    let (structural_scores, best_paths) = aggregate_path_scores(&expansion.paths_by_target);
 
     if let Some(obs) = observation.as_deref_mut() {
         obs.graph_expanded(expansion.out_of_pool_entities.len());
@@ -242,9 +126,9 @@ pub(super) fn select_two_track(
                 .then(|| item.hit.entity.id().clone())
         })
         .collect();
-    let complement_pool = (graph_policy == GraphRankingPolicy::PatternTwoTrack
-        && pool_policy.uses_complement())
-    .then(|| SelectionPool::from_order(&scored, &static_order));
+    let complement_pool = pool_policy
+        .uses_complement()
+        .then(|| SelectionPool::from_order(&scored, &static_order));
 
     // Compute Track 1 additive graph bonus for in-pool items.
     let mut in_pool_boosted = 0usize;
@@ -281,7 +165,6 @@ pub(super) fn select_two_track(
         let before = scored.len();
         scored.retain(|candidate| {
             if pool_policy == PoolSelectionPolicy::ComplementNested
-                && graph_policy == GraphRankingPolicy::PatternTwoTrack
                 && super::super::ranking::pool_select::directly_named(query, &candidate.hit)
             {
                 return true;
@@ -361,7 +244,7 @@ pub(super) fn select_two_track(
 
         if let Some(trace) = item.hit.trace.as_mut() {
             trace.ranking = Some(SearchRankingTrace {
-                policy: format!("{}+{policy_name}", policy.name),
+                policy: format!("{}+{GRAPH_POLICY}", policy.name),
                 query_features: query.describe(),
                 normalized_base: item.base,
                 symbol_match: item.symbol_match.to_owned(),
@@ -400,7 +283,7 @@ pub(super) fn select_two_track(
 
     // Track 2: Gated tail-slot backfill for high-confidence out-of-pool graph candidates.
     let mut backfilled_count = 0usize;
-    let quota = tail_backfill_quota(code_ranks.len(), graph_policy);
+    let quota = tail_backfill_quota(code_ranks.len());
     if quota > 0 && !expansion.out_of_pool_entities.is_empty() {
         let selected_files: HashSet<_> = selected_hits.iter().map(|hit| hit.file.id()).collect();
         let mut out_candidates: Vec<(EntityId, f64, f64)> = expansion
@@ -468,7 +351,6 @@ pub(super) fn select_two_track(
                 selected_hits.first().is_some_and(|h| h.trace.is_some()),
                 code_ranks.len(),
                 policy.name,
-                policy_name,
                 query,
             );
             selected_hits.push(hit);
@@ -514,7 +396,6 @@ pub(super) fn select_two_track(
                 want_trace,
                 code_ranks.len(),
                 policy.name,
-                policy_name,
                 query,
             );
             selected_effective_scores[tail_idx] = g;
@@ -542,7 +423,7 @@ pub(super) fn select_two_track(
 
     let diagnostics = GraphSearchDiagnostics {
         active: true,
-        policy: policy_name.to_owned(),
+        policy: GRAPH_POLICY.to_owned(),
         anchor_tail_eligible: false,
         seed_count: expansion.seeds.len(),
         anchor_count: expansion.anchors.len(),
@@ -556,8 +437,8 @@ pub(super) fn select_two_track(
     (selected_hits, diagnostics)
 }
 
-fn tail_backfill_quota(visible_slots: usize, policy: GraphRankingPolicy) -> usize {
-    if policy == GraphRankingPolicy::InPoolRerankOnly || visible_slots < 4 {
+fn tail_backfill_quota(visible_slots: usize) -> usize {
+    if visible_slots < 4 {
         return 0;
     }
     if visible_slots >= 16 {
@@ -601,14 +482,13 @@ fn build_backfilled_hit(
     want_trace: bool,
     cutoff_rank: usize,
     base_policy: &str,
-    graph_policy: &str,
     query: &QueryFeatures,
 ) -> SearchHit {
     let evidence = build_graph_evidence(path, graph_score, true, node_labels);
     let mut trace = want_trace.then(|| backfilled_trace(rank, cutoff_rank));
     if let Some(t) = trace.as_mut() {
         t.ranking = Some(SearchRankingTrace {
-            policy: format!("{base_policy}+{graph_policy}"),
+            policy: format!("{base_policy}+{GRAPH_POLICY}"),
             query_features: query.describe(),
             normalized_base: 0.0,
             symbol_match: "none".to_owned(),

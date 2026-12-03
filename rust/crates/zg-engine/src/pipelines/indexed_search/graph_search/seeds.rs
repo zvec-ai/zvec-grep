@@ -3,13 +3,13 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::{
-    EngineError, EngineResult,
+    EngineResult,
     api::context::result::MatchedBy,
     domain::{EntityId, EntityMetadata, FileId, FileRecord},
     storage::{ReadView, types::StorageSearchFilter},
 };
 
-use super::super::ranking::{QueryFeatures, Roles, Scored, compare};
+use super::super::ranking::{QueryFeatures, Roles, Scored};
 
 const MAX_EXPLICIT_ANCHORS: usize = 4;
 const MAX_TOTAL_SEEDS: usize = 10;
@@ -27,95 +27,6 @@ pub(super) struct GraphSeed {
     pub score: f64,
     pub is_anchor: bool,
     pub is_test: bool,
-}
-
-/// An offline diagnostic can hold the original query fixed while forcing one entry point.
-pub(super) enum DiagnosticSeed {
-    Id(EntityId),
-    Symbol(String),
-    PoolCandidate { id: EntityId, score: f64 },
-}
-
-impl DiagnosticSeed {
-    pub(super) fn apply(
-        &self,
-        view: &ReadView<'_>,
-        storage_filter: Option<&StorageSearchFilter>,
-        anchors: &mut HashSet<EntityId>,
-        seeds: &mut Vec<GraphSeed>,
-    ) -> EngineResult<()> {
-        let (id, file) = match self {
-            Self::Id(id) | Self::PoolCandidate { id, .. } => view
-                .visible_endpoint_files(std::slice::from_ref(id))?
-                .remove(id)
-                .map(|file| (id.clone(), file)),
-            Self::Symbol(name) => resolve_unique_explicit_symbol(view, name, storage_filter)?,
-        }
-        .ok_or_else(|| {
-            EngineError::invalid_argument(
-                "diagnostic seed did not resolve to an indexed definition",
-            )
-        })?;
-        let (score, is_anchor) = match self {
-            Self::PoolCandidate { score, .. } => {
-                if seeds.iter().any(|seed| seed.id == id) {
-                    return Ok(());
-                }
-                (*score, false)
-            }
-            _ => (1.0, true),
-        };
-        let file_id = file.id();
-        seeds.retain(|seed| seed.id != id);
-        if seeds.iter().filter(|seed| seed.file_id == file_id).count() >= MAX_SEEDS_PER_FILE {
-            let last = seeds
-                .iter()
-                .rposition(|seed| seed.file_id == file_id)
-                .expect("seed file is present");
-            seeds.remove(last);
-        }
-        if is_anchor {
-            anchors.insert(id.clone());
-        }
-        seeds.insert(
-            0,
-            GraphSeed {
-                id,
-                file_id,
-                score,
-                is_anchor,
-                is_test: Roles::from_path(&file.relative_path().display().to_string()).tests,
-            },
-        );
-        seeds.truncate(MAX_TOTAL_SEEDS);
-        Ok(())
-    }
-}
-
-/// Try one corroborated code hit just below the ordinary static cutoff.
-pub(super) fn strong_tail_candidate(
-    scored: &[Scored],
-    selected: &HashSet<&EntityId>,
-    query: &QueryFeatures,
-) -> Option<DiagnosticSeed> {
-    let mut order: Vec<_> = scored.iter().collect();
-    order.sort_by(|a, b| compare(a, b, a.static_score, b.static_score));
-    let max_score = order.first()?.static_score;
-    order
-        .into_iter()
-        .skip(10)
-        .take(10)
-        .find(|item| {
-            !selected.contains(item.hit.entity.id())
-                && item.hit.matched_by == MatchedBy::FtsAndVector
-                && !item.roles.tests
-                && item.base >= 0.35
-                && query.entity_relevance(&item.hit.entity, &item.hit.file) >= 0.10
-        })
-        .map(|item| DiagnosticSeed::PoolCandidate {
-            id: item.hit.entity.id().clone(),
-            score: (item.static_score / max_score).clamp(0.25, 1.0),
-        })
 }
 
 /// Select explicit unique symbol anchors `H` and multi-channel representative seeds from `C0`.

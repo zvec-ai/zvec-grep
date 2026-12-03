@@ -13,7 +13,7 @@ use crate::{
     api::context::{
         options::{
             ContextRoute as SearchRoute, ContextRouteMode as SearchRouteMode, ContextSourcePreview,
-            GraphRankingPolicy, GraphSearchMode, GraphSearchOptions, QueryFilter,
+            GraphSearchMode, GraphSearchOptions, QueryFilter,
         },
         result::{
             GraphEvidence, GraphSearchDiagnostics, MatchedBy, SearchAppendix, SearchFinalTrace,
@@ -268,19 +268,18 @@ async fn search_with_stage_trace(
     }
 
     let load_started = Instant::now();
-    let effective_graph_search = resolve_graph_search_options(&plan.graph_search);
+    let effective_graph_search = resolve_graph_search_options(&plan.graph_search)?;
     let pool_policy = super::ranking::PoolSelectionPolicy::from_env();
     let anchor_request = (limit == 10
         && pool_policy.uses_complement()
         && effective_graph_search.mode != GraphSearchMode::Off
-        && effective_graph_search.policy == GraphRankingPolicy::PatternTwoTrack
         && std::env::var_os("ZG_GRAPH_ANCHOR_TAIL").is_some_and(|v| v == "1"))
-        .then(|| {
-            super::graph_search::anchor_tail::Request::new(
-                &routes,
-                fused.iter().map(|c| (&c.id, c.recall.as_slice())),
-            )
-        });
+    .then(|| {
+        super::graph_search::anchor_tail::Request::new(
+            &routes,
+            fused.iter().map(|c| (&c.id, c.recall.as_slice())),
+        )
+    });
     // Load past the cutoff so any recalled code definition can fill a visible code position.
     let hits = load_candidates(fused, limit, plan.trace, storage)?;
     let load_duration = load_started.elapsed();
@@ -723,28 +722,26 @@ fn candidate_to_hit(
     }))
 }
 
-fn resolve_graph_search_options(options: &GraphSearchOptions) -> GraphSearchOptions {
+fn resolve_graph_search_options(
+    options: &GraphSearchOptions,
+) -> Result<GraphSearchOptions, EngineError> {
+    let mut resolved = options.clone();
     if !options.is_default() {
-        return options.clone();
+        return Ok(resolved);
     }
     let Ok(policy) = std::env::var("ZG_GRAPH_SEARCH_POLICY") else {
-        return options.clone();
+        return Ok(resolved);
     };
-    let mut resolved = options.clone();
     match policy.trim().to_ascii_lowercase().as_str() {
         "off" => resolved.mode = GraphSearchMode::Off,
-        "in_pool" | "in_pool_rerank_only" => {
-            resolved.policy = GraphRankingPolicy::InPoolRerankOnly;
+        "" | "pattern_two_track" | "two_track" => {}
+        _ => {
+            return Err(EngineError::invalid_argument(
+                "ZG_GRAPH_SEARCH_POLICY must be off or pattern_two_track",
+            ));
         }
-        "local_rwr" | "rwr" => {
-            resolved.policy = GraphRankingPolicy::LocalRwr;
-        }
-        "pattern_two_track" | "two_track" => {
-            resolved.policy = GraphRankingPolicy::PatternTwoTrack;
-        }
-        _ => {}
     }
-    resolved
+    Ok(resolved)
 }
 
 fn derive_matched_by(sources: &HashSet<SearchRouteMode>) -> MatchedBy {

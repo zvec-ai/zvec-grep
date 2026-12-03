@@ -1,4 +1,4 @@
-//! Retrieval-only comparison of three evidence sources against the same ordinary results.
+//! Render bounded supplemental code evidence from the graph.
 
 mod fallback;
 mod implementation;
@@ -44,7 +44,6 @@ use crate::{
 
 use super::{
     ExpansionExperiment, blocked_by_test_barrier, collect_expansion, display_symbol_name, score,
-    seeds,
 };
 
 const HEADING: &str = "\nadditional evidence:\n";
@@ -53,7 +52,6 @@ const MAX_ITEMS: usize = 3;
 const MAX_ITEM_BYTES: usize = 1536;
 const MAX_LINES: usize = 32;
 const MAX_PER_FILE: usize = 2;
-const MAX_TEXT_NAMES: usize = 24;
 const MAX_CALLER_LINES: usize = 12;
 const MAX_CALLER_FILE_BYTES: u64 = 1024 * 1024;
 const MIN_GRAPH_SCORE: f64 = 0.38;
@@ -73,8 +71,6 @@ struct GraphCandidate<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::pipelines::indexed_search) enum AppendixMode {
     Baseline,
-    Pool,
-    Text,
     Graph,
 }
 
@@ -83,11 +79,9 @@ impl AppendixMode {
         match std::env::var("ZG_SEARCH_APPENDIX").as_deref() {
             Err(std::env::VarError::NotPresent) | Ok("") => Ok(None),
             Ok("baseline") => Ok(Some(Self::Baseline)),
-            Ok("pool") => Ok(Some(Self::Pool)),
-            Ok("text") => Ok(Some(Self::Text)),
             Ok("graph") => Ok(Some(Self::Graph)),
             _ => Err(EngineError::invalid_argument(
-                "ZG_SEARCH_APPENDIX must be baseline, pool, text or graph",
+                "ZG_SEARCH_APPENDIX must be baseline or graph",
             )),
         }
     }
@@ -95,8 +89,6 @@ impl AppendixMode {
     const fn name(self) -> &'static str {
         match self {
             Self::Baseline => "baseline",
-            Self::Pool => "pool",
-            Self::Text => "text",
             Self::Graph => "graph",
         }
     }
@@ -126,7 +118,6 @@ pub(in crate::pipelines::indexed_search) fn evaluate(
     preview: ContextSourcePreview,
     scored: &[Scored],
     primary: &[SearchHit],
-    continuation: &[(&Scored, f64)],
     routes: &[ResolvedSearchRoute],
     query: &QueryFeatures,
     filter: &QueryFilter,
@@ -153,9 +144,7 @@ pub(in crate::pipelines::indexed_search) fn evaluate(
         output.loaded_pool_sha256 = hex::encode(hasher.finalize());
     }
 
-    if mode == AppendixMode::Baseline
-        || (mode == AppendixMode::Graph && graph_options.mode == GraphSearchMode::Off)
-    {
+    if mode == AppendixMode::Baseline || graph_options.mode == GraphSearchMode::Off {
         return Ok(output);
     }
     let mut selection = Selection {
@@ -163,92 +152,13 @@ pub(in crate::pipelines::indexed_search) fn evaluate(
         spans: primary_source_spans(primary, preview)?,
         files: HashMap::new(),
         count: 0,
-        use_call_site: mode == AppendixMode::Graph
-            && std::env::var_os("ZG_SEARCH_APPENDIX_FOCUS")
-                .is_some_and(|value| value == "callsite"),
+        use_call_site: std::env::var_os("ZG_SEARCH_APPENDIX_FOCUS")
+            .is_some_and(|value| value == "callsite"),
     };
-    if mode == AppendixMode::Pool {
-        for &(item, score) in continuation {
-            selection.add(
-                &item.hit.entity,
-                item.hit.file.relative_path().as_path(),
-                true,
-                score,
-                Vec::new(),
-                None,
-                None,
-                &mut output,
-            );
-        }
-        return Ok(output);
-    }
-
     let in_pool: HashMap<_, _> = scored
         .iter()
         .map(|item| (item.hit.entity.id(), item))
         .collect();
-
-    let diagnostic_seed = std::env::var("ZG_SEARCH_APPENDIX_SEED")
-        .ok()
-        .filter(|seed| !seed.is_empty())
-        .map(|seed| -> EngineResult<Option<_>> {
-            if seed == "static-tail" {
-                Ok(seeds::strong_tail_candidate(scored, &selection.ids, query))
-            } else if let Some(rank) = seed.strip_prefix("rank:") {
-                let selected = rank
-                    .parse::<usize>()
-                    .ok()
-                    .and_then(|rank| rank.checked_sub(1))
-                    .and_then(|index| primary.get(index))
-                    .ok_or_else(|| {
-                        EngineError::invalid_argument(
-                            "diagnostic seed rank is outside the ordinary code results",
-                        )
-                    })?;
-                Ok(Some(seeds::DiagnosticSeed::Id(
-                    selected.entity.id().clone(),
-                )))
-            } else {
-                Ok(Some(seeds::DiagnosticSeed::Symbol(seed)))
-            }
-        })
-        .transpose()?
-        .flatten();
-
-    if mode == AppendixMode::Text {
-        let mut lookup = TextLookup {
-            scored,
-            primary,
-            query,
-            filter,
-            storage_filter,
-            root,
-            diagnostic_seed: diagnostic_seed.as_ref(),
-            seed_ids: Vec::new(),
-            candidates: Vec::new(),
-        };
-        if !storage.visit_snapshot(false, &mut lookup)? {
-            return Err(EngineError::unsupported(
-                "indexed symbol lookup unavailable",
-            ));
-        }
-        if diagnostics {
-            output.seed_ids = lookup.seed_ids;
-        }
-        for (stored, priority) in lookup.candidates {
-            selection.add(
-                &stored.entity,
-                stored.file.relative_path().as_path(),
-                in_pool.contains_key(stored.entity.id()),
-                priority,
-                Vec::new(),
-                None,
-                None,
-                &mut output,
-            );
-        }
-        return Ok(output);
-    }
 
     let same_scope_overload =
         std::env::var_os("ZG_SEARCH_APPENDIX_OVERLOAD").is_some_and(|value| value == "1");
@@ -265,7 +175,6 @@ pub(in crate::pipelines::indexed_search) fn evaluate(
         graph_options,
         ExpansionExperiment {
             anchor_request: None,
-            seed: diagnostic_seed.as_ref(),
             same_scope_overload,
         },
     )?
@@ -284,8 +193,7 @@ pub(in crate::pipelines::indexed_search) fn evaluate(
     let (graph_scores, paths) = score::aggregate_path_scores(&expansion.paths_by_target);
     let mut candidates = Vec::new();
     let mut implementations = Vec::new();
-    let allow_completion = diagnostic_seed.is_none()
-        && !expansion.truncated_by_budget
+    let allow_completion = !expansion.truncated_by_budget
         && !query.usages
         && graph_options.direction != GraphSearchDirection::Incoming;
     for (id, g) in graph_scores {
@@ -464,7 +372,6 @@ pub(in crate::pipelines::indexed_search) fn evaluate(
             shown.push(implementation::Shown { entity, start, end });
         }
         if selection.count == count + 1
-            && diagnostic_seed.is_none()
             && graph_options.direction != GraphSearchDirection::Incoming
             && path.extension().is_some_and(|ext| ext == "py")
             && stub::is_stub(entity)
@@ -557,125 +464,6 @@ pub(in crate::pipelines::indexed_search) fn evaluate(
         }
     }
     Ok(output)
-}
-
-struct TextLookup<'a> {
-    scored: &'a [Scored],
-    primary: &'a [SearchHit],
-    query: &'a QueryFeatures,
-    filter: &'a QueryFilter,
-    storage_filter: Option<&'a StorageSearchFilter>,
-    root: &'a Path,
-    diagnostic_seed: Option<&'a seeds::DiagnosticSeed>,
-    seed_ids: Vec<String>,
-    candidates: Vec<(StoredEntity, f64)>,
-}
-
-impl SearchSnapshotVisitor for TextLookup<'_> {
-    fn visit(&mut self, view: &ReadView<'_>) -> EngineResult<()> {
-        let (mut anchors, mut seeds) =
-            seeds::select_seeds(view, self.scored, self.query, self.storage_filter)?;
-        let mut diagnostic_source = None;
-        if let Some(seed) = self.diagnostic_seed {
-            seed.apply(view, self.storage_filter, &mut anchors, &mut seeds)?;
-            let id = &seeds[0].id;
-            diagnostic_source = view.fetch_entities(std::slice::from_ref(id))?.remove(id);
-        }
-        self.seed_ids = seeds.iter().map(|seed| seed.id.as_str().into()).collect();
-        let mut seen = HashSet::new();
-        let mut names = Vec::new();
-        for name in self.query.explicit_names() {
-            let bare = name.rsplit(['.', ':']).next().unwrap_or(name);
-            if bare.len() >= 3 && seen.insert(bare) {
-                names.push((bare, 1.0));
-            }
-        }
-        for seed in &seeds {
-            let source = self
-                .primary
-                .iter()
-                .find(|hit| hit.entity.id() == &seed.id)
-                .map(|hit| &hit.entity)
-                .or_else(|| {
-                    diagnostic_source
-                        .as_ref()
-                        .filter(|entity| entity.id() == &seed.id)
-                });
-            let Some(source) = source else {
-                continue;
-            };
-            let Content::Code(body) = source.content() else {
-                continue;
-            };
-            for name in call_names(body).filter(|name| seen.insert(*name)).take(6) {
-                names.push((name, seed.score));
-            }
-        }
-        let mut candidates = HashMap::<EntityId, f64>::new();
-        for (name, boost) in names.into_iter().take(MAX_TEXT_NAMES) {
-            let ids = view.find_symbol_entity_ids(name, self.storage_filter)?;
-            if ids.is_empty() || ids.len() > 8 {
-                continue;
-            }
-            let confidence =
-                boost / f64::from(u32::try_from(ids.len()).expect("at most eight IDs")).sqrt();
-            for id in ids {
-                candidates
-                    .entry(id)
-                    .and_modify(|score| *score = score.max(confidence))
-                    .or_insert(confidence);
-            }
-        }
-        let matcher = crate::file_selection::GlobMatcher::new(self.root, &self.filter.globs)?;
-        let types = crate::file_selection::file_types(
-            &self.filter.file_types,
-            &self.filter.excluded_file_types,
-        )?;
-        let format =
-            crate::pipelines::indexed_search::format_filter::compile_format_filter(self.filter);
-        let ids: Vec<_> = candidates.keys().cloned().collect();
-        for (id, stored) in view.fetch_stored_entities(&ids)? {
-            if !super::expand::file_matches_query_filter(
-                self.filter,
-                &matcher,
-                &types,
-                format.as_ref(),
-                &stored.file,
-            ) || blocked_by_test_barrier(
-                stored.file.relative_path().as_path(),
-                self.scored[0].overrides,
-                false,
-            ) || (!self.filter.symbol_types.is_empty()
-                && !matches!(stored.entity.metadata(), Some(EntityMetadata::Code(meta))
-                        if meta.symbol_type.is_some_and(|kind| self.filter.symbol_types.contains(&kind))))
-            {
-                continue;
-            }
-            let priority = candidates[&id] + 0.45 * self.query.graph_candidate_relevance(&stored);
-            self.candidates.push((stored, priority));
-        }
-        self.candidates.sort_by(|(a, score_a), (b, score_b)| {
-            score_b
-                .total_cmp(score_a)
-                .then_with(|| a.entity.id().as_str().cmp(b.entity.id().as_str()))
-        });
-        Ok(())
-    }
-}
-
-/// Only literal call-like names in the same seed's returned source can enrich a text query.
-fn call_names(body: &str) -> impl Iterator<Item = &str> {
-    let prefix = &body[..body.floor_char_boundary(body.len().min(4096))];
-    prefix.match_indices('(').filter_map(|(end, _)| {
-        let left = prefix[..end].trim_end();
-        let start = left
-            .char_indices()
-            .rev()
-            .find(|(_, c)| !c.is_ascii_alphanumeric() && *c != '_')
-            .map_or(0, |(offset, c)| offset + c.len_utf8());
-        let name = &left[start..];
-        (name.len() >= 5 && !name.as_bytes()[0].is_ascii_digit()).then_some(name)
-    })
 }
 
 fn primary_source_spans(
@@ -1444,7 +1232,7 @@ mod tests {
             count: 0,
             use_call_site: false,
         };
-        let mut appendix = empty(AppendixMode::Pool);
+        let mut appendix = empty(AppendixMode::Graph);
         for entity in &entities {
             selection.add(
                 entity,
@@ -1470,16 +1258,4 @@ mod tests {
         );
     }
 
-    #[test]
-    fn text_control_only_extracts_bounded_call_identifiers() {
-        let input = "scope.draw_mathtext(a); over_long  (b); main(c); 12345(x); 中文(y)";
-        assert_eq!(
-            call_names(input).collect::<Vec<_>>(),
-            ["draw_mathtext", "over_long"]
-        );
-        assert_eq!(
-            call_names(&format!("{} hidden_call()", "a".repeat(4096))).count(),
-            0
-        );
-    }
 }

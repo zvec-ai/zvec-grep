@@ -16,7 +16,7 @@ use std::{
 use crate::{
     EngineError, EngineResult,
     api::context::{
-        options::{GraphRankingPolicy, GraphSearchMode, GraphSearchOptions, QueryFilter},
+        options::{GraphSearchMode, GraphSearchOptions, QueryFilter},
         result::{GraphSearchDiagnostics, SearchHitTrace},
     },
     domain::{Direction, EdgeProvenance, EntityId, GraphEdgeKind},
@@ -73,7 +73,6 @@ struct GraphExpansion {
 #[derive(Default)]
 struct ExpansionExperiment<'a> {
     anchor_request: Option<&'a anchor_tail::Request>,
-    seed: Option<&'a seeds::DiagnosticSeed>,
     same_scope_overload: bool,
 }
 
@@ -113,21 +112,13 @@ pub(super) fn run_graph_ranking(
     else {
         return Ok(None);
     };
-    let policy_name = match options.policy {
-        GraphRankingPolicy::PatternTwoTrack => "pattern_two_track",
-        GraphRankingPolicy::InPoolRerankOnly => "in_pool_rerank_only",
-        GraphRankingPolicy::LocalRwr => "local_rwr",
-    };
-
     let (selected, mut diag) = score::select_two_track(
         scored.to_vec(),
         expansion,
         query,
         code_ranks,
         policy,
-        options.policy,
         pool_policy,
-        policy_name,
         observation,
     );
     diag.anchor_tail_eligible = anchor_request.is_some();

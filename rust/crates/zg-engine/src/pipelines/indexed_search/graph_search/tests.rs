@@ -1,12 +1,12 @@
-//! Unit and multi-policy ablation tests for bounded pattern-constrained graph search.
+//! Tests for bounded pattern-constrained graph search.
 
 use std::path::{Path, PathBuf};
 
 use crate::{
     api::context::{
         options::{
-            ContextRoute, ContextRouteMode, ContextSourcePreview, GraphRankingPolicy,
-            GraphSearchMode, GraphSearchOptions, QueryFilter,
+            ContextRoute, ContextRouteMode, ContextSourcePreview, GraphSearchMode,
+            GraphSearchOptions, QueryFilter,
         },
         result::MatchedBy,
     },
@@ -383,7 +383,7 @@ async fn p1_p2_and_p3_backfill_out_of_pool_targets_while_blocking_tests_and_zigz
         write_file_with_graph(&store, &f, &[e], &[frag], vec![]);
     }
 
-    let make_plan = |policy: GraphRankingPolicy, mode: GraphSearchMode| SearchPlan {
+    let make_plan = |mode: GraphSearchMode| SearchPlan {
         routes: vec![ContextRoute {
             mode: ContextRouteMode::Fts,
             query: "setActiveCell".to_owned(),
@@ -394,7 +394,6 @@ async fn p1_p2_and_p3_backfill_out_of_pool_targets_while_blocking_tests_and_zigz
         filter: QueryFilter::default(),
         graph_search: GraphSearchOptions {
             mode,
-            policy,
             ..GraphSearchOptions::default()
         },
         appendix: None,
@@ -403,7 +402,7 @@ async fn p1_p2_and_p3_backfill_out_of_pool_targets_while_blocking_tests_and_zigz
     // Baseline Off: neither out-of-pool P1 nor P2 is returned.
     let off = search_workspace_index(
         dir.path(),
-        make_plan(GraphRankingPolicy::PatternTwoTrack, GraphSearchMode::Off),
+        make_plan(GraphSearchMode::Off),
         &store as &dyn SearchStorage,
         &[],
     )
@@ -424,29 +423,10 @@ async fn p1_p2_and_p3_backfill_out_of_pool_targets_while_blocking_tests_and_zigz
     );
     assert!(!off.hits.iter().any(|h| h.entity.id() == e_p2.id()));
 
-    // InPoolRerankOnly: zero backfill, anchor stays #1.
-    let in_pool = search_workspace_index(
-        dir.path(),
-        make_plan(GraphRankingPolicy::InPoolRerankOnly, GraphSearchMode::Auto),
-        &store as &dyn SearchStorage,
-        &[],
-    )
-    .await
-    .expect("in-pool search");
-    assert_eq!(in_pool.hits[0].entity.id(), e_seed.id());
-    assert_eq!(
-        in_pool
-            .graph_diagnostics
-            .as_ref()
-            .expect("graph diag")
-            .backfilled_count,
-        0
-    );
-
     // PatternTwoTrack: anchor stays #1, P1 & P2 backfill into tail slots, zig-zag blocked!
     let two_track = search_workspace_index(
         dir.path(),
-        make_plan(GraphRankingPolicy::PatternTwoTrack, GraphSearchMode::Auto),
+        make_plan(GraphSearchMode::Auto),
         &store as &dyn SearchStorage,
         &[],
     )
@@ -498,7 +478,7 @@ async fn p1_p2_and_p3_backfill_out_of_pool_targets_while_blocking_tests_and_zigz
         (GraphSearchMode::Off, &off),
         (GraphSearchMode::On, &two_track),
     ] {
-        let mut plan = make_plan(GraphRankingPolicy::PatternTwoTrack, mode);
+        let mut plan = make_plan(mode);
         plan.appendix = Some((AppendixMode::Graph, ContextSourcePreview::Short));
         let with_appendix = search_workspace_index(dir.path(), plan, &store, &[])
             .await
@@ -516,18 +496,6 @@ async fn p1_p2_and_p3_backfill_out_of_pool_targets_while_blocking_tests_and_zigz
             assert!(appendix.text.is_empty() && appendix.seed_ids.is_empty());
         }
     }
-
-    // LocalRwr ablation runs cleanly and surfaces the structurally reachable targets.
-    let rwr = search_workspace_index(
-        dir.path(),
-        make_plan(GraphRankingPolicy::LocalRwr, GraphSearchMode::Auto),
-        &store as &dyn SearchStorage,
-        &[],
-    )
-    .await
-    .expect("rwr search");
-    assert_eq!(rwr.hits[0].entity.id(), e_seed.id());
-    assert!(rwr.hits.iter().any(|h| h.entity.id() == e_p1.id()));
 }
 
 #[tokio::test]

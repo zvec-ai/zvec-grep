@@ -155,11 +155,7 @@ impl GraphExpansionVisitor<'_> {
         let max_hops = self.options.max_hops.unwrap_or(2).clamp(1, 2);
         let directions = self.effective_directions();
 
-        let (mut anchors, mut seeds) =
-            select_seeds(view, self.scored, self.query, self.storage_filter)?;
-        if let Some(seed) = self.experiment.seed {
-            seed.apply(view, self.storage_filter, &mut anchors, &mut seeds)?;
-        }
+        let (anchors, seeds) = select_seeds(view, self.scored, self.query, self.storage_filter)?;
         self.expansion.anchors = anchors;
         self.expansion.seeds = seeds.clone();
         if seeds.is_empty() {

@@ -74,22 +74,6 @@ pub mod options {
         Both,
     }
 
-    /// Internal/ablation ranking strategy for graph-assisted code search.
-    #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-    #[serde(rename_all = "snake_case")]
-    pub enum GraphRankingPolicy {
-        #[default]
-        PatternTwoTrack,
-        InPoolRerankOnly,
-        LocalRwr,
-    }
-
-    impl GraphRankingPolicy {
-        fn is_default(&self) -> bool {
-            *self == Self::default()
-        }
-    }
-
     /// Bounded code-graph augmentation options for indexed search.
     #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
     #[serde(default, deny_unknown_fields)]
@@ -98,8 +82,6 @@ pub mod options {
         pub direction: GraphSearchDirection,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub max_hops: Option<u8>,
-        #[serde(default, skip_serializing_if = "GraphRankingPolicy::is_default")]
-        pub policy: GraphRankingPolicy,
     }
 
     impl GraphSearchOptions {

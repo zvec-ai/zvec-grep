@@ -175,11 +175,6 @@ pub(super) fn rank_with_graph(
             )
         };
         if let Some((mode, preview)) = appendix {
-            let continuation = if mode == AppendixMode::Pool {
-                pool_continuation(&scored, &ranked_code)
-            } else {
-                Vec::new()
-            };
             // The process can turn off graph ranking for the main results while
             // a request using Auto still permits graph evidence in the appendix.
             let appendix_graph = GraphSearchOptions {
@@ -191,7 +186,6 @@ pub(super) fn rank_with_graph(
                 preview,
                 &scored,
                 &ranked_code,
-                &continuation,
                 routes,
                 &query,
                 filter,
@@ -375,36 +369,6 @@ fn select(
         },
     );
     output
-}
-
-fn pool_continuation<'a>(scored: &'a [Scored], primary: &[SearchHit]) -> Vec<(&'a Scored, f64)> {
-    const CONTINUATION_LIMIT: usize = 24;
-    let primary_ids: std::collections::HashSet<_> =
-        primary.iter().map(|hit| hit.entity.id()).collect();
-    let mut selected_per_file = HashMap::new();
-    for hit in primary {
-        *selected_per_file.entry(hit.file.id()).or_default() += 1;
-    }
-    let remaining: Vec<_> = scored
-        .iter()
-        .filter(|item| !primary_ids.contains(item.hit.entity.id()))
-        .collect();
-    let count = remaining.len().min(CONTINUATION_LIMIT);
-    let single_file = scored
-        .iter()
-        .all(|item| item.hit.file.id() == scored[0].hit.file.id())
-        && primary
-            .iter()
-            .all(|hit| hit.file.id() == scored[0].hit.file.id());
-    let mut continuation = Vec::with_capacity(count);
-    select_entries(
-        remaining,
-        count,
-        selected_per_file,
-        single_file,
-        |item, _, factor| continuation.push((item, item.static_score * factor)),
-    );
-    continuation
 }
 
 fn select_entries<'a>(
