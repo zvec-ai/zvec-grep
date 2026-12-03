@@ -216,7 +216,7 @@ fn assemble_output(
     }
 }
 
-fn grammar(format: FileFormat, jsx: bool) -> Option<Language> {
+pub(super) fn grammar(format: FileFormat, jsx: bool) -> Option<Language> {
     Some(match format {
         FileFormat::C => tree_sitter_c::LANGUAGE.into(),
         FileFormat::Cpp => tree_sitter_cpp::LANGUAGE.into(),

@@ -1,4 +1,5 @@
 //! Rerank recalled code within the positions assigned to code by fusion.
+pub(super) mod evidence_guard;
 mod paths;
 pub(super) mod pool_select;
 pub(super) use pool_select::{PoolSelectionPolicy, SelectionPool};
@@ -117,6 +118,7 @@ pub(super) fn rank_with_graph(
     graph_options: &GraphSearchOptions,
     pool_policy: PoolSelectionPolicy,
     anchor_request: Option<&graph_search::anchor_tail::Request>,
+    evidence_guard: Option<&evidence_guard::Request>,
     requested_graph_mode: GraphSearchMode,
     appendix: Option<(AppendixMode, ContextSourcePreview)>,
     mut observation: Option<&mut StageTraceCollector>,
@@ -149,7 +151,7 @@ pub(super) fn rank_with_graph(
             }
         }
         let ranks = &code_ranks[..visible];
-        ranked_code = if let Some((selected, diagnostics)) = graph_search::run_graph_ranking(
+        ranked_code = if let Some((mut selected, diagnostics)) = graph_search::run_graph_ranking(
             &scored,
             &query,
             ranks,
@@ -164,6 +166,10 @@ pub(super) fn rank_with_graph(
             observation,
         )? {
             result.graph_diagnostics = Some(diagnostics);
+            if let Some(request) = evidence_guard {
+                let ordinary = select(&scored, &query, ranks, Policy::CURRENT);
+                let _ = request.restore(&ordinary, &mut selected);
+            }
             selected
         } else {
             pool_select::select_with_pool_policy(

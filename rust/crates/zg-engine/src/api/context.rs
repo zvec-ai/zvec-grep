@@ -387,6 +387,7 @@ pub mod result {
 
     use std::path::PathBuf;
 
+    use crate::domain::{Direction, GraphEdgeKind};
     use serde::{Deserialize, Serialize};
 
     #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -437,6 +438,49 @@ pub mod result {
         pub backfilled: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub source_focus: Option<SourceFocus>,
+    }
+
+    impl GraphEvidence {
+        /// Human-readable provenance in compact search.
+        pub fn compact_label(&self) -> Option<String> {
+            let first = self.hops.first()?;
+            let hop_count = self.hops.len();
+            let file_name = first
+                .from_path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .filter(|name| !name.is_empty());
+            let origin_loc = match (file_name, first.from_line) {
+                (Some(file), Some(line)) => format!(" ({file}:{line})"),
+                (Some(file), None) => format!(" ({file})"),
+                _ => String::new(),
+            };
+            let mut parts = vec![format!("{}{origin_loc}", first.from_symbol)];
+            for (idx, hop) in self.hops.iter().enumerate() {
+                let is_last = idx + 1 == hop_count;
+                let connector = match (hop.kind, hop.direction, is_last) {
+                    (GraphEdgeKind::Calls, Direction::Out, true) => "-> calls",
+                    (GraphEdgeKind::Calls, Direction::In, true) => "<- called_by",
+                    (GraphEdgeKind::Calls, Direction::Out, false) => "->",
+                    (GraphEdgeKind::Calls, Direction::In, false) => "<-",
+                    (GraphEdgeKind::Extends | GraphEdgeKind::Implements, Direction::In, _) => {
+                        "<- overrides"
+                    }
+                    (GraphEdgeKind::Extends | GraphEdgeKind::Implements, Direction::Out, _) => {
+                        "-> base"
+                    }
+                    _ => "->",
+                };
+                parts.push(format!("{connector} {}", hop.to_symbol));
+            }
+            let tag = match first.kind {
+                GraphEdgeKind::Extends => format!("[extends, {hop_count}-hop]"),
+                GraphEdgeKind::Implements => format!("[implements, {hop_count}-hop]"),
+                _ => format!("[{hop_count}-hop]"),
+            };
+            parts.push(tag);
+            Some(parts.join(" "))
+        }
     }
 
     /// Retrieval experiment output kept separate from the search's ranked items.

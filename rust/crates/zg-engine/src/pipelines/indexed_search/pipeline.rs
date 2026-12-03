@@ -50,6 +50,7 @@ pub(crate) struct SearchPlan {
     pub limit: Option<usize>,
     pub trace: bool,
     pub prefer_symbol: bool,
+    pub(super) preview: ContextSourcePreview,
     pub filter: QueryFilter,
     pub graph_search: GraphSearchOptions,
     pub(super) appendix: Option<(AppendixMode, ContextSourcePreview)>,
@@ -280,6 +281,19 @@ async fn search_with_stage_trace(
             fused.iter().map(|c| (&c.id, c.recall.as_slice())),
         )
     });
+    let evidence_guard = (limit == 10
+        && plan.preview == ContextSourcePreview::Full
+        && effective_graph_search.mode != GraphSearchMode::Off
+        && std::env::var_os("ZG_GRAPH_HYBRID_EVIDENCE_GUARD").is_some_and(|value| value == "1"))
+    .then(|| {
+        super::ranking::evidence_guard::Request::new(
+            &routes,
+            fused
+                .iter()
+                .map(|candidate| (&candidate.id, candidate.recall.as_slice())),
+        )
+    })
+    .flatten();
     // Load past the cutoff so any recalled code definition can fill a visible code position.
     let hits = load_candidates(fused, limit, plan.trace, storage)?;
     let load_duration = load_started.elapsed();
@@ -303,6 +317,7 @@ async fn search_with_stage_trace(
         &effective_graph_search,
         pool_policy,
         anchor_request.as_ref(),
+        evidence_guard.as_ref(),
         plan.graph_search.mode,
         plan.appendix,
         observation.as_mut(),
@@ -2647,6 +2662,7 @@ mod tests {
             prefer_symbol: false,
             filter: QueryFilter::default(),
             graph_search: GraphSearchOptions::default(),
+            preview: Default::default(),
             appendix: None,
         }
     }

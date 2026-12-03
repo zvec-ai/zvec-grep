@@ -81,6 +81,16 @@ can be replaced. The selector retains strong direct hits, graph evidence,
 named-anchor coverage, query-token coverage, and the pre-C rendering budget.
 Both switches are read from the daemon environment.
 
+`ZG_GRAPH_HYBRID_EVIDENCE_GUARD=1` enables a separate opt-in check at
+Top-10 with full source previews in `pattern_two_track`, for one query
+searched by both FTS and vector. It may restore one displaced function that
+ranked in the first 20 results on both routes and supplies a unique write,
+initialization, or deletion of an identifier named by the query. It only
+replaces a graph-supported slot below #1 whose file and existing query
+evidence remain represented. The estimated compact main-list byte cap is the
+larger of the ordinary and graph Top-10. Leave the variable unset to disable
+the check.
+
 The tests exercise definition promotion before the result limit, symbol roles,
 path exceptions, deterministic ties, and dynamic file diversity. Validate
 weight changes by language and query intent; file-only labels can overstate

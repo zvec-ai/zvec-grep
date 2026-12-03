@@ -19,6 +19,17 @@ pub(crate) use preparation::{
 
 pub(crate) use code::code_outline;
 
+pub(crate) fn code_grammar(
+    format: FileFormat,
+    path: &std::path::Path,
+) -> Option<tree_sitter::Language> {
+    code::grammar(
+        format,
+        path.extension()
+            .is_some_and(|ext| ext == "tsx" || ext == "jsx"),
+    )
+}
+
 // Extraction sources.
 pub(crate) use spi::{ImageSource, Source, SourceKind, TextSource};
 

@@ -396,6 +396,7 @@ async fn p1_p2_and_p3_backfill_out_of_pool_targets_while_blocking_tests_and_zigz
             mode,
             ..GraphSearchOptions::default()
         },
+        preview: Default::default(),
         appendix: None,
     };
 
@@ -627,6 +628,7 @@ async fn p3_polymorphic_override_recalls_only_matching_subclass_member() {
             prefer_symbol: false,
             filter: QueryFilter::default(),
             graph_search: GraphSearchOptions::default(),
+            preview: Default::default(),
             appendix: None,
         },
         &store as &dyn SearchStorage,
@@ -714,6 +716,7 @@ async fn containment_dedup_frees_slot_when_parent_class_already_selected() {
             prefer_symbol: false,
             filter: QueryFilter::default(),
             graph_search: GraphSearchOptions::default(),
+            preview: Default::default(),
             appendix: None,
         },
         &store as &dyn SearchStorage,
@@ -805,6 +808,7 @@ async fn same_file_call_cluster_receives_decay_relief_and_boost() {
             prefer_symbol: false,
             filter: QueryFilter::default(),
             graph_search: GraphSearchOptions::default(),
+            preview: Default::default(),
             appendix: None,
         },
         &store as &dyn SearchStorage,

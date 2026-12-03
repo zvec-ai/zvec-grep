@@ -175,6 +175,7 @@ pub(crate) async fn context_from_index(
                     limit: Some(limit),
                     trace: options.trace,
                     prefer_symbol: options.prefer_symbol,
+                    preview: options.source_preview,
                     filter: options.filter.clone(),
                     graph_search: options.graph_search.clone(),
                     appendix,
