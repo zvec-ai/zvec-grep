@@ -165,8 +165,8 @@ commit. Leave `graph_ranking` off for `main` and enable it for the experiment.
 Use `candidate_repository` when the candidate commit lives in another repository.
 The experimental candidate must support the graph-ranking controls. Its setup
 builds or restores a graph index and starts ZG with `pattern_two_track`,
-`complement`, and anchor-tail replacement. The engine suppresses `related:` and
-the search appendix before assembling results. The regular Baseline (no ZG) and
+`complement`, and anchor-tail replacement. The harness configures the candidate
+to deliver only the main ranking. The regular Baseline (no ZG) and
 ZG profiles still run in each workflow. Compare the ZG results for the same tasks
 across the two `report.json` artifacts, including raw cases that are outside the
 default sensitivity filter. The workflow records the graph-ranking input in the
@@ -174,7 +174,7 @@ task-report manifest and uses separate index cache keys.
 
 Before the experimental agent starts, the harness probes the actual MCP server
 using an isolated Python fixture and local embedding. The probe checks that the
-candidate emits graph observations and suppresses `related:` and the appendix.
+candidate emits graph observations and delivers only the main ranking.
 It also checks that an explicit graph-off request remains off. The probe calls
 are excluded from trial evidence. Each experimental trial records successful
 searches, searches that ran graph ranking, and searches eligible for anchor-tail

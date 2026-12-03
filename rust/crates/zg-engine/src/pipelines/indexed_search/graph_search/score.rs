@@ -7,11 +7,11 @@ use crate::{
     api::context::{
         options::GraphRankingPolicy,
         result::{
-            ContentRange, GraphEvidence, GraphHop, GraphSearchDiagnostics, MatchedBy,
-            RelatedGraphItem, SearchRankingTrace, SourceFocus, SourceFocusKind,
+            GraphEvidence, GraphHop, GraphSearchDiagnostics, MatchedBy, SearchRankingTrace,
+            SourceFocus, SourceFocusKind,
         },
     },
-    domain::{Direction, EntityId, EntityMetadata, FileId, Range},
+    domain::{Direction, EntityId, FileId, Range},
 };
 
 use super::{
@@ -32,10 +32,6 @@ const MAX_RELIEF_FILE_COUNT: u32 = 3;
 const OUT_OF_POOL_GATE: f64 = 0.35;
 pub(super) const OUT_OF_POOL_RELEVANCE_GATE: f64 = 0.15;
 pub(super) const OUT_OF_POOL_RELEVANCE_WEIGHT: f64 = 0.45;
-pub(super) const RELATED_GRAPH_GATE: f64 = 0.38;
-pub(super) const RELATED_SAME_FILE_HIGH_GATE: f64 = 0.65;
-const MAX_RELATED_ITEMS: usize = 3;
-const MAX_RELATED_PER_FILE: usize = 2;
 const TAIL_REPLACEABLE_THRESHOLD: f64 = 0.42;
 const TAIL_RELATIVE_REPLACEABLE: f64 = 0.45;
 const BACKFILL_ADVANTAGE_FACTOR: f64 = 0.85;
@@ -216,7 +212,7 @@ pub(super) fn select_two_track(
     pool_policy: PoolSelectionPolicy,
     policy_name: &str,
     mut observation: Option<&mut StageTraceCollector>,
-) -> (Vec<SearchHit>, Vec<RelatedGraphItem>, GraphSearchDiagnostics) {
+) -> (Vec<SearchHit>, GraphSearchDiagnostics) {
     let (path_scores, best_paths) = aggregate_path_scores(&expansion.paths_by_target);
     let structural_scores = match graph_policy {
         GraphRankingPolicy::LocalRwr => compute_local_rwr_scores(&expansion),
@@ -404,10 +400,9 @@ pub(super) fn select_two_track(
 
     // Track 2: Gated tail-slot backfill for high-confidence out-of-pool graph candidates.
     let mut backfilled_count = 0usize;
-    let mut selected_files: HashSet<FileId> =
-        selected_hits.iter().map(|hit| hit.file.id()).collect();
     let quota = tail_backfill_quota(code_ranks.len(), graph_policy);
     if quota > 0 && !expansion.out_of_pool_entities.is_empty() {
+        let selected_files: HashSet<_> = selected_hits.iter().map(|hit| hit.file.id()).collect();
         let mut out_candidates: Vec<(EntityId, f64, f64)> = expansion
             .out_of_pool_entities
             .iter()
@@ -463,12 +458,6 @@ pub(super) fn select_two_track(
             let Some(path) = best_paths.get(&id) else {
                 continue;
             };
-            if let Some(span) = byte_interval(&stored.entity.source_range()) {
-                selected_ranges_by_file
-                    .entry(stored.file.id())
-                    .or_default()
-                    .push(span);
-            }
             let rank = code_ranks[selected_hits.len()];
             let hit = build_backfilled_hit(
                 stored,
@@ -514,12 +503,6 @@ pub(super) fn select_two_track(
             let Some(path) = best_paths.get(&id) else {
                 continue;
             };
-            if let Some(span) = byte_interval(&stored.entity.source_range()) {
-                selected_ranges_by_file
-                    .entry(stored.file.id())
-                    .or_default()
-                    .push(span);
-            }
             let rank = tail_hit.rank;
             let want_trace = tail_hit.trace.is_some();
             selected_hits[tail_idx] = build_backfilled_hit(
@@ -555,119 +538,6 @@ pub(super) fn select_two_track(
         if let Some((selection, budget)) = tail {
             selection.apply(&mut selected_hits, query, budget);
         }
-        selected_files.clear();
-        selected_ranges_by_file.clear();
-        for hit in &selected_hits {
-            selected_files.insert(hit.file.id());
-            if let Some(span) = byte_interval(&hit.entity.source_range()) {
-                selected_ranges_by_file
-                    .entry(hit.file.id())
-                    .or_default()
-                    .push(span);
-            }
-        }
-    }
-
-    // Trailing `related:` addendum: surface up to MAX_RELATED_ITEMS highest-confidence remaining
-    // out-of-pool structural targets without evicting any Top-K hybrid hit.
-    let mut related_items = Vec::new();
-    if std::env::var_os("ZG_SEARCH_SUPPLEMENTS_OFF").is_none_or(|value| value != "1")
-        && graph_policy != GraphRankingPolicy::InPoolRerankOnly
-        && !expansion.out_of_pool_entities.is_empty()
-    {
-        let mut related_candidates: Vec<(EntityId, f64, f64)> = expansion
-            .out_of_pool_entities
-            .iter()
-            .filter_map(|(id, stored)| {
-                let g = structural_scores.get(id).copied()?;
-                if g < RELATED_GRAPH_GATE {
-                    return None;
-                }
-                if is_contained_in_selected(
-                    stored.file.id(),
-                    &stored.entity.source_range(),
-                    &selected_ranges_by_file,
-                ) {
-                    return None;
-                }
-                let path = best_paths.get(id)?;
-                let rel = query.graph_candidate_relevance(stored);
-                let same_file_strong = path.hops.len() == 1
-                    && g >= RELATED_SAME_FILE_HIGH_GATE
-                    && selected_files.contains(&stored.file.id());
-                let high_trust_topology = path.seed_is_anchor || path.pattern == "P3";
-                if rel < OUT_OF_POOL_RELEVANCE_GATE && !high_trust_topology && !same_file_strong {
-                    return None;
-                }
-                let mut priority = g + OUT_OF_POOL_RELEVANCE_WEIGHT * rel;
-                if selected_files.contains(&stored.file.id()) {
-                    priority += 0.05;
-                }
-                if path.seed_is_anchor && path.hops.len() == 1 {
-                    priority += 0.05;
-                }
-                if path.pattern == "P3" {
-                    priority += 0.04;
-                }
-                Some((id.clone(), g, priority))
-            })
-            .collect();
-        related_candidates.sort_by(|a, b| {
-            b.2.total_cmp(&a.2)
-                .then_with(|| b.1.total_cmp(&a.1))
-                .then_with(|| a.0.as_str().cmp(b.0.as_str()))
-        });
-
-        let mut related_per_file = HashMap::<FileId, usize>::new();
-        let mut seen_symbols = HashSet::<(FileId, Option<String>)>::new();
-        for (id, g, _) in related_candidates {
-            if related_items.len() >= MAX_RELATED_ITEMS {
-                break;
-            }
-            let Some(stored) = expansion.out_of_pool_entities.get(&id) else {
-                continue;
-            };
-            let file_id = stored.file.id();
-            if related_per_file.get(&file_id).copied().unwrap_or(0) >= MAX_RELATED_PER_FILE {
-                continue;
-            }
-            if is_contained_in_selected(
-                file_id,
-                &stored.entity.source_range(),
-                &selected_ranges_by_file,
-            ) {
-                continue;
-            }
-            let (symbol_name, symbol_type, scope) = match stored.entity.metadata() {
-                Some(EntityMetadata::Code(code)) => (
-                    code.symbol_name.clone(),
-                    code.symbol_type,
-                    code.scope.clone(),
-                ),
-                _ => (None, None, None),
-            };
-            if !seen_symbols.insert((file_id, symbol_name.clone())) {
-                continue;
-            }
-            let Some(path) = best_paths.get(&id) else {
-                continue;
-            };
-            if let Some(span) = byte_interval(&stored.entity.source_range()) {
-                selected_ranges_by_file
-                    .entry(file_id)
-                    .or_default()
-                    .push(span);
-            }
-            *related_per_file.entry(file_id).or_default() += 1;
-            related_items.push(RelatedGraphItem {
-                relative_path: stored.file.relative_path().to_path_buf(),
-                range: ContentRange::from_entity(&stored.entity),
-                symbol_name,
-                symbol_type,
-                scope,
-                graph_evidence: build_graph_evidence(path, g, false, &expansion.node_labels),
-            });
-        }
     }
 
     let diagnostics = GraphSearchDiagnostics {
@@ -683,7 +553,7 @@ pub(super) fn select_two_track(
         truncated_by_budget: expansion.truncated_by_budget,
     };
 
-    (selected_hits, related_items, diagnostics)
+    (selected_hits, diagnostics)
 }
 
 fn tail_backfill_quota(visible_slots: usize, policy: GraphRankingPolicy) -> usize {

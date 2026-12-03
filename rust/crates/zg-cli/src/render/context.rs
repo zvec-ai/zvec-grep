@@ -40,9 +40,6 @@ pub(super) fn write(
             return writeln!(writer, "No searchable files.");
         }
         write_items(writer, &result.items, &result.query, options, theme)?;
-        if !result.items.is_empty() && !result.related.is_empty() {
-            super::compact::write_related(writer, &result.related, theme)?;
-        }
         if let Some(appendix) = &result.appendix {
             writer.write_all(appendix.text.as_bytes())?;
         }
@@ -75,9 +72,6 @@ pub(super) fn write(
             )?;
         }
         write_items(writer, &group.items, &group.query, options, theme)?;
-    }
-    if !result.related.is_empty() {
-        super::compact::write_related(writer, &result.related, theme)?;
     }
     if let Some(appendix) = &result.appendix {
         writer.write_all(appendix.text.as_bytes())?;

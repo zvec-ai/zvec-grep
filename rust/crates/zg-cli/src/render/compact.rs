@@ -4,10 +4,7 @@ use std::io::{self, Write};
 
 use zg_engine::api::context::{
     preview::{compact_window, source_line_offset},
-    result::{
-        ContentRange, ContextItem, ContextItemStatus, EntityMetadata, GraphEvidence,
-        RelatedGraphItem,
-    },
+    result::{ContentRange, ContextItem, ContextItemStatus, EntityMetadata, GraphEvidence},
 };
 use zg_engine::api::relationships::{Direction, GraphEdgeKind};
 
@@ -237,44 +234,4 @@ fn format_graph_via(evidence: &GraphEvidence) -> Option<String> {
     };
     parts.push(tag);
     Some(parts.join(" "))
-}
-
-pub(super) fn write_related(
-    writer: &mut impl Write,
-    related: &[RelatedGraphItem],
-    theme: StatusTheme,
-) -> io::Result<()> {
-    if related.is_empty() {
-        return Ok(());
-    }
-    writeln!(writer)?;
-    writeln!(writer, "{}", theme.metadata_label("related:"))?;
-    for item in related {
-        let suffix = if matches!(item.range, ContentRange::Pdf { .. }) {
-            String::new()
-        } else {
-            format!(":{}", range_label(&item.range))
-        };
-        write!(
-            writer,
-            "  {}{}",
-            output_path(&item.relative_path).display(),
-            suffix
-        )?;
-        if let Some(name) = &item.symbol_name {
-            if let Some(kind) = item.symbol_type {
-                let kind = serde_json::to_value(kind).map_err(io::Error::other)?;
-                write!(writer, " [{}]", kind.as_str().unwrap_or_default())?;
-            }
-            match item.scope.as_deref().filter(|s| !s.is_empty()) {
-                Some(scope) => write!(writer, " {scope}.{name}")?,
-                None => write!(writer, " {name}")?,
-            }
-        }
-        writeln!(writer)?;
-        if let Some(via) = format_graph_via(&item.graph_evidence) {
-            writeln!(writer, "    {} {via}", theme.metadata_label("via:"))?;
-        }
-    }
-    Ok(())
 }

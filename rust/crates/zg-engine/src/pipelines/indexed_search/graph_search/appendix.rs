@@ -56,6 +56,8 @@ const MAX_PER_FILE: usize = 2;
 const MAX_TEXT_NAMES: usize = 24;
 const MAX_CALLER_LINES: usize = 12;
 const MAX_CALLER_FILE_BYTES: u64 = 1024 * 1024;
+const MIN_GRAPH_SCORE: f64 = 0.38;
+const SAME_FILE_HIGH_GRAPH_SCORE: f64 = 0.65;
 
 struct GraphCandidate<'a> {
     entity: &'a Entity,
@@ -321,9 +323,8 @@ pub(in crate::pipelines::indexed_search) fn evaluate(
         };
         let rel = query.entity_relevance(entity, file);
         let same_file = selected_files.contains(&file.id());
-        let same_file_strong =
-            path.hops.len() == 1 && g >= score::RELATED_SAME_FILE_HIGH_GATE && same_file;
-        let decision = if g < score::RELATED_GRAPH_GATE {
+        let same_file_strong = path.hops.len() == 1 && g >= SAME_FILE_HIGH_GRAPH_SCORE && same_file;
+        let decision = if g < MIN_GRAPH_SCORE {
             Some("graph_score")
         } else if rel < score::OUT_OF_POOL_RELEVANCE_GATE
             && !(path.seed_is_anchor || path.pattern == "P3" || same_file_strong)

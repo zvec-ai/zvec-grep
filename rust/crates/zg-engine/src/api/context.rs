@@ -453,20 +453,6 @@ pub mod result {
         pub source_focus: Option<SourceFocus>,
     }
 
-    /// Compact structural pointer for a high-confidence out-of-pool symbol discovered via graph.
-    #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-    pub struct RelatedGraphItem {
-        pub relative_path: PathBuf,
-        pub range: ContentRange,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub symbol_name: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub symbol_type: Option<crate::domain::SymbolType>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub scope: Option<String>,
-        pub graph_evidence: GraphEvidence,
-    }
-
     /// Retrieval experiment output kept separate from the search's ranked items.
     #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
     pub struct SearchAppendix {
@@ -615,9 +601,6 @@ pub mod result {
         pub coverage: ContextCoverage,
         pub workspace_index: Option<ContextWorkspaceIndex>,
         pub items: Vec<ContextItem>,
-        /// High-confidence structurally related out-of-pool symbols surfaced outside Top-K.
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        pub related: Vec<RelatedGraphItem>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub appendix: Option<SearchAppendix>,
         pub group_results: Vec<ContextGroupResult>,

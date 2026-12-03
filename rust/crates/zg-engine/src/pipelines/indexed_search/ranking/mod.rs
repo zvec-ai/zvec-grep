@@ -18,7 +18,7 @@ use crate::{
     EngineResult,
     api::context::{
         options::{ContextSourcePreview, GraphSearchMode, GraphSearchOptions, QueryFilter},
-        result::{GraphSearchDiagnostics, RelatedGraphItem, SearchAppendix, SearchRankingTrace},
+        result::{GraphSearchDiagnostics, SearchAppendix, SearchRankingTrace},
     },
     domain::{ContentKind, EntityMetadata, FileId},
     storage::types::StorageSearchFilter,
@@ -99,7 +99,6 @@ pub(super) fn rank(
 #[derive(Default)]
 pub(super) struct RankedSearch {
     pub hits: Vec<SearchHit>,
-    pub related: Vec<RelatedGraphItem>,
     pub graph_diagnostics: Option<GraphSearchDiagnostics>,
     pub appendix: Option<SearchAppendix>,
 }
@@ -150,22 +149,20 @@ pub(super) fn rank_with_graph(
             }
         }
         let ranks = &code_ranks[..visible];
-        ranked_code = if let Some((selected, related, diagnostics)) =
-            graph_search::run_graph_ranking(
-                &scored,
-                &query,
-                ranks,
-                Policy::CURRENT,
-                filter,
-                storage_filter,
-                workspace_root,
-                storage,
-                graph_options,
-                pool_policy,
-                anchor_request,
-                observation.as_deref_mut(),
-            )? {
-            result.related = related;
+        ranked_code = if let Some((selected, diagnostics)) = graph_search::run_graph_ranking(
+            &scored,
+            &query,
+            ranks,
+            Policy::CURRENT,
+            filter,
+            storage_filter,
+            workspace_root,
+            storage,
+            graph_options,
+            pool_policy,
+            anchor_request,
+            observation.as_deref_mut(),
+        )? {
             result.graph_diagnostics = Some(diagnostics);
             selected
         } else {

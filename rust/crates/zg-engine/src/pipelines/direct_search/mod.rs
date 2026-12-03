@@ -399,7 +399,6 @@ fn context_from_lexical(
         },
         workspace_index: None,
         items,
-        related: Vec::new(),
         appendix: None,
         group_results: Vec::new(),
         stage_traces: Vec::new(),

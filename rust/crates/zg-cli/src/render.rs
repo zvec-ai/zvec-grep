@@ -1169,7 +1169,6 @@ mod output_tests {
             stage_traces: vec![],
             diagnostics: ContextDiagnostics::default(),
             items: vec![indexed_item()],
-            related: vec![],
             appendix: None,
         }
     }
@@ -1823,75 +1822,33 @@ mod output_tests {
     }
 
     #[test]
-    fn context_output_renders_trailing_related_section_only_when_present() {
-        use zg_engine::api::{
-            context::result::{GraphEvidence, GraphHop, RelatedGraphItem},
-            relationships::{Direction, GraphEdgeKind},
-        };
-        use zg_engine::api::context::options::SymbolType;
+    fn context_output_appends_evidence_after_the_main_results() {
+        use zg_engine::api::context::result::SearchAppendix;
 
         let mut result = indexed_result();
-        let mut empty_buf = Vec::new();
-        write_context_with_options(
-            &mut empty_buf,
-            &result,
-            OutputOptions {
-                preview: crate::PreviewMode::Short,
-                color: crate::ColorMode::Never,
-                ..OutputOptions::default()
-            },
-            false,
-        )
-        .expect("render without related");
-        let empty_rendered = String::from_utf8(empty_buf).expect("UTF-8");
-        assert!(!empty_rendered.contains("related:"));
+        let options = OutputOptions {
+            preview: crate::PreviewMode::Short,
+            color: crate::ColorMode::Never,
+            ..OutputOptions::default()
+        };
+        let mut main = Vec::new();
+        write_context_with_options(&mut main, &result, options, false)
+            .expect("render main results");
 
-        result.related = vec![RelatedGraphItem {
-            relative_path: "src/ops.py".into(),
-            range: ContentRange::Text {
-                start_line: 177,
-                end_line: 178,
-                start_byte_offset: 0,
-                end_byte_offset: 20,
-                start_byte_column: 0,
-                end_byte_column: 20,
-            },
-            symbol_name: Some("reversible".into()),
-            symbol_type: Some(SymbolType::Function),
-            scope: Some("RunPython".into()),
-            graph_evidence: GraphEvidence {
-                hops: vec![GraphHop {
-                    kind: GraphEdgeKind::Extends,
-                    direction: Direction::In,
-                    from_symbol: "Operation".into(),
-                    from_path: "src/base.py".into(),
-                    from_line: Some(16),
-                    to_symbol: "RunPython.reversible".into(),
-                    to_path: "src/ops.py".into(),
-                }],
-                graph_score: 0.68,
-                pattern: "P3".into(),
-                backfilled: false,
-                source_focus: None,
-            },
-        }];
+        let evidence = "\nadditional evidence:\n  src/ops.py:177-178\n    return True\n";
+        result.appendix = Some(SearchAppendix {
+            mode: "graph".into(),
+            loaded_pool_sha256: String::new(),
+            seed_ids: Vec::new(),
+            expansion_truncated: false,
+            candidates: Vec::new(),
+            text: evidence.into(),
+        });
 
-        let mut buf = Vec::new();
-        write_context_with_options(
-            &mut buf,
-            &result,
-            OutputOptions {
-                preview: crate::PreviewMode::Short,
-                color: crate::ColorMode::Never,
-                ..OutputOptions::default()
-            },
-            false,
-        )
-        .expect("render with related");
-        let rendered = String::from_utf8(buf).expect("UTF-8");
-        assert!(
-            rendered.contains("\nrelated:\n  src/ops.py:177-178 [function] RunPython.reversible\n    via: Operation (base.py:16) <- overrides RunPython.reversible [extends, 1-hop]\n"),
-            "unexpected related section:\n{rendered}"
-        );
+        let mut output = Vec::new();
+        write_context_with_options(&mut output, &result, options, false)
+            .expect("render with appendix");
+        main.extend_from_slice(evidence.as_bytes());
+        assert_eq!(output, main);
     }
 }

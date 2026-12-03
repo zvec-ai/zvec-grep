@@ -17,7 +17,7 @@ use crate::{
     EngineError, EngineResult,
     api::context::{
         options::{GraphRankingPolicy, GraphSearchMode, GraphSearchOptions, QueryFilter},
-        result::{GraphSearchDiagnostics, RelatedGraphItem, SearchHitTrace},
+        result::{GraphSearchDiagnostics, SearchHitTrace},
     },
     domain::{Direction, EdgeProvenance, EntityId, GraphEdgeKind},
     storage::types::{StorageSearchFilter, StoredEntity},
@@ -92,13 +92,7 @@ pub(super) fn run_graph_ranking(
     pool_policy: PoolSelectionPolicy,
     anchor_request: Option<&anchor_tail::Request>,
     observation: Option<&mut StageTraceCollector>,
-) -> EngineResult<
-    Option<(
-        Vec<SearchHit>,
-        Vec<RelatedGraphItem>,
-        GraphSearchDiagnostics,
-    )>,
-> {
+) -> EngineResult<Option<(Vec<SearchHit>, GraphSearchDiagnostics)>> {
     if options.mode == GraphSearchMode::Off || scored.is_empty() || code_ranks.is_empty() {
         return Ok(None);
     }
@@ -125,7 +119,7 @@ pub(super) fn run_graph_ranking(
         GraphRankingPolicy::LocalRwr => "local_rwr",
     };
 
-    let (selected, related, mut diag) = score::select_two_track(
+    let (selected, mut diag) = score::select_two_track(
         scored.to_vec(),
         expansion,
         query,
@@ -137,7 +131,7 @@ pub(super) fn run_graph_ranking(
         observation,
     );
     diag.anchor_tail_eligible = anchor_request.is_some();
-    Ok(Some((selected, related, diag)))
+    Ok(Some((selected, diag)))
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -508,10 +508,6 @@ async fn p1_p2_and_p3_backfill_out_of_pool_targets_while_blocking_tests_and_zigz
             primary_signature(&with_appendix)
         );
         assert_eq!(
-            serde_json::to_value(&baseline.related).unwrap(),
-            serde_json::to_value(&with_appendix.related).unwrap()
-        );
-        assert_eq!(
             serde_json::to_value(&baseline.graph_diagnostics).unwrap(),
             serde_json::to_value(&with_appendix.graph_diagnostics).unwrap()
         );

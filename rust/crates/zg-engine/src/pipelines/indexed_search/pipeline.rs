@@ -16,8 +16,8 @@ use crate::{
             GraphRankingPolicy, GraphSearchMode, GraphSearchOptions, QueryFilter,
         },
         result::{
-            GraphEvidence, GraphSearchDiagnostics, MatchedBy, RelatedGraphItem, SearchAppendix,
-            SearchFinalTrace, SearchFusionTrace, SearchHitTrace, SearchRecallTrace, TimingEntry,
+            GraphEvidence, GraphSearchDiagnostics, MatchedBy, SearchAppendix, SearchFinalTrace,
+            SearchFusionTrace, SearchHitTrace, SearchRecallTrace, TimingEntry,
         },
         stage_trace::StageTrace,
     },
@@ -84,7 +84,6 @@ pub(crate) struct SearchHit {
 pub(crate) struct SearchPlanResult {
     pub routes: Vec<ResolvedSearchRoute>,
     pub hits: Vec<SearchHit>,
-    pub related: Vec<RelatedGraphItem>,
     pub appendix: Option<SearchAppendix>,
     pub timings: Vec<TimingEntry>,
     pub stage_trace: Option<StageTrace>,
@@ -315,7 +314,6 @@ async fn search_with_stage_trace(
     Ok(SearchPlanResult {
         routes,
         hits: ranked.hits,
-        related: ranked.related,
         appendix: ranked.appendix,
         stage_trace,
         graph_diagnostics: ranked.graph_diagnostics,

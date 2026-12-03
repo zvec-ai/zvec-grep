@@ -210,32 +210,6 @@ fn build_context_result(
         group_items.iter().flatten().cloned().collect(),
         &coverage_groups,
     );
-    let selected_item_keys: HashSet<(std::path::PathBuf, Option<usize>, Option<usize>)> = items
-        .iter()
-        .map(|item| {
-            (
-                item.relative_path.clone(),
-                item.range.start_line(),
-                item.range.last_line(),
-            )
-        })
-        .collect();
-    let mut seen_related = HashSet::new();
-    let mut related = Vec::new();
-    for item in searches.iter().flat_map(|search| search.related.iter()) {
-        let key = (
-            item.relative_path.clone(),
-            item.range.start_line(),
-            item.range.last_line(),
-        );
-        if selected_item_keys.contains(&key) || !seen_related.insert(key) {
-            continue;
-        }
-        related.push(item.clone());
-        if related.len() >= 3 {
-            break;
-        }
-    }
     let graph_diagnostics = searches
         .iter()
         .filter_map(|search| search.graph_diagnostics.as_ref())
@@ -291,7 +265,6 @@ fn build_context_result(
             path: workspace.layout().storage_dir().to_path_buf(),
         }),
         items,
-        related,
         appendix,
         stage_traces,
         group_results: groups
@@ -836,7 +809,6 @@ mod tests {
         let search = SearchPlanResult {
             routes: Vec::new(),
             hits: vec![hit.clone()],
-            related: Vec::new(),
             appendix: None,
             timings: Vec::new(),
             stage_trace: None,
@@ -1015,7 +987,6 @@ mod tests {
             routes: Vec::new(),
             stage_trace: None,
             graph_diagnostics: None,
-            related: Vec::new(),
             appendix: None,
             hits: vec![SearchHit {
                 entity: Entity::new(id, source.id(), source_range, content, None, vec![fragment])

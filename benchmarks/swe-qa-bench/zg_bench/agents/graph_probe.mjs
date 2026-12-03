@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
-const [root, traceFile, mode = "suppressed", url = "http://127.0.0.1:7999/mcp"] =
+const [root, traceFile, url = "http://127.0.0.1:7999/mcp"] =
   process.argv.slice(2);
 assert.ok(root && traceFile);
 if (root === "--create-fixture") {
@@ -16,8 +16,6 @@ if (root === "--create-fixture") {
   ].join("\n"));
   process.exit(0);
 }
-assert.ok(mode === "suppressed" || mode === "visible");
-
 let sessionId;
 let protocolVersion;
 async function exchange(method, params, id) {
@@ -56,7 +54,6 @@ const handshake = await exchange("initialize", {
 protocolVersion = handshake.protocolVersion;
 await exchange("notifications/initialized", {});
 
-const visible = mode === "visible";
 const requests = [
   { arguments: { limit: 1 }, active: true, eligible: false },
   { arguments: { limit: 10 }, active: true, eligible: true },
@@ -71,8 +68,7 @@ for (const [index, probe] of requests.entries()) {
   const text = result.content.filter((part) => part.type === "text")
     .map((part) => part.text).join("\n");
   assert.match(text, /def zg_bench_anchor\(/);
-  if (!visible || !probe.active) assert.doesNotMatch(text, /^related:\s*$/m);
-  if (visible && index === 0) assert.match(text, /^related:\s*$/m);
+  assert.doesNotMatch(text, /^related:\s*$/m);
 }
 
 const observations = readFileSync(traceFile, "utf8").split("\n").filter(Boolean)
@@ -86,7 +82,6 @@ for (const [index, row] of observations.entries()) {
   if (probe.active) assert.ok(row.expanded_candidates > 0, "probe did not reach its graph neighbor");
   assert.equal(row.anchor_tail_eligible, probe.eligible);
   assert.equal(row.appendix_present, false);
-  if (!visible || !probe.active) assert.equal(row.related_count, 0);
-  if (visible && index === 0) assert.ok(row.related_count > 0);
+  assert.equal(row.related_count, 0);
 }
 console.log(JSON.stringify(observations));
