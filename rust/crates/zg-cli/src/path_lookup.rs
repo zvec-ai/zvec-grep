@@ -517,6 +517,7 @@ mod tests {
                     crate::PreviewMode::Short
                 },
                 color: ColorMode::Never,
+                workspace_status: crate::WorkspaceStatus::Hidden,
                 ..OutputOptions::default()
             },
             false,
@@ -660,6 +661,7 @@ mod tests {
         let item = &mut result.items[0];
         item.relative_path = "manual.pdf".into();
         item.absolute_path = result.root.join("manual.pdf");
+        item.status = ContextItemStatus::PossiblyStale;
         item.content = format!("{first}{gap}{last}");
         let origin = 100;
         let pdf_range = |pages, start, end| ContentRange::Pdf {
@@ -680,6 +682,22 @@ mod tests {
             pdf_range(vec![2], 0, first.len()),
             pdf_range(vec![4], first.len() + gap.len(), item.content.len()),
         ];
+        let mut rg = Vec::new();
+        crate::write_context_with_options(
+            &mut rg,
+            &result,
+            OutputOptions {
+                workspace_status: crate::WorkspaceStatus::Hidden,
+                ..OutputOptions::default()
+            },
+            false,
+        )
+        .expect("render PDF rg hit");
+        let rg = String::from_utf8(rg).expect("UTF-8");
+        assert!(
+            rg.contains("manual.pdf\n  pages: 2,4\n  status: possibly_stale\n"),
+            "{rg}"
+        );
         let result = PathLookupResult::Text(Box::new(result));
         for detail in [false, true] {
             let (output, _) = render(&result, detail);
@@ -691,9 +709,9 @@ mod tests {
             assert!(!output.contains("Unrelated"), "{output}");
             assert!(!output.contains("2,3,4"), "{output}");
             let expected = if detail {
-                "Range: pages:2,4  Status: fresh"
+                "Range: pages:2,4  Status: possibly_stale"
             } else {
-                "  pages: 2,4\n"
+                "  pages: 2,4\n  status: possibly_stale\n"
             };
             assert!(output.contains(expected), "{output}");
         }

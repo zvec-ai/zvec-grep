@@ -622,6 +622,9 @@ pub struct QueryArgs {
     pub fuse: bool,
     #[arg(long, value_enum)]
     pub refresh: Option<RefreshMode>,
+    /// Report workspace freshness using a direct scan or the daemon watcher in auto mode.
+    #[arg(long)]
+    pub check_workspace: bool,
     #[arg(long = "prefer-symbol")]
     pub prefer_symbol: bool,
     #[arg(long = "symbol-type", value_enum)]
@@ -662,6 +665,11 @@ impl QueryArgs {
             trace: self.trace,
             preview: self.preview.unwrap_or_default(),
             color: self.color.unwrap_or_default(),
+            workspace_status: if self.check_workspace {
+                WorkspaceStatus::Check
+            } else {
+                WorkspaceStatus::Hidden
+            },
         }
     }
 }
@@ -858,6 +866,18 @@ pub struct OutputOptions {
     pub trace: bool,
     pub preview: PreviewMode,
     pub color: ColorMode,
+    pub workspace_status: WorkspaceStatus,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum WorkspaceStatus {
+    /// Show the existing diagnostics and hit labels for shared renderers.
+    #[default]
+    Automatic,
+    /// Omit workspace freshness diagnostics and indexed hit status from CLI queries.
+    Hidden,
+    /// Report the workspace status even when the index is fresh.
+    Check,
 }
 
 #[derive(Debug)]
@@ -889,6 +909,8 @@ pub enum CliError {
     RgWithIndexedRoutes,
     #[error("--rg cannot be combined with indexed preview, trace, refresh, or symbol options")]
     RgWithIndexedOptions,
+    #[error("--check-workspace applies only to indexed queries and cannot be combined with --rg")]
+    WorkspaceCheckWithRg,
     #[error(
         "filesystem scanning options apply to --index or --rg; use --index to change saved scanning settings"
     )]
@@ -901,6 +923,10 @@ pub enum CliError {
     InvalidFileCategory(String),
     #[error("--force-direct requires --mode direct")]
     ForceDirectMode,
+    #[error(
+        "--check-workspace is unavailable in server mode. Use --mode direct for a full scan or --mode auto for watcher status when online"
+    )]
+    WorkspaceCheckInServerMode,
     #[error("--json is not supported; use --preview none, short, full, or detail for text output")]
     RemovedJson,
     #[error("--human has been removed; use --preview detail for detailed output")]
@@ -1381,6 +1407,7 @@ fn query_option_without_value(value: &str) -> bool {
             | "--debug"
             | "--trace"
             | "--fuse"
+            | "--check-workspace"
             | "--prefer-symbol"
             | "--allow-remote"
             | "--hidden"
@@ -1513,6 +1540,12 @@ fn context_refresh_policy(
 }
 
 fn validate_query(args: &QueryArgs, mode: ClientMode) -> Result<(), CliError> {
+    if args.check_workspace && args.rg {
+        return Err(CliError::WorkspaceCheckWithRg);
+    }
+    if args.check_workspace && mode == ClientMode::Server {
+        return Err(CliError::WorkspaceCheckInServerMode);
+    }
     if args.force_direct && mode != ClientMode::Direct {
         return Err(CliError::ForceDirectMode);
     }
@@ -1696,6 +1729,7 @@ fn uses_path_lookup(args: &QueryArgs) -> bool {
         && !args.prefer_symbol
         && !args.trace
         && args.refresh.is_none()
+        && !args.check_workspace
         && args.symbol_types.is_empty()
         && args.values.len() == 1
         && is_path_query(&args.values[0])
@@ -2020,6 +2054,7 @@ mod tests {
             vec!["zg", "--rg", "--null", "needle"],
             vec!["zg", "--rg", "--files", "--hybrid", "query"],
             vec!["zg", "--rg", "--files", "--refresh", "wait"],
+            vec!["zg", "--rg", "--files", "--check-workspace"],
             vec!["zg", "--rg", "--files", "--json"],
             vec!["zg", "--rg", "--files=true"],
         ] {
@@ -2030,6 +2065,30 @@ mod tests {
                     .is_err(),
                 "{arguments:?}"
             );
+        }
+    }
+
+    #[test]
+    fn workspace_checks_reject_server_and_rg_queries() {
+        for (args, hint) in [
+            (
+                vec![
+                    "zg",
+                    "--mode",
+                    "server",
+                    "--fts",
+                    "needle",
+                    "--check-workspace",
+                ],
+                "--mode direct",
+            ),
+            (vec!["zg", "--check-workspace", "--rg", "needle"], "--rg"),
+        ] {
+            let error = Cli::try_parse_from(args)
+                .expect("query syntax")
+                .into_plan(std::env::temp_dir())
+                .expect_err("unsupported workspace check");
+            assert!(error.to_string().contains(hint), "{error}");
         }
     }
 
@@ -2063,6 +2122,7 @@ mod tests {
             vec!["zg", "auth.ts", "--prefer-symbol"],
             vec!["zg", "auth.ts", "--trace"],
             vec!["zg", "auth.ts", "--refresh", "wait"],
+            vec!["zg", "auth.ts", "--mode", "direct", "--check-workspace"],
             vec!["zg", "auth.ts", "--symbol-type", "function"],
             vec!["zg", "--rg", "auth.ts"],
         ] {

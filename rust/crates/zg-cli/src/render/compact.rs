@@ -67,7 +67,9 @@ pub(super) fn write_item_preview(
     highlighter: &QueryHighlighter,
     theme: StatusTheme,
 ) -> io::Result<()> {
-    if item.status == ContextItemStatus::PossiblyStale {
+    if options.workspace_status != crate::WorkspaceStatus::Hidden
+        && item.status == ContextItemStatus::PossiblyStale
+    {
         writeln!(writer, "{} possibly_stale", theme.metadata_label("status:"))?;
     }
     if let ContentRange::Pdf { pages, .. } = &item.range {

@@ -1132,6 +1132,8 @@ fn search_uses_workspace_runtime(toolset: &str) -> Result<(), Box<dyn Error>> {
     let source = workspace.path().join("source.txt");
     std::fs::write(&source, "orchard documentation")?;
     // Build before starting the daemon so only search can activate its runtime.
+    let rules = home.path().join("scan.ignore");
+    std::fs::write(&rules, "")?;
     let indexed = Command::new(&binary)
         .current_dir(workspace.path())
         .env("ZVEC_GREP_HOME", home.path())
@@ -1145,6 +1147,8 @@ fn search_uses_workspace_runtime(toolset: &str) -> Result<(), Box<dyn Error>> {
             "qwen/text-embedding-v4",
             "--endpoint",
             &endpoint,
+            "--ignore-file",
+            path_text(&rules)?,
         ])
         .output()?;
     assert_command_success(&indexed);
@@ -1214,7 +1218,11 @@ fn search_uses_workspace_runtime(toolset: &str) -> Result<(), Box<dyn Error>> {
         assert!(!missing.path().join(".zvec-grep").exists());
     }
     std::fs::write(&source, "vineyard documentation")?;
+    // An eventual MCP read must still return the indexed hit when scan-only rules are invalid.
+    std::fs::write(&rules, [0xff])?;
     let response = search(workspace.path(), "orchard", "eventual", false)?;
+    assert!(response.contains("freshness: possibly_stale"), "{response}");
+    std::fs::write(&rules, "")?;
     assert!(response.contains("source.txt"), "{response}");
     assert!(response.contains("orchard documentation"), "{response}");
     assert!(response.contains("status: possibly_stale"), "{response}");

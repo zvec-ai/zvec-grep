@@ -24,7 +24,7 @@ use zg_engine::api::context::{
     result::{ContentRange, ContextItem},
 };
 
-use crate::{highlight::highlight_ranges, output_path, theme::StatusTheme};
+use crate::{WorkspaceStatus, highlight::highlight_ranges, output_path, theme::StatusTheme};
 
 /// Writes a warning with a trailing blank line, highlighting its label and commands.
 /// # Errors
@@ -245,16 +245,11 @@ fn lexical_content_ranges(item: &ContextItem) -> impl Iterator<Item = (usize, us
 /// Writes Node-compatible indexed-search status to the caller's diagnostic stream.
 /// # Errors
 /// Returns the underlying writer error.
-pub fn write_context_status(mut writer: impl Write, result: &ContextResult) -> io::Result<()> {
-    use zg_engine::api::context::result::ContextSource;
-    if result.source != ContextSource::Index {
-        return write_unindexed_warning(&mut writer, result);
-    }
-    let has_drift =
-        result.freshness.as_deref() == Some("possibly_stale") || result.has_stale_items();
-    if !has_drift && result.indexing.is_none() {
-        return Ok(());
-    }
+pub fn write_context_status(writer: impl Write, result: &ContextResult) -> io::Result<()> {
+    write_context_status_with_options(writer, result, crate::OutputOptions::default(), false)
+}
+
+fn write_plain_stale_status(mut writer: impl Write, result: &ContextResult) -> io::Result<()> {
     writeln!(writer, "status: possibly_stale")?;
     let Some(state) = result
         .indexing
@@ -302,7 +297,8 @@ pub fn rg_warnings(result: &ContextResult) -> impl Iterator<Item = String> + '_ 
     })
 }
 
-/// Writes concise terminal freshness diagnostics, preserving redirected output.
+/// Writes stable status lines for explicit workspace checks and redirected output.
+/// Automatic status reports use a concise warning in interactive terminals.
 ///
 /// # Errors
 /// Returns the underlying writer error.
@@ -313,16 +309,27 @@ pub fn write_context_status_with_options(
     terminal: bool,
 ) -> io::Result<()> {
     use zg_engine::api::context::result::ContextSource;
-    if !terminal {
-        return write_context_status(writer, result);
-    }
     if result.source != ContextSource::Index {
         return write_unindexed_warning(&mut writer, result);
+    }
+    match options.workspace_status {
+        WorkspaceStatus::Hidden => return Ok(()),
+        WorkspaceStatus::Check => {
+            return if result.freshness.as_deref() == Some("fresh") {
+                writeln!(writer, "status: fresh")
+            } else {
+                write_plain_stale_status(writer, result)
+            };
+        }
+        WorkspaceStatus::Automatic => {}
     }
     let has_drift =
         result.freshness.as_deref() == Some("possibly_stale") || result.has_stale_items();
     if !has_drift && result.indexing.is_none() {
         return Ok(());
+    }
+    if !terminal {
+        return write_plain_stale_status(writer, result);
     }
     let theme = StatusTheme::new(options.color, terminal);
     writeln!(
@@ -520,7 +527,7 @@ An ordinary single path-shaped query such as auth.ts first matches current file
 names without reading contents. If no name matches, current source is searched
 literally. A complete miss returns No matches., including with a warm index.
 Automatic path lookup prints a warning on stderr; use --hybrid to force
-hybrid search. Explicit query routes, trace, refresh and symbol options bypass it.
+hybrid search. Explicit query routes, trace, refresh, workspace checks and symbol options bypass it.
 With --files, every positional argument is an input file or directory; no pattern
 is required. Use -g 'auth.ts' to select files by name.
 
@@ -532,6 +539,9 @@ Result options:
   --trace                           Include per-hit indexed search trace
   --refresh <background|wait|off>   Refresh policy (defaults: server=background, direct=off)
                                     In direct mode, background warns and falls back to off
+  --check-workspace                 Report workspace freshness on stderr (default: off)
+                                    Direct scans the workspace. Auto uses the daemon watcher when online
+                                    and scans directly when offline. Available in direct and auto modes.
   --mode <direct|server|auto>       Select indexed query transport (default: auto)
 
 Preview modes: none keeps one source line; short uses compact bounded source;
@@ -1680,6 +1690,27 @@ mod output_tests {
         assert_eq!(render(&result), "status: possibly_stale\n");
         result.source = ContextSource::Rg;
         assert_eq!(render(&result), "");
+    }
+
+    #[test]
+    fn explicit_workspace_check_uses_the_same_status_text_in_terminals_and_pipes() {
+        let mut result = indexed_result();
+        let options = OutputOptions {
+            workspace_status: crate::WorkspaceStatus::Check,
+            ..OutputOptions::default()
+        };
+        for freshness in ["fresh", "possibly_stale"] {
+            result.freshness = Some(freshness.into());
+            for terminal in [true, false] {
+                let mut status = Vec::new();
+                super::write_context_status_with_options(&mut status, &result, options, terminal)
+                    .expect("checked workspace status");
+                assert_eq!(
+                    String::from_utf8(status).expect("UTF-8"),
+                    format!("status: {freshness}\n")
+                );
+            }
+        }
     }
 
     #[test]

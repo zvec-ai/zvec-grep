@@ -744,12 +744,11 @@ async fn execute_context(
             output,
             zg_cli::stdout_supports_ansi(),
         )?;
-        zg_cli::write_context_status_with_options(
-            io::stderr().lock(),
-            &result,
-            output,
-            zg_cli::stderr_supports_ansi(),
-        )?;
+        if output.workspace_status == zg_cli::WorkspaceStatus::Check {
+            // The daemon reports watcher and hit evidence. Cached scan counts may predate this read.
+            let freshness = result.freshness.as_deref().unwrap_or("possibly_stale");
+            writeln!(io::stderr().lock(), "status: {freshness}")?;
+        }
         if output.debug {
             eprintln!(
                 "Diagnostics: {}",
@@ -1113,8 +1112,7 @@ async fn execute_direct_context(
     // A short-lived direct process cannot retain a background refresh job.
     zg_cli::finalize_refresh(&mut request, false);
     let engine = ZvecGrep::new();
-    request.inspect_index_status = !request.rg
-        && request.refresh == Some(zg_engine::api::context::options::RefreshPolicy::Off);
+    request.inspect_index_status = output.workspace_status == zg_cli::WorkspaceStatus::Check;
     let result = engine.context(request).await?;
     engine.close();
     let mut stdout = io::BufWriter::new(zg_cli::stdout());

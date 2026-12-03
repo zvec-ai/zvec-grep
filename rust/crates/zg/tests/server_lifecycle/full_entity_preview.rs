@@ -224,8 +224,8 @@ fn verify_previews(
     for (path, prefix, entity, _) in fixtures() {
         for preview in ["none", "short", "full", "detail"] {
             let mut outputs = Vec::new();
-            for mode in ["direct", "server"] {
-                let output = run(&[
+            for (mode, check_workspace) in [("direct", false), ("server", false), ("auto", true)] {
+                let mut args = vec![
                     "--mode",
                     mode,
                     "--home",
@@ -242,10 +242,24 @@ fn verify_previews(
                     "off",
                     "--color",
                     "never",
-                ])?;
+                ];
+                if check_workspace {
+                    args.push("--check-workspace");
+                }
+                let output = run(&args)?;
                 assert_command_success(&output);
+                if check_workspace {
+                    assert_eq!(output.stderr, b"status: possibly_stale\n");
+                } else {
+                    assert!(output.stderr.is_empty(), "{output:?}");
+                }
                 let text = String::from_utf8(output.stdout)?;
                 assert!(text.contains(path), "{mode}/{preview}: {text}");
+                assert_eq!(
+                    text.contains("possibly_stale"),
+                    check_workspace,
+                    "{mode}/{preview}: {text}"
+                );
                 for excluded in ["excludedbefore", "excludedafter", "changedondisk"] {
                     assert!(!text.contains(excluded), "{mode}/{preview}: {text}");
                 }
@@ -287,7 +301,7 @@ fn verify_previews(
                 // Runtime refresh counters may differ; the stored source preview must not.
                 assert!(text.starts_with("freshness: possibly_stale\n"), "{text}");
                 let (_, body) = text.split_once("\n\n").ok_or("missing diagnostics")?;
-                assert_eq!(body, outputs[0], "direct/server/MCP {path}/{preview}");
+                assert_eq!(body, outputs[2], "checked auto/MCP {path}/{preview}");
             }
         }
     }
