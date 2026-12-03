@@ -4034,7 +4034,7 @@ mod tests {
                     std::collections::BTreeMap::new(),
                     std::collections::BTreeMap::new(),
                     false,
-                    crate::domain::FTS_CONFIG,
+                    crate::domain::FtsConfig::default(),
                 )
                 .expect("index descriptor"),
             )),
@@ -4746,7 +4746,7 @@ mod tests {
                         BTreeMap::from([(ContentKind::Image, second.info.clone())]),
                         std::collections::BTreeMap::new(),
                         false,
-                        crate::domain::FTS_CONFIG,
+                        crate::domain::FtsConfig::default(),
                     )
                     .expect("index descriptor"),
                 ));

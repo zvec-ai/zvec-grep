@@ -26,6 +26,51 @@ pub(super) fn initialize() -> EngineResult<()> {
     }
 }
 
+pub(super) fn fts_params(fts: &crate::domain::FtsConfig) -> EngineResult<IndexParams> {
+    fts.validate()?;
+    let filters: Vec<_> = fts.filters.iter().map(String::as_str).collect();
+    let extra = serde_json::to_string(&fts.extra_params)
+        .map_err(|error| EngineError::internal(error.to_string()))?;
+    IndexParams::fts(Some(&fts.tokenizer), Some(&filters), Some(&extra)).map_err(|error| {
+        EngineError::invalid_argument(format!("invalid FTS configuration: {error}"))
+    })
+}
+
+pub(crate) fn validate_fts(fts: &crate::domain::FtsConfig) -> EngineResult<()> {
+    if fts.tokenizer == "jieba" {
+        if let Some(dir) = fts
+            .extra_params
+            .get("jieba_dict_dir")
+            .and_then(serde_json::Value::as_str)
+        {
+            require_absolute_dictionary_path("jieba_dict_dir", dir)?;
+        }
+        if let Some(paths) = fts
+            .extra_params
+            .get("user_dict_path")
+            .and_then(serde_json::Value::as_str)
+        {
+            // cppjieba accepts either delimiter between user dictionary files.
+            for path in paths.split(['|', ';']) {
+                require_absolute_dictionary_path("user_dict_path", path)?;
+            }
+        }
+    }
+    initialize()?;
+    zg_zvec_fp16::validate_text_index(&fts_params(fts)?).map_err(|error| {
+        EngineError::invalid_argument(format!("invalid FTS configuration: {error}"))
+    })
+}
+
+fn require_absolute_dictionary_path(parameter: &str, path: &str) -> EngineResult<()> {
+    if !path.is_empty() && !Path::new(path).is_absolute() {
+        return Err(EngineError::invalid_argument(format!(
+            "Jieba parameter '{parameter}' requires an absolute path, got '{path}'"
+        )));
+    }
+    Ok(())
+}
+
 pub(super) fn open_collection(
     path: &Path,
     schema: &CollectionSchema,
