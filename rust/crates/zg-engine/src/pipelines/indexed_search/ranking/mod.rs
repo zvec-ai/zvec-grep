@@ -161,7 +161,7 @@ pub(super) fn rank_with_graph(
             graph_options,
             pool_policy,
             anchor_request,
-            observation.as_deref_mut(),
+            observation,
         )? {
             result.graph_diagnostics = Some(diagnostics);
             selected
@@ -349,36 +349,12 @@ fn select(
     policy: Policy,
 ) -> Vec<SearchHit> {
     let mut output = Vec::with_capacity(code_ranks.len());
-    select_entries(
-        scored.iter().collect(),
-        code_ranks.len(),
-        HashMap::new(),
-        scored
-            .iter()
-            .all(|item| item.hit.file.id() == scored[0].hit.file.id()),
-        |item, count, factor| {
-            let rank = code_ranks[output.len()];
-            output.push(selected_hit(
-                item.clone(),
-                query,
-                rank,
-                policy,
-                count,
-                factor,
-            ));
-        },
-    );
-    output
-}
-
-fn select_entries<'a>(
-    mut remaining: Vec<&'a Scored>,
-    count: usize,
-    mut selected_per_file: HashMap<FileId, u32>,
-    single_file: bool,
-    mut on_selected: impl FnMut(&'a Scored, u32, f64),
-) {
-    for _ in 0..count {
+    let mut remaining: Vec<_> = scored.iter().collect();
+    let mut selected_per_file = HashMap::<FileId, u32>::new();
+    let single_file = scored
+        .iter()
+        .all(|item| item.hit.file.id() == scored[0].hit.file.id());
+    for &rank in code_ranks {
         let effective = |item: &Scored| {
             let count = if single_file {
                 0
@@ -402,9 +378,17 @@ fn select_entries<'a>(
         } else {
             1.0 / (1.0 + FILE_DECAY * f64::from(*count))
         };
-        on_selected(item, *count, factor);
+        output.push(selected_hit(
+            item.clone(),
+            query,
+            rank,
+            policy,
+            *count,
+            factor,
+        ));
         *count = count.saturating_add(1);
     }
+    output
 }
 
 pub(super) fn selected_hit(

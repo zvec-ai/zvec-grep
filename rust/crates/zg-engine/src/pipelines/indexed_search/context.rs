@@ -463,9 +463,8 @@ fn merged_matched_by(matches: &[ContextQueryGroupMatch]) -> MatchedBy {
     match (has_fts, has_vector, has_graph) {
         (true, true, _) => MatchedBy::FtsAndVector,
         (false, true, _) => MatchedBy::Vector,
-        (true, false, _) => MatchedBy::Fts,
         (false, false, true) => MatchedBy::Graph,
-        (false, false, false) => MatchedBy::Fts,
+        (_, false, _) => MatchedBy::Fts,
     }
 }
 

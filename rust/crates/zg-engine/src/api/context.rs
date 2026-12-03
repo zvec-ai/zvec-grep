@@ -102,6 +102,10 @@ pub mod options {
     }
 
     impl ContextSourcePreview {
+        #[allow(
+            clippy::trivially_copy_pass_by_ref,
+            reason = "Serde passes the field by reference"
+        )]
         fn is_full(&self) -> bool {
             *self == Self::Full
         }
@@ -475,6 +479,10 @@ pub mod result {
         pub truncated_by_budget: bool,
     }
 
+    #[allow(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "Serde passes the field by reference"
+    )]
     fn is_zero_f64(value: &f64) -> bool {
         *value == 0.0
     }

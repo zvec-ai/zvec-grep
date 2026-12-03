@@ -26,25 +26,18 @@ use crate::{
             AppendixCandidateTrace, ContentRange, GraphEvidence, SearchAppendix, SourceFocusKind,
         },
     },
-    domain::{
-        Content, Direction, EdgeProvenance, Entity, EntityId, EntityMetadata, FileId, GraphEdgeKind,
-    },
+    domain::{Content, Direction, EdgeProvenance, Entity, EntityId, FileId, GraphEdgeKind},
     pipelines::indexed_search::{
         context::context_item_target,
         pipeline::{ResolvedSearchRoute, SearchHit},
         ranking::{QueryFeatures, Scored},
-        storage::{SearchSnapshotVisitor, SearchStorage},
+        storage::SearchStorage,
     },
-    storage::{
-        ReadView,
-        types::{StorageSearchFilter, StoredEntity},
-    },
+    storage::types::StorageSearchFilter,
     utils::{line_byte_offsets, sha256_hex},
 };
 
-use super::{
-    ExpansionExperiment, blocked_by_test_barrier, collect_expansion, display_symbol_name, score,
-};
+use super::{ExpansionExperiment, collect_expansion, display_symbol_name, score};
 
 const HEADING: &str = "\nadditional evidence:\n";
 const MAX_BYTES: usize = 2048;
@@ -116,7 +109,7 @@ pub(in crate::pipelines::indexed_search) fn empty(mode: AppendixMode) -> SearchA
 pub(in crate::pipelines::indexed_search) fn evaluate(
     mode: AppendixMode,
     preview: ContextSourcePreview,
-    scored: &[Scored],
+    code_pool: &[Scored],
     primary: &[SearchHit],
     routes: &[ResolvedSearchRoute],
     query: &QueryFeatures,
@@ -130,7 +123,7 @@ pub(in crate::pipelines::indexed_search) fn evaluate(
     let diagnostics = !output.loaded_pool_sha256.is_empty();
     if diagnostics {
         let mut hasher = Sha256::new();
-        for item in scored {
+        for item in code_pool {
             hasher.update(item.hit.entity.id().as_str().as_bytes());
             hasher.update([0]);
             hasher.update(item.hit.rank.to_le_bytes());
@@ -155,7 +148,7 @@ pub(in crate::pipelines::indexed_search) fn evaluate(
         use_call_site: std::env::var_os("ZG_SEARCH_APPENDIX_FOCUS")
             .is_some_and(|value| value == "callsite"),
     };
-    let in_pool: HashMap<_, _> = scored
+    let in_pool: HashMap<_, _> = code_pool
         .iter()
         .map(|item| (item.hit.entity.id(), item))
         .collect();
@@ -166,7 +159,7 @@ pub(in crate::pipelines::indexed_search) fn evaluate(
         && std::env::var_os("ZG_SEARCH_APPENDIX_OVERLOAD_CONTEXT")
             .is_some_and(|value| value == "1");
     let Some(expansion) = collect_expansion(
-        scored,
+        code_pool,
         query,
         filter,
         storage_filter,
@@ -388,7 +381,7 @@ pub(in crate::pipelines::indexed_search) fn evaluate(
         let mut lookup = fallback::Lookup::new(
             query,
             primary,
-            scored[0].overrides,
+            code_pool[0].overrides,
             storage_filter,
             &selection,
             &terms,
@@ -413,7 +406,7 @@ pub(in crate::pipelines::indexed_search) fn evaluate(
                     Some(found.evidence),
                 ));
             }
-            selection.push(found.entity.file_id(), found.projection, &mut output);
+            selection.push(found.entity.file_id(), &found.projection, &mut output);
         }
     } else if !shown.is_empty() {
         implementation::append(
@@ -429,7 +422,7 @@ pub(in crate::pipelines::indexed_search) fn evaluate(
         let mut lookup = stub::Lookup {
             slots: &stubs,
             primary,
-            overrides: scored[0].overrides,
+            overrides: code_pool[0].overrides,
             selection: &selection,
             routes,
             filter,
@@ -615,9 +608,9 @@ impl Selection<'_> {
                 }
                 Some(projection) => {
                     if let Some(caller) = caller {
-                        self.push(file, caller, output);
+                        self.push(file, &caller, output);
                     }
-                    self.push(file, projection, output);
+                    self.push(file, &projection, output);
                     "shown"
                 }
                 None if caller.is_some() => "overload_pair_budget",
@@ -637,7 +630,7 @@ impl Selection<'_> {
         })
     }
 
-    fn push(&mut self, file: FileId, projection: Projection, output: &mut SearchAppendix) {
+    fn push(&mut self, file: FileId, projection: &Projection, output: &mut SearchAppendix) {
         if output.text.is_empty() {
             output.text.push_str(HEADING);
         }
@@ -1257,5 +1250,4 @@ mod tests {
                 .ends_with(&"字".repeat(110))
         );
     }
-
 }

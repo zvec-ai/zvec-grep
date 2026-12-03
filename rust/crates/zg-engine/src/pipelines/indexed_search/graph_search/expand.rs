@@ -1,4 +1,4 @@
-//! Pattern-constrained bounded graph expansion (P1, P2, P3, P4) inside one ReadView snapshot.
+//! Pattern-constrained bounded graph expansion (P1, P2, P3, P4) inside one `ReadView` snapshot.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -67,7 +67,6 @@ const BLOCKED_HUB_NAMES: &[&str] = &[
 pub(super) struct GraphExpansionVisitor<'a> {
     scored: &'a [Scored],
     in_pool_ids: &'a HashSet<EntityId>,
-    in_pool_files: &'a HashMap<EntityId, FileRecord>,
     query: &'a QueryFeatures,
     overrides: Roles,
     filter: &'a QueryFilter,
@@ -83,7 +82,6 @@ impl<'a> GraphExpansionVisitor<'a> {
     pub(super) fn new(
         scored: &'a [Scored],
         in_pool_ids: &'a HashSet<EntityId>,
-        in_pool_files: &'a HashMap<EntityId, FileRecord>,
         query: &'a QueryFeatures,
         overrides: Roles,
         filter: &'a QueryFilter,
@@ -94,7 +92,6 @@ impl<'a> GraphExpansionVisitor<'a> {
         Self {
             scored,
             in_pool_ids,
-            in_pool_files,
             query,
             overrides,
             filter,
@@ -157,7 +154,6 @@ impl GraphExpansionVisitor<'_> {
 
         let (anchors, seeds) = select_seeds(view, self.scored, self.query, self.storage_filter)?;
         self.expansion.anchors = anchors;
-        self.expansion.seeds = seeds.clone();
         if seeds.is_empty() {
             return Ok(());
         }
@@ -174,7 +170,11 @@ impl GraphExpansionVisitor<'_> {
         }
 
         // Cache visibility and metadata within this snapshot to avoid redundant reads.
-        let mut visible_files: HashMap<EntityId, FileRecord> = self.in_pool_files.clone();
+        let mut visible_files: HashMap<_, _> = self
+            .scored
+            .iter()
+            .map(|item| (item.hit.entity.id().clone(), item.hit.file.clone()))
+            .collect();
         let mut code_meta: HashMap<EntityId, (FileId, CodeMetadata)> = HashMap::new();
 
         // Preload seed metadata so P3 knows whether each seed is a class or method.
@@ -363,6 +363,7 @@ impl GraphExpansionVisitor<'_> {
         // Populate labels for any intermediate or seed nodes referenced in hops.
         self.populate_hop_labels(view, &visible_files, &mut code_meta)?;
 
+        self.expansion.seeds = seeds;
         Ok(())
     }
 }
@@ -436,8 +437,13 @@ impl GraphExpansionVisitor<'_> {
             }
 
             let branching = related.len().max(1);
-            let mut matched_overrides: Vec<(EntityId, GraphEdgeKind, Direction, Option<usize>, EdgeProvenance)> =
-                Vec::new();
+            let mut matched_overrides: Vec<(
+                EntityId,
+                GraphEdgeKind,
+                Direction,
+                Option<usize>,
+                EdgeProvenance,
+            )> = Vec::new();
             for paged in related {
                 if started.elapsed() >= GRAPH_BUDGET {
                     self.expansion.truncated_by_budget = true;
@@ -625,9 +631,7 @@ impl GraphExpansionVisitor<'_> {
             )?;
             for paged in children {
                 let child_id = EntityId::from_string(paged.edge.target);
-                if self.in_pool_ids.contains(&child_id)
-                    && !seeds.iter().any(|s| s.id == child_id)
-                {
+                if self.in_pool_ids.contains(&child_id) && !seeds.iter().any(|s| s.id == child_id) {
                     self.expansion.p4_siblings.insert(child_id);
                 }
             }

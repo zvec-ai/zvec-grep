@@ -115,7 +115,7 @@ pub(super) fn append(
                 Some(evidence),
             ));
         }
-        selection.push(file, projection, output);
+        selection.push(file, &projection, output);
         return;
     }
 }

@@ -1,5 +1,5 @@
 //! Opt-in fixed-pool Top-K selection ablation (`ZG_SELECTION_POLICY`):
-//! - `baseline` (A, default): original greedy FILE_DECAY selection
+//! - `baseline` (A, default): original greedy `FILE_DECAY` selection
 //! - `dedup` (B): protect #1/exact hits, release lower-ranked contained slots, backfill from
 //!   static top-20 within exact rendered byte budget
 //! - `complement` (C): B + up to 2 net-coverage-verified complementary swaps (1-for-1 or
@@ -478,8 +478,8 @@ fn apply_complementary_swaps(
         let replaceable: Vec<usize> = (1..selected.len())
             .rev()
             .filter(|&idx| {
-                !is_protected_slot(&selected[idx], meta_by_id)
-                    && !(pool_policy == PoolSelectionPolicy::ComplementNested
+                !(is_protected_slot(&selected[idx], meta_by_id)
+                    || pool_policy == PoolSelectionPolicy::ComplementNested
                         && directly_named(query, &selected[idx]))
             })
             .collect();
@@ -689,7 +689,10 @@ fn is_protected_slot(hit: &SearchHit, meta_by_id: &HashMap<EntityId, ScoredMeta>
 
 /// Exact compact rendered byte length matching `zg-cli/src/render/compact.rs` (header + metadata +
 /// numbered source lines). Guarantees post-swap output never exceeds baseline rendered bytes.
-pub(in crate::pipelines::indexed_search) fn rendered_item_bytes(hit: &SearchHit, rank: usize) -> usize {
+pub(in crate::pipelines::indexed_search) fn rendered_item_bytes(
+    hit: &SearchHit,
+    rank: usize,
+) -> usize {
     let path_len = hit.file.relative_path().as_os_str().len();
     let range = ContentRange::from_entity(&hit.entity);
     let range_suffix_len = match (&range, range.start_line(), range.last_line()) {
@@ -732,7 +735,10 @@ pub(in crate::pipelines::indexed_search) fn rendered_item_bytes(hit: &SearchHit,
     total
 }
 
-pub(in crate::pipelines::indexed_search) fn total_rendered_bytes(hits: &[SearchHit], code_ranks: &[usize]) -> usize {
+pub(in crate::pipelines::indexed_search) fn total_rendered_bytes(
+    hits: &[SearchHit],
+    code_ranks: &[usize],
+) -> usize {
     hits.iter()
         .zip(code_ranks)
         .map(|(h, &r)| rendered_item_bytes(h, r))
@@ -811,7 +817,10 @@ fn symbol_or_scope_matches_query(hit: &SearchHit, query: &QueryFeatures) -> bool
             .is_some_and(|s| query.has_informative_token_match(s))
 }
 
-pub(in crate::pipelines::indexed_search) fn matched_query_tokens(hit: &SearchHit, query: &QueryFeatures) -> HashSet<String> {
+pub(in crate::pipelines::indexed_search) fn matched_query_tokens(
+    hit: &SearchHit,
+    query: &QueryFeatures,
+) -> HashSet<String> {
     let mut text = hit.file.relative_path().to_string_lossy().to_lowercase();
     if let Some(EntityMetadata::Code(code)) = hit.entity.metadata() {
         if let Some(n) = code.symbol_name.as_deref() {

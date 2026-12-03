@@ -20,6 +20,28 @@ pub(in crate::pipelines::indexed_search) struct QueryFeatures {
     implementations: bool,
 }
 
+fn explicit_symbols(query: &str, identifiers: &[String]) -> Vec<String> {
+    let mut explicit_names = query
+        .split('`')
+        .enumerate()
+        .filter(|(i, _)| i % 2 == 1)
+        .flat_map(|(_, s)| identifiers_in(s))
+        .collect::<Vec<_>>();
+    explicit_names.extend(
+        identifiers
+            .iter()
+            .filter(|s| {
+                identifiers.len() == 1
+                    || s.contains(['_', ':', '.'])
+                    || s.chars().any(char::is_uppercase)
+            })
+            .cloned(),
+    );
+    explicit_names.sort();
+    explicit_names.dedup();
+    explicit_names
+}
+
 impl QueryFeatures {
     pub(super) fn new(query: &str) -> Self {
         let identifiers = identifiers(query);
@@ -29,24 +51,7 @@ impl QueryFeatures {
             .map(|s| s.to_lowercase())
             .collect::<Vec<_>>();
         let has = |word: &str| words.iter().any(|s| s == word);
-        let mut explicit_names = query
-            .split('`')
-            .enumerate()
-            .filter(|(i, _)| i % 2 == 1)
-            .flat_map(|(_, s)| identifiers_in(s))
-            .collect::<Vec<_>>();
-        explicit_names.extend(
-            identifiers
-                .iter()
-                .filter(|s| {
-                    identifiers.len() == 1
-                        || s.contains(['_', ':', '.'])
-                        || s.chars().any(char::is_uppercase)
-                })
-                .cloned(),
-        );
-        explicit_names.sort();
-        explicit_names.dedup();
+        let explicit_names = explicit_symbols(query, &identifiers);
         let requested_kind = [
             ("class", SymbolType::Class),
             ("function", SymbolType::Function),

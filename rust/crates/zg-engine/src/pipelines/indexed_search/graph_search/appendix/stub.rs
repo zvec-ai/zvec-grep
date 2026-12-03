@@ -1,6 +1,24 @@
 //! Replace one rendered Python declaration with source supported by a resolved call.
-use super::*;
-use std::ops::Range;
+use super::super::blocked_by_test_barrier;
+use super::{
+    MAX_ITEM_BYTES, MAX_LINES, MAX_PER_FILE, Projection, Selection, project_limited_rows,
+    projection_label,
+};
+use crate::{
+    EngineResult,
+    api::context::{options::QueryFilter, result::ContentRange},
+    domain::{Content, Direction, Entity, EntityId, EntityMetadata, GraphEdgeKind},
+    pipelines::indexed_search::{
+        graph_search::display_symbol_name,
+        pipeline::{ResolvedSearchRoute, SearchHit},
+        storage::SearchSnapshotVisitor,
+    },
+    storage::{
+        ReadView,
+        types::{StorageSearchFilter, StoredEntity},
+    },
+};
+use std::{collections::HashSet, ops::Range, path::Path};
 use tree_sitter::{Node, Parser, Tree};
 
 pub(super) struct Slot<'a> {
@@ -293,10 +311,10 @@ fn concrete(view: &ReadView<'_>, stub: &Entity, name: &str) -> EngineResult<Opti
         return Ok(None);
     };
     let subs = view.neighborhood_paged(&owner, Direction::In, &[GraphEdgeKind::Extends], 0, 2)?;
-    let [sub] = subs.as_slice() else {
+    let [implementation] = subs.as_slice() else {
         return Ok(None);
     };
-    let child = EntityId::from_string(sub.edge.source.clone());
+    let child = EntityId::from_string(implementation.edge.source.clone());
     let Some(file) = view
         .visible_endpoint_files(std::slice::from_ref(&child))?
         .remove(&child)
@@ -329,7 +347,7 @@ impl<'a> Lookup<'a, '_> {
         slot: &'a Slot<'a>,
         target: StoredEntity,
         rows: (usize, usize),
-        via: String,
+        via: &str,
     ) -> bool {
         let path = target.file.relative_path().as_path();
         let file = target.file.id();
@@ -345,7 +363,7 @@ impl<'a> Lookup<'a, '_> {
         let Some(start) = ContentRange::from_entity(&target.entity).start_line() else {
             return false;
         };
-        let Some(via) = projection_label(&via) else {
+        let Some(via) = projection_label(via) else {
             return false;
         };
         let via = format!("    via: {via}\n");
@@ -435,7 +453,7 @@ impl<'a> Lookup<'a, '_> {
                     display_symbol_name(e),
                     display_symbol_name(&target.entity)
                 );
-                if self.allowed(view, &target)? && self.choose(slot, target, rows, via) {
+                if self.allowed(view, &target)? && self.choose(slot, target, rows, &via) {
                     return Ok(true);
                 }
             }
@@ -535,7 +553,7 @@ impl<'a> Lookup<'a, '_> {
         });
         for (_, item, rows) in choices {
             let via = format!("uses return of {owner}.{name}");
-            if self.allowed(view, &item)? && self.choose(slot, item, rows, via) {
+            if self.allowed(view, &item)? && self.choose(slot, item, rows, &via) {
                 return Ok(true);
             }
         }

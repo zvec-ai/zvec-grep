@@ -12,12 +12,14 @@ use crate::{
 };
 
 use super::{
-    CandidatePath, GraphExpansion, backfilled_trace, expand::provenance_weight,
+    CandidatePath, GraphExpansion, GraphRanking, backfilled_trace, expand::provenance_weight,
     is_high_confidence_direct_hit,
 };
 use crate::pipelines::indexed_search::{
     pipeline::SearchHit,
-    ranking::{FILE_DECAY, Policy, PoolSelectionPolicy, QueryFeatures, Scored, SelectionPool, compare},
+    ranking::{
+        FILE_DECAY, Policy, PoolSelectionPolicy, QueryFeatures, Scored, SelectionPool, compare,
+    },
     stage_trace::StageTraceCollector,
 };
 
@@ -59,7 +61,7 @@ pub(super) fn aggregate_path_scores(
 
     for (target, paths) in paths_by_target {
         // Deduplicate multiple paths from the same seed file: take strongest per seed file.
-        let mut by_seed_file = HashMap::<FileId, (f64, &CandidatePath)>::new();
+        let mut by_seed_file = HashMap::<FileId, f64>::new();
         let mut overall_best: Option<(f64, &CandidatePath)> = None;
 
         for path in paths {
@@ -67,13 +69,13 @@ pub(super) fn aggregate_path_scores(
             if overall_best.is_none_or(|(best_s, _)| s > best_s) {
                 overall_best = Some((s, path));
             }
-            let entry = by_seed_file.entry(path.seed_file_id).or_insert((s, path));
-            if s > entry.0 {
-                *entry = (s, path);
+            let best = by_seed_file.entry(path.seed_file_id).or_insert(s);
+            if s > *best {
+                *best = s;
             }
         }
 
-        let mut file_scores: Vec<f64> = by_seed_file.into_values().map(|(s, _)| s).collect();
+        let mut file_scores: Vec<f64> = by_seed_file.into_values().collect();
         file_scores.sort_by(|a, b| b.total_cmp(a));
 
         let g1 = file_scores.first().copied().unwrap_or(0.0);
@@ -93,14 +95,14 @@ pub(super) fn aggregate_path_scores(
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(super) fn select_two_track(
-    mut scored: Vec<Scored>,
+    code_pool: &[Scored],
     mut expansion: GraphExpansion,
     query: &QueryFeatures,
     code_ranks: &[usize],
     policy: Policy,
     pool_policy: PoolSelectionPolicy,
     mut observation: Option<&mut StageTraceCollector>,
-) -> (Vec<SearchHit>, GraphSearchDiagnostics) {
+) -> GraphRanking {
     let (structural_scores, best_paths) = aggregate_path_scores(&expansion.paths_by_target);
 
     if let Some(obs) = observation.as_deref_mut() {
@@ -108,32 +110,26 @@ pub(super) fn select_two_track(
     }
 
     // Identify the #1 high-confidence direct hit and explicit anchors for prefix protection.
-    let mut static_order: Vec<usize> = (0..scored.len()).collect();
+    let mut static_order: Vec<usize> = (0..code_pool.len()).collect();
     static_order.sort_by(|&a, &b| {
         compare(
-            &scored[a],
-            &scored[b],
-            scored[a].static_score,
-            scored[b].static_score,
+            &code_pool[a],
+            &code_pool[b],
+            code_pool[a].static_score,
+            code_pool[b].static_score,
         )
     });
-    let protected_top1: HashSet<EntityId> = static_order
-        .iter()
-        .take(1)
-        .filter_map(|&idx| {
-            let item = &scored[idx];
-            is_high_confidence_direct_hit(item, &expansion.anchors)
-                .then(|| item.hit.entity.id().clone())
-        })
-        .collect();
+    let protected_top1 = static_order.first().and_then(|&index| {
+        let item = &code_pool[index];
+        is_high_confidence_direct_hit(item, &expansion.anchors).then(|| item.hit.entity.id())
+    });
     let complement_pool = pool_policy
         .uses_complement()
-        .then(|| SelectionPool::from_order(&scored, &static_order));
+        .then(|| SelectionPool::from_order(code_pool, &static_order));
 
     // Compute Track 1 additive graph bonus for in-pool items.
-    let mut in_pool_boosted = 0usize;
     let mut graph_bonuses = HashMap::<EntityId, f64>::new();
-    for item in &scored {
+    for item in code_pool {
         let id = item.hit.entity.id();
         let g = structural_scores.get(id).copied().unwrap_or(0.0);
         let p4 = if expansion.p4_siblings.contains(id) {
@@ -143,27 +139,26 @@ pub(super) fn select_two_track(
         };
         let bonus = IN_POOL_GRAPH_WEIGHT * g + p4;
         if bonus > 0.0 {
-            in_pool_boosted += 1;
             graph_bonuses.insert(id.clone(), bonus);
         }
     }
 
-    let single_file = scored
+    let single_file = code_pool
         .iter()
-        .all(|s| s.hit.file.id() == scored[0].hit.file.id());
+        .all(|s| s.hit.file.id() == code_pool[0].hit.file.id());
 
     let mut selected_per_file = HashMap::<FileId, u32>::new();
     let mut selected_ids_by_file = HashMap::<FileId, Vec<EntityId>>::new();
     let mut selected_ranges_by_file = HashMap::<FileId, Vec<(u64, u64)>>::new();
     let mut selected_hits: Vec<SearchHit> = Vec::with_capacity(code_ranks.len());
-    let mut selected_effective_scores: Vec<f64> = Vec::with_capacity(code_ranks.len());
     let mut containment_deduped = 0usize;
 
+    let mut remaining: Vec<&Scored> = code_pool.iter().collect();
     // Track 1: Greedy selection with containment deduplication + graph-linked same-file decay relief.
     for (slot_idx, &rank) in code_ranks.iter().enumerate() {
         // Drop any remaining candidates whose span is 100% contained in an already-selected item.
-        let before = scored.len();
-        scored.retain(|candidate| {
+        let before = remaining.len();
+        remaining.retain(|candidate| {
             if pool_policy == PoolSelectionPolicy::ComplementNested
                 && super::super::ranking::pool_select::directly_named(query, &candidate.hit)
             {
@@ -175,8 +170,8 @@ pub(super) fn select_two_track(
                 &selected_ranges_by_file,
             )
         });
-        containment_deduped += before.saturating_sub(scored.len());
-        if scored.is_empty() {
+        containment_deduped += before.saturating_sub(remaining.len());
+        if remaining.is_empty() {
             break;
         }
 
@@ -197,9 +192,9 @@ pub(super) fn select_two_track(
                 && selected_ids_by_file
                     .get(&item.hit.file.id())
                     .is_some_and(|peers| {
-                        peers
-                            .iter()
-                            .any(|peer| expansion.linked_pairs.contains(&(peer.clone(), id.clone())))
+                        peers.iter().any(|peer| {
+                            expansion.linked_pairs.contains(&(peer.clone(), id.clone()))
+                        })
                     });
             let decay = if is_graph_linked {
                 GRAPH_LINKED_FILE_DECAY
@@ -215,34 +210,31 @@ pub(super) fn select_two_track(
         };
 
         // Protect the #1 high-confidence direct hit so graph boosts never displace single-target top-1.
-        let protect_this_slot = slot_idx == 0
-            && scored
-                .iter()
-                .any(|item| protected_top1.contains(item.hit.entity.id()));
-
-        let best = scored
+        let best = remaining
             .iter()
             .enumerate()
-            .filter(|(_, item)| !protect_this_slot || protected_top1.contains(item.hit.entity.id()))
+            .filter(|(_, item)| {
+                slot_idx != 0 || protected_top1.is_none_or(|id| id == item.hit.entity.id())
+            })
             .min_by(|(_, a), (_, b)| compare(a, b, effective(a).0, effective(b).0))
             .map_or(0, |(index, _)| index);
 
-        let mut item = scored.swap_remove(best);
-        let (eff_score, factor) = effective(&item);
+        let item = remaining.swap_remove(best);
+        let (eff_score, factor) = effective(item);
+        let mut hit = item.hit.clone();
         let id = item.hit.entity.id().clone();
         let bonus = graph_bonuses.get(&id).copied().unwrap_or(0.0);
         let count = selected_per_file.entry(item.hit.file.id()).or_default();
 
-        item.hit.score = eff_score;
-        item.hit.rank = rank;
+        hit.score = eff_score;
+        hit.rank = rank;
         if let Some(g) = structural_scores.get(&id).copied().filter(|&g| g > 0.0)
             && let Some(path) = best_paths.get(&id)
         {
-            item.hit.graph_evidence =
-                Some(build_graph_evidence(path, g, false, &expansion.node_labels));
+            hit.graph_evidence = Some(build_graph_evidence(path, g, false, &expansion.node_labels));
         }
 
-        if let Some(trace) = item.hit.trace.as_mut() {
+        if let Some(trace) = hit.trace.as_mut() {
             trace.ranking = Some(SearchRankingTrace {
                 policy: format!("{}+{GRAPH_POLICY}", policy.name),
                 query_features: query.describe(),
@@ -261,24 +253,23 @@ pub(super) fn select_two_track(
                 diversity_factor: factor,
                 graph_bonus: bonus,
                 graph_backfilled: false,
-                score: item.hit.score,
-                rank: item.hit.rank,
+                score: hit.score,
+                rank: hit.rank,
             });
         }
 
-        if let Some(span) = byte_interval(&item.hit.entity.source_range()) {
+        if let Some(span) = byte_interval(&hit.entity.source_range()) {
             selected_ranges_by_file
-                .entry(item.hit.file.id())
+                .entry(hit.file.id())
                 .or_default()
                 .push(span);
         }
         selected_ids_by_file
-            .entry(item.hit.file.id())
+            .entry(hit.file.id())
             .or_default()
             .push(id);
         *count = count.saturating_add(1);
-        selected_effective_scores.push(eff_score);
-        selected_hits.push(item.hit);
+        selected_hits.push(hit);
     }
 
     // Track 2: Gated tail-slot backfill for high-confidence out-of-pool graph candidates.
@@ -354,22 +345,17 @@ pub(super) fn select_two_track(
                 query,
             );
             selected_hits.push(hit);
-            selected_effective_scores.push(g);
             backfilled_count += 1;
         }
 
         // Replace low-confidence tail slots from the bottom up.
-        let top_eff = selected_effective_scores
-            .first()
-            .copied()
-            .unwrap_or(1.0)
-            .max(1.0);
+        let top_eff = selected_hits.first().map_or(1.0, |hit| hit.score).max(1.0);
         for tail_idx in (start_tail..len).rev() {
             if backfilled_count >= quota {
                 break;
             }
             let tail_hit = &selected_hits[tail_idx];
-            let tail_eff = selected_effective_scores[tail_idx];
+            let tail_eff = tail_hit.score;
             if !is_tail_slot_replaceable(tail_hit, tail_eff, top_eff, &expansion.anchors) {
                 continue;
             }
@@ -398,7 +384,6 @@ pub(super) fn select_two_track(
                 policy.name,
                 query,
             );
-            selected_effective_scores[tail_idx] = g;
             backfilled_count += 1;
         }
     }
@@ -412,7 +397,8 @@ pub(super) fn select_two_track(
     if let Some(pool) = complement_pool {
         let ranks = &code_ranks[..selected_hits.len()];
         let tail = expansion.anchor_tail.take().map(|selection| {
-            let budget = super::super::ranking::pool_select::total_rendered_bytes(&selected_hits, ranks);
+            let budget =
+                super::super::ranking::pool_select::total_rendered_bytes(&selected_hits, ranks);
             (selection, budget)
         });
         selected_hits = pool.apply(selected_hits, query, ranks, policy, pool_policy);
@@ -428,7 +414,7 @@ pub(super) fn select_two_track(
         seed_count: expansion.seeds.len(),
         anchor_count: expansion.anchors.len(),
         expanded_candidates: expansion.paths_by_target.len(),
-        in_pool_boosted,
+        in_pool_boosted: graph_bonuses.len(),
         backfilled_count,
         containment_deduped,
         truncated_by_budget: expansion.truncated_by_budget,

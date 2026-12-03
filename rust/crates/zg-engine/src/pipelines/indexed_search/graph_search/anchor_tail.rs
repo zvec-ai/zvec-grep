@@ -274,7 +274,7 @@ impl Request {
             .filter(|id| !in_pool.contains_key(*id))
             .cloned()
             .collect::<Vec<_>>();
-        let mut stored = view.fetch_stored_entities(&external)?;
+        let mut external_entities = view.fetch_stored_entities(&external)?;
         let matcher = GlobMatcher::new(root, &filter.globs)?;
         let types =
             crate::file_selection::file_types(&filter.file_types, &filter.excluded_file_types)?;
@@ -284,7 +284,7 @@ impl Request {
             let hit = if let Some(s) = in_pool.get(&id) {
                 selected_hit((**s).clone(), query, 0, Policy::CURRENT, 0, 1.0)
             } else {
-                let Some(s) = stored.remove(&id) else {
+                let Some(s) = external_entities.remove(&id) else {
                     continue;
                 };
                 if !super::expand::file_matches_query_filter(

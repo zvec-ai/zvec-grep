@@ -15,9 +15,9 @@ use crate::{
     storage::{ReadView, types::StorageSearchFilter},
 };
 
+use super::super::blocked_by_test_barrier;
 use super::{
-    HEADING, MAX_BYTES, MAX_ITEM_BYTES, Projection, Selection, blocked_by_test_barrier,
-    display_symbol_name, project_rows,
+    HEADING, MAX_BYTES, MAX_ITEM_BYTES, Projection, Selection, display_symbol_name, project_rows,
 };
 
 const MAX_INITIALISMS: usize = 2;
@@ -113,10 +113,10 @@ impl<'a, 's> Lookup<'a, 's> {
         let mut filter = self.filter.cloned().unwrap_or_default();
         filter.file_ids = Some(vec![file.id()]);
         let hits = view.search_fts(term, FTS_DEPTH, Some(&filter))?;
-        let mut seen = HashSet::new();
+        let mut visited_hits = HashSet::new();
         let mut callers = HashMap::<EntityId, Vec<(EntityId, Option<usize>)>>::new();
         for hit in hits {
-            if !seen.insert(hit.entity_id.clone()) {
+            if !visited_hits.insert(hit.entity_id.clone()) {
                 continue;
             }
             let edges = view.neighborhood_paged(
@@ -181,20 +181,13 @@ impl<'a, 's> Lookup<'a, 's> {
                 source_focus: None,
             };
             let budget = MAX_ITEM_BYTES.min(MAX_BYTES - HEADING.len());
-            let projection = project_rows(
-                &item.entity,
-                path,
-                Some(&evidence),
-                budget,
-                Some((focus, 4)),
-            )
-            .or_else(|| {
+            let projection = [4, 0].into_iter().find_map(|context| {
                 project_rows(
                     &item.entity,
                     path,
                     Some(&evidence),
                     budget,
-                    Some((focus, 0)),
+                    Some((focus, context)),
                 )
             });
             if let Some(projection) = projection

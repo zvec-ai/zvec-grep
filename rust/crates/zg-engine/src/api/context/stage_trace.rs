@@ -21,6 +21,10 @@ pub struct StageTrace {
     pub(crate) files: BTreeMap<String, BTreeMap<String, ObservedEntity>>,
 }
 
+#[allow(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "Serde passes the field by reference"
+)]
 fn is_zero_usize(value: &usize) -> bool {
     *value == 0
 }

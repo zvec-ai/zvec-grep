@@ -76,6 +76,8 @@ struct ExpansionExperiment<'a> {
     same_scope_overload: bool,
 }
 
+pub(super) type GraphRanking = (Vec<SearchHit>, GraphSearchDiagnostics);
+
 /// Run graph expansion and two-track selection for the visible code slots.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_graph_ranking(
@@ -91,7 +93,7 @@ pub(super) fn run_graph_ranking(
     pool_policy: PoolSelectionPolicy,
     anchor_request: Option<&anchor_tail::Request>,
     observation: Option<&mut StageTraceCollector>,
-) -> EngineResult<Option<(Vec<SearchHit>, GraphSearchDiagnostics)>> {
+) -> EngineResult<Option<GraphRanking>> {
     if options.mode == GraphSearchMode::Off || scored.is_empty() || code_ranks.is_empty() {
         return Ok(None);
     }
@@ -113,7 +115,7 @@ pub(super) fn run_graph_ranking(
         return Ok(None);
     };
     let (selected, mut diag) = score::select_two_track(
-        scored.to_vec(),
+        scored,
         expansion,
         query,
         code_ranks,
@@ -138,15 +140,9 @@ fn collect_expansion(
 ) -> EngineResult<Option<GraphExpansion>> {
     let overrides = scored[0].overrides;
     let in_pool_ids: HashSet<EntityId> = scored.iter().map(|s| s.hit.entity.id().clone()).collect();
-    let in_pool_files: HashMap<EntityId, crate::domain::FileRecord> = scored
-        .iter()
-        .map(|s| (s.hit.entity.id().clone(), s.hit.file.clone()))
-        .collect();
-
     let mut visitor = expand::GraphExpansionVisitor::new(
         scored,
         &in_pool_ids,
-        &in_pool_files,
         query,
         overrides,
         filter,
@@ -170,13 +166,13 @@ fn collect_expansion(
 
 /// Extract a concise human-readable symbol label for a stored entity.
 pub(super) fn display_symbol_name(entity: &crate::domain::Entity) -> String {
-    if let Some(crate::domain::EntityMetadata::Code(code)) = entity.metadata() {
-        if let Some(name) = code.symbol_name.as_deref().filter(|s| !s.is_empty()) {
-            return match code.scope.as_deref().filter(|s| !s.is_empty()) {
-                Some(scope) => format!("{scope}.{name}"),
-                None => name.to_owned(),
-            };
-        }
+    if let Some(crate::domain::EntityMetadata::Code(code)) = entity.metadata()
+        && let Some(name) = code.symbol_name.as_deref().filter(|s| !s.is_empty())
+    {
+        return match code.scope.as_deref().filter(|s| !s.is_empty()) {
+            Some(scope) => format!("{scope}.{name}"),
+            None => name.to_owned(),
+        };
     }
     entity.id().as_str().to_owned()
 }
