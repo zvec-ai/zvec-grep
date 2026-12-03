@@ -85,6 +85,15 @@ test("Retrieval-only retains its reusable and manual candidate/embedding inputs"
   );
   assert.match(graphIndexing, /^ {8}type: boolean$/m);
   assert.match(graphIndexing, /^ {8}default: false$/m);
+  for (const [trigger, input] of [
+    ["workflow_dispatch", "graph_indexing"],
+    ["workflow_dispatch", "hybrid_evidence_guard"],
+    ["workflow_call", "hybrid_evidence_guard"],
+  ]) {
+    const setting = block(block(workflow, trigger, 2), input, 6);
+    assert.match(setting, /^ {8}type: boolean$/m);
+    assert.match(setting, /^ {8}default: false$/m);
+  }
   const workflowEnv = block(workflow, "env", 0);
   for (const [name, enabled, disabled] of [
     ["ZG_GRAPH_SEARCH_POLICY", "pattern_two_track", "off"],
@@ -97,7 +106,16 @@ test("Retrieval-only retains its reusable and manual candidate/embedding inputs"
       ),
     );
   }
-  assert.equal((dispatch.match(/^ {6}[a-z_]+:$/gm) ?? []).length, 3);
+  assert.ok(
+    workflowEnv.includes(
+      "ZG_GRAPH_HYBRID_EVIDENCE_GUARD: ${{ inputs.graph_indexing && inputs.hybrid_evidence_guard && '1' || '0' }}",
+    ),
+  );
+  assert.match(
+    block(workflow, "concurrency", 0),
+    /inputs\.hybrid_evidence_guard/,
+  );
+  assert.equal((dispatch.match(/^ {6}[a-z_]+:$/gm) ?? []).length, 5);
   const files = await readdir(new URL(".github/workflows/", repository));
   assert.deepEqual(
     files.filter((file) => /^retrieval.*\.ya?ml$/.test(file)).sort(),

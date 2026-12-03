@@ -1,6 +1,6 @@
 name: Retrieval-only
 
-run-name: Retrieval-only · ${{ inputs.embedding }} embedding · harness ${{ github.ref_name }} · candidate ${{ inputs.candidate_ref }}
+run-name: Retrieval-only · ${{ inputs.embedding }} embedding · harness ${{ github.ref_name }} · candidate ${{ inputs.candidate_ref }}${{ inputs.graph_indexing && inputs.hybrid_evidence_guard && ' · evidence guard on' || '' }}
 
 on:
   workflow_call:
@@ -22,6 +22,10 @@ on:
         type: boolean
       graph_indexing:
         description: Build graph indexes and run two-track ranking with complement selection and anchor-tail substitution
+        default: false
+        type: boolean
+      hybrid_evidence_guard:
+        description: Recover displaced state-changing evidence when graph ranking is enabled
         default: false
         type: boolean
     secrets:
@@ -46,6 +50,14 @@ on:
         description: Capture Gold coverage at search stages in all four suites
         type: boolean
         default: false
+      graph_indexing:
+        description: Build graph indexes and enable two-track ranking, complement selection, and anchor-tail substitution
+        type: boolean
+        default: false
+      hybrid_evidence_guard:
+        description: Enable the Hybrid Top-10 evidence guard with graph ranking
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -55,9 +67,10 @@ env:
   ZG_GRAPH_SEARCH_POLICY: ${{ inputs.graph_indexing && 'pattern_two_track' || 'off' }}
   ZG_SELECTION_POLICY: ${{ inputs.graph_indexing && 'complement' || 'baseline' }}
   ZG_GRAPH_ANCHOR_TAIL: ${{ inputs.graph_indexing && '1' || '0' }}
+  ZG_GRAPH_HYBRID_EVIDENCE_GUARD: ${{ inputs.graph_indexing && inputs.hybrid_evidence_guard && '1' || '0' }}
 
 concurrency:
-  group: retrieval-only-${{ github.ref }}-${{ inputs.candidate_ref }}-${{ inputs.embedding }}-${{ inputs.artifact_prefix || 'retrieval' }}
+  group: retrieval-only-${{ github.ref }}-${{ inputs.candidate_ref }}-${{ inputs.embedding }}-${{ inputs.artifact_prefix || 'retrieval' }}-${{ inputs.graph_indexing }}-${{ inputs.hybrid_evidence_guard }}
   cancel-in-progress: true
 
 jobs:
