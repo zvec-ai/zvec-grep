@@ -310,6 +310,9 @@ fn suggest_symbols(
         .into_iter()
         .filter_map(|id| {
             let (file_id, metadata) = metadata.remove(&id)?;
+            if metadata.is_python_module_value() {
+                return None;
+            }
             let rank = suggestion_rank(&query, metadata.symbol_name.as_deref()?)?;
             Some((id, file_id, rank))
         })
@@ -381,7 +384,8 @@ fn select_symbols(
             .fetch_code_metadata(batch)?
             .into_iter()
             .filter_map(|(id, (file_id, metadata))| {
-                (metadata.symbol_name.as_deref() == Some(name)
+                (!metadata.is_python_module_value()
+                    && metadata.symbol_name.as_deref() == Some(name)
                     && scope.is_none_or(|scope| {
                         metadata.scope.as_deref().unwrap_or("").replace('.', "::") == scope
                             || metadata.language == Some(Language::Rust)

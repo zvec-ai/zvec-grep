@@ -8,6 +8,39 @@ use support::{EmbeddingServer, configure_remote_model, index_options};
 use zg_engine::{ZvecGrep, api::relationships::RelationshipOptions};
 
 #[tokio::test]
+async fn python_module_values_do_not_shadow_call_targets() {
+    check_case(Case {
+        name: "python_module_values_do_not_shadow_call_targets",
+        files: vec![
+            SourceFile {
+                path: "labels.py",
+                source: "abs = {'low': 1}\ndef normalize(n): return n\n",
+            },
+            SourceFile {
+                path: "client.py",
+                source: "from labels import abs as lookup, normalize\ndef run(n): return (abs(n), lookup(n), normalize(n))\n",
+            },
+            SourceFile {
+                path: "native.c",
+                source: "int abs(int n) { return n; }\nint caller(void) { return abs(0); }\n",
+            },
+        ],
+        queries: vec![
+            Query {
+                operation: "callees", symbol: "run",
+                expected: json!([{"name":"run","edges":[{"symbol":{"name":"normalize"}}]}]),
+                ..Query::default()
+            },
+            Query {
+                operation: "callers", symbol: "abs",
+                expected: json!([{"name":"abs","edges":[{"symbol":{"name":"caller"}}]}]),
+                ..Query::default()
+            },
+        ],
+    }).await;
+}
+
+#[tokio::test]
 async fn go_narrowed_receiver_does_not_escape_its_branch_or_loop() {
     check_case(Case {
         name: "go_narrowed_receiver_does_not_escape_its_branch_or_loop",
