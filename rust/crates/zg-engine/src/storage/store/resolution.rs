@@ -230,6 +230,14 @@ impl SymbolIndex {
                         .signature
                         .as_deref()
                         .is_some_and(|signature| java_constructor_signature(signature, &name)),
+                is_partial: metadata
+                    .language
+                    .is_some_and(|language| language.as_str() == "csharp")
+                    && metadata.declares_type
+                    && metadata
+                        .signature
+                        .as_deref()
+                        .is_some_and(csharp_partial_signature),
                 parameters: parameter_evidence(metadata.signature.as_deref()),
                 package: metadata.package.clone(),
                 has_internal_linkage: metadata.has_internal_linkage,
@@ -340,6 +348,56 @@ fn outer_parameter_group(signature: &str) -> Option<(usize, usize)> {
         }
     }
     group
+}
+
+/// Whether a C# type signature carries the `partial` modifier before its type
+/// keyword (`class`, `struct`, `interface`, `record`).
+fn csharp_partial_signature(signature: &str) -> bool {
+    let mut bracket_depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut token = String::new();
+    for ch in signature.chars().chain(std::iter::once(' ')) {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        if ch == '"' && bracket_depth > 0 {
+            in_string = true;
+            continue;
+        }
+        if ch == '[' {
+            bracket_depth += 1;
+            continue;
+        }
+        if ch == ']' {
+            bracket_depth = bracket_depth.saturating_sub(1);
+            continue;
+        }
+        if bracket_depth > 0 {
+            continue;
+        }
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            token.push(ch);
+            continue;
+        }
+        if !token.is_empty() {
+            if token == "partial" {
+                return true;
+            }
+            if matches!(token.as_str(), "class" | "struct" | "interface" | "record") {
+                return false;
+            }
+            token.clear();
+        }
+    }
+    false
 }
 
 /// Constructors have no return type. Skip annotations, visibility and generic

@@ -356,31 +356,14 @@ fn classify(
     {
         return Ok(outcome);
     }
-    // TS/JS lexical calls were handled above. Keep this new binding rule
-    // confined to Go; other languages retain their existing resolution rules.
-    if stored.language == "go"
+    // TS/JS lexical calls were handled above. Check local/parameter bindings
+    // that shadow bare calls before class-scoped or workspace rules run.
+    if matches!(stored.language.as_str(), "go" | "csharp")
         && stored.reference.ref_kind == GraphEdgeKind::Calls
         && stored.reference.receiver_name.is_none()
+        && is_shadowed_by_declared_binding(store, snapshot, stored, caches)?
     {
-        let bindings = match caches
-            .declared_bindings
-            .entry(stored.reference.owner_id.clone())
-        {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => {
-                entry.insert(store.declared_bindings(&stored.reference.owner_id)?)
-            }
-        };
-        if bindings.iter().any(|binding| {
-            binding.name == stored.name_tail
-                && (binding.line as usize, binding.column as usize)
-                    <= (stored.reference.line, stored.reference.column)
-                && binding
-                    .scope_end
-                    .is_none_or(|end| (stored.reference.line, stored.reference.column) < end)
-        }) {
-            return Ok(Outcome::Deferred);
-        }
+        return Ok(Outcome::Deferred);
     }
     if is_unresolvable_import(snapshot, stored, &mut caches.module_paths) {
         return Ok(Outcome::Failed);
@@ -973,9 +956,19 @@ fn callable_targets<'s>(
         .filter(|hit| {
             !bare
                 || !bare_call_borrows_a_member(snapshot, hit, owner_is_type)
-                || visible
-                    .as_ref()
-                    .is_some_and(|scopes| hit.file_id == stored.file_id && declares_in(hit, scopes))
+                || visible.as_ref().is_some_and(|scopes| {
+                    hit.qualified_name
+                        .rsplit_once("::")
+                        .is_some_and(|(scope, _)| {
+                            scopes.contains(scope)
+                                && same_csharp_type_scope(
+                                    snapshot,
+                                    scope,
+                                    stored.file_id,
+                                    hit.file_id,
+                                )
+                        })
+                })
         })
         .collect()
 }
@@ -2613,8 +2606,41 @@ fn resolve_receiver_class(
     ))
 }
 
+/// Whether `target_file`'s declaration under `scope` belongs to the same C#
+/// type as `caller_file`'s: either both live in the same file, or both files
+/// declare `scope` as a `partial` type. Unrelated same-named classes in other
+/// files stay separate.
+fn same_csharp_type_scope(
+    snapshot: &ResolutionSnapshot,
+    scope: &str,
+    caller_file: u32,
+    target_file: u32,
+) -> bool {
+    if caller_file == target_file {
+        return true;
+    }
+    let Some(tail) = scope.rsplit("::").next() else {
+        return false;
+    };
+    let Some(candidates) = snapshot.lookup_candidates(tail) else {
+        return false;
+    };
+    let caller_partial = candidates.iter().any(|candidate| {
+        candidate.file_id == caller_file
+            && candidate.qualified_name == scope
+            && candidate.is_partial
+    });
+    caller_partial
+        && candidates.iter().any(|candidate| {
+            candidate.file_id == target_file
+                && candidate.qualified_name == scope
+                && candidate.is_partial
+        })
+}
+
 /// Resolves a C# bare or `this`-qualified call against the caller's enclosing
-/// scopes in the same file, innermost first.
+/// scopes (in the same file or across files declaring the same `partial` type),
+/// innermost first.
 ///
 /// Explicit `this.` skips enclosing local-function scopes to address the
 /// innermost enclosing type; a bare call checks every enclosing scope so a
@@ -2627,20 +2653,130 @@ fn resolve_csharp_enclosing(
     owner_qualified_name: &str,
     explicit_this: bool,
 ) -> Option<Resolution> {
-    let scopes: Vec<ClassScope> = if explicit_this {
+    let scopes: Vec<&str> = if explicit_this {
         enclosing_scopes(owner_qualified_name)
             .into_iter()
             .find(|scope| scope_declares_a_type(snapshot, scope))
-            .map(|scope| ClassScope::at(snapshot, scope.to_owned(), Some(stored.file_id)))
             .into_iter()
             .collect()
     } else {
         enclosing_scopes(owner_qualified_name)
-            .into_iter()
-            .map(|scope| ClassScope::at(snapshot, scope.to_owned(), Some(stored.file_id)))
-            .collect()
     };
-    bind_nearest_member(snapshot, stored, hits, &scopes)
+    for scope in scopes {
+        let found: Vec<&NameIndexEntry> = hits
+            .iter()
+            .filter(|hit| {
+                hit.qualified_name
+                    .rsplit_once("::")
+                    .is_some_and(|(declaring, _)| {
+                        type_head(declaring) == type_head(scope)
+                            && same_csharp_type_scope(
+                                snapshot,
+                                declaring,
+                                stored.file_id,
+                                hit.file_id,
+                            )
+                    })
+            })
+            .copied()
+            .collect();
+        match found.as_slice() {
+            [] => {}
+            [hit] => return Some(member_resolution(stored, hit)),
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Whether a bare call is shadowed by an in-scope parameter or local variable
+/// binding in its owner (or, for C# local functions, an enclosing function
+/// scope before any nearer callable declaration of the same name).
+fn is_shadowed_by_declared_binding(
+    store: &IndexStore,
+    snapshot: &ResolutionSnapshot,
+    stored: &StoredPendingRef,
+    caches: &mut RuleCaches,
+) -> crate::EngineResult<bool> {
+    let reference = &stored.reference;
+    let owners = if stored.language == "csharp" {
+        csharp_enclosing_function_ids(snapshot, stored)
+    } else {
+        vec![reference.owner_id.clone()]
+    };
+    for (index, owner_id) in owners.into_iter().enumerate() {
+        if index > 0
+            && let Some(scope) = snapshot
+                .entity_record(&owner_id)
+                .map(|record| record.qualified_name.as_str())
+            && snapshot
+                .lookup_candidates(&stored.name_tail)
+                .is_some_and(|hits| {
+                    hits.iter().any(|hit| {
+                        hit.file_id == stored.file_id
+                            && is_callable_symbol(hit)
+                            && hit
+                                .qualified_name
+                                .rsplit_once("::")
+                                .is_some_and(|(declaring, _)| declaring == scope)
+                    })
+                })
+        {
+            return Ok(false);
+        }
+        let bindings = match caches.declared_bindings.entry(owner_id) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                let id = entry.key().clone();
+                entry.insert(store.declared_bindings(&id)?)
+            }
+        };
+        if bindings.iter().any(|binding| {
+            binding.name == stored.name_tail
+                && binding_holds_at_position(binding, reference.line, reference.column)
+        }) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Entity IDs of the calling C# owner followed by any enclosing non-type
+/// function scopes in the same file, innermost first (e.g. `C::Run::Local`
+/// followed by `C::Run`).
+fn csharp_enclosing_function_ids(
+    snapshot: &ResolutionSnapshot,
+    stored: &StoredPendingRef,
+) -> Vec<String> {
+    let mut ids = vec![stored.reference.owner_id.clone()];
+    let Some(owner) = snapshot.entity_record(&stored.reference.owner_id) else {
+        return ids;
+    };
+    for scope in enclosing_scopes(&owner.qualified_name) {
+        if scope_declares_a_type(snapshot, scope) {
+            break;
+        }
+        let Some(tail) = scope.rsplit("::").next() else {
+            break;
+        };
+        let Some(candidates) = snapshot.lookup_candidates(tail) else {
+            break;
+        };
+        let matches: Vec<&NameIndexEntry> = candidates
+            .iter()
+            .filter(|candidate| {
+                candidate.file_id == stored.file_id
+                    && candidate.qualified_name == scope
+                    && candidate.symbol_type == Some(SymbolType::Function)
+            })
+            .collect();
+        if let [enclosing] = matches.as_slice() {
+            ids.push(enclosing.entity_id.clone());
+        } else {
+            break;
+        }
+    }
+    ids
 }
 
 /// Rust impl blocks in different files may share a type through an import,
@@ -3061,22 +3197,42 @@ fn declared_receiver_type(
     caches: &mut RuleCaches,
 ) -> crate::EngineResult<ReceiverBinding> {
     let reference = &stored.reference;
-    let local = {
-        let bindings = match caches.declared_bindings.entry(reference.owner_id.clone()) {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => entry.insert(store.declared_bindings(&reference.owner_id)?),
-        };
-        bindings
-            .iter()
-            .filter(|binding| binding.name == receiver && binding_holds_at(binding, reference.line))
-            .map(|binding| binding.bound_type.clone())
-            .next_back() // bindings are line-ordered; the latest earlier one shadows
+    let owners = if stored.language == "csharp" {
+        csharp_enclosing_function_ids(snapshot, stored)
+    } else {
+        vec![reference.owner_id.clone()]
     };
+    let mut local = None;
+    for owner_id in owners {
+        let bindings = match caches.declared_bindings.entry(owner_id) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                let id = entry.key().clone();
+                entry.insert(store.declared_bindings(&id)?)
+            }
+        };
+        let found = bindings
+            .iter()
+            .filter(|binding| {
+                binding.name == receiver
+                    && if stored.language == "csharp" {
+                        binding_holds_at_position(binding, reference.line, reference.column)
+                    } else {
+                        binding_holds_at(binding, reference.line)
+                    }
+            })
+            .map(|binding| binding.bound_type.clone())
+            .next_back(); // bindings are line-ordered; the latest earlier one shadows
+        if found.is_some() {
+            local = found;
+            break;
+        }
+    }
     match local {
         // The body rebound the name to a value the index cannot place or
         // stated only its absence, which shadows the annotation instead of
         // leaving it in effect.
-        Some(bound) if matches!(bound.as_str(), PYTHON_UNBOUND_TYPE | PYTHON_NONE_TYPE) => {
+        Some(bound) if matches!(bound.as_str(), PYTHON_UNBOUND_TYPE | PYTHON_NONE_TYPE | "?") => {
             return Ok(ReceiverBinding::Undecided);
         }
         Some(bound) => return Ok(ReceiverBinding::Known(bound)),
@@ -3345,6 +3501,24 @@ fn binding_holds_at(binding: &DeclaredBinding, line: usize) -> bool {
     }
 }
 
+fn binding_holds_at_position(binding: &DeclaredBinding, line: usize, column: usize) -> bool {
+    let (Ok(declared_line), Ok(declared_column)) = (
+        usize::try_from(binding.line),
+        usize::try_from(binding.column),
+    ) else {
+        return false;
+    };
+    if (declared_line, declared_column) > (line, column) {
+        return false;
+    }
+    if let Some(until) = binding.until
+        && usize::try_from(until).is_ok_and(|last| line > last)
+    {
+        return false;
+    }
+    binding.scope_end.is_none_or(|end| (line, column) < end)
+}
+
 /// The class scopes a body reads unqualified names from, in the order the
 /// language searches them.
 ///
@@ -3450,6 +3624,34 @@ fn class_scope_hits<'a>(
         }
     }
     Ok(None)
+}
+
+/// Narrows C# bare type candidates to the nearest enclosing scope of the
+/// caller (nested types first, then enclosing namespaces), falling back to the
+/// whole candidate set when none matches.
+fn csharp_enclosing_type_hits<'s>(
+    snapshot: &ResolutionSnapshot,
+    stored: &StoredPendingRef,
+    hits: Vec<&'s NameIndexEntry>,
+) -> Vec<&'s NameIndexEntry> {
+    let Some(owner) = snapshot.entity_record(&stored.reference.owner_id) else {
+        return hits;
+    };
+    for scope in enclosing_scopes(&owner.qualified_name) {
+        let narrowed: Vec<&NameIndexEntry> = hits
+            .iter()
+            .filter(|hit| {
+                hit.qualified_name
+                    .rsplit_once("::")
+                    .is_some_and(|(declaring, _)| declaring == scope)
+            })
+            .copied()
+            .collect();
+        if !narrowed.is_empty() {
+            return narrowed;
+        }
+    }
+    hits
 }
 
 /// The candidates whose qualified name ends with the binding's own spelling:
@@ -3619,9 +3821,13 @@ fn type_root_scope_in(
             // A class the call is written in answers the name before the
             // namespaces around it do; the enclosing-scope reading applies
             // only when neither the class nor its bases declares it.
-            let hits = match class_scope_hits(store, snapshot, stored, &head, &hits)? {
-                Some(nested) => nested,
-                None => enclosing_scope_hits(snapshot, stored, hits),
+            let hits = if stored.language == "csharp" && hits.len() >= 2 {
+                csharp_enclosing_type_hits(snapshot, stored, hits)
+            } else {
+                match class_scope_hits(store, snapshot, stored, &head, &hits)? {
+                    Some(nested) => nested,
+                    None => enclosing_scope_hits(snapshot, stored, hits),
+                }
             };
             Some(unit_spelled_hits(
                 store, snapshot, stored, &head, hits, caches,

@@ -47,6 +47,10 @@ pub(crate) struct NameIndexEntry {
     /// Java constructor signature, distinct from a method named after its class.
     /// Derived for the in-memory snapshot; no extra persisted field.
     pub is_constructor: bool,
+    /// C# `partial` type declaration, distinct from unrelated same-named types
+    /// in other files. Derived for the in-memory snapshot; no extra persisted
+    /// field.
+    pub is_partial: bool,
     /// The parameter list the declared signature states, whitespace and
     /// pointer/reference spacing normalized; `None` when the signature carries
     /// no parameter list. An equal count can describe a different C++ overload,

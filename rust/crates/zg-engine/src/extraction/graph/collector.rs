@@ -811,6 +811,7 @@ fn visit_for_bindings(
                 | FileFormat::Java
                 | FileFormat::Go
                 | FileFormat::Cpp
+                | FileFormat::CSharp
         ) {
             if format == FileFormat::TypeScript
                 && node.kind() == "required_parameter"
@@ -841,7 +842,9 @@ fn visit_for_bindings(
             let until = binding_scope_end(node);
             context.add_declare_binding(owner_index, &name, &bound_type, line, column, until);
         }
-        return;
+        if format != FileFormat::CSharp {
+            return;
+        }
     }
     if collect_python_assignment(node, owner_index, source, format, context, line, column) {
         return;
@@ -1533,6 +1536,35 @@ fn collect_binding(
         }
         return;
     }
+    if format == FileFormat::CSharp {
+        match node.kind() {
+            "foreach_statement" => {
+                // The iteration variable is not in scope in the iterable expression.
+                if let Some(body) = node.child_by_field_name("body") {
+                    add_binding_in_scope(body, Some(body), owner_index, name, ty, context);
+                    context.mark_last_type_binding();
+                }
+            }
+            "parameter" | "implicit_parameter" => {
+                let scope = csharp_lambda_scope(node);
+                add_binding_in_scope(node, scope, owner_index, name, ty, context);
+                context.mark_last_type_binding();
+            }
+            "catch_declaration" => {
+                let scope = node
+                    .parent()
+                    .filter(|parent| parent.kind() == "catch_clause");
+                add_binding_in_scope(node, scope, owner_index, name, ty, context);
+                context.mark_last_type_binding();
+            }
+            _ => {
+                let scope = csharp_local_scope(node);
+                add_binding_in_scope(node, scope, owner_index, name, ty, context);
+                context.mark_last_type_binding();
+            }
+        }
+        return;
+    }
     if format == FileFormat::Java {
         if node.kind() == "enhanced_for_statement" {
             // The loop variable is not in scope in the iterable expression.
@@ -1889,6 +1921,7 @@ fn declaration_binding_of(
 ) -> Option<(String, String)> {
     match format {
         FileFormat::Java => java_binding_of(node, source, context),
+        FileFormat::CSharp => csharp_binding_of(node, source),
         FileFormat::Python => python_binding_of(node, source, context),
         FileFormat::Rust => rust_binding_of(node, source, context),
         FileFormat::Go => go_binding_of(node, source, context),
@@ -1919,6 +1952,7 @@ fn shadowing_names_of(node: Node<'_>, source: &[u8], format: FileFormat, names: 
         FileFormat::Go => shadowing_names_in_go(node, source, names),
         FileFormat::Rust => shadowing_names_in_rust(node, source, names),
         FileFormat::Java => shadowing_names_in_java(node, source, names),
+        FileFormat::CSharp => shadowing_names_in_csharp(node, source, names),
         FileFormat::C | FileFormat::Cpp => shadowing_names_in_c_family(node, source, names),
         _ => {}
     }
@@ -2040,6 +2074,201 @@ fn shadowing_names_in_java(node: Node<'_>, source: &[u8], names: &mut Vec<String
                     push_shadowing_name(child.child_by_field_name("name"), source, names);
                 }
             }
+        }
+        _ => {}
+    }
+}
+
+fn csharp_lambda_scope(mut node: Node<'_>) -> Option<Node<'_>> {
+    while let Some(parent) = node.parent() {
+        node = parent;
+        if matches!(
+            node.kind(),
+            "lambda_expression" | "anonymous_method_expression"
+        ) {
+            return Some(node);
+        }
+        if matches!(
+            node.kind(),
+            "method_declaration"
+                | "constructor_declaration"
+                | "local_function_statement"
+                | "operator_declaration"
+                | "conversion_operator_declaration"
+                | "indexer_declaration"
+                | "property_declaration"
+                | "event_declaration"
+                | "class_declaration"
+                | "struct_declaration"
+                | "record_declaration"
+                | "interface_declaration"
+        ) {
+            return None;
+        }
+    }
+    None
+}
+
+fn csharp_local_scope(mut node: Node<'_>) -> Option<Node<'_>> {
+    while let Some(parent) = node.parent() {
+        node = parent;
+        if matches!(
+            node.kind(),
+            "block"
+                | "switch_section"
+                | "switch_expression_arm"
+                | "for_statement"
+                | "using_statement"
+                | "lambda_expression"
+                | "anonymous_method_expression"
+        ) {
+            return Some(node);
+        }
+        if matches!(
+            node.kind(),
+            "method_declaration"
+                | "constructor_declaration"
+                | "local_function_statement"
+                | "operator_declaration"
+                | "conversion_operator_declaration"
+                | "indexer_declaration"
+                | "property_declaration"
+                | "event_declaration"
+                | "compilation_unit"
+        ) {
+            return None;
+        }
+    }
+    None
+}
+
+fn is_csharp_local_declarator(node: Node<'_>) -> bool {
+    node.parent()
+        .filter(|parent| parent.kind() == "variable_declaration")
+        .and_then(|parent| parent.parent())
+        .is_some_and(|statement| {
+            matches!(
+                statement.kind(),
+                "local_declaration_statement" | "using_statement" | "for_statement"
+            )
+        })
+}
+
+fn csharp_type_name(node: Node<'_>, source: &[u8]) -> Option<String> {
+    match node.kind() {
+        "nullable_type" | "scoped_type" | "ref_type" => {
+            csharp_type_name(node.child_by_field_name("type")?, source)
+        }
+        "identifier" => {
+            let text = node_text(node, source);
+            is_identifier_like(text).then(|| text.to_owned())
+        }
+        "generic_name" => csharp_simple_name(node, source),
+        "qualified_name" => {
+            let qualifier = csharp_type_name(node.child_by_field_name("qualifier")?, source)?;
+            let name = csharp_simple_name(node.child_by_field_name("name")?, source)?;
+            Some(format!("{qualifier}::{name}"))
+        }
+        "alias_qualified_name" => {
+            let alias = node_text(node.child_by_field_name("alias")?, source);
+            let name = csharp_simple_name(node.child_by_field_name("name")?, source)?;
+            if alias == "global" {
+                Some(format!("::{name}"))
+            } else if is_identifier_like(alias) {
+                Some(format!("{alias}::{name}"))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn csharp_creation_type(node: Node<'_>, source: &[u8]) -> Option<String> {
+    let mut expr = named_children(node)
+        .into_iter()
+        .find(|child| child.kind() != "identifier" && child.kind() != "bracketed_argument_list")?;
+    while expr.kind() == "parenthesized_expression" {
+        expr = expr.named_child(0)?;
+    }
+    if expr.kind() != "object_creation_expression" {
+        return None;
+    }
+    csharp_type_name(expr.child_by_field_name("type")?, source)
+}
+
+fn csharp_binding_of(node: Node<'_>, source: &[u8]) -> Option<(String, String)> {
+    match node.kind() {
+        "parameter" => {
+            let name = node
+                .child_by_field_name("name")
+                .filter(|child| child.kind() == "identifier")?;
+            let ty = node
+                .child_by_field_name("type")
+                .and_then(|ty| csharp_type_name(ty, source))
+                .unwrap_or_else(|| "?".to_owned());
+            Some((node_text(name, source).to_owned(), ty))
+        }
+        "implicit_parameter" => {
+            let text = node_text(node, source);
+            is_identifier_like(text).then(|| (text.to_owned(), "?".to_owned()))
+        }
+        "variable_declarator" if is_csharp_local_declarator(node) => {
+            let name = node
+                .child_by_field_name("name")
+                .filter(|child| child.kind() == "identifier")?;
+            let ty = node
+                .parent()
+                .and_then(|parent| parent.child_by_field_name("type"))
+                .and_then(|ty| {
+                    if ty.kind() == "implicit_type" {
+                        csharp_creation_type(node, source)
+                    } else {
+                        csharp_type_name(ty, source)
+                    }
+                })
+                .unwrap_or_else(|| "?".to_owned());
+            Some((node_text(name, source).to_owned(), ty))
+        }
+        "foreach_statement" => {
+            let name = node
+                .child_by_field_name("left")
+                .filter(|child| child.kind() == "identifier")?;
+            let ty = node
+                .child_by_field_name("type")
+                .filter(|ty| ty.kind() != "implicit_type")
+                .and_then(|ty| csharp_type_name(ty, source))
+                .unwrap_or_else(|| "?".to_owned());
+            Some((node_text(name, source).to_owned(), ty))
+        }
+        "catch_declaration" | "declaration_expression" | "declaration_pattern" => {
+            let name = node
+                .child_by_field_name("name")
+                .filter(|child| child.kind() == "identifier")?;
+            let ty = node
+                .child_by_field_name("type")
+                .filter(|ty| ty.kind() != "implicit_type")
+                .and_then(|ty| csharp_type_name(ty, source))
+                .unwrap_or_else(|| "?".to_owned());
+            Some((node_text(name, source).to_owned(), ty))
+        }
+        _ => None,
+    }
+}
+
+fn shadowing_names_in_csharp(node: Node<'_>, source: &[u8], names: &mut Vec<String>) {
+    if csharp_lambda_scope(node).is_some() {
+        return;
+    }
+    match node.kind() {
+        "parameter" | "catch_declaration" | "declaration_expression" | "declaration_pattern" => {
+            push_shadowing_name(node.child_by_field_name("name"), source, names);
+        }
+        "variable_declarator" if is_csharp_local_declarator(node) => {
+            push_shadowing_name(node.child_by_field_name("name"), source, names);
+        }
+        "foreach_statement" => {
+            push_shadowing_name(node.child_by_field_name("left"), source, names);
         }
         _ => {}
     }

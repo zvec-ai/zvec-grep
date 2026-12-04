@@ -1835,6 +1835,7 @@ async fn csharp_resolves_same_class_generic_and_null_conditional_calls() {
                     {"symbol": {"name": "App::Worker::Tick"}, "line": 6},
                     {"symbol": {"name": "App::Worker::Tick"}, "line": 7},
                     {"symbol": {"name": "App::Worker::Parse"}, "line": 8},
+                    {"symbol": {"name": "App::Other::Flush"}, "line": 9},
                     {"symbol": {"name": "App::Worker::Run::Local"}, "line": 14}
                 ]}]),
                 ..Query::default()
@@ -1933,6 +1934,173 @@ async fn csharp_nested_types_and_local_functions_follow_enclosing_scope_preceden
                 expected: json!([{"name": "App::Outer::Inner::Run::Shadowed::InnerLocal", "edges": [
                     {"symbol": {"name": "App::Outer::Inner::Run::Shadowed::Shared"}, "line": 13},
                     {"symbol": {"name": "App::Outer::Inner::Shared"}, "line": 14}
+                ]}]),
+                ..Query::default()
+            },
+        ],
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn csharp_partial_types_resolve_across_files_without_merging_non_partial_types() {
+    check_case(Case {
+        name: "csharp_partial_types_resolve_across_files_without_merging_non_partial_types",
+        files: vec![
+            SourceFile {
+                path: "Form.cs",
+                source: concat!(
+                    "namespace WinApp;\n",
+                    "public partial class MainForm {\n",
+                    "    public MainForm() {\n",
+                    "        InitializeComponent();\n",
+                    "        this.InitializeComponent();\n",
+                    "        OnlyInNonPartial();\n",
+                    "    }\n",
+                    "}\n",
+                ),
+            },
+            SourceFile {
+                path: "Form.Designer.cs",
+                source: concat!(
+                    "namespace WinApp;\n",
+                    "partial class MainForm {\n",
+                    "    private void InitializeComponent() {}\n",
+                    "}\n",
+                ),
+            },
+            SourceFile {
+                path: "Other/MainForm.cs",
+                source: concat!(
+                    "namespace WinApp;\n",
+                    "class MainForm {\n",
+                    "    public void Run() {\n",
+                    "        InitializeComponent();\n",
+                    "    }\n",
+                    "    public void OnlyInNonPartial() {}\n",
+                    "}\n",
+                ),
+            },
+        ],
+        queries: vec![
+            Query {
+                operation: "callees",
+                symbol: "WinApp::MainForm::MainForm",
+                expected: json!([{"name": "WinApp::MainForm::MainForm", "edges": [
+                    {"symbol": {"name": "WinApp::MainForm::InitializeComponent"}, "line": 4},
+                    {"symbol": {"name": "WinApp::MainForm::InitializeComponent"}, "line": 5}
+                ]}]),
+                ..Query::default()
+            },
+            Query {
+                operation: "callers",
+                symbol: "WinApp::MainForm::InitializeComponent",
+                expected: json!([{"name": "WinApp::MainForm::InitializeComponent", "edges": [
+                    {"symbol": {"name": "WinApp::MainForm::MainForm"}, "line": 4},
+                    {"symbol": {"name": "WinApp::MainForm::MainForm"}, "line": 5}
+                ]}]),
+                ..Query::default()
+            },
+            Query {
+                operation: "callees",
+                symbol: "WinApp::MainForm::Run",
+                expected: json!([{"name": "WinApp::MainForm::Run", "edges": []}]),
+                ..Query::default()
+            },
+        ],
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn csharp_delegate_parameters_and_locals_shadow_same_named_methods() {
+    check_case(Case {
+        name: "csharp_delegate_parameters_and_locals_shadow_same_named_methods",
+        files: vec![
+            SourceFile {
+                path: "Shadow.cs",
+                source: concat!(
+                    "namespace App;\n",
+                    "delegate void Handler();\n",
+                    "class Other {\n",
+                    "    public void Flush() {}\n",
+                    "}\n",
+                    "class Worker {\n",
+                    "    void Tick() {}\n",
+                    "    System.Action GetAction() => Tick;\n",
+                    "    public void WithDelegateParam(System.Action Tick) {\n",
+                    "        Tick();\n",
+                    "        this.Tick();\n",
+                    "    }\n",
+                    "    public void WithSameFileDelegate(Handler Tick) {\n",
+                    "        Tick();\n",
+                    "    }\n",
+                    "    public void WithScopedLocal(bool flag) {\n",
+                    "        if (flag) {\n",
+                    "            var Tick = GetAction();\n",
+                    "            Tick();\n",
+                    "        }\n",
+                    "        Tick();\n",
+                    "    }\n",
+                    "    public void WithLocalCapture(System.Action Tick, Other? other) {\n",
+                    "        void Local() {\n",
+                    "            Tick();\n",
+                    "            this.Tick();\n",
+                    "            other?.Flush();\n",
+                    "        }\n",
+                    "        Local();\n",
+                    "    }\n",
+                    "    public void WithTypedLocal() {\n",
+                    "        var other = new Other();\n",
+                    "        other.Flush();\n",
+                    "    }\n",
+                    "}\n",
+                ),
+            },
+            SourceFile {
+                path: "Legacy.cs",
+                source: "namespace Legacy;\nclass Other {\n    public void Flush() {}\n}\n",
+            },
+        ],
+        queries: vec![
+            Query {
+                operation: "callees",
+                symbol: "App::Worker::WithDelegateParam",
+                expected: json!([{"name": "App::Worker::WithDelegateParam", "edges": [
+                    {"symbol": {"name": "App::Worker::Tick"}, "line": 11}
+                ]}]),
+                ..Query::default()
+            },
+            Query {
+                operation: "callees",
+                symbol: "App::Worker::WithSameFileDelegate",
+                expected: json!([{"name": "App::Worker::WithSameFileDelegate", "edges": []}]),
+                ..Query::default()
+            },
+            Query {
+                operation: "callees",
+                symbol: "App::Worker::WithScopedLocal",
+                expected: json!([{"name": "App::Worker::WithScopedLocal", "edges": [
+                    {"symbol": {"name": "App::Worker::GetAction"}, "line": 18},
+                    {"symbol": {"name": "App::Worker::Tick"}, "line": 21}
+                ]}]),
+                ..Query::default()
+            },
+            Query {
+                operation: "callees",
+                symbol: "App::Worker::WithLocalCapture::Local",
+                expected: json!([{"name": "App::Worker::WithLocalCapture::Local", "edges": [
+                    {"symbol": {"name": "App::Worker::Tick"}, "line": 26},
+                    {"symbol": {"name": "App::Other::Flush"}, "line": 27}
+                ]}]),
+                ..Query::default()
+            },
+            Query {
+                operation: "callees",
+                symbol: "App::Worker::WithTypedLocal",
+                expected: json!([{"name": "App::Worker::WithTypedLocal", "edges": [
+                    {"symbol": {"name": "App::Other"}, "line": 32},
+                    {"symbol": {"name": "App::Other::Flush"}, "line": 33}
                 ]}]),
                 ..Query::default()
             },

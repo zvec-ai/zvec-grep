@@ -115,7 +115,7 @@ fn alias_table(name_edges: &[NameEdge]) -> HashMap<(usize, String), Vec<NameEdge
 fn alias_at<'a>(
     aliases: &'a HashMap<(usize, String), Vec<NameEdge>>,
     edge: &NameEdge,
-) -> Option<&'a str> {
+) -> Option<&'a NameEdge> {
     let position = (edge.line, edge.column);
     let local = aliases
         .get(&(edge.owner_index, edge.ref_name.clone()))
@@ -125,13 +125,11 @@ fn alias_at<'a>(
                     && binding.scope_end.is_none_or(|end| position < end)
             })
         });
-    local
-        .or_else(|| {
-            aliases
-                .get(&(super::FILE_SCOPE_INDEX, edge.ref_name.clone()))
-                .and_then(|bindings| bindings.last())
-        })
-        .and_then(|binding| binding.bound_type.as_deref())
+    local.or_else(|| {
+        aliases
+            .get(&(super::FILE_SCOPE_INDEX, edge.ref_name.clone()))
+            .and_then(|bindings| bindings.last())
+    })
 }
 
 /// Whether a binding states a value this file can place. `?` marks a
@@ -539,7 +537,12 @@ fn in_file_target(edge: &NameEdge, shadowed: bool, tables: InFileTables<'_>) -> 
         // reference stays pending for the cross-file resolver, which also
         // weighs imports.
         GraphEdgeKind::Calls => {
-            if let Some(bound) = alias_at(aliases, edge) {
+            if let Some(binding) = alias_at(aliases, edge)
+                && let Some(bound) = binding.bound_type.as_deref()
+            {
+                if binding.is_type_binding {
+                    return InFileTarget::Pending;
+                }
                 // A Python body that rebinds a name states it holds no type
                 // the index can place (`client = clients[0]`), but a copy of
                 // another name is evidence of its own: `alias = target` still
