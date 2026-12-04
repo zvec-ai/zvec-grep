@@ -50,6 +50,8 @@ pub(crate) struct PendingNameRef {
     pub receiver_name: Option<String>,
     /// Original reference text as written in the source, for ref metadata.
     pub raw_text: Option<String>,
+    /// Type evidence for a simple C# member receiver.
+    pub csharp_receiver: Option<crate::domain::CSharpReceiver>,
     /// Declared type of the bound name for `Declares` edges.
     pub bound_type: Option<String>,
     /// Last line the bound name stays in effect, for a loop-scoped binding.
@@ -252,6 +254,7 @@ pub(crate) fn partition_walk(
                 ref_name: edge.ref_name,
                 receiver_name: edge.receiver_name,
                 raw_text: edge.raw_text,
+                csharp_receiver: None,
                 bound_type: edge.bound_type,
                 bound_until: edge.bound_until,
                 scope_end: edge.scope_end,

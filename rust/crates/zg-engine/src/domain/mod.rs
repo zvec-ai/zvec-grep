@@ -44,6 +44,7 @@ pub use metadata::SymbolType;
 pub use metadata::Visibility;
 
 // Shared graph contracts for extraction and persistence.
+pub(crate) use graph::CSharpReceiver;
 pub use graph::Direction;
 pub(crate) use graph::EdgeProvenance;
 pub(crate) use graph::FileEdge;

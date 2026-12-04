@@ -137,6 +137,9 @@ fn file_pending_refs(
                 reference.arity,
                 reference.receiver_name.as_deref(),
             );
+            if let Some(candidate) = &reference.csharp_receiver {
+                metadata.insert("csharpReceiver".to_owned(), serde_json::json!(candidate));
+            }
             if let Some(bound_type) = &reference.bound_type {
                 metadata.insert("type".to_owned(), serde_json::json!(bound_type));
             }
@@ -385,6 +388,7 @@ mod tests {
             ref_name: "Remote".into(),
             receiver_name: None,
             raw_text: Some("Remote".into()),
+            csharp_receiver: None,
             bound_type: None,
             bound_until: None,
             scope_end: None,

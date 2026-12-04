@@ -1787,3 +1787,126 @@ async fn single_import_binds_the_name_in_the_module() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn csharp_static_calls_cross_files_in_the_callers_namespace() {
+    check_case(Case {
+        name: "C# static calls and pointer casts",
+        files: vec![
+            SourceFile { path: "Address.cs", source: r"namespace Api.Net;
+internal abstract class Address {
+    public static unsafe int Copy(int* value) => *value switch {
+        4 => Read(*(int*)value), 6 => Read(*(short*)value), _ => 0
+    };
+    private static int Read(int value) => value;
+}" },
+            SourceFile { path: "Request.cs", source: r"namespace Api { namespace Net {
+unsafe class Request {
+    int Endpoint(int* value) => Address.Copy(value);
+    int Shadow(Other Address, int* value) => Address.Copy(value);
+}
+class Other { public unsafe int Copy(int* value) => 0; }
+} }" },
+            SourceFile { path: "Elsewhere.cs", source: "namespace Elsewhere; class Address { public static unsafe int Copy(int* value) => 0; }" },
+        ],
+        queries: vec![
+            Query { operation: "callers", symbol: "Address.Copy", file: Some("Address.cs"), expected: json!([
+                {"name":"Api.Net::Address::Copy","edges":[{"line":3,"filePath":"Request.cs","symbol":{"name":"Api::Net::Request::Endpoint"}}]}
+            ]) },
+            Query { operation: "callees", symbol: "Request.Endpoint", expected: json!([
+                {"edges":[{"line":3,"symbol":{"name":"Api.Net::Address::Copy","filePath":"Address.cs"}}]}
+            ]), ..Query::default() },
+            Query { operation: "callers", symbol: "Address.Copy", expected: json!([
+                {"name":"Api.Net::Address::Copy","edges":[{"line":3}]},
+                {"name":"Elsewhere::Address::Copy","edges":[]}
+            ]), ..Query::default() },
+            Query { operation: "callers", symbol: "Wrong.Address.Copy", expected: json!([]), ..Query::default() },
+            Query { operation: "callers", symbol: "Copy", file: Some("Elsewhere.cs"), expected: json!([
+                {"edges":[]}
+            ]) },
+        ],
+    }).await;
+}
+
+#[tokio::test]
+async fn csharp_static_lookup_defers_shadowed_names_and_ambiguous_methods() {
+    check_case(Case {
+        name: "C# unresolved receiver evidence",
+        files: vec![
+            SourceFile { path: "Service.cs", source: r"namespace Api;
+class Service {
+    public static void Run() {}
+    public static void Send(int x) {}
+    public static void Send(long x) {}
+    public void InstanceOnly() {}
+}
+class Other { public void Run() {} }" },
+            SourceFile { path: "Call.cs", source: r"namespace Api;
+class Caller {
+    void Local() { var Service = new Other(); Service.Run(); }
+    void Overload() { Service.Send(0); }
+    void Closure() { System.Action<Other> call = Service => Service.Run(); }
+}
+class Holder { Other Service; void Field() { Service.Run(); } }" },
+            SourceFile { path: "Alias.cs", source: "using Service = External.Service; namespace Api; class Aliased { void Invoke() { Service.Run(); } }" },
+            SourceFile { path: "Unrelated.cs", source: "namespace Unrelated; class Unrelated { void Invoke() { Service.Run(); } }" },
+        ],
+        queries: vec![
+            Query { operation: "callers", symbol: "Api::Service::Run", expected: json!([{"edges":[]}]), ..Query::default() },
+            Query { operation: "callers", symbol: "Api.Other.Run", expected: json!([{"edges":[{"symbol":{"name":"Api::Holder::Field"}}]}]), ..Query::default() },
+            Query { operation: "callees", symbol: "Overload", expected: json!([{"edges":[]}]), ..Query::default() },
+        ],
+    }).await;
+}
+
+#[tokio::test]
+async fn csharp_instance_calls_follow_the_declared_type() {
+    check_case(Case {
+        name: "C# declared receiver type",
+        files: vec![
+            SourceFile {
+                path: "Endpoint.cs",
+                source: r"namespace Company.Net;
+abstract class Endpoint { public abstract int GetPort(); }
+class V4 : Endpoint { public override int GetPort() => 4; }",
+            },
+            SourceFile {
+                path: "Reader.cs",
+                source: r"namespace Company.Server;
+class Reader {
+    Net.Endpoint? Remote { get; set; }
+    public int Port => Remote.GetPort();
+    int Local(Net.Endpoint source) { Net.Endpoint other = source; return other.GetPort(); }
+    int Parameter(Net.Endpoint source) => source.GetPort();
+    int Inferred() { var endpoint = Make(); return endpoint.GetPort(); }
+    Net.Endpoint Make() => throw new System.NotSupportedException();
+}",
+            },
+            SourceFile {
+                path: "native.cpp",
+                source: "struct Endpoint { int GetPort() { return 7; } };",
+            },
+        ],
+        queries: vec![
+            Query {
+                operation: "callers",
+                symbol: "Endpoint.GetPort",
+                file: Some("*.cs"),
+                expected: json!([
+                    {"name":"Company.Net::Endpoint::GetPort","edges":[
+                        {"symbol":{"name":"Company.Server::Reader::Port"},"line":4},
+                        {"symbol":{"name":"Company.Server::Reader::Local"},"line":5},
+                        {"symbol":{"name":"Company.Server::Reader::Parameter"},"line":6}
+                    ]}
+                ]),
+            },
+            Query {
+                operation: "callers",
+                symbol: "V4.GetPort",
+                expected: json!([{"edges":[]}]),
+                ..Query::default()
+            },
+        ],
+    })
+    .await;
+}

@@ -151,7 +151,9 @@ impl Fixture {
         let store = self.open_store();
         let symbol = store
             .read_snapshot(|view| {
-                crate::pipelines::relationships::pipeline::find_symbols(view, name, scope, None)
+                crate::pipelines::relationships::pipeline::find_symbols(
+                    view, name, scope, None, false,
+                )
             })
             .expect("fixture symbol")
             .remove(0)

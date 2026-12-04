@@ -557,6 +557,18 @@ fn classify_names(
             rule: Rule::ObjectMember,
         });
     }
+    if stored.language == "csharp"
+        && stored.reference.ref_kind == GraphEdgeKind::Calls
+        && stored.reference.receiver_name.is_some()
+    {
+        return Ok(resolve_csharp_member_call(snapshot, stored, &hits).map_or(
+            Outcome::Deferred,
+            |resolution| Outcome::Resolved {
+                resolution,
+                rule: Rule::QualifiedName,
+            },
+        ));
+    }
     if let Some(resolution) = resolve_qualified_name(snapshot, stored, &hits) {
         return Ok(Outcome::Resolved {
             resolution,
@@ -2328,6 +2340,7 @@ fn alias_target_at(snapshot: &ResolutionSnapshot, language: &str, base: &str) ->
 fn is_self_receiver(language: &str, receiver: &str) -> bool {
     match language {
         "python" => matches!(receiver, "self" | "cls"),
+        "csharp" => receiver == "this",
         _ => matches!(receiver, "self" | "this"),
     }
 }
@@ -4319,6 +4332,61 @@ fn class_declaration_file(
         return declaring.into_iter().next();
     }
     None
+}
+
+/// A type name in C# is relative to the enclosing namespace. Stop at the
+/// first indexed type, even if it lacks the requested member: an outer type
+/// of the same name cannot contribute an overload. A virtual call reaches
+/// its declared method; its runtime override is unknown here.
+fn resolve_csharp_member_call(
+    snapshot: &ResolutionSnapshot,
+    stored: &StoredPendingRef,
+    hits: &[&NameIndexEntry],
+) -> Option<Resolution> {
+    let receiver = stored.reference.metadata.get("csharpReceiver")?;
+    let name = receiver.get("type_name")?.as_str()?;
+    let mut namespace = receiver.get("namespace")?.as_str()?;
+    let instance = receiver.get("instance")?.as_bool()?;
+    let types = snapshot.lookup_candidates(name.rsplit('.').next()?)?;
+    let owner = loop {
+        let qualified = if namespace.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{namespace}.{name}")
+        };
+        if types.iter().any(|ty| {
+            ty.declares_type
+                && ty.qualified_name.replace("::", ".") == qualified
+                && snapshot
+                    .file_path(ty.file_id)
+                    .is_some_and(|p| formats_for_path(Path::new(p)).contains(&FileFormat::CSharp))
+        }) {
+            break qualified;
+        }
+        if namespace.is_empty() {
+            return None;
+        }
+        namespace = namespace.rsplit_once('.').map_or("", |(parent, _)| parent);
+    };
+    let mut members = hits.iter().filter(|hit| {
+        hit.qualified_name
+            .rsplit_once("::")
+            .is_some_and(|(ty, _)| ty.replace("::", ".") == owner)
+    });
+    let hit = members.next()?;
+    // Competing overloads require argument types, conversions and defaults.
+    if members.next().is_some()
+        || hit.symbol_type != Some(SymbolType::Function)
+        || hit.is_csharp_static_method == instance
+        || hit.arity? as usize != stored.reference.arity?
+    {
+        return None;
+    }
+    Some(Resolution {
+        ref_id: stored.id,
+        target_id: hit.entity_id.clone(),
+        provenance: EdgeProvenance::QualifiedNameMatch,
+    })
 }
 
 /// Binds a qualified call (`Class::method()`) to the entity whose

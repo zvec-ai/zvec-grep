@@ -230,6 +230,15 @@ impl SymbolIndex {
                         .signature
                         .as_deref()
                         .is_some_and(|signature| java_constructor_signature(signature, &name)),
+                is_csharp_static_method: metadata.language == Some(crate::domain::Language::CSharp)
+                    && metadata.symbol_type == Some(crate::domain::SymbolType::Function)
+                    && metadata
+                        .signature
+                        .as_deref()
+                        .and_then(|s| s.split_once('('))
+                        .is_some_and(|(head, _)| {
+                            head.split_whitespace().any(|word| word == "static")
+                        }),
                 parameters: parameter_evidence(metadata.signature.as_deref()),
                 package: metadata.package.clone(),
                 has_internal_linkage: metadata.has_internal_linkage,

@@ -7,6 +7,14 @@ use serde::{Deserialize, Serialize};
 use super::metadata::SymbolType;
 use super::source::TextRange;
 
+/// How a simple C# member receiver was spelled in its lexical namespace.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub(crate) struct CSharpReceiver {
+    pub namespace: String,
+    pub type_name: String,
+    pub instance: bool,
+}
+
 /// Direction of a one-hop query relative to its endpoint.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]

@@ -59,13 +59,18 @@ Scanning respects ignore rules, excludes hidden files, does not follow symlinks,
 ### C# extraction
 
 C# files (`.cs` and `.csx`) use the upstream MIT-licensed
-[`tree-sitter-c-sharp` 0.23.5](https://docs.rs/tree-sitter-c-sharp/0.23.5/)
+[`tree-sitter-c-sharp` 0.24.0](https://docs.rs/tree-sitter-c-sharp/0.24.0/)
 grammar through its Rust binding, alongside the existing Tree-sitter 0.27 runtime.
 The shared engine extracts namespaces, classes, structs, records, interfaces,
 enums, delegates, methods, constructors, operators, properties, fields and events,
 with signatures, documentation and scopes. File-scoped namespaces, local functions,
 and top-level script content are preserved. Stored entities support structural
 outlines and ordinary call collection in both Direct and Server modes.
+For `Type.Method` queries, graph lookup accepts the short declaring type or
+its full namespace. Calls through a simple type name or an explicitly typed
+parameter, local, field or property can resolve across files. Virtual calls
+point to the method on the declared type. Overloads or inferred receivers
+that need more type information stay pending.
 This is syntax-based extraction: C# namespace imports, inheritance resolution and
 Roslyn-style type inference are not implemented. Existing files need reindexing
 to gain structured C# metadata. The legacy TypeScript implementation is unchanged.

@@ -1,4 +1,5 @@
 mod adapter;
+mod csharp_calls;
 mod outline;
 
 pub(crate) use outline::code_outline;
@@ -252,9 +253,13 @@ fn assemble_output(
     // The symbol table is complete now, so partitioning resolves forward
     // references as readily as backward ones. A walk that recorded nothing
     // produces no graph at all, so assembly skips it.
-    let partitioned = graph_context
-        .is_collecting()
-        .then(|| partition_walk(graph_context, entity_heads));
+    let partitioned = graph_context.is_collecting().then(|| {
+        let mut graph = partition_walk(graph_context, entity_heads);
+        if code_format == FileFormat::CSharp {
+            csharp_calls::collect_receivers(&mut graph, tree.root_node(), source.text.as_bytes());
+        }
+        graph
+    });
     ExtractionOutput {
         fragments: output,
         graph: partitioned,
