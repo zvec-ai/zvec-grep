@@ -1,11 +1,12 @@
 use crate::{
     EngineError,
     domain::{Content, EntityMetadata, FileFormat, MarkdownMetadata, Range},
+    utils::{byte_offset_at_utf16_ceil, take_utf16, utf16_len},
 };
 
 use super::{
     ChunkOptions, ExtractedEntity, TextSource, chunk_options_for_metadata,
-    chunking::text_fragments,
+    chunking::{text_cut, text_fragments},
     sectioning::{Heading, Section, split_sections},
     source_map::{SourceMap, TextSourceMap},
     text::extract_plain_text_entities,
@@ -14,6 +15,9 @@ use super::{
 
 const DEFAULT_MARKDOWN_CHUNK_CHARS: usize = 3_600;
 const DEFAULT_MARKDOWN_CHUNK_OVERLAP_CHARS: usize = 540;
+// Keep several retrieval windows of context, with stable entity boundaries
+// even when a different embedding model changes the fragment budget.
+const MAX_SECTION_ENTITY_CHARS: usize = 4 * DEFAULT_MARKDOWN_CHUNK_CHARS;
 
 pub(super) fn extract(
     source: &TextSource,
@@ -27,49 +31,73 @@ pub(super) fn extract(
     let lines = source.text.split('\n').collect::<Vec<_>>();
     let source_map = TextSourceMap::new(&source.text);
     let headings = scan_headings(&lines, source_map.line_starts());
-    if headings.is_empty() {
+    let sections = split_sections(&source.text, &headings)?;
+    if sections.is_empty() {
         return Ok(extract_plain_text_entities(
             source,
             max_chars,
             overlap_chars,
         ));
     }
-    let entities = split_sections(&source.text, &headings)?
-        .into_iter()
-        .enumerate()
-        .map(|(index, section)| {
-            let metadata = markdown_metadata(&section);
-            let (content_max, content_overlap) =
-                chunk_options_for_metadata(max_chars, overlap_chars, Some(&metadata));
-            let range = source_map
-                .map_range(section.range)
-                .expect("section coordinates refer to source text");
-            let content = crate::utils::slice_text(
-                &source.text,
-                range.start_byte_offset(),
-                range.end_byte_offset(),
-            )
-            .expect("section range refers to source")
-            .to_owned();
-            ExtractedEntity {
-                index,
-                source_range: Range::Text(range),
-                source_map: None,
-                fragments: text_fragments(&content, content_max, content_overlap),
-                content: Content::Text(content),
-                metadata: Some(metadata),
+    let mut entities = Vec::new();
+    for section in sections {
+        let metadata = markdown_metadata(&section);
+        let (content_max, content_overlap) =
+            chunk_options_for_metadata(max_chars, overlap_chars, Some(&metadata));
+        let mut remaining = section.range;
+        while !remaining.is_empty() {
+            let end = remaining.start + section_entity_cut(&source.text[remaining.clone()]);
+            let part = remaining.start..end;
+            remaining.start = end;
+            let content = &source.text[part.clone()];
+            let fragments = text_fragments(content, content_max, content_overlap);
+            if fragments.is_empty() {
+                continue;
             }
-        })
-        .collect::<Vec<_>>();
-    if entities.is_empty() {
-        Ok(extract_plain_text_entities(
-            source,
-            max_chars,
-            overlap_chars,
-        ))
-    } else {
-        Ok(entities)
+            entities.push(ExtractedEntity {
+                index: entities.len(),
+                source_range: Range::Text(source_map.map_range(part)?),
+                source_map: None,
+                fragments,
+                content: Content::Text(content.to_owned()),
+                metadata: Some(metadata.clone()),
+            });
+        }
     }
+    Ok(entities)
+}
+
+fn section_entity_cut(text: &str) -> usize {
+    let cut = text_cut(text, MAX_SECTION_ENTITY_CHARS);
+    if cut == text.len() {
+        return cut;
+    }
+    let window = |text| take_utf16(text, MAX_SECTION_ENTITY_CHARS);
+    let (part, rest) = text.split_at(cut);
+    if !part.trim().is_empty() && !window(rest).trim().is_empty() {
+        return cut;
+    }
+
+    // An entity needs searchable text. Move the boundary through a long
+    // separator so both neighbours can retain their share of the whitespace.
+    let full = window(text);
+    if let Some((last, _)) = full.trim_end().char_indices().next_back() {
+        if window(&text[full.len()..]).trim().is_empty() && !full[..last].trim().is_empty() {
+            return last;
+        }
+        return full.len();
+    }
+    // Even the hard window is blank. Skip only the padding that cannot fit
+    // in an entity with the next nonblank character.
+    let rest = text.trim_start();
+    let Some(next) = rest.chars().next() else {
+        return text.len();
+    };
+    let padding = &text[..text.len() - rest.len()];
+    byte_offset_at_utf16_ceil(
+        padding,
+        utf16_len(padding) - (MAX_SECTION_ENTITY_CHARS - next.len_utf16()),
+    )
 }
 
 fn resolve_options(options: ChunkOptions) -> Result<(usize, usize), EngineError> {
@@ -197,7 +225,7 @@ mod tests {
     use super::super::{test_content, test_metadata};
 
     use super::super::{ChunkOptions, test_source};
-    use super::extract;
+    use super::{MAX_SECTION_ENTITY_CHARS, extract};
 
     fn extraction_snapshot(
         entities: &[crate::extraction::ExtractedEntity],
@@ -419,6 +447,143 @@ mod tests {
                 }),
                 "every non-whitespace source byte belongs to a fragment"
             );
+        }
+    }
+
+    #[test]
+    fn long_prose_sections_keep_their_hierarchy_and_partition_the_source() {
+        let paragraph = "Regional employment grew. 各地就业增加。😀 ".repeat(32);
+        let body = format!(
+            "## Labour market\r\n{}",
+            format!("{paragraph}\r\n\r\n").repeat(40)
+        );
+        let prefix = "# Report\r\nIntroduction\r\n";
+        let source = test_source(
+            FileFormat::Markdown,
+            "report.md",
+            &format!("{prefix}{body}\n## Notes\nEnd"),
+        );
+        let mut partitions = Vec::new();
+        for options in [
+            ChunkOptions::default(),
+            ChunkOptions {
+                max_chunk_chars: Some(256),
+                chunk_overlap_chars: Some(32),
+            },
+        ] {
+            let entities = extract(&source, options).expect("extract");
+            let parts = &entities[1..entities.len() - 1];
+            assert!(
+                parts.len() > 1,
+                "ordinary prose must split within the heading"
+            );
+            let mut start = prefix.len();
+            let mut ends = Vec::new();
+            for entity in parts {
+                assert!(matches!(&entity.metadata, Some(EntityMetadata::Markdown(m))
+                    if m.heading.as_deref() == Some("Labour market") && m.level == Some(2)
+                    && m.scope.as_deref() == Some("Report")));
+                let Content::Text(text) = &entity.content else {
+                    panic!("text entity")
+                };
+                let Range::Text(range) = entity.source_range else {
+                    panic!("text range")
+                };
+                assert!(text.encode_utf16().count() <= MAX_SECTION_ENTITY_CHARS);
+                assert_eq!(range.start_byte_offset(), start);
+                start += text.len();
+                ends.push(start);
+                assert_eq!(range.end_byte_offset(), start);
+                assert!(text.ends_with("\r\n\r\n"));
+            }
+            assert_eq!(start, prefix.len() + body.len());
+            assert_source_backed(&source, &entities);
+            partitions.push(ends);
+        }
+        assert_eq!(partitions[0], partitions[1]);
+    }
+
+    #[test]
+    fn hard_cuts_keep_unicode_and_trailing_newlines_in_long_preambles() {
+        let prefix = "中".repeat(MAX_SECTION_ENTITY_CHARS - 1);
+        for (suffix, expected_parts) in [("文", 1), ("😀", 2), ("文\r\n", 2)] {
+            let preamble = format!("{prefix}{suffix}");
+            let source = test_source(
+                FileFormat::Markdown,
+                "report.md",
+                &format!("{preamble}\n# Notes"),
+            );
+            let entities = extract(&source, ChunkOptions::default()).expect("extract");
+            assert_eq!(entities.len(), expected_parts + 1);
+            let mut start = 0;
+            for entity in &entities[..expected_parts] {
+                let Content::Text(text) = &entity.content else {
+                    panic!("text entity")
+                };
+                let Range::Text(range) = entity.source_range else {
+                    panic!("text range")
+                };
+                assert!(matches!(&entity.metadata, Some(EntityMetadata::Markdown(m))
+                    if m.heading.is_none() && m.level.is_none() && m.scope.is_none()));
+                assert!(text.encode_utf16().count() <= MAX_SECTION_ENTITY_CHARS);
+                assert_eq!(range.start_byte_offset(), start);
+                assert_eq!(range.start_byte_column(), start);
+                start += text.len();
+                assert_eq!(range.end_byte_offset(), start);
+            }
+            assert_eq!(start, preamble.len());
+            assert_source_backed(&source, &entities);
+        }
+    }
+
+    #[test]
+    fn long_headingless_prose_uses_the_plain_text_entity_boundaries() {
+        let text = "Employment increased across the region. 就业增长。😀 ".repeat(1_024);
+        let source = test_source(FileFormat::Markdown, "report.md", &text);
+        let options = ChunkOptions::default();
+        let entities = extract(&source, options).expect("extract");
+        assert!(entities.len() > 1);
+        assert_eq!(
+            entities,
+            super::super::text::extract(&source, options).expect("plain text")
+        );
+        assert!(entities.iter().all(|entity| entity.metadata.is_none()));
+        assert_source_backed(&source, &entities);
+    }
+
+    #[test]
+    fn retains_padding_that_fits_alongside_searchable_content() {
+        let limit = MAX_SECTION_ENTITY_CHARS;
+        let prefix = format!("# Report\n{}\n", "a".repeat(limit * 3 / 4));
+        for (spaces, tail) in [
+            (limit * 3 / 4, "b".repeat(limit / 2)),
+            (limit, "End".to_owned()),
+            (limit * 3 / 2, "End".to_owned()),
+            (limit * 3, "😀".to_owned()),
+        ] {
+            let text = format!("{prefix}{}{tail}", " ".repeat(spaces));
+            let source = test_source(FileFormat::Markdown, "report.md", &text);
+            let entities = extract(&source, ChunkOptions::default()).expect("extract");
+            let mut covered = String::new();
+            for entity in &entities {
+                let Content::Text(text) = &entity.content else {
+                    panic!("text entity")
+                };
+                assert!(!text.trim().is_empty());
+                assert!(text.encode_utf16().count() <= limit);
+                covered.push_str(text);
+            }
+            if spaces == 3 * limit {
+                // Only the two entities containing the adjacent 'a' and emoji
+                // can carry the gap (including the LF at the end of prefix).
+                assert_eq!(
+                    covered,
+                    format!("{prefix}{}{tail}", " ".repeat(2 * limit - 4))
+                );
+            } else {
+                assert_eq!(covered, text);
+            }
+            assert_source_backed(&source, &entities);
         }
     }
 

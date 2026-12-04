@@ -228,6 +228,70 @@ fn pdf_markdown_fragments_retain_exact_utf8_source_mapping() {
 }
 
 #[test]
+fn long_pdf_section_slices_entity_and_fragment_locations_across_pages() {
+    let body = format!(
+        "\n\n{}",
+        "Employment grew in this region. 工资增长。 ".repeat(2_048)
+    );
+    let mut source = source(&[
+        (110, "# Employment\n\nThe survey covers three regions."),
+        (116, &body),
+        (117, "\n\nThis concludes the survey."),
+    ]);
+    // Assembly inserts two unmapped newlines between rendered pages.
+    for part in &mut source.source_map.parts[1..] {
+        part.range.start += "\n\n".len();
+    }
+    let entities = extract(&source, ChunkOptions::default()).expect("extract");
+    assert!(
+        entities.iter().any(|entity| {
+            matches!(&entity.source_range, Range::Pdf(range) if range.page_numbers() == [116])
+        }),
+        "expected a continuation within page 116"
+    );
+
+    let mut start = 0;
+    for entity in entities {
+        let Content::Text(text) = &entity.content else {
+            panic!("expected PDF text");
+        };
+        let end = start + text.len();
+        let map = entity.source_map.as_ref().expect("entity provenance");
+        assert_eq!(&source.text.text[start..end], text);
+        assert_eq!(
+            **map,
+            source
+                .source_map
+                .slice(start..end, text)
+                .expect("source blocks")
+        );
+        let location = source
+            .source_map
+            .locate(start..end)
+            .expect("source location");
+        assert_eq!(entity.source_range, Range::Pdf(location.into()));
+
+        for fragment in &entity.fragments {
+            let local = match &fragment.range {
+                Range::Full => 0..text.len(),
+                Range::Byte(range) => {
+                    usize::try_from(range.start_offset()).expect("start")
+                        ..usize::try_from(range.end_offset()).expect("end")
+                }
+                _ => panic!("expected entity-local PDF fragment"),
+            };
+            let absolute = start + local.start..start + local.end;
+            assert_eq!(
+                map.locate(local).expect("fragment location"),
+                source.source_map.locate(absolute).expect("source location")
+            );
+        }
+        start = end;
+    }
+    assert_eq!(start, source.text.text.len());
+}
+
+#[test]
 fn pdf_markdown_rejects_missing_or_invalid_provenance() {
     let original = source(&[(1, "# Intro\n中文")]);
     for invalid in 0..9 {

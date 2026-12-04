@@ -1,12 +1,12 @@
 use crate::{
     EngineError,
     domain::{Content, Range},
-    utils::{byte_offset_at_utf16_ceil, byte_offset_at_utf16_floor, line_byte_offsets, utf16_len},
+    utils::{line_byte_offsets, utf16_len},
 };
 
 use super::{
     ChunkOptions, ExtractedEntity, ExtractedEntityFragment, TextRange, TextSource,
-    chunking::find_line_cut, validate_formats,
+    chunking::text_cut, validate_formats,
 };
 
 const DEFAULT_TEXT_CHUNK_CHARS: usize = 3_600;
@@ -138,11 +138,7 @@ fn split_long_line(
     let mut byte_offset = 0;
     while byte_offset < line.len() {
         let rest = &line[byte_offset..];
-        let slice_chars = find_line_cut(rest, max_chars);
-        let mut slice_bytes = byte_offset_at_utf16_floor(rest, slice_chars);
-        if slice_bytes == 0 {
-            slice_bytes = byte_offset_at_utf16_ceil(rest, slice_chars);
-        }
+        let slice_bytes = text_cut(rest, max_chars);
         let slice = &rest[..slice_bytes];
         if !slice.trim().is_empty() {
             chunks.push(TextChunk {
