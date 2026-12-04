@@ -690,6 +690,10 @@ impl IndexStore {
         })
     }
 
+    pub(crate) fn flush_for_publication(&self) -> EngineResult<()> {
+        self.write(|state| flush(state))
+    }
+
     pub(crate) fn close(&self) -> EngineResult<()> {
         // Serialize concurrent closes through the final flush as well as
         // taking the lease, so none can return while its writes are persisting.
