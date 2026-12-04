@@ -207,9 +207,11 @@ impl SqliteGraphStorage {
 /// outer type because neither `name_tail` nor `receiver_name` spells the type.
 fn requeue_csharp_declared_type_dependents(tx: &Transaction<'_>) -> Result<usize> {
     Ok(tx.execute(
-        "UPDATE edges SET status='pending', target=NULL, provenance=NULL, candidates=NULL
-         WHERE file_id IN (SELECT file_id FROM zg_csharp_dependencies WHERE declared=0
-             AND name IN (SELECT substr(name,8) FROM zg_stale_names WHERE kind=?1 AND name GLOB 'csharp:*'))
+        "WITH stale(name) AS (SELECT substr(name,8) FROM zg_stale_names WHERE kind=?1 AND name GLOB 'csharp:*'),
+              direct(file_id) AS (SELECT file_id FROM zg_csharp_dependencies WHERE declared=0 AND name IN stale),
+              members(name) AS (SELECT name FROM zg_csharp_dependencies WHERE declared=2 AND file_id IN direct)
+         UPDATE edges SET status='pending', target=NULL, provenance=NULL, candidates=NULL
+         WHERE file_id IN (SELECT file_id FROM direct UNION SELECT file_id FROM zg_csharp_dependencies WHERE declared=0 AND name IN members)
            AND language='csharp' AND kind='calls' AND status IN ('resolved','failed')
            AND reference_name IS NOT NULL",
         [STALE_STRUCTURE],
@@ -240,8 +242,12 @@ pub(super) fn replace_csharp_dependencies(
     let mut insert = tx.prepare_cached(
         "INSERT OR IGNORE INTO zg_csharp_dependencies(file_id,name,declared) VALUES (?1,?2,?3)",
     )?;
-    for name in graph.nodes.iter().filter_map(|node| node.name.as_deref()) {
+    for node in &graph.nodes {
+        let Some(name) = &node.name else { continue };
         insert.execute(params![file_id, name, true])?;
+        if node.kind == crate::domain::SymbolType::Value {
+            insert.execute(params![file_id, name, 2])?;
+        }
     }
     tx.execute(record_types, params![STALE_STRUCTURE, file_id])?;
     let mut names = HashSet::new();

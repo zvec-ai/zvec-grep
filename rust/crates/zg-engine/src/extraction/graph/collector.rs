@@ -250,6 +250,9 @@ fn csharp_simple_name(node: Node<'_>, source: &[u8]) -> Option<String> {
 fn csharp_callee_path(node: Node<'_>, source: &[u8]) -> Option<String> {
     let node = unwrap_csharp_callee(node, source)?;
     match node.kind() {
+        "identifier" if matches!(node_text(node, source), "@this" | "@base") => {
+            Some(node_text(node, source).to_owned())
+        }
         "identifier" => csharp_normalize_identifier(node_text(node, source)),
         "this" | "base" | "predefined_type" => {
             let text = node_text(node, source).trim();
@@ -798,6 +801,30 @@ pub(crate) fn scan_binding_declarations(
 ) {
     if !context.is_collecting() {
         return;
+    }
+    if format == FileFormat::CSharp {
+        let member_type = match entity_node.kind() {
+            "property_declaration" => entity_node.child_by_field_name("type"),
+            "variable_declarator" => entity_node
+                .parent()
+                .filter(|decl| {
+                    decl.parent()
+                        .is_some_and(|owner| owner.kind() == "field_declaration")
+                })
+                .and_then(|decl| decl.child_by_field_name("type")),
+            _ => None,
+        };
+        if let Some(bound) = member_type.and_then(|ty| csharp_type_name(ty, source)) {
+            add_binding_in_scope(
+                entity_node,
+                None,
+                owner_index,
+                "$member_type",
+                &bound,
+                context,
+            );
+            context.mark_last_type_binding();
+        }
     }
     if matches!(
         format,
@@ -4160,7 +4187,7 @@ pub(crate) fn collect_import_edge(
     );
 }
 
-/// Encodes a C# `using Alias = Target;` directive as `[scope|]Alias=Target` so
+/// Encodes a C# `using Alias = Target;` directive as `[scope[#block]|]Alias=Target` so
 /// the resolver can both follow the alias when `Target` is indexed and refuse
 /// to fall back to an unrelated same-named decoy type when `Target` is absent.
 fn csharp_using_alias_specifier(node: Node<'_>, source: &[u8], scope: &[String]) -> Option<String> {
@@ -4173,10 +4200,21 @@ fn csharp_using_alias_specifier(node: Node<'_>, source: &[u8], scope: &[String])
     if scope.is_empty() {
         Some(format!("{alias}={target}"))
     } else {
-        Some(format!(
-            "{}|{alias}={target}",
-            scope.join("::").replace('.', "::")
-        ))
+        let mut namespace = scope.join("::").replace('.', "::");
+        if let Some(block) = std::iter::successors(node.parent(), Node::parent)
+            .find(|ancestor| ancestor.kind() == "namespace_declaration")
+        {
+            let start = block.start_position();
+            let end = block.end_position();
+            namespace = format!(
+                "{namespace}#{}:{},{}:{}",
+                start.row + 1,
+                start.column,
+                end.row + 1,
+                end.column
+            );
+        }
+        Some(format!("{namespace}|{alias}={target}"))
     }
 }
 

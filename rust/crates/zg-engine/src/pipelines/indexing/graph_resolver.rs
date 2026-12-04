@@ -272,7 +272,7 @@ struct RuleCaches {
     /// Whether one qualified scope names a type, the evidence that tells a
     /// method from a free function when a bare call spells its name. Keyed by
     /// scope, read once per sweep.
-    owner_is_type: HashMap<String, bool>,
+    owner_is_type: HashMap<String, HashMap<String, bool>>,
     /// Files one file's include/import chain reaches, transitively. A TU-local
     /// declaration in an included file is still inside the includer's
     /// translation unit, so the closure answers reachability for the whole
@@ -477,6 +477,9 @@ fn name_hits<'s>(
     // A name a nearer scope also declares binds to that declaration: the
     // enclosing namespace is searched before the workspace.
     let visible = enclosing_scope_hits(snapshot, stored, callable);
+    if stored.language == "csharp" {
+        return Ok(Some(visible));
+    }
     Ok(Some(prefer_definitions(visible)))
 }
 
@@ -971,7 +974,7 @@ fn callable_targets<'s>(
         if !is_callable_symbol(hit) {
             continue;
         }
-        if !bare || !bare_call_borrows_a_member(snapshot, hit, &mut caches.owner_is_type) {
+        if !bare || !bare_call_borrows_a_member(snapshot, stored, hit, caches) {
             kept.push(hit);
         }
     }
@@ -1038,8 +1041,9 @@ fn is_callable_symbol(hit: &NameIndexEntry) -> bool {
 /// address.
 fn bare_call_borrows_a_member(
     snapshot: &ResolutionSnapshot,
+    stored: &StoredPendingRef,
     hit: &NameIndexEntry,
-    owner_is_type: &mut HashMap<String, bool>,
+    caches: &mut RuleCaches,
 ) -> bool {
     let Some((scope, _)) = hit.qualified_name.rsplit_once("::") else {
         return false;
@@ -1047,11 +1051,19 @@ fn bare_call_borrows_a_member(
     if scope.is_empty() {
         return false;
     }
-    if let Some(is_type) = owner_is_type.get(scope) {
+    if let Some(is_type) = caches
+        .owner_is_type
+        .get(&stored.language)
+        .and_then(|scopes| scopes.get(scope))
+    {
         return *is_type;
     }
-    let is_type = scope_declares_a_type(snapshot, scope);
-    owner_is_type.insert(scope.to_owned(), is_type);
+    let is_type = scope_declares_a_type(snapshot, stored, scope, caches);
+    caches
+        .owner_is_type
+        .entry(stored.language.clone())
+        .or_default()
+        .insert(scope.to_owned(), is_type);
     is_type
 }
 
@@ -1061,18 +1073,25 @@ fn bare_call_borrows_a_member(
 /// keeps the candidate only when it spells the whole scope: a nested type is
 /// addressed by its full `ns::Class` breadcrumb, and the bare tail would
 /// otherwise match an unrelated top-level type of the same name.
-fn scope_declares_a_type(snapshot: &ResolutionSnapshot, scope: &str) -> bool {
+fn scope_declares_a_type(
+    snapshot: &ResolutionSnapshot,
+    stored: &StoredPendingRef,
+    scope: &str,
+    caches: &mut RuleCaches,
+) -> bool {
     let Some(tail) = scope.rsplit("::").next() else {
         return false;
     };
     snapshot.lookup_candidates(tail).is_some_and(|hits| {
-        hits.iter().any(|hit| {
-            hit.qualified_name == scope
-                && matches!(
-                    hit.symbol_type,
-                    Some(SymbolType::Class | SymbolType::Enum | SymbolType::Interface)
-                )
-        })
+        filter_compatible_hits(snapshot, stored, hits, &mut caches.candidate_formats)
+            .into_iter()
+            .any(|hit| {
+                hit.qualified_name == scope
+                    && matches!(
+                        hit.symbol_type,
+                        Some(SymbolType::Class | SymbolType::Enum | SymbolType::Interface)
+                    )
+            })
     })
 }
 

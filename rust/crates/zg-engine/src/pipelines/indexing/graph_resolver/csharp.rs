@@ -45,6 +45,7 @@ impl CSharpProject {
 #[derive(Clone, Debug)]
 struct UsingAlias {
     scope: Option<String>,
+    block: Option<std::ops::Range<(usize, usize)>>,
     alias: String,
     target: String,
 }
@@ -216,6 +217,16 @@ pub(super) fn resolve_constructor(
             constructors.push(hit);
         }
     }
+    if stored.reference.arity == Some(0)
+        && let [only] = resolved_type.candidates.as_slice()
+        && only.is_csharp_struct
+        && !constructors.iter().any(|hit| hit.arity == Some(0))
+    {
+        return Ok(Some(Outcome::Resolved {
+            resolution: member_resolution(stored, only),
+            rule: Rule::Receiver,
+        }));
+    }
     constructors.extend(
         resolved_type
             .candidates
@@ -264,17 +275,29 @@ pub(super) fn resolve_call(
             resolve_typed_member(store, snapshot, stored, receiver, hits, caches)?
         }
         Some(receiver) => {
-            let head = receiver.split(['.', ':']).next().unwrap_or(receiver);
+            let explicit_member = receiver.strip_prefix("this.");
+            let spelling = explicit_member.unwrap_or(receiver);
+            let head = spelling.split(['.', ':']).next().unwrap_or(spelling);
             let name = head.strip_prefix('@').unwrap_or(head);
-            let binding = super::declared_receiver_type(store, snapshot, stored, name, caches)?;
+            let binding = if explicit_member.is_some() {
+                super::ReceiverBinding::Absent
+            } else {
+                super::declared_receiver_type(store, snapshot, stored, name, caches)?
+            };
             match binding {
                 super::ReceiverBinding::Known(bound) if head == receiver => {
                     resolve_typed_member(store, snapshot, stored, &bound, hits, caches)?
                 }
-                super::ReceiverBinding::Absent
-                    if !value_member_shadows_type(store, snapshot, stored, name, caches)? =>
-                {
-                    resolve_typed_member(store, snapshot, stored, receiver, hits, caches)?
+                super::ReceiverBinding::Absent => {
+                    match value_members(store, snapshot, stored, name, caches)?.as_slice() {
+                        [member] if head == spelling => resolve_value_member_call(
+                            store, snapshot, stored, member, hits, caches,
+                        )?,
+                        [] if explicit_member.is_none() => {
+                            resolve_typed_member(store, snapshot, stored, receiver, hits, caches)?
+                        }
+                        _ => None,
+                    }
                 }
                 _ => None,
             }
@@ -296,35 +319,68 @@ fn receiver_starts_with_generic_type(receiver: &str) -> bool {
         .is_some_and(|head| head.contains('<'))
 }
 
-fn value_member_shadows_type(
+fn resolve_value_member_call(
     store: &IndexStore,
     snapshot: &ResolutionSnapshot,
     stored: &StoredPendingRef,
+    member: &NameIndexEntry,
+    hits: &[&NameIndexEntry],
+    caches: &mut RuleCaches,
+) -> crate::EngineResult<Option<Resolution>> {
+    let bindings = match caches.declared_bindings.entry(member.entity_id.clone()) {
+        Entry::Occupied(entry) => entry.into_mut(),
+        Entry::Vacant(entry) => entry.insert(store.declared_bindings(&member.entity_id)?),
+    };
+    let Some(binding) = bindings
+        .iter()
+        .find(|binding| binding.name == "$member_type")
+    else {
+        return Ok(None);
+    };
+    let bound = binding.bound_type.clone();
+    let mut declaration = stored.clone();
+    declaration.file_id = member.file_id;
+    declaration.reference.owner_id.clone_from(&member.entity_id);
+    declaration.reference.line = binding.line as usize;
+    declaration.reference.column = binding.column as usize;
+    resolve_typed_member(store, snapshot, &declaration, &bound, hits, caches)
+}
+
+fn value_members<'s>(
+    store: &IndexStore,
+    snapshot: &'s ResolutionSnapshot,
+    stored: &StoredPendingRef,
     name: &str,
     caches: &mut RuleCaches,
-) -> crate::EngineResult<bool> {
+) -> crate::EngineResult<Vec<&'s NameIndexEntry>> {
     let Some(hits) = snapshot.lookup_candidates(name) else {
-        return Ok(false);
+        return Ok(Vec::new());
     };
-    let mut owners = HashSet::new();
+    let mut members = Vec::new();
     for hit in hits
         .iter()
         .filter(|hit| hit.symbol_type == Some(SymbolType::Value))
     {
         if let Some(parent) = containing_entity(store, &hit.entity_id, caches)? {
-            owners.insert(parent);
+            members.push((parent, hit));
         }
     }
-    if !owners.is_empty() {
+    if !members.is_empty() {
         for enclosing in enclosing_type_ids(store, snapshot, &stored.reference.owner_id, caches)? {
-            if let Some(entry) = entry_by_id(snapshot, &enclosing)
-                && !same_type_entity_ids(snapshot, stored, entry, caches).is_disjoint(&owners)
-            {
-                return Ok(true);
+            if let Some(entry) = entry_by_id(snapshot, &enclosing) {
+                let owners = same_type_entity_ids(snapshot, stored, entry, caches);
+                let found: Vec<_> = members
+                    .iter()
+                    .filter(|(parent, _)| owners.contains(parent))
+                    .map(|(_, hit)| *hit)
+                    .collect();
+                if !found.is_empty() {
+                    return Ok(found);
+                }
             }
         }
     }
-    Ok(false)
+    Ok(Vec::new())
 }
 
 /// Resolves a C# bare or `this`-qualified call against enclosing **type**
@@ -408,7 +464,25 @@ fn resolve_typed_member(
 }
 
 fn select_member(stored: &StoredPendingRef, found: Vec<&NameIndexEntry>) -> Option<Resolution> {
+    let found = if found.iter().any(|hit| hit.is_declaration) {
+        found
+            .iter()
+            .copied()
+            .filter(|hit| {
+                !hit.is_declaration
+                    || !found.iter().any(|implementation| {
+                        !implementation.is_declaration
+                            && implementation.csharp_generic_arity == hit.csharp_generic_arity
+                            && hit.parameters.is_some()
+                            && implementation.parameters == hit.parameters
+                    })
+            })
+            .collect()
+    } else {
+        found
+    };
     select_callable(stored.reference.arity, call_type_arity(stored), found)
+        .filter(|hit| !hit.is_declaration)
         .map(|hit| member_resolution(stored, hit))
 }
 
@@ -583,7 +657,13 @@ fn resolve_type_candidates<'s>(
         && *head_arity == 0
     {
         let aliases = file_using_aliases(store, stored.file_id, caches)?;
-        match match_using_alias(&aliases, &owner_scopes, head, &parsed.segments[1..]) {
+        match match_using_alias(
+            &aliases,
+            &owner_scopes,
+            head,
+            &parsed.segments[1..],
+            (stored.reference.line, stored.reference.column),
+        ) {
             AliasMatch::None => {}
             AliasMatch::Opaque { scope } => {
                 if !exists_strictly_inside_scope(
@@ -829,6 +909,7 @@ fn match_using_alias(
     owner_scopes: &[String],
     head: &str,
     rest: &[(String, u32)],
+    site: (usize, usize),
 ) -> AliasMatch {
     if aliases.is_empty() {
         return AliasMatch::None;
@@ -840,11 +921,14 @@ fn match_using_alias(
         .map(|s| Some(s.as_str()))
         .chain(std::iter::once(None))
     {
-        if let Some(found) = aliases
-            .iter()
-            .rev()
-            .find(|alias| alias.alias == head && alias.scope.as_deref() == scope)
-        {
+        if let Some(found) = aliases.iter().rev().find(|alias| {
+            alias.alias == head
+                && alias.scope.as_deref() == scope
+                && alias
+                    .block
+                    .as_ref()
+                    .is_none_or(|block| block.contains(&site))
+        }) {
             let Some(mut target) = parse_type_path(&found.target) else {
                 return AliasMatch::Opaque {
                     scope: found.scope.clone(),
@@ -871,15 +955,32 @@ fn file_using_aliases(
     let imports = caches.imports(store, file_id)?;
     let mut parsed = Vec::new();
     for import in imports.iter() {
-        let (scope, binding) = match import.specifier.split_once('|') {
-            Some((scope, binding)) => (Some(scope.to_owned()), binding),
-            None => (None, import.specifier.as_str()),
+        let (scope, block, binding) = match import.specifier.split_once('|') {
+            Some((qualified, binding)) => {
+                if let Some((scope, bounds)) = qualified.split_once('#') {
+                    let point = |text: &str| -> Option<(usize, usize)> {
+                        let (line, col) = text.split_once(':')?;
+                        Some((line.parse().ok()?, col.parse().ok()?))
+                    };
+                    let Some(block) = bounds
+                        .split_once(',')
+                        .and_then(|(start, end)| Some(point(start)?..point(end)?))
+                    else {
+                        continue;
+                    };
+                    (Some(scope.to_owned()), Some(block), binding)
+                } else {
+                    (Some(qualified.to_owned()), None, binding)
+                }
+            }
+            None => (None, None, import.specifier.as_str()),
         };
         let Some((alias, target)) = binding.split_once('=') else {
             continue;
         };
         parsed.push(UsingAlias {
             scope,
+            block,
             alias: alias.to_owned(),
             target: target.to_owned(),
         });
@@ -946,7 +1047,8 @@ fn select_callable(
     if let Some(count) = arity {
         candidates.retain(|hit| {
             if let Some((required, variadic)) = hit.csharp_variable_arity {
-                count >= required && (variadic || hit.arity.is_none_or(|max| count <= max as usize))
+                count >= required as usize
+                    && (variadic || hit.arity.is_none_or(|max| count <= max as usize))
             } else {
                 hit.arity.is_none_or(|expected| expected as usize == count)
             }

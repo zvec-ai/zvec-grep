@@ -417,7 +417,7 @@ fn walk_entity_node<'tree>(
         // must not bind to a bodyless prototype when a definition exists
         // anywhere in the workspace, and the resolver's name index applies that
         // preference globally.
-        if !adapter.is_declaration(entity) {
+        if !adapter.is_declaration(entity, source) {
             graph_context.register_symbol(name.as_deref(), entity_index);
             graph_context.register_scoped_symbol(name.as_deref(), entity_index);
             // A module puts the items it declares in bare scope for every body
@@ -517,7 +517,7 @@ fn walk_entity_node<'tree>(
             arity: adapter.extract_arity(entity, source),
             is_exported: adapter.is_exported(entity, !breadcrumb.is_empty()),
             format,
-            is_declaration: adapter.is_declaration(entity),
+            is_declaration: adapter.is_declaration(entity, source),
             package: java_package(entity, source, format),
             has_internal_linkage: collecting && adapter.has_internal_linkage(entity, source),
             declares_type: collecting && declares_type(entity),

@@ -2420,6 +2420,40 @@ async fn csharp_aliases_primary_constructors_and_optional_overloads() {
 }
 
 #[tokio::test]
+async fn csharp_member_types_reopened_namespaces_and_struct_constructors() {
+    check_case(Case {
+        name: "csharp_member_types_reopened_namespaces_and_struct_constructors",
+        files: vec![
+            SourceFile { path: "Caller.cs", source: concat!(
+                "namespace N { using W = First; partial class Caller { partial void Changed();\n",
+                "void Call() { new W(); this.Changed(); worker.Run(); this.worker.Run(); Prop.Run(); } } }\n",
+                "namespace N { using W = Second; class Other { void Call() { new W(); } } }\n",
+                "class First {} class Second {}\n",
+                "record struct Point(int X);\n",
+                "class Make { global::System.String Get(int n = 0) => \"\"; void Run() { new Point(); new Point(1); this.Get(); } }",
+            ) },
+            SourceFile { path: "Impl.cs", source: concat!(
+                "namespace N; using Alias = Worker;\n",
+                "partial class Caller { partial void Changed() {} readonly Alias worker = new Alias(); Alias Prop => worker; }\n",
+                "class Worker { public void Run() {} }",
+            ) },
+            SourceFile { path: "Native.cpp", source: "namespace Native { void run(); void call() { run(); } }" },
+            SourceFile { path: "Run.cpp", source: "namespace Native { void run() {} }" },
+            SourceFile { path: "Native.cs", source: "class Native {}" },
+        ],
+        queries: vec![
+            Query { operation: "callees", symbol: "N::Caller::Call", expected: json!([{"name":"N::Caller::Call","edges":[
+                {"symbol":{"name":"First"}},{"symbol":{"name":"N::Caller::Changed","filePath":"Impl.cs"}},
+                {"symbol":{"name":"N::Worker::Run"}},{"symbol":{"name":"N::Worker::Run"}},{"symbol":{"name":"N::Worker::Run"}}
+            ]}]), ..Query::default() },
+            Query { operation: "callees", symbol: "N::Other::Call", expected: json!([{"name":"N::Other::Call","edges":[{"symbol":{"name":"Second"}}]}]), ..Query::default() },
+            Query { operation: "callees", symbol: "Make::Run", expected: json!([{"name":"Make::Run","edges":[{"symbol":{"name":"Point"}},{"symbol":{"name":"Point"}},{"symbol":{"name":"Make::Get"}}]}]), ..Query::default() },
+            Query { operation: "callees", symbol: "Native::call", expected: json!([{"name":"Native::call","edges":[{"symbol":{"name":"Native::run","filePath":"Run.cpp"}}]}]), ..Query::default() },
+        ],
+    }).await;
+}
+
+#[tokio::test]
 async fn csharp_partial_shadowing_incrementally_matches_rebuild() {
     let directory = tempfile::tempdir().expect("source workspace");
     let root = directory.path().canonicalize().expect("canonical root");
@@ -2435,13 +2469,28 @@ async fn csharp_partial_shadowing_incrementally_matches_rebuild() {
     let caller = "partial class C { void Call() { Box<int>.Run(); Logger.Flush(); } }";
     fs::write(root.join("Caller.cs"), caller).expect("caller");
     let partial = root.join("Partial.cs");
-    for (rebuild, shadowed) in [(true, false), (false, true), (true, true), (false, false)] {
+    for (rebuild, shadowed, nearer) in [
+        (true, false, false),
+        (false, true, false),
+        (false, true, true),
+        (true, true, true),
+        (false, true, false),
+        (false, false, false),
+    ] {
         let declaration = if shadowed {
             "partial class C { class Box<T> : Parent {} Sink Logger = new Sink(); }"
         } else {
             "partial class C {}"
         };
-        fs::write(&partial, declaration).expect("partial declaration");
+        if fs::read_to_string(&partial).ok().as_deref() != Some(declaration) {
+            fs::write(&partial, declaration).expect("partial declaration");
+        }
+        let nested = root.join("Nested.cs");
+        if nearer && !nested.exists() {
+            fs::write(&nested, "partial class C { class Sink {} }").expect("nested type");
+        } else if !nearer && nested.exists() {
+            fs::remove_file(&nested).expect("remove nested type");
+        }
         let engine = ZvecGrep::new();
         let mut options = index_options(&root);
         options.graph_indexing = Some(true);
@@ -2455,8 +2504,10 @@ async fn csharp_partial_shadowing_incrementally_matches_rebuild() {
         };
         let result = engine.callees(query).await.expect("callees");
         engine.close();
-        let expected = if shadowed {
+        let expected = if nearer {
             json!([])
+        } else if shadowed {
+            json!([{"symbol": {"name": "Sink::Flush"}}])
         } else {
             json!([{"symbol": {"name": "Box::Run"}}, {"symbol": {"name": "Logger::Flush"}}])
         };

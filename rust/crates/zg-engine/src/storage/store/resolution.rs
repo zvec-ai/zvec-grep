@@ -223,6 +223,7 @@ impl SymbolIndex {
                 None => name.clone(),
             };
             let arity = metadata.arity.and_then(|arity| u32::try_from(arity).ok());
+            let signature = metadata.signature.as_deref();
             let is_csharp = metadata
                 .language
                 .is_some_and(|language| language.as_str() == "csharp");
@@ -237,33 +238,27 @@ impl SymbolIndex {
                 is_constructor: (metadata
                     .language
                     .is_some_and(|language| language.as_str() == "java")
-                    && metadata
-                        .signature
-                        .as_deref()
+                    && signature
                         .is_some_and(|signature| java_constructor_signature(signature, &name)))
                     || (is_csharp
                         && metadata.symbol_type == Some(SymbolType::Function)
-                        && metadata.signature.as_deref().is_some_and(|signature| {
+                        && signature.is_some_and(|signature| {
                             csharp_constructor_signature(signature, &name)
                         })),
+                is_csharp_struct: is_csharp
+                    && metadata.declares_type
+                    && signature.is_some_and(csharp_struct_signature),
                 is_partial: is_csharp
                     && metadata.declares_type
-                    && metadata
-                        .signature
-                        .as_deref()
-                        .is_some_and(csharp_partial_signature),
-                csharp_generic_arity: is_csharp
-                    .then(|| {
-                        let signature = metadata.signature.as_deref()?;
-                        if metadata.declares_type {
-                            csharp_type_generic_arity(signature, &name)
-                        } else if metadata.symbol_type == Some(SymbolType::Function) {
-                            csharp_function_generic_arity(signature)
-                        } else {
-                            None
-                        }
-                    })
-                    .flatten(),
+                    && signature.is_some_and(csharp_partial_signature),
+                csharp_generic_arity: signature.filter(|_| is_csharp).and_then(|signature| {
+                    csharp_declared_generic_arity(
+                        signature,
+                        &name,
+                        metadata.declares_type,
+                        metadata.symbol_type,
+                    )
+                }),
                 csharp_variable_arity: if is_csharp && arity.is_some() {
                     metadata
                         .signature
@@ -272,7 +267,7 @@ impl SymbolIndex {
                 } else {
                     None
                 },
-                parameters: parameter_evidence(metadata.signature.as_deref()),
+                parameters: parameter_evidence(signature),
                 package: metadata.package.clone(),
                 has_internal_linkage: metadata.has_internal_linkage,
                 declares_type: metadata.declares_type,
@@ -630,7 +625,12 @@ fn csharp_parameter_span(signature: &str) -> Option<(usize, usize)> {
         }
         let top = angle_depth == 0 && bracket_depth == 0 && paren_depth == 0;
         if top {
-            if ch == '{' || ch == ';' || ch == ':' {
+            if ch == '{'
+                || ch == ';'
+                || (ch == ':'
+                    && bytes.get(i + 1) != Some(&b':')
+                    && i.checked_sub(1).and_then(|prev| bytes.get(prev)) != Some(&b':'))
+            {
                 break;
             }
             if trimmed[i..].starts_with("=>") {
@@ -704,9 +704,34 @@ fn csharp_function_generic_arity(signature: &str) -> Option<u32> {
     count_angle_items(&before[open?..])
 }
 
-/// Whether a C# callable signature declares any optional parameter (`=`) or
-/// `params` parameter array at top level of its parameter list.
-fn csharp_variable_arity(signature: &str) -> Option<(usize, bool)> {
+fn csharp_struct_signature(signature: &str) -> bool {
+    let mut words = skip_csharp_attributes(signature)
+        .split_whitespace()
+        .skip_while(|word| !matches!(*word, "class" | "record" | "struct" | "interface" | "enum"));
+    matches!(
+        (words.next(), words.next()),
+        (Some("struct"), _) | (Some("record"), Some("struct"))
+    )
+}
+
+fn csharp_declared_generic_arity(
+    signature: &str,
+    name: &str,
+    declares_type: bool,
+    kind: Option<SymbolType>,
+) -> Option<u32> {
+    if declares_type {
+        csharp_type_generic_arity(signature, name)
+    } else if kind == Some(SymbolType::Function) {
+        csharp_function_generic_arity(signature)
+    } else {
+        None
+    }
+}
+
+/// Required count when a C# signature declares optional parameters or a
+/// trailing `params` array at the top level of its parameter list.
+fn csharp_variable_arity(signature: &str) -> Option<(u32, bool)> {
     let (start, end) = csharp_parameter_span(signature)?;
     let params = &signature[start..end];
     let mut depth = 0usize;

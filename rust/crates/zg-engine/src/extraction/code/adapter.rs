@@ -455,10 +455,17 @@ impl LanguageAdapter {
         }
     }
 
-    /// True for pure C/C++ declarations that never carry a body; definitions
+    /// True for C# partial method declarations and pure C/C++ declarations; definitions
     /// shadow them in name-based binding, but a lone declaration is the only
     /// known location of its symbol and stays bindable.
-    pub(super) fn is_declaration(self, node: Node<'_>) -> bool {
+    pub(super) fn is_declaration(self, node: Node<'_>, source: &[u8]) -> bool {
+        if self.kind == Language::CSharp && node.kind() == "method_declaration" {
+            let mut cursor = node.walk();
+            return node.child_by_field_name("body").is_none()
+                && node
+                    .named_children(&mut cursor)
+                    .any(|child| child.kind() == "modifier" && text(child, source) == "partial");
+        }
         matches!(self.kind, Language::C | Language::Cpp)
             && matches!(node.kind(), "declaration" | "field_declaration")
             && nested_type_specifier(node).is_none()
