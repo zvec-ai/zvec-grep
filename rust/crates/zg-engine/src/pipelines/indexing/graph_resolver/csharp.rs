@@ -253,8 +253,11 @@ pub(super) fn resolve_call(
             resolve_enclosing(store, snapshot, stored, hits, receiver.is_some(), caches)?
         }
         Some("base") => None,
+        Some(receiver) if receiver_starts_with_generic_type(receiver) => {
+            resolve_typed_member(store, snapshot, stored, receiver, hits, caches)?
+        }
         Some(receiver) => {
-            let head = receiver.split(['.', ':', '<']).next().unwrap_or(receiver);
+            let head = receiver.split(['.', ':']).next().unwrap_or(receiver);
             let name = head.strip_prefix('@').unwrap_or(head);
             let binding = super::declared_receiver_type(store, snapshot, stored, name, caches)?;
             match binding {
@@ -277,6 +280,13 @@ pub(super) fn resolve_call(
         },
         None => Outcome::Deferred,
     })
+}
+
+fn receiver_starts_with_generic_type(receiver: &str) -> bool {
+    receiver
+        .split(['.', ':'])
+        .next()
+        .is_some_and(|head| head.contains('<'))
 }
 
 fn value_member_shadows_type(

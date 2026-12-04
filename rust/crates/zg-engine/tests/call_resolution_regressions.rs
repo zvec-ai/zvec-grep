@@ -2332,6 +2332,8 @@ async fn csharp_qualified_static_calls_and_implicit_construction() {
                     "new Item { Id = 1 };\n",
                     "new Item();\n",
                     "} }\n",
+                    "class Result<T> { public static int Ok(T value) => 1; }\n",
+                    "class View { int Result => 0; int Get() => Result<int>.Ok(1); }\n",
                 ),
             },
             SourceFile {
@@ -2343,16 +2345,26 @@ async fn csharp_qualified_static_calls_and_implicit_construction() {
                 source: "namespace Tools { public class File { public static bool Exists(string path) => false; } }\nnamespace N { public class Box { public static void Run() {} } }\n",
             },
         ],
-        queries: vec![Query {
-            operation: "callees",
-            symbol: "Program::Call",
-            expected: json!([{"name": "Program::Call", "edges": [
-                {"symbol": {"filePath": "Generic.cs", "name": "N::Box::Run"}, "line": 5},
-                {"symbol": {"name": "Item"}, "line": 6},
-                {"symbol": {"name": "Item"}, "line": 7}
-            ]}]),
-            ..Query::default()
-        }],
+        queries: vec![
+            Query {
+                operation: "callees",
+                symbol: "Program::Call",
+                expected: json!([{"name": "Program::Call", "edges": [
+                    {"symbol": {"filePath": "Generic.cs", "name": "N::Box::Run"}, "line": 5},
+                    {"symbol": {"name": "Item"}, "line": 6},
+                    {"symbol": {"name": "Item"}, "line": 7}
+                ]}]),
+                ..Query::default()
+            },
+            Query {
+                operation: "callees",
+                symbol: "View::Get",
+                expected: json!([{"name": "View::Get", "edges": [
+                    {"symbol": {"name": "Result::Ok"}, "line": 10}
+                ]}]),
+                ..Query::default()
+            },
+        ],
     })
     .await;
 }
