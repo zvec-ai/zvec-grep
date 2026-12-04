@@ -11,8 +11,11 @@ use std::{
 use tokio::sync::Notify;
 
 use crate::{
-    EngineResult, domain::Workspace, models::ModelRuntimeLease, storage::IndexStore,
-    workspace::lock::LockGuard,
+    EngineResult,
+    domain::Workspace,
+    models::ModelRuntimeLease,
+    storage::IndexStore,
+    workspace::lock::{LockGuard, can_retain_writer},
 };
 
 mod cache;
@@ -188,6 +191,9 @@ impl WriterContexts {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let session = entries.get(home)?.upgrade()?;
+        if session.is_idle() && !can_retain_writer(session.workspace.layout()) {
+            return None;
+        }
         session.active.fetch_add(1, Ordering::AcqRel);
         Some(WriterLease { session })
     }
