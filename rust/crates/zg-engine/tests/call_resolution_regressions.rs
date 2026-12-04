@@ -1787,3 +1787,156 @@ async fn single_import_binds_the_name_in_the_module() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn csharp_resolves_same_class_generic_and_null_conditional_calls() {
+    check_case(Case {
+        name: "csharp_resolves_same_class_generic_and_null_conditional_calls",
+        files: vec![
+            SourceFile {
+                path: "Worker.cs",
+                source: concat!(
+                    "namespace App;\n",
+                    "class Worker {\n",
+                    "    int seed = Seed();\n",
+                    "    public int Value => Compute();\n",
+                    "    public void Run(Other? other, string raw) {\n",
+                    "        Tick();\n",
+                    "        this?.Tick();\n",
+                    "        Parse<int>(raw);\n",
+                    "        other?.Flush();\n",
+                    "        void Local() {\n",
+                    "            Tick();\n",
+                    "            this.Tick();\n",
+                    "        }\n",
+                    "        Local();\n",
+                    "    }\n",
+                    "    int Seed() => 1;\n",
+                    "    int Compute() => 2;\n",
+                    "    void Tick() {}\n",
+                    "    T Parse<T>(string raw) => default!;\n",
+                    "}\n",
+                    "class Other {\n",
+                    "    public void Flush() {}\n",
+                    "    public void Run() { Missing(); Tick(); }\n",
+                    "}\n",
+                ),
+            },
+            SourceFile {
+                path: "External.cs",
+                source: "namespace App;\nclass Foreign {\n    public void Missing() {}\n}\n",
+            },
+        ],
+        queries: vec![
+            Query {
+                operation: "callees",
+                symbol: "App::Worker::Run",
+                expected: json!([{"name": "App::Worker::Run", "edges": [
+                    {"symbol": {"name": "App::Worker::Tick"}, "line": 6},
+                    {"symbol": {"name": "App::Worker::Tick"}, "line": 7},
+                    {"symbol": {"name": "App::Worker::Parse"}, "line": 8},
+                    {"symbol": {"name": "App::Worker::Run::Local"}, "line": 14}
+                ]}]),
+                ..Query::default()
+            },
+            Query {
+                operation: "callees",
+                symbol: "App::Worker::Run::Local",
+                expected: json!([{"name": "App::Worker::Run::Local", "edges": [
+                    {"symbol": {"name": "App::Worker::Tick"}, "line": 11},
+                    {"symbol": {"name": "App::Worker::Tick"}, "line": 12}
+                ]}]),
+                ..Query::default()
+            },
+            Query {
+                operation: "callees",
+                symbol: "App::Worker::seed",
+                expected: json!([{"name": "App::Worker::seed", "edges": [
+                    {"symbol": {"name": "App::Worker::Seed"}, "line": 3}
+                ]}]),
+                ..Query::default()
+            },
+            Query {
+                operation: "callees",
+                symbol: "App::Worker::Value",
+                expected: json!([{"name": "App::Worker::Value", "edges": [
+                    {"symbol": {"name": "App::Worker::Compute"}, "line": 4}
+                ]}]),
+                ..Query::default()
+            },
+            Query {
+                operation: "callers",
+                symbol: "App::Worker::Tick",
+                expected: json!([{"name": "App::Worker::Tick", "edges": [
+                    {"symbol": {"name": "App::Worker::Run"}, "line": 6},
+                    {"symbol": {"name": "App::Worker::Run"}, "line": 7},
+                    {"symbol": {"name": "App::Worker::Run::Local"}, "line": 11},
+                    {"symbol": {"name": "App::Worker::Run::Local"}, "line": 12}
+                ]}]),
+                ..Query::default()
+            },
+            Query {
+                operation: "callees",
+                symbol: "App::Other::Run",
+                expected: json!([{"name": "App::Other::Run", "edges": []}]),
+                ..Query::default()
+            },
+        ],
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn csharp_nested_types_and_local_functions_follow_enclosing_scope_precedence() {
+    check_case(Case {
+        name: "csharp_nested_types_and_local_functions_follow_enclosing_scope_precedence",
+        files: vec![SourceFile {
+            path: "Nested.cs",
+            source: concat!(
+                "namespace App;\n",
+                "class Outer {\n",
+                "    static void Shared() {}\n",
+                "    static void OuterOnly() {}\n",
+                "    class Inner {\n",
+                "        void Shared() {}\n",
+                "        public void Run() {\n",
+                "            Shared();\n",
+                "            OuterOnly();\n",
+                "            void Shadowed() {\n",
+                "                void Shared() {}\n",
+                "                void InnerLocal() {\n",
+                "                    Shared();\n",
+                "                    this.Shared();\n",
+                "                }\n",
+                "                InnerLocal();\n",
+                "            }\n",
+                "            Shadowed();\n",
+                "        }\n",
+                "    }\n",
+                "}\n",
+            ),
+        }],
+        queries: vec![
+            Query {
+                operation: "callees",
+                symbol: "App::Outer::Inner::Run",
+                expected: json!([{"name": "App::Outer::Inner::Run", "edges": [
+                    {"symbol": {"name": "App::Outer::Inner::Shared"}, "line": 8},
+                    {"symbol": {"name": "App::Outer::OuterOnly"}, "line": 9},
+                    {"symbol": {"name": "App::Outer::Inner::Run::Shadowed"}, "line": 18}
+                ]}]),
+                ..Query::default()
+            },
+            Query {
+                operation: "callees",
+                symbol: "App::Outer::Inner::Run::Shadowed::InnerLocal",
+                expected: json!([{"name": "App::Outer::Inner::Run::Shadowed::InnerLocal", "edges": [
+                    {"symbol": {"name": "App::Outer::Inner::Run::Shadowed::Shared"}, "line": 13},
+                    {"symbol": {"name": "App::Outer::Inner::Shared"}, "line": 14}
+                ]}]),
+                ..Query::default()
+            },
+        ],
+    })
+    .await;
+}

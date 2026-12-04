@@ -925,6 +925,11 @@ fn spells_a_scope(stored: &StoredPendingRef) -> bool {
 /// members there would drop exactly the target those forms address, so the
 /// bare-call rule stays off for Java and its class-scoped rules decide.
 ///
+/// C# also invokes members of enclosing types without `this.`, while top-level
+/// statements and local functions coexist with types. Keeping same-file
+/// candidates whose declaring scope encloses the caller lets same-type and
+/// enclosing-type calls resolve without borrowing members of unrelated types.
+///
 /// A construction site keeps type candidates: building a value is the one call
 /// where naming a type is correct. The two forms differ. A call initializing a
 /// value (`auto x = X(1)`, and every `new X()` in a language whose classes the
@@ -961,9 +966,17 @@ fn callable_targets<'s>(
             .collect();
     }
     let bare = stored.reference.receiver_name.is_none() && stored.language != "java";
+    let visible = (stored.language == "csharp" && bare)
+        .then(|| visible_scopes(snapshot, &stored.reference.owner_id));
     hits.into_iter()
         .filter(|hit| is_callable_symbol(hit))
-        .filter(|hit| !bare || !bare_call_borrows_a_member(snapshot, hit, owner_is_type))
+        .filter(|hit| {
+            !bare
+                || !bare_call_borrows_a_member(snapshot, hit, owner_is_type)
+                || visible
+                    .as_ref()
+                    .is_some_and(|scopes| hit.file_id == stored.file_id && declares_in(hit, scopes))
+        })
         .collect()
 }
 
@@ -2537,7 +2550,7 @@ fn resolve_receiver_class(
     }
     let receiver = match reference.receiver_name.as_deref() {
         Some(receiver) => receiver,
-        None if stored.language == "java" => "this",
+        None if matches!(stored.language.as_str(), "java" | "csharp") => "this",
         None => return Ok(None),
     };
     let superclass = receiver == "super";
@@ -2547,6 +2560,18 @@ fn resolve_receiver_class(
     let Some(owner) = snapshot.entity_record(&reference.owner_id) else {
         return Ok(None);
     };
+    if stored.language == "csharp" {
+        if superclass {
+            return Ok(None);
+        }
+        return Ok(resolve_csharp_enclosing(
+            snapshot,
+            stored,
+            hits,
+            &owner.qualified_name,
+            reference.receiver_name.is_some(),
+        ));
+    }
     // The enclosing class is the owner's qualified-name scope; an owner
     // without one is the class itself (static initializers), while a
     // `super` receiver of such an owner has no base to address.
@@ -2586,6 +2611,36 @@ fn resolve_receiver_class(
         &scopes,
         branched,
     ))
+}
+
+/// Resolves a C# bare or `this`-qualified call against the caller's enclosing
+/// scopes in the same file, innermost first.
+///
+/// Explicit `this.` skips enclosing local-function scopes to address the
+/// innermost enclosing type; a bare call checks every enclosing scope so a
+/// sibling local function still shadows a class member, and an inner type
+/// still shadows an outer one.
+fn resolve_csharp_enclosing(
+    snapshot: &ResolutionSnapshot,
+    stored: &StoredPendingRef,
+    hits: &[&NameIndexEntry],
+    owner_qualified_name: &str,
+    explicit_this: bool,
+) -> Option<Resolution> {
+    let scopes: Vec<ClassScope> = if explicit_this {
+        enclosing_scopes(owner_qualified_name)
+            .into_iter()
+            .find(|scope| scope_declares_a_type(snapshot, scope))
+            .map(|scope| ClassScope::at(snapshot, scope.to_owned(), Some(stored.file_id)))
+            .into_iter()
+            .collect()
+    } else {
+        enclosing_scopes(owner_qualified_name)
+            .into_iter()
+            .map(|scope| ClassScope::at(snapshot, scope.to_owned(), Some(stored.file_id)))
+            .collect()
+    };
+    bind_nearest_member(snapshot, stored, hits, &scopes)
 }
 
 /// Rust impl blocks in different files may share a type through an import,

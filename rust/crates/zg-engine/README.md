@@ -59,7 +59,7 @@ Scanning respects ignore rules, excludes hidden files, does not follow symlinks,
 ### C# extraction
 
 C# files (`.cs` and `.csx`) use the upstream MIT-licensed
-[`tree-sitter-c-sharp` 0.23.5](https://docs.rs/tree-sitter-c-sharp/0.23.5/)
+[`tree-sitter-c-sharp` 0.24.0](https://docs.rs/tree-sitter-c-sharp/0.24.0/)
 grammar through its Rust binding, alongside the existing Tree-sitter 0.27 runtime.
 The shared engine extracts namespaces, classes, structs, records, interfaces,
 enums, delegates, methods, constructors, operators, properties, fields and events,

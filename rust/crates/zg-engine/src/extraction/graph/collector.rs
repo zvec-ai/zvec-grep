@@ -140,8 +140,136 @@ fn callee_of(node: Node<'_>, source: &[u8]) -> Option<(String, Option<String>, S
             return Some((ref_name, receiver_name, callee));
         }
     }
+    if let Some((ref_name, receiver_name)) = csharp_invocation_callee(node, source) {
+        return Some((ref_name, receiver_name, callee));
+    }
     let (ref_name, receiver_name) = cpp_member_callee(node, source)?;
     Some((ref_name, Some(receiver_name), callee))
+}
+
+/// Reads a C# `invocation_expression` callee whose spelling contains syntax the
+/// plain identifier gate rejects: explicit generic arguments
+/// (`Parse<int>(value)`, `worker.Parse<int>(value)`) and null-conditional
+/// member access (`worker?.Flush()`, `worker?.Inner?.Flush()`).
+///
+/// The method name is read straight from the syntax tree and any receiver is
+/// preserved — normalized when it is itself an identifier/member chain, or kept
+/// as collapsed source text otherwise so a receiver call never degrades into a
+/// bare call.
+fn csharp_invocation_callee(node: Node<'_>, source: &[u8]) -> Option<(String, Option<String>)> {
+    if node.kind() != "invocation_expression" {
+        return None;
+    }
+    let function = unwrap_csharp_callee(node.child_by_field_name("function")?, source)?;
+    match function.kind() {
+        "identifier" | "generic_name" => Some((csharp_simple_name(function, source)?, None)),
+        "member_access_expression" => {
+            let receiver = function.child_by_field_name("expression")?;
+            let member = function.child_by_field_name("name")?;
+            Some((
+                csharp_simple_name(member, source)?,
+                Some(csharp_receiver_name(receiver, source)?),
+            ))
+        }
+        "conditional_access_expression" => {
+            let receiver = function.child_by_field_name("condition")?;
+            let binding = named_children(function)
+                .into_iter()
+                .find(|child| child.kind() == "member_binding_expression")?;
+            let member = binding.child_by_field_name("name")?;
+            Some((
+                csharp_simple_name(member, source)?,
+                Some(csharp_receiver_name(receiver, source)?),
+            ))
+        }
+        "qualified_name" => {
+            let receiver = function.child_by_field_name("qualifier")?;
+            let member = function.child_by_field_name("name")?;
+            Some((
+                csharp_simple_name(member, source)?,
+                Some(csharp_receiver_name(receiver, source)?),
+            ))
+        }
+        "alias_qualified_name" => {
+            let receiver = function.child_by_field_name("alias")?;
+            let member = function.child_by_field_name("name")?;
+            Some((
+                csharp_simple_name(member, source)?,
+                Some(csharp_receiver_name(receiver, source)?),
+            ))
+        }
+        _ => None,
+    }
+}
+
+fn unwrap_csharp_callee<'tree>(mut node: Node<'tree>, source: &[u8]) -> Option<Node<'tree>> {
+    loop {
+        match node.kind() {
+            "parenthesized_expression" => node = node.named_child(0)?,
+            "postfix_unary_expression" if node_text(node, source).trim_end().ends_with('!') => {
+                node = node.named_child(0)?;
+            }
+            _ => return Some(node),
+        }
+    }
+}
+
+fn csharp_simple_name(node: Node<'_>, source: &[u8]) -> Option<String> {
+    let identifier = match node.kind() {
+        "identifier" => node,
+        "generic_name" => named_children(node)
+            .into_iter()
+            .find(|child| child.kind() == "identifier")?,
+        _ => return None,
+    };
+    let text = node_text(identifier, source);
+    is_identifier_like(text).then(|| text.to_owned())
+}
+
+fn csharp_callee_path(node: Node<'_>, source: &[u8]) -> Option<String> {
+    let node = unwrap_csharp_callee(node, source)?;
+    match node.kind() {
+        "identifier" | "this" | "base" | "predefined_type" => {
+            let text = node_text(node, source);
+            is_identifier_like(text).then(|| text.to_owned())
+        }
+        "generic_name" => csharp_simple_name(node, source),
+        "member_access_expression" => {
+            let receiver = csharp_callee_path(node.child_by_field_name("expression")?, source)?;
+            let member = csharp_simple_name(node.child_by_field_name("name")?, source)?;
+            Some(format!("{receiver}.{member}"))
+        }
+        "conditional_access_expression" => {
+            let receiver = csharp_callee_path(node.child_by_field_name("condition")?, source)?;
+            let binding = named_children(node)
+                .into_iter()
+                .find(|child| child.kind() == "member_binding_expression")?;
+            let member = csharp_simple_name(binding.child_by_field_name("name")?, source)?;
+            Some(format!("{receiver}.{member}"))
+        }
+        "qualified_name" => {
+            let receiver = csharp_callee_path(node.child_by_field_name("qualifier")?, source)?;
+            let member = csharp_simple_name(node.child_by_field_name("name")?, source)?;
+            Some(format!("{receiver}.{member}"))
+        }
+        "alias_qualified_name" => {
+            let receiver = csharp_callee_path(node.child_by_field_name("alias")?, source)?;
+            let member = csharp_simple_name(node.child_by_field_name("name")?, source)?;
+            Some(format!("{receiver}::{member}"))
+        }
+        _ => None,
+    }
+}
+
+fn csharp_receiver_name(node: Node<'_>, source: &[u8]) -> Option<String> {
+    if let Some(path) = csharp_callee_path(node, source)
+        && path.len() <= MAX_CALLEE_TEXT_CHARS
+        && is_identifier_like(&path)
+    {
+        return Some(path);
+    }
+    let spelled = collapse_whitespace(node_text(node, source));
+    (!spelled.is_empty()).then(|| spelled.chars().take(MAX_CALLEE_TEXT_CHARS).collect())
 }
 
 /// Reads a C++ member call written through an expression the identifier gate
@@ -526,6 +654,15 @@ fn java_constructor_target<'tree>(
 }
 
 fn structured_callee(node: Node<'_>, source: &[u8]) -> Option<String> {
+    if node.kind() == "object_creation_expression"
+        && let Some(ty) = node.child_by_field_name("type")
+        && matches!(
+            ty.kind(),
+            "generic_name" | "qualified_name" | "alias_qualified_name"
+        )
+    {
+        return csharp_callee_path(ty, source);
+    }
     let target = node.child_by_field_name("function")?;
     member_expression(target, source)
 }

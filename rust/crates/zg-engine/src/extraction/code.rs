@@ -1499,6 +1499,82 @@ public partial class Worker : IWorker {
         );
     }
 
+    #[test]
+    fn csharp_collects_explicit_generic_and_null_conditional_calls() {
+        use crate::domain::GraphEdgeKind;
+        let source = concat!(
+            "namespace App;\n",
+            "class Worker {\n",
+            "  public void Run(Worker? worker, string value) {\n",
+            "    Parse<int>(value);\n",
+            "    worker.Parse<int>(value);\n",
+            "    worker?.Flush();\n",
+            "    worker?.Inner?.Flush();\n",
+            "    worker?.Parse<int>(value);\n",
+            "    this?.Tick();\n",
+            "    worker!.Reset();\n",
+            "    GetWorker()?.Stop();\n",
+            "    _ = new Box<int>();\n",
+            "    worker?[0]();\n",
+            "  }\n",
+            "}\n",
+        );
+        let mut parser = super::Parser::new();
+        parser
+            .set_language(&super::grammar(FileFormat::CSharp, false).expect("grammar"))
+            .expect("grammar loads");
+        let tree = parser.parse(source, None).expect("parses");
+        let mut entities = Vec::new();
+        let mut context = super::WalkContext::new();
+        super::walk_code_node(
+            tree.root_node(),
+            super::resolve_adapter(FileFormat::CSharp).expect("adapter"),
+            source.as_bytes(),
+            &[],
+            &mut entities,
+            &mut context,
+            FileFormat::CSharp,
+        );
+        let calls: Vec<_> = context
+            .name_edges()
+            .iter()
+            .filter(|edge| edge.ref_kind == GraphEdgeKind::Calls)
+            .map(|edge| {
+                (
+                    entities[edge.owner_index].name.as_deref().expect("owner"),
+                    edge.ref_name.as_str(),
+                    edge.receiver_name.as_deref(),
+                    edge.raw_text.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            calls,
+            vec![
+                ("Run", "Parse", None, Some("Parse<int>")),
+                ("Run", "Parse", Some("worker"), Some("worker.Parse<int>")),
+                ("Run", "Flush", Some("worker"), Some("worker?.Flush")),
+                (
+                    "Run",
+                    "Flush",
+                    Some("worker.Inner"),
+                    Some("worker?.Inner?.Flush")
+                ),
+                ("Run", "Parse", Some("worker"), Some("worker?.Parse<int>")),
+                ("Run", "Tick", Some("this"), Some("this?.Tick")),
+                ("Run", "Reset", Some("worker"), Some("worker!.Reset")),
+                (
+                    "Run",
+                    "Stop",
+                    Some("GetWorker()"),
+                    Some("GetWorker()?.Stop")
+                ),
+                ("Run", "GetWorker", None, Some("GetWorker")),
+                ("Run", "Box", None, Some("Box<int>")),
+            ]
+        );
+    }
+
     fn assert_source_backed(source: &super::TextSource, entity: &super::ExtractedEntity) {
         let Content::Code(content) = &entity.content else {
             panic!("text entity expected");
