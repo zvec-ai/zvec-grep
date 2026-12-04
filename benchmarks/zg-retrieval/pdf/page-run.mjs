@@ -220,10 +220,10 @@ export async function executePageRun(
   await writeFile(join(output, "manifest.json"), manifestBytes);
   await writeFile(join(output, "queries.json"), queryBytes);
   const report = {
-    schema_version: 2,
+    schema_version: 3,
     kind: "pdf-independent-page-acquisition",
     entity_metadata:
-      "rank/path/pages in report; full metadata in raw evidence and native_results_sha256",
+      "rank/path/pages and optional matched_pages in report; full metadata in raw evidence and native_results_sha256",
     dataset: manifest.dataset,
     protocol,
     status: "running",
@@ -437,11 +437,14 @@ export async function executePageRun(
             // Geometry and summaries are already preserved in raw evidence.
             // Keep only ranking inputs here, using canonical manifest paths so
             // sliced strings cannot retain the entire CLI Source response.
-            call.entities = nativeEntities.map(({ rank, path, pages }) => ({
-              rank,
-              path: documentPaths.get(path),
-              pages,
-            }));
+            call.entities = nativeEntities.map(
+              ({ rank, path, pages, matched_pages }) => ({
+                rank,
+                path: documentPaths.get(path),
+                pages,
+                ...(matched_pages === undefined ? {} : { matched_pages }),
+              }),
+            );
             const adapted = rankPages(call.entities, manifest, {
               entityLimit: protocol.entity_limit,
               pageLimit: protocol.page_limit,

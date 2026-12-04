@@ -12,6 +12,10 @@ separately; it does not alter the four existing suites or CI.
 The [dataset-independent PDF page evaluator](pdf/page-evaluation.md) adds a
 separate page-ranking protocol and a pinned CPU `pytrec_eval` scorer. It accepts
 explicit manifests, original queries and qrels without choosing a dataset.
+Page evaluation uses the CLI's Matched page references when available, records
+whole-entity fallbacks otherwise, and retains native entity order. Its offline
+replay command applies the current adapter to saved responses without rerunning
+retrieval; compare candidate versions only under the same page protocol.
 
 ## Run
 

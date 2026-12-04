@@ -86,14 +86,35 @@ status records. Keep the PDF/query/qrels inputs, candidate, retrieval limits,
 default ranking and scorer fixed when comparing embeddings, and report these
 model-dependent differences. Remote latency includes provider/network time.
 
-Protocol `pdf-independent-pages-v1` orders native entities by their original
-rank, then expands each entity's explicit page references in ascending physical
-page order. Keep the first occurrence of each page. Each distinct page consumes
-one rank, including every page of a multi-page entity. Sparse references such as
-`[5, 7]` never imply page 6. Truncate only after deduplication; do not fill a short
-run with unreturned corpus pages. Displayed rounded entity scores do not reorder
-results. Export page scores as `1 / page_rank`, giving deterministic, strictly
-decreasing scores for standard evaluation tools.
+Protocol `pdf-matched-pages-v2` uses each entity's explicit `Matched: pages:...`
+references when present. Otherwise it falls back to the complete `Pages` list
+and records `entity_fallback`. Keep the original entity rank, then expand only
+these selected pages in ascending physical order. Context pages outside Matched
+are not appended later. Sparse references such as `[5, 7]` never imply page 6.
+Malformed or out-of-range Matched metadata is an error, not a fallback.
+
+Deduplicate each page at its best native entity rank. Retain every supporting
+entity rank and its `matched` / `entity_fallback` provenance, including later
+support for a page already selected. Do not boost a page for having more chunks
+or reorder native ranks using the CLI's rounded scores. This is a projection of
+native results, not an additional page reranker. Each distinct selected page
+consumes one rank. Truncate after deduplication; never fill short runs with other
+corpus pages. Export `1 / page_rank`, giving standard evaluation tools strictly
+decreasing scores without changing that order.
+
+Matched describes the evidence fragment exposed by the product, not an answer
+annotation or the union of all matching fragments. When Matched is absent, the
+CLI does not establish that each page in a multi-page entity independently
+matches. The report preserves this uncertainty through fallback counts and
+per-page provenance. Even with Matched, a fragment can span multiple pages;
+physical page order within that fragment is a deterministic tie-break, not a
+claim about page-level relevance.
+
+The previous `pdf-independent-pages-v1` protocol expanded every entity page and
+ignored Matched. The correction changes only page selection and evidence
+reporting; queries, native entity ranks, file scoring and qrels stay fixed.
+Scores under these two page protocols are not a product regression comparison.
+Replay both candidates under the same current protocol before comparing them.
 
 Detail parsing accepts both the frozen pilot's normalized boxes and the current
 CLI's page-grouped point coordinates. Current coordinates remain unchanged in
@@ -102,8 +123,9 @@ CLI's page-grouped point coordinates. Current coordinates remain unchanged in
 Outputs include:
 
 - `runs/<mode>/rep-N.json`: standard `{ query_id: { page_id: score } }` runs.
-- `report.json` and `calls.jsonl`: per-call native entities, page ranks, source
-  entity rank, limits, failures, timings and repeated-ranking stability.
+- `report.json` and `calls.jsonl`: per-call native entities, full and Matched page
+  references, page ranks, supporting entity ranks and their provenance, limits,
+  failures, timings and repeated-ranking stability.
 - `evidence/`: full compressed query stdout/stderr, index logs and public status
   snapshots. Raw Source text remains in this evidence.
 - `harness-snapshot/`: acquisition modules and their relative import dependencies.
@@ -111,21 +133,49 @@ Outputs include:
   hashes, Node version and platform. Public index status is checked before and
   after retrieval; it does not expose or checksum individual persisted vectors.
 
-Acquisition report schema 2 retains only each native entity's rank, path and
-pages in the aggregate. Full summaries and geometry remain in compressed raw
-evidence; `native_results_sha256` hashes the complete parsed metadata for repeat
-stability checks. This avoids duplicating large geometry records across queries
-without changing page ranking or scoring.
+Acquisition report schema 3 retains each native entity's rank, path, pages and
+optional `matched_pages` in the aggregate. Full summaries and geometry remain
+in compressed raw evidence; `native_results_sha256` hashes the complete parsed
+metadata for repeat stability checks. Schema 2 aggregates omitted Matched; their
+raw CLI responses can be replayed with the current parser.
 
 `at_entity_limit` and `page_shortfall` expose candidate truncation and insufficient
 unique-page coverage. Query latency includes CLI/process/model startup. Fixed
 mode order and shared caches do not provide controlled cold-start comparisons.
+Diagnostics also count entities with Matched, whole-entity fallbacks, multi-page
+fallbacks and excluded context-page references. The latter counts references
+per entity, not unique pages or known false positives.
 
 Known product query failures retain raw evidence and produce an empty run, with
 `completed_with_product_failures` and a nonzero CLI exit. Process startup errors,
 malformed public output, or identity drift stop the run as `harness_failure` and
 withhold completed run exports. Product index failures are `index_failure`.
 An unsuccessful acquisition must not be reported as a clean benchmark result.
+
+## Replay saved responses
+
+To apply the current page adapter without querying ZG or calling an embedding
+provider:
+
+```sh
+node benchmarks/zg-retrieval/pdf/page-replay.mjs \
+  --run .cache/pdf-page-run \
+  --output .cache/pdf-page-replay
+```
+
+The output must not exist. Replay verifies the saved acquisition, input and raw
+response identities, preserves its query population, native ranks, limits and
+product failures, then exports new page runs for the scorer below. It accepts
+complete schema 2 or 3 acquisitions; malformed evidence stops replay rather
+than becoming a retrieval miss. Source acquisition identity and the current
+parser/adapter identity are recorded separately. This is offline re-adaptation
+of saved responses, not new retrieval or a latency measurement. The source
+acquisition remains the raw evidence record; keep it with the replay outputs.
+
+Score every replayed mode and repetition with the same qrels and pinned backend.
+Do not choose a page protocol or tune its rules according to which yields higher
+Gold scores. When fixing an adapter, publish the correction and rescore both
+candidate sides consistently.
 
 ## Scoring
 
@@ -184,7 +234,8 @@ inputs is a separate step from developing this tool.
 
 ```sh
 node --test benchmarks/zg-retrieval/test/pdf-page-ranking.test.mjs \
-  benchmarks/zg-retrieval/test/pdf-page-run.test.mjs
+  benchmarks/zg-retrieval/test/pdf-page-run.test.mjs \
+  benchmarks/zg-retrieval/test/pdf-page-replay.test.mjs
 .cache/pdf-page-eval-venv/bin/python -m unittest discover \
   -s benchmarks/zg-retrieval/test -p 'test_pdf_page_score.py'
 ```

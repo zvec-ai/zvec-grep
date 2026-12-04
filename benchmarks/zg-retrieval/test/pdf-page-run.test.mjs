@@ -236,6 +236,28 @@ test("runner isolates searchable PDFs, forwards original queries, and exports in
   }
 });
 
+test("runner retains Matched metadata and same-page provenance in compact reports", async (t) => {
+  const f = await fixture(t);
+  const dep = dependencies(f, ({ cwd }) =>
+    detail(cwd, [[1, 2, 3], [2]]).replace(
+      "  Pages: 1,2,3\n",
+      "  Pages: 1,2,3\n  Matched: pages:2\n",
+    ),
+  );
+  const report = await executePageRun(f.options, dep.injected);
+  assert.equal(report.protocol.id, "pdf-matched-pages-v2");
+  assert.deepEqual(report.calls[0].entities, [
+    { rank: 1, path: "report.pdf", pages: [1, 2, 3], matched_pages: [2] },
+    { rank: 2, path: "report.pdf", pages: [2] },
+  ]);
+  assert.deepEqual(report.calls[0].page_run, { "page-2": 1 });
+  assert.deepEqual(report.calls[0].pages[0].supporting_entities, [
+    { entity_rank: 1, source: "matched" },
+    { entity_rank: 2, source: "entity_fallback" },
+  ]);
+  assert.equal(report.calls[0].diagnostics.excluded_context_page_references, 2);
+});
+
 test("remote Qwen keeps credentials out of artifacts and uses one endpoint for indexing and every query mode", async (t) => {
   const f = await fixture(t);
   f.options.embedding = "qwen/text-embedding-v4";
@@ -354,7 +376,7 @@ test("compact reports preserve full metadata in evidence and detect geometry-onl
     { ...f.options, repetitions: "2" },
     dep.injected,
   );
-  assert.equal(report.schema_version, 2);
+  assert.equal(report.schema_version, 3);
   assert.equal(report.stability[0].stable, false);
   assert.deepEqual(report.calls[0].entities, [
     { rank: 1, path: "report.pdf", pages: [1] },

@@ -50,6 +50,93 @@ const pointContext = {
   root: "/tmp/corpus",
   documents: [{ path: "manual.pdf", pages: 4 }],
 };
+test("Matched pages stay separate from full entity pages and geometry", () => {
+  const [original] = parseDetail(pointDetail, pointContext);
+  assert.equal(Object.hasOwn(original, "matched_pages"), false);
+  const [matched] = parseDetail(
+    pointDetail.replace(
+      "  Status: fresh\n",
+      "  Status: fresh\n  Matched: pages:4\n",
+    ),
+    pointContext,
+  );
+  assert.deepEqual(matched, { ...original, matched_pages: [4] });
+  const [sparse] = parseDetail(
+    pointDetail
+      .replace("  Pages: 2,4\n", "  Pages: 2,3,4\n")
+      .replace("  Status: fresh\n", "  Status: fresh\n  Matched: pages:4,2\n"),
+    pointContext,
+  );
+  assert.deepEqual(sparse, {
+    ...original,
+    pages: [2, 3, 4],
+    matched_pages: [4, 2],
+  });
+});
+test("Matched metadata rejects malformed, duplicate, and invalid page references", () => {
+  const cases = [
+    ["  Matched: pages:", /invalid matched page metadata/],
+    ["  Matched: pages:2,", /invalid matched page metadata/],
+    ["  Matched: pages:,2", /invalid matched page metadata/],
+    ["  Matched: pages:2,,4", /invalid matched page metadata/],
+    ["  Matched: pages:2, 4", /invalid matched page metadata/],
+    ["  Matched: pages:2-4", /invalid matched page metadata/],
+    ["  Matched: pages:2.5", /invalid matched page metadata/],
+    ["  Matched: pages:-1", /invalid matched page metadata/],
+    ["  Matched: pages:unknown", /invalid matched page metadata/],
+    ["  Matched: bytes:0-12", /invalid matched page metadata/],
+    ["  Matched: file", /invalid matched page metadata/],
+    ["  Matched pages:2", /invalid matched page metadata/],
+    ["  Matched: pages:2,2", /duplicate matched page reference/],
+    ["  Matched: pages:0", /matched page out of file bounds/],
+    ["  Matched: pages:5", /matched page out of file bounds/],
+    ["  Matched: pages:9007199254740992", /matched page out of file bounds/],
+    ["  Matched: pages:3", /matched page outside entity range/],
+    [
+      "  Matched: pages:2\n  Matched: pages:4",
+      /duplicate matched pages metadata/,
+    ],
+  ];
+  for (const [metadata, error] of cases) {
+    assert.throws(
+      () =>
+        parseDetail(
+          pointDetail.replace(
+            "  Status: fresh\n",
+            `  Status: fresh\n${metadata}\n`,
+          ),
+          pointContext,
+        ),
+      error,
+      metadata,
+    );
+  }
+  assert.throws(
+    () =>
+      parseDetail(
+        pointDetail.replace("  #1", "  Matched: pages:2\n  #1"),
+        pointContext,
+      ),
+    /matched pages without result/,
+  );
+});
+test("Source text cannot create, replace, or invalidate Matched metadata", () => {
+  const spoof = "    Matched: pages:3\n    Matched: bytes:0-12\n";
+  const [without] = parseDetailWithSources(pointDetail + spoof, pointContext);
+  assert.equal(Object.hasOwn(without, "matched_pages"), false);
+  assert.match(without.source, /Matched: pages:3/);
+  const [withMatched] = parseDetailWithSources(
+    pointDetail.replace(
+      "  Status: fresh\n",
+      "  Status: fresh\n  Matched: pages:4\n",
+    ) + spoof,
+    pointContext,
+  );
+  assert.deepEqual(withMatched.matched_pages, [4]);
+  assert.deepEqual(withMatched.pages, [2, 4]);
+  assert.deepEqual(withMatched.point_boxes, without.point_boxes);
+  assert.match(withMatched.source, /Matched: bytes:0-12/);
+});
 test("detail file grouping is reordered by explicit native rank, not presentation order", () => {
   const items = parseDetail(detail, context);
   assert.deepEqual(

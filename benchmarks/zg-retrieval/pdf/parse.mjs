@@ -57,6 +57,29 @@ export function parseDetail(stdout, { root, documents, limit = 10 }) {
         ),
         "page out of file bounds",
       );
+    } else if (/^ {2}Matched(?=:|\s|$)/.test(line)) {
+      assert.ok(item, "matched pages without result");
+      assert.ok(
+        !Object.hasOwn(item, "matched_pages"),
+        "duplicate matched pages metadata",
+      );
+      m = /^ {2}Matched: pages:(\d+(?:,\d+)*)$/.exec(line);
+      assert.ok(m, "invalid matched page metadata");
+      item.matched_pages = m[1].split(",").map(Number);
+      assert.equal(
+        new Set(item.matched_pages).size,
+        item.matched_pages.length,
+        "duplicate matched page reference",
+      );
+      assert.ok(
+        item.matched_pages.every(
+          (p) =>
+            Number.isSafeInteger(p) &&
+            p >= 1 &&
+            p <= docMap.get(item.path).pages,
+        ),
+        "matched page out of file bounds",
+      );
     } else if (
       (m = /^ {4}page: (\d+) {2}block: (\d+) {2}box: (\[[^\]]+\])$/.exec(line))
     ) {
@@ -139,6 +162,10 @@ export function parseDetail(stdout, { root, documents, limit = 10 }) {
   for (const [index, hit] of items.entries()) {
     assert.equal(hit.rank, index + 1, "missing or duplicate native ranks");
     assert.ok(hit.pages.length && hit.fresh, "missing PDF metadata");
+    assert.ok(
+      (hit.matched_pages ?? []).every((page) => hit.pages.includes(page)),
+      "matched page outside entity range",
+    );
     assert.ok(
       [...hit.boxes, ...(hit.point_boxes ?? [])].every((b) =>
         hit.pages.includes(b.page),

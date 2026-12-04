@@ -28,7 +28,7 @@ const entity = (rank, pages, path = "a.pdf", summary = "score=0.9000") => ({
   summary,
 });
 
-test("a long entity consumes one result position per distinct page", () => {
+test("missing Matched falls back to explicit entity pages and records the ambiguity", () => {
   const result = rankPages(
     [entity(1, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11])],
     manifest(),
@@ -42,12 +42,79 @@ test("a long entity consumes one result position per distinct page", () => {
     path: "a.pdf",
     page: 10,
     source_entity_rank: 1,
+    source: "entity_fallback",
+    supporting_entities: [{ entity_rank: 1, source: "entity_fallback" }],
     score: 0.1,
   });
   assert.equal(Object.hasOwn(result.run, "1:11"), false);
   assert.equal(result.diagnostics.candidate_page_count, 11);
   assert.equal(result.diagnostics.returned_page_count, 10);
   assert.equal(result.diagnostics.page_shortfall, 0);
+  assert.equal(result.diagnostics.matched_entity_count, 0);
+  assert.equal(result.diagnostics.fallback_entity_count, 1);
+  assert.equal(result.diagnostics.multi_page_fallback_entity_count, 1);
+});
+
+test("Matched replaces a whole entity span without appending contextual pages", () => {
+  const input = [
+    { ...entity(1, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]), matched_pages: [11] },
+    entity(2, [1]),
+  ];
+  const original = structuredClone(input);
+  const result = rankPages(input, manifest());
+  assert.deepEqual(
+    result.pages.map((p) => p.page),
+    [11, 1],
+  );
+  assert.deepEqual(result.pages[0].supporting_entities, [
+    { entity_rank: 1, source: "matched" },
+  ]);
+  assert.equal(result.diagnostics.matched_entity_count, 1);
+  assert.equal(result.diagnostics.fallback_entity_count, 1);
+  assert.equal(result.diagnostics.multi_page_fallback_entity_count, 0);
+  assert.equal(result.diagnostics.excluded_context_page_references, 10);
+  assert.equal(result.diagnostics.full_entity_candidate_page_count, 11);
+  assert.equal(result.diagnostics.candidate_page_count, 2);
+  assert.equal(result.diagnostics.page_shortfall, 98);
+  assert.deepEqual(input, original);
+});
+
+test("sparse Matched pages stay sparse even when the entity includes intervening pages", () => {
+  const result = rankPages(
+    [{ ...entity(1, [5, 6, 7]), matched_pages: [7, 5] }],
+    manifest(),
+  );
+  assert.deepEqual(
+    result.pages.map((p) => p.page),
+    [5, 7],
+  );
+  assert.equal(Object.hasOwn(result.run, "1:6"), false);
+  assert.equal(result.diagnostics.excluded_context_page_references, 1);
+});
+
+test("same-page evidence is retained without a chunk-count boost or duplicate ranks", () => {
+  const result = rankPages(
+    [
+      entity(1, [2]),
+      { ...entity(2, [1, 2]), matched_pages: [1] },
+      { ...entity(3, [1, 3]), matched_pages: [1] },
+      entity(4, [1]),
+    ],
+    manifest(),
+    { pageLimit: 2 },
+  );
+  assert.deepEqual(
+    result.pages.map((p) => p.page),
+    [2, 1],
+  );
+  assert.equal(result.pages[1].source_entity_rank, 2);
+  assert.equal(result.pages[1].source, "matched");
+  assert.deepEqual(result.pages[1].supporting_entities, [
+    { entity_rank: 2, source: "matched" },
+    { entity_rank: 3, source: "matched" },
+    { entity_rank: 4, source: "entity_fallback" },
+  ]);
+  assert.deepEqual(result.run, { "1:2": 1, "1:1": 0.5 });
 });
 
 test("sparse entity page references stay sparse and use physical page order", () => {
@@ -140,6 +207,11 @@ test("empty retrieval stays empty without filling from the corpus", () => {
   assert.deepEqual(result.run, {});
   assert.deepEqual(result.diagnostics, {
     entity_count: 0,
+    matched_entity_count: 0,
+    fallback_entity_count: 0,
+    multi_page_fallback_entity_count: 0,
+    excluded_context_page_references: 0,
+    full_entity_candidate_page_count: 0,
     candidate_page_count: 0,
     returned_page_count: 0,
     at_entity_limit: false,
@@ -196,6 +268,14 @@ test("malformed native ranks and page references fail instead of silently droppi
     [entity(1, [13])],
     [entity(1, [1.5])],
     [entity(1, [1], "unknown.pdf")],
+    [{ ...entity(1, [1, 2]), matched_pages: [] }],
+    [{ ...entity(1, [1, 2]), matched_pages: undefined }],
+    [{ ...entity(1, [1, 2]), matched_pages: null }],
+    [{ ...entity(1, [1, 2]), matched_pages: [1, 1] }],
+    [{ ...entity(1, [1, 2]), matched_pages: [3] }],
+    [{ ...entity(1, [1, 2]), matched_pages: [0] }],
+    [{ ...entity(1, [1, 2]), matched_pages: [1.5] }],
+    [{ ...entity(1, [1, 13]), matched_pages: [1] }],
   ];
   for (const items of invalid)
     assert.throws(() =>

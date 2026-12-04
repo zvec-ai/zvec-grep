@@ -2,14 +2,18 @@ import assert from "node:assert/strict";
 import { posix } from "node:path";
 
 export const PAGE_PROTOCOL = Object.freeze({
-  id: "pdf-independent-pages-v1",
+  id: "pdf-matched-pages-v2",
   entity_limit: 1000,
   page_limit: 100,
+  page_selection:
+    "explicit Matched pages when present; otherwise complete entity Pages with fallback provenance",
   ordering:
-    "native entity rank, then ascending physical page; first occurrence wins",
+    "native entity rank, then ascending selected physical page; best native rank wins; retain all supporting entities without vote boosting",
   score: "1 / independent page rank",
   missing_pages:
-    "never infer intermediate pages or fill with unreturned corpus pages",
+    "never append context-only pages, infer intermediate pages, or fill with unreturned corpus pages",
+  limitation:
+    "Matched describes the displayed evidence fragment, not all matching fragments or answer pages; absent Matched does not establish per-page relevance",
 });
 
 const positiveInteger = (n, label) =>
@@ -130,7 +134,12 @@ export function rankPages(
     manifest.pages.map((p) => [pageKey(p.path, p.page), p]),
   );
   const candidates = [],
-    seen = new Set();
+    seen = new Map(),
+    entityPageIds = new Set();
+  let matchedEntities = 0,
+    fallbackEntities = 0,
+    multiPageFallbacks = 0,
+    excludedReferences = 0;
   const entities = [...items].sort((a, b) => a.rank - b.rank);
   for (const [index, entity] of entities.entries()) {
     assert.equal(
@@ -147,18 +156,53 @@ export function rankPages(
       entity.pages.length,
       "duplicate entity page reference",
     );
-    for (const page of [...entity.pages].sort((a, b) => a - b)) {
+    for (const page of entity.pages) {
       positiveInteger(page, "entity physical page");
       const mapped = mapping.get(pageKey(entity.path, page));
       assert.ok(mapped, `unmapped result page: ${entity.path}:${page}`);
-      if (seen.has(mapped.id)) continue;
-      seen.add(mapped.id);
-      candidates.push({
+      entityPageIds.add(mapped.id);
+    }
+    const hasMatched = Object.hasOwn(entity, "matched_pages");
+    const selected = hasMatched ? entity.matched_pages : entity.pages;
+    if (hasMatched) {
+      assert.ok(
+        Array.isArray(selected) && selected.length,
+        "matched pages must be a nonempty array",
+      );
+      assert.equal(
+        new Set(selected).size,
+        selected.length,
+        "duplicate matched page",
+      );
+      assert.ok(
+        selected.every((page) => entity.pages.includes(page)),
+        "matched page outside entity range",
+      );
+      matchedEntities++;
+      excludedReferences += entity.pages.length - selected.length;
+    } else {
+      fallbackEntities++;
+      if (selected.length > 1) multiPageFallbacks++;
+    }
+    const source = hasMatched ? "matched" : "entity_fallback";
+    for (const page of [...selected].sort((a, b) => a - b)) {
+      const mapped = mapping.get(pageKey(entity.path, page));
+      const support = { entity_rank: entity.rank, source };
+      const existing = seen.get(mapped.id);
+      if (existing) {
+        existing.supporting_entities.push(support);
+        continue;
+      }
+      const candidate = {
         id: mapped.id,
         path: mapped.path,
         page,
         source_entity_rank: entity.rank,
-      });
+        source,
+        supporting_entities: [support],
+      };
+      seen.set(mapped.id, candidate);
+      candidates.push(candidate);
     }
   }
   const pages = candidates
@@ -169,6 +213,11 @@ export function rankPages(
     run: Object.fromEntries(pages.map((p) => [p.id, p.score])),
     diagnostics: {
       entity_count: entities.length,
+      matched_entity_count: matchedEntities,
+      fallback_entity_count: fallbackEntities,
+      multi_page_fallback_entity_count: multiPageFallbacks,
+      excluded_context_page_references: excludedReferences,
+      full_entity_candidate_page_count: entityPageIds.size,
       candidate_page_count: candidates.length,
       returned_page_count: pages.length,
       at_entity_limit: entities.length === entityLimit,
