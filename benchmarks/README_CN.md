@@ -10,7 +10,7 @@ Retrieval-only 衡量不同产品版本的检索质量；e2e 衡量 Agent 接入
 
 | Benchmark           | 范围                                                                                                             | 本地运行说明                                                                                                        |
 | ------------------- | ---------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
-| Retrieval-only      | SWE-QA20、BEIR、DuRetrieval、Quarry、AACR traces（六题语义诊断、一题精确查找对照）；hybrid、fts、vector 三种模式 | [SWE-QA20 runner](zg-retrieval/README.md#run-swe-qa20-locally)、[扩展套件 runner](zg-retrieval/expansion/README.md) |
+| Retrieval-only      | SWE-QA20、BEIR、DuRetrieval、Quarry、AACR traces，使用 Hybrid、FTS、Vector 三种模式 | [SWE-QA20 runner](zg-retrieval/README.md#run-swe-qa20-locally)、[扩展套件 runner](zg-retrieval/expansion/README.md) |
 | SWE-QA e2e          | 20 道软件工程问答；baseline 与 zvec-grep 两组 Agent                                                              | [配置与小规模运行](swe-qa-bench/README_CN.md#本地配置)                                                              |
 | BrowseComp-Plus e2e | 固定文档库上的 100 道问答                                                                                        | [配置与运行](browse-comp-plus/README_CN.md)                                                                         |
 
@@ -34,7 +34,7 @@ PR 自动评测无需维护者角色和模型密钥；同一个 PR 的新提交�
 
 [Retrieval PR comment](../.github/workflows/retrieval-pr-comment.yml) 通过独立的 `workflow_run` 任务发布已完成的自动评测：每个 PR 创建一条英文结果评论，后续运行和重跑更新同一条，支持 fork PR。评论包含两个 commit、原运行链接，以及 15 行套件/模式的 base / head / delta；诊断分与正式分分别展示；缺失或无效结果明确显示 incomplete。已取消的运行、base/head 已过期的结果会跳过。手动 comparison 不发布这条自动评论；`@zg-bench` 继续使用各次请求自己的评论。
 
-新增或改名 suite 的 PR 在合入前，自动评论会显示 **Failed / incomplete**：发布器用默认分支代码校验指标表。评测运行和 `retrieval-comparison` artifact 不受影响；`@zg-bench` 会以单独评论发布对比。
+新增套件或修改冻结输入的 PR 在合入前，自动评论可能显示 **Failed / incomplete**。发布器使用默认分支的定义校验报告。此时可查看该次运行的 `retrieval-comparison` artifact 或 `@zg-bench` 单独发布的对比评论。
 
 评论触发和调用模型的手动评测要求仓库角色明确为 `admin` 或 `maintain`；执行任务会重新检查原触发者和重跑者当前的权限。评论命令不会开启 e2e。引用或代码块中的命令、编辑旧评论、普通 Issue 和代码行 review 评论不会启动任务。运行中 PR 发生变化时，两个固定 SHA 保持不变；需要新建命令评论才能测试当前版本。
 

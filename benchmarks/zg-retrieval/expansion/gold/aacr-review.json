@@ -110,6 +110,28 @@
         "sha256": "1ab8ac6a751fd38091ce7b1445d8c706b754223972b7531b35eb14a73e59996a",
         "access": "Retained by the dataset contributor; obtain the sealed source-review archive to audit the original findings and adjudication."
       }
+    },
+    "Q100": {
+      "interpretation": "Locate the production GetOrDefault implementation to verify whether it normalizes the environment value used by the probe-logging switch.",
+      "conditions": [
+        "The production EnvLoader method returns the nonempty environment string directly and uses the supplied default when it is empty.",
+        "Both independent source judgments identified the concrete implementation and the probe-specific GetConfigs call site. The original review had the call site in view before asking for the implementation.",
+        "The interface declaration, test mock, and downstream HTTP middleware selection serve different purposes from the production lookup."
+      ],
+      "target_ids": [
+        "Q100/env-loader-get-or-default"
+      ],
+      "query_origin": {
+        "tool_input": "{\"limit\": 10, \"query\": \"GetOrDefault config implementation\", \"symbolTypes\": \n[\"function\"]\n\n}",
+        "sha256": "3c1218ef792eaec748d7b0fa49c4919ca6265ce9450bf6c5be91bf49d145a9a1",
+        "transformation": "Use the query field verbatim. The historical function filter is outside the shared retrieval protocol.",
+        "trace": "GoFr #1681, OCR+ZG round 2, request 16. The pre-call context is at line 14."
+      },
+      "evidence_archive": {
+        "name": "aacr-q100-source-review.tar.gz",
+        "sha256": "ef48610c2aeb9685de36941fec7440589d891c0eb6bccc4c0bd4714c487bec31",
+        "access": "Retained by the dataset contributor under .cache/aacr-q100-review-20261204. Contains two independent AI source judgments and the adjudication."
+      }
     }
   },
   "evidence_archive": {

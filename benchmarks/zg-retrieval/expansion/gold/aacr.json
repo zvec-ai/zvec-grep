@@ -1,7 +1,7 @@
 {
   "schema_version": 2,
-  "suite": "aacr7",
-  "source_lock_sha256": "c68197ff6439384d33e41b43463e505ec2707bc03e366dc54e8f7139ba676864",
+  "suite": "aacr",
+  "source_lock_sha256": "30b2c050bdb6cec05b41a657b19dc7a7acefa9ec3a09267e3cf2c61be0ea316b",
   "tasks": {
     "Q02": {
       "files": [
@@ -582,6 +582,32 @@
               ]
             }
           ]
+        }
+      ],
+      "unresolved": []
+    },
+    "Q100": {
+      "files": [
+        {
+          "path": "pkg/gofr/config/godotenv.go",
+          "bytes": 1977,
+          "sha256": "25cf03a77f103f5a69892eae508f3bb2a0d00f6cc35a7c042235f85b3cedb591"
+        }
+      ],
+      "targets": [
+        {
+          "source_id": "Q100/env-loader-get-or-default",
+          "path": "pkg/gofr/config/godotenv.go",
+          "symbol": "config.(*EnvLoader).GetOrDefault",
+          "kind": "function",
+          "start_line": 82,
+          "end_line": 88,
+          "start_byte": 1832,
+          "end_byte": 1976,
+          "sha256": "1bb057268e4f68dc37d359ce6ad94c282fb7e06f558abcac524c4dd5acba4e6a",
+          "source_url": "https://github.com/gofr-dev/gofr/blob/c1a26ade6db7da96622c9bdca7674ef7094c122f/pkg/gofr/config/godotenv.go#L82-L88",
+          "reason": "The production method preserves the casing of the environment value and uses the supplied default when the value is empty.",
+          "source_text": "func (*EnvLoader) GetOrDefault(key, defaultValue string) string {\n\tif val := os.Getenv(key); val != \"\" {\n\t\treturn val\n\t}\n\n\treturn defaultValue\n}"
         }
       ],
       "unresolved": []

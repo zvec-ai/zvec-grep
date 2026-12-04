@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "suite": "aacr7",
+  "suite": "aacr",
   "model": "local/potion-code-16m-v2",
   "source": "Natural code-review searches from AACR; selected development diagnostics.",
   "repositories": [
@@ -27,6 +27,12 @@
       "commit": "e355340162f24705db5e48ea2cf0a867490ae001",
       "tree_oid": "5a882feb92dc191127acbb7dc2bcf5fdd8f56b70",
       "pr": "https://github.com/elastic/elasticsearch/pull/124403"
+    },
+    {
+      "repository": "gofr-dev/gofr",
+      "commit": "c1a26ade6db7da96622c9bdca7674ef7094c122f",
+      "tree_oid": "bfee6329009f7e8a44082af3447c5f49802c6903",
+      "pr": "https://github.com/gofr-dev/gofr/pull/1681"
     }
   ],
   "index_selection": {
@@ -508,6 +514,22 @@
           "unit_key": "E01-F4",
           "path": "server/src/main/java/org/elasticsearch/action/support/SubscribableListener.java",
           "revision": "e355340162f24705db5e48ea2cf0a867490ae001"
+        }
+      ]
+    },
+    {
+      "id": "Q100",
+      "query": "GetOrDefault config implementation",
+      "query_sha256": "eb1ae22a92c983a3662be1d7618feea832fb5b9c4fb65dd315ab0ec71751c431",
+      "repository": "gofr-dev/gofr",
+      "revision": "c1a26ade6db7da96622c9bdca7674ef7094c122f",
+      "language": "Go",
+      "evaluation_role": "semantic",
+      "positive_units": [
+        {
+          "unit_key": "Q100/env-loader-get-or-default",
+          "path": "pkg/gofr/config/godotenv.go",
+          "revision": "c1a26ade6db7da96622c9bdca7674ef7094c122f"
         }
       ]
     }

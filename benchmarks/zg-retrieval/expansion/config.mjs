@@ -86,10 +86,10 @@ export const PILOT_SUITES = {
     },
   },
   aacr: {
-    suite: "aacr7",
+    suite: "aacr",
     goldVersion: 2,
     lockFile: "aacr.json",
-    taskCount: 7,
+    taskCount: 8,
     model: "local/potion-code-16m-v2",
     targetKind: "positive_units",
     breakdownBy: "repository",
@@ -104,9 +104,9 @@ export const PILOT_SUITES = {
     },
     report: {
       comparison: "AACR traces",
-      title: "AACR search traces (seven enabled queries)",
+      title: "AACR search traces",
       overview: "AACR / natural code-review searches",
-      note: "Six semantic diagnostics; one exact-lookup control reported separately. Source-reviewed AI labels are scoped development evidence, not exhaustive answers or OCR review scores.",
+      note: "Semantic diagnostics use source-reviewed AI labels. Q09 is reported separately as an exact-lookup control.",
     },
   },
 };

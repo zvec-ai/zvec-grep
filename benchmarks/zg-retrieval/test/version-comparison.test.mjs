@@ -33,6 +33,10 @@ const metadata = {
 const aacrAudits = {
   corpus: { source_sha256: "a".repeat(64), model_sha256: "b".repeat(64) },
 };
+const aacrScope = {
+  run_queries: PILOT_SUITES.aacr.taskCount,
+  semantic_queries: PILOT_SUITES.aacr.taskCount - 1,
+};
 function tableRow(markdown, suite, mode, level) {
   const section = markdown.split(`### ${suite}\n`)[1]?.split("\n### ")[0];
   const row = section
@@ -75,8 +79,8 @@ function result(commit, value = 0.5) {
               name === "aacr"
                 ? {
                     ...row,
-                    completed: 7,
-                    qa_retrieval: { planned_tasks: 6 },
+                    completed: aacrScope.run_queries,
+                    qa_retrieval: { planned_tasks: aacrScope.semantic_queries },
                     lookup_control: {
                       task_ids: ["Q09"],
                       metrics: { file_recall_at_10: 1 },
@@ -168,10 +172,7 @@ test("a Q09 regression is visible independently of semantic scores", () => {
   control.metrics.file_recall_at_10 = 0.6;
   control.qa_retrieval.diagnostic.entity.recall_at_10 = 0;
   const comparison = compareCombinedResults(before, after, metadata);
-  assert.deepEqual(comparison.aacr_scope, {
-    run_queries: 7,
-    semantic_queries: 6,
-  });
+  assert.deepEqual(comparison.aacr_scope, aacrScope);
   const expected = structuredClone(old);
   expected.rows.find(
     (row) => row.suite === "aacr" && row.mode === "hybrid",
@@ -181,9 +182,10 @@ test("a Q09 regression is visible independently of semantic scores", () => {
   };
   assert.deepEqual(comparison, expected);
   const markdown = markdownVersionComparison(comparison);
-  assert.match(
-    markdown,
-    /7 queries run per mode\. The semantic means cover 6 queries/,
+  assert.ok(
+    markdown.includes(
+      `${aacrScope.run_queries} queries run per mode. The semantic means cover ${aacrScope.semantic_queries} queries`,
+    ),
   );
   assert.match(markdown, /#### Q09 exact-lookup control/);
   assert.ok(
@@ -192,12 +194,14 @@ test("a Q09 regression is visible independently of semantic scores", () => {
   assert.ok(
     markdown.includes("| fts | 100.00% | 100.00% | 100.00% | 100.00% |"),
   );
-  after.pilots.aacr.report.summary[1].qa_retrieval.planned_tasks = 7;
+  after.pilots.aacr.report.summary[1].qa_retrieval.planned_tasks =
+    aacrScope.run_queries;
   assert.throws(
     () => compareCombinedResults(before, after, metadata),
     /semantic query count/,
   );
-  after.pilots.aacr.report.summary[1].qa_retrieval.planned_tasks = 6;
+  after.pilots.aacr.report.summary[1].qa_retrieval.planned_tasks =
+    aacrScope.semantic_queries;
   control.task_ids = ["Q02"];
   assert.throws(
     () => compareCombinedResults(before, after, metadata),

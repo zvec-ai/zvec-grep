@@ -54,13 +54,16 @@ export async function aacrModelArtifactManifest(cache) {
 }
 
 export function validateAacrLock(lock) {
-  assert.equal(lock.suite, "aacr7");
+  assert.equal(lock.suite, "aacr");
   assert.deepEqual(
     lock.tasks.map((t) => t.id),
-    ["Q02", "Q03", "Q04", "Q05", "Q07", "Q09", "E01"],
+    ["Q02", "Q03", "Q04", "Q05", "Q07", "Q09", "E01", "Q100"],
   );
-  assert.equal(lock.repositories.length, 4);
-  assert.equal(new Set(lock.repositories.map(aacrCorpusId)).size, 4);
+  assert.equal(lock.repositories.length, 5);
+  assert.equal(
+    new Set(lock.repositories.map(aacrCorpusId)).size,
+    lock.repositories.length,
+  );
   for (const repo of lock.repositories) {
     assert.match(repo.repository, /^[\w.-]+\/[\w.-]+$/);
     assert.match(repo.commit, /^[a-f0-9]{40}$/);
