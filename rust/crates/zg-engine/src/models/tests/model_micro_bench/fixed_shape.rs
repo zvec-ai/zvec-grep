@@ -1,4 +1,4 @@
-//! Fixed nominal input size and batch shape, using production CLI concurrency.
+//! Fixed nominal input size and batch shape, with independent callers sharing one resident model.
 use std::sync::Mutex;
 
 use futures_util::future::join_all;
@@ -66,18 +66,22 @@ fn embedding_options() -> EmbeddingOptions {
     }
 }
 
-async fn warmup(model: &ModelRuntimeLease, data: &Data, workers: usize) -> Value {
+async fn warmup(clients: &[Arc<ModelRuntimeLease>], data: &Data) -> Value {
     let shapes = cycle_batches(data.inputs.len(), data.batch);
     let waves = shapes.max(3);
     for wave in 0..waves {
         let input = batch(data, wave % shapes);
-        let results =
-            join_all((0..workers).map(|_| model.embed(&input, embedding_options(), None))).await;
+        let results = join_all(
+            clients
+                .iter()
+                .map(|model| model.embed(&input, embedding_options(), None)),
+        )
+        .await;
         for result in results {
             result.expect("embedding warmup");
         }
     }
-    json!({"worker_waves":waves,"workers":workers,"batch_shapes":shapes})
+    json!({"worker_waves":waves,"workers":clients.len(),"batch_shapes":shapes})
 }
 
 #[derive(Default)]
@@ -120,7 +124,13 @@ impl Schedule {
     }
 }
 
-async fn request(model: &ModelRuntimeLease, data: &Data, origin: Instant, id: usize) -> Row {
+async fn request(
+    model: &ModelRuntimeLease,
+    data: &Data,
+    origin: Instant,
+    id: usize,
+    client: usize,
+) -> Row {
     let selected = indices(id, data);
     let texts: Vec<_> = selected.iter().map(|&i| data.inputs[i].clone()).collect();
     let options = embedding_options();
@@ -134,6 +144,7 @@ async fn request(model: &ModelRuntimeLease, data: &Data, origin: Instant, id: us
     let vectors = output.map_or(0, |result| result.vectors.len());
     Row {
         id,
+        client,
         scheduled_ns: nanos(started.duration_since(origin)),
         issued_ns: nanos(started.duration_since(origin)),
         finished_ns: nanos(finished.duration_since(origin)),
@@ -144,9 +155,8 @@ async fn request(model: &ModelRuntimeLease, data: &Data, origin: Instant, id: us
 }
 
 async fn measure(
-    model: &Arc<ModelRuntimeLease>,
+    clients: &[Arc<ModelRuntimeLease>],
     data: &Arc<Data>,
-    workers: usize,
     origin: Instant,
 ) -> (Vec<Row>, Value) {
     let duration = seconds(number("ZG_MODEL_BENCH_SECONDS", 15));
@@ -162,8 +172,7 @@ async fn measure(
         ..Schedule::default()
     }));
     let started = Instant::now();
-    let tasks = (0..workers).map(|_| {
-        let model = Arc::clone(model);
+    let tasks = clients.iter().cloned().enumerate().map(|(client, model)| {
         let data = Arc::clone(data);
         let schedule = Arc::clone(&schedule);
         tokio::spawn(async move {
@@ -175,7 +184,7 @@ async fn measure(
                     maximum,
                 );
                 let Some(id) = id else { break };
-                let row = request(&model, &data, origin, id).await;
+                let row = request(&model, &data, origin, id, client).await;
                 schedule
                     .lock()
                     .expect("shape schedule")
@@ -226,23 +235,8 @@ async fn local_model_shape() {
     let requested_batch = number("ZG_MODEL_BENCH_BATCH_SIZE", 1);
     let mut provenance = support::verify_artifacts(config.entry, &config.cache).await;
     let manager = ModelRuntimeManager::new();
-    let server_concurrency =
-        if std::env::var("ZG_MODEL_BENCH_RUNTIME_MODE").as_deref() == Ok("server") {
-            manager.enable_server_mode().expect("server model pools");
-            Some(
-                std::env::var("ZVEC_GREP_EMBEDDING_CONCURRENCY")
-                    .expect("server capacity")
-                    .parse::<usize>()
-                    .expect("positive server capacity"),
-            )
-        } else {
-            None
-        };
-    let runtime_mode = if server_concurrency.is_some() {
-        "server"
-    } else {
-        "direct"
-    };
+    manager.enable_server_mode().expect("resident model pools");
+    let count = number("ZG_MODEL_BENCH_CLIENTS", 1);
     let hardware_threads = std::thread::available_parallelism().map_or(1, usize::from);
     let ort_thread_budget = crate::models::runtime::ort_config::thread_budget();
     let origin = Instant::now();
@@ -250,8 +244,11 @@ async fn local_model_shape() {
     tokio::time::sleep(Duration::from_millis(150)).await;
     phase("load", origin);
     let load_started = Instant::now();
-    let model = config.acquire(&manager);
-    let workers = config.workers(&model);
+    let clients = config.clients(&manager, count);
+    let model = &clients[0];
+    let snapshot = manager.snapshot();
+    assert_eq!(snapshot.active_leases, count);
+    assert_eq!(snapshot.cached_runtimes, 1);
     let acquire_ns = nanos(load_started.elapsed());
     let prepare_started = Instant::now();
     model
@@ -271,19 +268,17 @@ async fn local_model_shape() {
     )));
     provenance["input_template"] = json!("Document; deterministic whitespace-separated words");
     provenance["input_length_semantics"] = json!("nominal");
-    provenance["clients"] = json!(workers);
-    provenance["client_mode"] = json!(Config::client_mode());
-    provenance["runtime_mode"] = json!(runtime_mode);
-    provenance["server_concurrency"] = json!(server_concurrency);
+    provenance["clients"] = json!(count);
+    provenance["runtime_mode"] = json!("server");
     provenance["ort_thread_budget"] = json!(ort_thread_budget);
     provenance["call_latency_scope"] = json!(
         "runtime entry before admission through completed result; input fixture cloning excluded"
     );
     phase("warmup", origin);
-    let warmup = warmup(&model, &data, workers).await;
+    let warmup = warmup(&clients, &data).await;
     let execution_before = model.execution_stats();
     phase("embedding", origin);
-    let (rows, mut embedding) = measure(&model, &data, workers, origin).await;
+    let (rows, mut embedding) = measure(&clients, &data, origin).await;
     phase("between", origin);
     embedding["execution"] =
         support::execution_measurement(execution_before, model.execution_stats());
@@ -291,21 +286,19 @@ async fn local_model_shape() {
     emit_rows("embedding", &rows);
     println!(
         "ZG_BENCH_RESULT={}",
-        json!({"schema_version":5,"protocol_pass":embedding["protocol_pass"],
+        json!({"schema_version":6,"protocol_pass":embedding["protocol_pass"],
             "provenance":provenance,"input_tokens":target,"batch_size":requested_batch,
             "fixed_batch":true,
-            "clients":workers,"client_mode":Config::client_mode(),
-            "runtime_mode":runtime_mode,"server_concurrency":server_concurrency,
-            "ort_thread_budget":ort_thread_budget,"hardware_threads":hardware_threads,
-            "embedding_concurrency":config.requested,"resolved_index_concurrency":config.index_limit,
+            "clients":count,"active_leases":snapshot.active_leases,"cached_runtimes":snapshot.cached_runtimes,
+            "runtime_mode":"server","ort_thread_budget":ort_thread_budget,"hardware_threads":hardware_threads,
             "effective_execution_concurrency":model.execution_concurrency(),
             "admission_concurrency":model.admission_concurrency(),
-            "index_inflight_batches":workers,"requested_device":format!("{:?}",config.device).to_lowercase(),
+            "requested_device":format!("{:?}",config.device).to_lowercase(),
             "load":{"cache_state":"fresh_process_filesystem_cache_warm_or_unspecified",
                 "acquire_ns":acquire_ns,"prepare_ns":prepare_ns,"total_ns":load_ns},
             "embedding":embedding})
     );
-    drop(model);
+    drop(clients);
     manager.close();
 }
 
