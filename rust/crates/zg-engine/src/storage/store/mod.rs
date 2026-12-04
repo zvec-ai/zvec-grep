@@ -61,8 +61,48 @@ struct StoreState {
     // A failed graph reader must not prevent canonical text/vector reads.
     graph: Result<SqliteGraphStorage, crate::ErrorReport>,
     optimize_marker: PathBuf,
-    needs_optimize: bool,
+    optimize_debt: OptimizeDebt,
+    recovered_wal: bool,
     closed: bool,
+}
+
+// Optimize seals and merges zvec segments, rewriting up to a full segment, so
+// small incremental passes defer it until enough changed files accumulate.
+// A pass count would not bound the cost: one merge on a large index can rewrite tens of GB.
+const DEFER_OPTIMIZE_FILES: u64 = 1000;
+
+#[derive(Default)]
+struct OptimizeDebt {
+    files: u64,
+    // Files written since the last finalize; not persisted.
+    pass_files: u64,
+    // Set for new storage and for an interrupted optimize; never deferred.
+    forced: bool,
+}
+
+impl OptimizeDebt {
+    // An empty or unknown marker is the legacy retry intent and forces an optimize.
+    fn read(marker: &Path) -> EngineResult<Self> {
+        if !file_exists(marker)? {
+            return Ok(Self::default());
+        }
+        let text = fs::read_to_string(marker)
+            .map_err(|error| io_error("read pending optimization", marker, &error))?;
+        Ok(match text.trim().parse::<u64>() {
+            Ok(files) => Self {
+                files,
+                ..Self::default()
+            },
+            Err(_) => Self {
+                forced: true,
+                ..Self::default()
+            },
+        })
+    }
+
+    fn is_due(&self) -> bool {
+        self.forced || self.files >= DEFER_OPTIMIZE_FILES
+    }
 }
 
 pub(crate) struct IndexStore {
@@ -168,6 +208,28 @@ impl IndexStore {
     }
 
     pub(crate) fn open(options: WorkspaceIndexStorageOptions) -> EngineResult<Self> {
+        Self::open_with_graph_snapshot(options, false)
+    }
+
+    /// The caller holds the exclusive workspace lock until this snapshot closes.
+    pub(crate) fn open_indexing_snapshot(
+        storage_path: &Path,
+        graph_enabled: bool,
+    ) -> EngineResult<Self> {
+        Self::open_with_graph_snapshot(
+            WorkspaceIndexStorageOptions::ReadOnly {
+                storage_path: storage_path.to_path_buf(),
+                graph_enabled,
+            },
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn open_with_graph_snapshot(
+        options: WorkspaceIndexStorageOptions,
+        graph_snapshot: bool,
+    ) -> EngineResult<Self> {
         let graph_enabled = options.graph_enabled();
         validate_write_options(&options)?;
         initialize()?;
@@ -203,7 +265,8 @@ impl IndexStore {
         }
         let (mut lock, mut schema, new_storage) = prepare_storage(&path, options.clone())?;
         let optimize_marker = path.join("optimize.pending");
-        let needs_optimize = file_exists(&optimize_marker)?;
+        let mut optimize_debt = OptimizeDebt::read(&optimize_marker)?;
+        optimize_debt.forced |= new_storage;
         let graph_path = path.join("graph").join("graph.sqlite");
         let graph = if graph_enabled {
             let mode = if read_only {
@@ -213,7 +276,11 @@ impl IndexStore {
             } else {
                 OpenMode::ReadWrite
             };
-            let graph = open_graph(&graph_path, mode);
+            let graph = if graph_snapshot {
+                SqliteGraphStorage::open_indexing_snapshot(&graph_path).map_err(graph_error)
+            } else {
+                open_graph(&graph_path, mode)
+            };
             if read_only {
                 // Graph failures do not prevent canonical text/vector reads.
                 graph
@@ -221,33 +288,26 @@ impl IndexStore {
                 // Existing files will skip extraction when unchanged, so an empty
                 // replacement graph cannot restore their missing relationships.
                 let graph = graph?;
-                if new_storage {
-                    sync_directory(&path.join("graph"))?;
-                }
                 Ok(graph)
             }
         } else {
             Err(graph_disabled())
         }
         .map_err(EngineError::into_report);
+        let mut recovered_wal = false;
         let tables = open_tables(&path, &schema, read_only);
         let (files, directories, entities, fragments) = match tables {
             Err(error) if read_only && error.code() == WAL_RECOVERY_REQUIRED => {
                 // open_tables has dropped every partial native reader.
                 (lock, schema) = recover_wal(&path, options, lock)?;
+                recovered_wal = true;
                 open_tables(&path, &schema, true)?
             }
             result => result?,
         };
         if !read_only {
             directories.load()?;
-        }
-        if !read_only {
-            // Repeat the same range after failures that leave directories in place.
-            sync_directory(&path)?;
-            if let Some(outer) = outer {
-                sync_directory(&outer)?;
-            }
+            complete_initialization(&path, outer.as_deref(), graph_enabled, &sync_directory)?;
         }
         let shared = Arc::new(SharedStore {
             state: Mutex::new(StoreState {
@@ -257,7 +317,8 @@ impl IndexStore {
                 fragments,
                 graph,
                 optimize_marker,
-                needs_optimize,
+                optimize_debt,
+                recovered_wal,
                 closed: false,
             }),
             schema: schema.embeddings,
@@ -515,7 +576,7 @@ impl IndexStore {
 
     pub(crate) fn delete_file(&self, file_id: FileId) -> EngineResult<()> {
         self.write(|state| {
-            state.needs_optimize = true;
+            state.optimize_debt.pass_files += 1;
             let old_ids = invalidation_entity_ids(state, file_id)?;
             state.files.mark_deleting(file_id)?;
             if let Ok(graph) = state.graph.as_mut() {
@@ -553,6 +614,28 @@ impl IndexStore {
         })
     }
 
+    /// Includes repairs that can remain after an interrupted pass.
+    pub(crate) fn needs_indexing_maintenance(&self) -> EngineResult<bool> {
+        let graph_enabled = self.shared()?.graph_enabled;
+        self.read(|state| {
+            if state.recovered_wal || state.optimize_debt.is_due() {
+                return Ok(true);
+            }
+            // Deferred numeric debt waits for changed files, like finalize_writes.
+            if state.optimize_debt.files == 0 && state.fragments.needs_optimize()? {
+                return Ok(true);
+            }
+            if graph_enabled {
+                return match &state.graph {
+                    // Let the writer validate or repair a graph the probe cannot read.
+                    Ok(graph) => Ok(graph.has_pending_index_work().unwrap_or(true)),
+                    Err(_) => Ok(true),
+                };
+            }
+            Ok(false)
+        })
+    }
+
     /// Build indexes and compact accepted writes when needed.
     pub(crate) fn finalize_writes(&self) -> EngineResult<()> {
         self.finalize_writes_with(|state| {
@@ -573,21 +656,42 @@ impl IndexStore {
             return Ok(());
         }
         self.write(|state| {
-            // Also finish indexes created by versions that only flushed writes.
-            if state.needs_optimize || state.fragments.needs_optimize()? {
-                state.needs_optimize = true;
-                // Fragments can finish before another collection fails. Persist retry
-                // intent before starting any worker so reopening retains that work.
-                write_record(&state.optimize_marker, b"")?;
-                optimize(state)?;
-                fs::remove_file(&state.optimize_marker).map_err(|error| {
-                    io_error("clear pending optimization", &state.optimize_marker, &error)
-                })?;
-                // A crash before this removal persists can only cause a safe extra retry.
-                state.needs_optimize = false;
+            let debt = &mut state.optimize_debt;
+            let wrote = debt.pass_files > 0;
+            if wrote {
+                debt.files += std::mem::take(&mut debt.pass_files);
+            } else if debt.files == 0 && !debt.forced {
+                // Also finish indexes created by versions that only flushed writes.
+                if !state.fragments.needs_optimize()? {
+                    return Ok(());
+                }
+                state.optimize_debt.forced = true;
             }
+            if !state.optimize_debt.is_due() {
+                if wrote {
+                    // Flush so separate read sessions see the rows; persist the debt across restarts.
+                    flush(state)?;
+                    let files = state.optimize_debt.files;
+                    write_record(&state.optimize_marker, files.to_string().as_bytes())?;
+                }
+                return Ok(());
+            }
+            state.optimize_debt.forced = true;
+            // Fragments can finish before another collection fails. Persist retry
+            // intent before starting any worker so reopening retains that work.
+            write_record(&state.optimize_marker, b"")?;
+            optimize(state)?;
+            fs::remove_file(&state.optimize_marker).map_err(|error| {
+                io_error("clear pending optimization", &state.optimize_marker, &error)
+            })?;
+            // A crash before this removal persists can only cause a safe extra retry.
+            state.optimize_debt = OptimizeDebt::default();
             Ok(())
         })
+    }
+
+    pub(crate) fn flush_for_publication(&self) -> EngineResult<()> {
+        self.write(|state| flush(state))
     }
 
     pub(crate) fn close(&self) -> EngineResult<()> {
@@ -615,6 +719,31 @@ impl IndexStore {
         .map_or(Ok(()), |graph| graph.close().map_err(graph_error));
         flush_result.and(graph_close)
     }
+}
+
+fn complete_initialization(
+    path: &Path,
+    outer: Option<&Path>,
+    graph_enabled: bool,
+    sync: &impl Fn(&Path) -> EngineResult<()>,
+) -> EngineResult<()> {
+    let marker = path.join("initialization.complete");
+    if file_exists(&marker)? {
+        let contents = fs::read(&marker)
+            .map_err(|error| io_error("read initialization marker", &marker, &error))?;
+        if contents == b"ready\n" {
+            return Ok(());
+        }
+    }
+    // Failed opens can leave every directory in place without making them durable.
+    if graph_enabled {
+        sync(&path.join("graph"))?;
+    }
+    sync(path)?;
+    if let Some(outer) = outer {
+        sync(outer)?;
+    }
+    write_record(&marker, b"ready\n")
 }
 
 fn open_tables(
@@ -699,7 +828,7 @@ fn replace_file(
         .remove(&file.id())
         .is_some_and(|previous| previous.index_status().is_indexed());
     let paths_changed = previous_indexed != file.index_status().is_indexed();
-    state.needs_optimize = true;
+    state.optimize_debt.pass_files += 1;
     let directories = state.directories.ensure(file.relative_path())?;
     // Encode every projection before removing any of the previous file's data.
     let entity_docs = Entities::prepare(entities)?;

@@ -180,3 +180,20 @@ async fn wal_recovery_requires_exclusive_storage_access_and_restores_shared_read
         .expect_err("read-only lease");
     assert_eq!(error.code(), EngineError::PERMISSION_DENIED);
 }
+
+#[test]
+fn indexing_snapshot_keeps_recovered_wal_as_work() {
+    let fixture = Fixture::new();
+    fixture.publish();
+    interrupt_incremental_write(&fixture);
+    fs::write(fixture.storage_home.join("optimize.pending"), b"1")
+        .expect("deferred optimization, not forced maintenance");
+    let storage = IndexStore::open_indexing_snapshot(&fixture.storage_home, false)
+        .expect("recover native WAL");
+    assert!(
+        storage
+            .needs_indexing_maintenance()
+            .expect("recovery is work")
+    );
+    storage.close().expect("close recovered snapshot");
+}

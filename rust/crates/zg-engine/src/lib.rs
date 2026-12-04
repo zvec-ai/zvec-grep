@@ -222,8 +222,8 @@ impl ZvecGrep {
             .map_err(|error| error.report_here())
     }
 
-    /// Reuses index read handles between requests, closing them after 60 idle seconds.
-    /// Workspace writes retire cached handles before opening writable storage.
+    /// Reuses bounded read and published writer handles between server requests.
+    /// Idle handles expire after 60 seconds and yield to other processes.
     /// Repeated calls are idempotent; ordinary engine instances remain uncached.
     ///
     /// # Errors

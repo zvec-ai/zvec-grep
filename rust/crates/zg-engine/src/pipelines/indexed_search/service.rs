@@ -35,6 +35,7 @@ use super::{
     pipeline::{RequestEmbeddingRuntime, SearchEmbeddingRuntime},
 };
 
+#[allow(clippy::too_many_lines)]
 pub(crate) async fn context(
     indexing: &WorkspaceIndexService,
     models: &ModelRuntimeManager,
@@ -81,8 +82,13 @@ pub(crate) async fn context(
         &layout,
         &wait,
         "context",
-        allows_writer.then_some(&indexing.writers),
-        |writer| prepare_writer_context(models, options, &request, writer),
+        Some(&indexing.writers),
+        |writer| {
+            if !allows_writer && !writer.is_idle() {
+                return Ok(None);
+            }
+            prepare_writer_context(models, options, &request, writer)
+        },
     )
     .await?
     {
@@ -90,10 +96,17 @@ pub(crate) async fn context(
             // The scan needs only the workspace snapshot after retrieval releases the writer.
             let snapshot = Arc::clone(&lease.session.workspace);
             let workspace = snapshot.as_ref();
-            return with_index_status(indexing, workspace, options, true, async move |files| {
-                let storage = &lease.session.storage;
-                query_storage(&context, workspace, storage, options, &request, files).await
-            })
+            let writer_active = !lease.session.is_idle();
+            return with_index_status(
+                indexing,
+                workspace,
+                options,
+                writer_active,
+                async move |files| {
+                    let storage = &lease.session.storage;
+                    query_storage(&context, workspace, storage, options, &request, files).await
+                },
+            )
             .await;
         }
         ReadSource::Read(lock) => lock,

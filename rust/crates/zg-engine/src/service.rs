@@ -177,6 +177,7 @@ impl EngineService {
     /// Closes this service and rejects subsequent requests.
     pub(crate) fn close(&self) {
         self.closed.store(true, Ordering::Release);
+        self.indexing.writers.close();
         if let Some(cache) = self
             .read_sessions
             .lock()
@@ -194,6 +195,11 @@ impl EngineService {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.ensure_open()?;
+        self.indexing.writers.enable_cache()?;
+        if let Err(error) = self.ensure_open() {
+            self.indexing.writers.close();
+            return Err(error);
+        }
         if cache.is_none() {
             *cache = Some(
                 ReadSessionCache::new(std::time::Duration::from_secs(60)).map_err(|error| {

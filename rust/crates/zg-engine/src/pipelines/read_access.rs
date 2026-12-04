@@ -6,7 +6,7 @@ use crate::{
     EngineResult,
     domain::WorkspaceLayout,
     workspace::{
-        lock::{LockGuard, LockWait, try_acquire_workspace_read},
+        lock::{LockGuard, LockWait, ReadAdmission},
         manifest::read_workspace_manifest,
     },
 };
@@ -26,6 +26,7 @@ pub(super) async fn acquire_read_source<T>(
     writers: Option<&WriterContexts>,
     mut prepare: impl FnMut(&WriterSession) -> EngineResult<Option<T>>,
 ) -> EngineResult<ReadSource<T>> {
+    let mut admission = ReadAdmission::default();
     loop {
         wait.check_cancelled()?;
         if let Some(writers) = writers
@@ -37,7 +38,7 @@ pub(super) async fn acquire_read_source<T>(
         {
             return Ok(ReadSource::Writer { lease, context });
         }
-        if let Some(lock) = try_acquire_workspace_read(source_root, layout, operation)? {
+        if let Some(lock) = admission.try_acquire(source_root, layout, operation)? {
             return Ok(ReadSource::Read(lock));
         }
         // A writer can become available after indexing has opened its storage.
