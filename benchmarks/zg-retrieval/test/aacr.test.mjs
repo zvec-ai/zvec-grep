@@ -273,7 +273,11 @@ test("lookup control cannot lift semantic quality or alter native ranks", async 
       qa_quality_mean: summarizePilotEntity(calls, entry),
     };
   });
-  const result = summarizePilotRows(rows, ["hybrid"], pilot.lock.tasks.length)[0];
+  const result = summarizePilotRows(
+    rows,
+    ["hybrid"],
+    pilot.lock.tasks.length,
+  )[0];
   assert.equal(result.completed, pilot.lock.tasks.length);
   assert.equal(result.metrics.file_hit_at_10, 0);
   assert.equal(result.lookup_control.metrics.file_hit_at_10, 1);

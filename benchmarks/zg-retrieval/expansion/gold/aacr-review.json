@@ -118,9 +118,7 @@
         "Both independent source judgments identified the concrete implementation and the probe-specific GetConfigs call site. The original review had the call site in view before asking for the implementation.",
         "The interface declaration, test mock, and downstream HTTP middleware selection serve different purposes from the production lookup."
       ],
-      "target_ids": [
-        "Q100/env-loader-get-or-default"
-      ],
+      "target_ids": ["Q100/env-loader-get-or-default"],
       "query_origin": {
         "tool_input": "{\"limit\": 10, \"query\": \"GetOrDefault config implementation\", \"symbolTypes\": \n[\"function\"]\n\n}",
         "sha256": "3c1218ef792eaec748d7b0fa49c4919ca6265ce9450bf6c5be91bf49d145a9a1",

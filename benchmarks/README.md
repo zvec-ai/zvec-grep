@@ -57,8 +57,9 @@ comment; `@zg-bench` retains its own per-request comment.
 
 The automatic comment can show **Failed / incomplete** before a PR that adds
 a suite or changes its frozen inputs merges. The publisher validates the
-comparison with default-branch definitions. Use the run's
-`retrieval-comparison` artifact or the separate `@zg-bench` comparison comment.
+comparison with default-branch definitions. For the changed dataset, use the
+`retrieval-comparison` artifact from the PR's automatic run. The `@zg-bench`
+command uses the default-branch dataset.
 
 Comment and model-backed manual runs require the exact repository `admin` or
 `maintain` role. Jobs recheck the current roles of both the original actor and
