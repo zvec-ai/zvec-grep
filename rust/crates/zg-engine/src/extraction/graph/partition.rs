@@ -585,7 +585,14 @@ fn in_file_target(edge: &NameEdge, shadowed: bool, tables: InFileTables<'_>) -> 
                 BareName::Declared(Some(target)) => InFileTarget::Bound(target),
                 BareName::Declared(None) | BareName::Imported => InFileTarget::Pending,
                 BareName::OutOfScope => InFileTarget::OutOfReach,
-                BareName::Unbound => unique_in_file(file_symbols, &edge.ref_name),
+                BareName::Unbound => match unique_in_file(file_symbols, &edge.ref_name) {
+                    // The file fallback obeys the same type/value distinction
+                    // as nested scopes: `Save()` cannot call a C# `class Save`.
+                    InFileTarget::Bound(index) if rust.type_namespace_items.contains(&index) => {
+                        InFileTarget::Pending
+                    }
+                    target => target,
+                },
             }
         }
         GraphEdgeKind::Extends | GraphEdgeKind::Implements => {

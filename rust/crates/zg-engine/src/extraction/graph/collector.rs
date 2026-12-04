@@ -288,6 +288,14 @@ fn csharp_callee_path(node: Node<'_>, source: &[u8]) -> Option<String> {
 
 fn csharp_receiver_name(node: Node<'_>, source: &[u8]) -> Option<String> {
     let node = unwrap_csharp_callee(node, source)?;
+    if node.kind() == "object_creation_expression" {
+        // Preserve the explicit type independently of constructor arguments
+        // and initializers. The marker bypasses value-name shadowing during
+        // resolution; raw call text still retains the original expression.
+        let ty = csharp_type_name(node.child_by_field_name("type")?, source)?;
+        let receiver = format!("[[new:{ty}]]");
+        return (receiver.chars().count() <= MAX_CALLEE_TEXT_CHARS).then_some(receiver);
+    }
     if node.kind() == "identifier" && matches!(node_text(node, source), "@this" | "@base") {
         return Some(node_text(node, source).to_owned());
     }

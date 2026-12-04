@@ -266,15 +266,19 @@ pub(super) fn resolve_call(
     caches: &mut RuleCaches,
 ) -> crate::EngineResult<Outcome> {
     let receiver = stored.reference.receiver_name.as_deref();
-    let resolved = match receiver {
-        None | Some("this") => {
+    let constructed_type = receiver
+        .and_then(|receiver| receiver.strip_prefix("[[new:"))
+        .and_then(|ty| ty.strip_suffix("]]"));
+    let resolved = match (receiver, constructed_type) {
+        (_, Some(ty)) => resolve_typed_member(store, snapshot, stored, ty, hits, caches)?,
+        (None | Some("this"), None) => {
             resolve_enclosing(store, snapshot, stored, hits, receiver.is_some(), caches)?
         }
-        Some("base") => None,
-        Some(receiver) if receiver_starts_with_generic_type(receiver) => {
+        (Some("base"), None) => None,
+        (Some(receiver), None) if receiver_starts_with_generic_type(receiver) => {
             resolve_typed_member(store, snapshot, stored, receiver, hits, caches)?
         }
-        Some(receiver) => {
+        (Some(receiver), None) => {
             let explicit_member = receiver.strip_prefix("this.");
             let spelling = explicit_member.unwrap_or(receiver);
             let head = spelling.split(['.', ':']).next().unwrap_or(spelling);

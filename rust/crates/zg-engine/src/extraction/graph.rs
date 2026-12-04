@@ -209,8 +209,9 @@ impl ItemExtent {
 /// because every one of them answers the same question — what a bare call at
 /// one position reaches — and a change to that answer touches several at once.
 ///
-/// Other languages leave this empty: their bare calls are read from the file's
-/// own tables and the resolver's scope rules.
+/// C# reuses the function scopes, type-only items and block extents for local
+/// calls. Other languages use the file's own tables and the resolver's scope
+/// rules.
 #[derive(Debug, Default)]
 pub(crate) struct RustScopeTables {
     /// Symbols each containing entity declares directly in its body, the
@@ -435,10 +436,10 @@ impl WalkContext {
         self.rust_scopes.function_scopes.insert(index);
     }
 
-    /// Records that `index` is a Rust item the value namespace does not hold
-    /// (`trait save`, `type save = ..`, `enum save`). Rust keeps the type and
-    /// value namespaces apart, so such a spelling never takes a bare call away
-    /// from a same-named function.
+    /// Records that `index` names only a type (`trait save`, `type save = ..`,
+    /// `enum save`, or a C# type/namespace declaration). Such a spelling never
+    /// takes a bare call away from a same-named function. Construction sites
+    /// resolve separately through the language-specific rules.
     pub(crate) fn register_type_namespace_item(&mut self, index: usize) {
         if !self.collecting {
             return;

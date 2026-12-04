@@ -1789,6 +1789,151 @@ async fn single_import_binds_the_name_in_the_module() {
 }
 
 #[tokio::test]
+async fn csharp_symbols_do_not_capture_cpp_using_members() {
+    check_case(Case {
+        name: "csharp_symbols_do_not_capture_cpp_using_members",
+        files: vec![
+            SourceFile {
+                path: "caller.cpp",
+                source: "template<class T> struct Caller : Base<T> { using Base<T>::Run; void Call() { Run(); } };\n",
+            },
+            SourceFile {
+                path: "Decoy.cs",
+                source: "class Base { public void Run() {} }\n",
+            },
+        ],
+        queries: vec![Query {
+            operation: "callees",
+            symbol: "Caller::Call",
+            expected: json!([{"name": "Caller::Call", "edges": []}]),
+            ..Query::default()
+        }],
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn csharp_symbols_do_not_hide_go_receiver_types() {
+    check_case(Case {
+        name: "csharp_symbols_do_not_hide_go_receiver_types",
+        files: vec![
+            SourceFile { path: "go.mod", source: "module example.com/project\n\ngo 1.23\n" },
+            SourceFile {
+                path: "count/count.go",
+                source: "package count\ntype Count int\nfunc (c Count) Work() {}\nfunc local(c Count) { c.Work() }\n",
+            },
+            SourceFile {
+                path: "count/Decoy.cs",
+                source: "class Count { public void Work() {} }\n",
+            },
+            SourceFile {
+                path: "app/app.go",
+                source: "package app\nimport \"example.com/project/count\"\nfunc invoke(c count.Count) { c.Work() }\n",
+            },
+        ],
+        queries: vec![
+            Query {
+                operation: "callees", symbol: "local",
+                expected: json!([{"name": "local", "edges": [{"symbol": {"name": "Count::Work", "filePath": "count/count.go"}}]}]),
+                ..Query::default()
+            },
+            Query {
+                operation: "callees", symbol: "invoke",
+                expected: json!([{"name": "invoke", "edges": [{"symbol": {"name": "Count::Work", "filePath": "count/count.go"}}]}]),
+                ..Query::default()
+            },
+        ],
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn csharp_bare_calls_do_not_bind_type_declarations() {
+    check_case(Case {
+        name: "csharp_bare_calls_do_not_bind_type_declarations",
+        files: vec![SourceFile {
+            path: "Calls.cs",
+            source: concat!(
+                "class Save {}\n",
+                "class Caller { void Run() { Save(); } void Construct() { new Save(); } }\n",
+                "class Service { void Save() {} void Run() { Save(); } }\n",
+            ),
+        }],
+        queries: vec![
+            Query {
+                operation: "callees", symbol: "Caller::Run",
+                expected: json!([{"name": "Caller::Run", "edges": []}]),
+                ..Query::default()
+            },
+            Query {
+                operation: "callers", symbol: "::Save",
+                expected: json!([{"name": "Save", "edges": [{"symbol": {"name": "Caller::Construct"}}]}]),
+                ..Query::default()
+            },
+            Query {
+                operation: "callees", symbol: "Service::Run",
+                expected: json!([{"name": "Service::Run", "edges": [{"symbol": {"name": "Service::Save"}}]}]),
+                ..Query::default()
+            },
+        ],
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn csharp_direct_construction_receivers_resolve_members() {
+    check_case(Case {
+        name: "csharp_direct_construction_receivers_resolve_members",
+        files: vec![
+            SourceFile {
+                path: "Calls.cs",
+                source: concat!(
+                    "using Alias = N.Worker;\n",
+                    "namespace N { class Worker { public int Id; public Worker(int value = 0) {} public void Run() {} } }\n",
+                    "class Caller { int Worker => 0; int Seed() => 1; void Call(int Alias) {\n",
+                    "new N.Worker().Run();\n",
+                    "(new global::N.Worker()).Run();\n",
+                    "new Alias().Run();\n",
+                    "new N.Worker(Seed()) { Id = Seed() }.Run();\n",
+                    "new N.Box<(int, int)>()?.Run();\n",
+                    "new External.Worker().Run();\n",
+                    "(new N.Box<int>[1]).Run();\n",
+                    "} }\n",
+                ),
+            },
+            SourceFile {
+                path: "Generic.cs",
+                source: "namespace N; class Box<T> { public Box() {} public void Run() {} }\n",
+            },
+            SourceFile {
+                path: "Decoy.cs",
+                source: "namespace N; class Box { public Box() {} public void Run() {} }\n",
+            },
+        ],
+        queries: vec![Query {
+            operation: "callees",
+            symbol: "Caller::Call",
+            expected: json!([{"name": "Caller::Call", "edges": [
+                {"symbol": {"name": "N::Worker::Worker"}, "line": 4},
+                {"symbol": {"name": "N::Worker::Run"}, "line": 4},
+                {"symbol": {"name": "N::Worker::Worker"}, "line": 5},
+                {"symbol": {"name": "N::Worker::Run"}, "line": 5},
+                {"symbol": {"name": "N::Worker::Worker"}, "line": 6},
+                {"symbol": {"name": "N::Worker::Run"}, "line": 6},
+                {"symbol": {"name": "N::Worker::Worker"}, "line": 7},
+                {"symbol": {"name": "Caller::Seed"}, "line": 7},
+                {"symbol": {"name": "Caller::Seed"}, "line": 7},
+                {"symbol": {"name": "N::Worker::Run"}, "line": 7},
+                {"symbol": {"name": "N::Box::Box", "filePath": "Generic.cs"}, "line": 8},
+                {"symbol": {"name": "N::Box::Run", "filePath": "Generic.cs"}, "line": 8}
+            ]}]),
+            ..Query::default()
+        }],
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn csharp_resolves_same_class_generic_and_null_conditional_calls() {
     check_case(Case {
         name: "csharp_resolves_same_class_generic_and_null_conditional_calls",

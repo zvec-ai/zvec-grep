@@ -454,6 +454,18 @@ fn walk_entity_node<'tree>(
                 }
             } else if format == FileFormat::CSharp {
                 if matches!(
+                    symbol_type,
+                    Some(
+                        SymbolType::Class
+                            | SymbolType::Interface
+                            | SymbolType::Enum
+                            | SymbolType::Alias
+                            | SymbolType::Module
+                    )
+                ) {
+                    graph_context.register_type_namespace_item(entity_index);
+                }
+                if matches!(
                     entity.kind(),
                     "method_declaration"
                         | "constructor_declaration"

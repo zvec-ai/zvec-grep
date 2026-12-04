@@ -2771,6 +2771,8 @@ fn resolve_using_member(
     let Some(candidates) = snapshot.lookup_candidates(&stored.name_tail) else {
         return Ok(None);
     };
+    let candidates =
+        filter_compatible_hits(snapshot, stored, candidates, &mut caches.candidate_formats);
     for scope in owner_class_scopes(store, snapshot, stored)? {
         let Some(entity) = scope.entity.as_deref() else {
             continue;
@@ -2788,7 +2790,7 @@ fn resolve_using_member(
                 && binding.bound_type.rsplit("::").next() == Some(binding.name.as_str())
         }) {
             let target = type_head(&binding.bound_type);
-            for hit in candidates {
+            for &hit in &candidates {
                 let spells_target = hit.qualified_name == target
                     || hit.qualified_name.ends_with(&format!("::{target}"));
                 if spells_target
