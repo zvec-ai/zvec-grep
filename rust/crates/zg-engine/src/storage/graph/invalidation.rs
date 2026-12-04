@@ -1,9 +1,10 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use rusqlite::{Transaction, TransactionBehavior, params};
 use serde_json::Value;
 
-use super::{Result, SqliteGraphStorage, decode_metadata};
+use super::{Result, SqliteGraphStorage};
+use crate::domain::{FileGraphResult, GraphEdgeKind};
 
 /// `zg_stale_names.kind` of one symbol name the pass wrote.
 const STALE_NAME: i64 = 0;
@@ -205,123 +206,63 @@ impl SqliteGraphStorage {
 /// declare the called method leaves the older edge pointing at the shadowed
 /// outer type because neither `name_tail` nor `receiver_name` spells the type.
 fn requeue_csharp_declared_type_dependents(tx: &Transaction<'_>) -> Result<usize> {
-    let has_csharp_refs: bool = tx.query_row(
-        "SELECT EXISTS (
-            SELECT 1 FROM edges
-            WHERE language = 'csharp' AND status IN ('resolved', 'failed')
-              AND reference_name IS NOT NULL
-        )",
-        [],
-        |row| row.get(0),
+    Ok(tx.execute(
+        "UPDATE edges SET status='pending', target=NULL, provenance=NULL, candidates=NULL
+         WHERE file_id IN (SELECT file_id FROM zg_csharp_dependencies WHERE declared=0
+             AND name IN (SELECT substr(name,8) FROM zg_stale_names WHERE kind=?1 AND name GLOB 'csharp:*'))
+           AND language='csharp' AND kind='calls' AND status IN ('resolved','failed')
+           AND reference_name IS NOT NULL",
+        [STALE_STRUCTURE],
+    )?)
+}
+
+pub(super) fn replace_csharp_dependencies(
+    tx: &Transaction<'_>,
+    file_id: u32,
+    language: &str,
+    graph: &FileGraphResult,
+) -> Result<()> {
+    let record_types = "INSERT OR IGNORE INTO zg_stale_names(kind,name)
+        SELECT ?1,'csharp:' || name FROM zg_csharp_dependencies WHERE file_id=?2 AND declared=1";
+    tx.execute(record_types, params![STALE_STRUCTURE, file_id])?;
+    tx.execute(
+        "INSERT OR IGNORE INTO zg_stale_names(kind,name) SELECT ?1,name
+         FROM zg_csharp_dependencies WHERE file_id=?2 AND declared=1",
+        params![STALE_NAME, file_id],
     )?;
-    if !has_csharp_refs {
-        return Ok(0);
+    tx.execute(
+        "DELETE FROM zg_csharp_dependencies WHERE file_id=?1",
+        [file_id],
+    )?;
+    if language != "csharp" {
+        return Ok(());
     }
-    let stale_names: HashSet<String> = {
-        let mut stmt = tx.prepare("SELECT name FROM zg_stale_names WHERE kind = ?1")?;
-        let rows = stmt.query_map([STALE_NAME], |row| row.get::<_, String>(0))?;
-        rows.collect::<rusqlite::Result<HashSet<_>>>()?
-    };
-    if stale_names.is_empty() {
-        return Ok(0);
+    let mut insert = tx.prepare_cached(
+        "INSERT OR IGNORE INTO zg_csharp_dependencies(file_id,name,declared) VALUES (?1,?2,?3)",
+    )?;
+    for name in graph.nodes.iter().filter_map(|node| node.name.as_deref()) {
+        insert.execute(params![file_id, name, true])?;
     }
-    // Collect `using Alias = Target;` directives per file whose target tail is
-    // stale so both typed variables (`Alias x; x.M()`) and `new Alias()` requeue.
-    let mut stale_aliases: HashMap<i64, HashSet<String>> = HashMap::new();
-    {
-        let mut stmt = tx.prepare(
-            "SELECT file_id, reference_name FROM edges
-             WHERE language = 'csharp' AND kind = 'imports' AND reference_name IS NOT NULL",
-        )?;
-        let rows = stmt.query_map([], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-        })?;
-        for row in rows {
-            let (file_id, spec) = row?;
-            let binding = spec.rsplit_once('|').map_or(spec.as_str(), |(_, rhs)| rhs);
-            let Some((alias, target)) = binding.split_once('=') else {
-                continue;
-            };
-            if stale_names.contains(csharp_type_tail(target)) {
-                stale_aliases
-                    .entry(file_id)
-                    .or_default()
-                    .insert(alias.to_owned());
-            }
+    tx.execute(record_types, params![STALE_STRUCTURE, file_id])?;
+    let mut names = HashSet::new();
+    for reference in &graph.pending_refs {
+        let path = match reference.ref_kind {
+            GraphEdgeKind::Declares => reference.metadata.get("type").and_then(Value::as_str),
+            GraphEdgeKind::Imports => reference.ref_name.split_once('=').map(|(_, target)| target),
+            GraphEdgeKind::Calls => reference.receiver_name.as_deref(),
+            _ => None,
+        };
+        if let Some(path) = path {
+            let identifiers = path.split(|ch: char| !ch.is_alphanumeric() && ch != '_');
+            names.extend(identifiers.filter(|name| {
+                !name.is_empty() && !name.starts_with(|ch: char| ch.is_ascii_digit())
+            }));
         }
     }
-    // Match declared bindings whose bound type tail is stale (directly or via
-    // a file-local `using` alias).
-    let mut stale_receivers: HashSet<(i64, String)> = HashSet::new();
-    {
-        let mut stmt = tx.prepare(
-            "SELECT file_id, reference_name, metadata FROM edges
-             WHERE language = 'csharp' AND kind = 'declares' AND reference_name IS NOT NULL",
-        )?;
-        let rows = stmt.query_map([], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-            ))
-        })?;
-        for row in rows {
-            let (file_id, var_name, raw_meta) = row?;
-            let Ok(metadata) = decode_metadata(&raw_meta) else {
-                continue;
-            };
-            let Some(bound_type) = metadata.get("type").and_then(Value::as_str) else {
-                continue;
-            };
-            let tail = csharp_type_tail(bound_type);
-            let head = csharp_type_head(bound_type);
-            let is_stale = stale_names.contains(tail)
-                || stale_aliases
-                    .get(&file_id)
-                    .is_some_and(|aliases| aliases.contains(head) || aliases.contains(tail));
-            if is_stale {
-                stale_receivers.insert((file_id, var_name));
-            }
-        }
+    for name in names {
+        insert.execute(params![file_id, name, false])?;
     }
-    let mut requeued = 0;
-    if !stale_receivers.is_empty() {
-        let mut update = tx.prepare(
-            "UPDATE edges SET status = 'pending', target = NULL, provenance = NULL, candidates = NULL
-             WHERE file_id = ?1 AND language = 'csharp' AND status IN ('resolved', 'failed')
-               AND reference_name IS NOT NULL AND receiver_name = ?2",
-        )?;
-        for (file_id, receiver) in &stale_receivers {
-            requeued += update.execute(params![file_id, receiver])?;
-        }
-    }
-    if !stale_aliases.is_empty() {
-        let mut update = tx.prepare(
-            "UPDATE edges SET status = 'pending', target = NULL, provenance = NULL, candidates = NULL
-             WHERE file_id = ?1 AND language = 'csharp' AND status IN ('resolved', 'failed')
-               AND reference_name IS NOT NULL AND name_tail = ?2",
-        )?;
-        for (file_id, aliases) in &stale_aliases {
-            for alias in aliases {
-                requeued += update.execute(params![file_id, alias])?;
-            }
-        }
-    }
-    Ok(requeued)
-}
-
-fn csharp_type_tail(ty: &str) -> &str {
-    let trimmed = ty.trim().trim_start_matches("::");
-    let tail = trimmed.rsplit("::").next().unwrap_or(trimmed);
-    let tail = tail.split_once('`').map_or(tail, |(name, _)| name);
-    tail.split_once('<').map_or(tail, |(name, _)| name)
-}
-
-fn csharp_type_head(ty: &str) -> &str {
-    let trimmed = ty.trim().trim_start_matches("::");
-    let head = trimmed.split("::").next().unwrap_or(trimmed);
-    let head = head.split_once('`').map_or(head, |(name, _)| name);
-    head.split_once('<').map_or(head, |(name, _)| name)
+    Ok(())
 }
 
 /// Whether one structural change is recorded.

@@ -2317,6 +2317,96 @@ async fn csharp_calls_require_a_visible_owner_and_unambiguous_overload() {
 }
 
 #[tokio::test]
+async fn csharp_qualified_static_calls_and_implicit_construction() {
+    check_case(Case {
+        name: "csharp_qualified_static_calls_and_implicit_construction",
+        files: vec![
+            SourceFile {
+                path: "Program.cs",
+                source: concat!(
+                    "using System.IO;\n",
+                    "class Item { static Item() {} public int Id; }\n",
+                    "class Program { void Call() {\n",
+                    "File.Exists(\"x\");\n",
+                    "N.Box<int>.Run();\n",
+                    "new Item { Id = 1 };\n",
+                    "new Item();\n",
+                    "} }\n",
+                ),
+            },
+            SourceFile {
+                path: "Generic.cs",
+                source: "namespace N; public class Box<T> { public static void Run() {} }\n",
+            },
+            SourceFile {
+                path: "Decoys.cs",
+                source: "namespace Tools { public class File { public static bool Exists(string path) => false; } }\nnamespace N { public class Box { public static void Run() {} } }\n",
+            },
+        ],
+        queries: vec![Query {
+            operation: "callees",
+            symbol: "Program::Call",
+            expected: json!([{"name": "Program::Call", "edges": [
+                {"symbol": {"filePath": "Generic.cs", "name": "N::Box::Run"}, "line": 5},
+                {"symbol": {"name": "Item"}, "line": 6},
+                {"symbol": {"name": "Item"}, "line": 7}
+            ]}]),
+            ..Query::default()
+        }],
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn csharp_partial_shadowing_incrementally_matches_rebuild() {
+    let directory = tempfile::tempdir().expect("source workspace");
+    let root = directory.path().canonicalize().expect("canonical root");
+    let server = EmbeddingServer::start().expect("embedding server");
+    configure_remote_model(&root, server.address).expect("embedding configuration");
+    let types = concat!(
+        "class Box<T> { public static void Run() {} }\n",
+        "class Parent { public static void Run() {} }\n",
+        "class Logger { public static void Flush() {} }\n",
+        "class Sink { public void Flush() {} }\n",
+    );
+    fs::write(root.join("Types.cs"), types).expect("types");
+    let caller = "partial class C { void Call() { Box<int>.Run(); Logger.Flush(); } }";
+    fs::write(root.join("Caller.cs"), caller).expect("caller");
+    let partial = root.join("Partial.cs");
+    for (rebuild, shadowed) in [(true, false), (false, true), (true, true), (false, false)] {
+        let declaration = if shadowed {
+            "partial class C { class Box<T> : Parent {} Sink Logger = new Sink(); }"
+        } else {
+            "partial class C {}"
+        };
+        fs::write(&partial, declaration).expect("partial declaration");
+        let engine = ZvecGrep::new();
+        let mut options = index_options(&root);
+        options.graph_indexing = Some(true);
+        options.rebuild = rebuild;
+        let indexed = engine.index(options).await.expect("index");
+        assert_eq!(indexed.files_failed, 0);
+        let query = RelationshipOptions {
+            root: Some(root.clone()),
+            symbol: "C::Call".into(),
+            ..RelationshipOptions::default()
+        };
+        let result = engine.callees(query).await.expect("callees");
+        engine.close();
+        let expected = if shadowed {
+            json!([])
+        } else {
+            json!([{"symbol": {"name": "Box::Run"}}, {"symbol": {"name": "Logger::Flush"}}])
+        };
+        let actual = serde_json::to_value(&result.matches[0].edges).expect("serialize edges");
+        assert!(
+            matches_expected(&actual, &expected),
+            "rebuild={rebuild} shadowed={shadowed}: {actual}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn csharp_conditional_namespace_branches_do_not_nest() {
     check_case(Case {
         name: "csharp_conditional_namespace_branches_do_not_nest",

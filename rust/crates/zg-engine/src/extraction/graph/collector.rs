@@ -255,10 +255,10 @@ fn csharp_callee_path(node: Node<'_>, source: &[u8]) -> Option<String> {
             let text = node_text(node, source).trim();
             (!text.is_empty()).then(|| text.to_owned())
         }
-        "generic_name" => csharp_simple_name(node, source),
+        "generic_name" => Some(collapse_whitespace(node_text(node, source))),
         "member_access_expression" => {
             let receiver = csharp_callee_path(node.child_by_field_name("expression")?, source)?;
-            let member = csharp_simple_name(node.child_by_field_name("name")?, source)?;
+            let member = csharp_callee_path(node.child_by_field_name("name")?, source)?;
             Some(format!("{receiver}.{member}"))
         }
         "conditional_access_expression" => {
@@ -271,12 +271,12 @@ fn csharp_callee_path(node: Node<'_>, source: &[u8]) -> Option<String> {
         }
         "qualified_name" => {
             let receiver = csharp_callee_path(node.child_by_field_name("qualifier")?, source)?;
-            let member = csharp_simple_name(node.child_by_field_name("name")?, source)?;
+            let member = csharp_callee_path(node.child_by_field_name("name")?, source)?;
             Some(format!("{receiver}.{member}"))
         }
         "alias_qualified_name" => {
             let receiver = csharp_callee_path(node.child_by_field_name("alias")?, source)?;
-            let member = csharp_simple_name(node.child_by_field_name("name")?, source)?;
+            let member = csharp_callee_path(node.child_by_field_name("name")?, source)?;
             Some(format!("{receiver}::{member}"))
         }
         _ => None,
@@ -285,11 +285,8 @@ fn csharp_callee_path(node: Node<'_>, source: &[u8]) -> Option<String> {
 
 fn csharp_receiver_name(node: Node<'_>, source: &[u8]) -> Option<String> {
     let node = unwrap_csharp_callee(node, source)?;
-    if node.kind() == "identifier" && node_text(node, source) == "@this" {
-        return Some("@this".to_owned());
-    }
-    if node.kind() == "generic_name" {
-        return Some(collapse_whitespace(node_text(node, source)));
+    if node.kind() == "identifier" && matches!(node_text(node, source), "@this" | "@base") {
+        return Some(node_text(node, source).to_owned());
     }
     if let Some(path) = csharp_callee_path(node, source)
         && path.chars().count() <= MAX_CALLEE_TEXT_CHARS
@@ -558,7 +555,7 @@ fn visit_for_calls(
                 &ref_name,
                 receiver_name.as_deref(),
                 Some(raw.as_str()),
-                call_arity_of(node),
+                Some(call_arity_of(node).unwrap_or(0)),
                 position.row + 1,
                 position.column,
                 Constructs::New,

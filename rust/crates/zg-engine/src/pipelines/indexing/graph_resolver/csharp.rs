@@ -94,22 +94,34 @@ pub(super) fn sync_project_layout(
         }
         return Ok(());
     }
-    let mut lines = Vec::with_capacity(dirs.len());
+    let mut layout = serde_json::Map::new();
     for dir in dirs {
         super::throw_if_cancelled(signal)?;
         let project = nearest_project(&dir, Some(root.as_path()), &mut caches.csharp.projects);
-        lines.push(format!("{dir}={}", project.fingerprint()));
+        layout.insert(dir, Value::String(project.fingerprint()));
     }
-    let fingerprint = lines.join("\n");
     super::throw_if_cancelled(signal)?;
     let previous = store.resolver_state(PROJECT_LAYOUT_KEY)?;
+    let fingerprint = Value::Object(layout.clone()).to_string();
     if previous.as_deref() != Some(fingerprint.as_str()) {
-        if previous.is_some() {
-            let _ = store.requeue_language_resolutions("csharp")?;
+        if previous
+            .as_deref()
+            .is_some_and(|old| project_ownership_changed(old, &layout))
+        {
+            store.requeue_language_resolutions("csharp")?;
         }
         store.set_resolver_state(PROJECT_LAYOUT_KEY, &fingerprint)?;
     }
     Ok(())
+}
+
+fn project_ownership_changed(previous: &str, layout: &serde_json::Map<String, Value>) -> bool {
+    let Ok(previous) = serde_json::from_str::<serde_json::Map<String, Value>>(previous) else {
+        return true;
+    };
+    layout
+        .iter()
+        .any(|(dir, owner)| previous.get(dir).is_some_and(|old| old != owner))
 }
 
 /// Entity IDs of the calling C# owner followed by any enclosing non-type
@@ -249,7 +261,9 @@ pub(super) fn resolve_call(
                 super::ReceiverBinding::Known(bound) if head == receiver => {
                     resolve_typed_member(store, snapshot, stored, &bound, hits, caches)?
                 }
-                super::ReceiverBinding::Absent => {
+                super::ReceiverBinding::Absent
+                    if !value_member_shadows_type(store, snapshot, stored, name, caches)? =>
+                {
                     resolve_typed_member(store, snapshot, stored, receiver, hits, caches)?
                 }
                 _ => None,
@@ -263,6 +277,37 @@ pub(super) fn resolve_call(
         },
         None => Outcome::Deferred,
     })
+}
+
+fn value_member_shadows_type(
+    store: &IndexStore,
+    snapshot: &ResolutionSnapshot,
+    stored: &StoredPendingRef,
+    name: &str,
+    caches: &mut RuleCaches,
+) -> crate::EngineResult<bool> {
+    let Some(hits) = snapshot.lookup_candidates(name) else {
+        return Ok(false);
+    };
+    let mut owners = HashSet::new();
+    for hit in hits
+        .iter()
+        .filter(|hit| hit.symbol_type == Some(SymbolType::Value))
+    {
+        if let Some(parent) = containing_entity(store, &hit.entity_id, caches)? {
+            owners.insert(parent);
+        }
+    }
+    if !owners.is_empty() {
+        for enclosing in enclosing_type_ids(store, snapshot, &stored.reference.owner_id, caches)? {
+            if let Some(entry) = entry_by_id(snapshot, &enclosing)
+                && !same_type_entity_ids(snapshot, stored, entry, caches).is_disjoint(&owners)
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// Resolves a C# bare or `this`-qualified call against enclosing **type**
@@ -616,7 +661,7 @@ fn resolve_type_candidates<'s>(
 
     // 3. Narrow by enclosing scopes (nested types, enclosing namespaces, global).
     if !exact_global {
-        candidates = narrow_type_hits(&owner_scopes, &head_path, candidates);
+        candidates = narrow_type_hits(&owner_scopes, &head_path, &candidates);
     }
     if candidates.is_empty() {
         return Ok(None);
@@ -820,16 +865,13 @@ fn file_using_aliases(
 }
 
 /// Narrows C# type candidates to the nearest enclosing scope of the caller
-/// (nested types, enclosing namespaces, then the global namespace), falling
-/// back to the full candidate set when none matches.
+/// (nested types, enclosing namespaces, then the global namespace). An
+/// unrelated namespace is not visible merely because its type is unique.
 fn narrow_type_hits<'s>(
     owner_scopes: &[String],
     head: &str,
-    hits: Vec<&'s NameIndexEntry>,
+    hits: &[&'s NameIndexEntry],
 ) -> Vec<&'s NameIndexEntry> {
-    if hits.len() < 2 {
-        return hits;
-    }
     for scope in owner_scopes
         .iter()
         .map(String::as_str)
@@ -849,17 +891,17 @@ fn narrow_type_hits<'s>(
             return narrowed;
         }
     }
-    hits
+    Vec::new()
 }
 
 /// Selects a single C# callable candidate using explicit generic type-argument
 /// arity (`Parse<int>`) and parameter arity (staying conservative whenever any
 /// candidate uses optional or `params` parameters).
-fn select_callable<'s>(
+fn select_callable(
     arity: Option<usize>,
     explicit_type_arity: Option<u32>,
-    mut candidates: Vec<&'s NameIndexEntry>,
-) -> Option<&'s NameIndexEntry> {
+    mut candidates: Vec<&NameIndexEntry>,
+) -> Option<&NameIndexEntry> {
     if candidates.is_empty() {
         return None;
     }
@@ -1124,4 +1166,21 @@ fn same_project_for_partial(left: &CSharpProject, right: &CSharpProject) -> bool
 /// same-project types over sibling projects.
 fn same_project_preference(caller: &CSharpProject, candidate: &CSharpProject) -> bool {
     caller == candidate
+}
+
+#[cfg(test)]
+mod tests {
+    use super::project_ownership_changed;
+
+    #[test]
+    fn csharp_layout_only_invalidates_changed_existing_owners() {
+        let old = r#"{"app":"single:app/App.csproj","app/src":"single:app/App.csproj"}"#;
+        let mut layout = serde_json::from_str(old).expect("old layout");
+        assert!(!project_ownership_changed(old, &layout));
+        layout.insert("app/new".into(), "single:app/App.csproj".into());
+        layout.remove("app");
+        assert!(!project_ownership_changed(old, &layout));
+        layout.insert("app/src".into(), "single:app/src/Nested.csproj".into());
+        assert!(project_ownership_changed(old, &layout));
+    }
 }

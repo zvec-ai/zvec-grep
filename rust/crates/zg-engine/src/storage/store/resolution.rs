@@ -474,7 +474,7 @@ fn skip_csharp_attributes(mut slice: &str) -> &str {
     }
 }
 
-/// Whether a C# signature declares a constructor for `name`: optional
+/// Whether a C# signature declares an instance constructor for `name`: optional
 /// attributes and constructor modifiers followed directly by `name(...)` with
 /// no return type. Immune to `: base(...)` / `: this(...)` initializers and
 /// distinct from methods named after their enclosing class (`Item Item()`).
@@ -487,7 +487,6 @@ fn csharp_constructor_signature(signature: &str, name: &str) -> bool {
             "private",
             "protected",
             "internal",
-            "static",
             "unsafe",
             "extern",
             "partial",

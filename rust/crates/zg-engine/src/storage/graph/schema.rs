@@ -236,4 +236,11 @@ CREATE TABLE IF NOT EXISTS zg_resolver_state (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 ) STRICT;
+CREATE TABLE IF NOT EXISTS zg_csharp_dependencies (
+    file_id INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    declared INTEGER NOT NULL,
+    PRIMARY KEY (file_id, declared, name)
+) WITHOUT ROWID, STRICT;
+CREATE INDEX IF NOT EXISTS csharp_dependency_name ON zg_csharp_dependencies(name, file_id) WHERE declared = 0;
 ";

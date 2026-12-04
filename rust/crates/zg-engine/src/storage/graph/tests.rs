@@ -1393,6 +1393,7 @@ fn schema_keeps_edges_and_the_stale_evidence_and_enforces_json_objects() {
         [
             "edges",
             "sqlite_sequence",
+            "zg_csharp_dependencies",
             "zg_file_preprocessor",
             "zg_resolver_state",
             "zg_stale_names"
