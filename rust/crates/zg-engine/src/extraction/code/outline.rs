@@ -91,18 +91,23 @@ pub(crate) fn code_outline(
             details.insert(0, "members:".into());
         }
     } else {
-        let call_root = if format == FileFormat::Go {
+        let (call_root, skip_nested) = if format == FileFormat::Go {
             // Standalone interface method signatures can parse as call expressions.
             // Only Go functions and methods with bodies can contribute calls.
-            find_entity(root, adapter, bytes, metadata.symbol_name.as_deref())
+            let body = find_entity(root, adapter, bytes, metadata.symbol_name.as_deref())
                 .filter(|node| {
                     matches!(node.kind(), "function_declaration" | "method_declaration")
                 })?
-                .child_by_field_name("body")?
+                .child_by_field_name("body")?;
+            (body, None)
+        } else if format == FileFormat::CSharp {
+            let entity =
+                find_entity(root, adapter, bytes, metadata.symbol_name.as_deref()).unwrap_or(root);
+            (entity, Some(adapter))
         } else {
-            root
+            (root, None)
         };
-        collect_calls(call_root, bytes, &mut details);
+        collect_calls(call_root, bytes, skip_nested, &mut details);
         if details.is_empty() {
             return None;
         }
@@ -260,7 +265,12 @@ fn collect_members(
     }
 }
 
-fn collect_calls(root: Node<'_>, source: &[u8], calls: &mut Vec<String>) {
+fn collect_calls(
+    root: Node<'_>,
+    source: &[u8],
+    skip_nested: Option<&LanguageAdapter>,
+    calls: &mut Vec<String>,
+) {
     // An explicit stack avoids recursion on deeply nested expressions.
     let mut pending = vec![root];
     while let Some(node) = pending.pop() {
@@ -292,7 +302,7 @@ fn collect_calls(root: Node<'_>, source: &[u8], calls: &mut Vec<String>) {
                 let name = name.strip_prefix("new ").unwrap_or(&name).trim();
                 if name.chars().count() <= MAX_LINE_CHARS
                     && name.chars().any(|character| {
-                        character.is_ascii_alphabetic() || matches!(character, '_' | '$')
+                        character.is_alphabetic() || matches!(character, '_' | '$')
                     })
                     && !calls.iter().any(|call| call == name)
                 {
@@ -303,7 +313,13 @@ fn collect_calls(root: Node<'_>, source: &[u8], calls: &mut Vec<String>) {
         pending.extend(
             named_children(node)
                 .into_iter()
-                .filter(|child| !is_call_scan_barrier(*child))
+                .filter(|child| {
+                    !is_call_scan_barrier(*child)
+                        && !skip_nested.is_some_and(|adapter| {
+                            *child != root
+                                && (adapter.is_entity(*child) || adapter.is_scope(*child))
+                        })
+                })
                 .rev(),
         );
     }

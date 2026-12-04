@@ -2250,3 +2250,178 @@ async fn csharp_dotted_namespaces_and_same_named_properties_resolve_parameter_ty
     })
     .await;
 }
+
+#[tokio::test]
+async fn csharp_new_expression_reaches_the_type_not_a_same_named_method() {
+    check_case(Case {
+        name: "csharp_new_expression_reaches_the_type_not_a_same_named_method",
+        files: vec![SourceFile {
+            path: "Maker.cs",
+            source: concat!(
+                "namespace App;\n",
+                "class Item {}\n",
+                "class Maker {\n",
+                "    Item Item() => new Item();\n",
+                "}\n",
+            ),
+        }],
+        queries: vec![Query {
+            operation: "callees",
+            symbol: "App::Maker::Item",
+            expected: json!([{"name": "App::Maker::Item", "edges": [
+                {"symbol": {"name": "App::Item"}, "line": 4}
+            ]}]),
+            ..Query::default()
+        }],
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn csharp_calls_require_a_visible_owner_and_unambiguous_overload() {
+    check_case(Case {
+        name: "csharp_calls_require_a_visible_owner_and_unambiguous_overload",
+        files: vec![SourceFile {
+            path: "Calls.cs",
+            source: concat!(
+                "class Decoy { public static void Flush() {} }\n",
+                "namespace App {\n",
+                "using Decoy = System.IO.MemoryStream;\n",
+                "using static Helpers;\n",
+                "class Box<T> { public Box(T value) {} }\n",
+                "class Other { public void Flush() {} }\n",
+                "class C { void Flush() {} void Pick(string s) {} void Pick<T>(T value) {}\n",
+                "void Run(Other @this, Decoy Decoy, C c) {\n",
+                "@this.Flush();\n",
+                "Decoy.Flush();\n",
+                "c.Pick(1);\n",
+                "new Box<int>(1);\n",
+                "{ void Local() {} Local(); }\n",
+                "Local();\n",
+                "} } }\n",
+                "static class Helpers { public static void Local() {} }\n",
+            ),
+        }],
+        queries: vec![Query {
+            operation: "callees",
+            symbol: "App::C::Run",
+            expected: json!([{"name": "App::C::Run", "edges": [
+                {"symbol": {"name": "App::Other::Flush"}, "line": 9},
+                {"symbol": {"name": "App::Box::Box"}, "line": 12},
+                {"symbol": {"name": "App::C::Run::Local"}, "line": 13}
+            ]}]),
+            ..Query::default()
+        }],
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn csharp_conditional_namespace_branches_do_not_nest() {
+    check_case(Case {
+        name: "csharp_conditional_namespace_branches_do_not_nest",
+        files: vec![SourceFile {
+            path: "Conditional.cs",
+            source: "#if false\nnamespace Wrong;\n#else\nnamespace Right;\nclass Item { public void Flush() {} }\n#endif\nclass C { void Run(global::Right.Item item) => item.Flush(); }\n",
+        }],
+        queries: vec![Query {
+            operation: "callees",
+            symbol: "Right::C::Run",
+            expected: json!([{"name": "Right::C::Run", "edges": [
+                {"symbol": {"name": "Right::Item::Flush"}, "line": 7}
+            ]}]),
+            ..Query::default()
+        }],
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn csharp_self_is_an_ordinary_identifier_not_the_current_instance() {
+    check_case(Case {
+        name: "csharp_self_is_an_ordinary_identifier_not_the_current_instance",
+        files: vec![SourceFile {
+            path: "SelfParam.cs",
+            source: concat!(
+                "namespace App;\n",
+                "class Other {\n",
+                "    public void Flush() {}\n",
+                "}\n",
+                "class C {\n",
+                "    public void Flush() {}\n",
+                "    public void Run(Other self) => self.Flush();\n",
+                "}\n",
+            ),
+        }],
+        queries: vec![Query {
+            operation: "callees",
+            symbol: "App::C::Run",
+            expected: json!([{"name": "App::C::Run", "edges": [
+                {"symbol": {"name": "App::Other::Flush"}, "line": 7}
+            ]}]),
+            ..Query::default()
+        }],
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn csharp_local_function_is_visible_only_inside_its_block() {
+    check_case(Case {
+        name: "csharp_local_function_is_visible_only_inside_its_block",
+        files: vec![SourceFile {
+            path: "Blocks.cs",
+            source: concat!(
+                "namespace App;\n",
+                "class C {\n",
+                "    void F() {}\n",
+                "    void Run() {\n",
+                "        {\n",
+                "            void F() {}\n",
+                "            F();\n",
+                "        }\n",
+                "        F();\n",
+                "    }\n",
+                "}\n",
+            ),
+        }],
+        queries: vec![Query {
+            operation: "callees",
+            symbol: "App::C::Run",
+            expected: json!([{"name": "App::C::Run", "edges": [
+                {"symbol": {"name": "App::C::Run::F"}, "line": 7},
+                {"symbol": {"name": "App::C::F"}, "line": 9}
+            ]}]),
+            ..Query::default()
+        }],
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn csharp_captured_parameter_shadows_members_when_the_outer_method_is_overloaded() {
+    check_case(Case {
+        name: "csharp_captured_parameter_shadows_members_when_the_outer_method_is_overloaded",
+        files: vec![SourceFile {
+            path: "Overloads.cs",
+            source: concat!(
+                "namespace App;\n",
+                "class C {\n",
+                "    void Tick() {}\n",
+                "    void Run(System.Action Tick) {\n",
+                "        void Local() { Tick(); }\n",
+                "        Local();\n",
+                "    }\n",
+                "    void Run(int value) {}\n",
+                "}\n",
+            ),
+        }],
+        queries: vec![Query {
+            operation: "callees",
+            symbol: "App::C::Run::Local",
+            expected: json!([{"name": "App::C::Run::Local", "edges": []}]),
+            ..Query::default()
+        }],
+    })
+    .await;
+}

@@ -470,7 +470,10 @@ impl LanguageAdapter {
     /// `self`/`cls`, Go's separate receiver field). Non-function entities
     /// yield `None`.
     pub(super) fn extract_arity(self, node: Node<'_>, source: &[u8]) -> Option<usize> {
-        if self.kind == Language::CSharp && self.classify(node) != Some(SymbolType::Function) {
+        if self.kind == Language::CSharp
+            && node.kind() != "delegate_declaration"
+            && self.classify(node) != Some(SymbolType::Function)
+        {
             return None;
         }
         if matches!(self.kind, Language::C | Language::Cpp) && !is_c_function_type(node.kind()) {
@@ -1424,21 +1427,25 @@ fn append_signature(
         .child_by_field_name("body")
         .filter(|_| node.kind() != "conditional_expression")
         .or_else(|| {
-            named_children(node).into_iter().find(|child| {
-                matches!(
-                    child.kind(),
-                    "statement_block"
-                        | "compound_statement"
-                        | "block"
-                        | "class_body"
-                        | "declaration_list"
-                        | "field_declaration_list"
-                        | "property_hook_list"
-                )
-            })
+            let mut cursor = node.walk();
+            node.named_children(&mut cursor)
+                .take_while(|child| child.start_byte() < end_byte)
+                .find(|child| {
+                    matches!(
+                        child.kind(),
+                        "statement_block"
+                            | "compound_statement"
+                            | "block"
+                            | "class_body"
+                            | "declaration_list"
+                            | "field_declaration_list"
+                            | "property_hook_list"
+                    )
+                })
         });
     let mut offset = node.start_byte();
-    for child in named_children(node) {
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
         if child.start_byte() >= end_byte {
             break;
         }

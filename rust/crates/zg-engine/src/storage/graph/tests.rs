@@ -1387,13 +1387,14 @@ fn schema_keeps_edges_and_the_stale_evidence_and_enforces_json_objects() {
         .expect("rows");
     // Names, ownership and paths stay canonical in zvec; the graph holds the
     // edges, the evidence a pass recorded but has not requeued yet, and the
-    // preprocessor timeline the resolver replays.
+    // preprocessor timeline and resolver fingerprints the resolver replays.
     assert_eq!(
         names,
         [
             "edges",
             "sqlite_sequence",
             "zg_file_preprocessor",
+            "zg_resolver_state",
             "zg_stale_names"
         ]
     );

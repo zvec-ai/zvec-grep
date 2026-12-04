@@ -86,6 +86,7 @@ pub(crate) fn initialize(connection: &mut Connection, allow_create: bool) -> Res
     replace_stale_indexes(&tx)?;
     tx.execute_batch(INVALIDATION)?;
     tx.execute_batch(PREPROCESSOR)?;
+    tx.execute_batch(RESOLVER_STATE)?;
     tx.commit()?;
     Ok(())
 }
@@ -223,5 +224,16 @@ CREATE TABLE IF NOT EXISTS zg_file_preprocessor (
     file_id INTEGER PRIMARY KEY CHECK (file_id BETWEEN 0 AND 4294967295),
     directives TEXT NOT NULL
         CHECK (json_valid(directives) AND json_type(directives) = 'array')
+) STRICT;
+";
+
+// Lightweight resolver-owned workspace fingerprints (such as the C# `.csproj`
+// project layout) persisted across incremental runs so out-of-band build-file
+// changes requeue affected resolutions. Created on every writable open so
+// existing databases gain it without a rebuild.
+const RESOLVER_STATE: &str = "
+CREATE TABLE IF NOT EXISTS zg_resolver_state (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
 ) STRICT;
 ";

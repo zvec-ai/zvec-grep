@@ -452,6 +452,32 @@ fn walk_entity_node<'tree>(
                         (end.row + 1, end.column),
                     );
                 }
+            } else if format == FileFormat::CSharp {
+                if matches!(
+                    entity.kind(),
+                    "method_declaration"
+                        | "constructor_declaration"
+                        | "local_function_statement"
+                        | "property_declaration"
+                        | "indexer_declaration"
+                        | "operator_declaration"
+                        | "conversion_operator_declaration"
+                        | "destructor_declaration"
+                        | "event_declaration"
+                ) {
+                    graph_context.register_function_scope(entity_index);
+                }
+                if entity.kind() == "local_function_statement"
+                    && let Some(block) = entity.parent()
+                {
+                    let start = block.start_position();
+                    let end = block.end_position();
+                    graph_context.register_item_extent(
+                        entity_index,
+                        (start.row + 1, start.column),
+                        (end.row + 1, end.column),
+                    );
+                }
             }
         }
         graph_context.add_contains_edge(
@@ -526,7 +552,14 @@ fn walk_entity_node<'tree>(
         } else {
             None
         };
-        scan_call_edges(entity.node, entity_index, source, graph_context, boundary);
+        scan_call_edges(
+            entity.node,
+            entity_index,
+            source,
+            format,
+            graph_context,
+            boundary,
+        );
         scan_binding_declarations(
             entity.node,
             entity_index,
@@ -636,6 +669,79 @@ fn walk_body_types<'tree>(
     }
 }
 
+/// Outcome of walking a top-level C# node for `file_scoped_namespace_declaration`
+/// propagation across conditional compilation blocks (`#if`).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+enum CSharpFileNamespace {
+    #[default]
+    None,
+    Definite {
+        name: String,
+        owner: Option<usize>,
+    },
+    Ambiguous,
+}
+
+fn eval_csharp_preproc_condition(node: Node<'_>, source: &[u8]) -> Option<bool> {
+    match node.kind() {
+        "boolean_literal" => match node.utf8_text(source).ok()?.trim() {
+            "true" => Some(true),
+            "false" => Some(false),
+            _ => None,
+        },
+        "parenthesized_expression" => eval_csharp_preproc_condition(node.named_child(0)?, source),
+        "unary_expression" => {
+            let op = node
+                .child_by_field_name("operator")?
+                .utf8_text(source)
+                .ok()?;
+            let arg = eval_csharp_preproc_condition(node.child_by_field_name("argument")?, source)?;
+            (op == "!").then_some(!arg)
+        }
+        "binary_expression" => {
+            let op = node
+                .child_by_field_name("operator")?
+                .utf8_text(source)
+                .ok()?;
+            let left = eval_csharp_preproc_condition(node.child_by_field_name("left")?, source);
+            let right = eval_csharp_preproc_condition(node.child_by_field_name("right")?, source);
+            match op {
+                "&&" => match (left, right) {
+                    (Some(false), _) | (_, Some(false)) => Some(false),
+                    (Some(true), Some(true)) => Some(true),
+                    _ => None,
+                },
+                "||" => match (left, right) {
+                    (Some(true), _) | (_, Some(true)) => Some(true),
+                    (Some(false), Some(false)) => Some(false),
+                    _ => None,
+                },
+                "==" => Some(left? == right?),
+                "!=" => Some(left? != right?),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn merge_csharp_file_namespace_branches(
+    then_ns: CSharpFileNamespace,
+    else_ns: CSharpFileNamespace,
+) -> CSharpFileNamespace {
+    match (then_ns, else_ns) {
+        (CSharpFileNamespace::None, CSharpFileNamespace::None) => CSharpFileNamespace::None,
+        (
+            CSharpFileNamespace::Definite { name: left, .. },
+            CSharpFileNamespace::Definite { name: right, .. },
+        ) if left == right => CSharpFileNamespace::Definite {
+            name: left,
+            owner: None,
+        },
+        _ => CSharpFileNamespace::Ambiguous,
+    }
+}
+
 fn walk_code_node<'tree>(
     node: Node<'tree>,
     adapter: &LanguageAdapter,
@@ -645,11 +751,50 @@ fn walk_code_node<'tree>(
     graph_context: &mut WalkContext,
     format: FileFormat,
 ) {
-    let mut breadcrumb = std::borrow::Cow::Borrowed(breadcrumb);
+    let _ = walk_code_node_inner(
+        node,
+        adapter,
+        source,
+        breadcrumb,
+        out,
+        graph_context,
+        format,
+    );
+}
+
+// Mirrors the entity walk: one pass owns scope entry, file-scoped namespace
+// propagation and conditional-compilation branches.
+#[allow(clippy::too_many_lines)]
+fn walk_code_node_inner<'tree>(
+    node: Node<'tree>,
+    adapter: &LanguageAdapter,
+    source: &[u8],
+    breadcrumb: &[String],
+    out: &mut Vec<CodeEntity<'tree>>,
+    graph_context: &mut WalkContext,
+    format: FileFormat,
+) -> CSharpFileNamespace {
+    let parent_breadcrumb = breadcrumb;
+    let mut breadcrumb = std::borrow::Cow::Borrowed(parent_breadcrumb);
     let mut file_namespace_scopes = 0;
+    let mut file_namespace = CSharpFileNamespace::None;
+    let mut uncertain_namespace = false;
+    let is_csharp_preproc_branch =
+        format == FileFormat::CSharp && matches!(node.kind(), "preproc_if" | "preproc_elif");
+    let condition_id = is_csharp_preproc_branch
+        .then(|| node.child_by_field_name("condition").map(|cond| cond.id()))
+        .flatten();
+    let alternative = is_csharp_preproc_branch
+        .then(|| node.child_by_field_name("alternative"))
+        .flatten();
+
     for child in named_children(node) {
+        if condition_id == Some(child.id()) || alternative == Some(child) {
+            continue;
+        }
         let is_scope = adapter.is_scope(child);
         let is_entity = adapter.is_entity(child);
+        let entity_start = out.len();
 
         let scope_entity_index = is_entity.then(|| {
             walk_entity_node(
@@ -701,7 +846,7 @@ fn walk_code_node<'tree>(
             if is_import_node(child, format) {
                 collect_import_edge(child, source, format, graph_context);
             }
-            walk_code_node(
+            let nested_ns = walk_code_node_inner(
                 child,
                 adapter,
                 source,
@@ -710,21 +855,73 @@ fn walk_code_node<'tree>(
                 graph_context,
                 format,
             );
+            if format == FileFormat::CSharp {
+                match nested_ns {
+                    CSharpFileNamespace::None => {}
+                    CSharpFileNamespace::Definite { name, owner } => {
+                        breadcrumb.to_mut().push(name.clone());
+                        if let Some(owner) = owner {
+                            graph_context.push_scope(owner);
+                            file_namespace_scopes += 1;
+                        }
+                        file_namespace = CSharpFileNamespace::Definite { name, owner };
+                    }
+                    CSharpFileNamespace::Ambiguous => {
+                        uncertain_namespace = true;
+                        file_namespace = CSharpFileNamespace::Ambiguous;
+                    }
+                }
+            }
+        }
+        // When an indeterminate `#if` branch declared a file-scoped namespace,
+        // subsequent top-level declarations cannot safely claim the global
+        // namespace for cross-file resolution.
+        if uncertain_namespace && graph_context.is_collecting() {
+            for entity in &mut out[entity_start..] {
+                entity.has_internal_linkage = true;
+            }
         }
         // A file-scoped namespace owns subsequent siblings, not a body node.
         if format == FileFormat::CSharp
             && child.kind() == "file_scoped_namespace_declaration"
             && let Some(name) = adapter.extract_name(child, source)
         {
-            breadcrumb.to_mut().push(name);
+            breadcrumb.to_mut().push(name.clone());
             if let Some(owner) = scope_entity_index {
                 graph_context.push_scope(owner);
                 file_namespace_scopes += 1;
             }
+            file_namespace = CSharpFileNamespace::Definite {
+                name,
+                owner: scope_entity_index,
+            };
         }
     }
     for _ in 0..file_namespace_scopes {
         graph_context.pop_scope();
+    }
+    if is_csharp_preproc_branch {
+        let alternative_ns = alternative.map_or(CSharpFileNamespace::None, |branch| {
+            walk_code_node_inner(
+                branch,
+                adapter,
+                source,
+                parent_breadcrumb,
+                out,
+                graph_context,
+                format,
+            )
+        });
+        match node
+            .child_by_field_name("condition")
+            .and_then(|cond| eval_csharp_preproc_condition(cond, source))
+        {
+            Some(true) => file_namespace,
+            Some(false) => alternative_ns,
+            None => merge_csharp_file_namespace_branches(file_namespace, alternative_ns),
+        }
+    } else {
+        file_namespace
     }
 }
 
@@ -1307,6 +1504,9 @@ public partial class Worker : IWorker {
             };
             assert_eq!(metadata.language, Some(CodeLanguage::CSharp), "{name}");
             assert_eq!(metadata.symbol_type, Some(kind), "{name}");
+            if name == "Transform" {
+                assert_eq!(metadata.arity, Some(1));
+            }
             assert_source_backed(&source, entity);
         }
         for (name, expected) in [

@@ -82,6 +82,10 @@ pub(super) fn import_vocabulary_for(format: FileFormat) -> Option<ImportVocabula
             // the first identifier-like named child instead.
             module_fields: &[],
         },
+        FileFormat::CSharp => ImportVocabulary {
+            import_types: &["using_directive"],
+            module_fields: &[],
+        },
         FileFormat::C | FileFormat::Cpp => C_IMPORT_VOCABULARY,
         FileFormat::Rust => ImportVocabulary {
             import_types: &["use_declaration_list", "use_declaration"],
