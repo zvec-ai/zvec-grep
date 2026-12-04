@@ -21,10 +21,16 @@ fn open_fixture(root: &Path, models: &ModelRuntimeManager) -> IndexStore {
     let workspace = read_workspace_manifest(root, &layout)
         .expect("read")
         .expect("index");
-    let acquired =
-        acquire_index_models(models, Some(&workspace), &empty_index_options(root), false)
-            .expect("models");
+    let acquired = acquire_index_models(
+        models,
+        Some(&workspace),
+        &empty_index_options(root),
+        false,
+        workspace.index().descriptor().expect("descriptor").fts(),
+    )
+    .expect("models");
     IndexStore::open(WorkspaceIndexStorageOptions::ReadWrite {
+        fts: workspace.index().descriptor().expect("descriptor").fts(),
         storage_path: layout.index_dir().to_path_buf(),
         graph_enabled: false,
         embeddings: acquired
