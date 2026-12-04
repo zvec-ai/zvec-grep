@@ -14,10 +14,10 @@ use super::{
 };
 
 const DEFAULT_MARKDOWN_CHUNK_CHARS: usize = 3_600;
-const DEFAULT_MARKDOWN_CHUNK_OVERLAP_CHARS: usize = 540;
+pub(super) const DEFAULT_MARKDOWN_CHUNK_OVERLAP_CHARS: usize = 540;
 // Keep several retrieval windows of context, with stable entity boundaries
 // even when a different embedding model changes the fragment budget.
-const MAX_SECTION_ENTITY_CHARS: usize = 4 * DEFAULT_MARKDOWN_CHUNK_CHARS;
+pub(super) const MAX_SECTION_ENTITY_CHARS: usize = 4 * DEFAULT_MARKDOWN_CHUNK_CHARS;
 
 pub(super) fn extract(
     source: &TextSource,
@@ -28,10 +28,8 @@ pub(super) fn extract(
     }
     validate_formats(&source.formats)?;
     let (max_chars, overlap_chars) = resolve_options(options)?;
-    let lines = source.text.split('\n').collect::<Vec<_>>();
     let source_map = TextSourceMap::new(&source.text);
-    let headings = scan_headings(&lines, source_map.line_starts());
-    let sections = split_sections(&source.text, &headings)?;
+    let sections = section_ranges(&source.text, source_map.line_starts())?;
     if sections.is_empty() {
         return Ok(extract_plain_text_entities(
             source,
@@ -40,11 +38,9 @@ pub(super) fn extract(
         ));
     }
     let mut entities = Vec::new();
-    for section in sections {
-        let metadata = markdown_metadata(&section);
+    for (mut remaining, metadata) in sections {
         let (content_max, content_overlap) =
             chunk_options_for_metadata(max_chars, overlap_chars, Some(&metadata));
-        let mut remaining = section.range;
         while !remaining.is_empty() {
             let end = remaining.start + section_entity_cut(&source.text[remaining.clone()]);
             let part = remaining.start..end;
@@ -67,7 +63,23 @@ pub(super) fn extract(
     Ok(entities)
 }
 
-fn section_entity_cut(text: &str) -> usize {
+/// Keep each original section distinct, even when sibling titles match.
+pub(super) fn section_ranges(
+    text: &str,
+    line_starts: &[usize],
+) -> Result<Vec<(std::ops::Range<usize>, EntityMetadata)>, EngineError> {
+    let lines = text.split('\n').collect::<Vec<_>>();
+    let headings = scan_headings(&lines, line_starts);
+    Ok(split_sections(text, &headings)?
+        .into_iter()
+        .map(|section| {
+            let metadata = markdown_metadata(&section);
+            (section.range, metadata)
+        })
+        .collect())
+}
+
+pub(super) fn section_entity_cut(text: &str) -> usize {
     let cut = text_cut(text, MAX_SECTION_ENTITY_CHARS);
     if cut == text.len() {
         return cut;
@@ -100,7 +112,7 @@ fn section_entity_cut(text: &str) -> usize {
     )
 }
 
-fn resolve_options(options: ChunkOptions) -> Result<(usize, usize), EngineError> {
+pub(super) fn resolve_options(options: ChunkOptions) -> Result<(usize, usize), EngineError> {
     let max_chars = options
         .max_chunk_chars
         .unwrap_or(DEFAULT_MARKDOWN_CHUNK_CHARS);

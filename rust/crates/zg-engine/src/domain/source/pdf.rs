@@ -229,6 +229,18 @@ impl PdfSourceMap {
         Ok(())
     }
 
+    /// Ordered parts of a validated map that intersect the selection.
+    pub(crate) fn parts_in(&self, range: Range<usize>) -> &[PdfSourcePart] {
+        if range.is_empty() {
+            return &[];
+        }
+        let first = self
+            .parts
+            .partition_point(|part| part.range.end <= range.start);
+        let rest = &self.parts[first..];
+        &rest[..rest.partition_point(|part| part.range.start < range.end)]
+    }
+
     /// Selects an entity or fragment and rebases its source parts.
     pub(crate) fn slice(&self, range: Range<usize>, text: &str) -> EngineResult<Self> {
         if range.start > range.end || range.end > self.text_len || range.len() != text.len() {
@@ -237,15 +249,12 @@ impl PdfSourceMap {
             ));
         }
         let parts = self
-            .parts
+            .parts_in(range.clone())
             .iter()
-            .filter_map(|part| {
-                let start = part.range.start.max(range.start);
-                let end = part.range.end.min(range.end);
-                (start < end).then(|| PdfSourcePart {
-                    range: start - range.start..end - range.start,
-                    block: part.block.clone(),
-                })
+            .map(|part| PdfSourcePart {
+                range: part.range.start.max(range.start) - range.start
+                    ..part.range.end.min(range.end) - range.start,
+                block: part.block.clone(),
             })
             .collect();
         let selected = Self {
