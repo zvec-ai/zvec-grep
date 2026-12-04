@@ -929,7 +929,9 @@ pub struct SearchInput {
     /// Ordered case-insensitive rg glob rules, applied after globs.
     pub insensitive_globs: Option<PathListInput>,
     /// Ripgrep type names, such as ts, py, h or cpp.
+    #[schemars(default, schema_with = "file_type_list_schema")]
     pub file_types: Option<PathListInput>,
+    #[schemars(default, schema_with = "file_type_list_schema")]
     pub excluded_file_types: Option<PathListInput>,
     /// Formats inferred from indexed file names, such as rust or markdown; source contents are not inspected.
     pub included_formats: Option<PathListInput>,
@@ -1672,29 +1674,31 @@ fn normalize_query_globs(
     Ok(rules)
 }
 
-fn normalize_types(input: Option<PathListInput>, field: &str) -> Result<Vec<String>, String> {
-    let is_scalar = matches!(input, Some(PathListInput::One(_)));
-    let values = normalize_path_list(input, field)?;
-    match (resolve_file_types(&values), values.as_slice()) {
-        (Err(error @ ignore::Error::UnrecognizedFileType(_)), [encoded])
-            if is_scalar && encoded.starts_with('[') =>
-        {
-            let decoded =
-                serde_json::from_str::<Vec<String>>(encoded).map_err(|_| error.to_string())?;
-            let decoded = PathListInput::Many(decoded).normalized(field)?;
-            resolve_file_types(&decoded)
-        }
-        (result, _) => result,
-    }
-    .map_err(|error| error.to_string())
+fn file_type_list_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    let native = generator.subschema_for::<Option<PathListInput>>();
+    schemars::json_schema!({
+        "anyOf": [native, { "type": "string", "pattern": r"^\s*\[", "contentMediaType": "application/json" }]
+    })
 }
 
-fn resolve_file_types(values: &[String]) -> Result<Vec<String>, ignore::Error> {
+fn normalize_types(input: Option<PathListInput>, field: &str) -> Result<Vec<String>, String> {
+    // A ripgrep type name cannot start with '['. Decode the envelope before
+    // checking the list length and the length of each individual type name.
+    let input = match input {
+        Some(PathListInput::One(value)) if value.trim_start().starts_with('[') => {
+            Some(match serde_json::from_str::<Vec<String>>(value.trim()) {
+                Ok(types) => PathListInput::Many(types),
+                Err(_) => PathListInput::One(value),
+            })
+        }
+        other => other,
+    };
+    let values = normalize_path_list(input, field)?;
     let mut builder = ignore::types::TypesBuilder::new();
     builder.add_defaults();
     let definitions = builder.definitions();
     let values: Vec<_> = values
-        .iter()
+        .into_iter()
         .map(|value| {
             let name = value.to_lowercase();
             if definitions
@@ -1723,7 +1727,7 @@ fn resolve_file_types(values: &[String]) -> Result<Vec<String>, ignore::Error> {
     for value in &values {
         builder.select(value);
     }
-    builder.build()?;
+    builder.build().map_err(|error| error.to_string())?;
     Ok(values)
 }
 
