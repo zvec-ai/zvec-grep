@@ -46,6 +46,16 @@ pub(super) const ADAPTER: LanguageAdapter = LanguageAdapter {
     ],
 };
 
+pub(super) fn parameter_count(parameters: Node<'_>) -> usize {
+    // A `params` parameter exposes its type and name directly on the list.
+    let mut cursor = parameters.walk();
+    parameters
+        .named_children(&mut cursor)
+        .filter(|parameter| parameter.kind() == "parameter")
+        .count()
+        + usize::from(parameters.child_by_field_name("name").is_some())
+}
+
 pub(super) fn resolve_entities(node: Node<'_>) -> Vec<Node<'_>> {
     if matches!(node.kind(), "field_declaration" | "event_field_declaration")
         && let Some(variables) = named_children(node)

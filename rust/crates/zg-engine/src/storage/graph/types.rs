@@ -55,10 +55,9 @@ pub(crate) struct NameIndexEntry {
     /// `Some(1)`, `void Parse<T>()` → `Some(1)`). Derived for the in-memory
     /// snapshot; `None` for other languages.
     pub csharp_generic_arity: Option<u32>,
-    /// Whether a C# callable declares optional (`=`) or `params` parameters,
-    /// where exact call-site argument counts cannot exclude the overload.
-    /// Derived for the in-memory snapshot; `false` for other languages.
-    pub has_variable_arity: bool,
+    /// Required parameter count and whether a trailing C# `params` accepts
+    /// additional arguments. Absent for fixed-arity declarations.
+    pub csharp_variable_arity: Option<(usize, bool)>,
     /// The parameter list the declared signature states, whitespace and
     /// pointer/reference spacing normalized; `None` when the signature carries
     /// no parameter list. An equal count can describe a different C++ overload,

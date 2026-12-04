@@ -467,9 +467,21 @@ impl LanguageAdapter {
 
     /// Counts a function-shaped entity's declared parameters, excluding the
     /// implicit receiver (Rust's `self_parameter`, Python's leading
-    /// `self`/`cls`, Go's separate receiver field). Non-function entities
-    /// yield `None`.
+    /// `self`/`cls`, Go's separate receiver field). C# types with primary
+    /// constructors carry their declared parameter count on the type.
     pub(super) fn extract_arity(self, node: Node<'_>, source: &[u8]) -> Option<usize> {
+        if self.kind == Language::CSharp
+            && matches!(
+                node.kind(),
+                "class_declaration" | "record_declaration" | "struct_declaration"
+            )
+        {
+            let mut cursor = node.walk();
+            let parameters = node
+                .named_children(&mut cursor)
+                .find(|child| child.kind() == "parameter_list")?;
+            return Some(csharp::parameter_count(parameters));
+        }
         if self.kind == Language::CSharp
             && node.kind() != "delegate_declaration"
             && self.classify(node) != Some(SymbolType::Function)
@@ -504,14 +516,7 @@ impl LanguageAdapter {
                 .child_by_field_name("parameters")?,
         };
         if self.kind == Language::CSharp {
-            // A `params` parameter exposes its type and name directly on the list.
-            return Some(
-                named_children(parameters)
-                    .into_iter()
-                    .filter(|parameter| parameter.kind() == "parameter")
-                    .count()
-                    + usize::from(parameters.child_by_field_name("name").is_some()),
-            );
+            return Some(csharp::parameter_count(parameters));
         }
         Some(
             named_children(parameters)

@@ -264,12 +264,14 @@ impl SymbolIndex {
                         }
                     })
                     .flatten(),
-                has_variable_arity: is_csharp
-                    && metadata.symbol_type == Some(SymbolType::Function)
-                    && metadata
+                csharp_variable_arity: if is_csharp && arity.is_some() {
+                    metadata
                         .signature
                         .as_deref()
-                        .is_some_and(csharp_has_variable_arity),
+                        .and_then(csharp_variable_arity)
+                } else {
+                    None
+                },
                 parameters: parameter_evidence(metadata.signature.as_deref()),
                 package: metadata.package.clone(),
                 has_internal_linkage: metadata.has_internal_linkage,
@@ -704,16 +706,16 @@ fn csharp_function_generic_arity(signature: &str) -> Option<u32> {
 
 /// Whether a C# callable signature declares any optional parameter (`=`) or
 /// `params` parameter array at top level of its parameter list.
-fn csharp_has_variable_arity(signature: &str) -> bool {
-    let Some((start, end)) = csharp_parameter_span(signature) else {
-        return false;
-    };
+fn csharp_variable_arity(signature: &str) -> Option<(usize, bool)> {
+    let (start, end) = csharp_parameter_span(signature)?;
     let params = &signature[start..end];
     let mut depth = 0usize;
     let mut in_string = false;
     let mut in_char = false;
     let mut escaped = false;
     let mut prev_was_at = false;
+    let mut position = 0;
+    let mut required = None;
     let mut token = String::new();
     for ch in params.chars().chain(std::iter::once(' ')) {
         if in_string {
@@ -742,7 +744,7 @@ fn csharp_has_variable_arity(signature: &str) -> bool {
         }
         if !token.is_empty() {
             if token == "params" && !prev_was_at {
-                return true;
+                return Some((required.unwrap_or(position), true));
             }
             token.clear();
             prev_was_at = false;
@@ -752,12 +754,15 @@ fn csharp_has_variable_arity(signature: &str) -> bool {
             '\'' => in_char = true,
             '(' | '[' | '{' | '<' => depth += 1,
             ')' | ']' | '}' | '>' => depth = depth.saturating_sub(1),
-            '=' if depth == 0 => return true,
+            '=' if depth == 0 => {
+                required.get_or_insert(position);
+            }
+            ',' if depth == 0 => position += 1,
             '@' if depth == 0 => prev_was_at = true,
             _ => prev_was_at = false,
         }
     }
-    false
+    required.map(|count| (count, false))
 }
 
 /// Constructors have no return type. Skip annotations, visibility and generic

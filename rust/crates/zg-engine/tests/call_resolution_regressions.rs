@@ -2334,6 +2334,7 @@ async fn csharp_qualified_static_calls_and_implicit_construction() {
                     "} }\n",
                     "class Result<T> { public static int Ok(T value) => 1; }\n",
                     "class View { int Result => 0; int Get() => Result<int>.Ok(1); }\n",
+                    "class Tuples { void Call() { N.Box<(int, int)>.Run(); Parse<int[,]>(); } void Parse<T>() {} }\n",
                 ),
             },
             SourceFile {
@@ -2364,7 +2365,56 @@ async fn csharp_qualified_static_calls_and_implicit_construction() {
                 ]}]),
                 ..Query::default()
             },
+            Query {
+                operation: "callees",
+                symbol: "Tuples::Call",
+                expected: json!([{"name": "Tuples::Call", "edges": [
+                    {"symbol": {"filePath": "Generic.cs", "name": "N::Box::Run"}, "line": 11},
+                    {"symbol": {"name": "Tuples::Parse"}, "line": 11}
+                ]}]),
+                ..Query::default()
+            },
         ],
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn csharp_aliases_primary_constructors_and_optional_overloads() {
+    check_case(Case {
+        name: "csharp_aliases_primary_constructors_and_optional_overloads",
+        files: vec![
+            SourceFile {
+                path: "Global.cs",
+                source: "public class Worker { public void Run() {} }",
+            },
+            SourceFile {
+                path: "Caller.cs",
+                source: concat!(
+                    "namespace App;\nusing W = Worker;\nusing G = global::Worker;\n",
+                    "class Worker { public void Run() {} }\n",
+                    "record Row(int Id);\n",
+                    "partial class Caller { void F() {} public void Call(W w, G g) {\n",
+                    "w.Run();\ng.Run();\nnew Row(1);\nthis.F();\nthis.F(1);\n} }\n",
+                ),
+            },
+            SourceFile {
+                path: "Overload.cs",
+                source: "namespace App; partial class Caller { void F(int x, int y = 0) {} }",
+            },
+        ],
+        queries: vec![Query {
+            operation: "callees",
+            symbol: "App::Caller::Call",
+            expected: json!([{"name":"App::Caller::Call","edges":[
+                {"symbol":{"name":"App::Worker::Run"},"line":7},
+                {"symbol":{"name":"Worker::Run"},"line":8},
+                {"symbol":{"name":"App::Row"},"line":9},
+                {"symbol":{"filePath":"Caller.cs","name":"App::Caller::F"},"line":10},
+                {"symbol":{"filePath":"Overload.cs","name":"App::Caller::F"},"line":11}
+            ]}]),
+            ..Query::default()
+        }],
     })
     .await;
 }

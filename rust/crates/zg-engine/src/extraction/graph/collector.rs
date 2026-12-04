@@ -4128,6 +4128,7 @@ pub(crate) fn collect_import_edge(
     node: Node<'_>,
     source: &[u8],
     format: FileFormat,
+    scope: &[String],
     context: &mut WalkContext,
 ) {
     if !context.is_collecting() {
@@ -4138,7 +4139,7 @@ pub(crate) fn collect_import_edge(
         return;
     }
     if format == FileFormat::CSharp && node.kind() == "using_directive" {
-        if let Some(specifier) = csharp_using_alias_specifier(node, source) {
+        if let Some(specifier) = csharp_using_alias_specifier(node, source, scope) {
             context.add_import_edge(
                 &specifier,
                 Some(node_text(node, source)),
@@ -4162,35 +4163,20 @@ pub(crate) fn collect_import_edge(
 /// Encodes a C# `using Alias = Target;` directive as `[scope|]Alias=Target` so
 /// the resolver can both follow the alias when `Target` is indexed and refuse
 /// to fall back to an unrelated same-named decoy type when `Target` is absent.
-fn csharp_using_alias_specifier(node: Node<'_>, source: &[u8]) -> Option<String> {
+fn csharp_using_alias_specifier(node: Node<'_>, source: &[u8], scope: &[String]) -> Option<String> {
     let name_node = node.child_by_field_name("name")?;
     let alias = csharp_normalize_identifier(node_text(name_node, source))?;
     let target_node = named_children(node)
         .into_iter()
         .find(|child| child.id() != name_node.id() && !child.kind().ends_with("comment"))?;
     let target = csharp_type_name(target_node, source).unwrap_or_else(|| "?".to_owned());
-    let mut namespaces = Vec::new();
-    let mut ancestor = node.parent();
-    while let Some(current) = ancestor {
-        if current.kind() == "namespace_declaration"
-            && let Some(ns_node) = current.child_by_field_name("name")
-        {
-            let normalized = node_text(ns_node, source)
-                .split('.')
-                .filter_map(csharp_normalize_identifier)
-                .collect::<Vec<_>>()
-                .join("::");
-            if !normalized.is_empty() {
-                namespaces.push(normalized);
-            }
-        }
-        ancestor = current.parent();
-    }
-    namespaces.reverse();
-    if namespaces.is_empty() {
+    if scope.is_empty() {
         Some(format!("{alias}={target}"))
     } else {
-        Some(format!("{}|{alias}={target}", namespaces.join("::")))
+        Some(format!(
+            "{}|{alias}={target}",
+            scope.join("::").replace('.', "::")
+        ))
     }
 }
 

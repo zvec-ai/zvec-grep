@@ -216,6 +216,13 @@ pub(super) fn resolve_constructor(
             constructors.push(hit);
         }
     }
+    constructors.extend(
+        resolved_type
+            .candidates
+            .iter()
+            .copied()
+            .filter(|hit| hit.symbol_type == Some(SymbolType::Class) && hit.arity.is_some()),
+    );
     if !constructors.is_empty() {
         let constructor = select_callable(stored.reference.arity, None, constructors);
         return Ok(Some(match constructor {
@@ -518,6 +525,11 @@ fn count_angle_args(slice: &str) -> Option<u32> {
     for ch in slice.chars() {
         match ch {
             '<' => depth += 1,
+            '(' | '[' => {
+                saw_token = true;
+                depth += 1;
+            }
+            ')' | ']' => depth = depth.checked_sub(1)?,
             '>' => {
                 depth = depth.saturating_sub(1);
                 if depth == 0 {
@@ -565,7 +577,7 @@ fn resolve_type_candidates<'s>(
         .map(|record| enclosing_scopes(&record.qualified_name))
         .unwrap_or_default();
 
-    let mut from_alias = false;
+    let mut lookup_scopes = owner_scopes.as_slice();
     if !parsed.global
         && let Some((head, head_arity)) = parsed.segments.first()
         && *head_arity == 0
@@ -597,7 +609,10 @@ fn resolve_type_candidates<'s>(
                     caches,
                 )? {
                     parsed = path;
-                    from_alias = true;
+                    lookup_scopes = scope
+                        .as_ref()
+                        .and_then(|scope| owner_scopes.iter().position(|owner| owner == scope))
+                        .map_or(&[], |start| &owner_scopes[start..]);
                 }
             }
         }
@@ -611,7 +626,7 @@ fn resolve_type_candidates<'s>(
     };
     let head_path = parsed.canonical_names();
     let suffix = format!("::{head_path}");
-    let exact_global = parsed.global || from_alias;
+    let exact_global = parsed.global;
 
     // 1. Language gate + type filter + internal-linkage filter + generic arity
     //    + path spelling filter.
@@ -671,7 +686,7 @@ fn resolve_type_candidates<'s>(
 
     // 3. Narrow by enclosing scopes (nested types, enclosing namespaces, global).
     if !exact_global {
-        candidates = narrow_type_hits(&owner_scopes, &head_path, &candidates);
+        candidates = narrow_type_hits(lookup_scopes, &head_path, &candidates);
     }
     if candidates.is_empty() {
         return Ok(None);
@@ -835,7 +850,6 @@ fn match_using_alias(
                     scope: found.scope.clone(),
                 };
             };
-            target.global = true;
             target.segments.extend_from_slice(rest);
             return AliasMatch::Expanded {
                 scope: found.scope.clone(),
@@ -922,14 +936,20 @@ fn select_callable(
         }
     } else if arity == Some(0) {
         // Generic type parameters cannot be inferred from zero arguments.
-        candidates.retain(|hit| hit.csharp_generic_arity.is_none_or(|arity| arity == 0));
+        candidates.retain(|hit| {
+            hit.declares_type || hit.csharp_generic_arity.is_none_or(|arity| arity == 0)
+        });
         if candidates.is_empty() {
             return None;
         }
     }
     if let Some(count) = arity {
         candidates.retain(|hit| {
-            hit.has_variable_arity || hit.arity.is_none_or(|expected| expected as usize == count)
+            if let Some((required, variadic)) = hit.csharp_variable_arity {
+                count >= required && (variadic || hit.arity.is_none_or(|max| count <= max as usize))
+            } else {
+                hit.arity.is_none_or(|expected| expected as usize == count)
+            }
         });
     }
     if let [only] = candidates.as_slice() {

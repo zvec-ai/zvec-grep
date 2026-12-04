@@ -844,7 +844,7 @@ fn walk_code_node_inner<'tree>(
             }
         } else if !is_entity {
             if is_import_node(child, format) {
-                collect_import_edge(child, source, format, graph_context);
+                collect_import_edge(child, source, format, &breadcrumb, graph_context);
             }
             let nested_ns = walk_code_node_inner(
                 child,
