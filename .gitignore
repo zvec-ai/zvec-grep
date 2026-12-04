@@ -27,6 +27,8 @@ __pycache__/
 /benchmarks/browse-comp-plus/artifacts/
 /benchmarks/swe-qa-bench/runs/
 /benchmarks/coir-zg/work/
+/rust/micro-bench/pdf-quality/.cache/
+/rust/micro-bench/pdf-quality/runs/
 
 # Environment files
 .env
