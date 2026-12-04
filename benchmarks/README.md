@@ -12,7 +12,7 @@ resource use. Setup, frozen inputs and scoring details live with each suite.
 
 | Benchmark           | Scope                                                                                                                       | Local instructions                                                                                                    |
 | ------------------- | --------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
-| Retrieval-only      | SWE-QA20, BEIR, DuRetrieval, Quarry and AACR traces (six semantic diagnostics; one lookup control); hybrid, fts and vector | [SWE-QA20 runner](zg-retrieval/README.md#run-swe-qa20-locally), [expansion runners](zg-retrieval/expansion/README.md) |
+| Retrieval-only      | SWE-QA20, BEIR, DuRetrieval, Quarry and AACR traces. Hybrid, FTS and Vector modes. | [SWE-QA20 runner](zg-retrieval/README.md#run-swe-qa20-locally), [expansion runners](zg-retrieval/expansion/README.md) |
 | SWE-QA e2e          | 20 software-engineering questions; baseline vs zvec-grep agent profiles                                                     | [Setup and smoke runs](swe-qa-bench/README.md#local-setup)                                                            |
 | BrowseComp-Plus e2e | 100 questions over a fixed document corpus                                                                                  | [Setup and execution](browse-comp-plus/README.md)                                                                     |
 
@@ -55,10 +55,11 @@ scores from formal scores, and marks missing or invalid results as incomplete. C
 commits are skipped. Manual comparison dispatches do not post this automatic
 comment; `@zg-bench` retains its own per-request comment.
 
-A PR that adds or renames a suite shows **Failed / incomplete** in the automatic
-comment until it merges: the publisher validates the metric table with
-default-branch code. The run and its `retrieval-comparison` artifact are
-unaffected; `@zg-bench` posts the comparison as a separate comment.
+The automatic comment can show **Failed / incomplete** before a PR that adds
+a suite or changes its frozen inputs merges. The publisher validates the
+comparison with default-branch definitions. For the changed dataset, use the
+`retrieval-comparison` artifact from the PR's automatic run. The `@zg-bench`
+command uses the default-branch dataset.
 
 Comment and model-backed manual runs require the exact repository `admin` or
 `maintain` role. Jobs recheck the current roles of both the original actor and

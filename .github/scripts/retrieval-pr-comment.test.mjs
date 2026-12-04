@@ -43,6 +43,10 @@ const models = {
     Object.entries(PILOT_SUITES).map(([name, config]) => [name, config.model]),
   ),
 };
+const aacrScope = {
+  run_queries: PILOT_SUITES.aacr.taskCount,
+  semantic_queries: PILOT_SUITES.aacr.taskCount - 1,
+};
 const readTrustedJson = async (path) =>
   JSON.parse(await readFile(new URL(path, import.meta.url), "utf8"));
 const corpusIds = {
@@ -127,7 +131,7 @@ const report = {
     })),
   ),
 };
-addPilotQa(report, "aacr", 6);
+addPilotQa(report, "aacr", aacrScope.semantic_queries);
 
 async function fixture(t) {
   const directory = await mkdtemp(join(tmpdir(), "retrieval-pr-comment-"));
@@ -518,9 +522,9 @@ test("AACR Entity diagnostics exclude the lookup control on either side", () => 
     const invalid = structuredClone(report);
     const group = invalid.rows.find((row) => row.suite === "aacr")
       .entity_diagnostic[side];
-    group.entity.metric_task_counts.recall_at_10 = 7;
+    group.entity.metric_task_counts.recall_at_10 = aacrScope.run_queries;
     assert.throws(() => validateComparison(invalid, request), /scored count/);
-    group.eligible_tasks = 7;
+    group.eligible_tasks = aacrScope.run_queries;
     assert.throws(() => validateComparison(invalid, request), /eligible count/);
   }
 });
@@ -534,7 +538,7 @@ test("schema 1 rejects schema 2 fields even when only one is present", async (t)
     baseline: { file_recall_at_10: 1, entity_recall_at_10: 1 },
     candidate: { file_recall_at_10: 0, entity_recall_at_10: 0 },
   };
-  invalid.aacr_scope = { run_queries: 7, semantic_queries: 6 };
+  invalid.aacr_scope = { ...aacrScope };
   await x.write("comparison/summary.json", invalid);
   await publish(x);
   assert.match(x.comments[0].body, /Failed \/ incomplete/);
@@ -549,7 +553,7 @@ test("schema 2 publishes separate Q09 scores and requires both sides in every mo
   const x = await fixture(t);
   const updated = structuredClone(report);
   updated.schema_version = 2;
-  updated.aacr_scope = { run_queries: 7, semantic_queries: 6 };
+  updated.aacr_scope = { ...aacrScope };
   const controls = updated.rows.filter((row) => row.suite === "aacr");
   for (const row of controls)
     row.lookup_control = {
@@ -561,9 +565,10 @@ test("schema 2 publishes separate Q09 scores and requires both sides in every mo
   await publish(x);
   const { body } = x.messages()[0][1];
   assert.match(body, /✅ Complete/);
-  assert.match(
-    body,
-    /7 queries run per mode\. The semantic means cover 6 queries/,
+  assert.ok(
+    body.includes(
+      `${aacrScope.run_queries} queries run per mode. The semantic means cover ${aacrScope.semantic_queries} queries`,
+    ),
   );
   for (const row of controls) {
     assert.ok(
@@ -576,12 +581,12 @@ test("schema 2 publishes separate Q09 scores and requires both sides in every mo
       row.lookup_control[side] = scores;
     }
   }
-  updated.aacr_scope.semantic_queries = 7;
+  updated.aacr_scope.semantic_queries = aacrScope.run_queries;
   assert.throws(
     () => validateComparison(updated, request),
     /Invalid AACR query counts/,
   );
-  updated.aacr_scope.semantic_queries = 6;
+  updated.aacr_scope.semantic_queries = aacrScope.semantic_queries;
   controls[0].lookup_control.candidate.entity_recall_at_10 = 1.1;
   assert.throws(
     () => validateComparison(updated, request),
@@ -763,7 +768,7 @@ test("the publisher requires every frozen corpus ID while retaining unknown coun
   };
   assert.deepEqual(
     Object.values(corpusIds).map((ids) => ids.length),
-    [11, 6, 1, 20, 4],
+    [11, 6, 1, 20, 5],
   );
   for (const suite of Object.keys(models)) {
     for (const side of ["baseline", "candidate"]) {
