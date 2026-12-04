@@ -146,3 +146,87 @@ fn overlapping_prefix_does_not_trigger_stop_on_nonmatch() {
         1
     );
 }
+
+#[test]
+fn midline_overlap_keeps_new_spans_and_counts_each_matching_line_once() {
+    let mut request = LexicalSearchRequest {
+        patterns: vec!["hit".into()],
+        ..LexicalSearchRequest::default()
+    };
+    request.options.matching.max_count = Some(2);
+    let matcher = ExtractedMatcher::new(Path::new("."), &request).expect("matcher");
+    let source = "prefix hit hit hit\nhit\nhit\n";
+    let mut state = ExtractedFileState::default();
+    let mut spans = Vec::new();
+    for (offset, end) in [(0, 14), (7, source.len())] {
+        let rows = matcher
+            .search(&source[offset..end], offset as u64, &mut state)
+            .expect("matches");
+        for row in rows {
+            spans.extend(
+                row.match_ranges
+                    .iter()
+                    .map(|r| offset + r.start_byte_offset()..offset + r.end_byte_offset()),
+            );
+        }
+    }
+    assert_eq!(spans, [7..10, 11..14, 15..18, 19..22]);
+    assert_eq!(state.count, 2);
+    assert!(matcher.truncated.load(Ordering::Relaxed));
+}
+
+#[test]
+fn different_match_ends_at_the_same_absolute_start_are_preserved() {
+    let matcher = matcher("hit+", false, false);
+    let mut state = ExtractedFileState::default();
+    let first = matcher
+        .search("one hit", 0, &mut state)
+        .expect("first window");
+    let second = matcher
+        .search("e hitt", 2, &mut state)
+        .expect("second window");
+    assert_eq!(first[0].match_ranges[0].end_byte_offset(), 7);
+    assert_eq!(second[0].match_ranges[0].end_byte_offset() + 2, 8);
+    assert_eq!(state.count, 1);
+}
+
+#[test]
+fn counted_line_continues_through_an_overlap_without_matches() {
+    let mut request = LexicalSearchRequest {
+        patterns: vec!["hit".into()],
+        ..LexicalSearchRequest::default()
+    };
+    request.options.matching.max_count = Some(1);
+    let matcher = ExtractedMatcher::new(Path::new("."), &request).expect("matcher");
+    let source = "hit--------hit";
+    let mut state = ExtractedFileState::default();
+    for (start, end, expected) in [(0, 5, 1), (4, 10, 0), (9, source.len(), 1)] {
+        let rows = matcher
+            .search(&source[start..end], start as u64, &mut state)
+            .expect("search");
+        assert_eq!(rows.len(), expected);
+    }
+    assert_eq!(state.count, 1);
+    assert!(!matcher.truncated.load(Ordering::Relaxed));
+}
+
+#[test]
+fn stop_on_nonmatch_finishes_the_previous_line_before_testing_the_next() {
+    for (source, expected, stopped) in [
+        ("hit plus tail\nhit again\n", 1, false),
+        ("hit plus tail\ngap\nhit again\n", 0, true),
+    ] {
+        let matcher = matcher("hit", false, false);
+        let mut state = ExtractedFileState::default();
+        assert_eq!(
+            matcher
+                .search(&source[..10], 0, &mut state)
+                .expect("first")
+                .len(),
+            1
+        );
+        let rows = matcher.search(&source[6..], 6, &mut state).expect("second");
+        assert_eq!(rows.len(), expected);
+        assert_eq!(state.stopped, stopped);
+    }
+}

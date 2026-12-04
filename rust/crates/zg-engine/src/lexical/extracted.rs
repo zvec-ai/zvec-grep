@@ -3,9 +3,9 @@ use super::{
     LexicalMatch, LexicalMatchBuilder, LexicalSearchRequest, MatchSink, RegexMatcher,
     build_matcher, build_searcher, check_cancelled, load_patterns,
 };
-use crate::EngineError;
+use crate::{EngineError, domain::TextRange};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
 };
@@ -21,28 +21,99 @@ pub(crate) struct ExtractedMatcher {
 #[derive(Default)]
 pub(crate) struct ExtractedFileState {
     count: usize,
-    seen: BTreeSet<u64>,
+    seen: SeenMatches,
     searched_end: u64,
     pub(crate) stopped: bool,
 }
 
+#[derive(Default)]
+struct SeenMatches {
+    // A window can start or end in the middle of an already selected line.
+    lines: BTreeMap<u64, u64>,
+    spans: BTreeSet<(u64, u64)>,
+}
+
+impl ExtractedFileState {
+    /// A window ending mid-line can select the line before its terminator is
+    /// visible. Keep that selection through its remaining bytes, including
+    /// windows containing no further occurrence.
+    fn extend_selected_line(&mut self, text: &str, start: u64, end: u64) -> u64 {
+        if start > self.searched_end || end <= self.searched_end {
+            return start.max(self.searched_end);
+        }
+        let Some(line_end) = self.seen.lines.values_mut().next_back() else {
+            return self.searched_end;
+        };
+        if *line_end != self.searched_end {
+            return self.searched_end;
+        }
+        let local = usize::try_from(self.searched_end - start).expect("offset inside current text");
+        if let Some(lf) = text.as_bytes()[local..].iter().position(|&b| b == b'\n') {
+            *line_end += lf as u64;
+            *line_end + 1
+        } else {
+            *line_end = end;
+            end
+        }
+    }
+}
+
 /// Per-entity observations, with matching-line identity in the source document.
 pub(super) struct SourceMatches<'a> {
-    pub offset: u64,
-    pub seen: &'a mut BTreeSet<u64>,
-    pub first: Option<u64>,
-    pub last_line: Option<usize>,
+    offset: u64,
+    seen: &'a mut SeenMatches,
+    first: Option<u64>,
+    last_line: Option<usize>,
 }
 
 impl SourceMatches<'_> {
-    pub fn observe(&mut self, range: crate::domain::TextRange) -> std::io::Result<bool> {
-        let start = self
-            .offset
-            .checked_add(u64::try_from(range.start_byte_offset()).map_err(std::io::Error::other)?)
-            .ok_or_else(|| std::io::Error::other("Extracted source offset overflow"))?;
+    /// Keep unseen exact matches. Charge one line for a new group, zero for
+    /// new matches on a previously selected line. None indicates a duplicate.
+    pub(super) fn observe(
+        &mut self,
+        range: TextRange,
+        matches: &mut Vec<TextRange>,
+        at_limit: bool,
+    ) -> Option<usize> {
+        let offset = self.offset;
+        let absolute = |r: &TextRange| {
+            (
+                offset + r.start_byte_offset() as u64,
+                offset + r.end_byte_offset() as u64,
+            )
+        };
+        let (start, end) = absolute(&range);
         self.first.get_or_insert(start);
         self.last_line = Some(range.end_line());
-        Ok(self.seen.insert(start))
+        let line = self
+            .seen
+            .lines
+            .range_mut(..=start)
+            .next_back()
+            .filter(|(_, previous_end)| start <= **previous_end);
+        let new_line = line.is_none();
+        if let Some((_, previous_end)) = line {
+            *previous_end = (*previous_end).max(end);
+        }
+        if matches.is_empty() {
+            // Inverted and zero-width searches select a line without highlights.
+            if !new_line {
+                return None;
+            }
+        } else {
+            matches.retain(|r| !self.seen.spans.contains(&absolute(r)));
+            if matches.is_empty() {
+                return None;
+            }
+        }
+        if new_line {
+            if at_limit {
+                return Some(1);
+            }
+            self.seen.lines.insert(start, end);
+        }
+        self.seen.spans.extend(matches.iter().map(absolute));
+        Some(usize::from(new_line))
     }
 }
 
@@ -65,6 +136,11 @@ impl ExtractedMatcher {
         if state.stopped {
             return Ok(Vec::new());
         }
+        let source_end = u64::try_from(text.len())
+            .ok()
+            .and_then(|len| source_offset.checked_add(len))
+            .ok_or_else(|| EngineError::invalid_argument("Extracted source offset overflow"))?;
+        let next_line = state.extend_selected_line(text, source_offset, source_end);
         let mut positions = SourceMatches {
             offset: source_offset,
             seen: &mut state.seen,
@@ -93,10 +169,8 @@ impl ExtractedMatcher {
             // semantics across boundaries: after a previous match, this entity
             // must start with a selected line, and a trailing gap stops the file.
             if state.count > 0
-                && !text.is_empty()
-                && positions
-                    .first
-                    .is_none_or(|start| start > state.searched_end.max(source_offset))
+                && source_end > next_line
+                && positions.first.is_none_or(|start| start > next_line)
             {
                 state.stopped = true;
                 return Ok(Vec::new());
@@ -106,9 +180,7 @@ impl ExtractedMatcher {
                 self.truncated.store(true, Ordering::Relaxed);
             }
         }
-        state.searched_end = state
-            .searched_end
-            .max(source_offset.saturating_add(u64::try_from(text.len()).unwrap_or(u64::MAX)));
+        state.searched_end = state.searched_end.max(source_end);
         state.count = count;
         Ok(matches)
     }
