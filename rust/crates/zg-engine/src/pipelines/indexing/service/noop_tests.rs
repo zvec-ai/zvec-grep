@@ -23,7 +23,7 @@ fn open_fixture(root: &Path) -> IndexStore {
         .expect("index");
     let descriptor = workspace.index().descriptor().expect("descriptor");
     IndexStore::open(WorkspaceIndexStorageOptions::ReadWrite {
-        fts: crate::domain::FtsConfig::default(),
+        fts: descriptor.fts(),
         storage_path: layout.index_dir().to_path_buf(),
         graph_enabled: false,
         indexes: descriptor.content_indexes(),
