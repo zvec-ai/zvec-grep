@@ -15,6 +15,8 @@ use crate::{
 };
 use std::{collections::BTreeMap, fs, sync::Arc};
 
+mod page_windows;
+
 fn fixture_with_pages(texts: &[&[(u32, &str)]]) -> tempfile::TempDir {
     fixture_with_files(texts, &["manual.pdf"])
 }
