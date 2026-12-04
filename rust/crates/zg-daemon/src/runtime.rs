@@ -326,7 +326,7 @@ async fn execute_command(
             engine_execution(
                 state
                     .runtimes
-                    .search(&state.engine, request)
+                    .search_with_watcher(&state.engine, request)
                     .await
                     .map(|reply| DaemonReply::Context(Box::new(reply))),
             )

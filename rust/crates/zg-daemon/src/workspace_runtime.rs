@@ -16,6 +16,7 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
+use zg_daemon_protocol::DaemonContextReply;
 use zg_engine::{
     EngineError, ErrorSite, ZvecGrep,
     api::{
@@ -744,21 +745,118 @@ impl WorkspaceRuntimeManager {
             .and_then(|(_, runtime)| RuntimeActivity::begin(runtime, true)))
     }
 
-    fn search_freshness_for(&self, root: &Path) -> Result<SearchFreshness, EngineError> {
-        Ok(self
-            .existing_activity(Some(root))?
-            .as_ref()
-            .map(|runtime| runtime.search_freshness())
-            .unwrap_or_default())
+    pub(crate) async fn search_with_watcher(
+        &self,
+        engine: &ZvecGrep,
+        mut request: ContextOptions,
+    ) -> Result<DaemonContextReply, EngineError> {
+        // In-process callers without a request token must still be interruptible at shutdown.
+        if request.signal.is_none() {
+            request.signal = Some(self.inner.shutdown.child_token());
+        }
+        if request.rg {
+            return Ok(DaemonContextReply {
+                result: engine.context(request).await?,
+                watcher_reconciled: false,
+            });
+        }
+        let activity = self.existing_activity(request.root.as_deref())?;
+        let policy = request.refresh.unwrap_or(if request.auto_update {
+            RefreshPolicy::Background
+        } else {
+            RefreshPolicy::Off
+        });
+        request.auto_update = false;
+        request.refresh = Some(policy);
+        let options = IndexOptions {
+            root: request.root.clone(),
+            on_progress: request.on_progress.clone(),
+            signal: request.signal.clone(),
+            allow_remote: request.allow_remote,
+            authorized_remote: request.authorized_remote.clone(),
+            embedding_concurrency: request.embedding_concurrency,
+            lock_timeout_ms: request.lock_timeout_ms,
+            runtime_device: request.device,
+            runtime_model_cache: request.model_cache.clone(),
+            ..IndexOptions::default()
+        };
+        if matches!(policy, RefreshPolicy::Off | RefreshPolicy::Background) {
+            // Query first so our own refresh cannot lock out the current-index read.
+            // A successful query also proves that this operation is not creating an index.
+            let before = SearchFreshness::capture(activity.as_ref());
+            let mut reply = engine.context(request).await?;
+            let mut options = options;
+            options.root = Some(reply.root.clone());
+            reply.background_refresh = Some(if policy == RefreshPolicy::Off {
+                "off".to_owned()
+            } else {
+                match self.refresh_index(options, false).await {
+                    Ok(true) => "scheduled".to_owned(),
+                    Ok(false) => "idle".to_owned(),
+                    Err(error) => {
+                        warn!(%error, "search background refresh could not be scheduled");
+                        "failed".to_owned()
+                    }
+                }
+            });
+            let result_activity = self.existing_activity(Some(&reply.root))?;
+            let after = SearchFreshness::capture(result_activity.as_ref());
+            return Ok(self.finalize_search_reply(reply, before, after));
+        }
+        let requested_root = canonical_root(request.root.as_deref())
+            .map_err(WorkspaceRuntimeError::into_engine_error)?;
+        let root = lock(&self.inner.runtimes)
+            .keys()
+            .filter(|root| requested_root.starts_with(root))
+            .max_by_key(|root| root.components().count())
+            .cloned()
+            .unwrap_or(requested_root);
+        let refresh_activity = wait_for_search_refresh(&request, async {
+            let info = wait_for_search_admission(&request, async {
+                self.inner
+                    .scheduler
+                    .wait_for_root_idle_with_progress(&root, request.on_progress.clone())
+                    .await;
+                // Metadata admission also waits on writers outside this daemon.
+                engine
+                    .info(InfoOptions {
+                        root: request.root.clone(),
+                        include_status: false,
+                        include_counts: false,
+                    })
+                    .await
+            })
+            .await?;
+            info.compatibility
+                .ensure_compatible()
+                .map_err(|error| error.with_workspace_root(&info.root))?;
+            if !info.indexed {
+                // Preserve the engine's missing-index error without silently creating one.
+                return Ok(None);
+            }
+            let activity = self.runtime(info.root.clone(), &options)?;
+            let mut options = options;
+            options.root = Some(info.root);
+            self.refresh_index(options, true).await?;
+            Ok(Some(activity))
+        })
+        .await?;
+        // Resident Wait reconciles delivered watcher events. OS notifications
+        // still in flight belong to a later refresh, not a second disk scan.
+        let before = SearchFreshness::capture(refresh_activity.as_ref());
+        let mut reply = engine.context_after_refresh(request).await?;
+        let after = SearchFreshness::capture(refresh_activity.as_ref());
+        reply.background_refresh = Some("idle".to_owned());
+        Ok(self.finalize_search_reply(reply, before, after))
     }
 
     fn finalize_search_reply(
         &self,
-        reply: &mut ContextResult,
-        before: SearchFreshness,
-        after: SearchFreshness,
-    ) {
-        set_search_freshness(reply, before, after);
+        mut reply: ContextResult,
+        before: SearchFreshness<'_>,
+        after: SearchFreshness<'_>,
+    ) -> DaemonContextReply {
+        set_search_freshness(&mut reply, before, after);
         let manual_update = self.job_for_root(&reply.root).is_some_and(|job| {
             job.reason == JobReason::Manual
                 && matches!(job.state, JobState::Queued | JobState::Running)
@@ -767,10 +865,14 @@ impl WorkspaceRuntimeManager {
             .get(&reply.root)
             .is_some_and(|runtime| lock(&runtime.index_status).needs_repair);
         reply.indexing = search_indexing_status(
-            reply,
+            &reply,
             IndexOperationProvider::runtime_snapshot(self, &reply.root).as_ref(),
             manual_update || needs_repair,
         );
+        DaemonContextReply {
+            watcher_reconciled: after.watcher_reconciled_since(before, &reply.root),
+            result: reply,
+        }
     }
 
     async fn on_index_succeeded(
@@ -989,113 +1091,9 @@ impl IndexOperationProvider for WorkspaceRuntimeManager {
     async fn search(
         &self,
         engine: &ZvecGrep,
-        mut request: ContextOptions,
+        request: ContextOptions,
     ) -> Result<ContextResult, EngineError> {
-        // In-process callers without a request token must still be interruptible at shutdown.
-        if request.signal.is_none() {
-            request.signal = Some(self.inner.shutdown.child_token());
-        }
-        if request.rg {
-            return engine.context(request).await;
-        }
-        let _activity = self.existing_activity(request.root.as_deref())?;
-        let before = _activity
-            .as_ref()
-            .map(|runtime| runtime.search_freshness())
-            .unwrap_or_default();
-        let policy = request.refresh.unwrap_or(if request.auto_update {
-            RefreshPolicy::Background
-        } else {
-            RefreshPolicy::Off
-        });
-        request.auto_update = false;
-        request.refresh = Some(policy);
-        let options = IndexOptions {
-            root: request.root.clone(),
-            on_progress: request.on_progress.clone(),
-            signal: request.signal.clone(),
-            allow_remote: request.allow_remote,
-            authorized_remote: request.authorized_remote.clone(),
-            embedding_concurrency: request.embedding_concurrency,
-            lock_timeout_ms: request.lock_timeout_ms,
-            runtime_device: request.device,
-            runtime_model_cache: request.model_cache.clone(),
-            ..IndexOptions::default()
-        };
-        if matches!(policy, RefreshPolicy::Off | RefreshPolicy::Background) {
-            // Query first so our own refresh cannot lock out the current-index read.
-            // A successful query also proves that this operation is not creating an index.
-            let mut reply = engine.context(request).await?;
-            let mut options = options;
-            options.root = Some(reply.root.clone());
-            reply.background_refresh = Some(if policy == RefreshPolicy::Off {
-                "off".to_owned()
-            } else {
-                match self.refresh_index(options, false).await {
-                    Ok(true) => "scheduled".to_owned(),
-                    Ok(false) => "idle".to_owned(),
-                    Err(error) => {
-                        warn!(%error, "search background refresh could not be scheduled");
-                        "failed".to_owned()
-                    }
-                }
-            });
-            let after = self.search_freshness_for(&reply.root)?;
-            self.finalize_search_reply(&mut reply, before, after);
-            return Ok(reply);
-        }
-        let requested_root = canonical_root(request.root.as_deref())
-            .map_err(WorkspaceRuntimeError::into_engine_error)?;
-        let root = lock(&self.inner.runtimes)
-            .keys()
-            .filter(|root| requested_root.starts_with(root))
-            .max_by_key(|root| root.components().count())
-            .cloned()
-            .unwrap_or(requested_root);
-        let _refresh_activity = wait_for_search_refresh(&request, async {
-            let info = wait_for_search_admission(&request, async {
-                self.inner
-                    .scheduler
-                    .wait_for_root_idle_with_progress(&root, request.on_progress.clone())
-                    .await;
-                // Metadata admission also waits on writers outside this daemon.
-                engine
-                    .info(InfoOptions {
-                        root: request.root.clone(),
-                        include_status: false,
-                        include_counts: false,
-                    })
-                    .await
-            })
-            .await?;
-            info.compatibility
-                .ensure_compatible()
-                .map_err(|error| error.with_workspace_root(&info.root))?;
-            if !info.indexed {
-                // Preserve the engine's missing-index error without silently creating one.
-                return Ok(None);
-            }
-            let activity = self.runtime(info.root.clone(), &options)?;
-            let mut options = options;
-            options.root = Some(info.root);
-            self.refresh_index(options, true).await?;
-            Ok(Some(activity))
-        })
-        .await?;
-        // Resident Wait reconciles delivered watcher events. OS notifications
-        // still in flight belong to a later refresh, not a second disk scan.
-        let before = _refresh_activity
-            .as_ref()
-            .map(|runtime| runtime.search_freshness())
-            .unwrap_or_default();
-        let mut reply = engine.context_after_refresh(request).await?;
-        let after = _refresh_activity
-            .as_ref()
-            .map(|runtime| runtime.search_freshness())
-            .unwrap_or_default();
-        reply.background_refresh = Some("idle".to_owned());
-        self.finalize_search_reply(&mut reply, before, after);
-        Ok(reply)
+        Ok(self.search_with_watcher(engine, request).await?.result)
     }
 
     async fn drop_index(&self, options: InfoOptions) -> Result<bool, EngineError> {
@@ -1144,8 +1142,8 @@ impl IndexOperationProvider for WorkspaceRuntimeManager {
 
 fn set_search_freshness(
     reply: &mut ContextResult,
-    before: SearchFreshness,
-    after: SearchFreshness,
+    before: SearchFreshness<'_>,
+    after: SearchFreshness<'_>,
 ) {
     let stale = after.changed_since(before) || reply.has_stale_items();
     reply.freshness = Some(if stale { "possibly_stale" } else { "fresh" }.to_owned());

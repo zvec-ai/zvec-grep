@@ -172,9 +172,10 @@ fn verify_fragmented_entities(listen: &str, root: &Path) -> Result<(), Box<dyn E
     let response = read_http_response(&mut stream)?;
     let (headers, body) = response.split_once("\r\n\r\n").ok_or("missing body")?;
     assert!(headers.starts_with("HTTP/1.1 200"), "{response}");
-    let ExecutionResult::Success(DaemonReply::Context(result)) = serde_json::from_str(body)? else {
+    let ExecutionResult::Success(DaemonReply::Context(reply)) = serde_json::from_str(body)? else {
         return Err(format!("unexpected context reply: {body}").into());
     };
+    let result = reply.result;
     assert_eq!(result.items.len(), fixtures().len());
     for (path, prefix, entity, _) in fixtures() {
         let item = result
@@ -224,8 +225,13 @@ fn verify_previews(
     for (path, prefix, entity, _) in fixtures() {
         for preview in ["none", "short", "full", "detail"] {
             let mut outputs = Vec::new();
-            for mode in ["direct", "server"] {
-                let output = run(&[
+            for (mode, check_workspace) in [
+                ("direct", false),
+                ("server", false),
+                ("auto", true),
+                ("server", true),
+            ] {
+                let mut args = vec![
                     "--mode",
                     mode,
                     "--home",
@@ -242,10 +248,24 @@ fn verify_previews(
                     "off",
                     "--color",
                     "never",
-                ])?;
+                ];
+                if check_workspace {
+                    args.push("--check-workspace");
+                }
+                let output = run(&args)?;
                 assert_command_success(&output);
+                if check_workspace {
+                    assert_eq!(output.stderr, b"status: possibly_stale\n");
+                } else {
+                    assert!(output.stderr.is_empty(), "{output:?}");
+                }
                 let text = String::from_utf8(output.stdout)?;
                 assert!(text.contains(path), "{mode}/{preview}: {text}");
+                assert_eq!(
+                    text.contains("possibly_stale"),
+                    check_workspace,
+                    "{mode}/{preview}: {text}"
+                );
                 for excluded in ["excludedbefore", "excludedafter", "changedondisk"] {
                     assert!(!text.contains(excluded), "{mode}/{preview}: {text}");
                 }
@@ -272,6 +292,10 @@ fn verify_previews(
                 outputs.push(text);
             }
             assert_eq!(outputs[0], outputs[1], "{path}/{preview}");
+            assert_eq!(
+                outputs[2], outputs[3],
+                "checked auto/server {path}/{preview}"
+            );
             if matches!(preview, "short" | "full") {
                 let reply = bridge.request(&json!({
                     "jsonrpc": "2.0", "id": 2, "method": "tools/call",
@@ -287,7 +311,7 @@ fn verify_previews(
                 // Runtime refresh counters may differ; the stored source preview must not.
                 assert!(text.starts_with("freshness: possibly_stale\n"), "{text}");
                 let (_, body) = text.split_once("\n\n").ok_or("missing diagnostics")?;
-                assert_eq!(body, outputs[0], "direct/server/MCP {path}/{preview}");
+                assert_eq!(body, outputs[2], "checked auto/MCP {path}/{preview}");
             }
         }
     }
