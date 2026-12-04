@@ -1623,11 +1623,28 @@ fn normalize_globs(
 }
 
 fn normalize_types(input: Option<PathListInput>, field: &str) -> Result<Vec<String>, String> {
+    let is_scalar = matches!(input, Some(PathListInput::One(_)));
+    let values = normalize_path_list(input, field)?;
+    match (resolve_file_types(&values), values.as_slice()) {
+        (Err(error @ ignore::Error::UnrecognizedFileType(_)), [encoded])
+            if is_scalar && encoded.starts_with('[') =>
+        {
+            let decoded =
+                serde_json::from_str::<Vec<String>>(encoded).map_err(|_| error.to_string())?;
+            let decoded = PathListInput::Many(decoded).normalized(field)?;
+            resolve_file_types(&decoded)
+        }
+        (result, _) => result,
+    }
+    .map_err(|error| error.to_string())
+}
+
+fn resolve_file_types(values: &[String]) -> Result<Vec<String>, ignore::Error> {
     let mut builder = ignore::types::TypesBuilder::new();
     builder.add_defaults();
     let definitions = builder.definitions();
-    let values: Vec<_> = normalize_path_list(input, field)?
-        .into_iter()
+    let values: Vec<_> = values
+        .iter()
         .map(|value| {
             let name = value.to_lowercase();
             if definitions
@@ -1656,7 +1673,7 @@ fn normalize_types(input: Option<PathListInput>, field: &str) -> Result<Vec<Stri
     for value in &values {
         builder.select(value);
     }
-    builder.build().map_err(|error| error.to_string())?;
+    builder.build()?;
     Ok(values)
 }
 
@@ -2746,6 +2763,54 @@ mod tests {
                     .expect("typed input")
                     .into_request()
                     .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn search_accepts_json_encoded_file_types() {
+        for (query, encoded, expected) in [
+            (
+                "toDayOfMonth monotonicity",
+                r#"["cpp", "h"]"#,
+                vec!["cpp", "h"],
+            ),
+            (
+                "safetensors model file paths subdirectories structure",
+                r#"["go"]"#,
+                vec!["go"],
+            ),
+        ] {
+            let search: SearchInput = serde_json::from_value(serde_json::json!({
+                "root": test_root(), "query": query, "fileTypes": encoded,
+                "excludedFileTypes": r#"[".rs", " JS "]"#
+            }))
+            .expect("search input");
+            let filter = search.into_request().expect("valid file types").filter;
+            assert_eq!(filter.file_types, expected);
+            assert_eq!(filter.excluded_file_types, ["rust", "js"]);
+        }
+    }
+
+    #[test]
+    fn search_rejects_invalid_json_encoded_file_types() {
+        for invalid in [
+            serde_json::json!(r#"["go",]"#),
+            serde_json::json!(r#"["go", 12]"#),
+            serde_json::json!(r#"["go", "not-a-real-type"]"#),
+            serde_json::json!([r#"["go"]"#]),
+            serde_json::json!(
+                serde_json::to_string(&vec!["go"; super::MAX_PATH_FILTERS + 1])
+                    .expect("encode types")
+            ),
+        ] {
+            let search: SearchInput = serde_json::from_value(serde_json::json!({
+                "root": test_root(), "query": "needle", "fileTypes": invalid
+            }))
+            .expect("search input");
+            assert!(
+                search.into_request().is_err(),
+                "unexpectedly accepted {invalid}"
             );
         }
     }
