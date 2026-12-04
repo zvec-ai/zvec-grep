@@ -1,6 +1,6 @@
 # ZG Retrieval-only benchmark
 
-Compare FTS, Vector and Hybrid search on four frozen suites. Each request uses the original question through the Rust public MCP search interface; there is no answering agent, query rewriting or LLM judge.
+Compare FTS, Vector and Hybrid search on five frozen suites. Each request uses the original question through the Rust public MCP search interface; there is no answering agent, query rewriting or LLM judge.
 
 The independent [ViDoRe v3 PDF pilot](pdf/README.md) adds 8 complete PDFs,
 314 pages and 20 frozen text-evidence queries for PDF regression testing. It
@@ -21,6 +21,8 @@ explicit manifests, original queries and qrels without choosing a dataset.
 | [Manual single-version run](../../.github/workflows/retrieval-only.yml) | **Retrieval-only → Run workflow**. The workflow ref selects the harness; `candidate_ref` selects the Rust candidate and defaults to `main`. Enable `gold_stages` for traces. |
 | [Manual paired comparison](../../.github/workflows/retrieval-pr.yml) | **Retrieval-only PR → Run workflow**. Supply full `baseline_sha` / `candidate_sha` and `baseline_repository` / `candidate_repository` (`owner/name`). This does not post a PR comment. |
 
+All four suites build their indexes with `--fts-lang zh` (Jieba with lowercase). For older candidates whose index help predates language presets, the harness uses their built-in Jieba default. The index evidence records the FTS arguments used for each candidate.
+
 All runs include all three modes. Paired runs use the same harness and configured local models, build separate fresh indexes, and enable stage capture on both versions. They do not run answering-agent E2E tests or receive remote model credentials.
 
 Manual and comment runs require maintain/admin access for both the original actor and the re-run actor. See [benchmark setup](../README.md) for repository configuration. The [PR result publisher](../../.github/workflows/retrieval-pr-comment.yml) must be merged into the default branch before it can update comments; it ignores cancelled or outdated runs.
@@ -35,9 +37,9 @@ The PR comment shows File/Entity quality tables and a **download link to `retrie
 | --- | --- |
 | `retrieval-trace.html` | Interactive stage trace for paired runs; select suite, question, baseline/candidate and repetition. |
 | `retrieval-comparison` | Paired `summary.md` and `summary.json`; exact scores and deltas remain in JSON. |
-| `retrieval-results` | Single-version combined summary across all four suites. |
-| `retrieval-{zg,beir,duretrieval,quarry}-report` | Suite scores and per-question results. SWE-QA20 also retains `report.json`, `report.md` and `scores.jsonl`. |
-| `retrieval-{zg,beir,duretrieval,quarry}-evidence` | Public requests/responses, corpus/model inventories and index status. |
+| `retrieval-results` | Single-version combined summary across all five suites. |
+| `retrieval-{zg,beir,duretrieval,quarry,aacr}-report` | Suite scores and per-question results. SWE-QA20 also retains `report.json`, `report.md` and `scores.jsonl`. |
+| `retrieval-{zg,beir,duretrieval,quarry,aacr}-evidence` | Public requests/responses, corpus/model inventories and index status. |
 
 Paired runs prefix underlying artifacts with `retrieval-base-` or `retrieval-head-`. Combined report bundles retain stage sidecars as `reports/{suite}-gold-stages.json`.
 
@@ -51,6 +53,7 @@ Equal comparison values appear once; changes show **baseline → candidate**. **
 | BEIR | 20 | Four datasets; 75,128 unique documents |
 | DuRetrieval | 10 | 100,001 passages |
 | Quarry | 20 | 20 pinned preimages across eight languages |
+| AACR traces | 7 | Four pinned PR heads; six semantic diagnostics and one separately reported lookup control |
 
 | Mode | Public search input |
 | --- | --- |
@@ -73,6 +76,8 @@ Repeated chunks keep their native ranks. Entity matches require full containment
 Frozen SWE-QA20 inputs are [the source lock](data/source.lock.json), [queries](data/queries.jsonl), [protocol](configs/protocol.json) and [Gold](gold/). Protocol `sweqa20-zg-rust-three-modes-mcp-full-v8` uses report schema 7. QA containment scoring is version 2. Compare matching protocols and Gold versions; legacy SWE-QA20 File nDCG retains its repository macro average.
 
 See [SWE-QA20 design](zg-retrieval-only-sweqa20-design.md), [pilot data and scoring](expansion/README.md), [QA labels](gold/qa-pairs.md) and [matching / nDCG reference](../docs/retrieval-only-qa-reference.md) for full definitions.
+
+AACR uses [seven enabled code-review queries](expansion/AACR.md) with the shared File and Entity scorers unchanged: six semantic queries are scored and one exact-lookup control is reported separately. Its labels are AI-reviewed development evidence, not human-validated or exhaustive.
 
 ## Gold coverage by retrieval stage
 
