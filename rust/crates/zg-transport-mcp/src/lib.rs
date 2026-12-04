@@ -869,6 +869,8 @@ impl From<GlobRule> for GlobInput {
     }
 }
 
+// Search and relationship tools advertise string arrays to avoid agents encoding the
+// entire list as one glob. Keep the broader wire format for existing MCP clients.
 /// Public string/list globs plus the existing typed-rule extension.
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
 #[serde(untagged)]
@@ -893,7 +895,7 @@ pub struct RelationshipInput {
     #[schemars(length(min = 1, max = MAX_RELATIONSHIP_SYMBOL_CHARS))]
     pub symbol: String,
     /// Ordered workspace-relative glob rules for definitions and suggestions; call-site files remain unrestricted.
-    #[schemars(length(max = 128))]
+    #[schemars(with = "Option<Vec<String>>", length(max = 128), extend("type" = "array"))]
     pub globs: Option<GlobListInput>,
     /// Ordered case-insensitive glob rules, applied after globs, as in search.
     pub insensitive_globs: Option<PathListInput>,
@@ -924,7 +926,7 @@ pub struct SearchInput {
     #[serde(default)]
     pub preview: SearchPreview,
     /// Ordered path glob rules; later matching rules take precedence.
-    #[schemars(length(max = 128))]
+    #[schemars(with = "Option<Vec<String>>", length(max = 128), extend("type" = "array"))]
     pub globs: Option<GlobListInput>,
     /// Ordered case-insensitive rg glob rules, applied after globs.
     pub insensitive_globs: Option<PathListInput>,
@@ -3179,6 +3181,24 @@ mod tests {
             if matches!(tool.name.as_ref(), "zvec_grep_search" | "zvec_grep_rg") {
                 assert!(tool.output_schema.is_none(), "{} returns text", tool.name);
             }
+        }
+    }
+
+    #[test]
+    fn search_and_relationship_tools_advertise_globs_as_optional_string_arrays() {
+        let server = ZvecGrepMcpServer::agent_direct(Arc::new(ZvecGrep::new()));
+        for tool in server.listed_tools() {
+            let schema = &tool.input_schema;
+            let globs = &schema["properties"]["globs"];
+            assert_eq!(globs["type"], "array", "{}", tool.name);
+            assert_eq!(globs["items"]["type"], "string", "{}", tool.name);
+            assert_eq!(globs["maxItems"], super::MAX_PATH_FILTERS);
+            assert!(
+                !schema["required"]
+                    .as_array()
+                    .expect("required parameters")
+                    .contains(&serde_json::json!("globs"))
+            );
         }
     }
 
