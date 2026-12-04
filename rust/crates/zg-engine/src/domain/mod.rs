@@ -2,6 +2,7 @@
 
 mod content;
 mod entity;
+mod fts;
 mod glob;
 mod graph;
 mod index;
@@ -20,13 +21,13 @@ pub(crate) use entity::Entity;
 pub(crate) use entity::EntityFragment;
 pub(crate) use entity::EntityId;
 pub(crate) use entity::FragmentId;
+pub(crate) use entity::content_has_value;
 
 // Glob rules.
 pub use glob::GlobRule;
 
 // Indexes.
-pub(crate) use index::FTS_CONFIG;
-pub(crate) use index::FtsConfig;
+pub use fts::{FtsConfig, FtsConfigUpdate};
 pub(crate) use index::IndexDescriptor;
 pub(crate) use index::IndexState;
 

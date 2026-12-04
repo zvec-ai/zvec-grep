@@ -20,7 +20,7 @@ use zg_engine::{
         context::{
             ContextOptions,
             options::{ContextRoute, ContextRouteMode, QueryFilter, RefreshPolicy, SymbolType},
-            result::{ContextItemStatus, EntityMetadata},
+            result::{ContextItem, ContextItemStatus, EntityMetadata},
         },
         index::{IndexOptions, options::WorkspaceChange},
         info::InfoOptions,
@@ -29,6 +29,158 @@ use zg_engine::{
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+fn grouped_fts(root: &Path, queries: [&str; 2], limit: usize) -> ContextOptions {
+    ContextOptions {
+        root: Some(root.to_path_buf()),
+        routes: queries
+            .map(|query| ContextRoute {
+                mode: ContextRouteMode::Fts,
+                query: query.into(),
+            })
+            .into(),
+        limit: Some(limit),
+        trace: true,
+        auto_update: false,
+        allow_remote: true,
+        ..ContextOptions::default()
+    }
+}
+
+fn symbol_names(items: &[ContextItem]) -> Vec<&str> {
+    items
+        .iter()
+        .map(|item| match &item.metadata {
+            Some(EntityMetadata::Code(code)) => code.symbol_name.as_deref().expect("symbol"),
+            _ => panic!("expected a code symbol"),
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn merged_query_groups_recover_a_covered_sibling() -> TestResult {
+    let temporary = tempdir()?;
+    let root = temporary.path();
+    let server = EmbeddingServer::start()?;
+    configure_remote_model(root, server.address)?;
+    fs::write(
+        root.join("storage.py"),
+        "class Cache:\n    def get(self):\n        return self.value\n\n    def put(self, writebeacon):\n        self.value = writebeacon\n",
+    )?;
+    let engine = ZvecGrep::new();
+    engine.index(index_options(root)).await?;
+    for (queries, groups, merged) in [
+        (
+            ["get", "writebeacon"],
+            ["get", "Cache"],
+            &["get", "put"][..],
+        ),
+        (["writebeacon", "get"], ["Cache", "get"], &["Cache"][..]),
+    ] {
+        let result = engine.context(grouped_fts(root, queries, 2)).await?;
+        assert_eq!(result.group_results.len(), groups.len());
+        for (group, expected) in result.group_results.iter().zip(groups) {
+            assert_eq!(symbol_names(&group.items), [expected]);
+        }
+        assert_eq!(symbol_names(&result.items), merged);
+        if let Some(put) = result.items.get(1) {
+            let trace = put.trace.as_ref().expect("recovered method trace");
+            let ranking = trace.ranking.as_ref().expect("recovered method ranking");
+            assert!(!trace.final_selection.returned_by_limit);
+            assert_eq!(trace.final_selection.cutoff_rank, 2);
+            assert_eq!(put.query_groups.len(), 1);
+            assert_eq!(put.query_groups[0].query, "writebeacon");
+            assert_eq!(put.query_groups[0].rank, ranking.rank);
+            assert_eq!(put.score, Some(ranking.score));
+        }
+    }
+    let primary = engine
+        .context(ContextOptions {
+            root: Some(root.to_path_buf()),
+            queries: vec!["get".into(), "writebeacon".into()],
+            limit: Some(2),
+            auto_update: false,
+            allow_remote: true,
+            ..ContextOptions::default()
+        })
+        .await?;
+    assert_eq!(symbol_names(&primary.group_results[1].items), ["Cache"]);
+    assert_eq!(symbol_names(&primary.items), ["get", "put"]);
+    assert_eq!(primary.items[0].coverage_group.as_deref(), Some("Q1"));
+    assert_eq!(primary.items[1].coverage_group.as_deref(), Some("Q2"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn recovered_siblings_share_the_remaining_group_slots() -> TestResult {
+    let temporary = tempdir()?;
+    let root = temporary.path();
+    let server = EmbeddingServer::start()?;
+    configure_remote_model(root, server.address)?;
+    fs::write(
+        root.join("storage.py"),
+        "class WritebeaconPulseCache:
+    def get(self):
+        return pulse(pulse(self.value))
+
+    def writebeacon_first(self, value):
+        self.value = pulse(pulse(pulse(value)))
+
+    def writebeacon_second(self):
+        self.value = None
+
+def ancillary_one(value):
+    return writebeacon(pulse(value))
+
+def ancillary_two(value):
+    return writebeacon(pulse(value))
+",
+    )?;
+    let engine = ZvecGrep::new();
+    engine.index(index_options(root)).await?;
+    for (limit, expected_siblings) in [(3, 1), (4, 2)] {
+        let result = engine
+            .context(grouped_fts(root, ["get", "writebeacon"], limit))
+            .await?;
+        assert_eq!(
+            BTreeSet::from_iter(symbol_names(&result.group_results[1].items)),
+            ["WritebeaconPulseCache", "ancillary_one", "ancillary_two"].into()
+        );
+        let merged = BTreeSet::from_iter(symbol_names(&result.items));
+        assert!(
+            merged.contains("get") && !merged.contains("WritebeaconPulseCache"),
+            "{merged:?}"
+        );
+        assert!(
+            merged.contains("ancillary_one") && merged.contains("ancillary_two"),
+            "{merged:?}"
+        );
+        assert_eq!(
+            merged
+                .iter()
+                .filter(|name| name.starts_with("writebeacon_"))
+                .count(),
+            expected_siblings,
+            "{merged:?}"
+        );
+    }
+    // Both get and writebeacon_first match the second query. Its last slot
+    // can add new source even though the already returned get ranks higher.
+    let result = engine
+        .context(grouped_fts(root, ["get", "get pulse"], 3))
+        .await?;
+    assert_eq!(symbol_names(&result.group_results[0].items), ["get"]);
+    assert_eq!(
+        BTreeSet::from_iter(symbol_names(&result.group_results[1].items)),
+        ["WritebeaconPulseCache", "ancillary_one", "ancillary_two"].into()
+    );
+    let merged = BTreeSet::from_iter(symbol_names(&result.items));
+    assert_eq!(
+        merged,
+        ["get", "writebeacon_first", "ancillary_one", "ancillary_two"].into()
+    );
+    Ok(())
+}
 
 #[tokio::test]
 async fn unowned_callback_content_survives_reopen_for_fts_and_vector_search() -> TestResult {
@@ -303,28 +455,28 @@ async fn extensionless_scripts_preserve_outline_language_across_reopen() -> Test
         fs::write(root.join("bin").join(name), "#!/bin/sh\necho changed\n")?;
     }
     let engine = ZvecGrep::new();
-    let result = engine
-        .context(ContextOptions {
-            root: Some(root.to_path_buf()),
-            routes: vec![ContextRoute {
-                mode: ContextRouteMode::Fts,
-                query: "outline_probe".into(),
-            }],
-            auto_update: false,
-            allow_remote: true,
-            limit: Some(20),
-            ..ContextOptions::default()
-        })
-        .await?;
-    for (name, language) in [
-        ("python-tool", "python"),
-        ("node-tool", "javascript"),
-        ("uv-tool", "python"),
-        ("uv-options-tool", "python"),
+    for (kind, symbol, summary) in [
+        (SymbolType::Function, "outline_probe", "calls: stored_call"),
+        (SymbolType::Class, "Probe", "members:"),
     ] {
-        for (kind, symbol, summary) in [
-            (SymbolType::Function, "outline_probe", "calls: stored_call"),
-            (SymbolType::Class, "Probe", "members:"),
+        let result = engine
+            .context(ContextOptions {
+                root: Some(root.to_path_buf()),
+                routes: vec![ContextRoute {
+                    mode: ContextRouteMode::Fts,
+                    query: symbol.into(),
+                }],
+                auto_update: false,
+                allow_remote: true,
+                limit: Some(20),
+                ..ContextOptions::default()
+            })
+            .await?;
+        for (name, language) in [
+            ("python-tool", "python"),
+            ("node-tool", "javascript"),
+            ("uv-tool", "python"),
+            ("uv-options-tool", "python"),
         ] {
             let item = result.items.iter().find(|item| {
                 item.relative_path == Path::new("bin").join(name)
@@ -1017,7 +1169,7 @@ pub mod catalog {
             root: Some(root.to_path_buf()),
             routes: vec![ContextRoute {
                 mode: ContextRouteMode::Fts,
-                query: "orchard".into(),
+                query: "Model".into(),
             }],
             limit: Some(30),
             auto_update: false,
@@ -1081,7 +1233,7 @@ async fn public_engine_persists_searches_updates_and_drops_real_storage() -> Tes
         .fts
         .as_ref()
         .expect("FTS info");
-    assert_eq!(fts.tokenizer, "jieba");
+    assert_eq!(fts.tokenizer, "jieba", "the fixture has a pre-FTS manifest");
     assert_eq!(fts.filters, ["lowercase"]);
     assert_eq!(info.status.as_ref().expect("status").files_indexed, 3);
     assert_eq!(

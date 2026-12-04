@@ -26,8 +26,8 @@ use super::{
 use crate::{
     EngineError, EngineResult,
     domain::{
-        CodeMetadata, DirectoryId, Entity, EntityFragment, EntityId, EntityMetadata, FTS_CONFIG,
-        FileId, FileRecord, FragmentId, IndexField, SourcePath,
+        CodeMetadata, DirectoryId, Entity, EntityFragment, EntityId, EntityMetadata, FileId,
+        FileRecord, FragmentId, FtsConfig, IndexField, SourcePath,
         model::{EmbeddingMetric, EmbeddingModelInfo},
     },
     utils::sha256_hex_parts,
@@ -45,6 +45,7 @@ impl Fragments {
     pub(super) fn open(
         root: &Path,
         embeddings: &[EmbeddingModelInfo],
+        fts: &FtsConfig,
         read_only: bool,
         vector_engine: VectorEngine,
     ) -> EngineResult<Self> {
@@ -58,7 +59,7 @@ impl Fragments {
             let name = fragment_collection_name(embedding);
             let collection = open_collection(
                 &root.join(&name),
-                &fragments_schema(embedding, vector_engine)?,
+                &fragments_schema(embedding, fts, vector_engine)?,
                 read_only,
             )?;
             let field = native(
@@ -398,6 +399,7 @@ fn retrieval_schema(name: &str) -> EngineResult<CollectionSchema> {
 
 fn fragments_schema(
     embedding: &EmbeddingModelInfo,
+    fts: &FtsConfig,
     vector_engine: VectorEngine,
 ) -> EngineResult<CollectionSchema> {
     let mut schema = retrieval_schema("fragments")?;
@@ -406,10 +408,7 @@ fn fragments_schema(
         "define full-text field",
     )?;
     native(
-        text.set_index_params(&native(
-            IndexParams::fts(Some(FTS_CONFIG.tokenizer), Some(FTS_CONFIG.filters), None),
-            "define full-text index",
-        )?),
+        text.set_index_params(&super::zvec::fts_params(fts)?),
         "attach full-text index",
     )?;
     native(schema.add_field(&text), "add full-text field")?;

@@ -92,6 +92,8 @@ struct SchemaRecord {
     #[serde(default)]
     vector_engine: VectorEngine,
     embeddings: Vec<EmbeddingModelInfo>,
+    #[serde(default = "crate::domain::FtsConfig::jieba_lowercase")]
+    fts: crate::domain::FtsConfig,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -101,20 +103,29 @@ enum PathEncoding {
 }
 
 impl SchemaRecord {
-    fn new(embeddings: Vec<EmbeddingModelInfo>, vector_engine: VectorEngine) -> Self {
+    fn new(
+        embeddings: Vec<EmbeddingModelInfo>,
+        fts: crate::domain::FtsConfig,
+        vector_engine: VectorEngine,
+    ) -> Self {
         Self {
             path_encoding: PathEncoding::Components,
-            vector_engine,
             embeddings,
+            vector_engine,
+            fts,
         }
     }
 
-    fn validate(&self) -> EngineResult<()> {
+    fn validate(self) -> EngineResult<Self> {
         validate_models(&self.embeddings).map_err(|error| {
             EngineError::storage_failure(format!(
                 "invalid stored embedding model information: {error}"
             ))
-        })
+        })?;
+        self.fts.validate().map_err(|error| {
+            EngineError::storage_failure(format!("invalid stored FTS configuration: {error}"))
+        })?;
+        Ok(self)
     }
 }
 
@@ -147,6 +158,17 @@ fn validate_models(embeddings: &[EmbeddingModelInfo]) -> EngineResult<()> {
     Ok(())
 }
 
+fn validate_write_options(options: &WorkspaceIndexStorageOptions) -> EngineResult<()> {
+    if let WorkspaceIndexStorageOptions::ReadWrite {
+        embeddings, fts, ..
+    } = options
+    {
+        validate_models(embeddings)?;
+        fts.validate()?;
+    }
+    Ok(())
+}
+
 impl IndexStore {
     /// Whether indexing can persist extracted graphs in this store.
     pub(crate) fn graph_enabled(&self) -> bool {
@@ -155,9 +177,7 @@ impl IndexStore {
 
     pub(crate) fn open(options: WorkspaceIndexStorageOptions) -> EngineResult<Self> {
         let graph_enabled = options.graph_enabled();
-        if let WorkspaceIndexStorageOptions::ReadWrite { embeddings, .. } = &options {
-            validate_models(embeddings)?;
-        }
+        validate_write_options(&options)?;
         initialize()?;
         let home = options.storage_path();
         if !home.is_absolute() {
@@ -254,6 +274,7 @@ impl IndexStore {
             _lock: lock,
         });
         registry.insert(path, Arc::downgrade(&shared));
+        tracing::debug!(read_only, "opened index storage");
         Ok(Self {
             shared: Mutex::new(Some(shared)),
             read_only,
@@ -470,19 +491,29 @@ impl IndexStore {
         self.write(|state| replace_file(state, &file, &[], &[], &FileGraphResult::default()))
     }
 
+    /// Records that a path carries no indexable text, keeping the snapshot the
+    /// bytes produced so status and diffs stop counting it as new. Content the
+    /// path published before leaves with it.
+    pub(crate) fn mark_file_skipped(&self, file: &FileRecord) -> EngineResult<()> {
+        let mut file = file.clone();
+        file.set_index_status(FileIndexStatus::Skipped)?;
+        self.write(|state| replace_file(state, &file, &[], &[], &FileGraphResult::default()))
+    }
+
     pub(crate) fn update_file_snapshot(&self, file: &FileRecord) -> EngineResult<()> {
         self.write(|state| {
             let existing = state.files.fetch(&[file.id()])?.remove(&file.id());
             let valid = existing.as_ref().is_some_and(|existing| {
-                existing.index_status().is_indexed()
-                    && existing.index_status() == file.index_status()
+                let status = existing.index_status();
+                (status.is_indexed() || status.is_skipped())
+                    && status == file.index_status()
                     && existing.relative_path() == file.relative_path()
                     && existing.snapshot().size_bytes == file.snapshot().size_bytes
                     && existing.snapshot().content_hash == file.snapshot().content_hash
             });
             if !valid {
                 return Err(EngineError::invalid_argument(
-                    "snapshot refresh requires the same indexed file, content hash and size",
+                    "snapshot refresh requires the same file in the same state, content hash and size",
                 ));
             }
             let directories = state.directories.ensure(file.relative_path())?;
@@ -606,7 +637,13 @@ fn open_tables(
         Files::open(path, read_only)?,
         Directories::open(path, read_only)?,
         Entities::open(path, read_only)?,
-        Fragments::open(path, &schema.embeddings, read_only, schema.vector_engine)?,
+        Fragments::open(
+            path,
+            &schema.embeddings,
+            &schema.fts,
+            read_only,
+            schema.vector_engine,
+        )?,
     ))
 }
 
@@ -891,20 +928,29 @@ fn validate_vector(vector: &[f32], schema: &EmbeddingModelInfo) -> EngineResult<
     Ok(())
 }
 
-/// Returns the model schema and whether this call initialized an empty store.
+/// Returns the model and analysis schema and whether this call initialized an empty store.
 fn load_schema(
     path: &Path,
     options: WorkspaceIndexStorageOptions,
 ) -> EngineResult<(SchemaRecord, bool)> {
     let descriptor = path.join("schema.json");
     if file_exists(&descriptor)? {
-        let schema = read_json::<SchemaRecord>(&descriptor).map_err(|error| {
-            EngineError::storage_failure(format!(
-                "unsupported or invalid storage schema: {error}; rebuild the index"
-            ))
-        })?;
-        schema.validate()?;
-        if let WorkspaceIndexStorageOptions::ReadWrite { embeddings, .. } = &options {
+        let schema = read_json::<SchemaRecord>(&descriptor)
+            .map_err(|error| {
+                EngineError::storage_failure(format!(
+                    "unsupported or invalid storage schema: {error}; rebuild the index"
+                ))
+            })?
+            .validate()?;
+        if let WorkspaceIndexStorageOptions::ReadWrite {
+            embeddings, fts, ..
+        } = &options
+        {
+            if &schema.fts != fts {
+                return Err(EngineError::invalid_argument(
+                    "FTS configuration changed; rebuild the index",
+                ));
+            }
             if schema.embeddings.len() != embeddings.len() {
                 return Err(EngineError::invalid_argument(
                     "embedding model set changed; rebuild the index",
@@ -947,7 +993,10 @@ fn load_schema(
             "existing workspace storage is missing its schema; rebuild the index",
         ));
     }
-    let WorkspaceIndexStorageOptions::ReadWrite { embeddings, .. } = options else {
+    let WorkspaceIndexStorageOptions::ReadWrite {
+        embeddings, fts, ..
+    } = options
+    else {
         return Err(EngineError::not_found(
             "workspace storage schema does not exist",
         ));
@@ -959,7 +1008,7 @@ fn load_schema(
     } else {
         VectorEngine::Hnsw
     };
-    let schema = SchemaRecord::new(embeddings, vector_engine);
+    let schema = SchemaRecord::new(embeddings, fts, vector_engine);
     write_record(
         &descriptor,
         &serde_json::to_vec(&schema).map_err(|error| json_error(&error))?,

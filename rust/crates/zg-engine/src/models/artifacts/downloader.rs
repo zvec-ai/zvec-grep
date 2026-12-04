@@ -70,14 +70,18 @@ pub(crate) async fn resolve_model_artifacts(
 
     // Prefer any complete local snapshot over a network request, including a
     // ModelScope snapshot left by an earlier Hugging Face failure.
-    for (source, manifest) in request.sources.iter().zip(&manifests) {
+    for (index, (source, manifest)) in request.sources.iter().zip(&manifests).enumerate() {
         check_cancelled(request.signal).map_err(ArtifactDownloadError::into_model_error)?;
-        if validate_snapshot(source, request.artifacts, manifest, None)
-            .await
-            .map_err(ArtifactDownloadError::into_model_error)?
-        {
-            write_complete_marker_best_effort(source, request.artifacts, manifest).await;
-            return resolved_result(source, request.artifacts);
+        match validate_snapshot(source, request.artifacts, manifest, None).await {
+            Ok(true) => {
+                write_complete_marker_best_effort(source, request.artifacts, manifest).await;
+                return resolved_result(source, request.artifacts);
+            }
+            Ok(false) => {}
+            // An inaccessible backup cache must not block the primary download.
+            // Recheck and report its error only if this source is needed below.
+            Err(error) if index > 0 && error.is_filesystem() => {}
+            Err(error) => return Err(error.into_model_error()),
         }
     }
 
@@ -206,6 +210,7 @@ async fn download_source_snapshot(
     source: &ArtifactSource,
     manifest: &Manifest,
 ) -> Result<(), ArtifactDownloadError> {
+    check_cancelled(request.signal)?;
     async_fs::create_dir_all(&source.cache_directory)
         .await
         .map_err(|error| filesystem_error(source.kind, None, "create model cache", error))?;
