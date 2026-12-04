@@ -6,7 +6,6 @@ use crate::{
         catalog::{
             EmbeddingCatalogEntry, get_embedding_model_catalog_entry, list_embedding_models,
         },
-        runtime::resolve_index_concurrency,
         spi::{EmbeddingPrepareOptions, ModelExecutionStats},
     },
 };
@@ -24,8 +23,6 @@ pub(super) struct Config {
     pub reference: String,
     pub cache: PathBuf,
     pub device: Device,
-    pub requested: Option<usize>,
-    pub index_limit: Option<usize>,
     pub entry: EmbeddingCatalogEntry,
 }
 
@@ -37,12 +34,6 @@ impl Config {
             !matches!(entry, EmbeddingCatalogEntry::Qwen(_)),
             "remote models are not authorized"
         );
-        let requested = match env::var("ZG_MODEL_BENCH_CONCURRENCY").as_deref() {
-            Ok("default") | Err(_) => None,
-            Ok(value) => Some(value.parse().expect("CLI positive concurrency")),
-        };
-        let index_limit =
-            resolve_index_concurrency(&reference, requested).expect("CLI concurrency resolution");
         let device = match env::var("ZG_MODEL_BENCH_DEVICE").as_deref() {
             Ok("cpu") => Device::Cpu,
             Ok("metal") => Device::Metal,
@@ -55,8 +46,6 @@ impl Config {
         Self {
             reference,
             entry,
-            requested,
-            index_limit,
             device,
             cache: PathBuf::from(env::var_os("ZG_MODEL_BENCH_CACHE").expect("explicit cache")),
         }
@@ -72,32 +61,18 @@ impl Config {
                         device: Some(self.device),
                         ..Default::default()
                     },
-                    self.index_limit,
+                    None,
                 ))
                 .expect("runtime acquisition"),
         )
     }
 
-    pub fn workers(&self, model: &ModelRuntimeLease) -> usize {
-        if let Ok(value) = env::var("ZG_MODEL_BENCH_CLIENTS") {
-            let clients = value
-                .parse::<usize>()
-                .expect("positive benchmark client count");
-            assert!(clients > 0, "positive benchmark client count");
-            return clients;
-        }
-        // Same successful-work admission as indexing's resolve_index_batch_policy.
-        model
-            .index_batch_concurrency(self.index_limit)
-            .unwrap_or(model.concurrency_defaults().initial)
-    }
-
-    pub fn client_mode() -> &'static str {
-        if env::var_os("ZG_MODEL_BENCH_CLIENTS").is_some() {
-            "fixed"
-        } else {
-            "production"
-        }
+    pub fn clients(
+        &self,
+        manager: &ModelRuntimeManager,
+        count: usize,
+    ) -> Vec<Arc<ModelRuntimeLease>> {
+        (0..count).map(|_| self.acquire(manager)).collect()
     }
 }
 
@@ -282,56 +257,24 @@ async fn verifies_gguf_in_modelscope_cache() {
 }
 
 #[test]
-fn production_batch_workers_follow_backend_admission() {
-    for (reference, requested, expected) in [
-        ("local/embeddinggemma-300m", None, 1),
-        ("local/embeddinggemma-300m", Some(4), 1),
-        ("local/qwen3-embedding-0.6b", Some(8), 1),
-        ("local/potion-code-16m-v2", Some(24), 24),
-        ("local/potion-code-16m-v2", None, 2),
-    ] {
-        let config = Config {
-            reference: reference.into(),
-            cache: PathBuf::from("/unused"),
-            device: Device::Cpu,
-            requested,
-            index_limit: requested,
-            entry: get_embedding_model_catalog_entry(reference).expect("model"),
-        };
-        let manager = ModelRuntimeManager::new();
-        let model = config.acquire(&manager);
-        assert_eq!(config.workers(&model), expected);
-        drop(model);
-        manager.close();
-    }
-}
-
-#[test]
-fn transformer_workers_use_effective_runtime_admission() {
-    for requested in [None, Some(1), Some(2), Some(usize::MAX)] {
-        let reference = "local/all-minilm-l6-v2";
-        let cache = tempfile::tempdir().expect("isolated cache");
-        let config = Config {
-            reference: reference.into(),
-            cache: cache.path().into(),
-            device: Device::Cpu,
-            requested,
-            index_limit: resolve_index_concurrency(reference, requested).expect("budget"),
-            entry: get_embedding_model_catalog_entry(reference).expect("model"),
-        };
-        let manager = ModelRuntimeManager::new();
-        let model = config.acquire(&manager);
-        assert_eq!(config.workers(&model), model.admission_concurrency());
-        assert!(model.execution_concurrency() >= 1);
-        assert!(
-            model.execution_concurrency()
-                <= std::thread::available_parallelism()
-                    .expect("available hardware threads")
-                    .get()
-        );
-        drop(model);
-        manager.close();
-    }
+fn independent_clients_share_one_resident_model() {
+    let reference = "local/embeddinggemma-300m";
+    let cache = tempfile::tempdir().expect("isolated model cache");
+    let config = Config {
+        reference: reference.into(),
+        cache: cache.path().into(),
+        device: Device::Cpu,
+        entry: get_embedding_model_catalog_entry(reference).expect("model"),
+    };
+    let manager = ModelRuntimeManager::new();
+    manager.enable_server_mode().expect("resident runtime");
+    let clients = config.clients(&manager, 8);
+    let before = manager.snapshot();
+    assert_eq!(before.cached_runtimes, 1);
+    assert_eq!(before.active_leases, 8);
+    drop(clients);
+    assert_eq!(manager.snapshot().active_leases, 0);
+    manager.close();
 }
 
 #[test]
