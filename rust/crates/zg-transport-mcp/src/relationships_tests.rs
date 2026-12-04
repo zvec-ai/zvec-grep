@@ -37,7 +37,7 @@ fn relationship_inputs_preserve_engine_values_and_reject_unsafe_or_unknown_optio
 fn relationship_globs_use_search_input_normalization() {
     let filters = json!({
         "root": root(),
-        "globs": ["src/**", "!src/tests/**"],
+        "globs": r#"["src/"]"#,
         "insensitiveGlobs": ["*.RS"]
     });
     let mut search = filters.clone();
@@ -52,6 +52,7 @@ fn relationship_globs_use_search_input_normalization() {
         .expect("relationship input")
         .into_request()
         .expect("relationship request");
+    assert_eq!(relationship.globs[0], GlobRule::from("src/**"));
     assert_eq!(relationship.globs, search.filter.globs);
 }
 

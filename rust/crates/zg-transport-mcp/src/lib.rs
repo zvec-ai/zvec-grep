@@ -929,7 +929,9 @@ pub struct SearchInput {
     /// Ordered case-insensitive rg glob rules, applied after globs.
     pub insensitive_globs: Option<PathListInput>,
     /// Ripgrep type names, such as ts, py, h or cpp.
+    #[schemars(default, schema_with = "file_type_list_schema")]
     pub file_types: Option<PathListInput>,
+    #[schemars(default, schema_with = "file_type_list_schema")]
     pub excluded_file_types: Option<PathListInput>,
     /// Formats inferred from indexed file names, such as rust or markdown; source contents are not inspected.
     pub included_formats: Option<PathListInput>,
@@ -1622,11 +1624,80 @@ fn normalize_globs(
         .transpose()
 }
 
+fn is_directory_scope(pattern: &str) -> bool {
+    pattern.strip_suffix('/').is_some_and(|dir| {
+        !dir.starts_with('!')
+            && !dir.contains(['*', '?', '[', ']', '{', '}', '\\'])
+            && dir.split('/').all(|part| !matches!(part, "" | "." | ".."))
+    })
+}
+
+fn query_directory_list(value: String, field: &str) -> Result<Vec<String>, String> {
+    validate_text(field, &value, 0, MAX_PATH_CHARS)?;
+    // Some clients send e.g. `["src/"]` as one string. Other bracketed
+    // patterns retain their ordinary glob semantics.
+    if value.trim_start().starts_with('[')
+        && let Ok(patterns) = serde_json::from_str::<Vec<String>>(&value)
+        && !patterns.is_empty()
+        && patterns.iter().all(|p| is_directory_scope(p.trim()))
+    {
+        return Ok(patterns);
+    }
+    Ok(vec![value])
+}
+
+fn normalize_query_globs(
+    globs: Option<GlobListInput>,
+    insensitive: Option<PathListInput>,
+) -> Result<Vec<GlobRule>, String> {
+    let globs = match globs {
+        Some(GlobListInput::One(value)) => Some(GlobListInput::Strings(query_directory_list(
+            value, "globs",
+        )?)),
+        other => other,
+    };
+    let insensitive = match insensitive {
+        Some(PathListInput::One(value)) => Some(PathListInput::Many(query_directory_list(
+            value,
+            "insensitiveGlobs",
+        )?)),
+        other => other,
+    };
+    let mut rules = normalize_globs(globs, insensitive)?.unwrap_or_default();
+    for rule in &mut rules {
+        // A plain directory is shorthand for its files at any depth. Leave
+        // exclusions and glob expressions to the engine's ordered matcher.
+        if is_directory_scope(&rule.pattern) {
+            rule.pattern.push_str("**");
+        }
+    }
+    Ok(rules)
+}
+
+fn file_type_list_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    let native = generator.subschema_for::<Option<PathListInput>>();
+    schemars::json_schema!({
+        "anyOf": [native, { "type": "string", "pattern": r"^\s*\[", "contentMediaType": "application/json" }]
+    })
+}
+
 fn normalize_types(input: Option<PathListInput>, field: &str) -> Result<Vec<String>, String> {
+    // A ripgrep type name cannot start with '['. Decode the envelope before
+    // checking the list length and the length of each individual type name.
+    let input = match input {
+        Some(PathListInput::One(value)) if value.trim_start().starts_with('[') => {
+            Some(match serde_json::from_str::<Vec<String>>(value.trim()) {
+                Ok(types) => PathListInput::Many(types),
+                Err(_) => PathListInput::One(value),
+            })
+        }
+        other => other,
+    };
+    let values = normalize_path_list(input, field)?;
     let mut builder = ignore::types::TypesBuilder::new();
     builder.add_defaults();
     let definitions = builder.definitions();
-    let values: Vec<_> = normalize_path_list(input, field)?
+    let values: Vec<_> = values
         .into_iter()
         .map(|value| {
             let name = value.to_lowercase();
@@ -1706,7 +1777,7 @@ impl RelationshipInput {
             root: Some(root),
             symbol: self.symbol,
             kinds: Some(vec![zg_engine::api::relationships::GraphEdgeKind::Calls]),
-            globs: normalize_globs(self.globs, self.insensitive_globs)?.unwrap_or_default(),
+            globs: normalize_query_globs(self.globs, self.insensitive_globs)?,
             limit: self.limit,
             ..RelationshipOptions::default()
         };
@@ -1778,7 +1849,7 @@ impl SearchInput {
                     self.excluded_file_types,
                     "excludedFileTypes",
                 )?,
-                globs: normalize_globs(self.globs, self.insensitive_globs)?.unwrap_or_default(),
+                globs: normalize_query_globs(self.globs, self.insensitive_globs)?,
                 included_formats: normalize_formats(self.included_formats, "includedFormats")?
                     .unwrap_or_default(),
                 excluded_formats: normalize_formats(self.excluded_formats, "excludedFormats")?
@@ -2746,6 +2817,109 @@ mod tests {
                     .expect("typed input")
                     .into_request()
                     .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn query_globs_expand_relative_directory_scopes() {
+        for (input, expected) in [
+            (r#"["shell/"]"#, "shell/**"),
+            (r#"["ml/"]"#, "ml/**"),
+            (r#"["lib/unionlabs/"]"#, "lib/unionlabs/**"),
+            ("src/", "src/**"),
+            (r#"["*.rs"]"#, r#"["*.rs"]"#),
+            ("[a-z]*.rs", "[a-z]*.rs"),
+            ("!cache/", "!cache/"),
+        ] {
+            let search: SearchInput = serde_json::from_value(serde_json::json!({
+                "root": test_root(), "query": "needle", "globs": input
+            }))
+            .expect("search input");
+            assert_eq!(
+                search
+                    .into_request()
+                    .expect("valid query glob")
+                    .filter
+                    .globs,
+                [super::GlobRule::from(expected)]
+            );
+        }
+        let rules = super::normalize_query_globs(
+            Some(super::GlobListInput::Strings(vec![
+                "src/".into(),
+                "!src/tests/**".into(),
+                r#"["x"]"#.into(),
+            ])),
+            Some(super::PathListInput::One(r#"["DOCS/", "GUIDES/"]"#.into())),
+        )
+        .expect("ordered rules");
+        assert_eq!(
+            rules
+                .iter()
+                .map(|rule| (rule.pattern.as_str(), rule.case_insensitive))
+                .collect::<Vec<_>>(),
+            [
+                ("src/**", false),
+                ("!src/tests/**", false),
+                (r#"["x"]"#, false),
+                ("DOCS/**", true),
+                ("GUIDES/**", true)
+            ]
+        );
+    }
+
+    #[test]
+    fn encoded_query_directories_obey_the_glob_limit() {
+        let dirs = serde_json::to_string(&vec!["a/"; super::MAX_PATH_FILTERS + 1])
+            .expect("encode directories");
+        assert!(super::normalize_query_globs(Some(super::GlobListInput::One(dirs)), None).is_err());
+    }
+
+    #[test]
+    fn search_accepts_json_encoded_file_types() {
+        for (query, encoded, expected) in [
+            (
+                "toDayOfMonth monotonicity",
+                r#"["cpp", "h"]"#,
+                vec!["cpp", "h"],
+            ),
+            (
+                "safetensors model file paths subdirectories structure",
+                r#"["go"]"#,
+                vec!["go"],
+            ),
+        ] {
+            let search: SearchInput = serde_json::from_value(serde_json::json!({
+                "root": test_root(), "query": query, "fileTypes": encoded,
+                "excludedFileTypes": r#"[".rs", " JS "]"#
+            }))
+            .expect("search input");
+            let filter = search.into_request().expect("valid file types").filter;
+            assert_eq!(filter.file_types, expected);
+            assert_eq!(filter.excluded_file_types, ["rust", "js"]);
+        }
+    }
+
+    #[test]
+    fn search_rejects_invalid_json_encoded_file_types() {
+        for invalid in [
+            serde_json::json!(r#"["go",]"#),
+            serde_json::json!(r#"["go", 12]"#),
+            serde_json::json!(r#"["go", "not-a-real-type"]"#),
+            serde_json::json!([r#"["go"]"#]),
+            serde_json::json!(
+                serde_json::to_string(&vec!["go"; super::MAX_PATH_FILTERS + 1])
+                    .expect("encode types")
+            ),
+        ] {
+            let search: SearchInput = serde_json::from_value(serde_json::json!({
+                "root": test_root(), "query": "needle", "fileTypes": invalid
+            }))
+            .expect("search input");
+            assert!(
+                search.into_request().is_err(),
+                "unexpectedly accepted {invalid}"
             );
         }
     }
