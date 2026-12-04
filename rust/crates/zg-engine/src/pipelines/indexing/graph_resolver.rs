@@ -285,6 +285,9 @@ struct RuleCaches {
     rust_types: rust_types::TypeCache,
     cpp_types: cpp_types::TypeCache,
     javascript_imports: HashMap<u32, Arc<[bindings::JavascriptImport]>>,
+    /// Nearest enclosing `.csproj` directory for each relative directory,
+    /// isolating same-named C# `partial` types across sibling projects.
+    csharp_projects: HashMap<String, Option<String>>,
 }
 
 impl RuleCaches {
@@ -466,7 +469,7 @@ fn name_hits<'s>(
     // Reachability and callability are facts about the candidates, so they
     // narrow the set before any rule reads it.
     let reachable = linkage_reachable(store, snapshot, stored, compatible, caches)?;
-    let callable = callable_targets(snapshot, stored, reachable, &mut caches.owner_is_type);
+    let callable = callable_targets(snapshot, stored, reachable, caches);
     // A name a nearer scope also declares binds to that declaration: the
     // enclosing namespace is searched before the workspace.
     let visible = enclosing_scope_hits(snapshot, stored, callable);
@@ -926,7 +929,7 @@ fn callable_targets<'s>(
     snapshot: &ResolutionSnapshot,
     stored: &StoredPendingRef,
     hits: Vec<&'s NameIndexEntry>,
-    owner_is_type: &mut HashMap<String, bool>,
+    caches: &mut RuleCaches,
 ) -> Vec<&'s NameIndexEntry> {
     if stored.reference.ref_kind != GraphEdgeKind::Calls {
         return hits;
@@ -949,28 +952,32 @@ fn callable_targets<'s>(
             .collect();
     }
     let bare = stored.reference.receiver_name.is_none() && stored.language != "java";
-    let visible = (stored.language == "csharp" && bare)
-        .then(|| visible_scopes(snapshot, &stored.reference.owner_id));
-    hits.into_iter()
-        .filter(|hit| is_callable_symbol(hit))
-        .filter(|hit| {
-            !bare
-                || !bare_call_borrows_a_member(snapshot, hit, owner_is_type)
-                || visible.as_ref().is_some_and(|scopes| {
-                    hit.qualified_name
-                        .rsplit_once("::")
-                        .is_some_and(|(scope, _)| {
-                            scopes.contains(scope)
-                                && same_csharp_type_scope(
-                                    snapshot,
-                                    scope,
-                                    stored.file_id,
-                                    hit.file_id,
-                                )
-                        })
-                })
-        })
-        .collect()
+    let csharp_scopes: Option<HashSet<String>> = (stored.language == "csharp" && bare).then(|| {
+        snapshot
+            .entity_record(&stored.reference.owner_id)
+            .map(|owner| csharp_enclosing_scopes(&owner.qualified_name))
+            .unwrap_or_default()
+            .into_iter()
+            .collect()
+    });
+    let mut kept = Vec::with_capacity(hits.len());
+    for hit in hits {
+        if !is_callable_symbol(hit) {
+            continue;
+        }
+        if !bare || !bare_call_borrows_a_member(snapshot, hit, &mut caches.owner_is_type) {
+            kept.push(hit);
+            continue;
+        }
+        if let Some(scopes) = csharp_scopes.as_ref()
+            && let Some((scope, _)) = hit.qualified_name.rsplit_once("::")
+            && scopes.contains(csharp_canonical_path(scope).as_ref())
+            && same_csharp_type_scope(snapshot, scope, stored.file_id, hit.file_id, caches)
+        {
+            kept.push(hit);
+        }
+    }
+    kept
 }
 
 /// Whether a candidate is the constructor a construction site names.
@@ -2563,6 +2570,7 @@ fn resolve_receiver_class(
             hits,
             &owner.qualified_name,
             reference.receiver_name.is_some(),
+            caches,
         ));
     }
     // The enclosing class is the owner's qualified-name scope; an owner
@@ -2606,20 +2614,125 @@ fn resolve_receiver_class(
     ))
 }
 
+/// Canonical C# namespace/type path: collapses dotted namespace segments
+/// (`Acme.Models::Worker`) into the same `::` form as nested namespaces
+/// (`Acme::Models::Worker`) and qualified type references
+/// (`Acme.Models.Worker` → `Acme::Models::Worker`).
+fn csharp_canonical_path(path: &str) -> std::borrow::Cow<'_, str> {
+    if path.contains('.') {
+        std::borrow::Cow::Owned(path.replace('.', "::"))
+    } else {
+        std::borrow::Cow::Borrowed(path)
+    }
+}
+
+/// Canonical enclosing scopes of a C# entity, innermost first. Strips the
+/// entity's own member name before normalizing `.` in enclosing namespaces so
+/// explicit interface members (`Acme.Models::Worker::IWorker.Run`) keep
+/// `Acme::Models::Worker` as their immediate scope.
+fn csharp_enclosing_scopes(qualified_name: &str) -> Vec<String> {
+    let Some((parent, _)) = qualified_name.rsplit_once("::") else {
+        return Vec::new();
+    };
+    let canonical = csharp_canonical_path(parent);
+    let mut scopes = Vec::new();
+    let mut current = canonical.as_ref();
+    loop {
+        scopes.push(current.to_owned());
+        match current.rsplit_once("::") {
+            Some((outer, _)) => current = outer,
+            None => break,
+        }
+    }
+    scopes
+}
+
+fn csharp_scope_declares_a_type(snapshot: &ResolutionSnapshot, canonical_scope: &str) -> bool {
+    let Some(tail) = canonical_scope.rsplit("::").next() else {
+        return false;
+    };
+    snapshot.lookup_candidates(tail).is_some_and(|hits| {
+        hits.iter().any(|hit| {
+            hit.declares_type && csharp_canonical_path(&hit.qualified_name) == canonical_scope
+        })
+    })
+}
+
+fn csharp_project_for_file(
+    snapshot: &ResolutionSnapshot,
+    file_id: u32,
+    caches: &mut RuleCaches,
+) -> Option<String> {
+    let path = snapshot.file_path(file_id)?;
+    let directory = importing_dir(path);
+    nearest_csharp_project(
+        directory,
+        caches.source_root.as_deref(),
+        &mut caches.csharp_projects,
+    )
+}
+
+fn nearest_csharp_project(
+    directory: &str,
+    root: Option<&Path>,
+    cache: &mut HashMap<String, Option<String>>,
+) -> Option<String> {
+    let root = root?;
+    let mut current = directory;
+    let mut visited = Vec::new();
+    let found = loop {
+        if let Some(found) = cache.get(current) {
+            break found.clone();
+        }
+        visited.push(current.to_owned());
+        if directory_has_csproj(&root.join(current)) {
+            break Some(current.to_owned());
+        }
+        if current.is_empty() {
+            break None;
+        }
+        current = importing_dir(current);
+    };
+    for dir in visited {
+        cache.insert(dir, found.clone());
+    }
+    found
+}
+
+fn directory_has_csproj(directory: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let path = entry.path();
+        path.extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("csproj"))
+            && path.is_file()
+    })
+}
+
 /// Whether `target_file`'s declaration under `scope` belongs to the same C#
 /// type as `caller_file`'s: either both live in the same file, or both files
-/// declare `scope` as a `partial` type. Unrelated same-named classes in other
-/// files stay separate.
+/// belong to the same `.csproj` project and declare `scope` as a `partial`
+/// type. Unrelated same-named classes and cross-project partial types stay
+/// separate.
 fn same_csharp_type_scope(
     snapshot: &ResolutionSnapshot,
     scope: &str,
     caller_file: u32,
     target_file: u32,
+    caches: &mut RuleCaches,
 ) -> bool {
     if caller_file == target_file {
         return true;
     }
-    let Some(tail) = scope.rsplit("::").next() else {
+    if csharp_project_for_file(snapshot, caller_file, caches)
+        != csharp_project_for_file(snapshot, target_file, caches)
+    {
+        return false;
+    }
+    let canonical = csharp_canonical_path(scope);
+    let Some(tail) = canonical.rsplit("::").next() else {
         return false;
     };
     let Some(candidates) = snapshot.lookup_candidates(tail) else {
@@ -2627,20 +2740,20 @@ fn same_csharp_type_scope(
     };
     let caller_partial = candidates.iter().any(|candidate| {
         candidate.file_id == caller_file
-            && candidate.qualified_name == scope
             && candidate.is_partial
+            && csharp_canonical_path(&candidate.qualified_name) == canonical
     });
     caller_partial
         && candidates.iter().any(|candidate| {
             candidate.file_id == target_file
-                && candidate.qualified_name == scope
                 && candidate.is_partial
+                && csharp_canonical_path(&candidate.qualified_name) == canonical
         })
 }
 
 /// Resolves a C# bare or `this`-qualified call against the caller's enclosing
-/// scopes (in the same file or across files declaring the same `partial` type),
-/// innermost first.
+/// scopes (in the same file or across files of the same project declaring the
+/// same `partial` type), innermost first.
 ///
 /// Explicit `this.` skips enclosing local-function scopes to address the
 /// innermost enclosing type; a bare call checks every enclosing scope so a
@@ -2652,34 +2765,27 @@ fn resolve_csharp_enclosing(
     hits: &[&NameIndexEntry],
     owner_qualified_name: &str,
     explicit_this: bool,
+    caches: &mut RuleCaches,
 ) -> Option<Resolution> {
-    let scopes: Vec<&str> = if explicit_this {
-        enclosing_scopes(owner_qualified_name)
+    let scopes: Vec<String> = if explicit_this {
+        csharp_enclosing_scopes(owner_qualified_name)
             .into_iter()
-            .find(|scope| scope_declares_a_type(snapshot, scope))
+            .find(|scope| csharp_scope_declares_a_type(snapshot, scope))
             .into_iter()
             .collect()
     } else {
-        enclosing_scopes(owner_qualified_name)
+        csharp_enclosing_scopes(owner_qualified_name)
     };
     for scope in scopes {
-        let found: Vec<&NameIndexEntry> = hits
-            .iter()
-            .filter(|hit| {
-                hit.qualified_name
-                    .rsplit_once("::")
-                    .is_some_and(|(declaring, _)| {
-                        type_head(declaring) == type_head(scope)
-                            && same_csharp_type_scope(
-                                snapshot,
-                                declaring,
-                                stored.file_id,
-                                hit.file_id,
-                            )
-                    })
-            })
-            .copied()
-            .collect();
+        let mut found = Vec::new();
+        for &hit in hits {
+            if let Some((declaring, _)) = hit.qualified_name.rsplit_once("::")
+                && csharp_canonical_path(declaring) == scope
+                && same_csharp_type_scope(snapshot, declaring, stored.file_id, hit.file_id, caches)
+            {
+                found.push(hit);
+            }
+        }
         match found.as_slice() {
             [] => {}
             [hit] => return Some(member_resolution(stored, hit)),
@@ -2842,6 +2948,15 @@ fn resolve_receiver_typed(
     let Some(bound_type) = receiver_type_of(store, snapshot, stored, receiver, caches)? else {
         return Ok(None);
     };
+    if stored.language == "csharp" {
+        return Ok(resolve_csharp_typed_member(
+            snapshot,
+            stored,
+            &bound_type,
+            hits,
+            caches,
+        ));
+    }
     // The binding names the class whose members answer the call, once the
     // spelling is read: a holder answers as what it holds, an iterator member
     // as the element it walks, and a member type a class states by name as what
@@ -3626,26 +3741,128 @@ fn class_scope_hits<'a>(
     Ok(None)
 }
 
-/// Narrows C# bare type candidates to the nearest enclosing scope of the
-/// caller (nested types first, then enclosing namespaces), falling back to the
-/// whole candidate set when none matches.
-fn csharp_enclosing_type_hits<'s>(
+fn is_csharp_type_candidate(hit: &NameIndexEntry) -> bool {
+    hit.declares_type || hit.symbol_type == Some(SymbolType::Alias)
+}
+
+/// Resolves a C# member call through a typed receiver (`worker.Flush()`,
+/// `other?.Flush()`): filters candidates to type declarations first (so a
+/// same-named property like `Service::Client` never shadows `class Client`),
+/// matches dotted and nested namespaces canonically (`Acme.Models::Worker` and
+/// `Acme::Models::Worker` both answer `Acme.Models.Worker`), and respects
+/// `.csproj` project boundaries for `partial` types.
+fn resolve_csharp_typed_member(
     snapshot: &ResolutionSnapshot,
     stored: &StoredPendingRef,
+    bound_type: &str,
+    hits: &[&NameIndexEntry],
+    caches: &mut RuleCaches,
+) -> Option<Resolution> {
+    let spelled = pointee_type(bound_type);
+    let head = type_head(&spelled);
+    let global = spelled.trim_start().starts_with("::");
+    let tail = head.rsplit("::").next().filter(|tail| !tail.is_empty())?;
+    let mut candidates: Vec<&NameIndexEntry> = snapshot
+        .lookup_candidates(tail)?
+        .iter()
+        .filter(|hit| is_csharp_type_candidate(hit))
+        .collect();
+    candidates = if global {
+        candidates
+            .into_iter()
+            .filter(|hit| csharp_canonical_path(&hit.qualified_name) == head)
+            .collect()
+    } else if head.contains("::") {
+        let suffix = format!("::{head}");
+        let matching: Vec<&NameIndexEntry> = candidates
+            .into_iter()
+            .filter(|hit| {
+                let canonical = csharp_canonical_path(&hit.qualified_name);
+                canonical == head || canonical.ends_with(&suffix)
+            })
+            .collect();
+        csharp_narrow_type_hits(snapshot, stored, &head, matching)
+    } else {
+        csharp_narrow_type_hits(snapshot, stored, &head, candidates)
+    };
+    if candidates.is_empty() {
+        return None;
+    }
+    if candidates.len() >= 2 {
+        let caller_project = csharp_project_for_file(snapshot, stored.file_id, caches);
+        let in_project: Vec<&NameIndexEntry> = candidates
+            .iter()
+            .copied()
+            .filter(|hit| csharp_project_for_file(snapshot, hit.file_id, caches) == caller_project)
+            .collect();
+        if !in_project.is_empty() {
+            candidates = in_project;
+        }
+    }
+    let canonical_scope = csharp_canonical_path(&candidates[0].qualified_name).into_owned();
+    if candidates
+        .iter()
+        .any(|candidate| csharp_canonical_path(&candidate.qualified_name) != canonical_scope)
+    {
+        return None;
+    }
+    let target_files: HashSet<u32> = candidates.iter().map(|hit| hit.file_id).collect();
+    if target_files.len() > 1 {
+        let target_project = csharp_project_for_file(snapshot, candidates[0].file_id, caches);
+        if candidates.iter().any(|candidate| {
+            !candidate.is_partial
+                || csharp_project_for_file(snapshot, candidate.file_id, caches) != target_project
+        }) {
+            return None;
+        }
+    }
+    let found: Vec<&NameIndexEntry> = hits
+        .iter()
+        .copied()
+        .filter(|hit| {
+            target_files.contains(&hit.file_id)
+                && hit
+                    .qualified_name
+                    .rsplit_once("::")
+                    .is_some_and(|(declaring, _)| {
+                        csharp_canonical_path(declaring) == canonical_scope
+                    })
+        })
+        .collect();
+    match found.as_slice() {
+        [hit] => Some(member_resolution(stored, hit)),
+        _ => None,
+    }
+}
+
+/// Narrows C# type candidates to the nearest enclosing scope of the caller
+/// (nested types, enclosing namespaces, then the global namespace), falling
+/// back to the full candidate set when none matches.
+fn csharp_narrow_type_hits<'s>(
+    snapshot: &ResolutionSnapshot,
+    stored: &StoredPendingRef,
+    head: &str,
     hits: Vec<&'s NameIndexEntry>,
 ) -> Vec<&'s NameIndexEntry> {
+    if hits.len() < 2 {
+        return hits;
+    }
     let Some(owner) = snapshot.entity_record(&stored.reference.owner_id) else {
         return hits;
     };
-    for scope in enclosing_scopes(&owner.qualified_name) {
+    for scope in csharp_enclosing_scopes(&owner.qualified_name)
+        .into_iter()
+        .chain(std::iter::once(String::new()))
+    {
+        let expected = if scope.is_empty() {
+            head.to_owned()
+        } else {
+            format!("{scope}::{head}")
+        };
         let narrowed: Vec<&NameIndexEntry> = hits
             .iter()
-            .filter(|hit| {
-                hit.qualified_name
-                    .rsplit_once("::")
-                    .is_some_and(|(declaring, _)| declaring == scope)
-            })
             .copied()
+            .filter(|hit| csharp_canonical_path(&hit.qualified_name) == expected)
             .collect();
         if !narrowed.is_empty() {
             return narrowed;
@@ -3821,13 +4038,9 @@ fn type_root_scope_in(
             // A class the call is written in answers the name before the
             // namespaces around it do; the enclosing-scope reading applies
             // only when neither the class nor its bases declares it.
-            let hits = if stored.language == "csharp" && hits.len() >= 2 {
-                csharp_enclosing_type_hits(snapshot, stored, hits)
-            } else {
-                match class_scope_hits(store, snapshot, stored, &head, &hits)? {
-                    Some(nested) => nested,
-                    None => enclosing_scope_hits(snapshot, stored, hits),
-                }
+            let hits = match class_scope_hits(store, snapshot, stored, &head, &hits)? {
+                Some(nested) => nested,
+                None => enclosing_scope_hits(snapshot, stored, hits),
             };
             Some(unit_spelled_hits(
                 store, snapshot, stored, &head, hits, caches,

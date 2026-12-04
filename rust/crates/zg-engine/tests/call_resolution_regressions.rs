@@ -2108,3 +2108,145 @@ async fn csharp_delegate_parameters_and_locals_shadow_same_named_methods() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn csharp_partial_types_stay_isolated_across_csproj_assemblies() {
+    let first_designer = std::path::Path::new("AppA").join("Form.Designer.cs");
+    let second_designer = std::path::Path::new("AppB").join("Form.Designer.cs");
+    let first_form = std::path::Path::new("AppA").join("Form.cs");
+    let first_program = std::path::Path::new("AppA").join("Program.cs");
+    check_case(Case {
+        name: "csharp_partial_types_stay_isolated_across_csproj_assemblies",
+        files: vec![
+            SourceFile { path: "AppA/AppA.csproj", source: "<Project Sdk=\"Microsoft.NET.Sdk\"/>\n" },
+            SourceFile {
+                path: "AppA/Form.cs",
+                source: "namespace App;\npublic partial class MainForm {\n    public MainForm() {\n        InitializeComponent();\n        this.InitializeComponent();\n    }\n}\n",
+            },
+            SourceFile {
+                path: "AppA/Form.Designer.cs",
+                source: "namespace App;\npartial class MainForm {\n    private void InitializeComponent() {}\n}\n",
+            },
+            SourceFile {
+                path: "AppA/Program.cs",
+                source: "namespace App;\nclass Program {\n    public void Show(MainForm form) { form.InitializeComponent(); }\n}\n",
+            },
+            SourceFile { path: "AppB/AppB.csproj", source: "<Project Sdk=\"Microsoft.NET.Sdk\"/>\n" },
+            SourceFile {
+                path: "AppB/Form.cs",
+                source: "namespace App;\npublic partial class MainForm {\n    public MainForm() {\n        InitializeComponent();\n        this.InitializeComponent();\n    }\n}\n",
+            },
+            SourceFile {
+                path: "AppB/Form.Designer.cs",
+                source: "namespace App;\npartial class MainForm {\n    private void InitializeComponent() {}\n}\n",
+            },
+        ],
+        queries: vec![
+            Query {
+                operation: "callees",
+                symbol: "App::MainForm::MainForm",
+                file: Some("AppA/Form.cs"),
+                expected: json!([{"name": "App::MainForm::MainForm", "edges": [
+                    {"symbol": {"name": "App::MainForm::InitializeComponent", "filePath": first_designer}, "line": 4},
+                    {"symbol": {"name": "App::MainForm::InitializeComponent", "filePath": first_designer}, "line": 5}
+                ]}]),
+            },
+            Query {
+                operation: "callees",
+                symbol: "App::MainForm::MainForm",
+                file: Some("AppB/Form.cs"),
+                expected: json!([{"name": "App::MainForm::MainForm", "edges": [
+                    {"symbol": {"name": "App::MainForm::InitializeComponent", "filePath": second_designer}, "line": 4},
+                    {"symbol": {"name": "App::MainForm::InitializeComponent", "filePath": second_designer}, "line": 5}
+                ]}]),
+            },
+            Query {
+                operation: "callees",
+                symbol: "App::Program::Show",
+                file: Some("AppA/Program.cs"),
+                expected: json!([{"name": "App::Program::Show", "edges": [
+                    {"symbol": {"name": "App::MainForm::InitializeComponent", "filePath": first_designer}, "line": 3}
+                ]}]),
+            },
+            Query {
+                operation: "callers",
+                symbol: "App::MainForm::InitializeComponent",
+                file: Some("AppA/Form.Designer.cs"),
+                expected: json!([{"name": "App::MainForm::InitializeComponent", "edges": [
+                    {"symbol": {"name": "App::MainForm::MainForm", "filePath": first_form}, "line": 4},
+                    {"symbol": {"name": "App::MainForm::MainForm", "filePath": first_form}, "line": 5},
+                    {"symbol": {"name": "App::Program::Show", "filePath": first_program}, "line": 3}
+                ]}]),
+            },
+        ],
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn csharp_dotted_namespaces_and_same_named_properties_resolve_parameter_types() {
+    check_case(Case {
+        name: "csharp_dotted_namespaces_and_same_named_properties_resolve_parameter_types",
+        files: vec![
+            SourceFile {
+                path: "Models.cs",
+                source: "namespace Acme.Models;\npublic class Worker {\n    public void Flush() {}\n}\n",
+            },
+            SourceFile {
+                path: "NestedNs.cs",
+                source: "namespace Beta {\n    namespace Models {\n        public class Worker {\n            public void Flush() {}\n        }\n    }\n}\n",
+            },
+            SourceFile {
+                path: "Runner.cs",
+                source: concat!(
+                    "namespace App;\n",
+                    "class Client {\n",
+                    "    public void Flush() {}\n",
+                    "}\n",
+                    "class Service {\n",
+                    "    public Client Client { get; }\n",
+                    "    public void RunDotted(Acme.Models.Worker worker) => worker.Flush();\n",
+                    "    public void RunGlobal(global::Acme.Models.Worker worker) => worker.Flush();\n",
+                    "    public void RunNestedNs(Beta.Models.Worker worker) => worker.Flush();\n",
+                    "    public void RunSameNamedProperty(Client value) => value.Flush();\n",
+                    "}\n",
+                ),
+            },
+        ],
+        queries: vec![
+            Query {
+                operation: "callees",
+                symbol: "App::Service::RunDotted",
+                expected: json!([{"name": "App::Service::RunDotted", "edges": [
+                    {"symbol": {"name": "Acme.Models::Worker::Flush"}, "line": 7}
+                ]}]),
+                ..Query::default()
+            },
+            Query {
+                operation: "callees",
+                symbol: "App::Service::RunGlobal",
+                expected: json!([{"name": "App::Service::RunGlobal", "edges": [
+                    {"symbol": {"name": "Acme.Models::Worker::Flush"}, "line": 8}
+                ]}]),
+                ..Query::default()
+            },
+            Query {
+                operation: "callees",
+                symbol: "App::Service::RunNestedNs",
+                expected: json!([{"name": "App::Service::RunNestedNs", "edges": [
+                    {"symbol": {"name": "Beta::Models::Worker::Flush"}, "line": 9}
+                ]}]),
+                ..Query::default()
+            },
+            Query {
+                operation: "callees",
+                symbol: "App::Service::RunSameNamedProperty",
+                expected: json!([{"name": "App::Service::RunSameNamedProperty", "edges": [
+                    {"symbol": {"name": "App::Client::Flush"}, "line": 10}
+                ]}]),
+                ..Query::default()
+            },
+        ],
+    })
+    .await;
+}
