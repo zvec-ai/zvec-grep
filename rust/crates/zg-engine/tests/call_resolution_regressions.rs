@@ -2425,8 +2425,8 @@ async fn csharp_member_types_reopened_namespaces_and_struct_constructors() {
         name: "csharp_member_types_reopened_namespaces_and_struct_constructors",
         files: vec![
             SourceFile { path: "Caller.cs", source: concat!(
-                "namespace N { using W = First; partial class Caller { partial void Changed();\n",
-                "void Call() { new W(); this.Changed(); worker.Run(); this.worker.Run(); Prop.Run(); } } }\n",
+                "namespace N { using W = First; partial class Caller { partial void Changed(); partial void Log(string text); partial void Flush(int count = 0);\n",
+                "void Call() { new W(); this.Changed(); worker.Run(); this.worker.Run(); Prop.Run(); this.Log(\"x\"); this.Flush(); } } }\n",
                 "namespace N { using W = Second; class Other { void Call() { new W(); } } }\n",
                 "class First {} class Second {}\n",
                 "record struct Point(int X);\n",
@@ -2434,21 +2434,29 @@ async fn csharp_member_types_reopened_namespaces_and_struct_constructors() {
             ) },
             SourceFile { path: "Impl.cs", source: concat!(
                 "namespace N; using Alias = Worker;\n",
-                "partial class Caller { partial void Changed() {} readonly Alias worker = new Alias(); Alias Prop => worker; }\n",
+                "partial class Caller { partial void Changed() {} partial void Log(global::System.String text) {} partial void Flush(int count) {} readonly Alias worker = new Alias(); Alias Prop => worker; }\n",
                 "class Worker { public void Run() {} }",
             ) },
             SourceFile { path: "Native.cpp", source: "namespace Native { void run(); void call() { run(); } }" },
             SourceFile { path: "Run.cpp", source: "namespace Native { void run() {} }" },
             SourceFile { path: "Native.cs", source: "class Native {}" },
+            SourceFile { path: "Setter.cs", source: concat!(
+                "class A { public void Run() {} } class B { public void Run() {} }\n",
+                "class Setter { A value; B Item { set {\nvalue.Run();\nthis.value.Run();\n} get { value.Run(); return null; } } }",
+            ) },
         ],
         queries: vec![
             Query { operation: "callees", symbol: "N::Caller::Call", expected: json!([{"name":"N::Caller::Call","edges":[
                 {"symbol":{"name":"First"}},{"symbol":{"name":"N::Caller::Changed","filePath":"Impl.cs"}},
+                {"symbol":{"name":"N::Caller::Log","filePath":"Impl.cs"}},{"symbol":{"name":"N::Caller::Flush","filePath":"Impl.cs"}},
                 {"symbol":{"name":"N::Worker::Run"}},{"symbol":{"name":"N::Worker::Run"}},{"symbol":{"name":"N::Worker::Run"}}
             ]}]), ..Query::default() },
             Query { operation: "callees", symbol: "N::Other::Call", expected: json!([{"name":"N::Other::Call","edges":[{"symbol":{"name":"Second"}}]}]), ..Query::default() },
             Query { operation: "callees", symbol: "Make::Run", expected: json!([{"name":"Make::Run","edges":[{"symbol":{"name":"Point"}},{"symbol":{"name":"Point"}},{"symbol":{"name":"Make::Get"}}]}]), ..Query::default() },
             Query { operation: "callees", symbol: "Native::call", expected: json!([{"name":"Native::call","edges":[{"symbol":{"name":"Native::run","filePath":"Run.cpp"}}]}]), ..Query::default() },
+            Query { operation: "callees", symbol: "Setter::Item", expected: json!([{"name":"Setter::Item","edges":[
+                {"symbol":{"name":"B::Run"},"line":3},{"symbol":{"name":"A::Run"},"line":4},{"symbol":{"name":"A::Run"},"line":5}
+            ]}]), ..Query::default() },
         ],
     }).await;
 }

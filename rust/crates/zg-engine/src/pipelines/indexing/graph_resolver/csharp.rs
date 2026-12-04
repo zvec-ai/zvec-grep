@@ -464,26 +464,81 @@ fn resolve_typed_member(
 }
 
 fn select_member(stored: &StoredPendingRef, found: Vec<&NameIndexEntry>) -> Option<Resolution> {
-    let found = if found.iter().any(|hit| hit.is_declaration) {
-        found
-            .iter()
-            .copied()
-            .filter(|hit| {
-                !hit.is_declaration
-                    || !found.iter().any(|implementation| {
-                        !implementation.is_declaration
-                            && implementation.csharp_generic_arity == hit.csharp_generic_arity
-                            && hit.parameters.is_some()
-                            && implementation.parameters == hit.parameters
+    let mut pairs = HashMap::new();
+    let mut paired_definitions = HashSet::new();
+    for declaration in found.iter().filter(|hit| hit.is_declaration) {
+        let mut matching = found.iter().copied().filter(|definition| {
+            !definition.is_declaration
+                && definition.csharp_generic_arity == declaration.csharp_generic_arity
+                && definition
+                    .parameters
+                    .as_deref()
+                    .zip(declaration.parameters.as_deref())
+                    .is_some_and(|(left, right)| {
+                        left == right || canonical_parameters(left) == canonical_parameters(right)
                     })
-            })
-            .collect()
+        });
+        if let Some(only) = matching.next()
+            && matching.next().is_none()
+        {
+            pairs.insert(declaration.entity_id.as_str(), only);
+            paired_definitions.insert(only.entity_id.as_str());
+        }
+    }
+    let mut candidates = found;
+    if !pairs.is_empty() {
+        candidates.retain(|hit| !paired_definitions.contains(hit.entity_id.as_str()));
+    }
+    let selected = select_callable(stored.reference.arity, call_type_arity(stored), candidates)?;
+    let target = if selected.is_declaration {
+        *pairs.get(selected.entity_id.as_str())?
     } else {
-        found
+        selected
     };
-    select_callable(stored.reference.arity, call_type_arity(stored), found)
-        .filter(|hit| !hit.is_declaration)
-        .map(|hit| member_resolution(stored, hit))
+    Some(member_resolution(stored, target))
+}
+
+fn canonical_parameters(parameters: &str) -> String {
+    let mut canonical = String::new();
+    let mut rest = parameters;
+    while !rest.is_empty() {
+        let end = rest
+            .find(|ch: char| !ch.is_alphanumeric() && ch != '_' && ch != '@')
+            .unwrap_or(rest.len());
+        let (token, tail) = rest.split_at(end);
+        let intrinsic = match token {
+            "bool" => "Boolean",
+            "byte" => "Byte",
+            "sbyte" => "SByte",
+            "short" => "Int16",
+            "ushort" => "UInt16",
+            "int" => "Int32",
+            "uint" => "UInt32",
+            "long" => "Int64",
+            "ulong" => "UInt64",
+            "nint" => "IntPtr",
+            "nuint" => "UIntPtr",
+            "char" => "Char",
+            "float" => "Single",
+            "double" => "Double",
+            "decimal" => "Decimal",
+            "string" => "String",
+            "object" => "Object",
+            _ => "",
+        };
+        if intrinsic.is_empty() {
+            canonical.push_str(token);
+        } else {
+            canonical.push_str("global::System.");
+            canonical.push_str(intrinsic);
+        }
+        let Some(separator) = tail.chars().next() else {
+            break;
+        };
+        canonical.push(separator);
+        rest = &tail[separator.len_utf8()..];
+    }
+    canonical
 }
 
 struct ResolvedType<'s> {

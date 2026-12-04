@@ -1656,8 +1656,8 @@ fn collect_binding(
     }
     if format == FileFormat::CSharp {
         match node.kind() {
-            "foreach_statement" => {
-                // The iteration variable is not in scope in the iterable expression.
+            "foreach_statement" | "accessor_declaration" => {
+                // Iteration variables and implicit accessor parameters belong only to their body.
                 if let Some(body) = node.child_by_field_name("body") {
                     add_binding_in_scope(body, Some(body), owner_index, name, ty, context);
                     context.mark_last_type_binding();
@@ -2319,6 +2319,23 @@ fn csharp_creation_type(node: Node<'_>, source: &[u8]) -> Option<String> {
 
 fn csharp_binding_of(node: Node<'_>, source: &[u8]) -> Option<(String, String)> {
     match node.kind() {
+        "accessor_declaration"
+            if matches!(
+                node.child_by_field_name("name")?.kind(),
+                "set" | "init" | "add" | "remove"
+            ) =>
+        {
+            let member = std::iter::successors(node.parent(), Node::parent).find(|parent| {
+                matches!(
+                    parent.kind(),
+                    "property_declaration" | "indexer_declaration" | "event_declaration"
+                )
+            })?;
+            let bound = member
+                .child_by_field_name("type")
+                .and_then(|ty| csharp_type_name(ty, source));
+            Some(("value".to_owned(), bound.unwrap_or_else(|| "?".to_owned())))
+        }
         "parameter" => {
             let name = node
                 .child_by_field_name("name")
