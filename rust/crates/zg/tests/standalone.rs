@@ -35,16 +35,50 @@ fn copy_libraries(source: &Path, destination: &Path) {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn acquire_bundle_slot() -> fs::File {
+    // Launching many freshly copied debug bundles at once can exhaust the macOS
+    // version-probe deadline. File locks cover both libtest threads and nextest processes.
+    let open_slot = |name| {
+        fs::File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(Path::new(env!("CARGO_TARGET_TMPDIR")).join(name))
+            .expect("open standalone fixture slot")
+    };
+    let mut slots = vec![
+        open_slot("zg-standalone-1.lock"),
+        open_slot("zg-standalone-2.lock"),
+    ];
+    loop {
+        for (index, slot) in slots.iter().enumerate() {
+            match slot.try_lock() {
+                Ok(()) => return slots.swap_remove(index),
+                Err(fs::TryLockError::WouldBlock) => {}
+                Err(error) => panic!("lock standalone fixture slot: {error}"),
+            }
+        }
+        // Either fixture can finish first. Wait without tying the caller to one slot.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
 struct Fixture {
     root: TempDir,
     bundle: PathBuf,
     install: PathBuf,
     home: PathBuf,
     token: Option<String>,
+    #[cfg(target_os = "macos")]
+    _bundle_slot: fs::File,
 }
 
 impl Fixture {
     fn new() -> Self {
+        #[cfg(target_os = "macos")]
+        let bundle_slot = acquire_bundle_slot();
         let root = tempfile::tempdir().expect("fixture");
         let bundle = root.path().join("bundle");
         let home = root.path().join("用户 data");
@@ -69,6 +103,8 @@ impl Fixture {
             install,
             home,
             token: None,
+            #[cfg(target_os = "macos")]
+            _bundle_slot: bundle_slot,
         };
         fixture.write_manifest("first");
         fixture
