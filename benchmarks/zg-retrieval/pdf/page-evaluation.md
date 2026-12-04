@@ -67,6 +67,25 @@ repetitions use that index, with direct CLI, detail preview and refresh off.
 Defaults are three modes, one repetition, 1,000 entities and 100 pages. Limits
 are separate and configurable, and must match across compared runs.
 
+Remote Qwen models are also supported. Select, for example,
+`--embedding qwen/text-embedding-v4`, and set `ZVEC_GREP_API_KEY` and
+`ZVEC_GREP_ENDPOINT` in the calling environment. The endpoint must be an explicit
+HTTPS embedding URL without credentials or query parameters. For the standard
+Beijing service it is
+`https://dashscope.aliyuncs.com/compatible-mode/v1/embeddings`.
+The runner forwards the credential only through the child environment, records
+the endpoint and model name, and uses `--allow-remote` for each indexing/search
+command. It does not create a persistent workspace authorization. Only the
+manifest PDFs and original queries enter this retrieval path; relevance labels
+remain scoring-side. Local PDF preprocessing remains on CPU.
+
+Remote weights cannot be checksummed or frozen by this runner; model-cache
+hashes cover local preprocessing artifacts only. A model change can also change
+the product's embedding input budget and fragment count, which public index
+status records. Keep the PDF/query/qrels inputs, candidate, retrieval limits,
+default ranking and scorer fixed when comparing embeddings, and report these
+model-dependent differences. Remote latency includes provider/network time.
+
 Protocol `pdf-independent-pages-v1` orders native entities by their original
 rank, then expands each entity's explicit page references in ascending physical
 page order. Keep the first occurrence of each page. Each distinct page consumes
@@ -91,6 +110,12 @@ Outputs include:
   The report records code, PDF, candidate/runtime and model hashes, input bytes'
   hashes, Node version and platform. Public index status is checked before and
   after retrieval; it does not expose or checksum individual persisted vectors.
+
+Acquisition report schema 2 retains only each native entity's rank, path and
+pages in the aggregate. Full summaries and geometry remain in compressed raw
+evidence; `native_results_sha256` hashes the complete parsed metadata for repeat
+stability checks. This avoids duplicating large geometry records across queries
+without changing page ranking or scoring.
 
 `at_entity_limit` and `page_shortfall` expose candidate truncation and insufficient
 unique-page coverage. Query latency includes CLI/process/model startup. Fixed

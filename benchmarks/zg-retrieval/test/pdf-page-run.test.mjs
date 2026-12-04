@@ -15,6 +15,8 @@ import { pathToFileURL } from "node:url";
 import { gunzipSync } from "node:zlib";
 import { NativeIndexProductError } from "../engines/zg/snapshot.mjs";
 import { executePageRun } from "../pdf/page-run.mjs";
+import { parseDetail } from "../pdf/parse.mjs";
+import { objectHash } from "../core/io.mjs";
 
 const json = async (path) => JSON.parse(await readFile(path, "utf8"));
 const success = (stdout = "") => ({
@@ -145,7 +147,9 @@ function dependencies(f, respond = ({ cwd }) => detail(cwd)) {
           files: 1,
           entities: 2,
           fragments: 2,
-          index_settings: { model: "local/bekko-256-int8" },
+          index_settings: {
+            model: f.options.embedding ?? "local/bekko-256-int8",
+          },
           logical_content_sha256: "fixed",
         };
       },
@@ -232,6 +236,90 @@ test("runner isolates searchable PDFs, forwards original queries, and exports in
   }
 });
 
+test("remote Qwen keeps credentials out of artifacts and uses one endpoint for indexing and every query mode", async (t) => {
+  const f = await fixture(t);
+  f.options.embedding = "qwen/text-embedding-v4";
+  f.options.modes = "hybrid,fts,vector";
+  const dep = dependencies(f);
+  const endpoint = "https://example.test/compatible-mode/v1/embeddings";
+  const secret = "fixture-remote-credential-do-not-persist";
+  const report = await executePageRun(f.options, {
+    ...dep.injected,
+    environment: {
+      ZVEC_GREP_API_KEY: secret,
+      ZVEC_GREP_ENDPOINT: endpoint,
+      ZVEC_GREP_EMBEDDING: "local/unrelated-model",
+    },
+  });
+  const remoteCalls = dep.invocations.filter((x) =>
+    ["--index", "--hybrid", "--fts", "--vector"].includes(x.args[0]),
+  );
+  assert.equal(remoteCalls.length, 4);
+  for (const call of remoteCalls) {
+    if (call.args[0] === "--index")
+      assert.equal(call.args[call.args.indexOf("--endpoint") + 1], endpoint);
+    else assert.ok(!call.args.includes("--endpoint"));
+    assert.ok(call.args.includes("--allow-remote"));
+    assert.ok(!call.args.includes("--device"));
+    assert.ok(!call.args.includes("--api-key"));
+    assert.equal(call.env.ZVEC_GREP_API_KEY, secret);
+    assert.equal(call.env.ZVEC_GREP_ENDPOINT, endpoint);
+    assert.equal(call.env.ZVEC_GREP_EMBEDDING, f.options.embedding);
+    assert.equal(call.env.ZVEC_GREP_DEVICE, "cpu");
+  }
+  assert.equal(report.status, "success");
+  assert.equal(report.protocol.device, "remote");
+  assert.equal(report.protocol.endpoint, endpoint);
+  assert.equal(report.protocol.local_preprocessing_device, "cpu");
+  const config = await json(join(f.output, "runtime-home/config.json"));
+  assert.deepEqual(config.models[f.options.embedding], { endpoint });
+  assert.ok(!JSON.stringify(config).includes(secret));
+  assert.ok(!JSON.stringify(report).includes(secret));
+  for (const call of report.calls) {
+    const raw = gunzipSync(await readFile(join(f.output, call.evidence.path)));
+    assert.ok(!raw.toString("utf8").includes(secret));
+    assert.deepEqual(call.page_run, {
+      "page-1": 1,
+      "page-3": 0.5,
+      "page-2": 1 / 3,
+    });
+  }
+});
+
+test("remote configuration is validated before any output or candidate invocation", async (t) => {
+  for (const [environment, message] of [
+    [{}, /ZVEC_GREP_API_KEY/],
+    [{ ZVEC_GREP_API_KEY: "fixture" }, /ZVEC_GREP_ENDPOINT/],
+    [
+      {
+        ZVEC_GREP_API_KEY: "fixture",
+        ZVEC_GREP_ENDPOINT: "http://example.test/embeddings",
+      },
+      /HTTPS/,
+    ],
+    [
+      {
+        ZVEC_GREP_API_KEY: "fixture",
+        ZVEC_GREP_ENDPOINT: "https://example.test/embeddings?api_key=fixture",
+      },
+      /must not contain/,
+    ],
+  ]) {
+    const f = await fixture(t),
+      dep = dependencies(f);
+    await assert.rejects(
+      () =>
+        executePageRun(
+          { ...f.options, embedding: "qwen/text-embedding-v4" },
+          { ...dep.injected, environment },
+        ),
+      message,
+    );
+    assert.equal(dep.invocations.length, 0);
+    await assert.rejects(readdir(f.output), { code: "ENOENT" });
+  }
+});
+
 test("runner records changed repeated rankings without selecting a favorable repetition", async (t) => {
   const f = await fixture(t);
   const dep = dependencies(f, ({ cwd, queryCalls }) =>
@@ -252,6 +340,43 @@ test("runner records changed repeated rankings without selecting a favorable rep
   ]);
   assert.equal(report.status, "success");
   assert.equal(report.integrity, "verified");
+});
+
+test("compact reports preserve full metadata in evidence and detect geometry-only repeat changes", async (t) => {
+  const f = await fixture(t);
+  const dep = dependencies(f, ({ cwd, queryCalls }) =>
+    detail(cwd, [[1]]).replace(
+      "  Kind: text/native\n",
+      `  Kind: text/native\n  Boxes: [x0, y0, x1, y1]; top-left; normalized 0..1\n    page: 1  block: 0  box: [0.1, 0.1, ${queryCalls === 1 ? "0.2" : "0.3"}, 0.4]\n`,
+    ),
+  );
+  const report = await executePageRun(
+    { ...f.options, repetitions: "2" },
+    dep.injected,
+  );
+  assert.equal(report.schema_version, 2);
+  assert.equal(report.stability[0].stable, false);
+  assert.deepEqual(report.calls[0].entities, [
+    { rank: 1, path: "report.pdf", pages: [1] },
+  ]);
+  assert.deepEqual(report.calls[0].entities, report.calls[1].entities);
+  assert.deepEqual(report.calls[0].page_run, report.calls[1].page_run);
+  assert.notEqual(
+    report.calls[0].native_results_sha256,
+    report.calls[1].native_results_sha256,
+  );
+  for (const call of report.calls) {
+    const raw = JSON.parse(
+      gunzipSync(await readFile(join(f.output, call.evidence.path))),
+    );
+    const parsed = parseDetail(raw.result.stdout, {
+      root: join(f.output, "corpus"),
+      documents: [{ path: "report.pdf", pages: 3 }],
+      limit: 1000,
+    });
+    assert.equal(parsed[0].boxes.length, 1);
+    assert.equal(call.native_results_sha256, objectHash(parsed));
+  }
 });
 
 test("product query failure emits an empty run, retains failure evidence, and continues other queries", async (t) => {

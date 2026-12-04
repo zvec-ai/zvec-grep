@@ -22,6 +22,7 @@ import {
   inside,
 } from "../core/io.mjs";
 import { modelArtifactManifest } from "../core/corpus.mjs";
+import { embeddingRuntime } from "../core/embedding.mjs";
 import {
   snapshotIndex,
   NativeIndexProductError,
@@ -47,7 +48,13 @@ const positive = (value, label, fallback) => {
   return n;
 };
 
-export function pageQueryArguments(query, mode, modelCache, entityLimit) {
+export function pageQueryArguments(
+  query,
+  mode,
+  modelCache,
+  entityLimit,
+  embedding = { remote: false, indexArguments: [] },
+) {
   assert.ok(MODES.includes(mode), "unsupported query mode");
   return [
     `--${mode}`,
@@ -64,8 +71,7 @@ export function pageQueryArguments(query, mode, modelCache, entityLimit) {
     "never",
     "--model-cache",
     modelCache,
-    "--device",
-    "cpu",
+    ...(embedding.remote ? ["--allow-remote"] : ["--device", "cpu"]),
   ];
 }
 
@@ -116,6 +122,7 @@ export async function executePageRun(
     snapshot = snapshotIndex,
     modelManifest = modelArtifactManifest,
     onProgress = (value) => console.log(JSON.stringify(value)),
+    environment = process.env,
   } = {},
 ) {
   for (const key of [
@@ -138,6 +145,9 @@ export async function executePageRun(
   const queryBytes = await readFile(resolve(options.queries));
   const manifest = validateManifest(JSON.parse(manifestBytes));
   const queries = validateQueries(JSON.parse(queryBytes));
+  const documentPaths = new Map(
+    manifest.documents.map((d) => [d.path, d.path]),
+  );
   const modes = (options.modes ?? MODES.join(",")).split(",");
   assert.ok(
     modes.length &&
@@ -145,6 +155,22 @@ export async function executePageRun(
       modes.every((m) => MODES.includes(m)),
     "invalid or duplicate modes",
   );
+  const model = options.embedding ?? "local/bekko-256-int8";
+  assert.ok(
+    typeof model === "string" && /^(local|qwen)\//.test(model),
+    "this runner supports local and Qwen models only",
+  );
+  const embedding = embeddingRuntime(model, environment);
+  const endpoint = embedding.remote
+    ? environment.ZVEC_GREP_ENDPOINT.trim()
+    : null;
+  if (endpoint) {
+    const url = new URL(endpoint);
+    assert.ok(
+      !url.username && !url.password && !url.search && !url.hash,
+      "remote endpoint must not contain credentials, query parameters or a fragment",
+    );
+  }
   const protocol = {
     ...PAGE_PROTOCOL,
     entity_limit: positive(
@@ -159,18 +185,17 @@ export async function executePageRun(
     ),
     repetitions: positive(options.repetitions, "repetitions", 1),
     modes,
-    model: options.embedding ?? "local/bekko-256-int8",
-    device: "cpu",
+    model,
+    device: embedding.remote ? "remote" : "cpu",
+    ...(embedding.remote
+      ? { endpoint, local_preprocessing_device: "cpu" }
+      : {}),
     preview: "detail",
     refresh: "off",
     transport: "direct-cli",
     query_timeout_ms: 120000,
     indexing_timeout_ms: 1800000,
   };
-  assert.ok(
-    typeof protocol.model === "string" && protocol.model.startsWith("local/"),
-    "this runner supports local models only",
-  );
   const output = resolve(options.output),
     source = resolve(options.corpus);
   const cli = resolve(options.cli),
@@ -195,8 +220,10 @@ export async function executePageRun(
   await writeFile(join(output, "manifest.json"), manifestBytes);
   await writeFile(join(output, "queries.json"), queryBytes);
   const report = {
-    schema_version: 1,
+    schema_version: 2,
     kind: "pdf-independent-page-acquisition",
+    entity_metadata:
+      "rank/path/pages in report; full metadata in raw evidence and native_results_sha256",
     dataset: manifest.dataset,
     protocol,
     status: "running",
@@ -217,8 +244,18 @@ export async function executePageRun(
     failures: [],
     stability: [],
     harness: {},
+    ...(embedding.remote
+      ? {
+          remote_embedding: {
+            endpoint,
+            model_identity:
+              "provider alias; remote model weights are not verified",
+            model_cache_scope: "local preprocessing artifacts only",
+          },
+        }
+      : {}),
   };
-  const env = { ...process.env };
+  const env = { ...environment };
   for (const key of Object.keys(env))
     if (/^(ZVEC_GREP_|ZG_)/.test(key)) delete env[key];
   Object.assign(env, {
@@ -229,6 +266,12 @@ export async function executePageRun(
     ZVEC_GREP_DEVICE: "cpu",
     NO_COLOR: "1",
     FORCE_COLOR: "0",
+    ...(embedding.remote
+      ? {
+          ZVEC_GREP_API_KEY: environment.ZVEC_GREP_API_KEY,
+          ZVEC_GREP_ENDPOINT: endpoint,
+        }
+      : {}),
   });
   const auditIndex = async (name) => {
     try {
@@ -269,7 +312,9 @@ export async function executePageRun(
     await writeJson(join(runtimeHome, "config.json"), {
       version: 1,
       defaults: { embedding: protocol.model, modelCacheDir: modelCache },
-      models: { [protocol.model]: { device: "cpu" } },
+      models: {
+        [protocol.model]: embedding.remote ? { endpoint } : { device: "cpu" },
+      },
     });
     report.candidate.version = (
       await invoke(cli, ["--version"], { env, cwd: root })
@@ -284,8 +329,7 @@ export async function executePageRun(
       protocol.model,
       "--model-cache",
       modelCache,
-      "--device",
-      "cpu",
+      ...(embedding.remote ? embedding.indexArguments : ["--device", "cpu"]),
       "--max-filesize",
       String(Math.max(...maxBytes)),
       "--iglob",
@@ -342,6 +386,7 @@ export async function executePageRun(
             mode,
             modelCache,
             protocol.entity_limit,
+            embedding,
           );
           const call = {
             query_id: query.id,
@@ -380,7 +425,7 @@ export async function executePageRun(
           };
           try {
             if (startupError) throw startupError;
-            call.entities =
+            const nativeEntities =
               call.execution_status === "success"
                 ? parseDetail(result.stdout, {
                     root,
@@ -388,6 +433,15 @@ export async function executePageRun(
                     limit: protocol.entity_limit,
                   })
                 : [];
+            call.native_results_sha256 = objectHash(nativeEntities);
+            // Geometry and summaries are already preserved in raw evidence.
+            // Keep only ranking inputs here, using canonical manifest paths so
+            // sliced strings cannot retain the entire CLI Source response.
+            call.entities = nativeEntities.map(({ rank, path, pages }) => ({
+              rank,
+              path: documentPaths.get(path),
+              pages,
+            }));
             const adapted = rankPages(call.entities, manifest, {
               entityLimit: protocol.entity_limit,
               pageLimit: protocol.page_limit,
@@ -419,7 +473,7 @@ export async function executePageRun(
         }
         const hashes = group.map((c) =>
           objectHash({
-            entities: c.entities,
+            native_results_sha256: c.native_results_sha256,
             pages: c.pages,
             execution_status: c.execution_status,
           }),
@@ -499,6 +553,8 @@ export const HELP = `Acquire native PDF results and export independent page rank
 Required: --cli PATH --corpus DIR --manifest JSON --queries JSON --output NEW_DIR --model-cache DIR
 Options: --embedding local/bekko-256-int8 --modes hybrid,fts,vector --repetitions 1
          --entity-limit 1000 --page-limit 100 --candidate-label TEXT
+Qwen models require ZVEC_GREP_API_KEY and an explicit HTTPS ZVEC_GREP_ENDPOINT.
+Remote indexing/search authorize only each CLI command; credentials are passed through the environment.
 Only manifest PDFs are copied into a fresh search root. Qrels are supplied later to page-score.py.
 No dataset is selected or downloaded by this command.`;
 
