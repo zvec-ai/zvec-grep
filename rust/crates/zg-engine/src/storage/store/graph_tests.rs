@@ -36,6 +36,7 @@ fn options(path: &Path, read_only: bool, graph_enabled: bool) -> WorkspaceIndexS
         }
     } else {
         WorkspaceIndexStorageOptions::ReadWrite {
+            fts: crate::domain::FtsConfig::default(),
             graph_enabled,
             storage_path: path.to_owned(),
             embeddings: vec![
@@ -79,7 +80,7 @@ fn snapshot(store: &IndexStore, path: impl Into<PathBuf>, symbols: &[&str]) -> S
         .iter()
         .map(|symbol| {
             let content = Content::Text((*symbol).into());
-            let entity_id = EntityId::new(id, &content, Range::Full).expect("entity identity");
+            let entity_id = EntityId::new(id, &content, &Range::Full).expect("entity identity");
             Entity::new(
                 entity_id.clone(),
                 id,

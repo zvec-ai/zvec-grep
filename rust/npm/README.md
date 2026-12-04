@@ -35,6 +35,7 @@ bin/zg.exe              # meta entry on every OS; command remains zg
 lib/libzvec_c_api.*       # storage runtime with embedded Jieba dictionary
 lib/lib{llama,ggml}*      # CUDA variant: shared llama.cpp core and CPU backend
 lib/*onnxruntime*        # ONNX Runtime core/providers, when dynamically linked
+lib/*pdfium*             # LiteParse PDFium for native PDF parsing and rendering
 lib/*ggml-cuda*          # primary CUDA 13.1 GGUF plugin
 lib/cuda12/*ggml-cuda*    # CUDA 12.4 GGUF fallback plugin
 ```
@@ -44,19 +45,21 @@ carry `checksums.json` and any supplied `LICENSES/` or `SBOM.spdx.json`; these
 are package metadata rather than runtime files copied by the installer.
 
 The Linux and Windows x64 base packages' `plugins.json` references `-ggml-cuda13`,
-`-ggml-cuda12`, `-ort-cuda-part1` and `-ort-cuda-part2` packages. These suffixes
-extend the base platform package name. macOS, Linux ARM64 and deliberate CPU-only
-builds remain single native packages. A default all-platform release contains 15 tarballs:
-six base packages, eight runtime components and the meta package.
+`-ggml-cuda12-part1`, `-ggml-cuda12-part2`, `-ort-cuda-part1` and
+`-ort-cuda-part2` packages. These suffixes extend the base platform package name.
+macOS, Linux ARM64 and deliberate CPU-only builds remain single native packages.
+A default all-platform release contains 17 tarballs: six base packages, ten runtime
+components and the meta package.
 
 The base package retains the executable and CPU/core libraries, including
 zvec's embedded Jieba dictionary; no external dictionary files are required.
-CUDA components contain whole GGML plugins or fragments of the ORT provider.
-Both Linux and Windows ORT providers are split into two ordered byte ranges under
-`parts/`; postinstall streams them back into the original `.so` or `.dll` and
-verifies the original complete file's SHA256. No compiler, model execution or
-CUDA Toolkit installation is performed during npm installation. The meta package
-selects its base by OS/CPU/libc; CUDA components are not npm dependencies.
+CUDA components contain the whole CUDA 13 GGML plugin or fragments of the CUDA 12
+GGML plugin and ORT provider. On both Linux and Windows, each fragmented library is
+split into two ordered byte ranges under `parts/`; postinstall streams them back
+into the original `.so` or `.dll` and verifies the original complete file's SHA256.
+No compiler, model execution or CUDA Toolkit installation is performed during npm
+installation. The meta package selects its base by OS/CPU/libc; CUDA components
+are not npm dependencies.
 Postinstall first verifies
 and installs CPU, then uses bounded NVIDIA detection to decide whether to fetch
 the complete pinned CUDA set. CPU-only hosts make no CUDA component requests.
@@ -215,10 +218,9 @@ CPU/GPU CI validates its specific driver/runtime environments, not every older
 driver. See NVIDIA's [minor-version compatibility caveats](https://docs.nvidia.com/deploy/cuda-compatibility/minor-version-compatibility.html)
 and [cubin compatibility rules](https://docs.nvidia.com/cuda/cuda-programming-guide/01-introduction/cuda-platform.html#binary-compatibility).
 
-The primary GGUF CUDA plugin remains directly under `lib/`; there is no new
-`lib/cuda13/` directory. Explicit CPU execution uses a selective CPU-plugin
-loader rather than scanning that directory for every backend, and ignores
-`GGML_BACKEND_PATH`. Optional GPU registration is separate from CPU initialization.
+The primary GGUF CUDA plugin lives directly under `lib/`. Explicit CPU execution
+loads only CPU plugins and ignores `GGML_BACKEND_PATH`. Optional GPU registration
+is separate from CPU initialization.
 Before scoring CPU variants, a device-independent ggml timer call resolves the
 core import. This keeps `ggml-base.dll` loaded for the process lifetime on
 Windows, including when temporary scoring handles are released; it does not
@@ -243,9 +245,8 @@ package retains the cross-platform `bin/zg.exe` native entry point so npm's
 Windows shim and Unix symlink both enter the executable directly.
 
 Self-contained native packages (macOS, Linux ARM64 and deliberate CPU-only
-builds) retain schema-1 checksums. The installer supports native schemas 1 and 3;
-the unpublished schema-2 format with mandatory CUDA npm dependencies is not
-supported. Plugin component checksums still use their own schema 1.
+builds) use schema-1 checksums. The installer supports native schemas 1 and 3.
+Plugin component checksums use their own schema 1.
 
 The published meta package supports Node.js 14.14 and newer for installation
 only, not for CLI execution. Online plugin transport requires npm 7+ and
@@ -334,10 +335,25 @@ Every package includes the project `LICENSE` and bundled upstream notices.
 Supplemental license collections and SPDX SBOMs under
 [compliance/](compliance/README.md) are optional packaging inputs.
 
-Publication and promotion use npm 11.21.0 for OIDC dist-tag support. Configure
-trusted publishing for all 15 packages with repository `zvec-ai/zvec-grep`,
-workflow `rust-publish.yml`, and both **Allow npm publish** and **Allow npm
-dist-tag**. The tag permission is separate; workflow `id-token: write` alone
-does not grant it. See the
-[npm trusted publishing documentation](https://docs.npmjs.com/trusted-publishers/#managing-dist-tags-with-trusted-publishing).
-An eligible `NPM_TOKEN` is an alternative.
+Publication and promotion use npm 11.21.0. To list every package that needs
+release permissions (currently 17), run this from `rust/`:
+
+```sh
+jq -r '.metaPackage, (.platforms[] | .package, .components[]?.package)' npm/platforms.json
+```
+
+For the first release with split CUDA 12 plugins, check these four new names:
+
+- `@zvec/zvec-grep-linux-x64-gnu-ggml-cuda12-part1`
+- `@zvec/zvec-grep-linux-x64-gnu-ggml-cuda12-part2`
+- `@zvec/zvec-grep-win32-x64-msvc-ggml-cuda12-part1`
+- `@zvec/zvec-grep-win32-x64-msvc-ggml-cuda12-part2`
+
+If a name is new to npm, run the first `rust-canary` publication with an
+eligible `NPM_TOKEN` that can create public packages in the `@zvec` scope.
+npm requires the package to exist before a maintainer can configure its
+trusted publisher. For each package, verify that `zvec-ai/zvec-grep` and
+`rust-publish.yml` have both **Allow npm publish** and **Allow npm dist-tag**
+in the package's trusted publisher settings. A `publish=false` run skips
+both registry operations. See the [npm trust prerequisites](https://docs.npmjs.com/cli/v11/commands/npm-trust/#prerequisites)
+and [dist-tag permissions](https://docs.npmjs.com/trusted-publishers/#managing-dist-tags-with-trusted-publishing).

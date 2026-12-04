@@ -25,14 +25,21 @@ impl Fixture {
             1,
             1,
             IndexState::Enabled(Box::new(
-                IndexDescriptor::new(schema(), BTreeMap::new(), BTreeMap::new(), true, FTS_CONFIG)
-                    .expect("index descriptor"),
+                IndexDescriptor::new(
+                    schema(),
+                    BTreeMap::new(),
+                    BTreeMap::new(),
+                    true,
+                    FtsConfig::default(),
+                )
+                .expect("index descriptor"),
             )),
         )
         .expect("workspace");
         let storage_home = layout.index_dir().to_path_buf();
         fs::create_dir_all(&storage_home).expect("generation");
         let storage = IndexStore::open(WorkspaceIndexStorageOptions::ReadWrite {
+            fts: crate::domain::FtsConfig::default(),
             graph_enabled: true,
             storage_path: storage_home.clone(),
             embeddings: vec![schema()],
@@ -90,6 +97,7 @@ impl Fixture {
 
     pub(super) fn open_store(&self) -> IndexStore {
         IndexStore::open(WorkspaceIndexStorageOptions::ReadWrite {
+            fts: crate::domain::FtsConfig::default(),
             graph_enabled: true,
             storage_path: self.storage_home().to_owned(),
             embeddings: vec![schema()],
@@ -221,7 +229,7 @@ pub(super) fn write_symbols(
                 TextRange::from_coordinates(offset, offset + text.len(), line, line, 0, text.len())
                     .expect("source coordinates"),
             );
-            let id = EntityId::new(file_id, &content, source_range).expect("entity identity");
+            let id = EntityId::new(file_id, &content, &source_range).expect("entity identity");
             let fragments = (0..2)
                 .map(|ordinal| EntityFragment {
                     id: FragmentId::new(&id, ordinal),
@@ -291,7 +299,7 @@ fn write_graph(path: &std::path::Path, local: &[Entity], remote: &Entity) {
     let missing = EntityId::new(
         source.file_id(),
         &Content::Text("missing".into()),
-        Range::Full,
+        &Range::Full,
     )
     .expect("missing endpoint");
     for (target, lines, kind) in [

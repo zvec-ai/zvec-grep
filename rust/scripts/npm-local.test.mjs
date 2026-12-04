@@ -3,7 +3,7 @@ import { spawnSync } from "node:child_process";
 import test from "node:test";
 import { chmod, copyFile, lstat, mkdtemp, mkdir, readFile, rm, symlink, truncate, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import {
@@ -56,15 +56,20 @@ test("includes model runtime libraries but excludes build files and other platfo
   const source = join(root, "sdk");
   await mkdir(source);
   const runtimeFiles = {
-    darwin: ["libzvec_c_api.dylib", "libonnxruntime.1.dylib"],
-    linux: ["libzvec_c_api.so", "libonnxruntime.so.1.24.2"],
-    win32: ["zvec_c_api.dll", "onnxruntime.dll", "DirectML.dll"],
+    darwin: ["libzvec_c_api.dylib", "libonnxruntime.1.dylib", "libpdfium.dylib"],
+    linux: ["libzvec_c_api.so", "libonnxruntime.so.1.24.2", "libpdfium.so"],
+    win32: ["zvec_c_api.dll", "onnxruntime.dll", "DirectML.dll", "pdfium.dll"],
   };
   for (const name of [
     ...Object.values(runtimeFiles).flat(),
     "zg",
     "zg.exe",
     "zvec_c_api.lib",
+    "libpdfium.a",
+    "pdfium.lib",
+    "libpdfium.dylib",
+    "libpdfium.so",
+    "pdfium.dll",
   ]) {
     await writeFile(join(source, name), name);
   }
@@ -81,22 +86,24 @@ test("includes model runtime libraries but excludes build files and other platfo
   }
 });
 
-test("CPU packages retain ORT and DirectML licenses without copying unrelated build files", async (t) => {
+test("CPU packages retain ORT, PDFium and DirectML licenses without copying unrelated build files", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "zg-ort-notices-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const source = join(root, "profile");
   await mkdir(join(source, "licenses"), { recursive: true });
-  for (const name of ["zvec_c_api.dll", "onnxruntime.dll", "DirectML.dll"]) {
+  for (const name of ["zvec_c_api.dll", "onnxruntime.dll", "DirectML.dll", "pdfium.dll"]) {
     await writeFile(join(source, name), name);
   }
   for (const name of ["onnxruntime-LICENSE", "onnxruntime-ThirdPartyNotices.txt",
-    "directml-LICENSE", "directml-LICENSE-CODE", "directml-ThirdPartyNotices.txt", "unrelated.txt"]) {
+    "directml-LICENSE", "directml-LICENSE-CODE", "directml-ThirdPartyNotices.txt", "pdfium-ThirdPartyNotices.txt", "unrelated.txt"]) {
     await writeFile(join(source, "licenses", name), name);
   }
   const destination = join(root, "package/lib");
   const files = await stageZvecRuntime(source, destination, "win32");
   assert.ok(files.includes("lib/licenses/onnxruntime-LICENSE"));
   assert.ok(files.includes("lib/licenses/directml-LICENSE"));
+  assert.ok(files.includes("lib/pdfium.dll"));
+  assert.ok(files.includes("lib/licenses/pdfium-ThirdPartyNotices.txt"));
   assert.equal(await readFile(join(destination, "licenses/directml-LICENSE-CODE"), "utf8"), "directml-LICENSE-CODE");
   await assert.rejects(readFile(join(destination, "licenses/unrelated.txt")), /ENOENT/);
 });
@@ -296,29 +303,31 @@ test("maps supported native npm targets", () => {
 });
 
 for (const target of ["linux-x64-gnu", "win32-x64-msvc"]) {
-  test(`splits the ${target} ORT provider into ordered bounded-memory component payloads`, async (t) => {
-    const root = await mkdtemp(join(tmpdir(), "zg-native-components-"));
-    t.after(() => rm(root, { recursive: true, force: true }));
-    const entry = manifest.platforms.find((entry) => entry.target === target);
-    const components = entry.components.filter((component) => component.payload.startsWith("parts/"));
-    assert.deepEqual(components.map((component) => component.package),
-      [`${entry.package}-ort-cuda-part1`, `${entry.package}-ort-cuda-part2`]);
-    assert.equal(components[0].file, components[1].file);
-    const source = Buffer.alloc(2 * 1024 * 1024 + 37);
-    for (let i = 0; i < source.length; i++) source[i] = i % 251;
-    await mkdir(join(root, "source/lib"), { recursive: true });
-    await writeFile(join(root, "source", components[0].file), source);
-    const parts = [];
-    for (const [index, component] of components.entries()) {
-      const destination = join(root, `part-${index}`);
-      const checksum = await stageComponentPayload(join(root, "source"), destination, entry, component);
-      const bytes = await readFile(join(destination, component.payload));
-      assert.equal(checksum.bytes, bytes.length);
-      assert.equal(checksum.sha256.length, 64);
-      parts.push(bytes);
-    }
-    assert.deepEqual(Buffer.concat(parts), source);
-  });
+  for (const library of ["ggml-cuda12", "ort-cuda"]) {
+    test(`splits the ${target} ${library} library into ordered bounded-memory component payloads`, async (t) => {
+      const root = await mkdtemp(join(tmpdir(), "zg-native-components-"));
+      t.after(() => rm(root, { recursive: true, force: true }));
+      const entry = manifest.platforms.find((entry) => entry.target === target);
+      const components = entry.components.filter((component) => component.payload.startsWith(`parts/${library}.`));
+      assert.deepEqual(components.map((component) => component.package),
+        [`${entry.package}-${library}-part1`, `${entry.package}-${library}-part2`]);
+      assert.equal(components[0].file, components[1].file);
+      const source = Buffer.alloc(2 * 1024 * 1024 + 37);
+      for (let i = 0; i < source.length; i++) source[i] = i % 251;
+      await mkdir(dirname(join(root, "source", components[0].file)), { recursive: true });
+      await writeFile(join(root, "source", components[0].file), source);
+      const parts = [];
+      for (const [index, component] of components.entries()) {
+        const destination = join(root, `part-${index}`);
+        const checksum = await stageComponentPayload(join(root, "source"), destination, entry, component);
+        const bytes = await readFile(join(destination, component.payload));
+        assert.equal(checksum.bytes, bytes.length);
+        assert.equal(checksum.sha256.length, 64);
+        parts.push(bytes);
+      }
+      assert.deepEqual(Buffer.concat(parts), source);
+    });
+  }
 }
 
 test("enforces the compressed npm tarball budget at the exact boundary", async (t) => {
@@ -421,7 +430,7 @@ test("Linux artifact smoke loads packaged ORT and runs inference on both archite
     assert.equal(failedLoad.status, 73, failedLoad.stderr);
     assert.doesNotMatch(failedLoad.stdout, /unexpected inference/);
   }
-  assert.match(workflow, /name: Restore the real model cache\n\s+if:.*matrix\.target == 'linux-arm64-gnu'/);
+  assert.match(workflow, /name: Restore the real model cache\n\s+uses: actions\/cache@/);
 });
 
 test("Linux Vulkan ORT build-script validation uses a network-disabled container and separate outputs", { skip: process.platform !== "linux" }, async (t) => {
@@ -615,15 +624,18 @@ with tempfile.TemporaryDirectory(prefix="zg-test-bundle-") as temporary:
                  "cuda12/ggml-cuda.dll", "llama.lib"):
         (backend / name).write_bytes(name.encode())
     (backend.parent / "manifest.json").write_text(json.dumps({
+        "schema": 2,
         "files": {p.relative_to(backend.parent).as_posix(): runtime.digest(p)
                   for p in backend.rglob("*") if p.is_file()}}))
-    for name in ("onnxruntime.dll", "onnxruntime_providers_shared.dll", "onnxruntime_providers_cuda.dll"):
+    for name in ("onnxruntime.dll", "onnxruntime_providers_shared.dll", "onnxruntime_providers_cuda.dll", "pdfium.dll"):
         (profile / name).write_bytes(name.encode())
     (root / "zvec/zvec_c_api.dll").write_bytes(b"current zvec")
     (root / "stale/zvec_c_api.dll").write_bytes(b"must not be selected")
     records = [
-        {"reason": "build-script-executed", "package_id": "llama-cpp-2",
+        {"reason": "build-script-executed", "package_id": "git+https://github.com/zvec-ai/llama-cpp-rs#llama-cpp-sys-2@0.1.162",
          "env": [["GGML_BACKENDS_DIR", str(backend)]]},
+        {"reason": "build-script-executed", "package_id": "llama-cpp-2",
+         "env": [["GGML_BACKENDS_DIR", str(root / "stale")]]},
         {"reason": "build-script-executed", "package_id": "zvec-rust-sys",
          "linked_paths": ["native=" + str(root / "zvec")]},
     ]

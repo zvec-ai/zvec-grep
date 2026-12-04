@@ -36,12 +36,12 @@ use crate::{
     domain::{
         Content, ContentKind, Entity, EntityFragment, EntityId, EntityMetadata, FileCategory,
         FileFormat, FileGraphResult, FileId, FileIndexStatus, FileRecord, FileSnapshot, FragmentId,
-        IndexDescriptor, Range, SourcePath, Workspace,
+        IndexDescriptor, Range, SourcePath, Workspace, content_has_value,
         model::{EmbeddingModelInfo, EmbeddingPurpose, EmbeddingResult},
     },
     extraction::{
-        ExtractedEntity, SourceKind, TextSource, extract_for_indexing, extract_without_graph,
-        source_kind, vector_content_for_fragment,
+        ExtractedEntity, ExtractionError, ExtractionOperation, ExtractionPort, ExtractionRequest,
+        SourceKind, source_kind, vector_content_for_fragment,
     },
     file_selection::ScanPolicy,
     models::{
@@ -49,7 +49,7 @@ use crate::{
         ModelRuntimeLease,
     },
     storage::types::IndexedFragment,
-    utils::{collapse_whitespace, decode_index_text, sha256_hex},
+    utils::{DecodeFailure, collapse_whitespace, sha256_hex},
 };
 
 use super::{
@@ -125,10 +125,12 @@ impl IndexEmbeddingRuntime for ModelRuntimeLease {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct IndexingContext<'context> {
     pub workspace: &'context Workspace,
     pub storage: &'context dyn IndexStorage,
     pub scanner: &'context dyn WorkspaceScannerPort,
+    pub extractor: &'context dyn ExtractionPort,
     pub embedding_models: &'context [&'context dyn IndexEmbeddingRuntime],
     pub embedding_concurrency: Option<usize>,
     pub on_progress: Option<IndexProgressReporter>,
@@ -140,6 +142,12 @@ pub(crate) async fn index_workspace(
     context: &IndexingContext<'_>,
 ) -> Result<IndexResult, EngineError> {
     validate_context(context)?;
+    let extraction_operation = ExtractionOperation::new(context.extractor);
+    let operation_context = IndexingContext {
+        extractor: &extraction_operation,
+        ..context.clone()
+    };
+    let context = &operation_context;
     let started = Instant::now();
     let mut timings = TimingCollector::default();
     let mut model_prepared = false;
@@ -197,7 +205,8 @@ pub(crate) async fn index_workspace(
     })?;
     timings.record("index_optimize", finalize_started.elapsed(), 1);
 
-    let result = build_index_result(&passes, started.elapsed(), timings);
+    let mut result = build_index_result(&passes, started.elapsed(), timings);
+    result.warnings = extraction_operation.warnings();
     if result.files_failed > 0 {
         report(
             context,
@@ -235,6 +244,23 @@ pub(crate) async fn get_workspace_index_status(
     detailed: bool,
 ) -> Result<IndexStats, EngineError> {
     let stored_files = storage.list_files()?;
+    workspace_index_status_from_files(
+        workspace,
+        async { Ok(stored_files) },
+        scanner,
+        signal,
+        detailed,
+    )
+    .await
+}
+
+pub(super) async fn workspace_index_status_from_files(
+    workspace: &Workspace,
+    stored_files: impl Future<Output = Result<Vec<FileRecord>, EngineError>>,
+    scanner: &dyn WorkspaceScannerPort,
+    signal: Option<CancellationToken>,
+    detailed: bool,
+) -> Result<IndexStats, EngineError> {
     let control = task_control(signal);
     let snapshot = scanner
         .discover(
@@ -246,6 +272,7 @@ pub(crate) async fn get_workspace_index_status(
         )
         .await
         .map_err(map_host_error)?;
+    let stored_files = stored_files.await?;
     let (discovered_files, _) =
         classify_files(workspace, snapshot.files, &stored_files, &control).await?;
     let mut diff = compute_diff(discovered_files, &stored_files);
@@ -253,9 +280,11 @@ pub(crate) async fn get_workspace_index_status(
         resolve_status_modifications(scanner, &control, &mut diff).await?;
     }
 
+    // A skipped path owes nothing: it was read, holds no text, and only its
+    // bytes changing brings it back.
     let pending_files = stored_files
         .iter()
-        .filter(|file| !file.index_status().is_indexed())
+        .filter(|file| file.index_status().needs_indexing())
         .collect::<Vec<_>>();
     let indexed_files = stored_files
         .iter()
@@ -319,6 +348,9 @@ struct IndexWriteStats {
     entities_created: usize,
     failed_files: Vec<PathBuf>,
     failed_reasons: Vec<String>,
+    /// Paths whose bytes held no indexable text, with bounded samples.
+    skipped: Vec<SkippedFile>,
+    skipped_counts: std::collections::BTreeMap<String, usize>,
 }
 
 #[derive(Default)]
@@ -426,7 +458,8 @@ async fn run_index_pass(
         .map_err(map_host_error)?;
     let (scanned, classification_skips) =
         classify_files(context.workspace, snapshot.files, &all_stored, &control).await?;
-    let (skipped, skipped_counts) = collect_skips(&snapshot.diagnostics, classification_skips);
+    let (mut skipped, mut skipped_counts) =
+        collect_skips(&snapshot.diagnostics, classification_skips);
     let mut scanned = scope.filter_scanned(root, scanned);
     resolve_scanned_identities(context.storage, &mut scanned)?;
     timings.record("index_scan", scan_started.elapsed(), scanned.len());
@@ -459,7 +492,7 @@ async fn run_index_pass(
         diff.deleted.len(),
     );
 
-    let stats = index_candidates(
+    let mut stats = index_candidates(
         context,
         &control,
         &mut diff,
@@ -468,6 +501,13 @@ async fn run_index_pass(
         model_prepared,
     )
     .await?;
+    // Preparation-time skips join the samples the scan already collected:
+    // both describe paths that hold no indexable text.
+    skipped.append(&mut stats.skipped);
+    skipped.truncate(MAX_SKIPPED_FILE_SAMPLES);
+    for (reason, count) in &stats.skipped_counts {
+        *skipped_counts.entry(reason.clone()).or_default() += count;
+    }
     Ok(IndexPassResult {
         files_scanned: diff.files_scanned,
         diff,
@@ -536,7 +576,8 @@ fn compute_diff(scanned: Vec<ScannedFile>, existing_files: &[FileRecord]) -> Dif
                 continue;
             }
             None => CandidateKind::Added,
-            Some(existing) if !existing.index_status().is_indexed() => CandidateKind::Pending,
+            // A skipped file answers for the bytes it read, exactly like a
+            // published one: identical bytes mean there is nothing to redo.
             Some(existing)
                 if scanned.detection_error.is_none()
                     && file_is_unchanged(existing, &scanned.discovered) =>
@@ -544,6 +585,7 @@ fn compute_diff(scanned: Vec<ScannedFile>, existing_files: &[FileRecord]) -> Dif
                 plan.unchanged += 1;
                 continue;
             }
+            Some(existing) if existing.index_status().needs_indexing() => CandidateKind::Pending,
             Some(_) => CandidateKind::Modified,
         };
         plan.increment(kind);
@@ -560,7 +602,8 @@ fn compute_diff(scanned: Vec<ScannedFile>, existing_files: &[FileRecord]) -> Dif
 }
 
 fn file_is_unchanged(existing: &FileRecord, discovered: &DiscoveredFile) -> bool {
-    existing.index_status().is_indexed()
+    let status = existing.index_status();
+    (status.is_indexed() || status.is_skipped())
         && existing.snapshot().modified_epoch_ms.is_some()
         && existing.snapshot().size_bytes == discovered.size_bytes
         && existing.snapshot().modified_epoch_ms == discovered.modified_epoch_ms
@@ -593,7 +636,15 @@ async fn resolve_status_modifications(
         {
             continue;
         }
-        let source = read_source(scanner, control, &candidate.scanned.discovered).await?;
+        let source = match read_source(scanner, control, &candidate.scanned.discovered).await {
+            Ok(source) => source,
+            // The diff already counts this file as modified. A racing save cannot prove it unchanged.
+            Err(error) if error.code() == EngineError::RESOURCE_BUSY => {
+                throw_if_cancelled(Some(&control.cancellation))?;
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
         let hash = sha256_hex(&source.bytes);
         if candidate.existing.as_ref().is_some_and(|existing| {
             existing.snapshot().size_bytes == candidate.scanned.discovered.size_bytes
@@ -626,6 +677,12 @@ struct PreparedFile {
 enum PreparedCandidate {
     File(Box<PreparedFile>),
     Unchanged(FileRecord),
+    /// The bytes hold no indexable text. The file stays out of the index
+    /// instead of failing it.
+    Skipped {
+        file: FileRecord,
+        reason: SkippedFileReason,
+    },
 }
 
 type EmbeddingFuture<'context> =
@@ -715,6 +772,23 @@ async fn index_candidates_inner<'context>(
                 continue;
             }
             Ok(PreparedCandidate::File(prepared)) => *prepared,
+            Ok(PreparedCandidate::Skipped { file, reason }) => {
+                // The path keeps the snapshot its bytes produced but no
+                // content: entities it published before leave with the write,
+                // and status and diffs answer for it until its bytes change
+                // instead of counting it as a new file on every run.
+                record_file_skipped(context.storage, &file)?;
+                note_skipped(&mut stats, context.workspace, &file, reason);
+                report_indexing(
+                    context,
+                    &stats,
+                    diff,
+                    progress_base,
+                    Some(format!("skipped {}", file.relative_path().display())),
+                    None,
+                );
+                continue;
+            }
             Err(error) if error.code() == EngineError::CANCELLED => {
                 return Err(error);
             }
@@ -956,6 +1030,62 @@ fn commit_file(
     Ok(format!("indexed {}", file.file.relative_path().display()))
 }
 
+/// What preparing one candidate produced: the extraction to store, or the
+/// notice that its bytes are binary content, which no source index can carry.
+enum CandidateExtraction {
+    Extracted {
+        extracted: crate::extraction::ExtractionOutput,
+        chunk_options: crate::extraction::ChunkOptions,
+    },
+    Skipped,
+}
+
+async fn extract_candidate(
+    context: &IndexingContext<'_>,
+    control: &TaskControl,
+    path: &SourcePath,
+    formats: &[FileFormat],
+    bytes: Vec<u8>,
+) -> Result<CandidateExtraction, EngineError> {
+    let source = match context
+        .extractor
+        .prepare(ExtractionRequest {
+            path,
+            formats,
+            bytes: bytes.into(),
+            signal: control.cancellation.clone(),
+            on_progress: context
+                .on_progress
+                .clone()
+                .map(model_progress::for_extraction),
+        })
+        .await
+    {
+        Ok(source) => source,
+        // Binary content is not something a source index can carry, so a path
+        // holding only bytes is skipped instead of failing the workspace. A
+        // BOM that does not decode is malformed text, which stays a failure.
+        Err(ExtractionError::NoText {
+            failure: DecodeFailure::Binary,
+            ..
+        }) => return Ok(CandidateExtraction::Skipped),
+        Err(error) => return Err(error.into()),
+    };
+    // The model is read after preparation, so a path with no text leaves the
+    // index even when no embedding model is ready yet.
+    let model = model_for_content(context, ContentKind::Text)?;
+    let options = index_chunk_options(model.info().max_input_tokens(), Some(source.text()));
+    let graph = context
+        .workspace
+        .index()
+        .descriptor()
+        .is_some_and(IndexDescriptor::graph_indexing);
+    Ok(CandidateExtraction::Extracted {
+        extracted: source.extract(options, graph)?,
+        chunk_options: options,
+    })
+}
+
 async fn prepare_candidate(
     context: &IndexingContext<'_>,
     control: &TaskControl,
@@ -992,37 +1122,26 @@ async fn prepare_candidate(
         .formats
         .as_ref()
         .ok_or_else(|| EngineError::internal("index candidate must have a detected format"))?;
-    if !matches!(source_kind(formats), Some(SourceKind::Text)) {
-        return Err(EngineError::unsupported(format!(
-            "cannot index {}: only text and code files are supported",
-            file.relative_path().display()
-        )));
-    }
-    let source_text = decode_index_text(formats, &source.bytes).ok_or_else(|| {
-        EngineError::invalid_argument(format!(
-            "cannot extract text from {}: binary content or malformed BOM-marked text",
-            file.relative_path().display()
-        ))
-    })?;
-    let model = model_for_content(context, ContentKind::Text)?;
-    let chunk_options = index_chunk_options(model.info().max_input_tokens(), Some(&source_text));
-    let text = TextSource {
-        relative_path: file.relative_path().clone(),
-        formats: formats.clone(),
-        text: source_text.into_owned(),
-    };
-    let extracted = if context
-        .workspace
-        .index()
-        .descriptor()
-        .is_some_and(IndexDescriptor::graph_indexing)
+    let (extracted, chunk_options) = match extract_candidate(
+        context,
+        control,
+        file.relative_path(),
+        formats,
+        source.bytes,
+    )
+    .await?
     {
-        extract_for_indexing(&text, chunk_options)?
-    } else {
-        extract_without_graph(&text, chunk_options)?
+        CandidateExtraction::Extracted {
+            extracted,
+            chunk_options,
+        } => (extracted, chunk_options),
+        CandidateExtraction::Skipped => {
+            return Ok(skipped_candidate(file));
+        }
     };
-    let entities = bind_entities(file.id(), extracted.fragments)?;
-    let owners = entities
+    let bound = bind_indexed_entities(&file, extracted.fragments)?;
+    let owners = bound
+        .entities
         .iter()
         .map(|entity| {
             Ok((
@@ -1034,7 +1153,7 @@ async fn prepare_candidate(
             ))
         })
         .collect::<Result<HashMap<_, _>, EngineError>>()?;
-    let mut fragments = prepare_fragments(&entities, chunk_options.max_chunk_chars)?;
+    let mut fragments = prepare_fragments(&bound.entities, chunk_options.max_chunk_chars)?;
     for fragment in &mut fragments {
         fragment.model = owners[&fragment.entity_id].clone();
     }
@@ -1049,7 +1168,7 @@ async fn prepare_candidate(
                     &file.id().get().to_string(),
                     graph_language(formats),
                     graph,
-                    &entities,
+                    &bound,
                 )
             })
             .unwrap_or_default()
@@ -1058,7 +1177,7 @@ async fn prepare_candidate(
     };
     Ok(PreparedCandidate::File(Box::new(PreparedFile {
         file,
-        entities,
+        entities: bound.entities,
         fragments,
         graph,
     })))
@@ -1127,7 +1246,7 @@ fn prepare_fragments(
         .iter()
         .flat_map(|entity| {
             entity.fragments().iter().map(move |fragment| {
-                let content = match (fragment.range, entity.content()) {
+                let content = match (fragment.range.clone(), entity.content()) {
                     (Range::Full, content) => Cow::Borrowed(content),
                     (Range::Byte(range), Content::Text(text) | Content::Code(text)) => {
                         let start = usize::try_from(range.start_offset()).map_err(|_| {
@@ -1206,28 +1325,88 @@ fn append_contents(output: &mut String, contents: &[Content]) {
     }
 }
 
+/// Entities bound for one file, kept in extraction-ordinal space.
+///
+/// `ordinals[ordinal]` names the bound entity an extraction record produced.
+/// A record whose content names nothing indexable leaves `None` there, so the
+/// walk-time graph, which addresses entities by ordinal, still reaches its
+/// entity even after a neighbour left the file.
+pub(super) struct BoundEntities {
+    /// The entities the file carries, in extraction order minus empty records.
+    pub(super) entities: Vec<Entity>,
+    ordinals: Vec<Option<usize>>,
+}
+
+impl BoundEntities {
+    /// The entity an extraction ordinal bound, if binding kept it.
+    pub(super) fn get(&self, ordinal: usize) -> Option<&Entity> {
+        self.ordinals
+            .get(ordinal)?
+            .and_then(|index| self.entities.get(index))
+    }
+
+    /// Extraction records the file does not carry because they were empty.
+    fn dropped(&self) -> usize {
+        self.ordinals.iter().filter(|slot| slot.is_none()).count()
+    }
+
+    #[cfg(test)]
+    pub(super) fn for_tests(entities: Vec<Entity>) -> Self {
+        let ordinals = (0..entities.len()).map(Some).collect();
+        Self { entities, ordinals }
+    }
+}
+
+fn bind_indexed_entities(
+    file: &FileRecord,
+    extracted: Vec<ExtractedEntity>,
+) -> Result<BoundEntities, EngineError> {
+    let bound = bind_entities(file.id(), extracted)?;
+    if bound.dropped() > 0 {
+        tracing::debug!(
+            path = %file.relative_path().display(),
+            dropped = bound.dropped(),
+            "entities without indexable content left the file"
+        );
+    }
+    Ok(bound)
+}
+
 pub(super) fn bind_entities(
     file_id: FileId,
     extracted: Vec<ExtractedEntity>,
-) -> Result<Vec<Entity>, EngineError> {
-    extracted
-        .into_iter()
-        .map(|entity| {
-            let id = EntityId::new(file_id, &entity.content, entity.source_range)?;
-            let fragments = entity
-                .fragments
-                .into_iter()
-                .enumerate()
-                .map(|(ordinal, fragment)| {
-                    let ordinal = u32::try_from(ordinal).map_err(|_| {
-                        EngineError::invalid_argument("fragment ordinal exceeds u32 limits")
-                    })?;
-                    Ok(EntityFragment {
-                        id: FragmentId::new(&id, ordinal),
-                        range: fragment.range,
-                    })
+) -> Result<BoundEntities, EngineError> {
+    let mut entities = Vec::with_capacity(extracted.len());
+    let mut ordinals = Vec::with_capacity(extracted.len());
+    for entity in extracted {
+        // Content with nothing to index cannot be an entity, and failing the
+        // whole file for it would hide every other entity. The hole keeps the
+        // ordinal of everything after it intact.
+        if !content_has_value(&entity.content) || entity.fragments.is_empty() {
+            ordinals.push(None);
+            continue;
+        }
+        let id = EntityId::new_with_source_map(
+            file_id,
+            &entity.content,
+            &entity.source_range,
+            entity.source_map.as_deref(),
+        )?;
+        let fragments = entity
+            .fragments
+            .into_iter()
+            .enumerate()
+            .map(|(ordinal, fragment)| {
+                let ordinal = u32::try_from(ordinal).map_err(|_| {
+                    EngineError::invalid_argument("fragment ordinal exceeds u32 limits")
+                })?;
+                Ok(EntityFragment {
+                    id: FragmentId::new(&id, ordinal),
+                    range: fragment.range,
                 })
-                .collect::<Result<Vec<_>, EngineError>>()?;
+            })
+            .collect::<Result<Vec<_>, EngineError>>()?;
+        entities.push(
             Entity::new(
                 id,
                 file_id,
@@ -1235,9 +1414,12 @@ pub(super) fn bind_entities(
                 entity.content,
                 entity.metadata,
                 fragments,
-            )
-        })
-        .collect()
+            )?
+            .with_source_map(entity.source_map)?,
+        );
+        ordinals.push(Some(entities.len() - 1));
+    }
+    Ok(BoundEntities { entities, ordinals })
 }
 
 fn mark_file_failed(
@@ -1262,6 +1444,48 @@ fn record_file_failed(stats: &mut IndexWriteStats, file: &FileRecord, reason: &s
     stats.files_failed += 1;
     stats.failed_files.push(file.relative_path().to_path_buf());
     stats.failed_reasons.push(reason.to_owned());
+}
+
+/// A path whose bytes are binary content leaves the index instead of failing
+/// the workspace. Malformed text stays a failure, so it reaches `record_file_failed`.
+fn skipped_candidate(file: FileRecord) -> PreparedCandidate {
+    PreparedCandidate::Skipped {
+        file,
+        reason: SkippedFileReason::Binary,
+    }
+}
+
+/// Keeps a skipped path in the index as a record with no content, so the next
+/// status scan and diff see a file they already decided about.
+fn record_file_skipped(storage: &dyn IndexStorage, file: &FileRecord) -> Result<(), EngineError> {
+    storage.mark_file_skipped(file).map_err(|error| {
+        EngineError::storage_failure(format!(
+            "record skip for {}: {error}",
+            file.relative_path().display()
+        ))
+    })
+}
+
+/// Counts a path whose bytes carry no indexable text. Skipped paths never
+/// count as failures, so they leave the workspace ready.
+fn note_skipped(
+    stats: &mut IndexWriteStats,
+    workspace: &Workspace,
+    file: &FileRecord,
+    reason: SkippedFileReason,
+) {
+    *stats
+        .skipped_counts
+        .entry(skip_reason_key(reason).to_owned())
+        .or_default() += 1;
+    if stats.skipped.len() < MAX_SKIPPED_FILE_SAMPLES {
+        stats.skipped.push(SkippedFile {
+            path: workspace.source_root().join(file.relative_path().as_path()),
+            reason,
+            size_bytes: Some(file.snapshot().size_bytes),
+            limit_bytes: None,
+        });
+    }
 }
 
 struct EmbeddingBatchOutcome {
@@ -2118,15 +2342,20 @@ fn count_skips(
         ("binary".to_owned(), native.binary),
     ]);
     for file in classified {
-        let reason = match file.reason {
-            SkippedFileReason::Empty => "empty",
-            SkippedFileReason::TooLarge => "too_large",
-            SkippedFileReason::Unsupported => "unsupported",
-            SkippedFileReason::Binary => "binary",
-        };
-        *counts.entry(reason.to_owned()).or_default() += 1;
+        *counts
+            .entry(skip_reason_key(file.reason).to_owned())
+            .or_default() += 1;
     }
     counts
+}
+
+const fn skip_reason_key(reason: SkippedFileReason) -> &'static str {
+    match reason {
+        SkippedFileReason::Empty => "empty",
+        SkippedFileReason::TooLarge => "too_large",
+        SkippedFileReason::Unsupported => "unsupported",
+        SkippedFileReason::Binary => "binary",
+    }
 }
 
 fn collect_skips(
@@ -2277,6 +2506,9 @@ pub(crate) fn throw_if_cancelled(signal: Option<&CancellationToken>) -> Result<(
 
 pub(crate) fn map_host_error(error: HostError) -> EngineError {
     match error {
+        HostError::SourceChanged { message, origin } => {
+            host_engine_error(EngineError::RESOURCE_BUSY, message, origin)
+        }
         HostError::InvalidArgument { message, origin } => {
             host_engine_error(EngineError::INVALID_ARGUMENT, message, origin)
         }
@@ -2319,6 +2551,7 @@ fn build_index_result(
 ) -> IndexResult {
     let first = &passes[0];
     let final_pass = passes.last().expect("an index pass is always present");
+    let (skipped, skipped_counts) = merge_skip_diagnostics(passes);
     IndexResult {
         files_scanned: first.files_scanned,
         files_added: passes.iter().map(|pass| pass.diff.added).sum(),
@@ -2327,6 +2560,7 @@ fn build_index_result(
         files_deleted: passes.iter().map(|pass| pass.diff.deleted.len()).sum(),
         files_unchanged: first.diff.unchanged,
         files_failed: final_pass.stats.files_failed,
+        warnings: Vec::new(),
         failed_files: final_pass
             .stats
             .failed_files
@@ -2340,9 +2574,29 @@ fn build_index_result(
         entities_created: passes.iter().map(|pass| pass.stats.entities_created).sum(),
         duration_micros: duration.as_micros().try_into().unwrap_or(u64::MAX),
         timings: timings.entries,
-        skipped: first.skipped.clone(),
-        skipped_counts: first.skipped_counts.clone(),
+        skipped,
+        skipped_counts,
     }
+}
+
+/// Folds the skip diagnostics of every pass into the final result. A retry
+/// pass reads the bytes a failed path holds *now*, so a file that turned
+/// binary after the first read is only reported there; dropping its pass would
+/// clear the failure without naming the skip. Each pass reports paths the other
+/// cannot: a skipped path keeps no stored record, so it is never retried.
+fn merge_skip_diagnostics(
+    passes: &[IndexPassResult],
+) -> (Vec<SkippedFile>, std::collections::BTreeMap<String, usize>) {
+    let mut skipped = Vec::new();
+    let mut skipped_counts = std::collections::BTreeMap::new();
+    for pass in passes {
+        skipped.extend(pass.skipped.iter().cloned());
+        for (reason, count) in &pass.skipped_counts {
+            *skipped_counts.entry(reason.clone()).or_default() += count;
+        }
+    }
+    skipped.truncate(MAX_SKIPPED_FILE_SAMPLES);
+    (skipped, skipped_counts)
 }
 
 #[derive(Default)]
@@ -2368,6 +2622,7 @@ impl TimingCollector {
 
 #[cfg(test)]
 mod tests {
+    use crate::extraction::{TextSource, extract_for_indexing};
     use std::collections::HashSet;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -2419,10 +2674,9 @@ mod tests {
             };
             let options = crate::extraction::ChunkOptions::default();
             let extracted = extract_for_indexing(&source, options).expect("extract code");
-            let entities =
-                bind_entities(FileId::new(42), extracted.fragments).expect("bind entities");
-            assert_eq!(entities.len(), 1, "{format:?}");
-            let entity = &entities[0];
+            let bound = bind_entities(FileId::new(42), extracted.fragments).expect("bind entities");
+            assert_eq!(bound.entities.len(), 1, "{format:?}");
+            let entity = &bound.entities[0];
             let Some(EntityMetadata::Code(metadata)) = entity.metadata() else {
                 panic!("code metadata expected");
             };
@@ -2438,7 +2692,7 @@ mod tests {
             };
             assert!(!content.contains("recallneedle"));
             let prepared =
-                prepare_fragments(&entities, options.max_chunk_chars).expect("index inputs");
+                prepare_fragments(&bound.entities, options.max_chunk_chars).expect("index inputs");
             assert!(!prepared.is_empty());
             for item in prepared {
                 assert!(item.fts_text.contains("recallneedle"), "{format:?}");
@@ -2465,17 +2719,17 @@ mod tests {
         };
         let extracted = extract_for_indexing(&source, options).expect("extract markdown");
         let file_id = FileId::new(42);
-        let entities = bind_entities(file_id, extracted.fragments.clone()).expect("bind entities");
+        let bound = bind_entities(file_id, extracted.fragments.clone()).expect("bind entities");
         let mut reordered = extracted.fragments;
         reordered.reverse();
         for (index, entity) in reordered.iter_mut().enumerate() {
             entity.index = index + 100;
         }
         let mut rebound = bind_entities(file_id, reordered).expect("bind reordered entities");
-        rebound.reverse();
-        assert_eq!(entities, rebound);
+        rebound.entities.reverse();
+        assert_eq!(bound.entities, rebound.entities);
         let mut ids = HashSet::new();
-        for entity in &entities {
+        for entity in &bound.entities {
             assert!(ids.insert(entity.id().as_str()));
             for (ordinal, fragment) in entity.fragments().iter().enumerate() {
                 assert!(ids.insert(fragment.id.as_str()));
@@ -2500,15 +2754,17 @@ mod tests {
             }
         }
         let prepared =
-            prepare_fragments(&entities, options.max_chunk_chars).expect("embedding inputs");
+            prepare_fragments(&bound.entities, options.max_chunk_chars).expect("embedding inputs");
         assert_eq!(
             prepared.len(),
-            entities
+            bound
+                .entities
                 .iter()
                 .map(|entity| entity.fragments().len())
                 .sum::<usize>()
         );
-        let section = entities
+        let section = bound
+            .entities
             .iter()
             .find(|entity| entity.fragments().len() > 1)
             .expect("long section");
@@ -2522,6 +2778,192 @@ mod tests {
             assert!(text.starts_with("heading: "));
             assert!(crate::utils::utf16_len(text) <= 64);
         }
+    }
+
+    #[test]
+    fn entities_without_indexable_content_leave_their_ordinal_behind() {
+        let file_id = FileId::new(42);
+        let fragment = || vec![crate::extraction::ExtractedEntityFragment { range: Range::Full }];
+        let blank = ExtractedEntity {
+            index: 0,
+            source_range: Range::Full,
+            content: Content::Code("  \n".into()),
+            metadata: None,
+            fragments: fragment(),
+            source_map: None,
+        };
+        let kept = ExtractedEntity {
+            index: 1,
+            source_range: Range::Full,
+            content: Content::Code("fn kept() {}".into()),
+            metadata: None,
+            fragments: fragment(),
+            source_map: None,
+        };
+        let bound = bind_entities(file_id, vec![blank, kept]).expect("blank entity is not fatal");
+        assert_eq!(bound.entities.len(), 1);
+        assert!(bound.get(0).is_none());
+        let kept_id = bound.get(1).expect("kept entity").id().as_str().to_owned();
+        // The graph addresses entities by extraction ordinal, so the surviving
+        // entity must still answer for ordinal 1 after ordinal 0 left.
+        let graph = crate::extraction::PartitionedGraph {
+            head_fragment_indices: vec![0, 1],
+            ..crate::extraction::PartitionedGraph::default()
+        };
+        let assembled = graph_assembly::assemble_file_graph(
+            &file_id.get().to_string(),
+            FileFormat::Rust,
+            &graph,
+            &bound,
+        );
+        assert_eq!(assembled.nodes.len(), 1);
+        assert_eq!(assembled.nodes[0].id, kept_id);
+    }
+
+    fn skipped_sample(path: &str, reason: SkippedFileReason) -> SkippedFile {
+        SkippedFile {
+            path: PathBuf::from(path),
+            reason,
+            size_bytes: Some(16),
+            limit_bytes: None,
+        }
+    }
+
+    #[test]
+    fn a_retry_pass_contributes_the_skips_it_discovers() {
+        // The path failed the first read, so the first pass named it as a
+        // failure and nothing else; by the retry its bytes hold binary content.
+        let first = IndexPassResult {
+            files_scanned: 2,
+            diff: DiffPlan::default(),
+            stats: IndexWriteStats {
+                files_failed: 1,
+                failed_files: vec![PathBuf::from("late.js")],
+                failed_reasons: vec!["read failed".to_owned()],
+                ..IndexWriteStats::default()
+            },
+            skipped: Vec::new(),
+            skipped_counts: std::collections::BTreeMap::default(),
+        };
+        let retry = IndexPassResult {
+            files_scanned: 1,
+            diff: DiffPlan::default(),
+            stats: IndexWriteStats::default(),
+            skipped: vec![skipped_sample(
+                "/workspace/late.js",
+                SkippedFileReason::Binary,
+            )],
+            skipped_counts: [("binary".to_owned(), 1)].into_iter().collect(),
+        };
+
+        let result =
+            build_index_result(&[first, retry], Duration::ZERO, TimingCollector::default());
+
+        assert_eq!(result.files_failed, 0, "the retry cleared the failure");
+        assert_eq!(result.skipped_counts.get("binary"), Some(&1), "{result:?}");
+        let samples = result
+            .skipped
+            .iter()
+            .map(|file| (file.path.clone(), file.reason))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            samples,
+            vec![(
+                PathBuf::from("/workspace/late.js"),
+                SkippedFileReason::Binary
+            )],
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn skip_diagnostics_accumulate_across_passes_within_the_sample_bound() {
+        let pass =
+            |reason: SkippedFileReason, count: usize, samples: Vec<SkippedFile>| IndexPassResult {
+                files_scanned: 0,
+                diff: DiffPlan::default(),
+                stats: IndexWriteStats::default(),
+                skipped: samples,
+                skipped_counts: [(skip_reason_key(reason).to_owned(), count)]
+                    .into_iter()
+                    .collect(),
+            };
+        let passes = vec![
+            pass(
+                SkippedFileReason::Binary,
+                3,
+                (0..MAX_SKIPPED_FILE_SAMPLES)
+                    .map(|index| {
+                        skipped_sample(
+                            &format!("/workspace/bin{index}.png"),
+                            SkippedFileReason::Binary,
+                        )
+                    })
+                    .collect(),
+            ),
+            pass(
+                SkippedFileReason::Empty,
+                1,
+                vec![skipped_sample(
+                    "/workspace/blank.rs",
+                    SkippedFileReason::Empty,
+                )],
+            ),
+        ];
+
+        let (skipped, counts) = merge_skip_diagnostics(&passes);
+
+        assert_eq!(counts.get("binary"), Some(&3));
+        assert_eq!(counts.get("empty"), Some(&1));
+        assert_eq!(skipped.len(), MAX_SKIPPED_FILE_SAMPLES);
+    }
+
+    fn scanned_bytes(path: &str, size_bytes: u64) -> ScannedFile {
+        ScannedFile {
+            id: Some(FileId::new(7)),
+            relative_path: SourcePath::new(path).expect("source path"),
+            formats: Some(vec![FileFormat::JavaScript]),
+            discovered: DiscoveredFile {
+                root: PathBuf::from("/workspace"),
+                relative_path: PathBuf::from(path),
+                size_bytes,
+                modified_epoch_ms: Some(1_000),
+                source_fingerprint: "fingerprint".to_owned(),
+            },
+            detection_error: None,
+        }
+    }
+
+    fn skipped_record(path: &str, size_bytes: u64) -> FileRecord {
+        FileRecord::new(
+            FileId::new(7),
+            SourcePath::new(path).expect("source path"),
+            FileSnapshot {
+                size_bytes,
+                modified_epoch_ms: Some(1_000),
+                content_hash: Some("content-hash".to_owned()),
+            },
+            FileIndexStatus::Skipped,
+        )
+        .expect("skipped record")
+    }
+
+    #[test]
+    fn a_skipped_record_answers_for_the_bytes_it_read() {
+        let stored = [skipped_record("binary.js", 16)];
+
+        let plan = compute_diff(vec![scanned_bytes("binary.js", 16)], &stored);
+        assert_eq!(plan.unchanged, 1);
+        assert_eq!(plan.added, 0);
+        assert!(plan.candidates.is_empty());
+
+        // New bytes mean the skip no longer describes the file, so the path
+        // comes back as work for the next pass.
+        let plan = compute_diff(vec![scanned_bytes("binary.js", 17)], &stored);
+        assert_eq!(plan.modified, 1);
+        assert_eq!(plan.unchanged, 0);
+        assert_eq!(plan.candidates.len(), 1);
+        assert_eq!(plan.candidates[0].kind, CandidateKind::Modified);
     }
 
     #[derive(Default)]
@@ -2622,6 +3064,7 @@ mod tests {
             workspace,
             storage,
             scanner: &RecordingScanner::new(),
+            extractor: &crate::extraction::ExtractionService::default(),
             embedding_models: &[model],
             embedding_concurrency: None,
             on_progress: None,
@@ -2630,6 +3073,245 @@ mod tests {
         })
         .await
         .expect("index workspace");
+    }
+
+    #[derive(Clone)]
+    struct FixturePdf {
+        calls: Arc<AtomicUsize>,
+        fail: Arc<AtomicBool>,
+    }
+
+    #[async_trait]
+    impl crate::extraction::pdf::PdfExtractionPort for FixturePdf {
+        async fn convert(
+            &self,
+            path: SourcePath,
+            bytes: Arc<[u8]>,
+            _signal: CancellationToken,
+            _progress: Option<Arc<dyn Fn(crate::domain::model::ModelProgress) + Send + Sync>>,
+        ) -> Result<
+            crate::extraction::pdf::PdfMarkdownSource,
+            crate::extraction::pdf::PdfExtractionError,
+        > {
+            self.calls.fetch_add(1, Ordering::AcqRel);
+            if self.fail.load(Ordering::Acquire) {
+                return Err(crate::extraction::pdf::PdfExtractionError::Runtime(
+                    EngineError::internal("PDFium runtime unavailable"),
+                ));
+            }
+            if bytes.ends_with(b"document-failure") {
+                return Err(EngineError::invalid_argument("page 2 could not be parsed").into());
+            }
+            let text = if bytes.ends_with(b"no-native-text") {
+                String::new()
+            } else {
+                "# Recovery\n\nWait five minutes before retrying.".to_owned()
+            };
+            let source_map = crate::domain::PdfSourceMap {
+                markdown_start: 0,
+                text_len: text.len(),
+                parts: vec![crate::domain::PdfSourcePart {
+                    range: 0..text.len(),
+                    block: crate::domain::PdfBlock {
+                        page: 3,
+                        id: 2,
+                        page_width: 612.0,
+                        page_height: 792.0,
+                        bbox: None,
+                    },
+                }],
+            };
+            let source_map = if text.is_empty() {
+                crate::domain::PdfSourceMap {
+                    parts: Vec::new(),
+                    ..source_map
+                }
+            } else {
+                source_map
+            };
+            Ok(crate::extraction::pdf::PdfMarkdownSource {
+                warnings: if bytes.ends_with(b"native-fallback") {
+                    vec![format!(
+                        "{}: page 3: using native PDF text without layout filtering",
+                        path.display()
+                    )]
+                } else {
+                    Vec::new()
+                },
+                text: TextSource {
+                    relative_path: path,
+                    formats: vec![FileFormat::Pdf],
+                    text,
+                },
+                source_map,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn pdf_indexing_reuses_unchanged_binary_and_refreshes_modified_content() {
+        let directory = tempdir().expect("valid test fixture");
+        let path = directory.path().join("manual.pdf");
+        std::fs::write(&path, b"%PDF-1.7\nfixture").expect("valid test fixture");
+        let workspace = workspace(directory.path());
+        let storage = MemoryStorage::default();
+        let scanner = RecordingScanner::new();
+        let model = ConcurrentModel::new();
+        let pdf = FixturePdf {
+            calls: Arc::new(AtomicUsize::new(0)),
+            fail: Arc::new(AtomicBool::new(false)),
+        };
+        let extractor = crate::extraction::ExtractionService::with_pdf(pdf.clone());
+        let context = IndexingContext {
+            workspace: &workspace,
+            storage: &storage,
+            scanner: &scanner,
+            extractor: &extractor,
+            embedding_models: &[&model],
+            embedding_concurrency: None,
+            on_progress: None,
+            signal: None,
+            changes: &[],
+        };
+        let first = index_workspace(&context).await.expect("valid test fixture");
+        assert_eq!(first.entities_created, 1);
+        assert_eq!(first.files_failed, 0);
+        assert!(
+            storage
+                .entries
+                .lock()
+                .expect("valid test fixture")
+                .values()
+                .flatten()
+                .any(|entry| entry.fts_text.contains("Wait five minutes"))
+        );
+        let again = index_workspace(&context).await.expect("valid test fixture");
+        assert_eq!(again.entities_created, 0);
+        assert_eq!(pdf.calls.load(Ordering::Acquire), 1);
+        std::fs::write(&path, b"%PDF-1.7\nmodified fixture with different size")
+            .expect("valid test fixture");
+        index_workspace(&context).await.expect("valid test fixture");
+        assert_eq!(pdf.calls.load(Ordering::Acquire), 2);
+        let stored = storage.list_files().expect("valid test fixture");
+        assert_eq!(
+            stored[0].snapshot().content_hash.as_deref(),
+            Some(sha256_hex(&std::fs::read(path).expect("valid test fixture")).as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn pdf_shared_runtime_failure_is_isolated_and_recovers_on_next_operation() {
+        let directory = tempdir().expect("valid test fixture");
+        for name in ["one.pdf", "two.pdf"] {
+            std::fs::write(directory.path().join(name), b"%PDF-1.7\nfixture")
+                .expect("valid test fixture");
+        }
+        let workspace = workspace(directory.path());
+        let storage = MemoryStorage::default();
+        let scanner = RecordingScanner::new();
+        let model = ConcurrentModel::new();
+        let pdf = FixturePdf {
+            calls: Arc::new(AtomicUsize::new(0)),
+            fail: Arc::new(AtomicBool::new(true)),
+        };
+        let extractor = crate::extraction::ExtractionService::with_pdf(pdf.clone());
+        let context = IndexingContext {
+            workspace: &workspace,
+            storage: &storage,
+            scanner: &scanner,
+            extractor: &extractor,
+            embedding_models: &[&model],
+            embedding_concurrency: None,
+            on_progress: None,
+            signal: None,
+            changes: &[],
+        };
+        std::fs::write(
+            directory.path().join("healthy.md"),
+            "# Healthy\n\nSearchable text",
+        )
+        .expect("fixture");
+        let failed = index_workspace(&context)
+            .await
+            .expect("other files continue");
+        assert_eq!(failed.files_failed, 2);
+        assert_eq!(failed.entities_created, 1);
+        assert_eq!(pdf.calls.load(Ordering::Acquire), 1);
+        assert_eq!(model.prepare_calls.load(Ordering::Acquire), 1);
+        pdf.fail.store(false, Ordering::Release);
+        let result = index_workspace(&context).await.expect("valid test fixture");
+        assert_eq!(result.files_failed, 0);
+        assert_eq!(result.entities_created, 2);
+    }
+
+    #[tokio::test]
+    async fn pdf_document_failure_and_empty_text_do_not_block_other_files() {
+        let directory = tempdir().expect("fixture");
+        for (name, bytes) in [
+            ("broken.pdf", b"%PDF-1.7\ndocument-failure".as_slice()),
+            ("empty.pdf", b"%PDF-1.7\nno-native-text"),
+            ("healthy.pdf", b"%PDF-1.7\nnative-fallback"),
+        ] {
+            std::fs::write(directory.path().join(name), bytes).expect("fixture");
+        }
+        std::fs::write(
+            directory.path().join("healthy.md"),
+            "# Healthy\n\nIndependent markdown.",
+        )
+        .expect("fixture");
+        let workspace = workspace(directory.path());
+        let storage = MemoryStorage::default();
+        let scanner = RecordingScanner::new();
+        let model = ConcurrentModel::new();
+        let pdf = FixturePdf {
+            calls: Arc::new(AtomicUsize::new(0)),
+            fail: Arc::new(AtomicBool::new(false)),
+        };
+        let extractor = crate::extraction::ExtractionService::with_pdf(pdf.clone());
+        let context = IndexingContext {
+            workspace: &workspace,
+            storage: &storage,
+            scanner: &scanner,
+            extractor: &extractor,
+            embedding_models: &[&model],
+            embedding_concurrency: None,
+            on_progress: None,
+            signal: None,
+            changes: &[],
+        };
+        let result = index_workspace(&context).await.expect("isolated failure");
+        assert_eq!(result.files_failed, 1);
+        assert_eq!(result.entities_created, 2);
+        assert_eq!(result.failed_files[0].path, Path::new("broken.pdf"));
+        assert!(result.failed_files[0].reason.contains("page 2"));
+        assert_eq!(result.warnings.len(), 2);
+        assert!(
+            result
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("empty.pdf")
+                    && warning.contains("no searchable native text"))
+        );
+        assert!(
+            result
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("healthy.pdf")
+                    && warning.contains("without layout filtering"))
+        );
+        let files = storage.list_files().expect("files");
+        assert_eq!(
+            files
+                .iter()
+                .filter(|file| file.index_status().is_indexed())
+                .count(),
+            3
+        );
+        let empty = files
+            .iter()
+            .find(|file| file.relative_path().as_ref() == Path::new("empty.pdf"))
+            .expect("empty file");
+        assert_eq!(empty.index_status().entity_count(), 0);
     }
 
     /// Asserts the file was indexed but no graph reached the store.
@@ -2668,7 +3350,7 @@ mod tests {
         let bodies = [" 中😀\0\r\n", "尾巴\n"];
         let file_id = FileId::new(42);
         let content = Content::Text(bodies.concat());
-        let entity_id = EntityId::new(file_id, &content, Range::Full).expect("entity id");
+        let entity_id = EntityId::new(file_id, &content, &Range::Full).expect("entity id");
         let entity = Entity::new(
             entity_id.clone(),
             file_id,
@@ -2880,6 +3562,29 @@ mod tests {
             Ok(())
         }
 
+        fn mark_file_skipped(&self, file: &FileRecord) -> EngineResult<()> {
+            self.graphs
+                .lock()
+                .expect("stored graphs")
+                .remove(&file.id());
+            self.entries
+                .lock()
+                .expect("stored entries")
+                .remove(&file.id());
+            let mut stored = file.clone();
+            stored.set_index_status(FileIndexStatus::Skipped)?;
+            let mut files = self.files.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(existing) = files
+                .iter_mut()
+                .find(|existing| existing.id() == stored.id())
+            {
+                *existing = stored;
+            } else {
+                files.push(stored);
+            }
+            Ok(())
+        }
+
         fn delete_file(&self, file_id: FileId) -> EngineResult<()> {
             self.graphs.lock().expect("stored graphs").remove(&file_id);
             self.entries
@@ -2904,6 +3609,7 @@ mod tests {
         requests: Mutex<Vec<ScanRequest>>,
         reads: AtomicUsize,
         cancel_reads: AtomicBool,
+        fail_reads: AtomicBool,
     }
 
     impl RecordingScanner {
@@ -2913,6 +3619,7 @@ mod tests {
                 requests: Mutex::new(Vec::new()),
                 reads: AtomicUsize::new(0),
                 cancel_reads: AtomicBool::new(false),
+                fail_reads: AtomicBool::new(false),
             }
         }
     }
@@ -2939,6 +3646,12 @@ mod tests {
             self.reads.fetch_add(1, Ordering::AcqRel);
             if self.cancel_reads.load(Ordering::Acquire) {
                 return Err(HostError::cancelled("cancelled while reading source"));
+            }
+            if self.fail_reads.load(Ordering::Acquire) {
+                return Err(HostError::storage_failure(
+                    "test-scanner",
+                    "permission denied while reading source",
+                ));
             }
             self.inner.read_batch(request, control).await
         }
@@ -3279,7 +3992,7 @@ mod tests {
     fn prepared_fragment(text: &str, ordinal: u32) -> PreparedFragment {
         let content = Content::Text(text.to_owned());
         let entity_id =
-            EntityId::new(FileId::new(91), &content, Range::Full).expect("fixture entity ID");
+            EntityId::new(FileId::new(91), &content, &Range::Full).expect("fixture entity ID");
         PreparedFragment {
             model: "local/test".to_owned(),
             fragment_id: FragmentId::new(&entity_id, ordinal),
@@ -3321,7 +4034,7 @@ mod tests {
                     std::collections::BTreeMap::new(),
                     std::collections::BTreeMap::new(),
                     false,
-                    crate::domain::FTS_CONFIG,
+                    crate::domain::FtsConfig::default(),
                 )
                 .expect("index descriptor"),
             )),
@@ -3390,6 +4103,7 @@ mod tests {
                 workspace: &workspace,
                 storage: &storage,
                 scanner: &scanner,
+                extractor: &crate::extraction::ExtractionService::default(),
                 embedding_models: &[&model],
                 embedding_concurrency: None,
                 on_progress: None,
@@ -3430,6 +4144,7 @@ mod tests {
             workspace: &workspace,
             storage: &storage,
             scanner: &scanner,
+            extractor: &crate::extraction::ExtractionService::default(),
             embedding_models: &[&model],
             embedding_concurrency: None,
             on_progress: None,
@@ -3470,6 +4185,7 @@ mod tests {
             workspace: &workspace,
             storage: &storage,
             scanner: &scanner,
+            extractor: &crate::extraction::ExtractionService::default(),
             embedding_models: &[&model],
             embedding_concurrency: None,
             on_progress: None,
@@ -3515,6 +4231,7 @@ mod tests {
             workspace: &workspace,
             storage: &storage,
             scanner: &scanner,
+            extractor: &crate::extraction::ExtractionService::default(),
             embedding_models: &[&model],
             embedding_concurrency: None,
             on_progress: None,
@@ -3550,6 +4267,7 @@ mod tests {
             workspace: &workspace,
             storage: &storage,
             scanner: &scanner,
+            extractor: &crate::extraction::ExtractionService::default(),
             embedding_models: &[&model],
             embedding_concurrency: Some(2),
             on_progress: None,
@@ -3627,6 +4345,7 @@ mod tests {
             workspace: &workspace,
             storage: &storage,
             scanner: &scanner,
+            extractor: &crate::extraction::ExtractionService::default(),
             embedding_models: &[&model],
             embedding_concurrency: Some(2),
             on_progress: None,
@@ -3709,6 +4428,7 @@ mod tests {
             workspace: &workspace,
             storage: &storage,
             scanner: &scanner,
+            extractor: &crate::extraction::ExtractionService::default(),
             embedding_models: &[&model],
             embedding_concurrency: None,
             on_progress: None,
@@ -3747,6 +4467,7 @@ mod tests {
             workspace: &workspace,
             storage: &storage,
             scanner: &scanner,
+            extractor: &crate::extraction::ExtractionService::default(),
             embedding_models: &[&model],
             embedding_concurrency: None,
             on_progress: None,
@@ -3786,6 +4507,7 @@ mod tests {
             workspace: &workspace,
             storage: &storage,
             scanner: &scanner,
+            extractor: &crate::extraction::ExtractionService::default(),
             embedding_models: &[&model],
             embedding_concurrency: None,
             on_progress: None,
@@ -3813,6 +4535,7 @@ mod tests {
             workspace: &workspace,
             storage: &storage,
             scanner: &scanner,
+            extractor: &crate::extraction::ExtractionService::default(),
             embedding_models: &[&model],
             embedding_concurrency: None,
             on_progress: None,
@@ -3860,6 +4583,7 @@ mod tests {
             workspace: &workspace,
             storage: &storage,
             scanner: &scanner,
+            extractor: &crate::extraction::ExtractionService::default(),
             embedding_models: &[&model],
             embedding_concurrency: None,
             on_progress: None,
@@ -3884,6 +4608,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn status_preserves_modified_files_resaved_after_discovery() {
+        let directory = tempdir().expect("workspace");
+        let note = directory.path().join("notes.md");
+        std::fs::write(directory.path().join("main.rs"), "fn needle() {}").expect("source");
+        std::fs::write(&note, "initial").expect("note");
+        let workspace = workspace(directory.path());
+        let scanner = RecordingScanner::new();
+        let storage = MemoryStorage::default();
+        let model = ConcurrentModel::new();
+        let context = IndexingContext {
+            workspace: &workspace,
+            storage: &storage,
+            scanner: &scanner,
+            extractor: &crate::extraction::ExtractionService::default(),
+            embedding_models: &[&model],
+            embedding_concurrency: None,
+            on_progress: None,
+            signal: None,
+            changes: &[],
+        };
+        index_workspace(&context).await.expect("initial index");
+        std::fs::write(&note, "first edit").expect("edit before discovery");
+        let stats = workspace_index_status_from_files(
+            &workspace,
+            async {
+                // The file records are consumed after discovery and before hash verification.
+                std::fs::write(&note, "longer second edit").expect("concurrent save");
+                storage.list_files()
+            },
+            &scanner,
+            None,
+            true,
+        )
+        .await
+        .expect("status after concurrent edit");
+        assert_eq!(
+            (
+                stats.files_scanned,
+                stats.files_unchanged,
+                stats.files_modified
+            ),
+            (2, 1, 1)
+        );
+        scanner.cancel_reads.store(true, Ordering::Release);
+        let cancelled = get_workspace_index_status(&workspace, &storage, &scanner, None, true)
+            .await
+            .expect_err("cancellation must still propagate");
+        assert_eq!(cancelled.code(), EngineError::CANCELLED);
+        scanner.cancel_reads.store(false, Ordering::Release);
+        scanner.fail_reads.store(true, Ordering::Release);
+        let failed = get_workspace_index_status(&workspace, &storage, &scanner, None, true)
+            .await
+            .expect_err("non-change read failures must still propagate");
+        assert_eq!(failed.code(), EngineError::STORAGE_FAILURE);
+    }
+
+    #[tokio::test]
     async fn unchanged_content_updates_snapshot_and_lightweight_status_skips_reads() {
         let directory = tempdir().expect("workspace");
         std::fs::write(directory.path().join("file.txt"), "unchanged source").expect("source");
@@ -3895,6 +4676,7 @@ mod tests {
             workspace: &workspace,
             storage: &storage,
             scanner: &scanner,
+            extractor: &crate::extraction::ExtractionService::default(),
             embedding_models: &[&model],
             embedding_concurrency: None,
             on_progress: None,
@@ -3964,7 +4746,7 @@ mod tests {
                         BTreeMap::from([(ContentKind::Image, second.info.clone())]),
                         std::collections::BTreeMap::new(),
                         false,
-                        crate::domain::FTS_CONFIG,
+                        crate::domain::FtsConfig::default(),
                     )
                     .expect("index descriptor"),
                 ));
@@ -3993,6 +4775,7 @@ mod tests {
                 workspace: &workspace,
                 storage: &storage,
                 scanner: &scanner,
+                extractor: &crate::extraction::ExtractionService::default(),
                 embedding_models: &models,
                 embedding_concurrency: None,
                 on_progress: None,
@@ -4028,6 +4811,7 @@ mod tests {
             workspace: &workspace,
             storage: &storage,
             scanner: &scanner,
+            extractor: &crate::extraction::ExtractionService::default(),
             embedding_models: &[&model],
             embedding_concurrency: None,
             on_progress: None,
@@ -4150,6 +4934,7 @@ mod tests {
             workspace: &workspace,
             storage: &storage,
             scanner: &scanner,
+            extractor: &crate::extraction::ExtractionService::default(),
             embedding_models: &[&model],
             embedding_concurrency: None,
             on_progress: None,
@@ -4216,6 +5001,7 @@ mod tests {
             workspace: &workspace,
             storage: storage.as_ref(),
             scanner: &scanner,
+            extractor: &crate::extraction::ExtractionService::default(),
             embedding_models: &[&model],
             embedding_concurrency: Some(2),
             on_progress: Some(reporter),
@@ -4282,6 +5068,7 @@ mod tests {
             workspace: &workspace,
             storage: &storage,
             scanner: &scanner,
+            extractor: &crate::extraction::ExtractionService::default(),
             embedding_models: &[&model],
             embedding_concurrency: Some(2),
             on_progress: None,
@@ -4298,6 +5085,7 @@ mod tests {
             workspace: &workspace,
             storage: &storage,
             scanner: &scanner,
+            extractor: &crate::extraction::ExtractionService::default(),
             embedding_models: &[&model],
             embedding_concurrency: Some(2),
             on_progress: None,
@@ -4331,6 +5119,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "One operation verifies repair and deletion consistency together"
+    )]
     async fn scoped_index_repairs_unfinished_files_and_completes_deletions() {
         let directory = tempdir().expect("temporary directory");
         let root = directory.path().canonicalize().expect("source root");
@@ -4352,6 +5144,7 @@ mod tests {
             workspace: &workspace,
             storage: &storage,
             scanner: &scanner,
+            extractor: &crate::extraction::ExtractionService::default(),
             embedding_models: &[&model],
             embedding_concurrency: None,
             on_progress: None,
@@ -4400,6 +5193,7 @@ mod tests {
             workspace: &workspace,
             storage: &storage,
             scanner: &scanner,
+            extractor: &crate::extraction::ExtractionService::default(),
             embedding_models: &[&model],
             embedding_concurrency: None,
             on_progress: None,
@@ -4479,10 +5273,10 @@ mod tests {
         .expect("database");
         std::fs::write(directory.path().join("unrecognized"), [0, 1, 2, 3]).expect("binary");
         std::fs::write(
-            directory.path().join("document.pdf"),
-            b"%PDF-1.7\nASCII-only syntax",
+            directory.path().join("document.docx"),
+            b"unsupported document fixture",
         )
-        .expect("PDF");
+        .expect("unsupported document");
         let workspace = workspace(directory.path());
         let scanner = NativeScanner::default();
         let storage = MemoryStorage::default();
@@ -4491,6 +5285,7 @@ mod tests {
             workspace: &workspace,
             storage: &storage,
             scanner: &scanner,
+            extractor: &crate::extraction::ExtractionService::default(),
             embedding_models: &[&model],
             embedding_concurrency: Some(1),
             on_progress: None,
@@ -4521,7 +5316,7 @@ mod tests {
                 .iter()
                 .map(|file| file.path.clone())
                 .collect::<HashSet<_>>(),
-            ["database", "unrecognized", "document.pdf"]
+            ["database", "unrecognized", "document.docx"]
                 .into_iter()
                 .map(|name| workspace.source_root().join(name))
                 .collect()
@@ -4804,5 +5599,7 @@ mod tests {
         assert_eq!(error.origin().line, origin_line);
         let invalid = map_host_error(HostError::invalid_argument("bad root"));
         assert_eq!(invalid.code(), EngineError::INVALID_ARGUMENT);
+        let changed = map_host_error(HostError::source_changed("source changed while reading"));
+        assert_eq!(changed.code(), EngineError::RESOURCE_BUSY);
     }
 }

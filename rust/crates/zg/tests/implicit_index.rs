@@ -7,7 +7,7 @@ use std::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use serde_json::json;
@@ -68,7 +68,15 @@ impl Fixture {
     }
 
     fn command(&self, args: &[&str]) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_zg"));
+        self.command_with_executable(env!("CARGO_BIN_EXE_zg"), args)
+    }
+
+    fn command_with_executable(
+        &self,
+        executable: impl AsRef<std::ffi::OsStr>,
+        args: &[&str],
+    ) -> Command {
+        let mut command = Command::new(executable);
         for (key, _) in std::env::vars_os() {
             if key.to_string_lossy().starts_with("ZVEC_GREP_") {
                 command.env_remove(key);
@@ -91,20 +99,46 @@ impl Fixture {
     }
 
     fn assert_model(&self, mode: &str, reference: &str) {
-        let output = self.success(&[
-            "--status",
-            "--mode",
-            mode,
-            "--check-ready",
-            "--color",
-            "never",
-        ]);
+        let output = self.status_after_index(mode);
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert_ready_coverage(&stdout);
         assert!(
             stdout.contains(&format!("  Embedding   {reference}")),
             "{stdout}"
         );
+    }
+
+    fn status_after_index(&self, mode: &str) -> Output {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let output = self
+                .command(&[
+                    "--status",
+                    "--mode",
+                    mode,
+                    "--check-ready",
+                    "--color",
+                    "never",
+                ])
+                .output()
+                .expect("workspace status");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            // As in server_lifecycle, watcher jobs can invalidate a status scan.
+            // Retry only this server state; other errors and assertions stay strict.
+            let unknown = mode == "server"
+                && output.status.code() == Some(1)
+                && stdout.lines().next() == Some("  Coverage    Unavailable (status unknown)")
+                && stderr.trim() == "Error: workspace index is not ready";
+            if !unknown {
+                return success(output);
+            }
+            assert!(
+                Instant::now() < deadline,
+                "server status remained unknown after indexing\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 }
 
@@ -693,6 +727,59 @@ async fn indexed_cli_queries_do_not_wait_for_incremental_writer() {
 }
 
 #[test]
+#[cfg(target_os = "macos")]
+fn metal_startup_reexec_depends_on_the_query_and_environment() {
+    fn image_loads(output: &Output) -> usize {
+        String::from_utf8_lossy(&output.stderr)
+            .lines()
+            .filter(|line| line.ends_with("/libzvec_c_api.dylib"))
+            .count()
+    }
+
+    let fixture = Fixture::new();
+    // The separate executable-path pinning step can re-exec a symlinked Cargo target.
+    let executable = fs::canonicalize(env!("CARGO_BIN_EXE_zg")).expect("physical executable");
+    let command = |args: &[&str]| {
+        let mut command = fixture.command_with_executable(&executable, args);
+        command
+            .args(["--mode", "direct"])
+            .env_remove("GGML_METAL_NO_RESIDENCY")
+            .env("DYLD_PRINT_LIBRARIES", "1");
+        command
+    };
+    let query = |args: &[&str], setting: Option<(&str, &str)>| {
+        let mut command = command(args);
+        if let Some((key, value)) = setting {
+            command.env(key, value);
+        }
+        let output = command.output().expect("run direct query");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("No index found"), "{args:?}: {stderr}");
+        image_loads(&output)
+    };
+    let status = success(command(&["--status"]).output().expect("run direct status"));
+    assert_eq!(image_loads(&status), 1);
+    assert_eq!(query(&["--fts", "needle"], None), 1);
+    assert_eq!(query(&["--fts", "needle", "--refresh", "wait"], None), 2);
+    assert_eq!(query(&["--hybrid", "needle"], None), 2);
+    assert_eq!(query(&["--fts", "needle", "--vector", "pin"], None), 2);
+    let vector = ["--vector", "needle"];
+    assert_eq!(query(&vector, None), 2);
+    assert_eq!(query(&vector, Some(("GGML_METAL_NO_RESIDENCY", "0"))), 1);
+    assert_eq!(
+        query(&vector, Some(("ZVEC_GREP_METAL_KEEP_RESIDENCY", "1"))),
+        1
+    );
+
+    // An interactive FTS query can build a missing index with a Metal model.
+    let mut interactive = command(&["--fts", "needle"]);
+    interactive.env("TERM", "xterm");
+    let cancelled = terminal::run(interactive, &[("Esc Cancel", b"\x1b")]);
+    assert_eq!(cancelled.status.code(), Some(130));
+    assert_eq!(image_loads(&cancelled), 2);
+}
+
+#[test]
 fn direct_search_warns_about_unmatched_index_drift_on_stderr() {
     let fixture = Fixture::new();
     fixture.success(&[
@@ -704,8 +791,20 @@ fn direct_search_warns_about_unmatched_index_drift_on_stderr() {
         "--color",
         "never",
     ]);
-    let clean = fixture.success(&["--mode", "direct", "--fts", "needle", "--color", "never"]);
-    assert!(!String::from_utf8_lossy(&clean.stderr).contains("status:"));
+    let clean = success(
+        fixture
+            .command(&["--mode", "direct", "--fts", "needle", "--color", "never"])
+            .env("RUST_LOG", "zg_engine::storage::store=debug")
+            .output()
+            .expect("run direct query"),
+    );
+    let stderr = String::from_utf8_lossy(&clean.stderr);
+    assert!(!stderr.contains("status:"));
+    assert_eq!(
+        stderr.matches("opened index storage").count(),
+        1,
+        "{stderr}"
+    );
     fs::write(
         fixture.root.path().join("unmatched.txt"),
         "unrelated contents",
@@ -791,12 +890,12 @@ fn incompatible_index_errors_are_actionable_without_rebuilding_existing_data() {
             assert!(stderr.contains("zg --index --rebuild"), "{stderr}");
             if presentation == "debug" {
                 assert!(stderr.contains("unsupported index version 1"), "{stderr}");
-                assert!(stderr.contains("expected 2"), "{stderr}");
+                assert!(stderr.contains("expected 3"), "{stderr}");
                 assert!(stderr.contains("Error location:"), "{stderr}");
             } else {
                 for internal_detail in [
                     "unsupported index version",
-                    "expected 2",
+                    "expected 3",
                     "manifest.json",
                     "Error location:",
                     "ZG.ENGINE.",
@@ -1030,7 +1129,7 @@ fn disabled_workspace_is_not_rebuilt_from_a_nested_query_directory() {
                 "recordedUsername": std::env::var(if cfg!(windows) { "USERNAME" } else { "USER" }).ok(),
             },
             "scan": {},
-            "indexVersion": 2,
+            "indexVersion": 3,
             "createdTime": 0,
             "updatedTime": 0,
             "index": { "state": "disabled" }
@@ -1175,6 +1274,7 @@ fn implicit_build_does_not_persist_local_overrides_or_query_credentials() {
             &manifest["index"]["descriptor"]["embeddingConfigs"]["local/potion-code-16m-v2"];
         assert!(runtime.get("device").is_none());
         assert!(runtime.get("cacheDir").is_none());
+        assert!(manifest.get("modelCacheDir").is_none());
         assert!(runtime.get("apiKey").is_none());
         assert!(runtime.get("endpoint").is_none());
         assert!(!manifest.to_string().contains("implicit-query-secret"));
@@ -1187,6 +1287,7 @@ fn implicit_build_does_not_persist_local_overrides_or_query_credentials() {
 fn query_refresh_keeps_saved_model_preferences() {
     for mode in ["direct", "server"] {
         let mut fixture = Fixture::new();
+        let saved_cache = fixture.root.path().join("saved-models");
         fixture.success(&[
             "--index",
             "--mode",
@@ -1196,12 +1297,13 @@ fn query_refresh_keeps_saved_model_preferences() {
             "--device",
             "cpu",
             "--model-cache",
-            "saved-models",
+            saved_cache.to_str().expect("saved cache path"),
         ]);
         let manifest_path = fixture.root.path().join(".zvec-grep/manifest.json");
         let saved: serde_json::Value =
             serde_json::from_slice(&fs::read(&manifest_path).expect("saved manifest"))
                 .expect("manifest JSON");
+        assert_eq!(saved["modelCacheDir"], json!(saved_cache));
         assert_eq!(
             saved["index"]["descriptor"]["embeddingConfigs"]["local/potion-code-16m-v2"]["device"],
             "cpu"
@@ -1238,6 +1340,7 @@ fn query_refresh_keeps_saved_model_preferences() {
             saved["index"]["descriptor"]["embeddingConfigs"]
         );
         assert_eq!(updated["storageGeneration"], saved["storageGeneration"]);
+        assert_eq!(updated["modelCacheDir"], saved["modelCacheDir"]);
     }
 }
 

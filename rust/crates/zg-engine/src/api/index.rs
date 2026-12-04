@@ -1,5 +1,6 @@
 //! Types used by [`crate::ZvecGrep::index`].
 
+pub use crate::domain::{FtsConfig, FtsConfigUpdate};
 pub use options::IndexOptions;
 pub use result::IndexResult;
 
@@ -28,6 +29,9 @@ pub mod options {
         pub root: Option<PathBuf>,
         /// Build from empty storage and replace the active index only after success.
         pub rebuild: bool,
+        /// Explicit workspace analysis overrides. Changes require a rebuild.
+        #[serde(default, skip_serializing_if = "super::FtsConfigUpdate::is_empty")]
+        pub fts: super::FtsConfigUpdate,
         /// Turns walk-time code graph indexing on or off for this workspace.
         ///
         /// Omitted keeps the saved setting, and a workspace saved before this
@@ -574,6 +578,14 @@ pub mod progress {
                     Some(IndexEmbeddingStage::Preparing | IndexEmbeddingStage::Downloading) => {
                         state.0 = true;
                     }
+                    Some(IndexEmbeddingStage::Skipped) => {
+                        state.0 = false;
+                        self.report(progress);
+                        if let Some(latest) = state.1.take() {
+                            self.report(latest);
+                        }
+                        return;
+                    }
                     Some(IndexEmbeddingStage::Ready) => {
                         state.0 = false;
                         self.report(state.1.take().unwrap_or(progress));
@@ -715,6 +727,7 @@ pub mod progress {
         Downloading,
         Ready,
         Warning,
+        Skipped,
     }
 
     #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -758,12 +771,17 @@ pub mod result {
         pub files_deleted: usize,
         pub files_unchanged: usize,
         pub files_failed: usize,
+        /// Non-fatal extraction notices, including PDFs with no searchable native text.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub warnings: Vec<String>,
         /// Files that could not be indexed; successful files remain published.
         #[serde(default)]
         pub failed_files: Vec<crate::api::info::result::FailedFile>,
         pub entities_created: usize,
         pub duration_micros: u64,
         pub timings: Vec<TimingEntry>,
+        /// Bounded samples of paths whose content holds no indexable text,
+        /// covering both scan-time rejects and preparation-time decode failures.
         pub skipped: Vec<SkippedFile>,
         /// Full skip counts, independent of the bounded diagnostic samples.
         #[serde(default)]
@@ -784,6 +802,7 @@ pub mod result {
         Empty,
         TooLarge,
         Unsupported,
+        /// The bytes hold binary content rather than text.
         Binary,
     }
 

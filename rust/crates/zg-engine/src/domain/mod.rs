@@ -2,6 +2,7 @@
 
 mod content;
 mod entity;
+mod fts;
 mod glob;
 mod graph;
 mod index;
@@ -20,13 +21,13 @@ pub(crate) use entity::Entity;
 pub(crate) use entity::EntityFragment;
 pub(crate) use entity::EntityId;
 pub(crate) use entity::FragmentId;
+pub(crate) use entity::content_has_value;
 
 // Glob rules.
 pub use glob::GlobRule;
 
 // Indexes.
-pub(crate) use index::FTS_CONFIG;
-pub(crate) use index::FtsConfig;
+pub use fts::{FtsConfig, FtsConfigUpdate};
 pub(crate) use index::IndexDescriptor;
 pub(crate) use index::IndexState;
 
@@ -68,9 +69,11 @@ pub(crate) use source::FileId;
 pub(crate) use source::FileIndexStatus;
 pub(crate) use source::FileRecord;
 pub(crate) use source::FileSnapshot;
+pub use source::PdfRect;
 pub(crate) use source::Range;
 pub(crate) use source::SourcePath;
 pub(crate) use source::TextRange;
+pub(crate) use source::{PdfBlock, PdfRange, PdfSourceMap, PdfSourcePart};
 // Consumed by the cross-file reference resolver.
 pub(crate) use source::{formats_for_path, reference_compatible_with};
 
@@ -79,3 +82,6 @@ pub use workspace::ScanRules;
 pub(crate) use workspace::SourceRoot;
 pub(crate) use workspace::Workspace;
 pub(crate) use workspace::WorkspaceLayout;
+
+#[cfg(test)]
+pub(crate) use source::PdfPageLocation;

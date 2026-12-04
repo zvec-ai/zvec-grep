@@ -392,8 +392,8 @@ fn walk(
             if !root.follow {
                 continue;
             }
-            if !root.policy.includes_file(&absolute_path)?
-                && !root.policy.can_descend(&absolute_path)?
+            if !root.policy.includes_child_file(&absolute_path)?
+                && !root.policy.can_descend_child(&absolute_path)?
             {
                 continue;
             }
@@ -412,7 +412,7 @@ fn walk(
             }
             if !root.recursive
                 || root.max_depth.is_some_and(|maximum| depth + 1 >= maximum)
-                || !root.policy.can_descend(&absolute_path)?
+                || !root.policy.can_descend_child(&absolute_path)?
             {
                 continue;
             }
@@ -441,7 +441,7 @@ fn walk(
         }
         if !is_file
             || root.max_depth.is_some_and(|maximum| depth + 1 > maximum)
-            || !root.policy.includes_file(&absolute_path)?
+            || !root.policy.includes_child_file(&absolute_path)?
         {
             continue;
         }
@@ -518,12 +518,8 @@ fn read_batch_sync(
         } else {
             file.root.join(&file.relative_path)
         };
-        let handle = File::open(&absolute_path).map_err(|error| {
-            HostError::storage_failure(
-                "native-scanner",
-                format!("could not open source {}: {error}", absolute_path.display()),
-            )
-        })?;
+        let handle = File::open(&absolute_path)
+            .map_err(|error| source_path_error("open source", &absolute_path, error))?;
         let (bytes, source_fingerprint) = read_source_snapshot(&absolute_path, handle)?;
         control_check(control)?;
         sources.push(SourceFile {
@@ -541,6 +537,19 @@ fn scan_error(action: &str, path: &Path, error: impl std::fmt::Display) -> HostE
         "native-scanner",
         format!("could not {action} {}: {error}", path.display()),
     )
+}
+
+fn source_path_error(action: &str, path: &Path, error: std::io::Error) -> HostError {
+    if matches!(
+        error.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+    ) {
+        return HostError::source_changed(format!(
+            "source disappeared after discovery: {}",
+            path.display()
+        ));
+    }
+    scan_error(action, path, error)
 }
 
 fn read_source_snapshot(path: &Path, mut file: File) -> Result<(Vec<u8>, String), HostError> {
@@ -573,20 +582,12 @@ fn read_source_snapshot(path: &Path, mut file: File) -> Result<(Vec<u8>, String)
 
     let same_file = Handle::from_file(file)
         .and_then(|opened| Handle::from_path(path).map(|current| opened == current))
-        .map_err(|error| {
-            HostError::storage_failure(
-                "native-scanner",
-                format!(
-                    "could not verify source identity {}: {error}",
-                    path.display()
-                ),
-            )
-        })?;
+        .map_err(|error| source_path_error("verify source identity", path, error))?;
     if !same_file {
-        return Err(HostError::storage_failure(
-            "native-scanner",
-            format!("source was replaced while reading: {}", path.display()),
-        ));
+        return Err(HostError::source_changed(format!(
+            "source was replaced while reading: {}",
+            path.display()
+        )));
     }
     Ok((
         bytes,
@@ -605,10 +606,10 @@ fn validate_source_snapshot(
         || before.modified().ok() != after.modified().ok()
         || actual_size != after.len()
     {
-        return Err(HostError::storage_failure(
-            "native-scanner",
-            format!("source changed while reading: {}", path.display()),
-        ));
+        return Err(HostError::source_changed(format!(
+            "source changed while reading: {}",
+            path.display()
+        )));
     }
     Ok(())
 }
@@ -696,6 +697,7 @@ mod tests {
         fs::rename(&replacement, &path).expect("replace source");
 
         let error = read_source_snapshot(&path, file).expect_err("replacement must fail");
+        assert!(matches!(error, HostError::SourceChanged { .. }));
         assert!(error.to_string().contains("source was replaced"));
     }
 
@@ -711,16 +713,43 @@ mod tests {
         let before = file.metadata().expect("source metadata");
 
         for actual_size in [5, 7] {
-            assert!(validate_source_snapshot(&path, &before, &before, actual_size).is_err());
+            assert!(matches!(
+                validate_source_snapshot(&path, &before, &before, actual_size),
+                Err(HostError::SourceChanged { .. })
+            ));
         }
         file.set_len(7).expect("grow source");
         let longer = file.metadata().expect("larger source metadata");
-        assert!(validate_source_snapshot(&path, &before, &longer, 7).is_err());
+        assert!(matches!(
+            validate_source_snapshot(&path, &before, &longer, 7),
+            Err(HostError::SourceChanged { .. })
+        ));
 
         let modified = longer.modified().expect("mtime") + Duration::from_secs(2);
         file.set_times(FileTimes::new().set_modified(modified))
             .expect("change source mtime");
         let later = file.metadata().expect("modified source metadata");
-        assert!(validate_source_snapshot(&path, &longer, &later, 7).is_err());
+        assert!(matches!(
+            validate_source_snapshot(&path, &longer, &later, 7),
+            Err(HostError::SourceChanged { .. })
+        ));
+    }
+
+    #[test]
+    fn source_path_error_distinguishes_missing_sources_from_other_io_failures() {
+        let path = Path::new("notes.md");
+        for kind in [
+            std::io::ErrorKind::NotFound,
+            std::io::ErrorKind::NotADirectory,
+        ] {
+            let error = source_path_error("open source", path, std::io::Error::from(kind));
+            assert!(matches!(error, HostError::SourceChanged { .. }));
+        }
+        let denied = source_path_error(
+            "open source",
+            path,
+            std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+        );
+        assert!(matches!(denied, HostError::StorageFailure { .. }));
     }
 }
