@@ -1,6 +1,10 @@
-use rusqlite::{Transaction, TransactionBehavior};
+use std::collections::HashSet;
+
+use rusqlite::{Transaction, TransactionBehavior, params};
+use serde_json::Value;
 
 use super::{Result, SqliteGraphStorage};
+use crate::domain::{FileGraphResult, GraphEdgeKind};
 
 /// `zg_stale_names.kind` of one symbol name the pass wrote.
 const STALE_NAME: i64 = 0;
@@ -145,11 +149,126 @@ impl SqliteGraphStorage {
                    AND receiver_name IN (SELECT name FROM zg_stale_names WHERE kind = ?1)",
                 [STALE_NAME],
             )?;
+            requeued += requeue_csharp_declared_type_dependents(&tx)?;
         }
         tx.execute("DELETE FROM zg_stale_names", [])?;
         tx.commit()?;
         Ok(requeued)
     }
+
+    /// Persists one resolver-owned state value (such as the C# `.csproj`
+    /// project layout fingerprint) across incremental passes.
+    ///
+    /// # Errors
+    /// Propagates SQLite errors.
+    pub(crate) fn set_resolver_state(&mut self, key: &str, value: &str) -> Result<()> {
+        self.connection.execute(
+            "INSERT INTO zg_resolver_state (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    /// Removes one resolver-owned state value.
+    ///
+    /// # Errors
+    /// Propagates SQLite errors.
+    pub(crate) fn delete_resolver_state(&mut self, key: &str) -> Result<()> {
+        self.connection
+            .execute("DELETE FROM zg_resolver_state WHERE key = ?1", [key])?;
+        Ok(())
+    }
+
+    /// Requeues every resolved or failed reference belonging to `language`.
+    /// Used when an out-of-band build boundary (such as adding or removing a
+    /// `.csproj` file) invalidates previously resolved C# edges.
+    ///
+    /// # Errors
+    /// Propagates SQLite errors.
+    pub(crate) fn requeue_language_resolutions(&mut self, language: &str) -> Result<usize> {
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let requeued = tx.execute(
+            "UPDATE edges SET status = 'pending', target = NULL, provenance = NULL, candidates = NULL
+             WHERE language = ?1 AND status IN ('resolved', 'failed') AND reference_name IS NOT NULL",
+            [language],
+        )?;
+        tx.commit()?;
+        Ok(requeued)
+    }
+}
+
+/// Requeues resolved/failed C# member calls and aliased constructions whose
+/// receiver's declared type (or `using` alias target) matches a stale symbol
+/// name. Without this, adding a nearer type of the same name that does *not*
+/// declare the called method leaves the older edge pointing at the shadowed
+/// outer type because neither `name_tail` nor `receiver_name` spells the type.
+fn requeue_csharp_declared_type_dependents(tx: &Transaction<'_>) -> Result<usize> {
+    Ok(tx.execute(
+        "WITH stale(name) AS (SELECT substr(name,8) FROM zg_stale_names WHERE kind=?1 AND name GLOB 'csharp:*'),
+              direct(file_id) AS (SELECT file_id FROM zg_csharp_dependencies WHERE declared=0 AND name IN stale),
+              members(name) AS (SELECT name FROM zg_csharp_dependencies WHERE declared=2 AND file_id IN direct)
+         UPDATE edges SET status='pending', target=NULL, provenance=NULL, candidates=NULL
+         WHERE file_id IN (SELECT file_id FROM direct UNION SELECT file_id FROM zg_csharp_dependencies WHERE declared=0 AND name IN members)
+           AND language='csharp' AND kind='calls' AND status IN ('resolved','failed')
+           AND reference_name IS NOT NULL",
+        [STALE_STRUCTURE],
+    )?)
+}
+
+pub(super) fn replace_csharp_dependencies(
+    tx: &Transaction<'_>,
+    file_id: u32,
+    language: &str,
+    graph: &FileGraphResult,
+) -> Result<()> {
+    let record_types = "INSERT OR IGNORE INTO zg_stale_names(kind,name)
+        SELECT ?1,'csharp:' || name FROM zg_csharp_dependencies WHERE file_id=?2 AND declared=1";
+    tx.execute(record_types, params![STALE_STRUCTURE, file_id])?;
+    tx.execute(
+        "INSERT OR IGNORE INTO zg_stale_names(kind,name) SELECT ?1,name
+         FROM zg_csharp_dependencies WHERE file_id=?2 AND declared=1",
+        params![STALE_NAME, file_id],
+    )?;
+    tx.execute(
+        "DELETE FROM zg_csharp_dependencies WHERE file_id=?1",
+        [file_id],
+    )?;
+    if language != "csharp" {
+        return Ok(());
+    }
+    let mut insert = tx.prepare_cached(
+        "INSERT OR IGNORE INTO zg_csharp_dependencies(file_id,name,declared) VALUES (?1,?2,?3)",
+    )?;
+    for node in &graph.nodes {
+        let Some(name) = &node.name else { continue };
+        insert.execute(params![file_id, name, true])?;
+        if node.kind == crate::domain::SymbolType::Value {
+            insert.execute(params![file_id, name, 2])?;
+        }
+    }
+    tx.execute(record_types, params![STALE_STRUCTURE, file_id])?;
+    let mut names = HashSet::new();
+    for reference in &graph.pending_refs {
+        let path = match reference.ref_kind {
+            GraphEdgeKind::Declares => reference.metadata.get("type").and_then(Value::as_str),
+            GraphEdgeKind::Imports => reference.ref_name.split_once('=').map(|(_, target)| target),
+            GraphEdgeKind::Calls => reference.receiver_name.as_deref(),
+            _ => None,
+        };
+        if let Some(path) = path {
+            let identifiers = path.split(|ch: char| !ch.is_alphanumeric() && ch != '_');
+            names.extend(identifiers.filter(|name| {
+                !name.is_empty() && !name.starts_with(|ch: char| ch.is_ascii_digit())
+            }));
+        }
+    }
+    for name in names {
+        insert.execute(params![file_id, name, false])?;
+    }
+    Ok(())
 }
 
 /// Whether one structural change is recorded.

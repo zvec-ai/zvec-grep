@@ -16,8 +16,8 @@ mod tests;
 use super::{
     AliasBinding, ClassScope, Entry, HashSet, IndexStore, NameIndexEntry, Outcome, Resolution,
     ResolutionSnapshot, Rule, RuleCaches, StoredPendingRef, SymbolType, alias_target_file,
-    bind_hierarchy_member, collect_base_scopes, declares_in, importing_dir, is_type_scope,
-    member_resolution, shadows_import, visible_scopes,
+    bind_hierarchy_member, collect_base_scopes, declares_in, filter_compatible_hits, importing_dir,
+    is_type_scope, member_resolution, shadows_import, visible_scopes,
 };
 
 #[derive(Clone)]
@@ -246,37 +246,43 @@ fn type_definition(
         else {
             return Ok(None);
         };
-        let candidates: Vec<_> = snapshot
-            .lookup_candidates(short)
-            .unwrap_or_default()
-            .iter()
-            .filter(|hit| {
-                hit.symbol_type
-                    .is_some_and(|kind| is_type_scope(kind) || kind == SymbolType::Alias)
-                    && snapshot
-                        .file_path(hit.file_id)
-                        .is_some_and(|path| importing_dir(path) == directory)
-            })
-            .collect();
+        let candidates: Vec<_> = filter_compatible_hits(
+            snapshot,
+            stored,
+            snapshot.lookup_candidates(short).unwrap_or_default(),
+            &mut caches.candidate_formats,
+        )
+        .into_iter()
+        .filter(|hit| {
+            hit.symbol_type
+                .is_some_and(|kind| is_type_scope(kind) || kind == SymbolType::Alias)
+                && snapshot
+                    .file_path(hit.file_id)
+                    .is_some_and(|path| importing_dir(path) == directory)
+        })
+        .collect();
         return Ok(match candidates.as_slice() {
             [hit] => Some((*hit).clone()),
             _ => None,
         });
     }
     name = name.trim();
-    let candidates: Vec<_> = snapshot
-        .lookup_candidates(name)
-        .unwrap_or_default()
-        .iter()
-        .filter(|hit| {
-            hit.symbol_type
-                .is_some_and(|kind| is_type_scope(kind) || kind == SymbolType::Alias)
-                && snapshot
-                    .file_path(hit.file_id)
-                    .zip(snapshot.file_path(binding.file_id))
-                    .is_some_and(|(left, right)| importing_dir(left) == importing_dir(right))
-        })
-        .collect();
+    let candidates: Vec<_> = filter_compatible_hits(
+        snapshot,
+        stored,
+        snapshot.lookup_candidates(name).unwrap_or_default(),
+        &mut caches.candidate_formats,
+    )
+    .into_iter()
+    .filter(|hit| {
+        hit.symbol_type
+            .is_some_and(|kind| is_type_scope(kind) || kind == SymbolType::Alias)
+            && snapshot
+                .file_path(hit.file_id)
+                .zip(snapshot.file_path(binding.file_id))
+                .is_some_and(|(left, right)| importing_dir(left) == importing_dir(right))
+    })
+    .collect();
     Ok(match candidates.as_slice() {
         [hit] => Some((*hit).clone()),
         _ => None,

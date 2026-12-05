@@ -4,6 +4,8 @@ use tree_sitter::Node;
 
 use crate::domain::{FileFormat, Language, SymbolType};
 
+mod csharp;
+
 #[derive(Clone, Copy, Debug)]
 pub(super) struct LanguageAdapter {
     kind: Language,
@@ -199,6 +201,7 @@ pub(super) fn resolve_adapter(format: FileFormat) -> Option<&'static LanguageAda
     match format {
         FileFormat::C => Some(&C),
         FileFormat::Cpp => Some(&CPP),
+        FileFormat::CSharp => Some(&csharp::ADAPTER),
         FileFormat::Go => Some(&GO),
         FileFormat::Java => Some(&JAVA),
         FileFormat::JavaScript => Some(&JAVASCRIPT),
@@ -244,6 +247,9 @@ impl LanguageAdapter {
         if self.kind == Language::Php {
             return resolve_php_entities(node);
         }
+        if self.kind == Language::CSharp {
+            return csharp::resolve_entities(node);
+        }
         vec![node]
     }
 
@@ -268,6 +274,7 @@ impl LanguageAdapter {
                 .and_then(|specifier| extract_c_family_name(specifier, source))
                 .or_else(|| extract_c_family_name(node, source)),
             Language::Go => field_text(node, "name", source),
+            Language::CSharp => csharp::extract_name(node, source),
             Language::Java
                 if matches!(node.kind(), "field_declaration" | "constant_declaration") =>
             {
@@ -351,6 +358,7 @@ impl LanguageAdapter {
             Language::Cpp if cpp_initializer_entity(node) => Some(SymbolType::Value),
             Language::C | Language::Cpp => classify_c_family(node),
             Language::Go => classify_go(node),
+            Language::CSharp => csharp::classify(node),
             Language::Java if node.kind() == "field_declaration" => Some(SymbolType::Value),
             Language::JavaScript | Language::TypeScript => classify_javascript_typescript(node),
             Language::Php => classify_php(node),
@@ -368,6 +376,7 @@ impl LanguageAdapter {
                 extract_generic_signature(definition, source)
             }
             Language::Php => extract_php_signature(node, source),
+            Language::CSharp => csharp::extract_signature(node, source),
             _ => extract_generic_signature(node, source),
         }
     }
@@ -375,6 +384,8 @@ impl LanguageAdapter {
     pub(super) fn extract_doc(self, node: Node<'_>, source: &[u8]) -> Option<String> {
         let node = if self.kind == Language::Php {
             php_declaration(node)
+        } else if self.kind == Language::CSharp {
+            csharp::declaration(node)
         } else {
             node
         };
@@ -444,10 +455,17 @@ impl LanguageAdapter {
         }
     }
 
-    /// True for pure C/C++ declarations that never carry a body; definitions
+    /// True for C# partial method declarations and pure C/C++ declarations; definitions
     /// shadow them in name-based binding, but a lone declaration is the only
     /// known location of its symbol and stays bindable.
-    pub(super) fn is_declaration(self, node: Node<'_>) -> bool {
+    pub(super) fn is_declaration(self, node: Node<'_>, source: &[u8]) -> bool {
+        if self.kind == Language::CSharp && node.kind() == "method_declaration" {
+            let mut cursor = node.walk();
+            return node.child_by_field_name("body").is_none()
+                && node
+                    .named_children(&mut cursor)
+                    .any(|child| child.kind() == "modifier" && text(child, source) == "partial");
+        }
         matches!(self.kind, Language::C | Language::Cpp)
             && matches!(node.kind(), "declaration" | "field_declaration")
             && nested_type_specifier(node).is_none()
@@ -456,9 +474,27 @@ impl LanguageAdapter {
 
     /// Counts a function-shaped entity's declared parameters, excluding the
     /// implicit receiver (Rust's `self_parameter`, Python's leading
-    /// `self`/`cls`, Go's separate receiver field). Non-function entities
-    /// yield `None`.
+    /// `self`/`cls`, Go's separate receiver field). C# types with primary
+    /// constructors carry their declared parameter count on the type.
     pub(super) fn extract_arity(self, node: Node<'_>, source: &[u8]) -> Option<usize> {
+        if self.kind == Language::CSharp
+            && matches!(
+                node.kind(),
+                "class_declaration" | "record_declaration" | "struct_declaration"
+            )
+        {
+            let mut cursor = node.walk();
+            let parameters = node
+                .named_children(&mut cursor)
+                .find(|child| child.kind() == "parameter_list")?;
+            return Some(csharp::parameter_count(parameters));
+        }
+        if self.kind == Language::CSharp
+            && node.kind() != "delegate_declaration"
+            && self.classify(node) != Some(SymbolType::Function)
+        {
+            return None;
+        }
         if matches!(self.kind, Language::C | Language::Cpp) && !is_c_function_type(node.kind()) {
             // C aggregates nest function declarators for their pointer fields;
             // the aggregate itself declares no parameters.
@@ -486,6 +522,9 @@ impl LanguageAdapter {
             None => find_descendant_by_kind(target, "function_declarator")?
                 .child_by_field_name("parameters")?,
         };
+        if self.kind == Language::CSharp {
+            return Some(csharp::parameter_count(parameters));
+        }
         Some(
             named_children(parameters)
                 .into_iter()
@@ -608,6 +647,7 @@ pub(super) fn declares_type(node: Node<'_>) -> bool {
             | "enum_specifier"
             | "interface_declaration"
             | "record_declaration"
+            | "struct_declaration"
             | "struct_item"
             | "struct_specifier"
             | "trait_item"
@@ -1399,21 +1439,25 @@ fn append_signature(
         .child_by_field_name("body")
         .filter(|_| node.kind() != "conditional_expression")
         .or_else(|| {
-            named_children(node).into_iter().find(|child| {
-                matches!(
-                    child.kind(),
-                    "statement_block"
-                        | "compound_statement"
-                        | "block"
-                        | "class_body"
-                        | "declaration_list"
-                        | "field_declaration_list"
-                        | "property_hook_list"
-                )
-            })
+            let mut cursor = node.walk();
+            node.named_children(&mut cursor)
+                .take_while(|child| child.start_byte() < end_byte)
+                .find(|child| {
+                    matches!(
+                        child.kind(),
+                        "statement_block"
+                            | "compound_statement"
+                            | "block"
+                            | "class_body"
+                            | "declaration_list"
+                            | "field_declaration_list"
+                            | "property_hook_list"
+                    )
+                })
         });
     let mut offset = node.start_byte();
-    for child in named_children(node) {
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
         if child.start_byte() >= end_byte {
             break;
         }
@@ -1432,9 +1476,10 @@ fn append_signature(
         {
             out.push_str("{}");
         } else {
-            append_signature(child, source, child.end_byte(), true, out);
+            // A requested prefix can end inside a nested declaration (C# fields).
+            append_signature(child, source, child.end_byte().min(end_byte), true, out);
         }
-        offset = child.end_byte();
+        offset = child.end_byte().min(end_byte);
     }
     out.push_str(std::str::from_utf8(&source[offset..end_byte]).unwrap_or_default());
 }

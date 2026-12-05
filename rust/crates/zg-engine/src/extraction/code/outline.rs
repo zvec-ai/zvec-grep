@@ -56,7 +56,11 @@ pub(crate) fn code_outline(
     let wrapped_source;
     if matches!(
         format,
-        FileFormat::Java | FileFormat::JavaScript | FileFormat::Php | FileFormat::TypeScript
+        FileFormat::CSharp
+            | FileFormat::Java
+            | FileFormat::JavaScript
+            | FileFormat::Php
+            | FileFormat::TypeScript
     ) && metadata.symbol_type == Some(SymbolType::Function)
         && !has_complete_entity(
             tree.root_node(),
@@ -87,18 +91,23 @@ pub(crate) fn code_outline(
             details.insert(0, "members:".into());
         }
     } else {
-        let call_root = if format == FileFormat::Go {
+        let (call_root, skip_nested) = if format == FileFormat::Go {
             // Standalone interface method signatures can parse as call expressions.
             // Only Go functions and methods with bodies can contribute calls.
-            find_entity(root, adapter, bytes, metadata.symbol_name.as_deref())
+            let body = find_entity(root, adapter, bytes, metadata.symbol_name.as_deref())
                 .filter(|node| {
                     matches!(node.kind(), "function_declaration" | "method_declaration")
                 })?
-                .child_by_field_name("body")?
+                .child_by_field_name("body")?;
+            (body, None)
+        } else if format == FileFormat::CSharp {
+            let entity =
+                find_entity(root, adapter, bytes, metadata.symbol_name.as_deref()).unwrap_or(root);
+            (entity, Some(adapter))
         } else {
-            root
+            (root, None)
         };
-        collect_calls(call_root, bytes, &mut details);
+        collect_calls(call_root, bytes, skip_nested, &mut details);
         if details.is_empty() {
             return None;
         }
@@ -176,6 +185,7 @@ fn outline_format(path: &Path, language: Option<Language>) -> Option<FileFormat>
         return Some(match language {
             Language::C => FileFormat::C,
             Language::Cpp => FileFormat::Cpp,
+            Language::CSharp => FileFormat::CSharp,
             Language::Go => FileFormat::Go,
             Language::Java => FileFormat::Java,
             Language::JavaScript => FileFormat::JavaScript,
@@ -255,7 +265,12 @@ fn collect_members(
     }
 }
 
-fn collect_calls(root: Node<'_>, source: &[u8], calls: &mut Vec<String>) {
+fn collect_calls(
+    root: Node<'_>,
+    source: &[u8],
+    skip_nested: Option<&LanguageAdapter>,
+    calls: &mut Vec<String>,
+) {
     // An explicit stack avoids recursion on deeply nested expressions.
     let mut pending = vec![root];
     while let Some(node) = pending.pop() {
@@ -269,6 +284,7 @@ fn collect_calls(root: Node<'_>, source: &[u8], calls: &mut Vec<String>) {
                 | "function_call_expression"
                 | "member_call_expression"
                 | "method_invocation"
+                | "invocation_expression"
                 | "nullsafe_member_call_expression"
                 | "object_creation_expression"
                 | "new_expression"
@@ -286,7 +302,7 @@ fn collect_calls(root: Node<'_>, source: &[u8], calls: &mut Vec<String>) {
                 let name = name.strip_prefix("new ").unwrap_or(&name).trim();
                 if name.chars().count() <= MAX_LINE_CHARS
                     && name.chars().any(|character| {
-                        character.is_ascii_alphabetic() || matches!(character, '_' | '$')
+                        character.is_alphabetic() || matches!(character, '_' | '$')
                     })
                     && !calls.iter().any(|call| call == name)
                 {
@@ -297,7 +313,13 @@ fn collect_calls(root: Node<'_>, source: &[u8], calls: &mut Vec<String>) {
         pending.extend(
             named_children(node)
                 .into_iter()
-                .filter(|child| !is_call_scan_barrier(*child))
+                .filter(|child| {
+                    !is_call_scan_barrier(*child)
+                        && !skip_nested.is_some_and(|adapter| {
+                            *child != root
+                                && (adapter.is_entity(*child) || adapter.is_scope(*child))
+                        })
+                })
                 .rev(),
         );
     }
@@ -783,6 +805,42 @@ mod tests {
             PHP_OPEN_TAG.len(),
             Some("charge"),
         ));
+    }
+
+    #[test]
+    fn stored_csharp_entities_have_structural_outlines() {
+        for (name, source, calls) in [
+            (
+                "Run",
+                "public void Run() { Log.Write(); Tick(); }",
+                "calls: Log.Write, Tick",
+            ),
+            ("Worker", "public Worker() { Init(); }", "calls: Init"),
+            (
+                "Compute",
+                "public int Compute() => Calculate();",
+                "calls: Calculate",
+            ),
+        ] {
+            let outline = code_outline(
+                Path::new("Worker.cs"),
+                &Content::Code(source.into()),
+                Some(&metadata(SymbolType::Function, name)),
+            )
+            .expect("C# method outline");
+            assert!(outline.ends_with(calls), "{outline}");
+        }
+        let mut meta = metadata(SymbolType::Class, "Worker");
+        let EntityMetadata::Code(code) = &mut meta else {
+            panic!("code metadata")
+        };
+        code.language = Some(Language::CSharp);
+        let outline = code_outline(Path::new("stored"), &Content::Code(
+            "public class Worker { public int Count => Calculate(); public void Run() { Tick(); } }".into()),
+            Some(&meta)).expect("C# type outline");
+        assert!(outline.contains("members:"), "{outline}");
+        assert!(outline.contains("public int Count"), "{outline}");
+        assert!(outline.contains("public void Run()"), "{outline}");
     }
 
     #[test]

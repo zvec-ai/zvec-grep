@@ -110,6 +110,11 @@ pub(crate) struct NameEdge {
     pub bound_until: Option<usize>,
     /// Exclusive end of a branch/loop-local binding, in source coordinates.
     pub scope_end: Option<(usize, usize)>,
+    /// Whether a `Declares` binding records a variable/parameter type rather
+    /// than a callable value alias (`void (*work)() = target`). Type bindings
+    /// stay pending for the resolver instead of binding bare calls to same-file
+    /// type declarations during in-file partition.
+    pub is_type_binding: bool,
     /// Argument count at the call site, when the reference is a call.
     pub arity: Option<usize>,
     /// Where the call stands relative to building a value. A type is a
@@ -204,8 +209,9 @@ impl ItemExtent {
 /// because every one of them answers the same question — what a bare call at
 /// one position reaches — and a change to that answer touches several at once.
 ///
-/// Other languages leave this empty: their bare calls are read from the file's
-/// own tables and the resolver's scope rules.
+/// C# reuses the function scopes, type-only items and block extents for local
+/// calls. Other languages use the file's own tables and the resolver's scope
+/// rules.
 #[derive(Debug, Default)]
 pub(crate) struct RustScopeTables {
     /// Symbols each containing entity declares directly in its body, the
@@ -430,10 +436,10 @@ impl WalkContext {
         self.rust_scopes.function_scopes.insert(index);
     }
 
-    /// Records that `index` is a Rust item the value namespace does not hold
-    /// (`trait save`, `type save = ..`, `enum save`). Rust keeps the type and
-    /// value namespaces apart, so such a spelling never takes a bare call away
-    /// from a same-named function.
+    /// Records that `index` names only a type (`trait save`, `type save = ..`,
+    /// `enum save`, or a C# type/namespace declaration). Such a spelling never
+    /// takes a bare call away from a same-named function. Construction sites
+    /// resolve separately through the language-specific rules.
     pub(crate) fn register_type_namespace_item(&mut self, index: usize) {
         if !self.collecting {
             return;
@@ -666,6 +672,7 @@ impl WalkContext {
             bound_type: None,
             bound_until: None,
             scope_end: None,
+            is_type_binding: false,
             arity,
             constructs,
             line,
@@ -704,6 +711,7 @@ impl WalkContext {
             bound_type: Some(bound_type.to_owned()),
             bound_until: until,
             scope_end: None,
+            is_type_binding: false,
             arity: None,
             constructs: Constructs::None,
             line,
@@ -747,6 +755,16 @@ impl WalkContext {
         self.add_declare_binding(owner, name, ty, start.0, start.1, None);
         if let Some(binding) = self.name_edges.last_mut() {
             binding.scope_end = Some(end);
+        }
+    }
+
+    pub(super) fn mark_last_type_binding(&mut self) {
+        if let Some(binding) = self
+            .name_edges
+            .last_mut()
+            .filter(|edge| edge.ref_kind == GraphEdgeKind::Declares)
+        {
+            binding.is_type_binding = true;
         }
     }
 
@@ -822,6 +840,7 @@ impl WalkContext {
             bound_type: None,
             bound_until: None,
             scope_end: None,
+            is_type_binding: false,
             arity: None,
             constructs: Constructs::None,
             line,
@@ -852,6 +871,7 @@ impl WalkContext {
             bound_type: None,
             bound_until: None,
             scope_end: None,
+            is_type_binding: false,
             arity: None,
             constructs: Constructs::None,
             line,
@@ -994,6 +1014,7 @@ mod tests {
                 bound_type: None,
                 bound_until: None,
                 scope_end: None,
+                is_type_binding: false,
                 arity: Some(2),
                 constructs: Constructs::None,
                 line: 7,
