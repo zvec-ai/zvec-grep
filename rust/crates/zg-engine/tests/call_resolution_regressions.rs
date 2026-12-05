@@ -1834,12 +1834,12 @@ async fn csharp_symbols_do_not_hide_go_receiver_types() {
         queries: vec![
             Query {
                 operation: "callees", symbol: "local",
-                expected: json!([{"name": "local", "edges": [{"symbol": {"name": "Count::Work", "filePath": "count/count.go"}}]}]),
+                expected: json!([{"name": "local", "edges": [{"symbol": {"name": "Count::Work", "filePath": std::path::Path::new("count").join("count.go")}}]}]),
                 ..Query::default()
             },
             Query {
                 operation: "callees", symbol: "invoke",
-                expected: json!([{"name": "invoke", "edges": [{"symbol": {"name": "Count::Work", "filePath": "count/count.go"}}]}]),
+                expected: json!([{"name": "invoke", "edges": [{"symbol": {"name": "Count::Work", "filePath": std::path::Path::new("count").join("count.go")}}]}]),
                 ..Query::default()
             },
         ],
