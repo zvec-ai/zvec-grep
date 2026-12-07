@@ -111,11 +111,12 @@ test("PDF is the sixth suite with its own validated metrics and matching frozen 
   const pdf = comparison.rows.find((row) => row.suite === "pdf");
   assert.deepEqual(Object.keys(pdf.metrics), PDF_METRICS);
   assert.ok(Math.abs(pdf.metrics.page_mrr_at_10.delta - 0.8) < 1e-12);
-  assert.equal(comparison.pdf_identity.repetitions, 5);
+  assert.equal(comparison.pdf_identity.repetitions, 1);
   const markdown = markdownVersionComparison(comparison);
   assert.match(markdown, /### ViDoRe v3 HR · PDF/);
   assert.match(markdown, /Page Recall@100 \| Page RR \(100\)/);
   assert.match(markdown, /20\.00% → 100\.00%/);
+  assert.match(markdown, /PDF.*one call per question and mode/);
   for (const mutate of [
     (r) => {
       delete r.pdf;
@@ -128,6 +129,10 @@ test("PDF is the sixth suite with its own validated metrics and matching frozen 
     },
     (r) => {
       r.pdf.report.page_protocol.ordering = "other";
+    },
+    (r) => {
+      r.pdf.report.repetitions = 5;
+      r.pdf.report.page_protocol.repetitions = 5;
     },
     (r) => {
       r.pdf.report.rows[0].calls[0].metrics.page_mrr_at_10 = 0;

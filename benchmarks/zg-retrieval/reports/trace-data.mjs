@@ -199,6 +199,7 @@ function buildPdfSide(side) {
       }));
     return {
       summary: report.summary,
+      repetitions: report.repetitions,
       tasks,
       projection_protocol: report.page_protocol.id,
       stage_capture: report.stage_capture,

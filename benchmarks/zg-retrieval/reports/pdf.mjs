@@ -21,8 +21,8 @@ export const PDF_METRIC_LABELS = Object.freeze([
 export const PDF_METRICS = Object.freeze(
   PDF_METRIC_LABELS.map(([, key]) => key),
 );
-export const PDF_PROTOCOL = "vidore-v3-hr-retrieval-only-v1";
-export const PDF_REPETITIONS = 5;
+export const PDF_PROTOCOL = "vidore-v3-hr-retrieval-only-v2";
+export const PDF_REPETITIONS = 1;
 export const PDF_MODEL = "local/bekko-256-int8";
 const hash = (bytes) => createHash("sha256").update(bytes).digest("hex");
 export const PDF_SCORING = Object.freeze({
@@ -118,7 +118,7 @@ const percentile50 = (values) => {
     : (sorted[middle - 1] + sorted[middle]) / 2;
 };
 
-/** Five calls per question, then equal question weights. Unknown evidence stays N/A. */
+/** One call per question, with equal question weights. Unknown evidence stays N/A. */
 export function summarizePdfRows(rows) {
   return PDF_MODES.map((mode) => {
     const selected = rows.filter((row) => row.mode === mode);
@@ -156,14 +156,8 @@ export function summarizePdfRows(rows) {
           ),
         ]),
       ),
-      ranking_repeatable_cases: scored.filter((row) =>
-        row.calls.every(
-          (call) =>
-            call.status === "success" &&
-            JSON.stringify(call.ordered_page_ids.slice(0, 10)) ===
-              JSON.stringify(row.calls[0].ordered_page_ids.slice(0, 10)),
-        ),
-      ).length,
+      // A single observation cannot establish ranking repeatability.
+      ranking_repeatable_cases: null,
       measurements: {
         latency_ms_mean: mean(latencies),
         latency_ms_p50: percentile50(latencies),
@@ -225,7 +219,7 @@ export function validatePdfIdentity(value) {
   assert.equal(
     value.repetitions,
     PDF_REPETITIONS,
-    "PDF requires five repetitions",
+    "PDF requires one call per query/mode",
   );
   for (const [key, expected] of Object.entries(PAGE_PROTOCOL))
     assert.deepEqual(
@@ -488,6 +482,20 @@ export function validatePdfReport(
   );
   if (report.status === "success") {
     assert.ok(report.model_identity, "Missing PDF model identity");
+    assert.ok(
+      Array.isArray(report.scoring_runs) &&
+        report.scoring_runs.length === PDF_MODES.length,
+      "PDF requires three scoring runs",
+    );
+    assert.deepEqual(
+      report.scoring_runs.map((run) => run.mode).sort(),
+      [...PDF_MODES].sort(),
+      "Missing or duplicate PDF scoring mode",
+    );
+    for (const run of report.scoring_runs) {
+      assert.equal(run.repetition, 1, "PDF scoring run must use repetition 1");
+      checksum(run.sha256, "scoring run");
+    }
     assert.equal(
       report.rows.length,
       PDF_CORPUS.queries * PDF_MODES.length,
@@ -524,7 +532,7 @@ export function markdownPdfReport(report) {
   const lines = [
     "## ViDoRe v3 HR · PDF",
     "",
-    `**${report.status === "success" ? "✅ Complete" : "❌ Failed / incomplete"}** · 318 original English queries · 14 complete PDFs · 1,110 pages · 1,731 graded page judgments · five calls per query/mode.`,
+    `**${report.status === "success" ? "✅ Complete" : "❌ Failed / incomplete"}** · 318 original English queries · 14 complete PDFs · 1,110 pages · 1,731 graded page judgments · one call per query/mode (954 total).`,
     "",
     indexCountsMarkdown(report.index_counts),
     "",
@@ -535,11 +543,11 @@ export function markdownPdfReport(report) {
   ];
   for (const row of report.summary)
     lines.push(
-      `| ${row.mode} | ${row.completed}/318 | ${row.ranking_repeatable_cases}/${row.completed} | ${PDF_METRICS.map((key) => percent(row.metrics[key])).join(" | ")} | ${row.measurements.output_bytes_mean === null ? "N/A" : (row.measurements.output_bytes_mean / 1024).toFixed(2)} | ${row.measurements.latency_ms_mean?.toFixed(2) ?? "N/A"} | ${row.measurements.latency_ms_p50?.toFixed(2) ?? "N/A"} |`,
+      `| ${row.mode} | ${row.completed}/318 | N/A | ${PDF_METRICS.map((key) => percent(row.metrics[key])).join(" | ")} | ${row.measurements.output_bytes_mean === null ? "N/A" : (row.measurements.output_bytes_mean / 1024).toFixed(2)} | ${row.measurements.latency_ms_mean?.toFixed(2) ?? "N/A"} | ${row.measurements.latency_ms_p50?.toFixed(2) ?? "N/A"} |`,
     );
   lines.push(
     "",
-    "File MRR keeps native entity positions. Page scores use distinct pages selected by Matched, with whole-entity fallback when absent; 1,000 native entities project to at most 100 pages. Page nDCG uses linear grades. RR (100) uses the complete returned run and differs from MRR@10. Average five calls within each question, then questions equally. Invalid or missing evidence is N/A; confirmed product failures retain zero credit and fail CI. Partial scores are diagnostic only.",
+    "File MRR keeps native entity positions. Page scores use distinct pages selected by Matched, with whole-entity fallback when absent; 1,000 native entities project to at most 100 pages. Page nDCG uses linear grades. RR (100) uses the complete returned run and differs from MRR@10. Score one call per question and give questions equal weight. Stable page Top 10 is N/A: a single call cannot assess repeatability. Mean output and latency use successful single calls. Invalid or missing evidence is N/A; confirmed product failures retain zero credit and fail CI. Partial scores are diagnostic only.",
     "",
     "PDF CLI detail is distinct from the other suites' MCP full presentation. Latency includes CLI/process startup and excludes indexing. Internal retrieval stages are unavailable; the shared trace shows the observed native-to-page projection. Raw responses, commands and hashes are in the PDF evidence artifact.",
   );

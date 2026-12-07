@@ -8,16 +8,48 @@ import {
   executePdfSuite,
   verifyScoreIdentity,
   recordInvocation,
+  validateAcquisitionPopulation,
 } from "../pdf/ci-run.mjs";
 import { candidateIdentity } from "../pdf/page-run.mjs";
 import { fileHash } from "../core/io.mjs";
-import { PDF_QUERIES, validatePdfReport } from "../reports/pdf.mjs";
+import { PDF_MODES, PDF_QUERIES, validatePdfReport } from "../reports/pdf.mjs";
 
 async function temporary(t) {
   const path = await mkdtemp(join(tmpdir(), "pdf-ci-"));
   t.after(() => rm(path, { recursive: true, force: true }));
   return path;
 }
+
+test("PDF acquisition requires every original query in all three modes exactly once", () => {
+  const acquisition = {
+    protocol: { modes: [...PDF_MODES], repetitions: 1 },
+    calls: PDF_MODES.flatMap((mode) =>
+      PDF_QUERIES.map(({ id }) => ({ query_id: id, mode, repetition: 1 })),
+    ),
+    runs: PDF_MODES.map((mode) => ({ mode, repetition: 1 })),
+  };
+  assert.equal(acquisition.calls.length, 954);
+  assert.equal(acquisition.runs.length, 3);
+  assert.doesNotThrow(() => validateAcquisitionPopulation(acquisition));
+  for (const mutate of [
+    (r) => (r.protocol.repetitions = 5),
+    (r) => r.protocol.modes.pop(),
+    (r) => r.calls.pop(),
+    (r) => r.calls.push({ ...r.calls[0] }),
+    (r) => (r.calls[1] = { ...r.calls[0] }),
+    (r) => (r.calls[0].query_id = "unknown"),
+    (r) => (r.calls[0].mode = "other"),
+    (r) => (r.calls[0].repetition = 5),
+    (r) => r.runs.pop(),
+    (r) => r.runs.push({ ...r.runs[0] }),
+    (r) => (r.runs[1].mode = r.runs[0].mode),
+    (r) => (r.runs[0].repetition = 5),
+  ]) {
+    const changed = structuredClone(acquisition);
+    mutate(changed);
+    assert.throws(() => validateAcquisitionPopulation(changed));
+  }
+});
 
 test("preparation/scorer failures retain complete stdout, stderr and exit evidence", async (t) => {
   const root = await temporary(t),
@@ -159,6 +191,8 @@ test("PDF CI fails visibly before candidate execution when prepared inputs are i
   });
   assert.equal(installed, false);
   assert.equal(report.status, "failed");
+  assert.equal(report.repetitions, 1);
+  assert.equal(report.page_protocol.repetitions, 1);
   assert.match(report.error, /SHA mismatch/);
   assert.ok(
     report.summary.every(

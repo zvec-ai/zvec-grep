@@ -128,10 +128,12 @@ the five code/text suites separately use `--fts-lang zh`.
 The default model is `local/bekko-256-int8`. The shared
 [remote embedding option](../../README.md#remote-embedding) applies to manual
 runs; PR comparisons use local embedding. The suite has no subset or best-run
-selection: **318 queries × 3 modes × 5 repetitions = 4,770 calls**. Each original
+selection: **318 queries × 3 modes × 1 repetition = 954 calls**. Each original
 question is passed directly to `--hybrid`, `--fts` or `--vector`, with detail
 output, refresh off and `--limit 1000`. The adapter exports at most 100 distinct
-pages. Latency includes direct CLI/process/model startup and excludes indexing;
+pages. The scorer runs three times, once for each mode's `rep-1.json` page run.
+There is no repeated-call stability measurement: Stable Top 10 is **N/A**.
+Latency includes direct CLI/process/model startup and excludes indexing;
 fixed mode order and shared caches make it unsuitable as a controlled speed test.
 
 Read `$pdf_work/pdf/report.md` or `report.json` for the standalone result. To
@@ -161,8 +163,14 @@ them automatically. Use the harness commit that generated the supplied reports.
 
 ## Page scoring and failure semantics
 
-Suite protocol `vidore-v3-hr-retrieval-only-v1` uses page protocol
-`pdf-matched-pages-v2` and scorer `pdf-page-pytrec-eval-v1`. Explicit Matched page
+Suite protocol `vidore-v3-hr-retrieval-only-v2` uses one call per query/mode;
+v1 used five. The dataset, queries, Gold, embedding choice, limits and scoring
+rules are unchanged. Preserve v1 artifacts and compare base/head only under the
+same repetition protocol. The five code/text suites and historical 20-query PDF
+pilot retain five calls.
+
+The page protocol remains `pdf-matched-pages-v2` and the scorer remains
+`pdf-page-pytrec-eval-v1`. Explicit Matched page
 references select pages from an entity; only an absent Matched field falls back
 to its complete Pages references. Malformed Matched output is a harness failure.
 The adapter preserves native entity order, expands selected physical pages in
@@ -172,8 +180,8 @@ bonuses. Sparse page references do not imply intervening pages. Exported page
 ranks are independent, distinct-page positions with reciprocal-rank run scores.
 
 The pinned scorer uses all 318 queries and their original qrels. Positive grades
-count as relevant for Recall and RR; nDCG uses original linear grades. Metrics
-average five repetitions within each query, then give every query equal weight:
+count as relevant for Recall and RR; nDCG uses original linear grades. Within
+each mode, metrics give each of the 318 queries' single calls equal weight:
 
 - **File MRR@10** uses relevant files derived from positive page qrels and native
   entity positions. It does not collapse results into a new distinct-file rank.
@@ -183,7 +191,7 @@ average five repetitions within each query, then give every query equal weight:
 
 There is no Entity containment score in this suite. Source text, normalized
 boxes and raw point boxes remain diagnostics; they do not replace original page
-Gold or certify complete extraction. No repetitions or difficult content types
+Gold or certify complete extraction. No queries or difficult content types
 are removed, and no mode is chosen using Gold. Quality scores have no arbitrary
 pass threshold.
 

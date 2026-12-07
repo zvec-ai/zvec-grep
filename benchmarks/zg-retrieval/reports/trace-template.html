@@ -1234,7 +1234,7 @@
         if (s?.kind === "pdf") {
           $("overview-title").textContent = `${s.label} · Page retrieval`;
           $("overview-note").textContent =
-            "Public CLI detail · five calls per question · 1,000 native entities → at most 100 distinct pages";
+            "Public CLI detail · one call per question/mode · 1,000 native entities → at most 100 distinct pages";
           $("aggregate-table").innerHTML =
             pdfMetricTable(
               (mode, side) =>
@@ -1431,12 +1431,19 @@
         if (!reps.includes(state.repetition)) state.repetition = reps[0] ?? 1;
         const metrics = (mode, side) => {
           const calls = task(side)?.variants?.[mode];
-          if (calls?.length !== 5 || calls.some((call) => !call.metrics))
+          const expected = suite()?.[side]?.repetitions;
+          if (
+            !Number.isSafeInteger(expected) ||
+            expected < 1 ||
+            calls?.length !== expected ||
+            calls.some((call) => !call.metrics)
+          )
             return null;
           return Object.fromEntries(
             PDF_METRICS.map(([, key]) => [
               key,
-              calls.reduce((sum, call) => sum + call.metrics[key], 0) / 5,
+              calls.reduce((sum, call) => sum + call.metrics[key], 0) /
+                expected,
             ]),
           );
         };

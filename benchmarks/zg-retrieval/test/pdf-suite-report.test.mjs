@@ -20,29 +20,40 @@ import { renderGoldTrace } from "../reports/trace-html.mjs";
 test("full PDF contract preserves 318 questions, graded nDCG and distinct RR cutoffs", () => {
   const report = pdfReport(undefined, 11);
   const checked = validatePdfReport(report);
+  assert.equal(checked.protocol, "vidore-v3-hr-retrieval-only-v2");
+  assert.equal(checked.repetitions, 1);
+  assert.equal(checked.page_protocol.repetitions, 1);
   assert.equal(checked.rows.length, 954);
+  assert.equal(checked.rows.flatMap((row) => row.calls).length, 954);
+  assert.equal(checked.scoring_runs.length, 3);
   assert.equal(checked.summary[0].completed, 318);
   assert.equal(checked.summary[0].metrics.page_mrr_at_10, 0);
   assert.ok(
     Math.abs(checked.summary[0].metrics.page_recip_rank - 1 / 11) < 1e-12,
   );
-  assert.equal(checked.summary[0].measurements.latency_sample_count, 1590);
+  assert.equal(checked.summary[0].measurements.latency_sample_count, 318);
   assert.equal(checked.summary[0].measurements.output_sample_count, 318);
+  assert.equal(checked.summary[0].ranking_repeatable_cases, null);
+  assert.match(
+    markdownPdfReport(checked),
+    /single call cannot assess repeatability/,
+  );
+  assert.match(markdownPdfReport(checked), /\| hybrid \| 318\/318 \| N\/A \|/);
   assert.match(markdownPdfReport(checked), /RR \(100\).*differs from MRR@10/s);
 });
 
-test("PDF aggregation averages five calls before queries and stability means page Top10", () => {
+test("PDF aggregation weights single observations equally and cannot assess repeatability", () => {
   const rows = pdfReport().rows.slice(0, 2);
   rows[0].calls[0].metrics.page_recall_at_10 = 0;
   rows[0].calls[0].ordered_page_ids = ["other"];
   const value = summarizePdfRows(rows)[0];
   assert.equal(
     value.metrics.page_recall_at_10,
-    ((rows[0].calls[1].metrics.page_recall_at_10 * 4) / 5 +
-      rows[1].calls[0].metrics.page_recall_at_10) /
-      2,
+    rows[1].calls[0].metrics.page_recall_at_10 / 2,
   );
-  assert.equal(value.ranking_repeatable_cases, 1);
+  assert.equal(value.ranking_repeatable_cases, null);
+  assert.equal(value.measurements.latency_sample_count, 2);
+  assert.equal(value.measurements.output_sample_count, 2);
   const missing = structuredClone(rows);
   missing[0].calls.pop();
   assert.equal(summarizePdfRows(missing)[0].completed, 1);
@@ -69,6 +80,29 @@ test("PDF validation rejects changed Gold, queries, metrics, inputs and selectiv
     (r) => (r.inputs.qrels_sha256 = "0".repeat(64)),
     (r) => (r.page_protocol.page_limit = 10),
     (r) => (r.summary[0].metrics.file_mrr_at_10 = 0),
+    (r) => (r.summary[0].ranking_repeatable_cases = 318),
+  ]) {
+    const changed = structuredClone(original);
+    mutate(changed);
+    assert.throws(() => validatePdfReport(changed));
+  }
+});
+
+test("PDF validation refuses legacy five-repeat reports and incomplete scoring runs", () => {
+  const original = pdfReport();
+  for (const mutate of [
+    (r) => (r.protocol = "vidore-v3-hr-retrieval-only-v1"),
+    (r) => (r.repetitions = 5),
+    (r) => (r.page_protocol.repetitions = 5),
+    (r) => {
+      r.rows[0].calls = Array.from({ length: 5 }, (_, index) => ({
+        ...r.rows[0].calls[0],
+        repetition: index + 1,
+      }));
+    },
+    (r) => r.scoring_runs.pop(),
+    (r) => (r.scoring_runs[1].mode = r.scoring_runs[0].mode),
+    (r) => (r.scoring_runs[0].repetition = 5),
   ]) {
     const changed = structuredClone(original);
     mutate(changed);
@@ -85,7 +119,8 @@ test("known product failures retain zero scores; invalid evidence is N/A and can
   report.failures = [call.error];
   report.summary = summarizePdfRows(report.rows);
   assert.equal(validatePdfReport(report).summary[0].completed, 318);
-  assert.equal(report.summary[0].measurements.latency_sample_count, 1589);
+  assert.equal(report.summary[0].measurements.latency_sample_count, 317);
+  assert.equal(report.summary[0].measurements.output_sample_count, 317);
   report.status = "success";
   assert.throws(() => validatePdfReport(report));
   report.status = "failed";
@@ -116,7 +151,7 @@ test("six-suite combined summary requires PDF artifact and job independently", a
   assert.match(markdownCombined(value), /Page nDCG@10/);
 });
 
-test("shared HTML carries PDF repetitions and Gold projection without inventing internal stages", async () => {
+test("shared HTML displays single-call PDF scores and Gold projection without inventing internal stages", async () => {
   const report = pdfReport();
   const data = await buildTraceData({
     baseline: { reports: { pdf: report } },
@@ -125,7 +160,8 @@ test("shared HTML carries PDF repetitions and Gold projection without inventing 
   const pdf = data.suites.find((suite) => suite.id === "pdf");
   assert.equal(data.suites.length, 6);
   assert.equal(pdf.baseline.tasks.length, 318);
-  assert.equal(pdf.baseline.tasks[0].variants.hybrid.length, 5);
+  assert.equal(pdf.baseline.repetitions, 1);
+  assert.equal(pdf.baseline.tasks[0].variants.hybrid.length, 1);
   assert.equal(pdf.baseline.tasks[0].variants.hybrid[0].gold[0].page_rank, 1);
   assert.equal(pdf.baseline.tasks[0].variants.hybrid[0].routes, undefined);
   const html = await renderGoldTrace(data);
@@ -166,9 +202,13 @@ test("shared HTML carries PDF repetitions and Gold projection without inventing 
   assert.match(element("overview-title").textContent, /Page retrieval/);
   assert.match(element("aggregate-table").innerHTML, /Page Recall@100/);
   assert.match(element("question").innerHTML, /Original query/);
+  assert.match(element("question").innerHTML, /<td>100\.00%<\/td>/);
+  assert.doesNotMatch(element("question").innerHTML, /<td>N\/A<\/td>/);
+  assert.match(element("question").innerHTML, /Repetition 1/);
+  assert.doesNotMatch(element("question").innerHTML, /Repetition [2-9]/);
   assert.match(element("call-detail").innerHTML, /Full entity pool/);
   element("question").listeners.change({
-    target: { id: "repetition", value: "5" },
+    target: { id: "repetition", value: "1" },
   });
   assert.match(element("call-detail").innerHTML, /SHA-256/);
   element("question").listeners.click({

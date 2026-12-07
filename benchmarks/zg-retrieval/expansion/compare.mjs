@@ -405,19 +405,25 @@ export function markdownVersionComparison(result, { traceUrl } = {}) {
     (row) =>
       row.suite === "sweqa" && (row.file_diagnostic || row.entity_diagnostic),
   );
+  const hasPdf = result.rows.some((row) => row.suite === "pdf");
   const lines = [
     "## Retrieval-only",
     "",
     `**${result.status === "success" ? "✅ Complete" : "❌ Failed / incomplete"}** · Baseline ${version("baseline")} · Candidate ${version("candidate")}`,
     "",
-    "Quality scores are percentages. Different values show **baseline → candidate**; identical values are shown once. Both versions use the same queries, Gold and embedding identities, with five calls per question and mode.",
+    "Quality scores are percentages. Different values show **baseline → candidate**; identical values are shown once. Both versions use the same queries, Gold and embedding identities. " +
+      (hasPdf
+        ? "Code/text suites use five calls per question and mode; PDF uses one call per question and mode, so repeat stability is not measured."
+        : "Each question and mode uses five calls."),
     "Indexed corpus totals count each independently built index once; modes and repetitions do not multiply them. N/A means the count was not recorded.",
     "ZG input limits are per embedding input, not measured token use. Fragment length and overlap budgets use UTF-16 units, before metadata allowance. Missing settings are N/A.",
   ];
   if (result.preview === "full")
     lines.push(
       "",
-      'Both versions explicitly request `preview: "full"` for the code/text suites. PDF uses public CLI detail.',
+      hasPdf
+        ? 'Both versions explicitly request `preview: "full"` for the code/text suites. PDF uses public CLI detail.'
+        : 'Both versions explicitly request `preview: "full"`.',
     );
   if (result.rows.length) {
     const fileMetrics = {
@@ -441,7 +447,7 @@ export function markdownVersionComparison(result, { traceUrl } = {}) {
             result.rows.find((row) => row.suite === "pdf")?.model,
           ),
           "",
-          "318 original English queries · 14 complete PDFs · 1,110 pages · 1,731 graded page judgments. File MRR retains native entity ranks; page metrics use the same Matched/fallback projection and linear graded nDCG on both versions. Page RR (100) is distinct from MRR@10. Internal retrieval stages are unavailable; the trace contains observed native-to-page ranks.",
+          "318 original English queries · 14 complete PDFs · 1,110 pages · 1,731 graded page judgments · one call per query/mode (954 calls; three page-scoring runs). Repeat stability is N/A. File MRR retains native entity ranks; page metrics use the same Matched/fallback projection and linear graded nDCG on both versions. Page RR (100) is distinct from MRR@10. Internal retrieval stages are unavailable; the trace contains observed native-to-page ranks.",
           "",
           `| Mode | ${PDF_METRIC_LABELS.map(([label]) => label).join(" | ")} |`,
           `| --- | ${PDF_METRICS.map(() => "---:").join(" | ")} |`,

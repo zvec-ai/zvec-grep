@@ -74,14 +74,14 @@ The five code/text suites use these MCP inputs:
 
 Code/text requests use `preview: "full"`, `limit: 10`, `autoUpdate: false`, `freshness: eventual` and `preferSymbol: false`. FTS and Vector omit `query` and the other route. Preview affects presentation, not native ranking or Entity matching.
 
-All suites run **hybrid → fts → vector**, with **five calls per question/mode**. PDF uses direct CLI detail output with refresh off, a **1,000-entity acquisition limit** and a **100-distinct-page export limit**: **318 × 3 × 5 = 4,770 calls**. Page selection uses explicit Matched references, falling back to whole-entity Pages only when Matched is absent. Native entity order is preserved; repeated support for a page does not increase its score. See the [full HR protocol and commands](pdf/hr/README.md).
+All suites run **hybrid → fts → vector**. The five code/text suites use **five calls per question/mode**; complete PDF HR uses **one call per question/mode**. PDF uses direct CLI detail output with refresh off, a **1,000-entity acquisition limit** and a **100-distinct-page export limit**: **318 × 3 × 1 = 954 calls**, followed by three page-scoring runs, one per mode. Page selection uses explicit Matched references, falling back to whole-entity Pages only when Matched is absent. Native entity order is preserved; repeated support for a page does not increase its score. See the [full HR protocol and commands](pdf/hr/README.md).
 
 | Report value | Counting rule |
 | --- | --- |
 | Code/text File/Entity Hit@1/5/10, Recall@1/5/10, MRR@10, nDCG@10 | Average five calls within each question, then give scored questions equal weight. PR SWE-QA20 rows use QA diagnostic labels; legacy File scores stay separate. |
-| PDF File MRR@10; Page Recall@10, MRR@10, nDCG@10, Recall@100, RR (100) | Average five calls within each of the 318 questions, then give questions equal weight. File ranks retain native entity positions; page ranks are independent, distinct-page positions. Original positive grades define relevance; nDCG uses the original linear grades. RR (100) uses the complete exported run, distinct from MRR@10. |
-| Stable Top 10 | The five ordered public result locations match exactly; PDF compares the ordered first ten page IDs. |
-| Mean output (KiB) | Public MCP text or PDF CLI stdout UTF-8 bytes / 1024, using successful fifth calls only. |
+| PDF File MRR@10; Page Recall@10, MRR@10, nDCG@10, Recall@100, RR (100) | Give each of the 318 queries' single calls equal weight within each mode. File ranks retain native entity positions; page ranks are independent, distinct-page positions. Original positive grades define relevance; nDCG uses the original linear grades. RR (100) uses the complete exported run, distinct from MRR@10. |
+| Stable Top 10 | Code/text: the five ordered public result locations match exactly. PDF: N/A; one call does not measure repeat stability. |
+| Mean output (KiB) | Public MCP text or PDF CLI stdout UTF-8 bytes / 1024. Use successful fifth calls for code/text and the sole successful call per query/mode for PDF. |
 | Avg / P50 RT (ms) | All successful search calls, excluding indexing. Fixed mode order and shared caches prevent interpreting this as a controlled speed comparison. |
 | Indexed Entities / Fragments | Sum each independently built index once, without multiplying by modes or repetitions. Missing counts remain N/A. |
 

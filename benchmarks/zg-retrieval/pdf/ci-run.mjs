@@ -170,6 +170,39 @@ export async function verifyScoreIdentity(score, paths, expectedScorerHash) {
   );
 }
 
+/** Reject incomplete, duplicated or legacy repeated acquisitions before scoring. */
+export function validateAcquisitionPopulation(acquisition) {
+  assert.equal(acquisition.protocol.repetitions, PDF_REPETITIONS);
+  assert.deepEqual(acquisition.protocol.modes, PDF_MODES);
+  assert.equal(
+    acquisition.calls.length,
+    PDF_CORPUS.queries * PDF_MODES.length * PDF_REPETITIONS,
+    "incomplete acquisition",
+  );
+  const queries = new Set(PDF_QUERIES.map(({ id }) => id));
+  const calls = new Set();
+  for (const call of acquisition.calls) {
+    assert.ok(queries.has(call.query_id), "unknown acquisition query");
+    assert.ok(PDF_MODES.includes(call.mode), "unknown acquisition mode");
+    assert.equal(call.repetition, 1, "PDF acquisition must use repetition 1");
+    const key = `${call.query_id}/${call.mode}`;
+    assert.ok(!calls.has(key), "duplicate acquisition call");
+    calls.add(key);
+  }
+  assert.equal(
+    acquisition.runs.length,
+    PDF_MODES.length * PDF_REPETITIONS,
+    "PDF requires three page runs",
+  );
+  const modes = new Set();
+  for (const run of acquisition.runs) {
+    assert.ok(PDF_MODES.includes(run.mode), "unknown page run mode");
+    assert.equal(run.repetition, 1, "PDF page run must use repetition 1");
+    assert.ok(!modes.has(run.mode), "duplicate page run mode");
+    modes.add(run.mode);
+  }
+}
+
 export async function executePdfSuite(
   options,
   {
@@ -304,11 +337,7 @@ export async function executePdfSuite(
       PDF_INPUTS.manifest_sha256,
     );
     assert.equal(acquisition.inputs.queries_sha256, PDF_INPUTS.queries_sha256);
-    assert.equal(
-      acquisition.calls.length,
-      PDF_CORPUS.queries * PDF_MODES.length * PDF_REPETITIONS,
-      "incomplete acquisition",
-    );
+    validateAcquisitionPopulation(acquisition);
     report.page_protocol = acquisition.protocol;
     report.acquisition = {
       path: "acquisition/report.json",
@@ -336,7 +365,6 @@ export async function executePdfSuite(
     report.index_seconds = acquisition.index_seconds;
     report.scoring_runs = [];
     const scores = new Map();
-    assert.equal(acquisition.runs.length, PDF_MODES.length * PDF_REPETITIONS);
     for (const entry of acquisition.runs) {
       const runPath = join(output, "acquisition", entry.path);
       assert.equal(
@@ -448,7 +476,7 @@ async function main() {
   });
   if (values.help) {
     console.log(
-      "node benchmarks/zg-retrieval/pdf/ci-run.mjs --package CANDIDATE.tgz --input PREPARED_HR --output NEW_DIR --model-cache CACHE --candidate-commit FULL_SHA [--python PYTHON] [--gold-stages]\nUses all 318 English queries, three modes, five repetitions; RETRIEVAL_EMBEDDING=local (default) or remote.",
+      "node benchmarks/zg-retrieval/pdf/ci-run.mjs --package CANDIDATE.tgz --input PREPARED_HR --output NEW_DIR --model-cache CACHE --candidate-commit FULL_SHA [--python PYTHON] [--gold-stages]\nUses all 318 English queries, three modes, one call per query/mode (954 total); RETRIEVAL_EMBEDDING=local (default) or remote.",
     );
     return;
   }

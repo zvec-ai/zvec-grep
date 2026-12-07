@@ -7,6 +7,7 @@ import {
   PDF_MODES,
   PDF_PROTOCOL,
   PDF_QUERIES,
+  PDF_REPETITIONS,
   PDF_SCORING,
   summarizePdfRows,
 } from "../../reports/pdf.mjs";
@@ -63,7 +64,7 @@ export function pdfReport(candidateCommit = "a".repeat(40), firstRank = 1) {
         task_id: id,
         query,
         mode,
-        calls: Array.from({ length: 5 }, (_, i) => ({
+        calls: Array.from({ length: PDF_REPETITIONS }, (_, i) => ({
           ...structuredClone(call),
           repetition: i + 1,
         })),
@@ -75,14 +76,24 @@ export function pdfReport(candidateCommit = "a".repeat(40), firstRank = 1) {
     kind: "pdf-retrieval-suite",
     suite: "vidore-v3-hr",
     protocol: PDF_PROTOCOL,
-    page_protocol: { ...PAGE_PROTOCOL, modes: [...PDF_MODES], repetitions: 5 },
+    page_protocol: {
+      ...PAGE_PROTOCOL,
+      modes: [...PDF_MODES],
+      repetitions: PDF_REPETITIONS,
+    },
     model: PDF_MODEL,
     model_identity: { kind: "local-artifacts", sha256: "e".repeat(64) },
     candidate_commit: candidateCommit,
-    repetitions: 5,
+    repetitions: PDF_REPETITIONS,
     inputs: { ...PDF_INPUTS },
     corpus: { ...PDF_CORPUS },
     scoring: structuredClone(PDF_SCORING),
+    scoring_runs: PDF_MODES.map((mode) => ({
+      mode,
+      repetition: 1,
+      path: `metrics/${mode}-rep-1.json`,
+      sha256: "f".repeat(64),
+    })),
     queries: structuredClone(PDF_QUERIES),
     rows,
     summary: summarizePdfRows(rows),

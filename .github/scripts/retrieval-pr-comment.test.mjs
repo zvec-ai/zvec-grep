@@ -188,12 +188,20 @@ test("current pinned workflow requires all eighteen rows and validates PDF ident
   const value = sixSuiteReport();
   const checked = validateComparison(value, request, { includesPdf: true });
   assert.equal(checked.rows.length, 18);
+  assert.equal(checked.pdf_identity.protocol, "vidore-v3-hr-retrieval-only-v2");
+  assert.equal(checked.pdf_identity.repetitions, 1);
   assert.deepEqual(Object.keys(checked.rows[15].metrics), PDF_METRICS);
   await x.write("comparison/summary.json", value);
   await publish(x);
   assert.match(x.messages()[0][1].body, /✅ Complete/);
   assert.match(x.messages()[0][1].body, /ViDoRe v3 HR · PDF/);
   assert.match(x.messages()[0][1].body, /Page nDCG@10/);
+  assert.match(
+    x.messages()[0][1].body,
+    /PDF uses one call per question and mode/,
+  );
+  assert.match(x.messages()[0][1].body, /954 calls; three page-scoring runs/);
+  assert.match(x.messages()[0][1].body, /Repeat stability is N\/A/);
   for (const mutate of [
     (r) => {
       r.rows.pop();
@@ -208,7 +216,13 @@ test("current pinned workflow requires all eighteen rows and validates PDF ident
       r.pdf_identity.scoring.scorer_sha256 = "0".repeat(64);
     },
     (r) => {
-      r.pdf_identity.repetitions = 1;
+      r.pdf_identity.repetitions = 5;
+    },
+    (r) => {
+      r.pdf_identity.page_protocol.repetitions = 5;
+    },
+    (r) => {
+      r.pdf_identity.protocol = "vidore-v3-hr-retrieval-only-v1";
     },
     (r) => {
       r.pdf_identity.model_identity = { kind: "provider-alias" };
