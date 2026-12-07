@@ -1,3 +1,4 @@
+import { readPageReport, writePageReport } from "./page-report-io.mjs";
 import assert from "node:assert/strict";
 import {
   appendFile,
@@ -271,8 +272,8 @@ function validateCommand(call, source, query) {
 
 async function loadSource(input) {
   const reportPath = await sourcePath(input, "report.json");
-  const reportBytes = await readFile(reportPath);
-  const source = JSON.parse(reportBytes);
+  const reportHash = await fileHash(reportPath);
+  const source = await readPageReport(reportPath);
   validateProtocol(source);
   const manifestBytes = await readFile(
     await sourcePath(input, "manifest.json"),
@@ -388,7 +389,7 @@ async function loadSource(input) {
         "source run differs from its call record",
       );
   }
-  return { source, reportBytes, manifestBytes, queryBytes, manifest, queries };
+  return { source, reportHash, manifestBytes, queryBytes, manifest, queries };
 }
 
 /** Reparse verified public evidence; no native process, index or model is used. */
@@ -409,7 +410,7 @@ export async function replayPageRun(options, { onProgress = () => {} } = {}) {
     !inside(input, output),
     "replay output must be outside the source acquisition",
   );
-  const { source, reportBytes, manifestBytes, queryBytes, manifest, queries } =
+  const { source, reportHash, manifestBytes, queryBytes, manifest, queries } =
     await loadSource(input);
   const documentPaths = new Map(
     manifest.documents.map((document) => [document.path, document.path]),
@@ -436,7 +437,7 @@ export async function replayPageRun(options, { onProgress = () => {} } = {}) {
     evidence_root: relative(output, input).replaceAll("\\", "/"),
     source_acquisition: {
       path: relative(output, input).replaceAll("\\", "/"),
-      report_sha256: sha256(reportBytes),
+      report_sha256: reportHash,
       schema_version: source.schema_version,
       kind: source.kind,
       status: source.status,
@@ -590,7 +591,7 @@ export async function replayPageRun(options, { onProgress = () => {} } = {}) {
       }
     assert.equal(
       await fileHash(await sourcePath(input, "report.json")),
-      sha256(reportBytes),
+      reportHash,
       "source report changed during replay",
     );
     assert.equal(
@@ -629,7 +630,7 @@ export async function replayPageRun(options, { onProgress = () => {} } = {}) {
     report.integrity = "verified";
     report.replay.raw_calls_verified = report.calls.length;
     report.replay.finished_at = new Date().toISOString();
-    await writeJson(join(output, "report.json"), report);
+    await writePageReport(join(output, "report.json"), report);
     return report;
   } catch (error) {
     await rm(pendingRuns, { recursive: true, force: true });
@@ -649,7 +650,7 @@ export async function replayPageRun(options, { onProgress = () => {} } = {}) {
     report.integrity = "failed";
     report.error = String(error);
     report.replay.finished_at = new Date().toISOString();
-    await writeJson(join(output, "report.json"), report);
+    await writePageReport(join(output, "report.json"), report);
     throw error;
   }
 }

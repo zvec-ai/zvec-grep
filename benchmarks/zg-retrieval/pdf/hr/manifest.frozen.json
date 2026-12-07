@@ -1,0 +1,5874 @@
+{
+  "schema_version": 1,
+  "dataset": {
+    "id": "vidore/vidore_v3_hr",
+    "revision": "0cdf0979f2c5a0fd3e335e6373b9da48a9fe3bc3",
+    "split": "test",
+    "language": "english"
+  },
+  "documents": [
+    {
+      "path": "a_demographic_perspective_on_the_future_of_european-KJ0125152ENN.pdf",
+      "pages": 20,
+      "sha256": "685ecfda8fa0c1ab537d8120a5dd1f04c703bde671de3c7104a992fd8edf26e0",
+      "bytes": 2040150,
+      "download_url": "https://huggingface.co/datasets/vidore/vidore_v3_hr/resolve/0cdf0979f2c5a0fd3e335e6373b9da48a9fe3bc3/pdfs/a_demographic_perspective_on_the_future_of_european-KJ0125152ENN.pdf",
+      "metadata": {
+        "file_name": "a_demographic_perspective_on_the_future_of_european-KJ0125152ENN.pdf",
+        "doc_id": "a_demographic_perspective_on_the_future_of_european-KJ0125152ENN",
+        "url": "https://op.europa.eu/en/publication-detail/-/publication/a73475cb-f4d1-11ef-b7db-01aa75ed71a1",
+        "doc_type": "report",
+        "doc_language": "english",
+        "doc_year": 2024,
+        "visual_types": [
+          "text",
+          "chart"
+        ],
+        "page_number": 20,
+        "license": "cc-by-4.0"
+      }
+    },
+    {
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "pages": 116,
+      "sha256": "139828daea6050681122a19927aa1edf63df92ccb1b6db8db23c07ba2c7a2aef",
+      "bytes": 2904679,
+      "download_url": "https://huggingface.co/datasets/vidore/vidore_v3_hr/resolve/0cdf0979f2c5a0fd3e335e6373b9da48a9fe3bc3/pdfs/access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "metadata": {
+        "file_name": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+        "doc_id": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN",
+        "url": "https://op.europa.eu/fr/publication-detail/-/publication/1865b26e-b12c-11ef-acb1-01aa75ed71a1/language-en",
+        "doc_type": "report",
+        "doc_language": "english",
+        "doc_year": 2024,
+        "visual_types": [
+          "text",
+          "chart",
+          "table"
+        ],
+        "page_number": 116,
+        "license": "cc-by-4.0"
+      }
+    },
+    {
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "pages": 202,
+      "sha256": "0342cfe69b002600232528032684562d3fdbcab4a603daeb5629c4e7d1d6fdb3",
+      "bytes": 7756617,
+      "download_url": "https://huggingface.co/datasets/vidore/vidore_v3_hr/resolve/0cdf0979f2c5a0fd3e335e6373b9da48a9fe3bc3/pdfs/annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "metadata": {
+        "file_name": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+        "doc_id": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN",
+        "url": "https://op.europa.eu/en/publication-detail/-/publication/18e1e399-e50c-11ef-bc1c-01aa75ed71a1/language-en",
+        "doc_type": "report",
+        "doc_language": "english",
+        "doc_year": 2024,
+        "visual_types": [
+          "image",
+          "text",
+          "chart",
+          "table"
+        ],
+        "page_number": 202,
+        "license": "cc-by-4.0"
+      }
+    },
+    {
+      "path": "employment_and_social_developments_in_europe-KE0125067ENN.pdf",
+      "pages": 25,
+      "sha256": "1b347c2b832740be3abf136eeedc6f7bbacbf162c33c0227fa611cbfb9e31615",
+      "bytes": 1809747,
+      "download_url": "https://huggingface.co/datasets/vidore/vidore_v3_hr/resolve/0cdf0979f2c5a0fd3e335e6373b9da48a9fe3bc3/pdfs/employment_and_social_developments_in_europe-KE0125067ENN.pdf",
+      "metadata": {
+        "file_name": "employment_and_social_developments_in_europe-KE0125067ENN.pdf",
+        "doc_id": "employment_and_social_developments_in_europe-KE0125067ENN",
+        "url": "https://op.europa.eu/en/publication-detail/-/publication/0d3a6893-15b9-11f0-b1a3-01aa75ed71a1/language-en",
+        "doc_type": "report",
+        "doc_language": "english",
+        "doc_year": 2024,
+        "visual_types": [
+          "text",
+          "chart",
+          "table"
+        ],
+        "page_number": 25,
+        "license": "cc-by-4.0"
+      }
+    },
+    {
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "pages": 111,
+      "sha256": "07151bec7bcdbedcf7b7efed07953cbd05e21f8a124d365d2edac195866c5b62",
+      "bytes": 9103960,
+      "download_url": "https://huggingface.co/datasets/vidore/vidore_v3_hr/resolve/0cdf0979f2c5a0fd3e335e6373b9da48a9fe3bc3/pdfs/employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "metadata": {
+        "file_name": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+        "doc_id": "employment_and_social_developments_in_europe_2024-KEBD24002ENN",
+        "url": "https://op.europa.eu/en/publication-detail/-/publication/17b34170-8138-11ef-a67d-01aa75ed71a1/language-en",
+        "doc_type": "report",
+        "doc_language": "english",
+        "doc_year": 2024,
+        "visual_types": [
+          "image",
+          "text",
+          "chart",
+          "table"
+        ],
+        "page_number": 111,
+        "license": "cc-by-4.0"
+      }
+    },
+    {
+      "path": "estimating_labour_market_transitions_and_skills_investment-KE0125066ENN.pdf",
+      "pages": 47,
+      "sha256": "0ea898b80b584e64a0d1c19ec5dc49873281e500a53f27c6d603584ed1cb9106",
+      "bytes": 3310414,
+      "download_url": "https://huggingface.co/datasets/vidore/vidore_v3_hr/resolve/0cdf0979f2c5a0fd3e335e6373b9da48a9fe3bc3/pdfs/estimating_labour_market_transitions_and_skills_investment-KE0125066ENN.pdf",
+      "metadata": {
+        "file_name": "estimating_labour_market_transitions_and_skills_investment-KE0125066ENN.pdf",
+        "doc_id": "estimating_labour_market_transitions_and_skills_investment-KE0125066ENN",
+        "url": "https://op.europa.eu/fr/publication-detail/-/publication/4826f429-0545-11f0-b1a3-01aa75ed71a1/language-en",
+        "doc_type": "report",
+        "doc_language": "english",
+        "doc_year": 2024,
+        "visual_types": [
+          "image",
+          "text",
+          "chart",
+          "table"
+        ],
+        "page_number": 47,
+        "license": "cc-by-4.0"
+      }
+    },
+    {
+      "path": "european_network_of_public_employment_services_annual-KE0124024ENN.pdf",
+      "pages": 31,
+      "sha256": "df8794d0bf1f00124e66a705f91915e824d4077ec0ac9edfb550608b1c08337f",
+      "bytes": 5987734,
+      "download_url": "https://huggingface.co/datasets/vidore/vidore_v3_hr/resolve/0cdf0979f2c5a0fd3e335e6373b9da48a9fe3bc3/pdfs/european_network_of_public_employment_services_annual-KE0124024ENN.pdf",
+      "metadata": {
+        "file_name": "european_network_of_public_employment_services_annual-KE0124024ENN.pdf",
+        "doc_id": "european_network_of_public_employment_services_annual-KE0124024ENN",
+        "url": "https://op.europa.eu/en/publication-detail/-/publication/4784df9c-ee71-11ef-b5e9-01aa75ed71a1/language-en",
+        "doc_type": "report",
+        "doc_language": "english",
+        "doc_year": 2024,
+        "visual_types": [
+          "image",
+          "text",
+          "chart",
+          "table"
+        ],
+        "page_number": 31,
+        "license": "cc-by-4.0"
+      }
+    },
+    {
+      "path": "future-oriented_occupations_in_the_eu-KE0125043ENN.pdf",
+      "pages": 51,
+      "sha256": "5bf0319a97dbeb45b6941547912ceb19198841bd0f75d57a8a569ff4fe770965",
+      "bytes": 4693321,
+      "download_url": "https://huggingface.co/datasets/vidore/vidore_v3_hr/resolve/0cdf0979f2c5a0fd3e335e6373b9da48a9fe3bc3/pdfs/future-oriented_occupations_in_the_eu-KE0125043ENN.pdf",
+      "metadata": {
+        "file_name": "future-oriented_occupations_in_the_eu-KE0125043ENN.pdf",
+        "doc_id": "future-oriented_occupations_in_the_eu-KE0125043ENN",
+        "url": "https://op.europa.eu/fr/publication-detail/-/publication/5ca1d094-08b0-11f0-b1a3-01aa75ed71a1/language-en",
+        "doc_type": "report",
+        "doc_language": "english",
+        "doc_year": 2024,
+        "visual_types": [
+          "text",
+          "chart",
+          "table"
+        ],
+        "page_number": 51,
+        "license": "cc-by-4.0"
+      }
+    },
+    {
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "pages": 174,
+      "sha256": "e88b437140a6407e03bfcbd1c01f3fbb4d1f3540c953e678c0d8ed59ca39692e",
+      "bytes": 5076206,
+      "download_url": "https://huggingface.co/datasets/vidore/vidore_v3_hr/resolve/0cdf0979f2c5a0fd3e335e6373b9da48a9fe3bc3/pdfs/joint_employment_report_2025-KE0125018ENN.pdf",
+      "metadata": {
+        "file_name": "joint_employment_report_2025-KE0125018ENN.pdf",
+        "doc_id": "joint_employment_report_2025-KE0125018ENN",
+        "url": "https://op.europa.eu/en/publication-detail/-/publication/b33bffec-e241-11ef-be2a-01aa75ed71a1/language-en",
+        "doc_type": "report",
+        "doc_language": "english",
+        "doc_year": 2024,
+        "visual_types": [
+          "image",
+          "text",
+          "chart"
+        ],
+        "page_number": 174,
+        "license": "cc-by-4.0"
+      }
+    },
+    {
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "pages": 140,
+      "sha256": "078435e3a5d09510ea9cc9f057b2bb231107b79628dbbc754ee68af4b37459a5",
+      "bytes": 4944517,
+      "download_url": "https://huggingface.co/datasets/vidore/vidore_v3_hr/resolve/0cdf0979f2c5a0fd3e335e6373b9da48a9fe3bc3/pdfs/labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "metadata": {
+        "file_name": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+        "doc_id": "labour_market_and_wage_developments_in_europe-KEBN24001ENN",
+        "url": "https://op.europa.eu/fr/publication-detail/-/publication/057f23e9-bdc5-11ef-91ed-01aa75ed71a1/language-en",
+        "doc_type": "report",
+        "doc_language": "english",
+        "doc_year": 2024,
+        "visual_types": [
+          "image",
+          "text",
+          "chart",
+          "table"
+        ],
+        "page_number": 140,
+        "license": "cc-by-4.0"
+      }
+    },
+    {
+      "path": "posting_of_workers-KE0224850ENN.pdf",
+      "pages": 53,
+      "sha256": "b9e64a44d1c13a38e13c2c7cb836537073353c787a83026cf822d49746e4e899",
+      "bytes": 2771898,
+      "download_url": "https://huggingface.co/datasets/vidore/vidore_v3_hr/resolve/0cdf0979f2c5a0fd3e335e6373b9da48a9fe3bc3/pdfs/posting_of_workers-KE0224850ENN.pdf",
+      "metadata": {
+        "file_name": "posting_of_workers-KE0224850ENN.pdf",
+        "doc_id": "posting_of_workers-KE0224850ENN",
+        "url": "https://op.europa.eu/fr/publication-detail/-/publication/384d8554-4e1c-11ef-acbc-01aa75ed71a1/language-en",
+        "doc_type": "report",
+        "doc_language": "english",
+        "doc_year": 2024,
+        "visual_types": [
+          "text",
+          "chart",
+          "table"
+        ],
+        "page_number": 53,
+        "license": "cc-by-4.0"
+      }
+    },
+    {
+      "path": "recruitment_working_conditions_career_development-KI0124000ENN.pdf",
+      "pages": 50,
+      "sha256": "412ea0cd6a31a0fa3cade6952249583a3c6549fffc936b0690670994c62ccff7",
+      "bytes": 1071072,
+      "download_url": "https://huggingface.co/datasets/vidore/vidore_v3_hr/resolve/0cdf0979f2c5a0fd3e335e6373b9da48a9fe3bc3/pdfs/recruitment_working_conditions_career_development-KI0124000ENN.pdf",
+      "metadata": {
+        "file_name": "recruitment_working_conditions_career_development-KI0124000ENN.pdf",
+        "doc_id": "recruitment_working_conditions_career_development-KI0124000ENN",
+        "url": "https://op.europa.eu/en/publication-detail/-/publication/59cac2b3-70b0-11ef-a8ba-01aa75ed71a1/language-en",
+        "doc_type": "report",
+        "doc_language": "english",
+        "doc_year": 2024,
+        "visual_types": [
+          "image",
+          "text",
+          "chart",
+          "table"
+        ],
+        "page_number": 50,
+        "license": "cc-by-4.0"
+      }
+    },
+    {
+      "path": "research_perspectives_on_the_future_of_work-KI0124087ENN.pdf",
+      "pages": 38,
+      "sha256": "1d2cfad34e3730be47abed627d0c97c706345a44324a5baee7ce350d9ed522d3",
+      "bytes": 762935,
+      "download_url": "https://huggingface.co/datasets/vidore/vidore_v3_hr/resolve/0cdf0979f2c5a0fd3e335e6373b9da48a9fe3bc3/pdfs/research_perspectives_on_the_future_of_work-KI0124087ENN.pdf",
+      "metadata": {
+        "file_name": "research_perspectives_on_the_future_of_work-KI0124087ENN.pdf",
+        "doc_id": "research_perspectives_on_the_future_of_work-KI0124087ENN",
+        "url": "https://op.europa.eu/en/publication-detail/-/publication/56fbf6a4-defd-11ef-be2a-01aa75ed71a1/language-en",
+        "doc_type": "report",
+        "doc_language": "english",
+        "doc_year": 2024,
+        "visual_types": [
+          "image",
+          "text"
+        ],
+        "page_number": 38,
+        "license": "cc-by-4.0"
+      }
+    },
+    {
+      "path": "undeclared_care_work_in_the_eu-TJ0125004ENN.pdf",
+      "pages": 52,
+      "sha256": "77cd118bcda7694be496ced12a80c9f456f7131ecae5a4d0dbb94f3fe8c67f46",
+      "bytes": 544164,
+      "download_url": "https://huggingface.co/datasets/vidore/vidore_v3_hr/resolve/0cdf0979f2c5a0fd3e335e6373b9da48a9fe3bc3/pdfs/undeclared_care_work_in_the_eu-TJ0125004ENN.pdf",
+      "metadata": {
+        "file_name": "undeclared_care_work_in_the_eu-TJ0125004ENN.pdf",
+        "doc_id": "undeclared_care_work_in_the_eu-TJ0125004ENN",
+        "url": "https://op.europa.eu/en/publication-detail/-/publication/4d072e4f-0ac0-11f0-b1a3-01aa75ed71a1/language-en",
+        "doc_type": "report",
+        "doc_language": "english",
+        "doc_year": 2024,
+        "visual_types": [
+          "text",
+          "chart"
+        ],
+        "page_number": 52,
+        "license": "cc-by-4.0"
+      }
+    }
+  ],
+  "pages": [
+    {
+      "id": "0",
+      "path": "estimating_labour_market_transitions_and_skills_investment-KE0125066ENN.pdf",
+      "page": 1
+    },
+    {
+      "id": "1",
+      "path": "estimating_labour_market_transitions_and_skills_investment-KE0125066ENN.pdf",
+      "page": 2
+    },
+    {
+      "id": "2",
+      "path": "estimating_labour_market_transitions_and_skills_investment-KE0125066ENN.pdf",
+      "page": 11
+    },
+    {
+      "id": "3",
+      "path": "estimating_labour_market_transitions_and_skills_investment-KE0125066ENN.pdf",
+      "page": 12
+    },
+    {
+      "id": "4",
+      "path": "estimating_labour_market_transitions_and_skills_investment-KE0125066ENN.pdf",
+      "page": 13
+    },
+    {
+      "id": "5",
+      "path": "estimating_labour_market_transitions_and_skills_investment-KE0125066ENN.pdf",
+      "page": 14
+    },
+    {
+      "id": "6",
+      "path": "estimating_labour_market_transitions_and_skills_investment-KE0125066ENN.pdf",
+      "page": 15
+    },
+    {
+      "id": "7",
+      "path": "estimating_labour_market_transitions_and_skills_investment-KE0125066ENN.pdf",
+      "page": 16
+    },
+    {
+      "id": "8",
+      "path": "estimating_labour_market_transitions_and_skills_investment-KE0125066ENN.pdf",
+      "page": 17
+    },
+    {
+      "id": "9",
+      "path": "estimating_labour_market_transitions_and_skills_investment-KE0125066ENN.pdf",
+      "page": 18
+    },
+    {
+      "id": "10",
+      "path": "estimating_labour_market_transitions_and_skills_investment-KE0125066ENN.pdf",
+      "page": 19
+    },
+    {
+      "id": "11",
+      "path": "estimating_labour_market_transitions_and_skills_investment-KE0125066ENN.pdf",
+      "page": 20
+    },
+    {
+      "id": "12",
+      "path": "estimating_labour_market_transitions_and_skills_investment-KE0125066ENN.pdf",
+      "page": 3
+    },
+    {
+      "id": "13",
+      "path": "estimating_labour_market_transitions_and_skills_investment-KE0125066ENN.pdf",
+      "page": 21
+    },
+    {
+      "id": "14",
+      "path": "estimating_labour_market_transitions_and_skills_investment-KE0125066ENN.pdf",
+      "page": 22
+    },
+    {
+      "id": "15",
+      "path": "estimating_labour_market_transitions_and_skills_investment-KE0125066ENN.pdf",
+      "page": 23
+    },
+    {
+      "id": "16",
+      "path": "estimating_labour_market_transitions_and_skills_investment-KE0125066ENN.pdf",
+      "page": 24
+    },
+    {
+      "id": "17",
+      "path": "estimating_labour_market_transitions_and_skills_investment-KE0125066ENN.pdf",
+      "page": 25
+    },
+    {
+      "id": "18",
+      "path": "estimating_labour_market_transitions_and_skills_investment-KE0125066ENN.pdf",
+      "page": 26
+    },
+    {
+      "id": "19",
+      "path": "estimating_labour_market_transitions_and_skills_investment-KE0125066ENN.pdf",
+      "page": 27
+    },
+    {
+      "id": "20",
+      "path": "estimating_labour_market_transitions_and_skills_investment-KE0125066ENN.pdf",
+      "page": 28
+    },
+    {
+      "id": "21",
+      "path": "estimating_labour_market_transitions_and_skills_investment-KE0125066ENN.pdf",
+      "page": 29
+    },
+    {
+      "id": "22",
+      "path": "estimating_labour_market_transitions_and_skills_investment-KE0125066ENN.pdf",
+      "page": 30
+    },
+    {
+      "id": "23",
+      "path": "estimating_labour_market_transitions_and_skills_investment-KE0125066ENN.pdf",
+      "page": 4
+    },
+    {
+      "id": "24",
+      "path": "estimating_labour_market_transitions_and_skills_investment-KE0125066ENN.pdf",
+      "page": 31
+    },
+    {
+      "id": "25",
+      "path": "estimating_labour_market_transitions_and_skills_investment-KE0125066ENN.pdf",
+      "page": 32
+    },
+    {
+      "id": "26",
+      "path": "estimating_labour_market_transitions_and_skills_investment-KE0125066ENN.pdf",
+      "page": 33
+    },
+    {
+      "id": "27",
+      "path": "estimating_labour_market_transitions_and_skills_investment-KE0125066ENN.pdf",
+      "page": 34
+    },
+    {
+      "id": "28",
+      "path": "estimating_labour_market_transitions_and_skills_investment-KE0125066ENN.pdf",
+      "page": 35
+    },
+    {
+      "id": "29",
+      "path": "estimating_labour_market_transitions_and_skills_investment-KE0125066ENN.pdf",
+      "page": 36
+    },
+    {
+      "id": "30",
+      "path": "estimating_labour_market_transitions_and_skills_investment-KE0125066ENN.pdf",
+      "page": 37
+    },
+    {
+      "id": "31",
+      "path": "estimating_labour_market_transitions_and_skills_investment-KE0125066ENN.pdf",
+      "page": 38
+    },
+    {
+      "id": "32",
+      "path": "estimating_labour_market_transitions_and_skills_investment-KE0125066ENN.pdf",
+      "page": 39
+    },
+    {
+      "id": "33",
+      "path": "estimating_labour_market_transitions_and_skills_investment-KE0125066ENN.pdf",
+      "page": 40
+    },
+    {
+      "id": "34",
+      "path": "estimating_labour_market_transitions_and_skills_investment-KE0125066ENN.pdf",
+      "page": 5
+    },
+    {
+      "id": "35",
+      "path": "estimating_labour_market_transitions_and_skills_investment-KE0125066ENN.pdf",
+      "page": 41
+    },
+    {
+      "id": "36",
+      "path": "estimating_labour_market_transitions_and_skills_investment-KE0125066ENN.pdf",
+      "page": 42
+    },
+    {
+      "id": "37",
+      "path": "estimating_labour_market_transitions_and_skills_investment-KE0125066ENN.pdf",
+      "page": 43
+    },
+    {
+      "id": "38",
+      "path": "estimating_labour_market_transitions_and_skills_investment-KE0125066ENN.pdf",
+      "page": 44
+    },
+    {
+      "id": "39",
+      "path": "estimating_labour_market_transitions_and_skills_investment-KE0125066ENN.pdf",
+      "page": 45
+    },
+    {
+      "id": "40",
+      "path": "estimating_labour_market_transitions_and_skills_investment-KE0125066ENN.pdf",
+      "page": 46
+    },
+    {
+      "id": "41",
+      "path": "estimating_labour_market_transitions_and_skills_investment-KE0125066ENN.pdf",
+      "page": 47
+    },
+    {
+      "id": "42",
+      "path": "estimating_labour_market_transitions_and_skills_investment-KE0125066ENN.pdf",
+      "page": 6
+    },
+    {
+      "id": "43",
+      "path": "estimating_labour_market_transitions_and_skills_investment-KE0125066ENN.pdf",
+      "page": 7
+    },
+    {
+      "id": "44",
+      "path": "estimating_labour_market_transitions_and_skills_investment-KE0125066ENN.pdf",
+      "page": 8
+    },
+    {
+      "id": "45",
+      "path": "estimating_labour_market_transitions_and_skills_investment-KE0125066ENN.pdf",
+      "page": 9
+    },
+    {
+      "id": "46",
+      "path": "estimating_labour_market_transitions_and_skills_investment-KE0125066ENN.pdf",
+      "page": 10
+    },
+    {
+      "id": "47",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 1
+    },
+    {
+      "id": "48",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 2
+    },
+    {
+      "id": "49",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 11
+    },
+    {
+      "id": "50",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 101
+    },
+    {
+      "id": "51",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 102
+    },
+    {
+      "id": "52",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 103
+    },
+    {
+      "id": "53",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 104
+    },
+    {
+      "id": "54",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 105
+    },
+    {
+      "id": "55",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 106
+    },
+    {
+      "id": "56",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 107
+    },
+    {
+      "id": "57",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 108
+    },
+    {
+      "id": "58",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 109
+    },
+    {
+      "id": "59",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 110
+    },
+    {
+      "id": "60",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 12
+    },
+    {
+      "id": "61",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 111
+    },
+    {
+      "id": "62",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 13
+    },
+    {
+      "id": "63",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 14
+    },
+    {
+      "id": "64",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 15
+    },
+    {
+      "id": "65",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 16
+    },
+    {
+      "id": "66",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 17
+    },
+    {
+      "id": "67",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 18
+    },
+    {
+      "id": "68",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 19
+    },
+    {
+      "id": "69",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 20
+    },
+    {
+      "id": "70",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 3
+    },
+    {
+      "id": "71",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 21
+    },
+    {
+      "id": "72",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 22
+    },
+    {
+      "id": "73",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 23
+    },
+    {
+      "id": "74",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 24
+    },
+    {
+      "id": "75",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 25
+    },
+    {
+      "id": "76",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 26
+    },
+    {
+      "id": "77",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 27
+    },
+    {
+      "id": "78",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 28
+    },
+    {
+      "id": "79",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 29
+    },
+    {
+      "id": "80",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 30
+    },
+    {
+      "id": "81",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 4
+    },
+    {
+      "id": "82",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 31
+    },
+    {
+      "id": "83",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 32
+    },
+    {
+      "id": "84",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 33
+    },
+    {
+      "id": "85",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 34
+    },
+    {
+      "id": "86",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 35
+    },
+    {
+      "id": "87",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 36
+    },
+    {
+      "id": "88",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 37
+    },
+    {
+      "id": "89",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 38
+    },
+    {
+      "id": "90",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 39
+    },
+    {
+      "id": "91",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 40
+    },
+    {
+      "id": "92",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 5
+    },
+    {
+      "id": "93",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 41
+    },
+    {
+      "id": "94",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 42
+    },
+    {
+      "id": "95",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 43
+    },
+    {
+      "id": "96",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 44
+    },
+    {
+      "id": "97",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 45
+    },
+    {
+      "id": "98",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 46
+    },
+    {
+      "id": "99",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 47
+    },
+    {
+      "id": "100",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 48
+    },
+    {
+      "id": "101",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 49
+    },
+    {
+      "id": "102",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 50
+    },
+    {
+      "id": "103",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 6
+    },
+    {
+      "id": "104",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 51
+    },
+    {
+      "id": "105",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 52
+    },
+    {
+      "id": "106",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 53
+    },
+    {
+      "id": "107",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 54
+    },
+    {
+      "id": "108",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 55
+    },
+    {
+      "id": "109",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 56
+    },
+    {
+      "id": "110",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 57
+    },
+    {
+      "id": "111",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 58
+    },
+    {
+      "id": "112",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 59
+    },
+    {
+      "id": "113",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 60
+    },
+    {
+      "id": "114",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 7
+    },
+    {
+      "id": "115",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 61
+    },
+    {
+      "id": "116",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 62
+    },
+    {
+      "id": "117",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 63
+    },
+    {
+      "id": "118",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 64
+    },
+    {
+      "id": "119",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 65
+    },
+    {
+      "id": "120",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 66
+    },
+    {
+      "id": "121",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 67
+    },
+    {
+      "id": "122",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 68
+    },
+    {
+      "id": "123",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 69
+    },
+    {
+      "id": "124",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 70
+    },
+    {
+      "id": "125",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 8
+    },
+    {
+      "id": "126",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 71
+    },
+    {
+      "id": "127",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 72
+    },
+    {
+      "id": "128",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 73
+    },
+    {
+      "id": "129",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 74
+    },
+    {
+      "id": "130",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 75
+    },
+    {
+      "id": "131",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 76
+    },
+    {
+      "id": "132",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 77
+    },
+    {
+      "id": "133",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 78
+    },
+    {
+      "id": "134",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 79
+    },
+    {
+      "id": "135",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 80
+    },
+    {
+      "id": "136",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 9
+    },
+    {
+      "id": "137",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 81
+    },
+    {
+      "id": "138",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 82
+    },
+    {
+      "id": "139",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 83
+    },
+    {
+      "id": "140",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 84
+    },
+    {
+      "id": "141",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 85
+    },
+    {
+      "id": "142",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 86
+    },
+    {
+      "id": "143",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 87
+    },
+    {
+      "id": "144",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 88
+    },
+    {
+      "id": "145",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 89
+    },
+    {
+      "id": "146",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 90
+    },
+    {
+      "id": "147",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 10
+    },
+    {
+      "id": "148",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 91
+    },
+    {
+      "id": "149",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 92
+    },
+    {
+      "id": "150",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 93
+    },
+    {
+      "id": "151",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 94
+    },
+    {
+      "id": "152",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 95
+    },
+    {
+      "id": "153",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 96
+    },
+    {
+      "id": "154",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 97
+    },
+    {
+      "id": "155",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 98
+    },
+    {
+      "id": "156",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 99
+    },
+    {
+      "id": "157",
+      "path": "employment_and_social_developments_in_europe_2024-KEBD24002ENN.pdf",
+      "page": 100
+    },
+    {
+      "id": "158",
+      "path": "undeclared_care_work_in_the_eu-TJ0125004ENN.pdf",
+      "page": 1
+    },
+    {
+      "id": "159",
+      "path": "undeclared_care_work_in_the_eu-TJ0125004ENN.pdf",
+      "page": 2
+    },
+    {
+      "id": "160",
+      "path": "undeclared_care_work_in_the_eu-TJ0125004ENN.pdf",
+      "page": 11
+    },
+    {
+      "id": "161",
+      "path": "undeclared_care_work_in_the_eu-TJ0125004ENN.pdf",
+      "page": 12
+    },
+    {
+      "id": "162",
+      "path": "undeclared_care_work_in_the_eu-TJ0125004ENN.pdf",
+      "page": 13
+    },
+    {
+      "id": "163",
+      "path": "undeclared_care_work_in_the_eu-TJ0125004ENN.pdf",
+      "page": 14
+    },
+    {
+      "id": "164",
+      "path": "undeclared_care_work_in_the_eu-TJ0125004ENN.pdf",
+      "page": 15
+    },
+    {
+      "id": "165",
+      "path": "undeclared_care_work_in_the_eu-TJ0125004ENN.pdf",
+      "page": 16
+    },
+    {
+      "id": "166",
+      "path": "undeclared_care_work_in_the_eu-TJ0125004ENN.pdf",
+      "page": 17
+    },
+    {
+      "id": "167",
+      "path": "undeclared_care_work_in_the_eu-TJ0125004ENN.pdf",
+      "page": 18
+    },
+    {
+      "id": "168",
+      "path": "undeclared_care_work_in_the_eu-TJ0125004ENN.pdf",
+      "page": 19
+    },
+    {
+      "id": "169",
+      "path": "undeclared_care_work_in_the_eu-TJ0125004ENN.pdf",
+      "page": 20
+    },
+    {
+      "id": "170",
+      "path": "undeclared_care_work_in_the_eu-TJ0125004ENN.pdf",
+      "page": 3
+    },
+    {
+      "id": "171",
+      "path": "undeclared_care_work_in_the_eu-TJ0125004ENN.pdf",
+      "page": 21
+    },
+    {
+      "id": "172",
+      "path": "undeclared_care_work_in_the_eu-TJ0125004ENN.pdf",
+      "page": 22
+    },
+    {
+      "id": "173",
+      "path": "undeclared_care_work_in_the_eu-TJ0125004ENN.pdf",
+      "page": 23
+    },
+    {
+      "id": "174",
+      "path": "undeclared_care_work_in_the_eu-TJ0125004ENN.pdf",
+      "page": 24
+    },
+    {
+      "id": "175",
+      "path": "undeclared_care_work_in_the_eu-TJ0125004ENN.pdf",
+      "page": 25
+    },
+    {
+      "id": "176",
+      "path": "undeclared_care_work_in_the_eu-TJ0125004ENN.pdf",
+      "page": 26
+    },
+    {
+      "id": "177",
+      "path": "undeclared_care_work_in_the_eu-TJ0125004ENN.pdf",
+      "page": 27
+    },
+    {
+      "id": "178",
+      "path": "undeclared_care_work_in_the_eu-TJ0125004ENN.pdf",
+      "page": 28
+    },
+    {
+      "id": "179",
+      "path": "undeclared_care_work_in_the_eu-TJ0125004ENN.pdf",
+      "page": 29
+    },
+    {
+      "id": "180",
+      "path": "undeclared_care_work_in_the_eu-TJ0125004ENN.pdf",
+      "page": 30
+    },
+    {
+      "id": "181",
+      "path": "undeclared_care_work_in_the_eu-TJ0125004ENN.pdf",
+      "page": 4
+    },
+    {
+      "id": "182",
+      "path": "undeclared_care_work_in_the_eu-TJ0125004ENN.pdf",
+      "page": 31
+    },
+    {
+      "id": "183",
+      "path": "undeclared_care_work_in_the_eu-TJ0125004ENN.pdf",
+      "page": 32
+    },
+    {
+      "id": "184",
+      "path": "undeclared_care_work_in_the_eu-TJ0125004ENN.pdf",
+      "page": 33
+    },
+    {
+      "id": "185",
+      "path": "undeclared_care_work_in_the_eu-TJ0125004ENN.pdf",
+      "page": 34
+    },
+    {
+      "id": "186",
+      "path": "undeclared_care_work_in_the_eu-TJ0125004ENN.pdf",
+      "page": 35
+    },
+    {
+      "id": "187",
+      "path": "undeclared_care_work_in_the_eu-TJ0125004ENN.pdf",
+      "page": 36
+    },
+    {
+      "id": "188",
+      "path": "undeclared_care_work_in_the_eu-TJ0125004ENN.pdf",
+      "page": 37
+    },
+    {
+      "id": "189",
+      "path": "undeclared_care_work_in_the_eu-TJ0125004ENN.pdf",
+      "page": 38
+    },
+    {
+      "id": "190",
+      "path": "undeclared_care_work_in_the_eu-TJ0125004ENN.pdf",
+      "page": 39
+    },
+    {
+      "id": "191",
+      "path": "undeclared_care_work_in_the_eu-TJ0125004ENN.pdf",
+      "page": 40
+    },
+    {
+      "id": "192",
+      "path": "undeclared_care_work_in_the_eu-TJ0125004ENN.pdf",
+      "page": 5
+    },
+    {
+      "id": "193",
+      "path": "undeclared_care_work_in_the_eu-TJ0125004ENN.pdf",
+      "page": 41
+    },
+    {
+      "id": "194",
+      "path": "undeclared_care_work_in_the_eu-TJ0125004ENN.pdf",
+      "page": 42
+    },
+    {
+      "id": "195",
+      "path": "undeclared_care_work_in_the_eu-TJ0125004ENN.pdf",
+      "page": 43
+    },
+    {
+      "id": "196",
+      "path": "undeclared_care_work_in_the_eu-TJ0125004ENN.pdf",
+      "page": 44
+    },
+    {
+      "id": "197",
+      "path": "undeclared_care_work_in_the_eu-TJ0125004ENN.pdf",
+      "page": 45
+    },
+    {
+      "id": "198",
+      "path": "undeclared_care_work_in_the_eu-TJ0125004ENN.pdf",
+      "page": 46
+    },
+    {
+      "id": "199",
+      "path": "undeclared_care_work_in_the_eu-TJ0125004ENN.pdf",
+      "page": 47
+    },
+    {
+      "id": "200",
+      "path": "undeclared_care_work_in_the_eu-TJ0125004ENN.pdf",
+      "page": 48
+    },
+    {
+      "id": "201",
+      "path": "undeclared_care_work_in_the_eu-TJ0125004ENN.pdf",
+      "page": 49
+    },
+    {
+      "id": "202",
+      "path": "undeclared_care_work_in_the_eu-TJ0125004ENN.pdf",
+      "page": 50
+    },
+    {
+      "id": "203",
+      "path": "undeclared_care_work_in_the_eu-TJ0125004ENN.pdf",
+      "page": 6
+    },
+    {
+      "id": "204",
+      "path": "undeclared_care_work_in_the_eu-TJ0125004ENN.pdf",
+      "page": 51
+    },
+    {
+      "id": "205",
+      "path": "undeclared_care_work_in_the_eu-TJ0125004ENN.pdf",
+      "page": 52
+    },
+    {
+      "id": "206",
+      "path": "undeclared_care_work_in_the_eu-TJ0125004ENN.pdf",
+      "page": 7
+    },
+    {
+      "id": "207",
+      "path": "undeclared_care_work_in_the_eu-TJ0125004ENN.pdf",
+      "page": 8
+    },
+    {
+      "id": "208",
+      "path": "undeclared_care_work_in_the_eu-TJ0125004ENN.pdf",
+      "page": 9
+    },
+    {
+      "id": "209",
+      "path": "undeclared_care_work_in_the_eu-TJ0125004ENN.pdf",
+      "page": 10
+    },
+    {
+      "id": "210",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 1
+    },
+    {
+      "id": "211",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 2
+    },
+    {
+      "id": "212",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 11
+    },
+    {
+      "id": "213",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 101
+    },
+    {
+      "id": "214",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 102
+    },
+    {
+      "id": "215",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 103
+    },
+    {
+      "id": "216",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 104
+    },
+    {
+      "id": "217",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 105
+    },
+    {
+      "id": "218",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 106
+    },
+    {
+      "id": "219",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 107
+    },
+    {
+      "id": "220",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 108
+    },
+    {
+      "id": "221",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 109
+    },
+    {
+      "id": "222",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 110
+    },
+    {
+      "id": "223",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 12
+    },
+    {
+      "id": "224",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 111
+    },
+    {
+      "id": "225",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 112
+    },
+    {
+      "id": "226",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 113
+    },
+    {
+      "id": "227",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 114
+    },
+    {
+      "id": "228",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 115
+    },
+    {
+      "id": "229",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 116
+    },
+    {
+      "id": "230",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 13
+    },
+    {
+      "id": "231",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 14
+    },
+    {
+      "id": "232",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 15
+    },
+    {
+      "id": "233",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 16
+    },
+    {
+      "id": "234",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 17
+    },
+    {
+      "id": "235",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 18
+    },
+    {
+      "id": "236",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 19
+    },
+    {
+      "id": "237",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 20
+    },
+    {
+      "id": "238",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 3
+    },
+    {
+      "id": "239",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 21
+    },
+    {
+      "id": "240",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 22
+    },
+    {
+      "id": "241",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 23
+    },
+    {
+      "id": "242",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 24
+    },
+    {
+      "id": "243",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 25
+    },
+    {
+      "id": "244",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 26
+    },
+    {
+      "id": "245",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 27
+    },
+    {
+      "id": "246",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 28
+    },
+    {
+      "id": "247",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 29
+    },
+    {
+      "id": "248",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 30
+    },
+    {
+      "id": "249",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 4
+    },
+    {
+      "id": "250",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 31
+    },
+    {
+      "id": "251",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 32
+    },
+    {
+      "id": "252",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 33
+    },
+    {
+      "id": "253",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 34
+    },
+    {
+      "id": "254",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 35
+    },
+    {
+      "id": "255",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 36
+    },
+    {
+      "id": "256",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 37
+    },
+    {
+      "id": "257",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 38
+    },
+    {
+      "id": "258",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 39
+    },
+    {
+      "id": "259",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 40
+    },
+    {
+      "id": "260",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 5
+    },
+    {
+      "id": "261",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 41
+    },
+    {
+      "id": "262",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 42
+    },
+    {
+      "id": "263",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 43
+    },
+    {
+      "id": "264",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 44
+    },
+    {
+      "id": "265",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 45
+    },
+    {
+      "id": "266",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 46
+    },
+    {
+      "id": "267",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 47
+    },
+    {
+      "id": "268",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 48
+    },
+    {
+      "id": "269",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 49
+    },
+    {
+      "id": "270",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 50
+    },
+    {
+      "id": "271",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 6
+    },
+    {
+      "id": "272",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 51
+    },
+    {
+      "id": "273",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 52
+    },
+    {
+      "id": "274",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 53
+    },
+    {
+      "id": "275",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 54
+    },
+    {
+      "id": "276",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 55
+    },
+    {
+      "id": "277",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 56
+    },
+    {
+      "id": "278",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 57
+    },
+    {
+      "id": "279",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 58
+    },
+    {
+      "id": "280",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 59
+    },
+    {
+      "id": "281",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 60
+    },
+    {
+      "id": "282",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 7
+    },
+    {
+      "id": "283",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 61
+    },
+    {
+      "id": "284",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 62
+    },
+    {
+      "id": "285",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 63
+    },
+    {
+      "id": "286",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 64
+    },
+    {
+      "id": "287",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 65
+    },
+    {
+      "id": "288",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 66
+    },
+    {
+      "id": "289",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 67
+    },
+    {
+      "id": "290",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 68
+    },
+    {
+      "id": "291",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 69
+    },
+    {
+      "id": "292",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 70
+    },
+    {
+      "id": "293",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 8
+    },
+    {
+      "id": "294",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 71
+    },
+    {
+      "id": "295",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 72
+    },
+    {
+      "id": "296",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 73
+    },
+    {
+      "id": "297",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 74
+    },
+    {
+      "id": "298",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 75
+    },
+    {
+      "id": "299",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 76
+    },
+    {
+      "id": "300",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 77
+    },
+    {
+      "id": "301",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 78
+    },
+    {
+      "id": "302",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 79
+    },
+    {
+      "id": "303",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 80
+    },
+    {
+      "id": "304",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 9
+    },
+    {
+      "id": "305",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 81
+    },
+    {
+      "id": "306",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 82
+    },
+    {
+      "id": "307",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 83
+    },
+    {
+      "id": "308",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 84
+    },
+    {
+      "id": "309",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 85
+    },
+    {
+      "id": "310",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 86
+    },
+    {
+      "id": "311",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 87
+    },
+    {
+      "id": "312",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 88
+    },
+    {
+      "id": "313",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 89
+    },
+    {
+      "id": "314",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 90
+    },
+    {
+      "id": "315",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 10
+    },
+    {
+      "id": "316",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 91
+    },
+    {
+      "id": "317",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 92
+    },
+    {
+      "id": "318",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 93
+    },
+    {
+      "id": "319",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 94
+    },
+    {
+      "id": "320",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 95
+    },
+    {
+      "id": "321",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 96
+    },
+    {
+      "id": "322",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 97
+    },
+    {
+      "id": "323",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 98
+    },
+    {
+      "id": "324",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 99
+    },
+    {
+      "id": "325",
+      "path": "access_for_domestic_workers_to_labour_and_social_protection-KE0124002ENN.pdf",
+      "page": 100
+    },
+    {
+      "id": "326",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 1
+    },
+    {
+      "id": "327",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 2
+    },
+    {
+      "id": "328",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 11
+    },
+    {
+      "id": "329",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 101
+    },
+    {
+      "id": "330",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 102
+    },
+    {
+      "id": "331",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 103
+    },
+    {
+      "id": "332",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 104
+    },
+    {
+      "id": "333",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 105
+    },
+    {
+      "id": "334",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 106
+    },
+    {
+      "id": "335",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 107
+    },
+    {
+      "id": "336",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 108
+    },
+    {
+      "id": "337",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 109
+    },
+    {
+      "id": "338",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 110
+    },
+    {
+      "id": "339",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 12
+    },
+    {
+      "id": "340",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 111
+    },
+    {
+      "id": "341",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 112
+    },
+    {
+      "id": "342",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 113
+    },
+    {
+      "id": "343",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 114
+    },
+    {
+      "id": "344",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 115
+    },
+    {
+      "id": "345",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 116
+    },
+    {
+      "id": "346",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 117
+    },
+    {
+      "id": "347",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 118
+    },
+    {
+      "id": "348",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 119
+    },
+    {
+      "id": "349",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 120
+    },
+    {
+      "id": "350",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 13
+    },
+    {
+      "id": "351",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 121
+    },
+    {
+      "id": "352",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 122
+    },
+    {
+      "id": "353",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 123
+    },
+    {
+      "id": "354",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 124
+    },
+    {
+      "id": "355",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 125
+    },
+    {
+      "id": "356",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 126
+    },
+    {
+      "id": "357",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 127
+    },
+    {
+      "id": "358",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 128
+    },
+    {
+      "id": "359",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 129
+    },
+    {
+      "id": "360",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 130
+    },
+    {
+      "id": "361",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 14
+    },
+    {
+      "id": "362",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 131
+    },
+    {
+      "id": "363",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 132
+    },
+    {
+      "id": "364",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 133
+    },
+    {
+      "id": "365",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 134
+    },
+    {
+      "id": "366",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 135
+    },
+    {
+      "id": "367",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 136
+    },
+    {
+      "id": "368",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 137
+    },
+    {
+      "id": "369",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 138
+    },
+    {
+      "id": "370",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 139
+    },
+    {
+      "id": "371",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 140
+    },
+    {
+      "id": "372",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 15
+    },
+    {
+      "id": "373",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 141
+    },
+    {
+      "id": "374",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 142
+    },
+    {
+      "id": "375",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 143
+    },
+    {
+      "id": "376",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 144
+    },
+    {
+      "id": "377",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 145
+    },
+    {
+      "id": "378",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 146
+    },
+    {
+      "id": "379",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 147
+    },
+    {
+      "id": "380",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 148
+    },
+    {
+      "id": "381",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 149
+    },
+    {
+      "id": "382",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 150
+    },
+    {
+      "id": "383",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 16
+    },
+    {
+      "id": "384",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 151
+    },
+    {
+      "id": "385",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 152
+    },
+    {
+      "id": "386",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 153
+    },
+    {
+      "id": "387",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 154
+    },
+    {
+      "id": "388",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 155
+    },
+    {
+      "id": "389",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 156
+    },
+    {
+      "id": "390",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 157
+    },
+    {
+      "id": "391",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 158
+    },
+    {
+      "id": "392",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 159
+    },
+    {
+      "id": "393",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 160
+    },
+    {
+      "id": "394",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 17
+    },
+    {
+      "id": "395",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 161
+    },
+    {
+      "id": "396",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 162
+    },
+    {
+      "id": "397",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 163
+    },
+    {
+      "id": "398",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 164
+    },
+    {
+      "id": "399",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 165
+    },
+    {
+      "id": "400",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 166
+    },
+    {
+      "id": "401",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 167
+    },
+    {
+      "id": "402",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 168
+    },
+    {
+      "id": "403",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 169
+    },
+    {
+      "id": "404",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 170
+    },
+    {
+      "id": "405",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 18
+    },
+    {
+      "id": "406",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 171
+    },
+    {
+      "id": "407",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 172
+    },
+    {
+      "id": "408",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 173
+    },
+    {
+      "id": "409",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 174
+    },
+    {
+      "id": "410",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 175
+    },
+    {
+      "id": "411",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 176
+    },
+    {
+      "id": "412",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 177
+    },
+    {
+      "id": "413",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 178
+    },
+    {
+      "id": "414",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 179
+    },
+    {
+      "id": "415",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 180
+    },
+    {
+      "id": "416",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 19
+    },
+    {
+      "id": "417",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 181
+    },
+    {
+      "id": "418",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 182
+    },
+    {
+      "id": "419",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 183
+    },
+    {
+      "id": "420",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 184
+    },
+    {
+      "id": "421",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 185
+    },
+    {
+      "id": "422",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 186
+    },
+    {
+      "id": "423",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 187
+    },
+    {
+      "id": "424",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 188
+    },
+    {
+      "id": "425",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 189
+    },
+    {
+      "id": "426",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 190
+    },
+    {
+      "id": "427",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 20
+    },
+    {
+      "id": "428",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 191
+    },
+    {
+      "id": "429",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 192
+    },
+    {
+      "id": "430",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 193
+    },
+    {
+      "id": "431",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 194
+    },
+    {
+      "id": "432",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 195
+    },
+    {
+      "id": "433",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 196
+    },
+    {
+      "id": "434",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 197
+    },
+    {
+      "id": "435",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 198
+    },
+    {
+      "id": "436",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 199
+    },
+    {
+      "id": "437",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 200
+    },
+    {
+      "id": "438",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 3
+    },
+    {
+      "id": "439",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 21
+    },
+    {
+      "id": "440",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 201
+    },
+    {
+      "id": "441",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 202
+    },
+    {
+      "id": "442",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 22
+    },
+    {
+      "id": "443",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 23
+    },
+    {
+      "id": "444",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 24
+    },
+    {
+      "id": "445",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 25
+    },
+    {
+      "id": "446",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 26
+    },
+    {
+      "id": "447",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 27
+    },
+    {
+      "id": "448",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 28
+    },
+    {
+      "id": "449",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 29
+    },
+    {
+      "id": "450",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 30
+    },
+    {
+      "id": "451",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 4
+    },
+    {
+      "id": "452",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 31
+    },
+    {
+      "id": "453",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 32
+    },
+    {
+      "id": "454",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 33
+    },
+    {
+      "id": "455",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 34
+    },
+    {
+      "id": "456",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 35
+    },
+    {
+      "id": "457",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 36
+    },
+    {
+      "id": "458",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 37
+    },
+    {
+      "id": "459",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 38
+    },
+    {
+      "id": "460",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 39
+    },
+    {
+      "id": "461",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 40
+    },
+    {
+      "id": "462",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 5
+    },
+    {
+      "id": "463",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 41
+    },
+    {
+      "id": "464",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 42
+    },
+    {
+      "id": "465",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 43
+    },
+    {
+      "id": "466",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 44
+    },
+    {
+      "id": "467",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 45
+    },
+    {
+      "id": "468",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 46
+    },
+    {
+      "id": "469",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 47
+    },
+    {
+      "id": "470",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 48
+    },
+    {
+      "id": "471",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 49
+    },
+    {
+      "id": "472",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 50
+    },
+    {
+      "id": "473",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 6
+    },
+    {
+      "id": "474",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 51
+    },
+    {
+      "id": "475",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 52
+    },
+    {
+      "id": "476",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 53
+    },
+    {
+      "id": "477",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 54
+    },
+    {
+      "id": "478",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 55
+    },
+    {
+      "id": "479",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 56
+    },
+    {
+      "id": "480",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 57
+    },
+    {
+      "id": "481",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 58
+    },
+    {
+      "id": "482",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 59
+    },
+    {
+      "id": "483",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 60
+    },
+    {
+      "id": "484",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 7
+    },
+    {
+      "id": "485",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 61
+    },
+    {
+      "id": "486",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 62
+    },
+    {
+      "id": "487",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 63
+    },
+    {
+      "id": "488",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 64
+    },
+    {
+      "id": "489",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 65
+    },
+    {
+      "id": "490",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 66
+    },
+    {
+      "id": "491",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 67
+    },
+    {
+      "id": "492",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 68
+    },
+    {
+      "id": "493",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 69
+    },
+    {
+      "id": "494",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 70
+    },
+    {
+      "id": "495",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 8
+    },
+    {
+      "id": "496",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 71
+    },
+    {
+      "id": "497",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 72
+    },
+    {
+      "id": "498",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 73
+    },
+    {
+      "id": "499",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 74
+    },
+    {
+      "id": "500",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 75
+    },
+    {
+      "id": "501",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 76
+    },
+    {
+      "id": "502",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 77
+    },
+    {
+      "id": "503",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 78
+    },
+    {
+      "id": "504",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 79
+    },
+    {
+      "id": "505",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 80
+    },
+    {
+      "id": "506",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 9
+    },
+    {
+      "id": "507",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 81
+    },
+    {
+      "id": "508",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 82
+    },
+    {
+      "id": "509",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 83
+    },
+    {
+      "id": "510",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 84
+    },
+    {
+      "id": "511",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 85
+    },
+    {
+      "id": "512",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 86
+    },
+    {
+      "id": "513",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 87
+    },
+    {
+      "id": "514",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 88
+    },
+    {
+      "id": "515",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 89
+    },
+    {
+      "id": "516",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 90
+    },
+    {
+      "id": "517",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 10
+    },
+    {
+      "id": "518",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 91
+    },
+    {
+      "id": "519",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 92
+    },
+    {
+      "id": "520",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 93
+    },
+    {
+      "id": "521",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 94
+    },
+    {
+      "id": "522",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 95
+    },
+    {
+      "id": "523",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 96
+    },
+    {
+      "id": "524",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 97
+    },
+    {
+      "id": "525",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 98
+    },
+    {
+      "id": "526",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 99
+    },
+    {
+      "id": "527",
+      "path": "annual_report_on_intra-eu_labour_mobility-KE0125029ENN.pdf",
+      "page": 100
+    },
+    {
+      "id": "528",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 1
+    },
+    {
+      "id": "529",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 2
+    },
+    {
+      "id": "530",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 11
+    },
+    {
+      "id": "531",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 101
+    },
+    {
+      "id": "532",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 102
+    },
+    {
+      "id": "533",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 103
+    },
+    {
+      "id": "534",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 104
+    },
+    {
+      "id": "535",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 105
+    },
+    {
+      "id": "536",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 106
+    },
+    {
+      "id": "537",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 107
+    },
+    {
+      "id": "538",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 108
+    },
+    {
+      "id": "539",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 109
+    },
+    {
+      "id": "540",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 110
+    },
+    {
+      "id": "541",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 12
+    },
+    {
+      "id": "542",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 111
+    },
+    {
+      "id": "543",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 112
+    },
+    {
+      "id": "544",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 113
+    },
+    {
+      "id": "545",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 114
+    },
+    {
+      "id": "546",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 115
+    },
+    {
+      "id": "547",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 116
+    },
+    {
+      "id": "548",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 117
+    },
+    {
+      "id": "549",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 118
+    },
+    {
+      "id": "550",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 119
+    },
+    {
+      "id": "551",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 120
+    },
+    {
+      "id": "552",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 13
+    },
+    {
+      "id": "553",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 121
+    },
+    {
+      "id": "554",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 122
+    },
+    {
+      "id": "555",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 123
+    },
+    {
+      "id": "556",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 124
+    },
+    {
+      "id": "557",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 125
+    },
+    {
+      "id": "558",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 126
+    },
+    {
+      "id": "559",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 127
+    },
+    {
+      "id": "560",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 128
+    },
+    {
+      "id": "561",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 129
+    },
+    {
+      "id": "562",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 130
+    },
+    {
+      "id": "563",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 14
+    },
+    {
+      "id": "564",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 131
+    },
+    {
+      "id": "565",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 132
+    },
+    {
+      "id": "566",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 133
+    },
+    {
+      "id": "567",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 134
+    },
+    {
+      "id": "568",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 135
+    },
+    {
+      "id": "569",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 136
+    },
+    {
+      "id": "570",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 137
+    },
+    {
+      "id": "571",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 138
+    },
+    {
+      "id": "572",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 139
+    },
+    {
+      "id": "573",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 140
+    },
+    {
+      "id": "574",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 15
+    },
+    {
+      "id": "575",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 141
+    },
+    {
+      "id": "576",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 142
+    },
+    {
+      "id": "577",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 143
+    },
+    {
+      "id": "578",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 144
+    },
+    {
+      "id": "579",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 145
+    },
+    {
+      "id": "580",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 146
+    },
+    {
+      "id": "581",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 147
+    },
+    {
+      "id": "582",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 148
+    },
+    {
+      "id": "583",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 149
+    },
+    {
+      "id": "584",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 150
+    },
+    {
+      "id": "585",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 16
+    },
+    {
+      "id": "586",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 151
+    },
+    {
+      "id": "587",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 152
+    },
+    {
+      "id": "588",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 153
+    },
+    {
+      "id": "589",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 154
+    },
+    {
+      "id": "590",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 155
+    },
+    {
+      "id": "591",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 156
+    },
+    {
+      "id": "592",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 157
+    },
+    {
+      "id": "593",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 158
+    },
+    {
+      "id": "594",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 159
+    },
+    {
+      "id": "595",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 160
+    },
+    {
+      "id": "596",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 17
+    },
+    {
+      "id": "597",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 161
+    },
+    {
+      "id": "598",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 162
+    },
+    {
+      "id": "599",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 163
+    },
+    {
+      "id": "600",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 164
+    },
+    {
+      "id": "601",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 165
+    },
+    {
+      "id": "602",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 166
+    },
+    {
+      "id": "603",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 167
+    },
+    {
+      "id": "604",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 168
+    },
+    {
+      "id": "605",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 169
+    },
+    {
+      "id": "606",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 170
+    },
+    {
+      "id": "607",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 18
+    },
+    {
+      "id": "608",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 171
+    },
+    {
+      "id": "609",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 172
+    },
+    {
+      "id": "610",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 173
+    },
+    {
+      "id": "611",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 174
+    },
+    {
+      "id": "612",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 19
+    },
+    {
+      "id": "613",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 20
+    },
+    {
+      "id": "614",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 3
+    },
+    {
+      "id": "615",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 21
+    },
+    {
+      "id": "616",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 22
+    },
+    {
+      "id": "617",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 23
+    },
+    {
+      "id": "618",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 24
+    },
+    {
+      "id": "619",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 25
+    },
+    {
+      "id": "620",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 26
+    },
+    {
+      "id": "621",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 27
+    },
+    {
+      "id": "622",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 28
+    },
+    {
+      "id": "623",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 29
+    },
+    {
+      "id": "624",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 30
+    },
+    {
+      "id": "625",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 4
+    },
+    {
+      "id": "626",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 31
+    },
+    {
+      "id": "627",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 32
+    },
+    {
+      "id": "628",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 33
+    },
+    {
+      "id": "629",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 34
+    },
+    {
+      "id": "630",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 35
+    },
+    {
+      "id": "631",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 36
+    },
+    {
+      "id": "632",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 37
+    },
+    {
+      "id": "633",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 38
+    },
+    {
+      "id": "634",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 39
+    },
+    {
+      "id": "635",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 40
+    },
+    {
+      "id": "636",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 5
+    },
+    {
+      "id": "637",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 41
+    },
+    {
+      "id": "638",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 42
+    },
+    {
+      "id": "639",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 43
+    },
+    {
+      "id": "640",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 44
+    },
+    {
+      "id": "641",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 45
+    },
+    {
+      "id": "642",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 46
+    },
+    {
+      "id": "643",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 47
+    },
+    {
+      "id": "644",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 48
+    },
+    {
+      "id": "645",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 49
+    },
+    {
+      "id": "646",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 50
+    },
+    {
+      "id": "647",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 6
+    },
+    {
+      "id": "648",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 51
+    },
+    {
+      "id": "649",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 52
+    },
+    {
+      "id": "650",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 53
+    },
+    {
+      "id": "651",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 54
+    },
+    {
+      "id": "652",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 55
+    },
+    {
+      "id": "653",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 56
+    },
+    {
+      "id": "654",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 57
+    },
+    {
+      "id": "655",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 58
+    },
+    {
+      "id": "656",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 59
+    },
+    {
+      "id": "657",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 60
+    },
+    {
+      "id": "658",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 7
+    },
+    {
+      "id": "659",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 61
+    },
+    {
+      "id": "660",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 62
+    },
+    {
+      "id": "661",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 63
+    },
+    {
+      "id": "662",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 64
+    },
+    {
+      "id": "663",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 65
+    },
+    {
+      "id": "664",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 66
+    },
+    {
+      "id": "665",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 67
+    },
+    {
+      "id": "666",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 68
+    },
+    {
+      "id": "667",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 69
+    },
+    {
+      "id": "668",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 70
+    },
+    {
+      "id": "669",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 8
+    },
+    {
+      "id": "670",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 71
+    },
+    {
+      "id": "671",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 72
+    },
+    {
+      "id": "672",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 73
+    },
+    {
+      "id": "673",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 74
+    },
+    {
+      "id": "674",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 75
+    },
+    {
+      "id": "675",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 76
+    },
+    {
+      "id": "676",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 77
+    },
+    {
+      "id": "677",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 78
+    },
+    {
+      "id": "678",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 79
+    },
+    {
+      "id": "679",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 80
+    },
+    {
+      "id": "680",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 9
+    },
+    {
+      "id": "681",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 81
+    },
+    {
+      "id": "682",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 82
+    },
+    {
+      "id": "683",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 83
+    },
+    {
+      "id": "684",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 84
+    },
+    {
+      "id": "685",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 85
+    },
+    {
+      "id": "686",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 86
+    },
+    {
+      "id": "687",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 87
+    },
+    {
+      "id": "688",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 88
+    },
+    {
+      "id": "689",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 89
+    },
+    {
+      "id": "690",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 90
+    },
+    {
+      "id": "691",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 10
+    },
+    {
+      "id": "692",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 91
+    },
+    {
+      "id": "693",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 92
+    },
+    {
+      "id": "694",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 93
+    },
+    {
+      "id": "695",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 94
+    },
+    {
+      "id": "696",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 95
+    },
+    {
+      "id": "697",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 96
+    },
+    {
+      "id": "698",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 97
+    },
+    {
+      "id": "699",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 98
+    },
+    {
+      "id": "700",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 99
+    },
+    {
+      "id": "701",
+      "path": "joint_employment_report_2025-KE0125018ENN.pdf",
+      "page": 100
+    },
+    {
+      "id": "702",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 1
+    },
+    {
+      "id": "703",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 2
+    },
+    {
+      "id": "704",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 11
+    },
+    {
+      "id": "705",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 101
+    },
+    {
+      "id": "706",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 102
+    },
+    {
+      "id": "707",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 103
+    },
+    {
+      "id": "708",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 104
+    },
+    {
+      "id": "709",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 105
+    },
+    {
+      "id": "710",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 106
+    },
+    {
+      "id": "711",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 107
+    },
+    {
+      "id": "712",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 108
+    },
+    {
+      "id": "713",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 109
+    },
+    {
+      "id": "714",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 110
+    },
+    {
+      "id": "715",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 12
+    },
+    {
+      "id": "716",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 111
+    },
+    {
+      "id": "717",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 112
+    },
+    {
+      "id": "718",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 113
+    },
+    {
+      "id": "719",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 114
+    },
+    {
+      "id": "720",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 115
+    },
+    {
+      "id": "721",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 116
+    },
+    {
+      "id": "722",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 117
+    },
+    {
+      "id": "723",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 118
+    },
+    {
+      "id": "724",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 119
+    },
+    {
+      "id": "725",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 120
+    },
+    {
+      "id": "726",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 13
+    },
+    {
+      "id": "727",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 121
+    },
+    {
+      "id": "728",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 122
+    },
+    {
+      "id": "729",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 123
+    },
+    {
+      "id": "730",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 124
+    },
+    {
+      "id": "731",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 125
+    },
+    {
+      "id": "732",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 126
+    },
+    {
+      "id": "733",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 127
+    },
+    {
+      "id": "734",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 128
+    },
+    {
+      "id": "735",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 129
+    },
+    {
+      "id": "736",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 130
+    },
+    {
+      "id": "737",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 14
+    },
+    {
+      "id": "738",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 131
+    },
+    {
+      "id": "739",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 132
+    },
+    {
+      "id": "740",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 133
+    },
+    {
+      "id": "741",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 134
+    },
+    {
+      "id": "742",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 135
+    },
+    {
+      "id": "743",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 136
+    },
+    {
+      "id": "744",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 137
+    },
+    {
+      "id": "745",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 138
+    },
+    {
+      "id": "746",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 139
+    },
+    {
+      "id": "747",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 140
+    },
+    {
+      "id": "748",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 15
+    },
+    {
+      "id": "749",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 16
+    },
+    {
+      "id": "750",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 17
+    },
+    {
+      "id": "751",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 18
+    },
+    {
+      "id": "752",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 19
+    },
+    {
+      "id": "753",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 20
+    },
+    {
+      "id": "754",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 3
+    },
+    {
+      "id": "755",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 21
+    },
+    {
+      "id": "756",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 22
+    },
+    {
+      "id": "757",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 23
+    },
+    {
+      "id": "758",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 24
+    },
+    {
+      "id": "759",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 25
+    },
+    {
+      "id": "760",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 26
+    },
+    {
+      "id": "761",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 27
+    },
+    {
+      "id": "762",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 28
+    },
+    {
+      "id": "763",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 29
+    },
+    {
+      "id": "764",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 30
+    },
+    {
+      "id": "765",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 4
+    },
+    {
+      "id": "766",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 31
+    },
+    {
+      "id": "767",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 32
+    },
+    {
+      "id": "768",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 33
+    },
+    {
+      "id": "769",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 34
+    },
+    {
+      "id": "770",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 35
+    },
+    {
+      "id": "771",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 36
+    },
+    {
+      "id": "772",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 37
+    },
+    {
+      "id": "773",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 38
+    },
+    {
+      "id": "774",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 39
+    },
+    {
+      "id": "775",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 40
+    },
+    {
+      "id": "776",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 5
+    },
+    {
+      "id": "777",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 41
+    },
+    {
+      "id": "778",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 42
+    },
+    {
+      "id": "779",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 43
+    },
+    {
+      "id": "780",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 44
+    },
+    {
+      "id": "781",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 45
+    },
+    {
+      "id": "782",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 46
+    },
+    {
+      "id": "783",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 47
+    },
+    {
+      "id": "784",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 48
+    },
+    {
+      "id": "785",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 49
+    },
+    {
+      "id": "786",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 50
+    },
+    {
+      "id": "787",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 6
+    },
+    {
+      "id": "788",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 51
+    },
+    {
+      "id": "789",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 52
+    },
+    {
+      "id": "790",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 53
+    },
+    {
+      "id": "791",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 54
+    },
+    {
+      "id": "792",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 55
+    },
+    {
+      "id": "793",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 56
+    },
+    {
+      "id": "794",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 57
+    },
+    {
+      "id": "795",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 58
+    },
+    {
+      "id": "796",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 59
+    },
+    {
+      "id": "797",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 60
+    },
+    {
+      "id": "798",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 7
+    },
+    {
+      "id": "799",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 61
+    },
+    {
+      "id": "800",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 62
+    },
+    {
+      "id": "801",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 63
+    },
+    {
+      "id": "802",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 64
+    },
+    {
+      "id": "803",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 65
+    },
+    {
+      "id": "804",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 66
+    },
+    {
+      "id": "805",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 67
+    },
+    {
+      "id": "806",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 68
+    },
+    {
+      "id": "807",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 69
+    },
+    {
+      "id": "808",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 70
+    },
+    {
+      "id": "809",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 8
+    },
+    {
+      "id": "810",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 71
+    },
+    {
+      "id": "811",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 72
+    },
+    {
+      "id": "812",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 73
+    },
+    {
+      "id": "813",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 74
+    },
+    {
+      "id": "814",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 75
+    },
+    {
+      "id": "815",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 76
+    },
+    {
+      "id": "816",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 77
+    },
+    {
+      "id": "817",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 78
+    },
+    {
+      "id": "818",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 79
+    },
+    {
+      "id": "819",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 80
+    },
+    {
+      "id": "820",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 9
+    },
+    {
+      "id": "821",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 81
+    },
+    {
+      "id": "822",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 82
+    },
+    {
+      "id": "823",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 83
+    },
+    {
+      "id": "824",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 84
+    },
+    {
+      "id": "825",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 85
+    },
+    {
+      "id": "826",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 86
+    },
+    {
+      "id": "827",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 87
+    },
+    {
+      "id": "828",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 88
+    },
+    {
+      "id": "829",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 89
+    },
+    {
+      "id": "830",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 90
+    },
+    {
+      "id": "831",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 10
+    },
+    {
+      "id": "832",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 91
+    },
+    {
+      "id": "833",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 92
+    },
+    {
+      "id": "834",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 93
+    },
+    {
+      "id": "835",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 94
+    },
+    {
+      "id": "836",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 95
+    },
+    {
+      "id": "837",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 96
+    },
+    {
+      "id": "838",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 97
+    },
+    {
+      "id": "839",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 98
+    },
+    {
+      "id": "840",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 99
+    },
+    {
+      "id": "841",
+      "path": "labour_market_and_wage_developments_in_europe-KEBN24001ENN.pdf",
+      "page": 100
+    },
+    {
+      "id": "842",
+      "path": "employment_and_social_developments_in_europe-KE0125067ENN.pdf",
+      "page": 1
+    },
+    {
+      "id": "843",
+      "path": "employment_and_social_developments_in_europe-KE0125067ENN.pdf",
+      "page": 2
+    },
+    {
+      "id": "844",
+      "path": "employment_and_social_developments_in_europe-KE0125067ENN.pdf",
+      "page": 11
+    },
+    {
+      "id": "845",
+      "path": "employment_and_social_developments_in_europe-KE0125067ENN.pdf",
+      "page": 12
+    },
+    {
+      "id": "846",
+      "path": "employment_and_social_developments_in_europe-KE0125067ENN.pdf",
+      "page": 13
+    },
+    {
+      "id": "847",
+      "path": "employment_and_social_developments_in_europe-KE0125067ENN.pdf",
+      "page": 14
+    },
+    {
+      "id": "848",
+      "path": "employment_and_social_developments_in_europe-KE0125067ENN.pdf",
+      "page": 15
+    },
+    {
+      "id": "849",
+      "path": "employment_and_social_developments_in_europe-KE0125067ENN.pdf",
+      "page": 16
+    },
+    {
+      "id": "850",
+      "path": "employment_and_social_developments_in_europe-KE0125067ENN.pdf",
+      "page": 17
+    },
+    {
+      "id": "851",
+      "path": "employment_and_social_developments_in_europe-KE0125067ENN.pdf",
+      "page": 18
+    },
+    {
+      "id": "852",
+      "path": "employment_and_social_developments_in_europe-KE0125067ENN.pdf",
+      "page": 19
+    },
+    {
+      "id": "853",
+      "path": "employment_and_social_developments_in_europe-KE0125067ENN.pdf",
+      "page": 20
+    },
+    {
+      "id": "854",
+      "path": "employment_and_social_developments_in_europe-KE0125067ENN.pdf",
+      "page": 3
+    },
+    {
+      "id": "855",
+      "path": "employment_and_social_developments_in_europe-KE0125067ENN.pdf",
+      "page": 21
+    },
+    {
+      "id": "856",
+      "path": "employment_and_social_developments_in_europe-KE0125067ENN.pdf",
+      "page": 22
+    },
+    {
+      "id": "857",
+      "path": "employment_and_social_developments_in_europe-KE0125067ENN.pdf",
+      "page": 23
+    },
+    {
+      "id": "858",
+      "path": "employment_and_social_developments_in_europe-KE0125067ENN.pdf",
+      "page": 24
+    },
+    {
+      "id": "859",
+      "path": "employment_and_social_developments_in_europe-KE0125067ENN.pdf",
+      "page": 25
+    },
+    {
+      "id": "860",
+      "path": "employment_and_social_developments_in_europe-KE0125067ENN.pdf",
+      "page": 4
+    },
+    {
+      "id": "861",
+      "path": "employment_and_social_developments_in_europe-KE0125067ENN.pdf",
+      "page": 5
+    },
+    {
+      "id": "862",
+      "path": "employment_and_social_developments_in_europe-KE0125067ENN.pdf",
+      "page": 6
+    },
+    {
+      "id": "863",
+      "path": "employment_and_social_developments_in_europe-KE0125067ENN.pdf",
+      "page": 7
+    },
+    {
+      "id": "864",
+      "path": "employment_and_social_developments_in_europe-KE0125067ENN.pdf",
+      "page": 8
+    },
+    {
+      "id": "865",
+      "path": "employment_and_social_developments_in_europe-KE0125067ENN.pdf",
+      "page": 9
+    },
+    {
+      "id": "866",
+      "path": "employment_and_social_developments_in_europe-KE0125067ENN.pdf",
+      "page": 10
+    },
+    {
+      "id": "867",
+      "path": "future-oriented_occupations_in_the_eu-KE0125043ENN.pdf",
+      "page": 1
+    },
+    {
+      "id": "868",
+      "path": "future-oriented_occupations_in_the_eu-KE0125043ENN.pdf",
+      "page": 2
+    },
+    {
+      "id": "869",
+      "path": "future-oriented_occupations_in_the_eu-KE0125043ENN.pdf",
+      "page": 11
+    },
+    {
+      "id": "870",
+      "path": "future-oriented_occupations_in_the_eu-KE0125043ENN.pdf",
+      "page": 12
+    },
+    {
+      "id": "871",
+      "path": "future-oriented_occupations_in_the_eu-KE0125043ENN.pdf",
+      "page": 13
+    },
+    {
+      "id": "872",
+      "path": "future-oriented_occupations_in_the_eu-KE0125043ENN.pdf",
+      "page": 14
+    },
+    {
+      "id": "873",
+      "path": "future-oriented_occupations_in_the_eu-KE0125043ENN.pdf",
+      "page": 15
+    },
+    {
+      "id": "874",
+      "path": "future-oriented_occupations_in_the_eu-KE0125043ENN.pdf",
+      "page": 16
+    },
+    {
+      "id": "875",
+      "path": "future-oriented_occupations_in_the_eu-KE0125043ENN.pdf",
+      "page": 17
+    },
+    {
+      "id": "876",
+      "path": "future-oriented_occupations_in_the_eu-KE0125043ENN.pdf",
+      "page": 18
+    },
+    {
+      "id": "877",
+      "path": "future-oriented_occupations_in_the_eu-KE0125043ENN.pdf",
+      "page": 19
+    },
+    {
+      "id": "878",
+      "path": "future-oriented_occupations_in_the_eu-KE0125043ENN.pdf",
+      "page": 20
+    },
+    {
+      "id": "879",
+      "path": "future-oriented_occupations_in_the_eu-KE0125043ENN.pdf",
+      "page": 3
+    },
+    {
+      "id": "880",
+      "path": "future-oriented_occupations_in_the_eu-KE0125043ENN.pdf",
+      "page": 21
+    },
+    {
+      "id": "881",
+      "path": "future-oriented_occupations_in_the_eu-KE0125043ENN.pdf",
+      "page": 22
+    },
+    {
+      "id": "882",
+      "path": "future-oriented_occupations_in_the_eu-KE0125043ENN.pdf",
+      "page": 23
+    },
+    {
+      "id": "883",
+      "path": "future-oriented_occupations_in_the_eu-KE0125043ENN.pdf",
+      "page": 24
+    },
+    {
+      "id": "884",
+      "path": "future-oriented_occupations_in_the_eu-KE0125043ENN.pdf",
+      "page": 25
+    },
+    {
+      "id": "885",
+      "path": "future-oriented_occupations_in_the_eu-KE0125043ENN.pdf",
+      "page": 26
+    },
+    {
+      "id": "886",
+      "path": "future-oriented_occupations_in_the_eu-KE0125043ENN.pdf",
+      "page": 27
+    },
+    {
+      "id": "887",
+      "path": "future-oriented_occupations_in_the_eu-KE0125043ENN.pdf",
+      "page": 28
+    },
+    {
+      "id": "888",
+      "path": "future-oriented_occupations_in_the_eu-KE0125043ENN.pdf",
+      "page": 29
+    },
+    {
+      "id": "889",
+      "path": "future-oriented_occupations_in_the_eu-KE0125043ENN.pdf",
+      "page": 30
+    },
+    {
+      "id": "890",
+      "path": "future-oriented_occupations_in_the_eu-KE0125043ENN.pdf",
+      "page": 4
+    },
+    {
+      "id": "891",
+      "path": "future-oriented_occupations_in_the_eu-KE0125043ENN.pdf",
+      "page": 31
+    },
+    {
+      "id": "892",
+      "path": "future-oriented_occupations_in_the_eu-KE0125043ENN.pdf",
+      "page": 32
+    },
+    {
+      "id": "893",
+      "path": "future-oriented_occupations_in_the_eu-KE0125043ENN.pdf",
+      "page": 33
+    },
+    {
+      "id": "894",
+      "path": "future-oriented_occupations_in_the_eu-KE0125043ENN.pdf",
+      "page": 34
+    },
+    {
+      "id": "895",
+      "path": "future-oriented_occupations_in_the_eu-KE0125043ENN.pdf",
+      "page": 35
+    },
+    {
+      "id": "896",
+      "path": "future-oriented_occupations_in_the_eu-KE0125043ENN.pdf",
+      "page": 36
+    },
+    {
+      "id": "897",
+      "path": "future-oriented_occupations_in_the_eu-KE0125043ENN.pdf",
+      "page": 37
+    },
+    {
+      "id": "898",
+      "path": "future-oriented_occupations_in_the_eu-KE0125043ENN.pdf",
+      "page": 38
+    },
+    {
+      "id": "899",
+      "path": "future-oriented_occupations_in_the_eu-KE0125043ENN.pdf",
+      "page": 39
+    },
+    {
+      "id": "900",
+      "path": "future-oriented_occupations_in_the_eu-KE0125043ENN.pdf",
+      "page": 40
+    },
+    {
+      "id": "901",
+      "path": "future-oriented_occupations_in_the_eu-KE0125043ENN.pdf",
+      "page": 5
+    },
+    {
+      "id": "902",
+      "path": "future-oriented_occupations_in_the_eu-KE0125043ENN.pdf",
+      "page": 41
+    },
+    {
+      "id": "903",
+      "path": "future-oriented_occupations_in_the_eu-KE0125043ENN.pdf",
+      "page": 42
+    },
+    {
+      "id": "904",
+      "path": "future-oriented_occupations_in_the_eu-KE0125043ENN.pdf",
+      "page": 43
+    },
+    {
+      "id": "905",
+      "path": "future-oriented_occupations_in_the_eu-KE0125043ENN.pdf",
+      "page": 44
+    },
+    {
+      "id": "906",
+      "path": "future-oriented_occupations_in_the_eu-KE0125043ENN.pdf",
+      "page": 45
+    },
+    {
+      "id": "907",
+      "path": "future-oriented_occupations_in_the_eu-KE0125043ENN.pdf",
+      "page": 46
+    },
+    {
+      "id": "908",
+      "path": "future-oriented_occupations_in_the_eu-KE0125043ENN.pdf",
+      "page": 47
+    },
+    {
+      "id": "909",
+      "path": "future-oriented_occupations_in_the_eu-KE0125043ENN.pdf",
+      "page": 48
+    },
+    {
+      "id": "910",
+      "path": "future-oriented_occupations_in_the_eu-KE0125043ENN.pdf",
+      "page": 49
+    },
+    {
+      "id": "911",
+      "path": "future-oriented_occupations_in_the_eu-KE0125043ENN.pdf",
+      "page": 50
+    },
+    {
+      "id": "912",
+      "path": "future-oriented_occupations_in_the_eu-KE0125043ENN.pdf",
+      "page": 6
+    },
+    {
+      "id": "913",
+      "path": "future-oriented_occupations_in_the_eu-KE0125043ENN.pdf",
+      "page": 51
+    },
+    {
+      "id": "914",
+      "path": "future-oriented_occupations_in_the_eu-KE0125043ENN.pdf",
+      "page": 7
+    },
+    {
+      "id": "915",
+      "path": "future-oriented_occupations_in_the_eu-KE0125043ENN.pdf",
+      "page": 8
+    },
+    {
+      "id": "916",
+      "path": "future-oriented_occupations_in_the_eu-KE0125043ENN.pdf",
+      "page": 9
+    },
+    {
+      "id": "917",
+      "path": "future-oriented_occupations_in_the_eu-KE0125043ENN.pdf",
+      "page": 10
+    },
+    {
+      "id": "918",
+      "path": "research_perspectives_on_the_future_of_work-KI0124087ENN.pdf",
+      "page": 1
+    },
+    {
+      "id": "919",
+      "path": "research_perspectives_on_the_future_of_work-KI0124087ENN.pdf",
+      "page": 2
+    },
+    {
+      "id": "920",
+      "path": "research_perspectives_on_the_future_of_work-KI0124087ENN.pdf",
+      "page": 11
+    },
+    {
+      "id": "921",
+      "path": "research_perspectives_on_the_future_of_work-KI0124087ENN.pdf",
+      "page": 12
+    },
+    {
+      "id": "922",
+      "path": "research_perspectives_on_the_future_of_work-KI0124087ENN.pdf",
+      "page": 13
+    },
+    {
+      "id": "923",
+      "path": "research_perspectives_on_the_future_of_work-KI0124087ENN.pdf",
+      "page": 14
+    },
+    {
+      "id": "924",
+      "path": "research_perspectives_on_the_future_of_work-KI0124087ENN.pdf",
+      "page": 15
+    },
+    {
+      "id": "925",
+      "path": "research_perspectives_on_the_future_of_work-KI0124087ENN.pdf",
+      "page": 16
+    },
+    {
+      "id": "926",
+      "path": "research_perspectives_on_the_future_of_work-KI0124087ENN.pdf",
+      "page": 17
+    },
+    {
+      "id": "927",
+      "path": "research_perspectives_on_the_future_of_work-KI0124087ENN.pdf",
+      "page": 18
+    },
+    {
+      "id": "928",
+      "path": "research_perspectives_on_the_future_of_work-KI0124087ENN.pdf",
+      "page": 19
+    },
+    {
+      "id": "929",
+      "path": "research_perspectives_on_the_future_of_work-KI0124087ENN.pdf",
+      "page": 20
+    },
+    {
+      "id": "930",
+      "path": "research_perspectives_on_the_future_of_work-KI0124087ENN.pdf",
+      "page": 3
+    },
+    {
+      "id": "931",
+      "path": "research_perspectives_on_the_future_of_work-KI0124087ENN.pdf",
+      "page": 21
+    },
+    {
+      "id": "932",
+      "path": "research_perspectives_on_the_future_of_work-KI0124087ENN.pdf",
+      "page": 22
+    },
+    {
+      "id": "933",
+      "path": "research_perspectives_on_the_future_of_work-KI0124087ENN.pdf",
+      "page": 23
+    },
+    {
+      "id": "934",
+      "path": "research_perspectives_on_the_future_of_work-KI0124087ENN.pdf",
+      "page": 24
+    },
+    {
+      "id": "935",
+      "path": "research_perspectives_on_the_future_of_work-KI0124087ENN.pdf",
+      "page": 25
+    },
+    {
+      "id": "936",
+      "path": "research_perspectives_on_the_future_of_work-KI0124087ENN.pdf",
+      "page": 26
+    },
+    {
+      "id": "937",
+      "path": "research_perspectives_on_the_future_of_work-KI0124087ENN.pdf",
+      "page": 27
+    },
+    {
+      "id": "938",
+      "path": "research_perspectives_on_the_future_of_work-KI0124087ENN.pdf",
+      "page": 28
+    },
+    {
+      "id": "939",
+      "path": "research_perspectives_on_the_future_of_work-KI0124087ENN.pdf",
+      "page": 29
+    },
+    {
+      "id": "940",
+      "path": "research_perspectives_on_the_future_of_work-KI0124087ENN.pdf",
+      "page": 30
+    },
+    {
+      "id": "941",
+      "path": "research_perspectives_on_the_future_of_work-KI0124087ENN.pdf",
+      "page": 4
+    },
+    {
+      "id": "942",
+      "path": "research_perspectives_on_the_future_of_work-KI0124087ENN.pdf",
+      "page": 31
+    },
+    {
+      "id": "943",
+      "path": "research_perspectives_on_the_future_of_work-KI0124087ENN.pdf",
+      "page": 32
+    },
+    {
+      "id": "944",
+      "path": "research_perspectives_on_the_future_of_work-KI0124087ENN.pdf",
+      "page": 33
+    },
+    {
+      "id": "945",
+      "path": "research_perspectives_on_the_future_of_work-KI0124087ENN.pdf",
+      "page": 34
+    },
+    {
+      "id": "946",
+      "path": "research_perspectives_on_the_future_of_work-KI0124087ENN.pdf",
+      "page": 35
+    },
+    {
+      "id": "947",
+      "path": "research_perspectives_on_the_future_of_work-KI0124087ENN.pdf",
+      "page": 36
+    },
+    {
+      "id": "948",
+      "path": "research_perspectives_on_the_future_of_work-KI0124087ENN.pdf",
+      "page": 37
+    },
+    {
+      "id": "949",
+      "path": "research_perspectives_on_the_future_of_work-KI0124087ENN.pdf",
+      "page": 38
+    },
+    {
+      "id": "950",
+      "path": "research_perspectives_on_the_future_of_work-KI0124087ENN.pdf",
+      "page": 5
+    },
+    {
+      "id": "951",
+      "path": "research_perspectives_on_the_future_of_work-KI0124087ENN.pdf",
+      "page": 6
+    },
+    {
+      "id": "952",
+      "path": "research_perspectives_on_the_future_of_work-KI0124087ENN.pdf",
+      "page": 7
+    },
+    {
+      "id": "953",
+      "path": "research_perspectives_on_the_future_of_work-KI0124087ENN.pdf",
+      "page": 8
+    },
+    {
+      "id": "954",
+      "path": "research_perspectives_on_the_future_of_work-KI0124087ENN.pdf",
+      "page": 9
+    },
+    {
+      "id": "955",
+      "path": "research_perspectives_on_the_future_of_work-KI0124087ENN.pdf",
+      "page": 10
+    },
+    {
+      "id": "956",
+      "path": "posting_of_workers-KE0224850ENN.pdf",
+      "page": 1
+    },
+    {
+      "id": "957",
+      "path": "posting_of_workers-KE0224850ENN.pdf",
+      "page": 2
+    },
+    {
+      "id": "958",
+      "path": "posting_of_workers-KE0224850ENN.pdf",
+      "page": 11
+    },
+    {
+      "id": "959",
+      "path": "posting_of_workers-KE0224850ENN.pdf",
+      "page": 12
+    },
+    {
+      "id": "960",
+      "path": "posting_of_workers-KE0224850ENN.pdf",
+      "page": 13
+    },
+    {
+      "id": "961",
+      "path": "posting_of_workers-KE0224850ENN.pdf",
+      "page": 14
+    },
+    {
+      "id": "962",
+      "path": "posting_of_workers-KE0224850ENN.pdf",
+      "page": 15
+    },
+    {
+      "id": "963",
+      "path": "posting_of_workers-KE0224850ENN.pdf",
+      "page": 16
+    },
+    {
+      "id": "964",
+      "path": "posting_of_workers-KE0224850ENN.pdf",
+      "page": 17
+    },
+    {
+      "id": "965",
+      "path": "posting_of_workers-KE0224850ENN.pdf",
+      "page": 18
+    },
+    {
+      "id": "966",
+      "path": "posting_of_workers-KE0224850ENN.pdf",
+      "page": 19
+    },
+    {
+      "id": "967",
+      "path": "posting_of_workers-KE0224850ENN.pdf",
+      "page": 20
+    },
+    {
+      "id": "968",
+      "path": "posting_of_workers-KE0224850ENN.pdf",
+      "page": 3
+    },
+    {
+      "id": "969",
+      "path": "posting_of_workers-KE0224850ENN.pdf",
+      "page": 21
+    },
+    {
+      "id": "970",
+      "path": "posting_of_workers-KE0224850ENN.pdf",
+      "page": 22
+    },
+    {
+      "id": "971",
+      "path": "posting_of_workers-KE0224850ENN.pdf",
+      "page": 23
+    },
+    {
+      "id": "972",
+      "path": "posting_of_workers-KE0224850ENN.pdf",
+      "page": 24
+    },
+    {
+      "id": "973",
+      "path": "posting_of_workers-KE0224850ENN.pdf",
+      "page": 25
+    },
+    {
+      "id": "974",
+      "path": "posting_of_workers-KE0224850ENN.pdf",
+      "page": 26
+    },
+    {
+      "id": "975",
+      "path": "posting_of_workers-KE0224850ENN.pdf",
+      "page": 27
+    },
+    {
+      "id": "976",
+      "path": "posting_of_workers-KE0224850ENN.pdf",
+      "page": 28
+    },
+    {
+      "id": "977",
+      "path": "posting_of_workers-KE0224850ENN.pdf",
+      "page": 29
+    },
+    {
+      "id": "978",
+      "path": "posting_of_workers-KE0224850ENN.pdf",
+      "page": 30
+    },
+    {
+      "id": "979",
+      "path": "posting_of_workers-KE0224850ENN.pdf",
+      "page": 4
+    },
+    {
+      "id": "980",
+      "path": "posting_of_workers-KE0224850ENN.pdf",
+      "page": 31
+    },
+    {
+      "id": "981",
+      "path": "posting_of_workers-KE0224850ENN.pdf",
+      "page": 32
+    },
+    {
+      "id": "982",
+      "path": "posting_of_workers-KE0224850ENN.pdf",
+      "page": 33
+    },
+    {
+      "id": "983",
+      "path": "posting_of_workers-KE0224850ENN.pdf",
+      "page": 34
+    },
+    {
+      "id": "984",
+      "path": "posting_of_workers-KE0224850ENN.pdf",
+      "page": 35
+    },
+    {
+      "id": "985",
+      "path": "posting_of_workers-KE0224850ENN.pdf",
+      "page": 36
+    },
+    {
+      "id": "986",
+      "path": "posting_of_workers-KE0224850ENN.pdf",
+      "page": 37
+    },
+    {
+      "id": "987",
+      "path": "posting_of_workers-KE0224850ENN.pdf",
+      "page": 38
+    },
+    {
+      "id": "988",
+      "path": "posting_of_workers-KE0224850ENN.pdf",
+      "page": 39
+    },
+    {
+      "id": "989",
+      "path": "posting_of_workers-KE0224850ENN.pdf",
+      "page": 40
+    },
+    {
+      "id": "990",
+      "path": "posting_of_workers-KE0224850ENN.pdf",
+      "page": 5
+    },
+    {
+      "id": "991",
+      "path": "posting_of_workers-KE0224850ENN.pdf",
+      "page": 41
+    },
+    {
+      "id": "992",
+      "path": "posting_of_workers-KE0224850ENN.pdf",
+      "page": 42
+    },
+    {
+      "id": "993",
+      "path": "posting_of_workers-KE0224850ENN.pdf",
+      "page": 43
+    },
+    {
+      "id": "994",
+      "path": "posting_of_workers-KE0224850ENN.pdf",
+      "page": 44
+    },
+    {
+      "id": "995",
+      "path": "posting_of_workers-KE0224850ENN.pdf",
+      "page": 45
+    },
+    {
+      "id": "996",
+      "path": "posting_of_workers-KE0224850ENN.pdf",
+      "page": 46
+    },
+    {
+      "id": "997",
+      "path": "posting_of_workers-KE0224850ENN.pdf",
+      "page": 47
+    },
+    {
+      "id": "998",
+      "path": "posting_of_workers-KE0224850ENN.pdf",
+      "page": 48
+    },
+    {
+      "id": "999",
+      "path": "posting_of_workers-KE0224850ENN.pdf",
+      "page": 49
+    },
+    {
+      "id": "1000",
+      "path": "posting_of_workers-KE0224850ENN.pdf",
+      "page": 50
+    },
+    {
+      "id": "1001",
+      "path": "posting_of_workers-KE0224850ENN.pdf",
+      "page": 6
+    },
+    {
+      "id": "1002",
+      "path": "posting_of_workers-KE0224850ENN.pdf",
+      "page": 51
+    },
+    {
+      "id": "1003",
+      "path": "posting_of_workers-KE0224850ENN.pdf",
+      "page": 52
+    },
+    {
+      "id": "1004",
+      "path": "posting_of_workers-KE0224850ENN.pdf",
+      "page": 53
+    },
+    {
+      "id": "1005",
+      "path": "posting_of_workers-KE0224850ENN.pdf",
+      "page": 7
+    },
+    {
+      "id": "1006",
+      "path": "posting_of_workers-KE0224850ENN.pdf",
+      "page": 8
+    },
+    {
+      "id": "1007",
+      "path": "posting_of_workers-KE0224850ENN.pdf",
+      "page": 9
+    },
+    {
+      "id": "1008",
+      "path": "posting_of_workers-KE0224850ENN.pdf",
+      "page": 10
+    },
+    {
+      "id": "1009",
+      "path": "a_demographic_perspective_on_the_future_of_european-KJ0125152ENN.pdf",
+      "page": 1
+    },
+    {
+      "id": "1010",
+      "path": "a_demographic_perspective_on_the_future_of_european-KJ0125152ENN.pdf",
+      "page": 2
+    },
+    {
+      "id": "1011",
+      "path": "a_demographic_perspective_on_the_future_of_european-KJ0125152ENN.pdf",
+      "page": 11
+    },
+    {
+      "id": "1012",
+      "path": "a_demographic_perspective_on_the_future_of_european-KJ0125152ENN.pdf",
+      "page": 12
+    },
+    {
+      "id": "1013",
+      "path": "a_demographic_perspective_on_the_future_of_european-KJ0125152ENN.pdf",
+      "page": 13
+    },
+    {
+      "id": "1014",
+      "path": "a_demographic_perspective_on_the_future_of_european-KJ0125152ENN.pdf",
+      "page": 14
+    },
+    {
+      "id": "1015",
+      "path": "a_demographic_perspective_on_the_future_of_european-KJ0125152ENN.pdf",
+      "page": 15
+    },
+    {
+      "id": "1016",
+      "path": "a_demographic_perspective_on_the_future_of_european-KJ0125152ENN.pdf",
+      "page": 16
+    },
+    {
+      "id": "1017",
+      "path": "a_demographic_perspective_on_the_future_of_european-KJ0125152ENN.pdf",
+      "page": 17
+    },
+    {
+      "id": "1018",
+      "path": "a_demographic_perspective_on_the_future_of_european-KJ0125152ENN.pdf",
+      "page": 18
+    },
+    {
+      "id": "1019",
+      "path": "a_demographic_perspective_on_the_future_of_european-KJ0125152ENN.pdf",
+      "page": 19
+    },
+    {
+      "id": "1020",
+      "path": "a_demographic_perspective_on_the_future_of_european-KJ0125152ENN.pdf",
+      "page": 20
+    },
+    {
+      "id": "1021",
+      "path": "a_demographic_perspective_on_the_future_of_european-KJ0125152ENN.pdf",
+      "page": 3
+    },
+    {
+      "id": "1022",
+      "path": "a_demographic_perspective_on_the_future_of_european-KJ0125152ENN.pdf",
+      "page": 4
+    },
+    {
+      "id": "1023",
+      "path": "a_demographic_perspective_on_the_future_of_european-KJ0125152ENN.pdf",
+      "page": 5
+    },
+    {
+      "id": "1024",
+      "path": "a_demographic_perspective_on_the_future_of_european-KJ0125152ENN.pdf",
+      "page": 6
+    },
+    {
+      "id": "1025",
+      "path": "a_demographic_perspective_on_the_future_of_european-KJ0125152ENN.pdf",
+      "page": 7
+    },
+    {
+      "id": "1026",
+      "path": "a_demographic_perspective_on_the_future_of_european-KJ0125152ENN.pdf",
+      "page": 8
+    },
+    {
+      "id": "1027",
+      "path": "a_demographic_perspective_on_the_future_of_european-KJ0125152ENN.pdf",
+      "page": 9
+    },
+    {
+      "id": "1028",
+      "path": "a_demographic_perspective_on_the_future_of_european-KJ0125152ENN.pdf",
+      "page": 10
+    },
+    {
+      "id": "1029",
+      "path": "european_network_of_public_employment_services_annual-KE0124024ENN.pdf",
+      "page": 1
+    },
+    {
+      "id": "1030",
+      "path": "european_network_of_public_employment_services_annual-KE0124024ENN.pdf",
+      "page": 2
+    },
+    {
+      "id": "1031",
+      "path": "european_network_of_public_employment_services_annual-KE0124024ENN.pdf",
+      "page": 11
+    },
+    {
+      "id": "1032",
+      "path": "european_network_of_public_employment_services_annual-KE0124024ENN.pdf",
+      "page": 12
+    },
+    {
+      "id": "1033",
+      "path": "european_network_of_public_employment_services_annual-KE0124024ENN.pdf",
+      "page": 13
+    },
+    {
+      "id": "1034",
+      "path": "european_network_of_public_employment_services_annual-KE0124024ENN.pdf",
+      "page": 14
+    },
+    {
+      "id": "1035",
+      "path": "european_network_of_public_employment_services_annual-KE0124024ENN.pdf",
+      "page": 15
+    },
+    {
+      "id": "1036",
+      "path": "european_network_of_public_employment_services_annual-KE0124024ENN.pdf",
+      "page": 16
+    },
+    {
+      "id": "1037",
+      "path": "european_network_of_public_employment_services_annual-KE0124024ENN.pdf",
+      "page": 17
+    },
+    {
+      "id": "1038",
+      "path": "european_network_of_public_employment_services_annual-KE0124024ENN.pdf",
+      "page": 18
+    },
+    {
+      "id": "1039",
+      "path": "european_network_of_public_employment_services_annual-KE0124024ENN.pdf",
+      "page": 19
+    },
+    {
+      "id": "1040",
+      "path": "european_network_of_public_employment_services_annual-KE0124024ENN.pdf",
+      "page": 20
+    },
+    {
+      "id": "1041",
+      "path": "european_network_of_public_employment_services_annual-KE0124024ENN.pdf",
+      "page": 3
+    },
+    {
+      "id": "1042",
+      "path": "european_network_of_public_employment_services_annual-KE0124024ENN.pdf",
+      "page": 21
+    },
+    {
+      "id": "1043",
+      "path": "european_network_of_public_employment_services_annual-KE0124024ENN.pdf",
+      "page": 22
+    },
+    {
+      "id": "1044",
+      "path": "european_network_of_public_employment_services_annual-KE0124024ENN.pdf",
+      "page": 23
+    },
+    {
+      "id": "1045",
+      "path": "european_network_of_public_employment_services_annual-KE0124024ENN.pdf",
+      "page": 24
+    },
+    {
+      "id": "1046",
+      "path": "european_network_of_public_employment_services_annual-KE0124024ENN.pdf",
+      "page": 25
+    },
+    {
+      "id": "1047",
+      "path": "european_network_of_public_employment_services_annual-KE0124024ENN.pdf",
+      "page": 26
+    },
+    {
+      "id": "1048",
+      "path": "european_network_of_public_employment_services_annual-KE0124024ENN.pdf",
+      "page": 27
+    },
+    {
+      "id": "1049",
+      "path": "european_network_of_public_employment_services_annual-KE0124024ENN.pdf",
+      "page": 28
+    },
+    {
+      "id": "1050",
+      "path": "european_network_of_public_employment_services_annual-KE0124024ENN.pdf",
+      "page": 29
+    },
+    {
+      "id": "1051",
+      "path": "european_network_of_public_employment_services_annual-KE0124024ENN.pdf",
+      "page": 30
+    },
+    {
+      "id": "1052",
+      "path": "european_network_of_public_employment_services_annual-KE0124024ENN.pdf",
+      "page": 4
+    },
+    {
+      "id": "1053",
+      "path": "european_network_of_public_employment_services_annual-KE0124024ENN.pdf",
+      "page": 31
+    },
+    {
+      "id": "1054",
+      "path": "european_network_of_public_employment_services_annual-KE0124024ENN.pdf",
+      "page": 5
+    },
+    {
+      "id": "1055",
+      "path": "european_network_of_public_employment_services_annual-KE0124024ENN.pdf",
+      "page": 6
+    },
+    {
+      "id": "1056",
+      "path": "european_network_of_public_employment_services_annual-KE0124024ENN.pdf",
+      "page": 7
+    },
+    {
+      "id": "1057",
+      "path": "european_network_of_public_employment_services_annual-KE0124024ENN.pdf",
+      "page": 8
+    },
+    {
+      "id": "1058",
+      "path": "european_network_of_public_employment_services_annual-KE0124024ENN.pdf",
+      "page": 9
+    },
+    {
+      "id": "1059",
+      "path": "european_network_of_public_employment_services_annual-KE0124024ENN.pdf",
+      "page": 10
+    },
+    {
+      "id": "1060",
+      "path": "recruitment_working_conditions_career_development-KI0124000ENN.pdf",
+      "page": 1
+    },
+    {
+      "id": "1061",
+      "path": "recruitment_working_conditions_career_development-KI0124000ENN.pdf",
+      "page": 2
+    },
+    {
+      "id": "1062",
+      "path": "recruitment_working_conditions_career_development-KI0124000ENN.pdf",
+      "page": 11
+    },
+    {
+      "id": "1063",
+      "path": "recruitment_working_conditions_career_development-KI0124000ENN.pdf",
+      "page": 12
+    },
+    {
+      "id": "1064",
+      "path": "recruitment_working_conditions_career_development-KI0124000ENN.pdf",
+      "page": 13
+    },
+    {
+      "id": "1065",
+      "path": "recruitment_working_conditions_career_development-KI0124000ENN.pdf",
+      "page": 14
+    },
+    {
+      "id": "1066",
+      "path": "recruitment_working_conditions_career_development-KI0124000ENN.pdf",
+      "page": 15
+    },
+    {
+      "id": "1067",
+      "path": "recruitment_working_conditions_career_development-KI0124000ENN.pdf",
+      "page": 16
+    },
+    {
+      "id": "1068",
+      "path": "recruitment_working_conditions_career_development-KI0124000ENN.pdf",
+      "page": 17
+    },
+    {
+      "id": "1069",
+      "path": "recruitment_working_conditions_career_development-KI0124000ENN.pdf",
+      "page": 18
+    },
+    {
+      "id": "1070",
+      "path": "recruitment_working_conditions_career_development-KI0124000ENN.pdf",
+      "page": 19
+    },
+    {
+      "id": "1071",
+      "path": "recruitment_working_conditions_career_development-KI0124000ENN.pdf",
+      "page": 20
+    },
+    {
+      "id": "1072",
+      "path": "recruitment_working_conditions_career_development-KI0124000ENN.pdf",
+      "page": 3
+    },
+    {
+      "id": "1073",
+      "path": "recruitment_working_conditions_career_development-KI0124000ENN.pdf",
+      "page": 21
+    },
+    {
+      "id": "1074",
+      "path": "recruitment_working_conditions_career_development-KI0124000ENN.pdf",
+      "page": 22
+    },
+    {
+      "id": "1075",
+      "path": "recruitment_working_conditions_career_development-KI0124000ENN.pdf",
+      "page": 23
+    },
+    {
+      "id": "1076",
+      "path": "recruitment_working_conditions_career_development-KI0124000ENN.pdf",
+      "page": 24
+    },
+    {
+      "id": "1077",
+      "path": "recruitment_working_conditions_career_development-KI0124000ENN.pdf",
+      "page": 25
+    },
+    {
+      "id": "1078",
+      "path": "recruitment_working_conditions_career_development-KI0124000ENN.pdf",
+      "page": 26
+    },
+    {
+      "id": "1079",
+      "path": "recruitment_working_conditions_career_development-KI0124000ENN.pdf",
+      "page": 27
+    },
+    {
+      "id": "1080",
+      "path": "recruitment_working_conditions_career_development-KI0124000ENN.pdf",
+      "page": 28
+    },
+    {
+      "id": "1081",
+      "path": "recruitment_working_conditions_career_development-KI0124000ENN.pdf",
+      "page": 29
+    },
+    {
+      "id": "1082",
+      "path": "recruitment_working_conditions_career_development-KI0124000ENN.pdf",
+      "page": 30
+    },
+    {
+      "id": "1083",
+      "path": "recruitment_working_conditions_career_development-KI0124000ENN.pdf",
+      "page": 4
+    },
+    {
+      "id": "1084",
+      "path": "recruitment_working_conditions_career_development-KI0124000ENN.pdf",
+      "page": 31
+    },
+    {
+      "id": "1085",
+      "path": "recruitment_working_conditions_career_development-KI0124000ENN.pdf",
+      "page": 32
+    },
+    {
+      "id": "1086",
+      "path": "recruitment_working_conditions_career_development-KI0124000ENN.pdf",
+      "page": 33
+    },
+    {
+      "id": "1087",
+      "path": "recruitment_working_conditions_career_development-KI0124000ENN.pdf",
+      "page": 34
+    },
+    {
+      "id": "1088",
+      "path": "recruitment_working_conditions_career_development-KI0124000ENN.pdf",
+      "page": 35
+    },
+    {
+      "id": "1089",
+      "path": "recruitment_working_conditions_career_development-KI0124000ENN.pdf",
+      "page": 36
+    },
+    {
+      "id": "1090",
+      "path": "recruitment_working_conditions_career_development-KI0124000ENN.pdf",
+      "page": 37
+    },
+    {
+      "id": "1091",
+      "path": "recruitment_working_conditions_career_development-KI0124000ENN.pdf",
+      "page": 38
+    },
+    {
+      "id": "1092",
+      "path": "recruitment_working_conditions_career_development-KI0124000ENN.pdf",
+      "page": 39
+    },
+    {
+      "id": "1093",
+      "path": "recruitment_working_conditions_career_development-KI0124000ENN.pdf",
+      "page": 40
+    },
+    {
+      "id": "1094",
+      "path": "recruitment_working_conditions_career_development-KI0124000ENN.pdf",
+      "page": 5
+    },
+    {
+      "id": "1095",
+      "path": "recruitment_working_conditions_career_development-KI0124000ENN.pdf",
+      "page": 41
+    },
+    {
+      "id": "1096",
+      "path": "recruitment_working_conditions_career_development-KI0124000ENN.pdf",
+      "page": 42
+    },
+    {
+      "id": "1097",
+      "path": "recruitment_working_conditions_career_development-KI0124000ENN.pdf",
+      "page": 43
+    },
+    {
+      "id": "1098",
+      "path": "recruitment_working_conditions_career_development-KI0124000ENN.pdf",
+      "page": 44
+    },
+    {
+      "id": "1099",
+      "path": "recruitment_working_conditions_career_development-KI0124000ENN.pdf",
+      "page": 45
+    },
+    {
+      "id": "1100",
+      "path": "recruitment_working_conditions_career_development-KI0124000ENN.pdf",
+      "page": 46
+    },
+    {
+      "id": "1101",
+      "path": "recruitment_working_conditions_career_development-KI0124000ENN.pdf",
+      "page": 47
+    },
+    {
+      "id": "1102",
+      "path": "recruitment_working_conditions_career_development-KI0124000ENN.pdf",
+      "page": 48
+    },
+    {
+      "id": "1103",
+      "path": "recruitment_working_conditions_career_development-KI0124000ENN.pdf",
+      "page": 49
+    },
+    {
+      "id": "1104",
+      "path": "recruitment_working_conditions_career_development-KI0124000ENN.pdf",
+      "page": 50
+    },
+    {
+      "id": "1105",
+      "path": "recruitment_working_conditions_career_development-KI0124000ENN.pdf",
+      "page": 6
+    },
+    {
+      "id": "1106",
+      "path": "recruitment_working_conditions_career_development-KI0124000ENN.pdf",
+      "page": 7
+    },
+    {
+      "id": "1107",
+      "path": "recruitment_working_conditions_career_development-KI0124000ENN.pdf",
+      "page": 8
+    },
+    {
+      "id": "1108",
+      "path": "recruitment_working_conditions_career_development-KI0124000ENN.pdf",
+      "page": 9
+    },
+    {
+      "id": "1109",
+      "path": "recruitment_working_conditions_career_development-KI0124000ENN.pdf",
+      "page": 10
+    }
+  ]
+}

@@ -1,0 +1,231 @@
+# Complete ViDoRe v3 HR retrieval suite
+
+This is the sixth suite in the shared [Retrieval-only benchmark](../../README.md).
+It runs in the same manual, PR and pinned base/head workflows and appears in
+combined results and `retrieval-trace.html`. It uses the packaged native ZG
+product's public direct CLI detail output, with unchanged questions and a fresh
+index. There is no answering agent, query rewriting or LLM judge.
+
+The earlier [8-PDF text-evidence pilot](../README.md) remains separate. This
+suite uses the [independent page evaluator](../page-evaluation.md), original
+page judgments and the product's normal ranking behavior. It does not disable
+same-file decay or apply a benchmark-specific product optimization.
+
+## Frozen inputs
+
+| Input | Fixed selection |
+| --- | --- |
+| Dataset | [`vidore/vidore_v3_hr`](https://huggingface.co/datasets/vidore/vidore_v3_hr/tree/0cdf0979f2c5a0fd3e335e6373b9da48a9fe3bc3), test split |
+| Revision | `0cdf0979f2c5a0fd3e335e6373b9da48a9fe3bc3` |
+| Search corpus | All 14 complete original PDFs, 1,110 physical pages |
+| Queries | All 318 original English queries, including every content type |
+| Gold | All 1,731 original English query/page judgments: 1,450 grade 1 and 281 grade 2 |
+
+[source.lock.json](source.lock.json) records the upstream Parquet and dataset-card
+hashes, immutable PDF inventory, frozen record hashes and exact prepared-input
+hashes. [manifest.frozen.json](manifest.frozen.json) records each PDF's source URL,
+SHA-256, byte count, physical page count and original publisher metadata. It maps
+every official `corpus_id` through `doc_id` and zero-based
+`page_number_in_doc + 1` to a physical PDF page; printed page labels are not used.
+
+[queries.raw.json](queries.raw.json) and [qrels.raw.json](qrels.raw.json) retain
+the original queries, answers, grades, boxes, annotators and content-type labels.
+Preparation selects English without Text-only, document-size or retrieval-result
+filtering. It projects the original query IDs, page IDs and grades into evaluator
+JSON, rejecting duplicate query/page rows rather than merging grades. These are
+imported upstream annotations, not a new human adjudication or a claim of
+exhaustive answer coverage.
+
+The dataset declares **CC BY 4.0**. [NOTICE.md](NOTICE.md) gives attribution and
+describes the transformations; original publisher URLs and per-document license
+fields remain in the frozen manifest. PDFs are downloaded from the pinned public
+dataset revision and are not committed to this repository.
+
+## Prepare and verify
+
+Use Python 3.12, Node.js and npm. Building the native package locally additionally
+requires Rust and a supported platform. From the repository root:
+
+```sh
+pdf_work="$(mktemp -d)"
+python3.12 -m venv "$pdf_work/venv"
+pdf_python="$pdf_work/venv/bin/python"
+"$pdf_python" -m pip install \
+  -r benchmarks/zg-retrieval/pdf/hr/requirements.txt \
+  -r benchmarks/zg-retrieval/pdf/page-score-requirements.txt
+
+"$pdf_python" benchmarks/zg-retrieval/pdf/hr/prepare.py \
+  --output "$pdf_work/input" \
+  --cache "$PWD/.cache/pdf-hr-downloads"
+
+"$pdf_python" benchmarks/zg-retrieval/pdf/hr/prepare.py \
+  --output "$pdf_work/input" \
+  --verify-only
+```
+
+Preparation needs only pinned `pypdf==5.1.0`; the second requirements file installs
+the pinned CPU scorer (`pytrec-eval-terrier==0.5.11` and its numerical dependencies).
+The small frozen records are included in Git, so preparation does not require
+PyArrow or downloading the upstream page-image Parquet. Original PDFs total
+52,777,414 bytes. A first run downloads missing PDFs; no Hugging Face credentials
+are needed.
+
+The prepared directory has this boundary:
+
+```text
+input/
+  corpus/             # Exactly 14 original PDFs; the only searchable input
+  manifest.json       # PDF identities and physical-page mapping
+  queries.json        # Original IDs and unmodified question text
+  qrels.json          # Original relevance grades, scoring-side only
+  provenance.json
+  source-records/     # Source lock, frozen manifest, raw queries/qrels and page map
+```
+
+Reference answers and Gold never enter `corpus/`. The runner copies only
+manifest-listed PDFs into its own fresh search directory. `--verify-only` makes
+no downloads or changes: it checks the source-lock identity, all frozen source
+records and scoring inputs, the exact corpus file list, PDF hashes and byte
+counts, and physical page counts read by pypdf.
+
+The cache stores only content-addressed `<sha256>.pdf` downloads and revalidates
+every reuse. Downloads are published atomically after validation; a failed
+download does not become a usable cache entry. A corrupt or symlink cache entry
+fails rather than being silently replaced. Once all PDFs are cached, add
+`--offline` to prepare a **new** output directory without network access. Existing
+outputs are never overwritten. Keep the output and cache separate, with neither
+inside the other. Failed preparation retains failure provenance.
+
+## Run the full suite locally
+
+Use the official native npm package, `@zvec/zvec-grep`. The CI
+`package-candidate` artifact supplies a verified `candidate.tgz` for its pinned
+commit. Alternatively, build that package from the checked-out candidate:
+
+```sh
+pdf_candidate_commit="$(git rev-parse HEAD)"
+mkdir "$pdf_work/package"
+(cd rust && npm ci && npm run pack:local)
+cp rust/dist/npm/*.tgz "$pdf_work/package/"
+
+node benchmarks/zg-retrieval/pdf/ci-run.mjs \
+  --package "$pdf_work/package" \
+  --input "$pdf_work/input" \
+  --output "$pdf_work/pdf" \
+  --model-cache "$PWD/.cache/pdf-models" \
+  --candidate-commit "$pdf_candidate_commit" \
+  --python "$pdf_python"
+```
+
+`--package` accepts the tarball itself or a directory containing exactly one
+`.tgz`; `--candidate-commit` is its full 40-character source SHA. The wrapper
+verifies the frozen inputs again, installs the package into an isolated consumer,
+records package and lock identities, and builds a fresh native index. PDF and
+model downloads may be cached; indexes and output directories are not reused.
+The PDF index preserves the candidate's default FTS settings and records them;
+the five code/text suites separately use `--fts-lang zh`.
+
+The default model is `local/bekko-256-int8`. The shared
+[remote embedding option](../../README.md#remote-embedding) applies to manual
+runs; PR comparisons use local embedding. The suite has no subset or best-run
+selection: **318 queries × 3 modes × 5 repetitions = 4,770 calls**. Each original
+question is passed directly to `--hybrid`, `--fts` or `--vector`, with detail
+output, refresh off and `--limit 1000`. The adapter exports at most 100 distinct
+pages. Latency includes direct CLI/process/model startup and excludes indexing;
+fixed mode order and shared caches make it unsuitable as a controlled speed test.
+
+Read `$pdf_work/pdf/report.md` or `report.json` for the standalone result. To
+build the shared six-suite report, supply reports from the other five complete
+suites for the same candidate:
+
+```sh
+RETRIEVAL_CANDIDATE_COMMIT="$pdf_candidate_commit" \
+RETRIEVAL_CANDIDATE_REF="$pdf_candidate_commit" \
+RETRIEVAL_HARNESS_COMMIT="$(git rev-parse HEAD)" \
+node benchmarks/zg-retrieval/ci-report.mjs \
+  --zg /absolute/path/to/zg/report.json \
+  --beir /absolute/path/to/beir/report.json \
+  --duretrieval /absolute/path/to/duretrieval/report.json \
+  --quarry /absolute/path/to/quarry/report.json \
+  --aacr /absolute/path/to/aacr/report.json \
+  --pdf "$pdf_work/pdf/report.json" \
+  --output "$pdf_work/combined"
+```
+
+Missing or invalid suite reports stay unavailable and fail the combined command;
+a PDF-only run does not establish a complete six-suite result. Paired CI uses the
+same frozen harness and input identities for base and head, with separate fresh
+indexes and matching models and scoring protocols. The environment variables
+above identify the candidate and harness to the combined reporter; CI supplies
+them automatically. Use the harness commit that generated the supplied reports.
+
+## Page scoring and failure semantics
+
+Suite protocol `vidore-v3-hr-retrieval-only-v1` uses page protocol
+`pdf-matched-pages-v2` and scorer `pdf-page-pytrec-eval-v1`. Explicit Matched page
+references select pages from an entity; only an absent Matched field falls back
+to its complete Pages references. Malformed Matched output is a harness failure.
+The adapter preserves native entity order, expands selected physical pages in
+ascending order within an entity, and retains a page at its first occurrence.
+Later supporting entities remain diagnostic evidence without voting or score
+bonuses. Sparse page references do not imply intervening pages. Exported page
+ranks are independent, distinct-page positions with reciprocal-rank run scores.
+
+The pinned scorer uses all 318 queries and their original qrels. Positive grades
+count as relevant for Recall and RR; nDCG uses original linear grades. Metrics
+average five repetitions within each query, then give every query equal weight:
+
+- **File MRR@10** uses relevant files derived from positive page qrels and native
+  entity positions. It does not collapse results into a new distinct-file rank.
+- **Page Recall@10, MRR@10 and nDCG@10** use the first ten distinct page results.
+- **Page Recall@100 and RR (100)** use the full supplied run of up to 100 pages.
+  RR (100) is not a replacement for MRR@10.
+
+There is no Entity containment score in this suite. Source text, normalized
+boxes and raw point boxes remain diagnostics; they do not replace original page
+Gold or certify complete extraction. No repetitions or difficult content types
+are removed, and no mode is chosen using Gold. Quality scores have no arbitrary
+pass threshold.
+
+A recorded product query failure retains its raw evidence, contributes an empty
+run and zero retrieval credit, and makes the suite fail CI. Index failures do
+not produce a complete scored suite. Startup failures without a product result,
+malformed CLI output, changed input/model/index identities, missing evidence or
+invalid scorer output are harness/integrity failures: they remain unavailable,
+not fabricated zero scores. The wrapper returns nonzero and preserves the
+failure report; the combined report cannot turn it into a passing result.
+
+The shared HTML trace shows original Gold, native entity ranks, selected entity
+ranks and independent page ranks. PDF internal FTS/vector recall pools and
+RRF/rule stages are **N/A**: `--gold-stages` records the request but does not make
+those stages available. A native page reference alone cannot distinguish a
+ranking problem from incomplete extraction.
+
+## CI artifacts and retained evidence
+
+The [reusable workflow](../../../../.github/workflows/retrieval-only.yml) prepares
+inputs on Python 3.12, caches only verified source PDF downloads under a key
+derived from `source.lock.json`, and uses a separate local-model cache. It
+publishes `retrieval-pdf-report` and `retrieval-pdf-evidence`; paired runs use
+`retrieval-base-pdf-*` and `retrieval-head-pdf-*`. PDF also appears in
+`retrieval-results`, `retrieval-comparison` and `retrieval-trace.html`.
+
+Evidence includes preparation logs, input verification, frozen source records,
+package/model/index identities, copied harness files, compressed raw stdout and
+stderr, per-call commands and failures, exported page runs and pinned scorer
+outputs. CI excludes the installed consumer, indexed corpus copies and runtime
+homes. Reconstruct original PDFs with the pinned preparation command rather than
+expecting the artifact to contain a reusable index. **Artifacts expire after
+14 days**; download reports and evidence before expiry for long-term retention.
+
+The [offline page replay command](../page-evaluation.md) can validate and adapt
+saved raw responses without querying the product again. Replaying or rescoring
+is not a new retrieval run. Preserve earlier artifacts, record the scorer and
+adapter identities, and apply the same rules to both compared versions.
+
+Preparation checks can be run without querying a product:
+
+```sh
+"$pdf_python" -m unittest discover \
+  -s benchmarks/zg-retrieval/pdf/hr -p 'test_*.py'
+```

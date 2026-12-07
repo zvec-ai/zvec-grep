@@ -7,6 +7,11 @@ import { readJson, writeJson } from "../core/io.mjs";
 import { validateIndexCounts } from "../core/index-counts.mjs";
 import { validateIndexSettings } from "../core/index-settings.mjs";
 import { buildCiSummary, markdownCiSummary } from "../reports/ci.mjs";
+import {
+  PDF_MODEL,
+  validatePdfReport,
+  markdownPdfReport,
+} from "../reports/pdf.mjs";
 import { scoreFileRetrieval } from "../metrics/files.mjs";
 import { scoreNdcg } from "../metrics/ndcg.mjs";
 import { validateSearchRoute } from "../engines/zg/parse.mjs";
@@ -250,6 +255,8 @@ async function checkPilot(name, report, candidateCommit) {
 
 export async function buildCombined({
   zg,
+  pdf = null,
+  includePdf = true,
   jobResults = {},
   candidateCommit = null,
   candidateRef = null,
@@ -274,6 +281,31 @@ export async function buildCombined({
     ),
   );
   const errors = [...sweqa.errors];
+  let pdfResult;
+  if (includePdf) {
+    try {
+      assert.ok(pdf, "report artifact missing");
+      const checked = validatePdfReport(pdf, { candidateCommit });
+      pdfResult = {
+        status: checked.status,
+        report: checked,
+        model: checked.model,
+        error: null,
+      };
+      if (checked.status !== "success")
+        errors.push("pdf: failed or incomplete calls; see PDF evidence");
+    } catch (error) {
+      pdfResult = {
+        status: pdf ? "invalid" : "unavailable",
+        report: null,
+        model: pdf?.model ?? PDF_MODEL,
+        error: error.message,
+      };
+      errors.push(`pdf: ${error.message}`);
+    }
+    if (Object.keys(jobResults).length && jobResults.pdf?.result !== "success")
+      errors.push(`pdf job: ${jobResults.pdf?.result ?? "missing"}`);
+  }
   for (const name of PILOT_NAMES) {
     const result = pilots[name];
     if (result.status !== "success")
@@ -287,13 +319,14 @@ export async function buildCombined({
       errors.push(`${name} job: ${jobResults[name]?.result ?? "missing"}`);
   }
   return {
-    schema_version: 1,
+    schema_version: includePdf ? 2 : 1,
     status: errors.length ? "failed" : "success",
     candidate: { ref: candidateRef, commit: candidateCommit },
     harness_commit: harnessCommit,
     run_url: runUrl,
     sweqa,
     pilots,
+    ...(includePdf ? { pdf: pdfResult } : {}),
     errors,
   };
 }
@@ -321,6 +354,14 @@ export function markdownCombined(result) {
       `| ${config.report.overview} | ${pilot.status === "success" ? "✅ Complete" : "❌ Incomplete"} | ${complete}/${config.taskCount} | \`${pilot.model}\` |`,
     );
   }
+  if (result.pdf) {
+    const completed = result.pdf.report?.summary?.length
+      ? Math.min(...result.pdf.report.summary.map((row) => row.completed))
+      : 0;
+    lines.push(
+      `| ViDoRe v3 HR · PDF | ${result.pdf.status === "success" ? "✅ Complete" : "❌ Incomplete"} | ${completed}/318 | \`${result.pdf.model}\` |`,
+    );
+  }
   lines.push(
     "",
     markdownCiSummary(result.sweqa).replace(
@@ -336,6 +377,12 @@ export function markdownCombined(result) {
         : `## ${PILOT_SUITES[name].report.overview} · ❌ ${pilot.status}\n\n${pilot.error}.\n`,
     );
   }
+  if (result.pdf)
+    lines.push(
+      result.pdf.report
+        ? markdownPdfReport(result.pdf.report)
+        : `## ViDoRe v3 HR · PDF · ❌ ${result.pdf.status}\n\n${result.pdf.error}. Scores: N/A.\n`,
+    );
   if (result.errors.length) {
     lines.push(
       "## Incomplete jobs and reports",
@@ -353,13 +400,15 @@ export async function main(args = process.argv.slice(2)) {
   const { values } = parseArgs({
     args,
     options: Object.fromEntries(
-      ["zg", ...PILOT_NAMES, "output"].map((name) => [
+      ["zg", ...PILOT_NAMES, "pdf", "output"].map((name) => [
         name,
         { type: "string" },
       ]),
     ),
   });
-  assert.ok(["zg", ...PILOT_NAMES, "output"].every((name) => values[name]));
+  assert.ok(
+    ["zg", ...PILOT_NAMES, "pdf", "output"].every((name) => values[name]),
+  );
   const maybeRead = async (path) => {
     try {
       return await readJson(path);
@@ -369,6 +418,7 @@ export async function main(args = process.argv.slice(2)) {
   };
   const reports = {
     zg: await maybeRead(values.zg),
+    pdf: await maybeRead(values.pdf),
     ...Object.fromEntries(
       await Promise.all(
         PILOT_NAMES.map(async (name) => [name, await maybeRead(values[name])]),
@@ -390,6 +440,7 @@ export async function main(args = process.argv.slice(2)) {
   await mkdir(join(output, "reports"), { recursive: true });
   for (const [name, report] of Object.entries(reports)) {
     await writeJson(join(output, "reports", `${name}.json`), report);
+    if (name === "pdf") continue; // Projection trace is carried by the suite report.
     const trace = await maybeRead(
       join(dirname(values[name]), "gold-stages.json"),
     );

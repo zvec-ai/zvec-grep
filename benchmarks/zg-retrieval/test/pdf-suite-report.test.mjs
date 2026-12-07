@@ -1,0 +1,212 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { spawnSync } from "node:child_process";
+import { Script } from "node:vm";
+import { fileURLToPath } from "node:url";
+import { pdfReport } from "./fixtures/pdf-suite.mjs";
+import {
+  PDF_METRICS,
+  summarizePdfRows,
+  validatePdfReport,
+  markdownPdfReport,
+} from "../reports/pdf.mjs";
+import { buildCombined, markdownCombined } from "../expansion/combined.mjs";
+import { buildTraceData } from "../reports/trace-data.mjs";
+import { renderGoldTrace } from "../reports/trace-html.mjs";
+
+test("full PDF contract preserves 318 questions, graded nDCG and distinct RR cutoffs", () => {
+  const report = pdfReport(undefined, 11);
+  const checked = validatePdfReport(report);
+  assert.equal(checked.rows.length, 954);
+  assert.equal(checked.summary[0].completed, 318);
+  assert.equal(checked.summary[0].metrics.page_mrr_at_10, 0);
+  assert.ok(
+    Math.abs(checked.summary[0].metrics.page_recip_rank - 1 / 11) < 1e-12,
+  );
+  assert.equal(checked.summary[0].measurements.latency_sample_count, 1590);
+  assert.equal(checked.summary[0].measurements.output_sample_count, 318);
+  assert.match(markdownPdfReport(checked), /RR \(100\).*differs from MRR@10/s);
+});
+
+test("PDF aggregation averages five calls before queries and stability means page Top10", () => {
+  const rows = pdfReport().rows.slice(0, 2);
+  rows[0].calls[0].metrics.page_recall_at_10 = 0;
+  rows[0].calls[0].ordered_page_ids = ["other"];
+  const value = summarizePdfRows(rows)[0];
+  assert.equal(
+    value.metrics.page_recall_at_10,
+    ((rows[0].calls[1].metrics.page_recall_at_10 * 4) / 5 +
+      rows[1].calls[0].metrics.page_recall_at_10) /
+      2,
+  );
+  assert.equal(value.ranking_repeatable_cases, 1);
+  const missing = structuredClone(rows);
+  missing[0].calls.pop();
+  assert.equal(summarizePdfRows(missing)[0].completed, 1);
+  assert.equal(summarizePdfRows([])[0].metrics.page_recall_at_10, null);
+});
+
+test("PDF validation rejects changed Gold, queries, metrics, inputs and selective calls", () => {
+  const original = pdfReport();
+  for (const mutate of [
+    (r) => r.rows.pop(),
+    (r) => r.rows[0].calls.pop(),
+    (r) => (r.rows[0].calls[0].repetition = 5),
+    (r) => (r.rows[0].query += " changed"),
+    (r) => (r.queries[0].query += " changed"),
+    (r) => (r.rows[0].calls[0].gold[0].grade = 0),
+    (r) => r.rows[0].calls[0].gold.pop(),
+    (r) => (r.rows[0].calls[0].metrics.page_ndcg_at_10 = 0),
+    (r) => (r.rows[0].calls[0].metrics.page_recip_rank = null),
+    (r) =>
+      r.rows[0].calls[0].ordered_page_ids.push(
+        r.rows[0].calls[0].ordered_page_ids[0],
+      ),
+    (r) => (r.rows[0].calls[0].evidence.sha256 = "bad"),
+    (r) => (r.inputs.qrels_sha256 = "0".repeat(64)),
+    (r) => (r.page_protocol.page_limit = 10),
+    (r) => (r.summary[0].metrics.file_mrr_at_10 = 0),
+  ]) {
+    const changed = structuredClone(original);
+    mutate(changed);
+    assert.throws(() => validatePdfReport(changed));
+  }
+});
+
+test("known product failures retain zero scores; invalid evidence is N/A and cannot be success", () => {
+  const report = pdfReport(undefined, null);
+  const call = report.rows[0].calls[0];
+  call.status = "product_error";
+  call.error = "native command exited 1";
+  report.status = "failed";
+  report.failures = [call.error];
+  report.summary = summarizePdfRows(report.rows);
+  assert.equal(validatePdfReport(report).summary[0].completed, 318);
+  assert.equal(report.summary[0].measurements.latency_sample_count, 1589);
+  report.status = "success";
+  assert.throws(() => validatePdfReport(report));
+  report.status = "failed";
+  call.status = "harness_invalid";
+  call.metrics = null;
+  report.summary = summarizePdfRows(report.rows);
+  assert.equal(validatePdfReport(report).summary[0].completed, 317);
+  call.metrics = Object.fromEntries(PDF_METRICS.map((key) => [key, 0]));
+  assert.throws(() => validatePdfReport(report), /cannot earn quality/);
+});
+
+test("six-suite combined summary requires PDF artifact and job independently", async () => {
+  const report = pdfReport();
+  const missing = await buildCombined({
+    candidateCommit: report.candidate_commit,
+  });
+  assert.equal(missing.schema_version, 2);
+  assert.equal(missing.pdf.status, "unavailable");
+  assert.equal(missing.status, "failed");
+  assert.match(markdownCombined(missing), /Scores: N\/A/);
+  const value = await buildCombined({
+    pdf: report,
+    candidateCommit: report.candidate_commit,
+    jobResults: { pdf: { result: "failure" } },
+  });
+  assert.equal(value.pdf.status, "success");
+  assert.ok(value.errors.includes("pdf job: failure"));
+  assert.match(markdownCombined(value), /Page nDCG@10/);
+});
+
+test("shared HTML carries PDF repetitions and Gold projection without inventing internal stages", async () => {
+  const report = pdfReport();
+  const data = await buildTraceData({
+    baseline: { reports: { pdf: report } },
+    candidate: { reports: { pdf: report } },
+  });
+  const pdf = data.suites.find((suite) => suite.id === "pdf");
+  assert.equal(data.suites.length, 6);
+  assert.equal(pdf.baseline.tasks.length, 318);
+  assert.equal(pdf.baseline.tasks[0].variants.hybrid.length, 5);
+  assert.equal(pdf.baseline.tasks[0].variants.hybrid[0].gold[0].page_rank, 1);
+  assert.equal(pdf.baseline.tasks[0].variants.hybrid[0].routes, undefined);
+  const html = await renderGoldTrace(data);
+  assert.match(html, /Internal FTS\/Vector\/RRF stages were not captured/);
+  const scripts = [
+    ...html.matchAll(/<script(?:\s[^>]*)?>([\s\S]*?)<\/script>/g),
+  ].map((m) => m[1]);
+  const elements = new Map();
+  const element = (id) => {
+    if (!elements.has(id))
+      elements.set(id, {
+        textContent: "",
+        innerHTML: "",
+        listeners: {},
+        attributes: {},
+        hidden: false,
+        addEventListener(event, handler) {
+          this.listeners[event] = handler;
+        },
+        setAttribute(key, value) {
+          this.attributes[key] = value;
+        },
+        closest() {
+          return element(`${id}-parent`);
+        },
+      });
+    return elements.get(id);
+  };
+  element("trace-data").textContent = JSON.stringify(data);
+  new Script(scripts.at(-1)).runInNewContext({
+    URL,
+    document: { getElementById: element, querySelectorAll: () => [] },
+  });
+  element("suite-tabs").listeners.click({
+    target: { closest: () => ({ dataset: { suite: "pdf" } }) },
+  });
+  assert.equal(element("level-tabs").hidden, true);
+  assert.match(element("overview-title").textContent, /Page retrieval/);
+  assert.match(element("aggregate-table").innerHTML, /Page Recall@100/);
+  assert.match(element("question").innerHTML, /Original query/);
+  assert.match(element("call-detail").innerHTML, /Full entity pool/);
+  element("question").listeners.change({
+    target: { id: "repetition", value: "5" },
+  });
+  assert.match(element("call-detail").innerHTML, /SHA-256/);
+  element("question").listeners.click({
+    target: {
+      closest: (selector) =>
+        selector === "[data-side]" ? { dataset: { side: "baseline" } } : null,
+    },
+  });
+  assert.match(element("question").innerHTML, /Baseline call/);
+  const invalid = structuredClone(report);
+  invalid.rows[0].calls[0].gold[0].grade = 0;
+  const bad = (
+    await buildTraceData({ candidate: { reports: { pdf: invalid } } })
+  ).suites.find((suite) => suite.id === "pdf");
+  assert.match(bad.candidate.error, /PDF Gold/);
+  assert.deepEqual(bad.candidate.tasks[0].variants, {});
+});
+
+test("public combined entry point writes failed N/A artifacts and exits nonzero for missing suites", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "pdf-ci-report-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const script = fileURLToPath(new URL("../ci-report.mjs", import.meta.url));
+  const args = [
+    script,
+    ...["zg", "beir", "duretrieval", "quarry", "aacr", "pdf"].flatMap(
+      (suite) => [`--${suite}`, join(dir, `${suite}.json`)],
+    ),
+    "--output",
+    join(dir, "out"),
+  ];
+  const child = spawnSync(process.execPath, args, { encoding: "utf8" });
+  assert.equal(child.status, 1, child.stderr);
+  const summary = JSON.parse(
+    await readFile(join(dir, "out/summary.json"), "utf8"),
+  );
+  assert.equal(summary.pdf.status, "unavailable");
+  assert.match(
+    await readFile(join(dir, "out/summary.md"), "utf8"),
+    /Scores: N\/A/,
+  );
+});

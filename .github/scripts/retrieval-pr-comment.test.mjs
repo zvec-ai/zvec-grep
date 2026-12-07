@@ -6,6 +6,12 @@ import { spawnSync } from "node:child_process";
 import test from "node:test";
 import { publish, validateComparison } from "./retrieval-pr-comment.mjs";
 import { QA_SCORING } from "../../benchmarks/zg-retrieval/core/suite.mjs";
+import {
+  PDF_METRICS,
+  PDF_MODEL,
+  pdfComparisonIdentity,
+} from "../../benchmarks/zg-retrieval/reports/pdf.mjs";
+import { pdfReport } from "../../benchmarks/zg-retrieval/test/fixtures/pdf-suite.mjs";
 import { summarizeIndexCounts } from "../../benchmarks/zg-retrieval/core/index-counts.mjs";
 import { summarizeIndexSettings } from "../../benchmarks/zg-retrieval/core/index-settings.mjs";
 import { pilotCorpusIds } from "../../benchmarks/zg-retrieval/expansion/datasets.mjs";
@@ -33,10 +39,31 @@ const request = {
     ref: "feature",
   },
 };
-const workflow = await readFile(
+const currentWorkflow = await readFile(
   new URL("../workflows/retrieval-only.yml", import.meta.url),
   "utf8",
 );
+// Historical five-suite harness remains publishable after the current workflow
+// adds PDF. The publisher determines required suites from this pinned YAML.
+const workflow = `jobs:
+  sweqa: {}
+  beir: {}
+  duretrieval: {}
+  quarry: {}
+  aacr:
+    name: AACR / search traces
+  results:
+    needs: [
+      authorize,
+      quality-contract,
+      package-candidate,
+      sweqa,
+      beir,
+      duretrieval,
+      quarry,
+      aacr,
+    ]
+`;
 const models = {
   sweqa: "local/potion-code-16m-v2",
   ...Object.fromEntries(
@@ -128,6 +155,81 @@ const report = {
   ),
 };
 addPilotQa(report, "aacr", 6);
+
+function sixSuiteReport() {
+  const value = structuredClone(report);
+  value.schema_version = 3;
+  value.aacr_scope = { run_queries: 7, semantic_queries: 6 };
+  for (const row of value.rows.filter((row) => row.suite === "aacr"))
+    row.lookup_control = {
+      task_id: "Q09",
+      baseline: { file_recall_at_10: 1, entity_recall_at_10: 1 },
+      candidate: { file_recall_at_10: 1, entity_recall_at_10: 1 },
+    };
+  value.pdf_identity = pdfComparisonIdentity(pdfReport());
+  for (const mode of ["hybrid", "fts", "vector"])
+    value.rows.push({
+      suite: "pdf",
+      mode,
+      model: PDF_MODEL,
+      metrics: Object.fromEntries(
+        PDF_METRICS.map((key) => [
+          key,
+          { baseline: 0.25, candidate: 0.5, delta: 0.25 },
+        ]),
+      ),
+    });
+  return value;
+}
+
+test("current pinned workflow requires all eighteen rows and validates PDF identity and metrics", async (t) => {
+  const x = await fixture(t);
+  x.workflow = currentWorkflow;
+  const value = sixSuiteReport();
+  const checked = validateComparison(value, request, { includesPdf: true });
+  assert.equal(checked.rows.length, 18);
+  assert.deepEqual(Object.keys(checked.rows[15].metrics), PDF_METRICS);
+  await x.write("comparison/summary.json", value);
+  await publish(x);
+  assert.match(x.messages()[0][1].body, /✅ Complete/);
+  assert.match(x.messages()[0][1].body, /ViDoRe v3 HR · PDF/);
+  assert.match(x.messages()[0][1].body, /Page nDCG@10/);
+  for (const mutate of [
+    (r) => {
+      r.rows.pop();
+    },
+    (r) => {
+      delete r.pdf_identity;
+    },
+    (r) => {
+      r.pdf_identity.inputs.qrels_sha256 = "0".repeat(64);
+    },
+    (r) => {
+      r.pdf_identity.scoring.scorer_sha256 = "0".repeat(64);
+    },
+    (r) => {
+      r.pdf_identity.repetitions = 1;
+    },
+    (r) => {
+      r.pdf_identity.model_identity = { kind: "provider-alias" };
+    },
+    (r) => {
+      r.rows[15].metrics.page_recip_rank.delta = 0;
+    },
+    (r) => {
+      r.rows[15].metrics.page_recall_at_100.baseline = null;
+    },
+  ]) {
+    const invalid = structuredClone(value);
+    mutate(invalid);
+    assert.throws(() =>
+      validateComparison(invalid, request, { includesPdf: true }),
+    );
+  }
+  await x.write("comparison/summary.json", report);
+  await publish(x);
+  assert.match(x.messages()[1][1].body, /Failed \/ incomplete/);
+});
 
 async function fixture(t) {
   const directory = await mkdtemp(join(tmpdir(), "retrieval-pr-comment-"));

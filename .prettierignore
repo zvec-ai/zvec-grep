@@ -6,3 +6,9 @@ package-lock.json
 *.tgz
 *.md
 rust/
+
+# Frozen HR source records are byte-hashed evidence.
+benchmarks/zg-retrieval/pdf/hr/manifest.frozen.json
+benchmarks/zg-retrieval/pdf/hr/queries.raw.json
+benchmarks/zg-retrieval/pdf/hr/qrels.raw.json
+benchmarks/zg-retrieval/pdf/hr/corpus-map.json

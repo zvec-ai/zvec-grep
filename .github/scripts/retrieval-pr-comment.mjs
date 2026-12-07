@@ -9,6 +9,12 @@ import {
   validateQ09Scores,
 } from "../../benchmarks/zg-retrieval/expansion/compare.mjs";
 import { QUALITY_METRICS } from "../../benchmarks/zg-retrieval/reports/ci.mjs";
+import {
+  PDF_METRICS,
+  PDF_MODEL,
+  PDF_CORPUS_ID,
+  validatePdfIdentity,
+} from "../../benchmarks/zg-retrieval/reports/pdf.mjs";
 import { QA_SCORING } from "../../benchmarks/zg-retrieval/core/suite.mjs";
 import { validateIndexCounts } from "../../benchmarks/zg-retrieval/core/index-counts.mjs";
 import { validateIndexSettings } from "../../benchmarks/zg-retrieval/core/index-settings.mjs";
@@ -33,6 +39,7 @@ const aacrSemanticTasks = pilotLocks.aacr.tasks.filter(
   (task) => task.evaluation_role !== "lookup_control",
 ).length;
 const expectedCorpusIds = {
+  pdf: [PDF_CORPUS_ID],
   sweqa: trustedJson("../../benchmarks/zg-retrieval/data/source.lock.json")
     .repositories.map(({ repository, commit }) => `${repository}@${commit}`)
     .sort(),
@@ -164,13 +171,44 @@ function validateDiagnostic(
 export function validateComparison(
   report,
   request,
-  { harnessCommit, includesAacr = true } = {},
+  { harnessCommit, includesAacr = true, includesPdf = false } = {},
 ) {
   assert.ok(
-    [1, 2].includes(report.schema_version),
+    [1, 2, 3].includes(report.schema_version),
     "Unsupported comparison schema",
   );
-  const hasControl = report.schema_version === 2;
+  const hasControl = report.schema_version >= 2;
+  assert.equal(
+    report.schema_version === 3,
+    includesPdf,
+    "PDF suite coverage differs from the pinned benchmark workflow",
+  );
+  const pdfIdentity = includesPdf
+    ? validatePdfIdentity(report.pdf_identity ?? {})
+    : null;
+  if (includesPdf) {
+    assert.ok(includesAacr, "PDF comparison requires all preceding suites");
+    assert.equal(
+      pdfIdentity.model,
+      PDF_MODEL,
+      "Unexpected PDF embedding model",
+    );
+    assert.equal(
+      pdfIdentity.model_identity?.kind,
+      "local-artifacts",
+      "PDF comparison requires verified local model artifacts",
+    );
+    assert.match(
+      pdfIdentity.model_identity.sha256 ?? "",
+      /^[a-f0-9]{64}$/,
+      "Missing PDF model identity",
+    );
+  } else
+    assert.equal(
+      report.pdf_identity,
+      undefined,
+      "Unexpected PDF identity in legacy comparison",
+    );
   if (hasControl) {
     assert.ok(includesAacr, "Comparison schema 2 requires AACR");
     assert.deepEqual(
@@ -219,7 +257,7 @@ export function validateComparison(
     );
   }
   const pilots = includesAacr ? PILOT_NAMES : legacyPilots;
-  const suites = ["sweqa", ...pilots];
+  const suites = ["sweqa", ...pilots, ...(includesPdf ? ["pdf"] : [])];
   assert.ok(
     Array.isArray(report.rows) && report.rows.length === suites.length * 3,
     "Incomplete suite/mode coverage",
@@ -327,7 +365,9 @@ export function validateComparison(
           const model =
             suite === "sweqa"
               ? "local/potion-code-16m-v2"
-              : PILOT_SUITES[suite].model;
+              : suite === "pdf"
+                ? PDF_MODEL
+                : PILOT_SUITES[suite].model;
           for (const corpus of settings.corpora)
             if (corpus.model !== null)
               assert.equal(corpus.model, model, "Unexpected indexed model");
@@ -346,14 +386,18 @@ export function validateComparison(
       const model =
         suite === "sweqa"
           ? "local/potion-code-16m-v2"
-          : PILOT_SUITES[suite].model;
+          : suite === "pdf"
+            ? PDF_MODEL
+            : PILOT_SUITES[suite].model;
       assert.equal(row.model, model, "Unexpected embedding model");
       const metrics = {};
       const hasPilotQa = Object.hasOwn(pilotQaGold, suite);
-      for (const metric of [
-        ...QUALITY_METRICS,
-        ...(hasPilotQa ? PILOT_FILE_RECALL_METRICS : []),
-      ]) {
+      for (const metric of suite === "pdf"
+        ? PDF_METRICS
+        : [
+            ...QUALITY_METRICS,
+            ...(hasPilotQa ? PILOT_FILE_RECALL_METRICS : []),
+          ]) {
         const cell = row.metrics?.[metric];
         assert.ok(
           [cell?.baseline, cell?.candidate].every(
@@ -451,6 +495,7 @@ export function validateComparison(
       commit: request.candidate.commit,
     },
     harness_commit: report.harness_commit,
+    ...(includesPdf ? { pdf_identity: pdfIdentity } : {}),
     ...(report.index_counts === undefined ? {} : { index_counts: indexCounts }),
     ...(report.index_settings === undefined
       ? {}
@@ -571,7 +616,16 @@ async function readComparisonVersion(github, repo, run) {
     ),
   );
   const includesAacr = jobs.includes("aacr");
-  const expected = ["sweqa", ...(includesAacr ? PILOT_NAMES : legacyPilots)];
+  const includesPdf = jobs.includes("pdf");
+  assert.ok(
+    !includesPdf || includesAacr,
+    "PDF workflow is missing preceding suites",
+  );
+  const expected = [
+    "sweqa",
+    ...(includesAacr ? PILOT_NAMES : legacyPilots),
+    ...(includesPdf ? ["pdf"] : []),
+  ];
   assert.ok(
     expected.every((suite) => jobs.includes(suite)),
     "Missing suite job",
@@ -582,7 +636,7 @@ async function readComparisonVersion(github, repo, run) {
     expected.sort(),
     "Unsupported benchmark suite dependencies",
   );
-  return { harnessCommit, includesAacr };
+  return { harnessCommit, includesAacr, includesPdf };
 }
 
 export async function publish({ github, context, core, directory }) {

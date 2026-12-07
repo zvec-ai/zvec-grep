@@ -1,16 +1,16 @@
 # ZG Retrieval-only benchmark
 
-Compare FTS, Vector and Hybrid search on five frozen suites. Each request uses the original question through the Rust public MCP search interface; there is no answering agent, query rewriting or LLM judge.
+Compare FTS, Vector and Hybrid search on six frozen suites. Each request uses the original question. The five code/text suites use the Rust public MCP search interface; the complete PDF suite uses public direct CLI detail output. There is no answering agent, query rewriting or LLM judge.
 
-The independent [ViDoRe v3 PDF pilot](pdf/README.md) adds 8 complete PDFs,
-314 pages and 20 frozen text-evidence queries for PDF regression testing. It
-reuses shared execution, candidate installation, index audits and file scoring;
-public CLI detail supplies actual Source text plus diagnostic page/box metadata.
-The current result uses Bekko and complete Gold text containment. Run it
-separately; it does not alter the four existing suites or CI.
+The [complete ViDoRe v3 HR suite](pdf/hr/README.md) adds 14 complete PDFs,
+1,110 pages and all 318 original English queries to the same manual, PR and
+base/head CI paths, combined results and trace artifacts. The earlier
+[PDF text-evidence pilot](pdf/README.md) remains a separate 8-PDF, 314-page,
+20-query experiment with Source-text containment scoring; its results are not
+the full HR page scores.
 
-The [dataset-independent PDF page evaluator](pdf/page-evaluation.md) adds a
-separate page-ranking protocol and a pinned CPU `pytrec_eval` scorer. It accepts
+The [dataset-independent PDF page evaluator](pdf/page-evaluation.md) supplies
+the page-ranking protocol and pinned CPU `pytrec_eval` scorer. It also accepts
 explicit manifests, original queries and qrels without choosing a dataset.
 Page evaluation uses the CLI's Matched page references when available, records
 whole-entity fallbacks otherwise, and retains native entity order. Its offline
@@ -25,27 +25,31 @@ retrieval; compare candidate versions only under the same page protocol.
 | [Manual single-version run](../../.github/workflows/retrieval-only.yml) | **Retrieval-only → Run workflow**. The workflow ref selects the harness; `candidate_ref` selects the Rust candidate and defaults to `main`. Enable `gold_stages` for traces. |
 | [Manual paired comparison](../../.github/workflows/retrieval-pr.yml) | **Retrieval-only PR → Run workflow**. Supply full `baseline_sha` / `candidate_sha` and `baseline_repository` / `candidate_repository` (`owner/name`). This does not post a PR comment. |
 
-All four suites build their indexes with `--fts-lang zh` (Jieba with lowercase). For older candidates whose index help predates language presets, the harness uses their built-in Jieba default. The index evidence records the FTS arguments used for each candidate.
+The five code/text suites build their indexes with `--fts-lang zh` (Jieba with lowercase). For older candidates whose index help predates language presets, the harness uses their built-in Jieba default. The PDF suite preserves the candidate's default FTS language settings. Index evidence records the arguments and observed settings.
 
-All runs include all three modes. Paired runs use the same harness and configured local models, build separate fresh indexes, and enable stage capture on both versions. They do not run answering-agent E2E tests or receive remote model credentials.
+All runs include all three modes. Paired runs use the same harness and configured local models, build separate fresh indexes, and request stage capture on both versions. Code/text traces expose internal stages when supported; PDF traces show native-to-page projection, with internal stages unavailable. Paired runs do not run answering-agent E2E tests or receive remote model credentials.
 
 Manual and comment runs require maintain/admin access for both the original actor and the re-run actor. See [benchmark setup](../README.md) for repository configuration. The [PR result publisher](../../.github/workflows/retrieval-pr-comment.yml) must be merged into the default branch before it can update comments; it ignores cancelled or outdated runs.
 
+The PDF-aware publisher and its trusted report modules must also reach the default branch before PR comments can display the sixth suite. An older publisher rejects the new comparison schema as incomplete; the branch's six-suite comparison and downloadable reports still run independently.
+
 ## Read the results
 
-The PR comment shows File/Entity quality tables and a **download link to `retrieval-trace.html`**. Download the HTML and open it locally: it is a single file, not a ZIP, and needs no server or external resources. It contains suite summaries, original questions, per-question FTS/Vector/Hybrid Recall, Gold IDs and stage ranks.
+The PR comment shows code/text File/Entity tables, PDF File/Page tables and a **download link to `retrieval-trace.html`**. Download the HTML and open it locally: it is a single file, not a ZIP, and needs no server or external resources. It contains suite summaries, original questions, per-question FTS/Vector/Hybrid Recall, Gold IDs and ranks. PDF rows distinguish native entity, selected entity and independent page ranks.
 
 **Artifacts expire after 14 days.** Save the reports and raw evidence if you need a longer-lived comparison.
 
 | Artifact | Contents |
 | --- | --- |
-| `retrieval-trace.html` | Interactive stage trace for paired runs; select suite, question, baseline/candidate and repetition. |
+| `retrieval-trace.html` | Interactive trace for paired runs; select suite, question, baseline/candidate and repetition. PDF shows the observed native-to-page projection. |
 | `retrieval-comparison` | Paired `summary.md` and `summary.json`; exact scores and deltas remain in JSON. |
-| `retrieval-results` | Single-version combined summary across all five suites. |
+| `retrieval-results` | Single-version combined summary across all six suites. |
 | `retrieval-{zg,beir,duretrieval,quarry,aacr}-report` | Suite scores and per-question results. SWE-QA20 also retains `report.json`, `report.md` and `scores.jsonl`. |
 | `retrieval-{zg,beir,duretrieval,quarry,aacr}-evidence` | Public requests/responses, corpus/model inventories and index status. |
+| `retrieval-pdf-report` | Complete HR `report.json` and `report.md`, including every query/mode/repetition. |
+| `retrieval-pdf-evidence` | Frozen inputs and source records, preparation log, raw compressed CLI responses, page runs, scorer outputs, package/model identities and harness snapshots. Installed consumers, indexed PDF copies and runtime homes are excluded; pinned source PDFs can be prepared again. |
 
-Paired runs prefix underlying artifacts with `retrieval-base-` or `retrieval-head-`. Combined report bundles retain stage sidecars as `reports/{suite}-gold-stages.json`.
+Paired runs prefix underlying artifacts with `retrieval-base-` or `retrieval-head-`. Combined report bundles retain available code/text stage sidecars as `reports/{suite}-gold-stages.json`; PDF does not capture internal retrieval stages.
 
 Equal comparison values appear once; changes show **baseline → candidate**. **N/A** means unavailable or unscored, never zero; **—** means a route did not run. Missing artifacts and failed questions remain visible. Invalid evidence fails CI even when a diagnostic partial table can be shown; quality scores have no arbitrary pass threshold.
 
@@ -58,6 +62,9 @@ Equal comparison values appear once; changes show **baseline → candidate**. **
 | DuRetrieval | 10 | 100,001 passages |
 | Quarry | 20 | 20 pinned preimages across eight languages |
 | AACR traces | 7 | Four pinned PR heads; six semantic diagnostics and one separately reported lookup control |
+| ViDoRe v3 HR | 318 | 14 complete PDFs; 1,110 physical pages and 1,731 original graded query/page judgments |
+
+The five code/text suites use these MCP inputs:
 
 | Mode | Public search input |
 | --- | --- |
@@ -65,17 +72,20 @@ Equal comparison values appear once; changes show **baseline → candidate**. **
 | FTS | `fts: [originalQuestion]` |
 | Vector | `vector: [originalQuestion]` |
 
-Requests use `preview: "full"`, `limit: 10`, `autoUpdate: false`, `freshness: eventual` and `preferSymbol: false`. Modes run **hybrid → fts → vector**, with **five calls per question/mode**. FTS and Vector omit `query` and the other route. Preview affects presentation, not native ranking or Entity matching.
+Code/text requests use `preview: "full"`, `limit: 10`, `autoUpdate: false`, `freshness: eventual` and `preferSymbol: false`. FTS and Vector omit `query` and the other route. Preview affects presentation, not native ranking or Entity matching.
+
+All suites run **hybrid → fts → vector**, with **five calls per question/mode**. PDF uses direct CLI detail output with refresh off, a **1,000-entity acquisition limit** and a **100-distinct-page export limit**: **318 × 3 × 5 = 4,770 calls**. Page selection uses explicit Matched references, falling back to whole-entity Pages only when Matched is absent. Native entity order is preserved; repeated support for a page does not increase its score. See the [full HR protocol and commands](pdf/hr/README.md).
 
 | Report value | Counting rule |
 | --- | --- |
-| File/Entity Hit@1/5/10, Recall@1/5/10, MRR@10, nDCG@10 | Average five calls within each question, then give scored questions equal weight. PR SWE-QA20 rows use QA diagnostic labels; legacy File scores stay separate. |
-| Stable Top 10 | The five ordered public result locations match exactly. |
-| Mean output (KiB) | Public MCP text UTF-8 bytes / 1024, using successful fifth calls only. |
+| Code/text File/Entity Hit@1/5/10, Recall@1/5/10, MRR@10, nDCG@10 | Average five calls within each question, then give scored questions equal weight. PR SWE-QA20 rows use QA diagnostic labels; legacy File scores stay separate. |
+| PDF File MRR@10; Page Recall@10, MRR@10, nDCG@10, Recall@100, RR (100) | Average five calls within each of the 318 questions, then give questions equal weight. File ranks retain native entity positions; page ranks are independent, distinct-page positions. Original positive grades define relevance; nDCG uses the original linear grades. RR (100) uses the complete exported run, distinct from MRR@10. |
+| Stable Top 10 | The five ordered public result locations match exactly; PDF compares the ordered first ten page IDs. |
+| Mean output (KiB) | Public MCP text or PDF CLI stdout UTF-8 bytes / 1024, using successful fifth calls only. |
 | Avg / P50 RT (ms) | All successful search calls, excluding indexing. Fixed mode order and shared caches prevent interpreting this as a controlled speed comparison. |
 | Indexed Entities / Fragments | Sum each independently built index once, without multiplying by modes or repetitions. Missing counts remain N/A. |
 
-Repeated chunks keep their native ranks. Entity matches require full containment of a Gold target in the same file; partial overlap is a miss. Unknown matches, missing annotations and parsing failures do not become zero scores. Gold and reports stay outside indexed sources. These development datasets diagnose retrieval regressions; their recorded positives do not establish exhaustive answer coverage.
+Repeated chunks keep their native ranks. Code/text Entity matches require full containment of a Gold target in the same file; partial overlap is a miss. Full HR scores original page judgments, not the older pilot's Entity text-containment rule. Unknown matches, missing annotations and parsing failures do not become zero scores. Gold and reports stay outside indexed sources. These development datasets diagnose retrieval regressions; their recorded positives do not establish exhaustive answer coverage. Suite scores remain separate rather than pooled across datasets.
 
 Frozen SWE-QA20 inputs are [the source lock](data/source.lock.json), [queries](data/queries.jsonl), [protocol](configs/protocol.json) and [Gold](gold/). Protocol `sweqa20-zg-rust-three-modes-mcp-full-v8` uses report schema 7. QA containment scoring is version 2. Compare matching protocols and Gold versions; legacy SWE-QA20 File nDCG retains its repository macro average.
 
@@ -84,6 +94,8 @@ See [SWE-QA20 design](zg-retrieval-only-sweqa20-design.md), [pilot data and scor
 AACR uses [seven enabled code-review queries](expansion/AACR.md) with the shared File and Entity scorers unchanged: six semantic queries are scored and one exact-lookup control is reported separately. Its labels are AI-reviewed development evidence, not human-validated or exhaustive.
 
 ## Gold coverage by retrieval stage
+
+This section describes the five code/text suites. PDF's shared HTML view contains native entity, selected entity and page ranks, plus original page Gold and raw-response identities. It does not observe internal FTS/vector pools or RRF/rule stages, and a page reference alone does not prove complete text extraction.
 
 PR comparisons enable capture automatically. For a single-version run, enable `gold_stages`; locally, pass `--gold-stages` to the SWE-QA20 or expansion runner. **The engine must support stage capture. Older binaries, including a baseline without that support, show N/A.** Missing stage data does not invalidate otherwise valid retrieval scores.
 
@@ -132,7 +144,7 @@ node benchmarks/zg-retrieval/run.mjs \
 node benchmarks/zg-retrieval/report.mjs "$retrieval_work/results"
 ```
 
-`--package` accepts a tarball or a directory containing exactly one `.tgz`. Use a new output directory and fresh corpus; existing indexes are rejected. Model downloads and compiled packages may be cached, but corpus indexes are not reused. See [pilot local commands](expansion/README.md) for the other suites.
+`--package` accepts a tarball or a directory containing exactly one `.tgz`. Use a new output directory and fresh corpus; existing indexes are rejected. Model downloads and compiled packages may be cached, but corpus indexes are not reused. See [pilot local commands](expansion/README.md) for the four expansion suites and [complete HR preparation and local CI commands](pdf/hr/README.md) for PDF.
 
 Add `--repository reflex-dev/reflex` or `--tasks reflex:6` for a subset smoke run. All three modes still execute; standalone `report.mjs` and CI require the complete 20-question suite.
 
@@ -167,4 +179,6 @@ These commands rescore saved SWE-QA20 responses; they do not rerun retrieval. Pr
 | `metrics/` | File/Entity matching, ranking scores and stage coverage |
 | `reports/` | Validation, comparisons and HTML rendering |
 | `expansion/` | Pilot configuration, corpus preparation and runners |
+| `pdf/hr/`, `pdf/ci-run.mjs` | Frozen complete HR source records, verified preparation and the sixth CI suite |
+| `pdf/page-*.mjs`, `pdf/page-score.py` | Dataset-independent native-to-page acquisition/replay and pinned page scoring |
 | `configs/`, `data/`, `gold/` | Pinned protocol, source/query records and labels |

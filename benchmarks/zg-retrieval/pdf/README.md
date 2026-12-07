@@ -1,5 +1,10 @@
 # PDF retrieval benchmark · current Bekko result
 
+The [complete ViDoRe v3 HR CI suite](hr/README.md) runs all 14 PDFs,
+1,110 pages and 318 English queries through the shared manual, PR and base/head
+comparison workflows, reports and trace artifacts. Its original page-qrel scores
+are separate from this older 8-PDF, 20-query text-evidence pilot.
+
 For new datasets, use the [independent page evaluation tool](page-evaluation.md).
 It accepts explicit corpus/query/qrels inputs and counts distinct page ranks.
 This page documents the existing frozen text-evidence pilot and its results.

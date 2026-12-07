@@ -28,6 +28,7 @@ import {
   NativeIndexProductError,
 } from "../engines/zg/snapshot.mjs";
 import { parseDetail } from "./parse.mjs";
+import { writePageReport } from "./page-report-io.mjs";
 import {
   PAGE_PROTOCOL,
   validateManifest,
@@ -75,18 +76,34 @@ export function pageQueryArguments(
   ];
 }
 
-async function candidateIdentity(cli) {
+export async function candidateIdentity(cli) {
   const files = [];
-  for (const name of (await readdir(dirname(cli))).sort()) {
-    if (
-      name !== basename(cli) &&
-      !/\.(?:dylib|dll)$|\.so(?:\.[\d.]+)?$/.test(name)
-    )
-      continue;
-    const p = join(dirname(cli), name);
-    if ((await stat(p)).isFile())
-      files.push({ name, sha256: await fileHash(p) });
+  const directories = [{ path: dirname(cli), prefix: "" }];
+  // Native npm packages put the executable in bin/ and runtime libraries in
+  // lib/. Flat standalone packages keep both together. Audit both layouts.
+  if (basename(dirname(cli)) === "bin") {
+    const lib = resolve(dirname(cli), "../lib");
+    try {
+      if ((await stat(lib)).isDirectory())
+        directories.push({ path: lib, prefix: "lib/" });
+    } catch (error) {
+      if (error.code !== "ENOENT") throw error;
+    }
   }
+  for (const directory of directories)
+    for (const name of (await readdir(directory.path)).sort()) {
+      if (
+        name !== basename(cli) &&
+        !/\.(?:dylib|dll)$|\.so(?:\.[\d.]+)?$/.test(name)
+      )
+        continue;
+      const p = join(directory.path, name);
+      if ((await stat(p)).isFile())
+        files.push({
+          name: `${directory.prefix}${name}`,
+          sha256: await fileHash(p),
+        });
+    }
   return { cli, files, sha256: objectHash(files) };
 }
 
@@ -414,6 +431,9 @@ export async function executePageRun(
             if (!result) startupError = error;
           }
           call.elapsed_ms = performance.now() - started;
+          call.output_bytes = result
+            ? Buffer.byteLength(result.stdout ?? "", "utf8")
+            : null;
           const evidenceName = `query-${String(report.calls.length + 1).padStart(6, "0")}.json.gz`;
           await writeFile(
             join(evidence, evidenceName),
@@ -547,7 +567,7 @@ export async function executePageRun(
     report.error = String(error);
     throw error;
   } finally {
-    await writeJson(join(output, "report.json"), report);
+    await writePageReport(join(output, "report.json"), report);
   }
   return report;
 }
