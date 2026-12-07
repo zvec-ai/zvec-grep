@@ -2378,12 +2378,62 @@ mod tests {
         (manager, watchers, sender)
     }
 
-    #[tokio::test]
-    async fn manual_updates_replace_the_watcher_once_without_replaying_configuration() {
+    fn manual_reconfiguration_options(root: &std::path::Path) -> IndexOptions {
         use zg_engine::api::index::{
             embedding::{EmbeddingSelection, EmbeddingSelectionSource},
             options::{Device, EmbeddingModelSpec, ScanRulesUpdate},
         };
+
+        IndexOptions {
+            root: Some(root.to_path_buf()),
+            rebuild: true,
+            reset_paths: true,
+            allow_remote: true,
+            embedding_concurrency: Some(8),
+            lock_timeout_ms: Some(500),
+            api_key: Some("saved-key".into()),
+            runtime_api_key: Some("one-operation-key".into()),
+            endpoint: Some("https://once.example.test/embedding".into()),
+            device: Some(Device::Cpu),
+            runtime_device: Some(Device::Auto),
+            model_cache: Some("saved-cache".into()),
+            runtime_model_cache: Some("temporary-cache".into()),
+            embedding: Some(EmbeddingModelSpec {
+                reference: "qwen/text-embedding-v4".into(),
+                revision: None,
+                cache_dir: None,
+                endpoint: None,
+                device: Device::Cpu,
+            }),
+            embedding_default: Some(EmbeddingSelection {
+                model: "local/bekko-256-int8".into(),
+                source: EmbeddingSelectionSource::Automatic,
+                analysis: None,
+            }),
+            authorized_remote: vec![zg_engine::authorization::IndexAuthorization {
+                root: root.to_path_buf(),
+                workspace_roots: vec![root.to_path_buf()],
+                model: "qwen/text-embedding-v4".into(),
+                endpoint: "https://once.example.test/embedding".into(),
+                endpoint_host: "once.example.test".into(),
+            }],
+            scan: ScanRulesUpdate {
+                globs: Some(vec!["*.rs".into()]),
+                include_hidden: Some(false),
+                max_depth: Some(None),
+                ..ScanRulesUpdate::default()
+            },
+            fts: zg_engine::api::index::FtsConfigUpdate {
+                tokenizer: Some("standard".into()),
+                ..Default::default()
+            },
+            graph_indexing: Some(true),
+            ..IndexOptions::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn manual_updates_replace_the_watcher_once_without_replaying_configuration() {
         let workspace = tempdir().expect("workspace");
         let root = workspace.path().canonicalize().expect("root");
         let executor = Arc::new(RecordingExecutor::default());
@@ -2399,55 +2449,7 @@ mod tests {
             .await
             .expect("initial index");
         manager
-            .submit_index(
-                IndexOptions {
-                    root: Some(root.clone()),
-                    rebuild: true,
-                    reset_paths: true,
-                    allow_remote: true,
-                    embedding_concurrency: Some(8),
-                    lock_timeout_ms: Some(500),
-                    api_key: Some("saved-key".into()),
-                    runtime_api_key: Some("one-operation-key".into()),
-                    endpoint: Some("https://once.example.test/embedding".into()),
-                    device: Some(Device::Cpu),
-                    runtime_device: Some(Device::Auto),
-                    model_cache: Some("saved-cache".into()),
-                    runtime_model_cache: Some("temporary-cache".into()),
-                    embedding: Some(EmbeddingModelSpec {
-                        reference: "qwen/text-embedding-v4".into(),
-                        revision: None,
-                        cache_dir: None,
-                        endpoint: None,
-                        device: Device::Cpu,
-                    }),
-                    embedding_default: Some(EmbeddingSelection {
-                        model: "local/bekko-256-int8".into(),
-                        source: EmbeddingSelectionSource::Automatic,
-                        analysis: None,
-                    }),
-                    authorized_remote: vec![zg_engine::authorization::IndexAuthorization {
-                        root: root.clone(),
-                        workspace_roots: vec![root.clone()],
-                        model: "qwen/text-embedding-v4".into(),
-                        endpoint: "https://once.example.test/embedding".into(),
-                        endpoint_host: "once.example.test".into(),
-                    }],
-                    scan: ScanRulesUpdate {
-                        globs: Some(vec!["*.rs".into()]),
-                        include_hidden: Some(false),
-                        max_depth: Some(None),
-                        ..ScanRulesUpdate::default()
-                    },
-                    fts: zg_engine::api::index::FtsConfigUpdate {
-                        tokenizer: Some("standard".into()),
-                        ..Default::default()
-                    },
-                    graph_indexing: Some(true),
-                    ..IndexOptions::default()
-                },
-                true,
-            )
+            .submit_index(manual_reconfiguration_options(&root), true)
             .await
             .expect("manual reconfiguration");
         assert_eq!(watchers.watches.lock().expect("watches").len(), 2);
