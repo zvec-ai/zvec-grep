@@ -38,10 +38,12 @@ cached separately.
   Storage returns to shared, read-only access before serving the request.
   Search, status, and automatic refresh checks use this same recovery path;
   unrelated storage failures remain errors.
-- **Compatibility.** `indexVersion` determines index compatibility.
+- **Compatibility.** ZG checks the index format and embedding configuration.
   The current format is v3, with PDF source mappings. Incompatible indexes
   require `zg --index --rebuild`. Rebuilding a readable v2 manifest preserves
   embedding, scan and graph settings; explicit options override saved settings.
+  Model2Vec indexes built with the former 1,024-token limit also require a
+  rebuild before searching or refreshing. Rebuilding keeps their saved settings.
   Unreadable settings must be supplied again.
 
 ## Read and write coordination

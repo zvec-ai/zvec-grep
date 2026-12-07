@@ -127,22 +127,22 @@ fn metadata(entry: EmbeddingCatalogEntry) -> Value {
     let (batch, limit, semantics) = match entry {
         EmbeddingCatalogEntry::Bekko(e) => (
             e.max_batch_size,
-            e.max_input_tokens,
+            Some(e.max_input_tokens),
             json!({"dtype":"row-wise-int8","normalize":true,"pooling":"FP32 mean retaining unknown ids","query_prefix":null,"document_prefix":null}),
         ),
         EmbeddingCatalogEntry::LlamaCpp(e) => (
             e.max_batch_size,
-            e.context_size,
+            Some(e.context_size),
             json!({"format":e.format,"dtype":"Q8_0","pooling":"native model metadata","normalize":false}),
         ),
         EmbeddingCatalogEntry::Model2Vec(e) => (
             e.max_batch_size,
-            e.max_input_tokens,
+            None,
             json!({"dtype":"safetensors","normalize":e.normalize,"pooling":"mean excluding unknown ids","query_prefix":e.query_prefix,"document_prefix":e.document_prefix}),
         ),
         EmbeddingCatalogEntry::Transformers(e) => (
             e.max_batch_size,
-            e.max_input_tokens,
+            Some(e.max_input_tokens),
             json!({"dtype":e.dtype,"pooling":e.pooling,"normalize":e.normalize,"query_prefix":e.query_prefix,"document_prefix":e.document_prefix}),
         ),
         EmbeddingCatalogEntry::Qwen(_) => panic!("local only"),

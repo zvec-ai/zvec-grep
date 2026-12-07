@@ -212,6 +212,12 @@ class AccountingTests(unittest.TestCase):
 
 
 class WorkflowTests(unittest.TestCase):
+    def test_uncapped_model_keeps_the_requested_input_lengths(self):
+        model = dict(model="local/potion-code-16m-v2", backend="model2vec",
+                     max_input_tokens=None, max_batch_size=256)
+        cases = matrix_cases([model], ["cpu"], [1], [1024, 2048], [1])
+        self.assertEqual([case["input_tokens"] for case in cases], [1024, 2048])
+
     def test_workload_keeps_requested_words_batches_and_clients(self):
         model = dict(model="local/test",backend="transformers",max_input_tokens=32,max_batch_size=4)
         cases = matrix_cases([model], ["cpu"], [1,8], [64], [1,16])

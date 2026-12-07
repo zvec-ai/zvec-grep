@@ -177,7 +177,36 @@ pub(crate) fn inspect_workspace_manifest(
             });
         }
     };
+    if let Some(reason) = model2vec_rebuild_reason(&workspace) {
+        return Ok(ManifestState::RebuildRequired {
+            source_root: source_root.to_path_buf(),
+            actual_version: Some(version),
+            rebuild_settings: Some(Box::new(workspace)),
+            reason,
+        });
+    }
     Ok(ManifestState::Current(Box::new(workspace)))
+}
+
+/// Published `Model2Vec` descriptors with a hard token limit used prefix-only
+/// pooling. Keep their settings for a fresh build without reusing any vectors.
+fn model2vec_rebuild_reason(workspace: &Workspace) -> Option<String> {
+    use crate::models::{EmbeddingCatalogEntry, get_embedding_model_catalog_entry};
+
+    let descriptor = workspace.index().descriptor()?;
+    std::iter::once(descriptor.default_embedding_model())
+        .chain(descriptor.embedding_routes().values())
+        .find_map(|model| {
+            let limit = model.max_input_tokens()?;
+            let reference = model.model().reference();
+            matches!(
+                get_embedding_model_catalog_entry(&reference),
+                Some(EmbeddingCatalogEntry::Model2Vec(_))
+            )
+            .then(|| {
+                format!("index uses {reference} with the previous {limit}-token embedding limit")
+            })
+        })
 }
 
 /// Decode the JSON object before interpreting the version-specific schema.
@@ -400,6 +429,53 @@ mod tests {
             IndexState::Enabled(Box::new(descriptor)),
         )
         .expect("manifest")
+    }
+
+    #[test]
+    fn only_capped_model2vec_routes_require_a_new_index_generation() {
+        let directory = tempdir().expect("workspace");
+        let layout = WorkspaceLayout::new(directory.path().join(".zvec-grep")).expect("layout");
+        fs::create_dir(layout.storage_dir()).expect("storage directory");
+        let mut value = serde_json::to_value(fixture_manifest(&layout)).expect("manifest");
+        let descriptor = &mut value["index"]["descriptor"];
+        let mut route = descriptor["defaultEmbeddingModel"].clone();
+        // A non-Model2Vec default must not hide a Model2Vec code route.
+        for (name, limit, compatible) in [
+            ("potion-code-16m-v2", Some(1024), false),
+            ("potion-retrieval-32m", Some(1024), false),
+            ("potion-multilingual-128m", Some(1024), false),
+            ("potion-code-16m-v2", None, true),
+            ("bekko-256-int8", Some(1024), true),
+        ] {
+            route["model"]["name"] = serde_json::json!(name);
+            route["maxInputTokens"] = serde_json::json!(limit);
+            if limit.is_none() {
+                route["chunkTargetTokens"] = serde_json::json!(1024);
+            } else {
+                route
+                    .as_object_mut()
+                    .expect("route object")
+                    .remove("chunkTargetTokens");
+            }
+            value["index"]["descriptor"]["embeddingRoutes"]["code"] = route.clone();
+            let bytes = serde_json::to_vec(&value).expect("serialize manifest");
+            fs::write(layout.manifest_path(), bytes).expect("write manifest");
+            let state = inspect_workspace_manifest(directory.path(), &layout).expect("state");
+            if compatible {
+                assert!(matches!(state, ManifestState::Current(_)), "{name}");
+            } else {
+                let ManifestState::RebuildRequired {
+                    reason,
+                    rebuild_settings,
+                    ..
+                } = state
+                else {
+                    panic!("expected {name} route to require a rebuild");
+                };
+                assert!(reason.contains(name));
+                assert!(rebuild_settings.is_some());
+            }
+        }
     }
 
     #[test]

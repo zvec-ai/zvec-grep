@@ -149,7 +149,7 @@ pub(crate) struct Model2VecConfig {
     pub(crate) dimension: usize,
     pub(crate) metric: EmbeddingMetric,
     pub(crate) normalize: bool,
-    pub(crate) max_input_tokens: usize,
+    pub(crate) chunk_target_tokens: usize,
     pub(crate) max_batch_size: usize,
     pub(crate) default_concurrency: usize,
     pub(crate) query_prefix: Option<&'static str>,

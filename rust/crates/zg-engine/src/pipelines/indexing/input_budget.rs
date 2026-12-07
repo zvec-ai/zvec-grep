@@ -11,18 +11,18 @@ const TOKEN_DENSE_PERCENT: usize = 30;
 const CHUNK_OVERLAP_PERCENT: usize = 15;
 
 pub(super) fn index_chunk_options(
-    max_input_tokens: Option<usize>,
+    chunk_target_tokens: Option<usize>,
     text: Option<&str>,
 ) -> ChunkOptions {
-    let Some(max_input_tokens) = max_input_tokens else {
+    let Some(chunk_target_tokens) = chunk_target_tokens else {
         return ChunkOptions::default();
     };
-    let chars_per_100_tokens = if is_token_dense_text(text, max_input_tokens) {
+    let chars_per_100_tokens = if is_token_dense_text(text, chunk_target_tokens) {
         TOKEN_DENSE_CHARS_PER_100_TOKENS
     } else {
         DEFAULT_CHARS_PER_100_TOKENS
     };
-    let budget = chunk_budget(max_input_tokens, chars_per_100_tokens);
+    let budget = chunk_budget(chunk_target_tokens, chars_per_100_tokens);
     ChunkOptions {
         max_chunk_chars: Some(budget.max_length),
         chunk_overlap_chars: Some(budget.overlap),
@@ -32,20 +32,22 @@ pub(super) fn index_chunk_options(
 /// Report both policies without reading source text or preparing a model runtime.
 pub(super) fn embedding_input_budget(
     max_input_tokens: Option<usize>,
+    chunk_target_tokens: Option<usize>,
 ) -> Option<EmbeddingInputBudget> {
-    let max_input_tokens = max_input_tokens?;
+    let target = chunk_target_tokens?;
     Some(EmbeddingInputBudget {
         max_input_tokens,
+        chunk_target_tokens: Some(target),
         unit: "utf16_code_units".to_owned(),
         rounding: "floor".to_owned(),
         overlap_percent: CHUNK_OVERLAP_PERCENT,
-        normal: chunk_budget(max_input_tokens, DEFAULT_CHARS_PER_100_TOKENS),
-        dense: chunk_budget(max_input_tokens, TOKEN_DENSE_CHARS_PER_100_TOKENS),
+        normal: chunk_budget(target, DEFAULT_CHARS_PER_100_TOKENS),
+        dense: chunk_budget(target, TOKEN_DENSE_CHARS_PER_100_TOKENS),
     })
 }
 
-fn chunk_budget(max_input_tokens: usize, chars_per_100_tokens: usize) -> ChunkInputBudget {
-    let max_chunk_chars = max_input_tokens.saturating_mul(chars_per_100_tokens) / 100;
+fn chunk_budget(target: usize, chars_per_100_tokens: usize) -> ChunkInputBudget {
+    let max_chunk_chars = target.saturating_mul(chars_per_100_tokens) / 100;
     ChunkInputBudget {
         chars_per_100_tokens,
         max_length: max_chunk_chars.max(1),
@@ -53,12 +55,12 @@ fn chunk_budget(max_input_tokens: usize, chars_per_100_tokens: usize) -> ChunkIn
     }
 }
 
-fn is_token_dense_text(text: Option<&str>, max_input_tokens: usize) -> bool {
+fn is_token_dense_text(text: Option<&str>, target: usize) -> bool {
     let Some(text) = text else {
         return false;
     };
     let utf16 = text.encode_utf16().collect::<Vec<_>>();
-    if utf16.len() <= max_input_tokens.saturating_mul(TOKEN_DENSE_CHARS_PER_100_TOKENS) / 100 {
+    if utf16.len() <= target.saturating_mul(TOKEN_DENSE_CHARS_PER_100_TOKENS) / 100 {
         return false;
     }
     if utf16.len() <= TOKEN_DENSE_WINDOW_CHARS {
@@ -117,21 +119,23 @@ mod tests {
     }
 
     #[test]
-    fn no_model_token_limit_means_no_chunk_override() {
+    fn no_chunk_target_means_no_chunk_override() {
         assert_eq!(
             index_chunk_options(None, Some("anything")),
             ChunkOptions::default()
         );
-        assert_eq!(embedding_input_budget(None), None);
+        assert_eq!(embedding_input_budget(None, None), None);
     }
 
     #[test]
     fn diagnostic_budgets_share_indexing_arithmetic_and_round_down() {
-        for (tokens, normal_length, normal_overlap, dense_overlap) in
-            [(1_024, 1_894, 284, 153), (128_000, 236_800, 35_520, 19_200)]
-        {
-            let budget = embedding_input_budget(Some(tokens)).expect("known model limit");
-            assert_eq!(budget.max_input_tokens, tokens);
+        for (limit, tokens, normal_length, normal_overlap, dense_overlap) in [
+            (None, 1_024, 1_894, 284, 153),
+            (Some(128_000), 128_000, 236_800, 35_520, 19_200),
+        ] {
+            let budget = embedding_input_budget(limit, Some(tokens)).expect("known chunk target");
+            assert_eq!(budget.max_input_tokens, limit);
+            assert_eq!(budget.chunk_target_tokens, Some(tokens));
             assert_eq!(budget.unit, "utf16_code_units");
             assert_eq!(budget.rounding, "floor");
             assert_eq!(budget.overlap_percent, 15);

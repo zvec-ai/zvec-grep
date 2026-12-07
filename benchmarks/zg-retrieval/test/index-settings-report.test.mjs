@@ -47,6 +47,22 @@ test("reports display collected budgets, units and unknown baseline without gues
   );
 });
 
+test("uncapped encoding preserves the reported fragment budget", () => {
+  const candidate = settings({
+    ...budget,
+    max_input_tokens: null,
+    chunk_target_tokens: 1024,
+  });
+  const comparison = indexSettingsComparisonMarkdown(
+    { baseline: settings(budget), candidate },
+    model,
+  );
+  assert.match(comparison, /1,024 tokens → unlimited/);
+  assert.match(comparison, /chunk target: \*\*1,024 tokens\*\*/);
+  assert.match(comparison, /normal \*\*1,894 \/ 284\*\*/);
+  assert.match(comparison, /dense \*\*1,024 \/ 153\*\*/);
+});
+
 test("remote model reports retain the larger configured budget", () => {
   const remote = summarizeIndexSettings([
     {

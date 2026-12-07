@@ -5,6 +5,7 @@ import { lstat, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
   QA_DIAGNOSTICS,
+  comparisonSettingsField,
   markdownVersionComparison,
   validateQ09Scores,
 } from "../../benchmarks/zg-retrieval/expansion/compare.mjs";
@@ -301,15 +302,17 @@ export function validateComparison(
     }
   }
   const indexSettings = {};
-  if (report.index_settings !== undefined) {
+  const settingsField = comparisonSettingsField(report);
+  const reportedSettings = report[settingsField];
+  if (reportedSettings !== undefined) {
     assert.ok(
-      report.index_settings &&
-        typeof report.index_settings === "object" &&
-        !Array.isArray(report.index_settings),
+      reportedSettings &&
+        typeof reportedSettings === "object" &&
+        !Array.isArray(reportedSettings),
       "Invalid index settings",
     );
     for (const suite of suites) {
-      const pair = report.index_settings[suite];
+      const pair = reportedSettings[suite];
       assert.ok(
         pair && typeof pair === "object" && !Array.isArray(pair),
         "Missing index settings comparison",
@@ -452,9 +455,9 @@ export function validateComparison(
     },
     harness_commit: report.harness_commit,
     ...(report.index_counts === undefined ? {} : { index_counts: indexCounts }),
-    ...(report.index_settings === undefined
+    ...(reportedSettings === undefined
       ? {}
-      : { index_settings: indexSettings }),
+      : { [settingsField]: indexSettings }),
     rows,
     errors: [],
   };

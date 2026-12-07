@@ -1074,7 +1074,7 @@ async fn extract_candidate(
     // The model is read after preparation, so a path with no text leaves the
     // index even when no embedding model is ready yet.
     let model = model_for_content(context, ContentKind::Text)?;
-    let options = index_chunk_options(model.info().max_input_tokens(), Some(source.text()));
+    let options = index_chunk_options(model.info().chunk_target_tokens(), Some(source.text()));
     let graph = context
         .workspace
         .index()

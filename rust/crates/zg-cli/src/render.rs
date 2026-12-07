@@ -943,14 +943,17 @@ Supported text embedding models (one per workspace):
   local/jina-embeddings-v2-base-code  local    text         768    8192  transformers
   local/multilingual-e5-small         local    text         384     512  transformers
   local/nomic-embed-text-v1.5         local    text         768    8192  transformers
-  local/potion-code-16m-v2            local    text         256    1024  model2vec
-  local/potion-multilingual-128m      local    text         256    1024  model2vec
-  local/potion-retrieval-32m          local    text         512    1024  model2vec
+  local/potion-code-16m-v2            local    text         256  no cap  model2vec
+  local/potion-multilingual-128m      local    text         256  no cap  model2vec
+  local/potion-retrieval-32m          local    text         512  no cap  model2vec
   local/qwen3-embedding-0.6b          local    text        1024    8192  llama-cpp
   qwen/qwen3-vl-embedding             remote   text        2560   32000  qwen
   qwen/qwen3.7-text-embedding         remote   text        1024  128000  qwen
   qwen/qwen3.7-text-embedding-flash   remote   text        1024  128000  qwen
   qwen/text-embedding-v4              remote   text        1024    8192  qwen
+
+TOKENS is the encoder input limit. Model2Vec uses a 1,024-token target for
+index chunking and embeds each resulting input in full.
 
 Local models are downloaded to the model cache on first use. Remote models
 require provider credentials plus --allow-remote or a Workspace authorization.

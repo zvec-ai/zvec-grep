@@ -184,7 +184,11 @@ pub mod result {
 
     #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
     pub struct EmbeddingInputBudget {
-        pub max_input_tokens: usize,
+        /// Configured per-input token limit, or null when the encoder has none.
+        pub max_input_tokens: Option<usize>,
+        /// Indexing target. Older diagnostics used `max_input_tokens` for both values.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub chunk_target_tokens: Option<usize>,
         pub unit: String,
         pub rounding: String,
         pub overlap_percent: usize,

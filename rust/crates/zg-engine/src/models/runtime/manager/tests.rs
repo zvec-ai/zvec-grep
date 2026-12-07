@@ -1077,6 +1077,7 @@ fn invalid_model_info_is_rejected_before_caching_or_leasing() {
         "dimension",
         "max_batch_size",
         "max_input_tokens",
+        "chunk_target_tokens",
         "max_image_bytes",
     ] {
         let creations = Arc::new(AtomicUsize::new(0));
@@ -1091,6 +1092,7 @@ fn invalid_model_info_is_rejected_before_caching_or_leasing() {
                     "dimension" => data["dimension"] = serde_json::json!(0),
                     "max_batch_size" => data["model"]["maxBatchSize"] = serde_json::json!(0),
                     "max_input_tokens" => data["maxInputTokens"] = serde_json::json!(0),
+                    "chunk_target_tokens" => data["chunkTargetTokens"] = serde_json::json!(0),
                     "max_image_bytes" => data["maxImageBytes"] = serde_json::json!(0),
                     _ => unreachable!(),
                 }

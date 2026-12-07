@@ -100,6 +100,18 @@ fn models_help_uses_the_rust_transformers_backend_name() {
 }
 
 #[test]
+fn models_help_distinguishes_chunk_targets_from_encoder_limits() {
+    let help = stdout(&["--help", "models"]);
+    let rows: Vec<_> = help
+        .lines()
+        .filter(|line| line.ends_with("  model2vec"))
+        .collect();
+    assert_eq!(rows.len(), 3);
+    assert!(rows.iter().all(|row| row.ends_with("no cap  model2vec")));
+    assert!(help.contains("1,024-token target for\nindex chunking"));
+}
+
+#[test]
 fn index_help_uses_root_paths_without_workspace_names() {
     let help = stdout(&["--index", "--help"]);
     assert!(help.contains("zg --index [root] --drop\n"));

@@ -25,7 +25,7 @@ async fn tokenizer_fixture(root: &Path, direction: Option<&str>) {
 
 async fn loaded_fixture(root: &Path) -> Model2VecEmbeddingModel {
     let mut entry = fixture_entry();
-    entry.max_input_tokens = 1024;
+    entry.chunk_target_tokens = 1024;
     entry.query_prefix = None;
     entry.document_prefix = None;
     entry.normalize = false;
@@ -66,7 +66,7 @@ async fn embed(
 }
 
 #[tokio::test]
-async fn catalog_limit_overrides_serialized_truncation_for_both_purposes() {
+async fn pools_all_tokens_across_tokenizer_and_chunk_boundaries_for_both_purposes() {
     for direction in [None, Some("Right"), Some("Left")] {
         let root = TempDir::new().expect("temporary tokenizer");
         tokenizer_fixture(root.path(), direction).await;
@@ -74,24 +74,22 @@ async fn catalog_limit_overrides_serialized_truncation_for_both_purposes() {
             .await
             .expect("original artifact");
         let model = loaded_fixture(root.path()).await;
-        assert_eq!(model.info().max_input_tokens(), Some(1024));
+        assert_eq!(model.info().max_input_tokens(), None);
         for purpose in [EmbeddingPurpose::Query, EmbeddingPurpose::Document] {
             let mut inputs = Vec::new();
-            for length in [1_usize, 511, 512, 513, 1023, 1024, 1025] {
-                // The suffix must affect pooling from token 513 through 1024.
+            let mut vectors = Vec::new();
+            for length in [1_usize, 511, 512, 513, 1023, 1024, 1025, 4097] {
                 let text =
                     "hello ".repeat(length.min(512)) + &"tail ".repeat(length.saturating_sub(512));
                 inputs.push(vec![Content::Code(text.clone())]);
                 let result = embed(&model, text, purpose).await;
-                assert_eq!(
-                    result.truncated,
-                    if length > 1024 { vec![0] } else { vec![] }
-                );
-                let retained = u32::try_from(length.min(1024)).expect("small token count");
+                assert!(result.truncated.is_empty());
+                let retained = u32::try_from(length).expect("small token count");
                 let hello = f64::from(retained.min(512)) / f64::from(retained);
                 assert!((f64::from(result.vectors[0][0]) - hello).abs() < 1e-7);
                 assert!((f64::from(result.vectors[0][1]) - (1.0 - hello)).abs() < 1e-7);
                 assert!(result.vectors[0][2].abs() < f32::EPSILON);
+                vectors.extend(result.vectors);
             }
             let batch = model
                 .embed(
@@ -103,13 +101,8 @@ async fn catalog_limit_overrides_serialized_truncation_for_both_purposes() {
                 )
                 .await
                 .expect("batch boundaries");
-            assert_eq!(batch.truncated, [6]);
-            // An extra token must be removed on the right, regardless of the artifact direction.
-            let exact = "hello ".repeat(512) + &"tail ".repeat(512);
-            assert_eq!(
-                embed(&model, exact.clone(), purpose).await.vectors,
-                embed(&model, exact + " hello", purpose).await.vectors
-            );
+            assert!(batch.truncated.is_empty());
+            assert_eq!(batch.vectors, vectors);
         }
         assert_eq!(
             tokio::fs::read(root.path().join("tokenizer.json"))
@@ -121,7 +114,7 @@ async fn catalog_limit_overrides_serialized_truncation_for_both_purposes() {
 }
 
 #[tokio::test]
-async fn unknowns_and_prefixes_respect_the_token_budget() {
+async fn ignores_unknown_tokens_and_keeps_prefixes_and_suffixes() {
     let root = TempDir::new().expect("temporary tokenizer");
     tokenizer_fixture(root.path(), Some("Right")).await;
     let mut model = loaded_fixture(root.path()).await;
@@ -129,25 +122,19 @@ async fn unknowns_and_prefixes_respect_the_token_budget() {
         let short = embed(&model, "hello tail missing".to_owned(), purpose).await;
         assert_eq!(short.vectors, [vec![0.5, 0.5, 0.0]]);
         assert!(short.truncated.is_empty());
-        let unknown_at_limit = embed(&model, "hello ".repeat(1023) + "missing tail", purpose).await;
-        assert_eq!(unknown_at_limit.vectors, [vec![1.0, 0.0, 0.0]]);
-        assert_eq!(unknown_at_limit.truncated, [0]);
+        let long = embed(&model, "hello ".repeat(1023) + "missing tail", purpose).await;
+        assert_eq!(long.vectors, [vec![1023.0 / 1024.0, 1.0 / 1024.0, 0.0]]);
+        assert!(long.truncated.is_empty());
     }
     model.entry.query_prefix = Some("hello ");
     model.entry.document_prefix = Some("tail ");
-    for purpose in [EmbeddingPurpose::Query, EmbeddingPurpose::Document] {
-        assert!(
-            embed(&model, "hello ".repeat(1023), purpose)
-                .await
-                .truncated
-                .is_empty()
-        );
-        assert_eq!(
-            embed(&model, "hello ".repeat(1024), purpose)
-                .await
-                .truncated,
-            [0]
-        );
+    for (purpose, expected) in [
+        (EmbeddingPurpose::Query, [0.5, 0.5, 0.0]),
+        (EmbeddingPurpose::Document, [0.0, 1.0, 0.0]),
+    ] {
+        let result = embed(&model, "missing ".repeat(1024) + "tail", purpose).await;
+        assert_eq!(result.vectors, [expected]);
+        assert!(result.truncated.is_empty());
     }
 }
 
@@ -156,11 +143,11 @@ async fn full_tokenization_preserves_errors_cancellation_and_reuse() {
     let root = TempDir::new().expect("temporary tokenizer");
     tokenizer_fixture(root.path(), Some("Right")).await;
     let model = loaded_fixture(root.path()).await;
-    let inputs = [vec![Content::Text("hello ".repeat(512) + "invalid")]];
+    let inputs = [vec![Content::Text("hello ".repeat(1024) + "invalid")]];
     let error = model
         .embed(&inputs, EmbeddingOptions::default())
         .await
-        .expect_err("invalid token 513 must not be hidden");
+        .expect_err("invalid token past the chunk target must be validated");
     assert_eq!(error.code(), crate::EngineError::INTERNAL);
     let signal = CancellationToken::new();
     signal.cancel();
@@ -177,7 +164,7 @@ async fn full_tokenization_preserves_errors_cancellation_and_reuse() {
     assert_eq!(error.code(), crate::EngineError::CANCELLED);
     let recovered = embed(
         &model,
-        "hello ".repeat(512) + "tail",
+        "hello ".repeat(1024) + "tail",
         EmbeddingPurpose::Query,
     )
     .await;
@@ -235,7 +222,6 @@ fn cancellation_during_tokenization_discards_the_result() {
             dimension: 1,
             rows: 1,
         },
-        1024,
         true,
         Some(&signal),
     )

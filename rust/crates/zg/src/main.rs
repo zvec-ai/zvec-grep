@@ -1701,7 +1701,8 @@ mod status_diagnostics_tests {
                 .is_none()
         );
         let expected = serde_json::json!({
-            "max_input_tokens": 1024,
+            "max_input_tokens": null,
+            "chunk_target_tokens": 1024,
             "unit": "utf16_code_units",
             "rounding": "floor",
             "overlap_percent": 15,

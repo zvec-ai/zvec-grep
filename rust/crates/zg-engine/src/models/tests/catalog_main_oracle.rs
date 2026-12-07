@@ -178,7 +178,7 @@ fn entry_value(entry: EmbeddingCatalogEntry) -> Value {
             dimension,
             metric,
             normalize,
-            max_input_tokens,
+            chunk_target_tokens,
             max_batch_size,
             default_concurrency,
             query_prefix,
@@ -199,7 +199,8 @@ fn entry_value(entry: EmbeddingCatalogEntry) -> Value {
                 "dimension": dimension,
                 "metric": metric_name(metric),
                 "normalize": normalize,
-                "maxInputTokens": max_input_tokens,
+                // The former TS encoder limit is now only a Rust indexing target.
+                "maxInputTokens": chunk_target_tokens,
                 "maxBatchSize": max_batch_size,
                 "defaultConcurrency": default_concurrency,
             });
