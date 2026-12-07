@@ -3,13 +3,15 @@ use std::{collections::HashSet, fs, io, path::PathBuf};
 use serde_json::{Value, json};
 
 use super::{
-    AgentInstallResult, AgentOptions, GUIDANCE_END, GUIDANCE_START, InstallError,
-    McpInstallTransport, atomic_write, guidance_block, home_dir, object_field_mut, read_if_exists,
-    read_json_object, remove_strict_json_server, resolve_atomic_target, resolve_server_url,
-    stdio_args, write_json_object,
+    AgentInstallResult, AgentOptions, InstallError, McpInstallTransport, atomic_write,
+    guidance_body, home_dir, object_field_mut, read_if_exists, read_json_object,
+    remove_strict_json_server, resolve_atomic_target, resolve_server_url, stdio_args,
+    write_json_object,
 };
 
 const MANAGED_KEY: &str = "x-zvec-grep-managed";
+const GUIDANCE_START: &str = "<!-- ZVEC_GREP_AGY_START -->";
+const GUIDANCE_END: &str = "<!-- ZVEC_GREP_AGY_END -->";
 
 pub(super) fn config_path() -> PathBuf {
     home_dir().join(".gemini/config/mcp_config.json")
@@ -60,11 +62,12 @@ pub(super) fn install(options: &AgentOptions) -> Result<AgentInstallResult, Inst
     server.insert("timeoutSeconds".to_owned(), json!(options.timeout_seconds));
     server.insert(MANAGED_KEY.to_owned(), json!(true));
     servers.insert("zvec_grep".to_owned(), Value::Object(server));
-    let block = guidance_block(
+    let body = guidance_body(
         "",
         false,
         "\nUse the tool names below with `call_mcp_tool` on the `zvec_grep` server when tools are lazy-loaded.\n",
     );
+    let block = format!("{GUIDANCE_START}\n{body}\n{GUIDANCE_END}");
     update_files(Some(&block), || write_json_object(&path, &root))?;
     Ok(AgentInstallResult {
         config_path: Some(path),

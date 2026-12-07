@@ -54,7 +54,7 @@ fn antigravity_install_switches_transport_and_preserves_user_settings() {
         );
     }
     let rules = fs::read_to_string(&guidance).expect("installed guidance");
-    assert_eq!(rules.matches("ZVEC_GREP_START").count(), 1);
+    assert_eq!(rules.matches("ZVEC_GREP_AGY_START").count(), 1);
     assert!(rules.contains("call_mcp_tool"));
     let mut custom = json(&config);
     custom["mcpServers"]["zvec_grep"]["disabled"] = json!(true);
@@ -111,7 +111,7 @@ fn antigravity_uninstall_preserves_unmarked_rules_and_rolls_back_on_config_failu
     let config = home.join(".gemini/config/mcp_config.json");
     let rules = home.join(".gemini/AGENTS.md");
     fs::create_dir_all(config.parent().expect("parent")).expect("config dir");
-    let user_rules = b"\xef\xbb\xbfMy rules  \r\n\r\n";
+    let user_rules = b"\xef\xbb\xbfMy rules  \r\n\r\n<!-- ZVEC_GREP_START -->\r\nOther client instructions\r\n<!-- ZVEC_GREP_END -->\r\n";
     fs::write(&rules, user_rules).expect("user rules");
     let mut uninstall = zg();
     uninstall
@@ -126,6 +126,7 @@ fn antigravity_uninstall_preserves_unmarked_rules_and_rolls_back_on_config_failu
             .env("USERPROFILE", home),
     );
     let before = fs::read(&rules).expect("managed rules");
+    assert!(before.ends_with(b"Other client instructions\r\n<!-- ZVEC_GREP_END -->\r\n"));
     let installed = fs::read(&config).expect("managed config");
     fs::write(&config, "{invalid").expect("broken config");
     assert!(!uninstall.output().expect("run zg").status.success());
