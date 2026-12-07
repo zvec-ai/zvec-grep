@@ -2327,6 +2327,12 @@ fn csharp_creation_type(node: Node<'_>, source: &[u8]) -> Option<String> {
 
 fn csharp_binding_of(node: Node<'_>, source: &[u8]) -> Option<(String, String)> {
     match node.kind() {
+        "type_parameter" => {
+            let name =
+                csharp_normalize_identifier(node_text(node.child_by_field_name("name")?, source))?;
+            // Keep type-parameter shadowing separate from value bindings.
+            Some((format!("$type_parameter:{name}"), "?".to_owned()))
+        }
         "accessor_declaration"
             if matches!(
                 node.child_by_field_name("name")?.kind(),

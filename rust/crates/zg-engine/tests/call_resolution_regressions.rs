@@ -1934,6 +1934,107 @@ async fn csharp_direct_construction_receivers_resolve_members() {
 }
 
 #[tokio::test]
+async fn csharp_type_parameters_do_not_bind_same_named_concrete_types() {
+    check_case(Case {
+        name: "csharp_type_parameters_do_not_bind_same_named_concrete_types",
+        files: vec![SourceFile {
+            path: "Generic.cs",
+            source: concat!(
+                "interface IWorker { void Work(); }\n",
+                "class T { public void Work() {} }\n",
+                "class Container<T> where T : IWorker, new() {\n",
+                "    public void Run(T value) { value.Work(); }\n",
+                "    public void Construct() { new T().Work(); }\n",
+                "    public void Concrete(global::T value) { value.Work(); }\n",
+                "}\n",
+                "class Caller {\n",
+                "    public void Run<T>(T value) where T : IWorker { value.Work(); }\n",
+                "    public void Outer<T>(T value) where T : IWorker {\n",
+                "        void Captured() { value.Work(); }\n",
+                "        Captured();\n",
+                "    }\n",
+                "    public void Concrete(T value) { value.Work(); }\n",
+                "    public void OuterConcrete(T value) {\n",
+                "        void Captured<T>(T generic) where T : IWorker { value.Work(); generic.Work(); }\n",
+                "    }\n",
+                "}\n",
+                "class Outer<T> { class Inner { public class T { public void Work() {} } void Run(T value) { value.Work(); } } }\n",
+                "namespace Scoped { using T = global::T; class Caller<T> where T : IWorker { void Run(T value) { value.Work(); } } }\n",
+            ),
+        }],
+        queries: vec![
+            Query { operation: "callees", symbol: "Container::Run", expected: json!([{"name": "Container::Run", "edges": []}]), ..Query::default() },
+            Query { operation: "callees", symbol: "Container::Construct", expected: json!([{"name": "Container::Construct", "edges": []}]), ..Query::default() },
+            Query { operation: "callees", symbol: "Caller::Run", expected: json!([{"name": "Caller::Run", "edges": []}]), ..Query::default() },
+            Query { operation: "callees", symbol: "Caller::Outer::Captured", expected: json!([{"name": "Caller::Outer::Captured", "edges": []}]), ..Query::default() },
+            Query { operation: "callees", symbol: "Container::Concrete", expected: json!([{"name": "Container::Concrete", "edges": [{"symbol": {"name": "T::Work"}}]}]), ..Query::default() },
+            Query { operation: "callees", symbol: "Caller::Concrete", expected: json!([{"name": "Caller::Concrete", "edges": [{"symbol": {"name": "T::Work"}}]}]), ..Query::default() },
+            Query { operation: "callees", symbol: "Caller::OuterConcrete::Captured", expected: json!([{"name": "Caller::OuterConcrete::Captured", "edges": [{"symbol": {"name": "T::Work"}}]}]), ..Query::default() },
+            Query { operation: "callees", symbol: "Outer::Inner::Run", expected: json!([{"name": "Outer::Inner::Run", "edges": [{"symbol": {"name": "Outer::Inner::T::Work"}}]}]), ..Query::default() },
+            Query { operation: "callees", symbol: "Scoped::Caller::Run", expected: json!([{"name": "Scoped::Caller::Run", "edges": []}]), ..Query::default() },
+        ],
+    }).await;
+}
+
+#[tokio::test]
+async fn csharp_file_local_types_shadow_global_types_only_in_their_file() {
+    check_case(Case {
+        name: "csharp_file_local_types_shadow_global_types_only_in_their_file",
+        files: vec![
+            SourceFile { path: "A.cs", source: "file static class Helper { public static void Run() {} } class A { void Call() { Helper.Run(); } }" },
+            SourceFile { path: "B.cs", source: "file static class Helper { public static void Run() {} } class B { void Call() { Helper.Run(); } }" },
+            SourceFile { path: "Global.cs", source: "static class Helper { public static void Run() {} } class Global { void Call() { Helper.Run(); } }" },
+        ],
+        queries: vec![
+            Query { operation: "callees", symbol: "A::Call", expected: json!([{"name": "A::Call", "edges": [{"symbol": {"name": "Helper::Run", "filePath": "A.cs"}}]}]), ..Query::default() },
+            Query { operation: "callees", symbol: "B::Call", expected: json!([{"name": "B::Call", "edges": [{"symbol": {"name": "Helper::Run", "filePath": "B.cs"}}]}]), ..Query::default() },
+            Query { operation: "callees", symbol: "Global::Call", expected: json!([{"name": "Global::Call", "edges": [{"symbol": {"name": "Helper::Run", "filePath": "Global.cs"}}]}]), ..Query::default() },
+        ],
+    }).await;
+}
+
+#[tokio::test]
+async fn csharp_primary_constructor_parameters_are_visible_to_members() {
+    check_case(Case {
+        name: "csharp_primary_constructor_parameters_are_visible_to_members",
+        files: vec![SourceFile {
+            path: "Primary.cs",
+            source: concat!(
+                "class Worker { public void Run() {} }\n",
+                "class Caller(Worker worker) { void Call() { worker.Run(); } }\n",
+                "record RecordCaller(Worker worker) { void Call() { worker.Run(); } }\n",
+                "class Shadowed(Worker worker) { void Call(System.Action worker) { worker(); } }\n",
+                "class NestedCaller(Worker worker) { public class Worker { public void Run() {} } void Call() { worker.Run(); } }\n",
+            ),
+        }],
+        queries: vec![
+            Query { operation: "callees", symbol: "Caller::Call", expected: json!([{"name": "Caller::Call", "edges": [{"symbol": {"name": "Worker::Run"}}]}]), ..Query::default() },
+            Query { operation: "callees", symbol: "RecordCaller::Call", expected: json!([{"name": "RecordCaller::Call", "edges": [{"symbol": {"name": "Worker::Run"}}]}]), ..Query::default() },
+            Query { operation: "callees", symbol: "Shadowed::Call", expected: json!([{"name": "Shadowed::Call", "edges": []}]), ..Query::default() },
+            Query { operation: "callees", symbol: "NestedCaller::Call", expected: json!([{"name": "NestedCaller::Call", "edges": [{"symbol": {"name": "NestedCaller::Worker::Run"}}]}]), ..Query::default() },
+        ],
+    }).await;
+}
+
+#[tokio::test]
+async fn csharp_nested_type_qualifiers_preserve_namespace_and_generic_identity() {
+    check_case(Case {
+        name: "csharp_nested_type_qualifiers_preserve_namespace_and_generic_identity",
+        files: vec![
+            SourceFile { path: "Generic.cs", source: "namespace A.B; partial class Outer<T> { public static void Work() {} void Implicit(Inner x) { x.Run(); } public partial class Inner { public void Run() {} void Call() { Work(); } } }" },
+            SourceFile { path: "Plain.cs", source: "namespace A.B; partial class Outer { public partial class Inner { public void Run() {} public static void Work() {} } }" },
+            SourceFile { path: "Caller.cs", source: "namespace A.B; class Caller { void Generic(A.B.Outer<int>.Inner x) { x.Run(); } void Plain(A.B.Outer.Inner x) { x.Run(); } }" },
+        ],
+        queries: vec![
+            Query { operation: "callees", symbol: "A.B::Caller::Generic", expected: json!([{"name": "A.B::Caller::Generic", "edges": [{"symbol": {"name": "A.B::Outer::Inner::Run", "filePath": "Generic.cs"}}]}]), ..Query::default() },
+            Query { operation: "callees", symbol: "A.B::Caller::Plain", expected: json!([{"name": "A.B::Caller::Plain", "edges": [{"symbol": {"name": "A.B::Outer::Inner::Run", "filePath": "Plain.cs"}}]}]), ..Query::default() },
+            Query { operation: "callees", symbol: "A.B::Outer::Inner::Call", expected: json!([{"name": "A.B::Outer::Inner::Call", "edges": [{"symbol": {"name": "A.B::Outer::Work", "filePath": "Generic.cs"}}]}]), ..Query::default() },
+            Query { operation: "callees", symbol: "A.B::Outer::Implicit", expected: json!([{"name": "A.B::Outer::Implicit", "edges": [{"symbol": {"name": "A.B::Outer::Inner::Run", "filePath": "Generic.cs"}}]}]), ..Query::default() },
+        ],
+    }).await;
+}
+
+#[tokio::test]
 async fn csharp_resolves_same_class_generic_and_null_conditional_calls() {
     check_case(Case {
         name: "csharp_resolves_same_class_generic_and_null_conditional_calls",

@@ -573,9 +573,18 @@ impl LanguageAdapter {
     /// inside a class: a class declared there, its members included, belongs
     /// to the file too.
     ///
+    /// C# `file` types and their members have the same file-only boundary.
     /// Other languages report nothing: their visibility is a property of the
     /// declaration (see [`Self::is_exported`]), not of a storage class.
     pub(super) fn has_internal_linkage(self, node: Node<'_>, source: &[u8]) -> bool {
+        if self.kind == Language::CSharp {
+            return std::iter::successors(Some(node), Node::parent).any(|ancestor| {
+                (declares_type(ancestor) || ancestor.kind() == "delegate_declaration")
+                    && named_children(ancestor)
+                        .into_iter()
+                        .any(|child| child.kind() == "modifier" && text(child, source) == "file")
+            });
+        }
         if !matches!(self.kind, Language::C | Language::Cpp) {
             return false;
         }
