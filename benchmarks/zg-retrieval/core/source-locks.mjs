@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { lstat } from "node:fs/promises";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { readJson } from "./io.mjs";
 
@@ -17,9 +19,26 @@ export function sourceLockPath(map, suite) {
   return path;
 }
 
-export async function loadSourceLockPath(suite) {
-  const map = await readJson(new URL(`../${SOURCE_LOCK_MAP}`, import.meta.url));
-  return fileURLToPath(
-    new URL(`../${sourceLockPath(map, suite)}`, import.meta.url),
+async function regularSourceFile(path) {
+  const parts = path.split("/");
+  const file = parts.pop();
+  let directory = fileURLToPath(new URL("../", import.meta.url));
+  for (const part of parts) {
+    directory = join(directory, part);
+    assert.ok(
+      (await lstat(directory)).isDirectory(),
+      `Invalid suite data directory for ${path}`,
+    );
+  }
+  const filePath = join(directory, file);
+  assert.ok(
+    (await lstat(filePath)).isFile(),
+    `Expected a regular file: ${path}`,
   );
+  return filePath;
+}
+
+export async function loadSourceLockPath(suite) {
+  const map = await readJson(await regularSourceFile(SOURCE_LOCK_MAP));
+  return regularSourceFile(sourceLockPath(map, suite));
 }

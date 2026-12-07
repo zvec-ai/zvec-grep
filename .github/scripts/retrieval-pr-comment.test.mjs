@@ -5,11 +5,13 @@ import {
   mkdir,
   readFile,
   realpath,
+  rename,
   rm,
+  symlink,
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { spawnSync } from "node:child_process";
 import test from "node:test";
@@ -221,7 +223,16 @@ async function fixture(t) {
   const x = { context, directory, run, pr, calls, comments, artifacts, info };
   x.workflow = workflow;
   x.harnessFiles = new Map();
+  x.harnessLinks = new Set();
   x.sourceLocks = { ...sourceLocks };
+  function harnessFiles() {
+    const files = new Map();
+    for (const [name, lock] of Object.entries(x.sourceLocks))
+      files.set(sourceLockPaths[name], JSON.stringify(lock));
+    if (x.lockMap !== undefined) files.set(mapPath, JSON.stringify(x.lockMap));
+    for (const [path, content] of x.harnessFiles) files.set(path, content);
+    return files;
+  }
   x.github = {
     rest: {
       actions: {
@@ -242,28 +253,53 @@ async function fixture(t) {
             ...context.repo,
             ref: run.referenced_workflows[0].sha,
           });
-          const name = Object.keys(sourceLockPaths).find(
-            (suite) => sourceLockPaths[suite] === path,
-          );
-          let content;
-          if (path === workflowPath) content = x.workflow;
-          else if (path === mapPath) {
-            if (x.lockMap === undefined)
-              throw Object.assign(new Error("Not Found"), { status: 404 });
-            content = JSON.stringify(x.lockMap);
-          } else if (x.harnessFiles.has(path)) {
-            content = x.harnessFiles.get(path);
-          } else {
-            assert.ok(name, `Unexpected harness file: ${path}`);
-            content = JSON.stringify(x.sourceLocks[name]);
-          }
+          assert.equal(path, workflowPath);
           return {
             data: {
               type: "file",
               encoding: "base64",
-              size: Buffer.byteLength(content),
-              content: Buffer.from(content).toString("base64"),
+              size: Buffer.byteLength(x.workflow),
+              content: Buffer.from(x.workflow).toString("base64"),
             },
+          };
+        },
+      },
+      git: {
+        async getCommit({ commit_sha, ...repo }) {
+          assert.deepEqual(repo, context.repo);
+          assert.equal(commit_sha, run.referenced_workflows[0].sha);
+          return { data: { tree: { sha: "" } } };
+        },
+        async getTree({ tree_sha: prefix, ...repo }) {
+          assert.deepEqual(repo, context.repo);
+          const entries = new Map();
+          for (const [file, content] of harnessFiles()) {
+            if (!file.startsWith(prefix)) continue;
+            const [path, child] = file.slice(prefix.length).split("/");
+            if (child) {
+              const sha = prefix + path + "/";
+              entries.set(path, {
+                path,
+                sha,
+                mode: x.harnessLinks.has(sha) ? "120000" : "040000",
+              });
+            } else {
+              entries.set(path, {
+                path,
+                sha: file,
+                mode: x.harnessLinks.has(file) ? "120000" : "100644",
+                size: Buffer.byteLength(content),
+              });
+            }
+          }
+          return { data: { tree: [...entries.values()], truncated: false } };
+        },
+        async getBlob({ file_sha: path, ...repo }) {
+          assert.deepEqual(repo, context.repo);
+          calls.push(["harness-file", path]);
+          const content = Buffer.from(harnessFiles().get(path));
+          return {
+            data: { encoding: "base64", content: content.toString("base64") },
           };
         },
       },
@@ -490,7 +526,6 @@ test("a valid legacy run publishes a complete four-suite comparison", async (t) 
     paths.sort(),
     [
       workflowPath,
-      mapPath,
       sourceLockPaths.sweqa,
       sourceLockPaths.beir,
       sourceLockPaths.duretrieval,
@@ -537,6 +572,50 @@ test("the runner and publisher follow a renamed BEIR lock while its old file rem
     .map(([, path]) => path);
   assert.ok(paths.includes(retrievalRoot + newPath));
   assert.ok(!paths.includes(retrievalRoot + oldPath));
+});
+
+test("the runner and publisher reject symlinks to valid suite data", async (t) => {
+  const beirLock = sourceLockMap.locks.beir;
+  for (const path of [SOURCE_LOCK_MAP, beirLock, "data/"]) {
+    await t.test(path, async (t) => {
+      const x = await fixture(t);
+      const harness = join(x.directory, "harness");
+      await cp(new URL(`../../${retrievalRoot}`, import.meta.url), harness, {
+        recursive: true,
+      });
+      const link = resolve(harness, path);
+      const target = join(harness, "linked-target");
+      const directory = path.endsWith("/");
+      await rename(link, target);
+      await symlink(target, link, directory ? "dir" : "file");
+      const { loadPilot } = await import(
+        pathToFileURL(join(harness, "expansion/datasets.mjs"))
+      );
+      await assert.rejects(
+        loadPilot("beir"),
+        directory ? /Invalid suite data directory/ : /Expected a regular file/,
+      );
+
+      // The publisher also rejects legacy locks reached without a mapping.
+      if (path !== beirLock) x.lockMap = sourceLockMap;
+      x.harnessLinks.add(retrievalRoot + path);
+      const comparison = structuredClone(report);
+      addIndexEvidence(comparison, corpusIds);
+      await x.write("comparison/summary.json", comparison);
+      await publish(x);
+      assert.match(x.comments[0].body, /Failed \/ incomplete/);
+      const message = directory
+        ? `Invalid harness directory for ${mapPath}`
+        : `Invalid benchmark harness file: ${retrievalRoot + path}`;
+      assert.ok(x.info.some((info) => info.includes(message)));
+      assert.ok(
+        !x.calls.some(
+          ([type, name]) =>
+            type === "harness-file" && name.startsWith(retrievalRoot + path),
+        ),
+      );
+    });
+  }
 });
 
 test("a pinned mapping cannot select a file outside its suite data directory", async (t) => {
@@ -702,12 +781,7 @@ test("SWE-QA20 and the other pilots use the counts and corpora of the pinned har
 test("a missing pinned suite lock leaves the comparison incomplete", async (t) => {
   for (const name of ["aacr", "quarry"]) {
     const x = await fixture(t);
-    const { getContent } = x.github.rest.repos;
-    x.github.rest.repos.getContent = async (input) => {
-      if (input.path === sourceLockPaths[name])
-        throw Object.assign(new Error("Not Found"), { status: 404 });
-      return getContent(input);
-    };
+    delete x.sourceLocks[name];
     await publish(x);
     assert.match(x.comments[0].body, /Failed \/ incomplete/);
     assert.ok(
@@ -769,6 +843,20 @@ test("a workflow API failure preserves the last complete comment until publicati
     ["create", "update"],
   );
   assert.match(x.comments[0].body, /✅ Complete/);
+});
+
+test("a Git tree API failure does not count as an absent suite lock mapping", async (t) => {
+  const x = await fixture(t);
+  await publish(x);
+  const original = x.comments[0].body;
+  assert.match(original, /✅ Complete/);
+  const missing = Object.assign(new Error("Tree unavailable"), { status: 404 });
+  x.github.rest.git.getTree = async () => {
+    throw missing;
+  };
+  await assert.rejects(publish(x), (error) => error === missing);
+  assert.equal(x.messages().length, 1);
+  assert.equal(x.comments[0].body, original);
 });
 
 test("the publisher rejects an artifact that claims a different benchmark harness", async (t) => {

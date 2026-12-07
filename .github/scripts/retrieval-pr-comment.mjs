@@ -659,6 +659,53 @@ async function readHarnessFile(github, repo, ref, path) {
   return Buffer.from(file.content, "base64");
 }
 
+async function pinnedLockReader(github, repo, ref) {
+  const git = github.rest.git;
+  const { data: commit } = await git.getCommit({ ...repo, commit_sha: ref });
+  const trees = new Map();
+  function getTree(sha) {
+    if (!trees.has(sha)) {
+      trees.set(
+        sha,
+        git.getTree({ ...repo, tree_sha: sha }).then(({ data }) => {
+          assert.ok(!data.truncated, "Truncated benchmark harness tree");
+          return data.tree;
+        }),
+      );
+    }
+    return trees.get(sha);
+  }
+  // Contents API reads can follow symlinks. Resolve Git tree entries before reading blobs.
+  return async (path) => {
+    const parts = path.split("/");
+    const file = parts.pop();
+    let treeSha = commit.tree.sha;
+    for (const part of parts) {
+      const entry = (await getTree(treeSha)).find(({ path }) => path === part);
+      if (!entry) return undefined;
+      assert.equal(
+        entry.mode,
+        "040000",
+        `Invalid harness directory for ${path}`,
+      );
+      treeSha = entry.sha;
+    }
+    const entry = (await getTree(treeSha)).find(({ path }) => path === file);
+    if (!entry) return undefined;
+    assert.ok(
+      (entry.mode === "100644" || entry.mode === "100755") &&
+        entry.size <= 256 * 1024,
+      `Invalid benchmark harness file: ${path}`,
+    );
+    const { data: blob } = await git.getBlob({ ...repo, file_sha: entry.sha });
+    assert.ok(
+      blob.encoding === "base64" && typeof blob.content === "string",
+      `Invalid benchmark harness blob: ${path}`,
+    );
+    return Buffer.from(blob.content, "base64");
+  };
+}
+
 function parseHarnessJson(bytes, label) {
   try {
     return JSON.parse(bytes);
@@ -714,14 +761,8 @@ async function readComparisonVersion(github, repo, run) {
     expected.sort(),
     "Unsupported benchmark suite dependencies",
   );
-  const mapBytes = await readHarnessFile(
-    github,
-    repo,
-    harnessCommit,
-    retrievalRoot + SOURCE_LOCK_MAP,
-  ).catch((error) => {
-    if (error.status !== 404) throw error;
-  });
+  const readLock = await pinnedLockReader(github, repo, harnessCommit);
+  const mapBytes = await readLock(retrievalRoot + SOURCE_LOCK_MAP);
   const lockMap =
     mapBytes === undefined
       ? legacySourceLockMap
@@ -733,16 +774,8 @@ async function readComparisonVersion(github, repo, run) {
   const suiteContracts = Object.fromEntries(
     await Promise.all(
       lockPaths.map(async ([name, path]) => {
-        const bytes = await readHarnessFile(
-          github,
-          repo,
-          harnessCommit,
-          path,
-        ).catch((error) => {
-          if (error.status === 404)
-            assert.fail(`Missing ${name} source lock at the harness commit`);
-          throw error;
-        });
+        const bytes = await readLock(path);
+        assert.ok(bytes, `Missing ${name} source lock at the harness commit`);
         const lock = parseHarnessJson(bytes, `${name} source lock`);
         return [name, validateComparisonLock(name, lock)];
       }),
