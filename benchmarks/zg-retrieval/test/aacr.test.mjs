@@ -82,13 +82,13 @@ test("AACR reuses pilot contracts for its pinned inputs and reviewed targets", a
   assert.equal(pilot.lock.suite, "aacr");
   assert.deepEqual(
     pilot.lock.tasks.map((t) => t.id),
-    ["Q02", "Q03", "Q04", "Q05", "Q07", "Q09", "E01", "Q100"],
+    ["Q02", "Q03", "Q04", "Q05", "Q07", "Q09", "E01", "Q100", "Q42", "Q213"],
   );
-  assert.equal(pilotCorpusIds(pilot).length, 5);
+  assert.equal(pilotCorpusIds(pilot).length, 7);
   assert.deepEqual(pilot.modes, ["hybrid", "fts", "vector"]);
   assert.deepEqual(
     Object.values(pilot.gold.tasks).map((t) => t.targets.length),
-    [6, 4, 4, 1, 4, 1, 4, 1],
+    [6, 4, 4, 1, 4, 1, 4, 1, 10, 1],
   );
   const review = JSON.parse(
     await readFile(
@@ -96,11 +96,13 @@ test("AACR reuses pilot contracts for its pinned inputs and reviewed targets", a
     ),
   );
   assert.match(review.evidence_archive.sha256, /^[a-f0-9]{64}$/);
-  const q100 = pilot.lock.tasks.find((task) => task.id === "Q100");
-  const origin = review.queries.Q100.query_origin;
-  assert.equal(sha256(origin.tool_input), origin.sha256);
-  assert.equal(JSON.parse(origin.tool_input).query, q100.query);
-  assert.match(review.queries.Q100.evidence_archive.sha256, /^[a-f0-9]{64}$/);
+  for (const id of ["Q100", "Q42", "Q213"]) {
+    const task = pilot.lock.tasks.find((task) => task.id === id);
+    const { query_origin, evidence_archive } = review.queries[id];
+    assert.equal(sha256(query_origin.tool_input), query_origin.sha256);
+    assert.equal(JSON.parse(query_origin.tool_input).query, task.query);
+    assert.match(evidence_archive.sha256, /^[a-f0-9]{64}$/);
+  }
   for (const task of pilot.lock.tasks) {
     assert.deepEqual(
       review.queries[task.id].target_ids,

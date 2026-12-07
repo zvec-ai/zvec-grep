@@ -57,9 +57,9 @@ export function validateAacrLock(lock) {
   assert.equal(lock.suite, "aacr");
   assert.deepEqual(
     lock.tasks.map((t) => t.id),
-    ["Q02", "Q03", "Q04", "Q05", "Q07", "Q09", "E01", "Q100"],
+    ["Q02", "Q03", "Q04", "Q05", "Q07", "Q09", "E01", "Q100", "Q42", "Q213"],
   );
-  assert.equal(lock.repositories.length, 5);
+  assert.equal(lock.repositories.length, 7);
   assert.equal(
     new Set(lock.repositories.map(aacrCorpusId)).size,
     lock.repositories.length,

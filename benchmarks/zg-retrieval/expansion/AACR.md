@@ -14,12 +14,16 @@ search tool and scores File and Entity retrieval against reviewed source evidenc
 | Q09 | Union #3414 | ExecutionPayload timestamp |
 | E01 | [Elasticsearch #124403](https://github.com/elastic/elasticsearch/pull/124403) | ListenableFuture addListener implementation already completed |
 | Q100 | [GoFr #1681](https://github.com/gofr-dev/gofr/pull/1681) | GetOrDefault config implementation |
+| Q42 | [Spring AI Alibaba #869](https://github.com/alibaba/spring-ai-alibaba/pull/869) | setPropertiesFromEnv constructor tool calling properties |
+| Q213 | [mpv #15828](https://github.com/mpv-player/mpv/pull/15828) | mp_load_builtin_scripts implementation |
 
 `data/aacr.json` pins queries, commits, Git trees and index selection. The
-source-review record documents how the query text for Q07, E01 and Q100 was
-extracted from recorded tool inputs. The source lock and Gold digests identify
-each dataset revision. Use the matching harness commit to review historical
-artifacts. Keep queries from the same PR in the same development/test partition.
+source-review record documents the recorded tool inputs for Q07, E01, Q100,
+Q42 and Q213. Q42 and Q213 use the query field verbatim and take their PR
+snapshots from the [AACR source-pack manifest](https://huggingface.co/datasets/osolmaz/aacr-bench-harbor/blob/74ac80e9341637e888588722540fe67ad7f080ea/source-packs/manifest.json).
+The source lock and Gold digests identify each dataset revision. Use the
+matching harness commit to review historical artifacts. Keep queries from the
+same PR in the same development/test partition.
 
 ## Gold and scope
 
@@ -50,6 +54,17 @@ spans. Concurrent-completion retries, wrappers, docs and tests are supplementary
 Q100 covers the production `(*EnvLoader).GetOrDefault` implementation and its
 handling of environment values. The probe switch's call site was already known
 when the reviewer issued the query.
+Q42 covers `CommonToolCallProperties.setPropertiesFromEnv` and every direct
+constructor call in the pinned Java source. Each constructor illustrates one
+use of the shared method. Recall measures coverage across the ten reviewed
+files and source targets. Q213 covers the complete `mp_load_builtin_scripts`
+definition in `player/scripting.c`. The declaration and call site provide
+context outside the Gold.
+
+The Q42 saved-run diagnostic uses the API key and secret groups in
+`gold/aacr-review.json`. A group hits when any member appears in the final
+Top 10. File and Entity hits are counted separately over five calls per mode.
+This diagnostic is reported separately from the suite aggregates.
 
 The contributor retains the review archives identified by filename and SHA-256
 in that summary. They contain the original findings and adjudications.

@@ -89,7 +89,7 @@ export const PILOT_SUITES = {
     suite: "aacr",
     goldVersion: 2,
     lockFile: "aacr.json",
-    taskCount: 8,
+    taskCount: 10,
     model: "local/potion-code-16m-v2",
     targetKind: "positive_units",
     breakdownBy: "repository",
