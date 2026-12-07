@@ -6,7 +6,7 @@ import { spawnSync } from "node:child_process";
 import test from "node:test";
 import {
   publish,
-  validateAacrComparisonLock,
+  validateComparisonLock,
   validateComparison as validatePublishedComparison,
 } from "./retrieval-pr-comment.mjs";
 import { QA_SCORING } from "../../benchmarks/zg-retrieval/core/suite.mjs";
@@ -50,27 +50,43 @@ const models = {
 const readTrustedJson = async (path) =>
   JSON.parse(await readFile(new URL(path, import.meta.url), "utf8"));
 const workflowPath = ".github/workflows/retrieval-only.yml";
-const aacrLockPath = "benchmarks/zg-retrieval/expansion/data/aacr.json";
-const aacrLock = await readTrustedJson(`../../${aacrLockPath}`);
-const aacr = validateAacrComparisonLock(aacrLock);
-const validateComparison = (value, context) =>
-  validatePublishedComparison(value, context, { aacr });
-const corpusIds = {
-  sweqa: (
-    await readTrustedJson("../../benchmarks/zg-retrieval/data/source.lock.json")
-  ).repositories.map(({ repository, commit }) => `${repository}@${commit}`),
+const sourceLockPaths = {
+  sweqa: "benchmarks/zg-retrieval/data/source.lock.json",
   ...Object.fromEntries(
-    await Promise.all(
-      Object.entries(PILOT_SUITES).map(async ([name, config]) => [
-        name,
-        pilotCorpusIds({
-          name,
-          lock: await readTrustedJson(
-            `../../benchmarks/zg-retrieval/expansion/data/${config.lockFile}`,
-          ),
-        }),
-      ]),
-    ),
+    Object.entries(PILOT_SUITES).map(([name, { lockFile }]) => [
+      name,
+      `benchmarks/zg-retrieval/expansion/data/${lockFile}`,
+    ]),
+  ),
+};
+const sourceLocks = Object.fromEntries(
+  await Promise.all(
+    Object.entries(sourceLockPaths).map(async ([name, path]) => [
+      name,
+      await readTrustedJson(`../../${path}`),
+    ]),
+  ),
+);
+const comparisonContracts = (locks) =>
+  Object.fromEntries(
+    Object.entries(locks).map(([name, lock]) => [
+      name,
+      validateComparisonLock(name, lock),
+    ]),
+  );
+const suiteContracts = comparisonContracts(sourceLocks);
+const aacrLock = sourceLocks.aacr;
+const validateComparison = (value, context) =>
+  validatePublishedComparison(value, context, { suiteContracts });
+const corpusIds = {
+  sweqa: sourceLocks.sweqa.repositories.map(
+    ({ repository, commit }) => `${repository}@${commit}`,
+  ),
+  ...Object.fromEntries(
+    Object.keys(PILOT_SUITES).map((name) => [
+      name,
+      pilotCorpusIds({ name, lock: sourceLocks[name] }),
+    ]),
   ),
 };
 const countsFor = (suite, entities = 1000, fragments = 2000) =>
@@ -82,13 +98,8 @@ const countsFor = (suite, entities = 1000, fragments = 2000) =>
     })),
   );
 
-function addPilotQa(payload, name, eligibleTasks = 1) {
-  const { suite, goldVersion } = PILOT_SUITES[name];
-  payload.pilot_qa_gold[name] = {
-    id: `${suite}-entity-v${goldVersion}`,
-    sha256: "a".repeat(64),
-  };
-  const diagnostic = {
+function entityDiagnostic(eligibleTasks) {
+  return {
     eligible_tasks: eligibleTasks,
     entity: {
       ...Object.fromEntries(QA_ENTITY_METRICS.map(([, key]) => [key, 0.25])),
@@ -97,12 +108,20 @@ function addPilotQa(payload, name, eligibleTasks = 1) {
       ),
     },
   };
+}
+
+function addPilotQa(payload, name, eligibleTasks = 1) {
+  const { suite, goldVersion } = PILOT_SUITES[name];
+  payload.pilot_qa_gold[name] = {
+    id: `${suite}-entity-v${goldVersion}`,
+    sha256: "a".repeat(64),
+  };
   for (const row of payload.rows.filter((row) => row.suite === name)) {
     for (const key of PILOT_FILE_RECALL_METRICS)
       row.metrics[key] = { baseline: 0.25, candidate: 0.25, delta: 0 };
     row.entity_diagnostic = {
-      baseline: structuredClone(diagnostic),
-      candidate: structuredClone(diagnostic),
+      baseline: entityDiagnostic(eligibleTasks),
+      candidate: entityDiagnostic(eligibleTasks),
     };
   }
 }
@@ -188,7 +207,7 @@ async function fixture(t) {
   let prReads = 0;
   const x = { context, directory, run, pr, calls, comments, artifacts, info };
   x.workflow = workflow;
-  x.aacrLock = aacrLock;
+  x.sourceLocks = { ...sourceLocks };
   x.github = {
     rest: {
       actions: {
@@ -209,9 +228,14 @@ async function fixture(t) {
             ...context.repo,
             ref: run.referenced_workflows[0].sha,
           });
-          assert.ok([workflowPath, aacrLockPath].includes(path));
+          const name = Object.keys(sourceLockPaths).find(
+            (suite) => sourceLockPaths[suite] === path,
+          );
+          assert.ok(path === workflowPath || name);
           const content =
-            path === workflowPath ? x.workflow : JSON.stringify(x.aacrLock);
+            path === workflowPath
+              ? x.workflow
+              : JSON.stringify(x.sourceLocks[name]);
           return {
             data: {
               type: "file",
@@ -438,11 +462,39 @@ test("a valid legacy run publishes a complete four-suite comparison", async (t) 
   assert.match(body, /✅ Complete/);
   assert.equal((body.match(/^### /gm) ?? []).length, 4);
   assert.doesNotMatch(body, /### AACR|Failed \/ incomplete/);
+  const paths = x.calls
+    .filter(([type]) => type === "harness-file")
+    .map(([, path]) => path);
   assert.deepEqual(
-    x.calls.filter(([type]) => type === "harness-file"),
-    [["harness-file", workflowPath]],
+    paths.sort(),
+    [
+      workflowPath,
+      sourceLockPaths.sweqa,
+      sourceLockPaths.beir,
+      sourceLockPaths.duretrieval,
+      sourceLockPaths.quarry,
+    ].sort(),
   );
 });
+
+function addIndexEvidence(payload, idsBySuite) {
+  payload.index_counts = Object.fromEntries(
+    Object.entries(idsBySuite).map(([suite, ids]) => {
+      const counts = summarizeIndexCounts(
+        ids.map((id) => ({ id, entities: 1, fragments: 1 })),
+      );
+      return [suite, { baseline: counts, candidate: counts }];
+    }),
+  );
+  payload.index_settings = Object.fromEntries(
+    Object.entries(idsBySuite).map(([suite, ids]) => {
+      const settings = summarizeIndexSettings(
+        ids.map((id) => ({ id, model: models[suite], input_budget: null })),
+      );
+      return [suite, { baseline: settings, candidate: settings }];
+    }),
+  );
+}
 
 test("AACR publication uses the pinned harness counts and corpora across revisions", async (t) => {
   const x = await fixture(t);
@@ -452,7 +504,7 @@ test("AACR publication uses the pinned harness counts and corpora across revisio
   const commit = "d".repeat(40);
   expanded.repositories.push({ repository, commit });
   expanded.tasks.push({ id: "Q42", repository, revision: commit });
-  x.aacrLock = expanded;
+  x.sourceLocks.aacr = expanded;
 
   const updated = structuredClone(report);
   updated.schema_version = 2;
@@ -468,26 +520,10 @@ test("AACR publication uses the pinned harness counts and corpora across revisio
     };
   }
 
-  const idsBySuite = {
+  addIndexEvidence(updated, {
     ...corpusIds,
     aacr: [...corpusIds.aacr, `${repository}@${commit}`],
-  };
-  updated.index_counts = Object.fromEntries(
-    Object.entries(idsBySuite).map(([suite, ids]) => {
-      const counts = summarizeIndexCounts(
-        ids.map((id) => ({ id, entities: 1, fragments: 1 })),
-      );
-      return [suite, { baseline: counts, candidate: counts }];
-    }),
-  );
-  updated.index_settings = Object.fromEntries(
-    Object.entries(idsBySuite).map(([suite, ids]) => {
-      const settings = summarizeIndexSettings(
-        ids.map((id) => ({ id, model: models[suite], input_budget: null })),
-      );
-      return [suite, { baseline: settings, candidate: settings }];
-    }),
-  );
+  });
   await x.write("comparison/summary.json", updated);
   await publish(x);
   assert.match(x.comments[0].body, /✅ Complete/);
@@ -507,25 +543,93 @@ test("AACR publication uses the pinned harness counts and corpora across revisio
     assert.match(x.comments[0].body, /Failed \/ incomplete/);
   }
 
-  x.aacrLock = aacrLock;
+  x.sourceLocks.aacr = aacrLock;
   await x.write("comparison/summary.json", updated);
   await publish(x);
   assert.match(x.comments[0].body, /Failed \/ incomplete/);
 });
 
-test("a missing pinned AACR lock leaves the comparison incomplete", async (t) => {
+test("SWE-QA20 and the other pilots use the counts and corpora of the pinned harness", async (t) => {
   const x = await fixture(t);
-  const { getContent } = x.github.rest.repos;
-  x.github.rest.repos.getContent = async (input) => {
-    if (input.path === aacrLockPath)
-      throw Object.assign(new Error("Not Found"), { status: 404 });
-    return getContent(input);
-  };
+  const locks = structuredClone(sourceLocks);
+  const repository = "example/another-review";
+  const commit = "d".repeat(40);
+  locks.sweqa.repositories.push({ repository, commit });
+  locks.sweqa.tasks.push({
+    task_id: "new-sweqa-case",
+    repository,
+    repository_commit: commit,
+  });
+  locks.beir.suite = "beir21";
+  locks.beir.datasets
+    .find(({ id }) => id === "arguana")
+    .tasks.push({ id: "new-arguana-case" });
+  locks.duretrieval.tasks.push({ id: "new-duretrieval-case" });
+  locks.quarry.tasks.push({ id: "new-quarry-case" });
+  x.sourceLocks = locks;
+
+  const updated = structuredClone(report);
+  updated.qa_scoring = { ...QA_SCORING };
+  const counts = { sweqa: 21, beir: 21, duretrieval: 11, quarry: 21 };
+  for (const row of updated.rows.filter(({ suite }) => suite === "sweqa"))
+    row.entity_diagnostic = {
+      baseline: entityDiagnostic(counts.sweqa),
+      candidate: entityDiagnostic(counts.sweqa),
+    };
+  for (const name of ["beir", "duretrieval", "quarry"])
+    addPilotQa(updated, name, counts[name]);
+  updated.pilot_qa_gold.beir.id = "beir21-entity-v2";
+  addIndexEvidence(updated, {
+    ...corpusIds,
+    sweqa: [...corpusIds.sweqa, `${repository}@${commit}`],
+    beir: [...corpusIds.beir, "arguana-4"],
+    quarry: [...corpusIds.quarry, "task-21"],
+  });
+  await x.write("comparison/summary.json", updated);
   await publish(x);
-  assert.match(x.comments[0].body, /Failed \/ incomplete/);
-  assert.ok(
-    x.info.some((message) => message.includes("Missing AACR source lock")),
-  );
+  assert.match(x.comments[0].body, /✅ Complete/);
+
+  const expandedContracts = comparisonContracts(locks);
+  for (const name of Object.keys(counts)) {
+    const invalidCount = structuredClone(updated);
+    const row = invalidCount.rows.find(({ suite }) => suite === name);
+    row.entity_diagnostic.candidate.eligible_tasks++;
+    assert.throws(
+      () =>
+        validatePublishedComparison(invalidCount, request, {
+          suiteContracts: expandedContracts,
+        }),
+      /diagnostic eligible count/,
+    );
+
+    const invalidCorpus = structuredClone(updated);
+    invalidCorpus.index_counts[name].candidate.corpora[0].id =
+      "unexpected-corpus";
+    assert.throws(
+      () =>
+        validatePublishedComparison(invalidCorpus, request, {
+          suiteContracts: expandedContracts,
+        }),
+      /indexed corpus coverage differs/,
+    );
+  }
+});
+
+test("a missing pinned suite lock leaves the comparison incomplete", async (t) => {
+  for (const name of ["aacr", "quarry"]) {
+    const x = await fixture(t);
+    const { getContent } = x.github.rest.repos;
+    x.github.rest.repos.getContent = async (input) => {
+      if (input.path === sourceLockPaths[name])
+        throw Object.assign(new Error("Not Found"), { status: 404 });
+      return getContent(input);
+    };
+    await publish(x);
+    assert.match(x.comments[0].body, /Failed \/ incomplete/);
+    assert.ok(
+      x.info.some((message) => message.includes(`Missing ${name} source lock`)),
+    );
+  }
 });
 
 test("renaming the AACR job accepts all fifteen rows and still rejects a truncated comparison", async (t) => {

@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
 import { lstat, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
@@ -20,23 +19,13 @@ import {
   PILOT_SUITES,
 } from "../../benchmarks/zg-retrieval/expansion/config.mjs";
 
-const trustedJson = (path) =>
-  JSON.parse(readFileSync(new URL(path, import.meta.url), "utf8"));
-const aacrLockPath = "benchmarks/zg-retrieval/expansion/data/aacr.json";
 const legacyPilots = ["beir", "duretrieval", "quarry"];
-const expectedCorpusIds = {
-  sweqa: trustedJson("../../benchmarks/zg-retrieval/data/source.lock.json")
-    .repositories.map(({ repository, commit }) => `${repository}@${commit}`)
-    .sort(),
+const sourceLockPaths = {
+  sweqa: "benchmarks/zg-retrieval/data/source.lock.json",
   ...Object.fromEntries(
-    PILOT_NAMES.filter((name) => name !== "aacr").map((name) => [
+    PILOT_NAMES.map((name) => [
       name,
-      pilotCorpusIds({
-        name,
-        lock: trustedJson(
-          `../../benchmarks/zg-retrieval/expansion/data/${PILOT_SUITES[name].lockFile}`,
-        ),
-      }).sort(),
+      `benchmarks/zg-retrieval/expansion/data/${PILOT_SUITES[name].lockFile}`,
     ]),
   ),
 };
@@ -50,53 +39,111 @@ const sameRepo = (left, right) =>
   left.toLowerCase() === right.toLowerCase();
 const positiveInteger = (value) => Number.isSafeInteger(value) && value > 0;
 
-export function validateAacrComparisonLock(lock) {
-  assert.equal(lock?.schema_version, 1, "Unsupported AACR source lock");
-  const { suite, repositories, tasks } = lock;
-  assert.ok(["aacr7", "aacr"].includes(suite), "Unsupported AACR suite ID");
+function repositoryCorpusIds(repositories, name) {
   assert.ok(
     Array.isArray(repositories) && repositories.length > 0,
-    "Missing AACR source repositories",
+    `Missing ${name} source repositories`,
   );
-  for (const repo of repositories) {
+  return repositories.map((repo) => {
     assert.match(
       repo?.repository ?? "",
       /^[\w.-]+\/[\w.-]+$/,
-      "Invalid AACR repository",
+      `Invalid ${name} repository`,
     );
     assert.match(
       repo?.commit ?? "",
       /^[a-f0-9]{40}$/,
-      "Invalid AACR source commit",
+      `Invalid ${name} source commit`,
     );
-  }
-  const corpusIds = pilotCorpusIds({ name: "aacr", lock }).sort();
-  const uniqueCorpora = new Set(corpusIds);
-  assert.equal(uniqueCorpora.size, corpusIds.length, "Duplicate AACR corpus");
-  assert.ok(Array.isArray(tasks) && tasks.length > 1, "Missing AACR queries");
+    return `${repo.repository}@${repo.commit}`;
+  });
+}
+
+function taskIds(tasks, idField, name) {
+  assert.ok(
+    Array.isArray(tasks) && tasks.length > 0,
+    `Missing ${name} queries`,
+  );
   const ids = new Set();
   for (const task of tasks) {
+    const id = task?.[idField];
     assert.ok(
-      typeof task?.id === "string" && task.id && !ids.has(task.id),
-      "Invalid AACR query ID",
+      typeof id === "string" && id && !ids.has(id),
+      `Invalid ${name} query ID`,
     );
+    ids.add(id);
+  }
+  return ids;
+}
+
+export function validateComparisonLock(name, lock) {
+  assert.ok(Object.hasOwn(sourceLockPaths, name), "Unknown benchmark suite");
+  assert.equal(lock?.schema_version, 1, `Unsupported ${name} source lock`);
+  const { suite, repositories, tasks } = lock;
+  if (name !== "sweqa") {
+    const validSuite =
+      name === "aacr"
+        ? ["aacr7", "aacr"].includes(suite)
+        : typeof suite === "string" && new RegExp(`^${name}\\d*$`).test(suite);
+    assert.ok(validSuite, `Unsupported ${name} suite ID`);
+  }
+
+  let count;
+  if (name === "beir") {
+    assert.ok(
+      Array.isArray(lock.datasets) && lock.datasets.length > 0,
+      "Missing BEIR datasets",
+    );
+    count = 0;
+    for (const dataset of lock.datasets) {
+      assert.match(
+        dataset?.id ?? "",
+        /^[a-z0-9][a-z0-9-]*$/,
+        "Invalid BEIR dataset ID",
+      );
+      count += taskIds(dataset.tasks, "id", "BEIR").size;
+    }
+  } else {
+    count = taskIds(tasks, name === "sweqa" ? "task_id" : "id", name).size;
+  }
+
+  const corpusIds =
+    name === "aacr" || name === "sweqa"
+      ? repositoryCorpusIds(repositories, name)
+      : pilotCorpusIds({ name, lock });
+  const uniqueCorpora = new Set(corpusIds);
+  assert.equal(
+    uniqueCorpora.size,
+    corpusIds.length,
+    `Duplicate ${name} corpus`,
+  );
+
+  if (name === "aacr" || name === "sweqa") {
+    const revisionField = name === "aacr" ? "revision" : "repository_commit";
+    for (const task of tasks)
+      assert.ok(
+        uniqueCorpora.has(`${task.repository}@${task[revisionField]}`),
+        `${name} query refers to an unknown corpus`,
+      );
+  }
+
+  const contract = { corpusIds: corpusIds.sort(), queryCount: count };
+  if (name === "sweqa") return contract;
+  contract.goldId = `${suite}-entity-v${PILOT_SUITES[name].goldVersion}`;
+  if (name !== "aacr") return contract;
+
+  assert.ok(
+    count > 1 && tasks.some(({ id }) => id === "Q09"),
+    "Missing AACR queries or Q09 lookup control",
+  );
+  for (const task of tasks)
     assert.equal(
       task.evaluation_role ?? "semantic",
       task.id === "Q09" ? "lookup_control" : "semantic",
       "Invalid AACR query role",
     );
-    assert.ok(
-      uniqueCorpora.has(`${task.repository}@${task.revision}`),
-      "AACR query refers to an unknown corpus",
-    );
-    ids.add(task.id);
-  }
-  assert.ok(ids.has("Q09"), "Missing Q09 lookup control");
-  return {
-    corpusIds,
-    goldId: `${suite}-entity-v${PILOT_SUITES.aacr.goldVersion}`,
-    scope: { run_queries: tasks.length, semantic_queries: tasks.length - 1 },
-  };
+  contract.scope = { run_queries: count, semantic_queries: count - 1 };
+  return contract;
 }
 
 function validateRequest(request, run, repository) {
@@ -170,7 +217,7 @@ function validateDiagnostic(
   group,
   level,
   { title, metrics, optionalMetrics = [] },
-  planned = 20,
+  planned,
 ) {
   if (group === null) return null;
   const eligible = group?.eligible_tasks;
@@ -209,8 +256,9 @@ function validateDiagnostic(
 export function validateComparison(
   report,
   request,
-  { harnessCommit, aacr } = {},
+  { harnessCommit, suiteContracts },
 ) {
+  const aacr = suiteContracts.aacr;
   const includesAacr = aacr !== undefined;
   assert.ok(
     [1, 2].includes(report.schema_version),
@@ -303,12 +351,7 @@ export function validateComparison(
   const pilotQaGold = {};
   for (const [name, gold] of Object.entries(goldIdentities)) {
     assert.ok(pilots.includes(name), "Unknown pilot Gold identity");
-    assert.equal(
-      gold?.id,
-      name === "aacr"
-        ? aacr.goldId
-        : `${PILOT_SUITES[name].suite}-entity-v${PILOT_SUITES[name].goldVersion}`,
-    );
+    assert.equal(gold?.id, suiteContracts[name].goldId);
     assert.match(
       gold?.sha256 ?? "",
       /^[a-f0-9]{64}$/,
@@ -317,10 +360,6 @@ export function validateComparison(
     pilotQaGold[name] = { id: gold.id, sha256: gold.sha256 };
   }
   const rows = [];
-  const corpusIds = {
-    ...expectedCorpusIds,
-    ...(aacr && { aacr: aacr.corpusIds }),
-  };
   const indexCounts = {};
   if (report.index_counts !== undefined) {
     assert.ok(
@@ -342,7 +381,7 @@ export function validateComparison(
         if (counts)
           assert.deepEqual(
             counts.corpora.map(({ id }) => id).sort(),
-            corpusIds[suite],
+            suiteContracts[suite].corpusIds,
             `${suite}/${side}: indexed corpus coverage differs from the frozen suite`,
           );
         indexCounts[suite][side] = counts;
@@ -370,7 +409,7 @@ export function validateComparison(
         if (settings) {
           assert.deepEqual(
             settings.corpora.map(({ id }) => id).sort(),
-            corpusIds[suite],
+            suiteContracts[suite].corpusIds,
             `${suite}/${side}: index settings coverage differs from the frozen suite`,
           );
           const model =
@@ -443,9 +482,20 @@ export function validateComparison(
         for (const [level, config] of Object.entries(QA_DIAGNOSTICS)) {
           const field = `${level}_diagnostic`;
           if (row[field] === undefined) continue;
+          const planned = suiteContracts.sweqa.queryCount;
           validated[field] = {
-            baseline: validateDiagnostic(row[field]?.baseline, level, config),
-            candidate: validateDiagnostic(row[field]?.candidate, level, config),
+            baseline: validateDiagnostic(
+              row[field]?.baseline,
+              level,
+              config,
+              planned,
+            ),
+            candidate: validateDiagnostic(
+              row[field]?.candidate,
+              level,
+              config,
+              planned,
+            ),
           };
         }
       if (hasPilotQa) {
@@ -453,7 +503,7 @@ export function validateComparison(
         const planned =
           suite === "aacr"
             ? aacr.scope.semantic_queries
-            : PILOT_SUITES[suite].taskCount;
+            : suiteContracts[suite].queryCount;
         assert.ok(diagnostic, "Missing pilot Entity diagnostic");
         if (suite === "aacr")
           assert.ok(
@@ -639,21 +689,31 @@ async function readComparisonVersion(github, repo, run) {
     expected.sort(),
     "Unsupported benchmark suite dependencies",
   );
-  if (!includesAacr) return { harnessCommit };
-
-  let lock;
-  try {
-    lock = JSON.parse(
-      await readHarnessFile(github, repo, harnessCommit, aacrLockPath),
-    );
-  } catch (error) {
-    if (error.status === 404)
-      assert.fail("Missing AACR source lock at the harness commit");
-    if (error instanceof SyntaxError)
-      assert.fail("Invalid AACR source lock JSON");
-    throw error;
-  }
-  return { harnessCommit, aacr: validateAacrComparisonLock(lock) };
+  const suiteContracts = Object.fromEntries(
+    await Promise.all(
+      expected.map(async (name) => {
+        let lock;
+        try {
+          lock = JSON.parse(
+            await readHarnessFile(
+              github,
+              repo,
+              harnessCommit,
+              sourceLockPaths[name],
+            ),
+          );
+        } catch (error) {
+          if (error.status === 404)
+            assert.fail(`Missing ${name} source lock at the harness commit`);
+          if (error instanceof SyntaxError)
+            assert.fail(`Invalid ${name} source lock JSON`);
+          throw error;
+        }
+        return [name, validateComparisonLock(name, lock)];
+      }),
+    ),
+  );
+  return { harnessCommit, suiteContracts };
 }
 
 export async function publish({ github, context, core, directory }) {
