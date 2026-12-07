@@ -17,7 +17,7 @@ export const PDF_METRIC_LABELS = Object.freeze([
   ["Page MRR@10", "page_mrr_at_10"],
   ["Page nDCG@10", "page_ndcg_at_10"],
   ["Page Recall@100", "page_recall_at_100"],
-  ["Page RR (100)", "page_recip_rank"],
+  ["Page MRR@100", "page_recip_rank"],
 ]);
 export const PDF_METRICS = Object.freeze(
   PDF_METRIC_LABELS.map(([, key]) => key),
@@ -532,7 +532,7 @@ export function markdownPdfReport(report) {
     );
   lines.push(
     "",
-    "File MRR keeps native entity positions. Page scores use distinct pages selected by Matched, with whole-entity fallback when absent; 1,000 native entities project to at most 100 pages. Page nDCG uses linear grades. RR (100) uses the complete returned run and differs from MRR@10. Score one call per question and give questions equal weight. Stable page Top 10 is N/A: a single call cannot assess repeatability. Mean output and latency use successful single calls. Invalid or missing evidence is N/A; confirmed product failures retain zero credit and fail CI. Partial scores are diagnostic only.",
+    "File MRR keeps native entity positions. Page scores use distinct pages selected by Matched, with whole-entity fallback when absent; 1,000 native entities project to at most 100 pages. Page nDCG uses linear grades. Page MRR@100 averages reciprocal ranks across queries using the first 100 returned pages; Page MRR@10 uses the first ten. Score one call per question and give questions equal weight. Stable page Top 10 is N/A: a single call cannot assess repeatability. Mean output and latency use successful single calls. Invalid or missing evidence is N/A; confirmed product failures retain zero credit and fail CI. Partial scores are diagnostic only.",
     "",
     "PDF CLI detail is distinct from the other suites' MCP full presentation. Latency includes CLI/process startup and excludes indexing. Internal retrieval stages are unavailable; the shared trace shows the observed native-to-page projection. Raw responses, commands and hashes are in the PDF evidence artifact.",
   );

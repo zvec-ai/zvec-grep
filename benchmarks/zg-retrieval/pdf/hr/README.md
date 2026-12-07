@@ -223,8 +223,10 @@ each mode, metrics give each selected query's single call equal weight
 - **File MRR@10** uses relevant files derived from positive page qrels and native
   entity positions. It does not collapse results into a new distinct-file rank.
 - **Page Recall@10, MRR@10 and nDCG@10** use the first ten distinct page results.
-- **Page Recall@100 and RR (100)** use the full supplied run of up to 100 pages.
-  RR (100) is not a replacement for MRR@10.
+- **Page Recall@100 and MRR@100** use the first 100 distinct page results.
+  MRR@100 averages each query’s reciprocal rank at that cutoff; MRR@10 uses
+  the first ten pages. Per-query HTML details label these values RR@100 and RR@10.
+  The JSON field remains `page_recip_rank` for compatibility.
 
 There is no Entity containment score in this suite. Source text, normalized
 boxes and raw point boxes remain diagnostics; they do not replace original page

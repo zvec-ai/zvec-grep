@@ -1415,12 +1415,12 @@
         ["Page MRR@10", "page_mrr_at_10"],
         ["Page nDCG@10", "page_ndcg_at_10"],
         ["Page Recall@100", "page_recall_at_100"],
-        ["Page RR (100)", "page_recip_rank"],
+        ["Page MRR@100", "page_recip_rank"],
       ];
       const pdfPercent = (value) =>
         Number.isFinite(value) ? `${(value * 100).toFixed(2)}%` : "N/A";
-      function pdfMetricTable(getMetrics) {
-        return `<table class="stage-table"><thead><tr><th>Mode</th>${PDF_METRICS.map(([label]) => `<th>${label}</th>`).join("")}</tr></thead><tbody>${MODES.map(
+      function pdfMetricTable(getMetrics, perQuery = false) {
+        return `<table class="stage-table"><thead><tr><th>Mode</th>${PDF_METRICS.map(([label]) => `<th>${perQuery ? label.replace("MRR@", "RR@") : label}</th>`).join("")}</tr></thead><tbody>${MODES.map(
           (mode) =>
             `<tr><td>${MODE_LABEL[mode]}</td>${PDF_METRICS.map(([, key]) => {
               const a = getMetrics(mode, "baseline")?.[key],
@@ -1451,7 +1451,7 @@
           );
         };
         $("question").innerHTML =
-          `<div class="question-head"><code>${esc(t.id)}</code><span class="badge neutral">graded page Gold</span></div><div class="segment version-control">${SIDES.map((side) => `<button type="button" data-side="${side}" aria-pressed="${side === state.side}">${SIDE_LABEL[side]}</button>`).join("")}</div><h3 class="query">${esc(t.query)}</h3><p class="heading-note">Original query · Native entity ranks → Matched pages, or whole-entity fallback → distinct page ranks. Internal FTS/Vector/RRF stages were not captured and are N/A.</p><div class="table-wrap">${pdfMetricTable(metrics)}</div><section class="trace-detail"><div class="detail-controls"><div class="segment">${MODES.map((mode) => `<button type="button" data-mode="${mode}" aria-pressed="${mode === state.mode}">${MODE_LABEL[mode]}</button>`).join("")}</div><label class="rep-control">${SIDE_LABEL[state.side]} call <select id="repetition"${reps.length ? "" : " disabled"}>${reps.length ? reps.map((n) => `<option value="${n}"${n === state.repetition ? " selected" : ""}>Repetition ${n}</option>`).join("") : "<option>No evidence</option>"}</select></label></div><div id="call-detail"></div></section>`;
+          `<div class="question-head"><code>${esc(t.id)}</code><span class="badge neutral">graded page Gold</span></div><div class="segment version-control">${SIDES.map((side) => `<button type="button" data-side="${side}" aria-pressed="${side === state.side}">${SIDE_LABEL[side]}</button>`).join("")}</div><h3 class="query">${esc(t.query)}</h3><p class="heading-note">Original query · Native entity ranks → Matched pages, or whole-entity fallback → distinct page ranks. Internal FTS/Vector/RRF stages were not captured and are N/A.</p><div class="table-wrap">${pdfMetricTable(metrics, true)}</div><section class="trace-detail"><div class="detail-controls"><div class="segment">${MODES.map((mode) => `<button type="button" data-mode="${mode}" aria-pressed="${mode === state.mode}">${MODE_LABEL[mode]}</button>`).join("")}</div><label class="rep-control">${SIDE_LABEL[state.side]} call <select id="repetition"${reps.length ? "" : " disabled"}>${reps.length ? reps.map((n) => `<option value="${n}"${n === state.repetition ? " selected" : ""}>Repetition ${n}</option>`).join("") : "<option>No evidence</option>"}</select></label></div><div id="call-detail"></div></section>`;
         renderPdfCall(selected);
       }
       function renderPdfCall(t) {
@@ -1463,7 +1463,7 @@
         }
         const rank = (value) => (value === null ? "Miss" : number(value));
         $("call-detail").innerHTML =
-          `<p class="capture-note">${esc(v.state)}${v.error ? ` · ${esc(v.error)}` : ""}</p><div class="table-wrap"><table class="target-table"><thead><tr><th>Gold page</th><th>Grade</th><th>Full entity pool<br>First native rank</th><th>Selected pages<br>First native rank</th><th>Page rank</th><th>Selection source</th></tr></thead><tbody>${(v.gold ?? []).map((g) => `<tr><td>${esc(g.path)} · p${esc(g.page)}<div class="target-path">ID ${esc(g.id)}</div></td><td>${esc(g.grade)}</td><td>${rank(g.native_entity_rank)}</td><td>${rank(g.selected_entity_rank)}</td><td>${rank(g.page_rank)}</td><td>${esc(g.source ?? "N/A")}</td></tr>`).join("")}</tbody></table></div><p class="heading-note">Miss means absent from this observed candidate/page run, not proof that the PDF text is absent from the index. Page order retains native order; supporting entities do not vote. Matched describes the displayed fragment, not all relevant pages. RR (100) and MRR@10 use different cutoffs.</p>${v.evidence ? `<details><summary>Raw evidence identity</summary><p><code>${esc(v.evidence.path)}</code></p><p>SHA-256 <code>${esc(v.evidence.sha256)}</code></p></details>` : ""}`;
+          `<p class="capture-note">${esc(v.state)}${v.error ? ` · ${esc(v.error)}` : ""}</p><div class="table-wrap"><table class="target-table"><thead><tr><th>Gold page</th><th>Grade</th><th>Full entity pool<br>First native rank</th><th>Selected pages<br>First native rank</th><th>Page rank</th><th>Selection source</th></tr></thead><tbody>${(v.gold ?? []).map((g) => `<tr><td>${esc(g.path)} · p${esc(g.page)}<div class="target-path">ID ${esc(g.id)}</div></td><td>${esc(g.grade)}</td><td>${rank(g.native_entity_rank)}</td><td>${rank(g.selected_entity_rank)}</td><td>${rank(g.page_rank)}</td><td>${esc(g.source ?? "N/A")}</td></tr>`).join("")}</tbody></table></div><p class="heading-note">Miss means absent from this observed candidate/page run, not proof that the PDF text is absent from the index. Page order retains native order; supporting entities do not vote. Matched describes the displayed fragment, not all relevant pages. RR@100 and RR@10 use different cutoffs. The overview averages per-query RR values to report MRR.</p>${v.evidence ? `<details><summary>Raw evidence identity</summary><p><code>${esc(v.evidence.path)}</code></p><p>SHA-256 <code>${esc(v.evidence.sha256)}</code></p></details>` : ""}`;
       }
       function renderAll() {
         renderTabs();

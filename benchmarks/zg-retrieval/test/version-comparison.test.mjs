@@ -115,7 +115,7 @@ test("PDF is the sixth suite with its own validated metrics and matching frozen 
   assert.equal(comparison.pdf_identity.profile, "full");
   const markdown = markdownVersionComparison(comparison);
   assert.match(markdown, /### ViDoRe v3 HR · PDF/);
-  assert.match(markdown, /Page Recall@100 \| Page RR \(100\)/);
+  assert.match(markdown, /Page Recall@100 \| Page MRR@100/);
   assert.match(markdown, /20\.00% → 100\.00%/);
   assert.match(markdown, /PDF.*one call per question and mode/);
   for (const mutate of [

@@ -449,7 +449,7 @@ export function markdownVersionComparison(result, { traceUrl } = {}) {
             result.rows.find((row) => row.suite === "pdf")?.model,
           ),
           "",
-          `${name} profile · ${corpus.queries} original English queries · ${corpus.documents} complete PDFs · ${corpus.pages.toLocaleString("en-US")} pages · ${corpus.positive_qrels.toLocaleString("en-US")} graded page judgments · one call per query/mode (${corpus.queries * MODES.length} calls; three page-scoring runs). Repeat stability is N/A. File MRR retains native entity ranks; page metrics use the same Matched/fallback projection and linear graded nDCG on both versions. Page RR (100) is distinct from MRR@10. Internal retrieval stages are unavailable; the trace contains observed native-to-page ranks.`,
+          `${name} profile · ${corpus.queries} original English queries · ${corpus.documents} complete PDFs · ${corpus.pages.toLocaleString("en-US")} pages · ${corpus.positive_qrels.toLocaleString("en-US")} graded page judgments · one call per query/mode (${corpus.queries * MODES.length} calls; three page-scoring runs). Repeat stability is N/A. File MRR retains native entity ranks; page metrics use the same Matched/fallback projection and linear graded nDCG on both versions. Page MRR@100 and Page MRR@10 average reciprocal ranks across queries at cutoffs of 100 and 10 pages. Internal retrieval stages are unavailable; the trace contains observed native-to-page ranks.`,
           "",
           `| Mode | ${PDF_METRIC_LABELS.map(([label]) => label).join(" | ")} |`,
           `| --- | ${PDF_METRICS.map(() => "---:").join(" | ")} |`,

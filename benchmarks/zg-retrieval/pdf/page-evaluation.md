@@ -208,7 +208,10 @@ claimed.
 - `official_metrics` includes Recall@K, nDCG@K and `recip_rank`. Positive grades
   count as relevant for Recall/RR; nDCG uses linear graded gain.
 - `recip_rank` uses the complete supplied run depth, at most 100 pages with the
-  acquisition defaults. `additional_metrics.mrr_at_10` separately truncates at 10.
+  acquisition defaults. With the HR suite’s fixed 100-page limit, its mean across
+  queries is displayed as **Page MRR@100**; the HR report JSON key remains
+  `page_recip_rank`.
+  `additional_metrics.mrr_at_10` separately truncates at 10.
 - Every qrels query has equal weight. Missing run queries are explicitly listed
   and contribute zero; extra run queries are listed and excluded from that fixed
   denominator. Queries with no positive judgments remain visible and included.

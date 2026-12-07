@@ -41,7 +41,10 @@ test("full PDF contract preserves 318 questions, graded nDCG and distinct RR cut
     /single call cannot assess repeatability/,
   );
   assert.match(markdownPdfReport(checked), /\| hybrid \| 318\/318 \| N\/A \|/);
-  assert.match(markdownPdfReport(checked), /RR \(100\).*differs from MRR@10/s);
+  assert.match(
+    markdownPdfReport(checked),
+    /Page MRR@100.*across queries.*Page MRR@10/s,
+  );
 });
 
 test("small PDF profile scores exactly 50 unchanged queries against the complete corpus", async () => {
@@ -288,7 +291,9 @@ for (const profile of ["full", "small"])
       element("count-note").textContent,
       new RegExp(`${profile} profile · ${report.queries.length} queries`),
     );
-    assert.match(element("aggregate-table").innerHTML, /Page Recall@100/);
+    assert.match(element("aggregate-table").innerHTML, /Page MRR@100/);
+    assert.match(element("question").innerHTML, /Page RR@100/);
+    assert.doesNotMatch(element("question").innerHTML, /<th>[^<]*MRR@/);
     assert.match(element("question").innerHTML, /Original query/);
     assert.match(element("question").innerHTML, /<td>100\.00%<\/td>/);
     assert.doesNotMatch(element("question").innerHTML, /<td>N\/A<\/td>/);
