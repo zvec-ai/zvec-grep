@@ -23,8 +23,8 @@ use crate::{
         info::{
             InfoOptions, InfoResult,
             result::{
-                IndexCompatibility, IndexStats, InfoSource, WorkspaceIndexInfo,
-                WorkspaceIndexPolicy,
+                EmbeddingInputBudget, EmbeddingInputBudgetV2, IndexCompatibility, IndexStats,
+                InfoSource, WorkspaceIndexInfo, WorkspaceIndexPolicy,
             },
         },
     },
@@ -56,7 +56,7 @@ use crate::{
 
 use super::{
     embedding_policy,
-    input_budget::embedding_input_budget,
+    input_budget::embedding_chunk_budgets,
     pipeline::{
         IndexEmbeddingRuntime, IndexingContext, get_workspace_index_status, index_workspace,
         workspace_index_status_from_files,
@@ -1123,10 +1123,22 @@ fn workspace_index_info(
         && indexed
         && let (Some(embedding), Some(descriptor)) =
             (&mut info.embedding, workspace.index().descriptor())
+        && let Some(target) = descriptor.default_embedding_model().chunk_target_tokens()
     {
-        let model = descriptor.default_embedding_model();
-        embedding.input_budget =
-            embedding_input_budget(model.max_input_tokens(), model.chunk_target_tokens());
+        let limit = descriptor.default_embedding_model().max_input_tokens();
+        let chunks = embedding_chunk_budgets(target);
+        if limit == Some(target) {
+            embedding.input_budget = Some(EmbeddingInputBudget {
+                max_input_tokens: target,
+                chunks,
+            });
+        } else {
+            embedding.input_budget_v2 = Some(EmbeddingInputBudgetV2 {
+                max_input_tokens: limit,
+                chunk_target_tokens: target,
+                chunks,
+            });
+        }
     }
     info
 }
@@ -3743,7 +3755,12 @@ mod tests {
 
         // A saved limit that differs from the catalog proves that diagnostics
         // describe this index rather than constructing a new model runtime.
-        for (saved_limit, saved_target) in [(Some(17), None), (None, Some(1024)), (None, None)] {
+        for (saved_limit, saved_target) in [
+            (Some(17), None),
+            (None, Some(1024)),
+            (Some(4096), Some(1024)),
+            (None, None),
+        ] {
             let mut manifest: serde_json::Value =
                 serde_json::from_slice(&original).expect("manifest JSON");
             let model = manifest["index"]["descriptor"]["defaultEmbeddingModel"]
@@ -3768,29 +3785,30 @@ mod tests {
                     })
                     .await
                     .expect("read-only inspection");
-                let budget = info
+                let embedding = info
                     .workspace_index
                     .expect("workspace")
                     .embedding
-                    .expect("embedding")
-                    .input_budget;
-                assert_eq!(
-                    budget,
-                    if include_status && include_counts {
-                        super::embedding_input_budget(saved_limit, saved_target.or(saved_limit))
-                    } else {
-                        None
+                    .expect("embedding");
+                let budget = match (embedding.input_budget, embedding.input_budget_v2) {
+                    (Some(b), None) => Some((Some(b.max_input_tokens), None, b.chunks)),
+                    (None, Some(b)) => {
+                        Some((b.max_input_tokens, Some(b.chunk_target_tokens), b.chunks))
                     }
-                );
-                if let Some(budget) = budget {
-                    assert_eq!(budget.max_input_tokens, saved_limit);
-                    let expected = if saved_target.is_some() {
-                        (1894, 284)
-                    } else {
-                        (31, 4)
-                    };
-                    assert_eq!((budget.normal.max_length, budget.normal.overlap), expected);
-                }
+                    (None, None) => None,
+                    (Some(_), Some(_)) => panic!("expected one input budget format"),
+                };
+                let expected = saved_target
+                    .or(saved_limit)
+                    .filter(|_| include_status && include_counts)
+                    .map(|target| {
+                        (
+                            saved_limit,
+                            saved_target,
+                            super::embedding_chunk_budgets(target),
+                        )
+                    });
+                assert_eq!(budget, expected);
                 assert_eq!(
                     std::fs::read(layout.manifest_path()).expect("manifest"),
                     bytes
@@ -3809,14 +3827,14 @@ mod tests {
             .await
             .expect("missing index inspection");
         assert!(!missing.indexed);
+        let embedding = missing
+            .workspace_index
+            .expect("workspace")
+            .embedding
+            .expect("model");
         assert_eq!(
-            missing
-                .workspace_index
-                .expect("workspace")
-                .embedding
-                .expect("model")
-                .input_budget,
-            None
+            (embedding.input_budget, embedding.input_budget_v2),
+            (None, None)
         );
     }
 

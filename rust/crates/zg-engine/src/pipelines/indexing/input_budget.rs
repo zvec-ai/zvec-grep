@@ -1,5 +1,5 @@
 use crate::{
-    api::info::result::{ChunkInputBudget, EmbeddingInputBudget},
+    api::info::result::{ChunkInputBudget, EmbeddingChunkBudgets},
     extraction::ChunkOptions,
 };
 
@@ -29,21 +29,15 @@ pub(super) fn index_chunk_options(
     }
 }
 
-/// Report both policies without reading source text or preparing a model runtime.
-pub(super) fn embedding_input_budget(
-    max_input_tokens: Option<usize>,
-    chunk_target_tokens: Option<usize>,
-) -> Option<EmbeddingInputBudget> {
-    let target = chunk_target_tokens?;
-    Some(EmbeddingInputBudget {
-        max_input_tokens,
-        chunk_target_tokens: Some(target),
+/// Report both chunk profiles without reading source text or preparing a model runtime.
+pub(super) fn embedding_chunk_budgets(target: usize) -> EmbeddingChunkBudgets {
+    EmbeddingChunkBudgets {
         unit: "utf16_code_units".to_owned(),
         rounding: "floor".to_owned(),
         overlap_percent: CHUNK_OVERLAP_PERCENT,
         normal: chunk_budget(target, DEFAULT_CHARS_PER_100_TOKENS),
         dense: chunk_budget(target, TOKEN_DENSE_CHARS_PER_100_TOKENS),
-    })
+    }
 }
 
 fn chunk_budget(target: usize, chars_per_100_tokens: usize) -> ChunkInputBudget {
@@ -124,18 +118,14 @@ mod tests {
             index_chunk_options(None, Some("anything")),
             ChunkOptions::default()
         );
-        assert_eq!(embedding_input_budget(None, None), None);
     }
 
     #[test]
     fn diagnostic_budgets_share_indexing_arithmetic_and_round_down() {
-        for (limit, tokens, normal_length, normal_overlap, dense_overlap) in [
-            (None, 1_024, 1_894, 284, 153),
-            (Some(128_000), 128_000, 236_800, 35_520, 19_200),
-        ] {
-            let budget = embedding_input_budget(limit, Some(tokens)).expect("known chunk target");
-            assert_eq!(budget.max_input_tokens, limit);
-            assert_eq!(budget.chunk_target_tokens, Some(tokens));
+        for (tokens, normal_length, normal_overlap, dense_overlap) in
+            [(1_024, 1_894, 284, 153), (128_000, 236_800, 35_520, 19_200)]
+        {
+            let budget = embedding_chunk_budgets(tokens);
             assert_eq!(budget.unit, "utf16_code_units");
             assert_eq!(budget.rounding, "floor");
             assert_eq!(budget.overlap_percent, 15);

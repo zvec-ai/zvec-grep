@@ -177,18 +177,32 @@ pub mod result {
         pub model: String,
         pub dimension: usize,
         pub metric: String,
-        /// Configured model and chunk limits, included only in explicit diagnostics.
+        /// Legacy diagnostics for models whose encoder limit also sets the chunk size.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub input_budget: Option<EmbeddingInputBudget>,
+        /// Explicit diagnostics when chunking uses an independent target.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub input_budget_v2: Option<EmbeddingInputBudgetV2>,
     }
 
     #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
     pub struct EmbeddingInputBudget {
-        /// Configured per-input token limit, or null when the encoder has none.
+        pub max_input_tokens: usize,
+        #[serde(flatten)]
+        pub chunks: EmbeddingChunkBudgets,
+    }
+
+    #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+    pub struct EmbeddingInputBudgetV2 {
+        /// Encoder limit, or null for full-input encoding.
         pub max_input_tokens: Option<usize>,
-        /// Indexing target. Older diagnostics used `max_input_tokens` for both values.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub chunk_target_tokens: Option<usize>,
+        pub chunk_target_tokens: usize,
+        #[serde(flatten)]
+        pub chunks: EmbeddingChunkBudgets,
+    }
+
+    #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+    pub struct EmbeddingChunkBudgets {
         pub unit: String,
         pub rounding: String,
         pub overlap_percent: usize,
@@ -297,6 +311,7 @@ impl From<&crate::domain::EmbeddingModelInfo> for result::WorkspaceIndexEmbeddin
             }
             .to_owned(),
             input_budget: None,
+            input_budget_v2: None,
         }
     }
 }
@@ -337,6 +352,7 @@ mod tests {
         let mut embedding: WorkspaceIndexEmbedding =
             serde_json::from_value(value.clone()).expect("legacy embedding metadata");
         assert_eq!(embedding.input_budget, None);
+        assert_eq!(embedding.input_budget_v2, None);
         assert_eq!(
             serde_json::to_value(&embedding).expect("metadata JSON"),
             value

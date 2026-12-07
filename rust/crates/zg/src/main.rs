@@ -1668,6 +1668,7 @@ mod status_diagnostics_tests {
                     dimension: 128,
                     metric: "cosine".into(),
                     input_budget: None,
+                    input_budget_v2: None,
                 }),
                 fts: None,
                 index_version: Some(1),
@@ -1700,6 +1701,11 @@ mod status_diagnostics_tests {
                 .pointer("/info/workspace_index/embedding/input_budget")
                 .is_none()
         );
+        assert!(
+            plain
+                .pointer("/info/workspace_index/embedding/input_budget_v2")
+                .is_none()
+        );
         let expected = serde_json::json!({
             "max_input_tokens": null,
             "chunk_target_tokens": 1024,
@@ -1715,12 +1721,18 @@ mod status_diagnostics_tests {
             .embedding
             .as_mut()
             .expect("embedding")
-            .input_budget = Some(serde_json::from_value(expected.clone()).expect("input budget"));
+            .input_budget_v2 =
+            Some(serde_json::from_value(expected.clone()).expect("input budget"));
         let explicit: serde_json::Value =
             serde_json::from_str(&status_diagnostics(&info).expect("diagnostics")).expect("JSON");
         assert_eq!(
-            explicit["info"]["workspace_index"]["embedding"]["input_budget"],
+            explicit["info"]["workspace_index"]["embedding"]["input_budget_v2"],
             expected
+        );
+        assert!(
+            explicit
+                .pointer("/info/workspace_index/embedding/input_budget")
+                .is_none()
         );
     }
 

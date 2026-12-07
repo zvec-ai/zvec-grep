@@ -272,6 +272,7 @@ mod tests {
                     dimension: 1024,
                     metric: "cosine".into(),
                     input_budget: None,
+                    input_budget_v2: None,
                 }),
                 fts: Some(WorkspaceIndexFts {
                     extra_params: serde_json::Map::new(),
