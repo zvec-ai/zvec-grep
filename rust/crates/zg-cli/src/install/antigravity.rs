@@ -1,12 +1,16 @@
-use std::{collections::HashSet, fs, io, path::PathBuf};
+use std::{
+    collections::HashSet,
+    fs, io,
+    path::{Path, PathBuf},
+};
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use super::{
     AgentInstallResult, AgentOptions, InstallError, McpInstallTransport, atomic_write,
-    guidance_body, home_dir, object_field_mut, read_if_exists, read_json_object,
-    remove_strict_json_server, resolve_atomic_target, resolve_server_url, stdio_args,
-    write_json_object,
+    ensure_newline, guidance_body, home_dir, jsonc_remove_path, jsonc_set_path, object_field_mut,
+    parse_jsonc_object_options, read_if_exists, remove_jsonc_container, resolve_atomic_target,
+    resolve_server_url, stdio_args,
 };
 
 const MANAGED_KEY: &str = "x-zvec-grep-managed";
@@ -23,8 +27,28 @@ fn is_managed(server: &Value) -> bool {
 
 pub(super) fn install(options: &AgentOptions) -> Result<AgentInstallResult, InstallError> {
     let path = config_path();
-    let mut root = read_json_object(&path)?;
-    let servers = object_field_mut(&mut root, "mcpServers", false, &path)?;
+    let body = guidance_body(
+        "",
+        false,
+        "\nUse the tool names below with `call_mcp_tool` on the `zvec_grep` server when tools are lazy-loaded.\n",
+    );
+    let block = format!("{GUIDANCE_START}\n{body}\n{GUIDANCE_END}");
+    update_files(Some(&block), || install_server(&path, options))?;
+    Ok(AgentInstallResult {
+        config_path: Some(path),
+        config_note: None,
+    })
+}
+
+fn install_server(path: &Path, options: &AgentOptions) -> Result<(), InstallError> {
+    let source = read_if_exists(path)?;
+    let source = if source.trim().is_empty() {
+        "{}\n"
+    } else {
+        &source
+    };
+    let mut root = parse_jsonc_object_options(path, source, "Antigravity", true)?;
+    let servers = object_field_mut(&mut root, "mcpServers", false, path)?;
     let current = servers.get("zvec_grep");
     let managed = current.filter(|server| is_managed(server));
     if current.is_some() && managed.is_none() && !options.force {
@@ -33,10 +57,33 @@ pub(super) fn install(options: &AgentOptions) -> Result<AgentInstallResult, Inst
             path.display()
         )));
     }
-    let mut server = managed
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
+    let existing = managed.and_then(Value::as_object);
+    let server = server_settings(existing, options)?;
+    let mut next = source.to_owned();
+    if let Some(existing) = existing {
+        for key in existing.keys().filter(|key| !server.contains_key(*key)) {
+            next = jsonc_remove_path(&next, &["mcpServers", "zvec_grep", key])?;
+        }
+        for (key, value) in &server {
+            if existing.get(key) != Some(value) {
+                next = jsonc_set_path(&next, &["mcpServers", "zvec_grep", key], value)?;
+            }
+        }
+    } else {
+        next = jsonc_set_path(source, &["mcpServers", "zvec_grep"], &Value::Object(server))?;
+    }
+    if next != source {
+        parse_jsonc_object_options(path, &next, "Antigravity", true)?;
+        atomic_write(path, &ensure_newline(next))?;
+    }
+    Ok(())
+}
+
+fn server_settings(
+    existing: Option<&Map<String, Value>>,
+    options: &AgentOptions,
+) -> Result<Map<String, Value>, InstallError> {
+    let mut server = existing.cloned().unwrap_or_default();
     match options.transport {
         McpInstallTransport::Stdio => {
             for key in ["serverUrl", "url", "headers", "oauth", "authProviderType"] {
@@ -61,23 +108,18 @@ pub(super) fn install(options: &AgentOptions) -> Result<AgentInstallResult, Inst
     }
     server.insert("timeoutSeconds".to_owned(), json!(options.timeout_seconds));
     server.insert(MANAGED_KEY.to_owned(), json!(true));
-    servers.insert("zvec_grep".to_owned(), Value::Object(server));
-    let body = guidance_body(
-        "",
-        false,
-        "\nUse the tool names below with `call_mcp_tool` on the `zvec_grep` server when tools are lazy-loaded.\n",
-    );
-    let block = format!("{GUIDANCE_START}\n{body}\n{GUIDANCE_END}");
-    update_files(Some(&block), || write_json_object(&path, &root))?;
-    Ok(AgentInstallResult {
-        config_path: Some(path),
-        config_note: None,
-    })
+    Ok(server)
 }
 
 pub(super) fn uninstall() -> Result<(), InstallError> {
     update_files(None, || {
-        remove_strict_json_server(&config_path(), is_managed)
+        remove_jsonc_container(
+            &config_path(),
+            "Antigravity",
+            is_managed,
+            "mcpServers",
+            true,
+        )
     })
 }
 

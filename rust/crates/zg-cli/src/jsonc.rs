@@ -46,7 +46,7 @@ impl<'a> Parser<'a> {
     fn parse(source: &'a str) -> Result<Node, JsoncEditError> {
         let mut parser = Self {
             source,
-            position: 0,
+            position: if source.starts_with('\u{feff}') { 3 } else { 0 },
         };
         parser.skip_trivia()?;
         let node = parser.parse_value()?;

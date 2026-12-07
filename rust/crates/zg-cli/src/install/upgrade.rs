@@ -339,7 +339,11 @@ fn configuration_files() -> Vec<Result<ConfigFile, InstallError>> {
         ),
         json(qoder_ide_path(), "mcpServers", Format::Jsonc),
         json(copilot_config_path(), "mcpServers", Format::Json),
-        json(antigravity::config_path(), "mcpServers", Format::Json),
+        json(
+            antigravity::config_path(),
+            "mcpServers",
+            Format::JsoncTrailing,
+        ),
         resolve_pi_home().map(|path| ConfigFile {
             path: path.join("mcp.json"),
             container: "mcpServers",

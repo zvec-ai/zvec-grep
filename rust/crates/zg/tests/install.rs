@@ -105,6 +105,87 @@ fn antigravity_install_switches_transport_and_preserves_user_settings() {
 }
 
 #[test]
+fn antigravity_edits_commented_config_in_place() {
+    let temporary = TempDir::new().expect("tempdir");
+    let home = temporary.path();
+    let config = home.join(".gemini/config/mcp_config.json");
+    fs::create_dir_all(config.parent().expect("parent")).expect("config dir");
+    let other = r#""other": {"command": "other", /* user settings */},"#;
+    let header = "\u{feff}{\n  // my servers\n";
+    fs::write(
+        &config,
+        format!("{header}  \"mcpServers\": {{\n    {other}\n  }},\n}}\n"),
+    )
+    .expect("config");
+    let command = |action| {
+        let mut command = zg();
+        command
+            .args([action, "--target", "agy", "--yes"])
+            .env("HOME", home)
+            .env("USERPROFILE", home);
+        command
+    };
+    run_ok(&mut command("--install"));
+    let installed = fs::read_to_string(&config).expect("installed");
+    assert!(installed.starts_with(header) && installed.contains(other));
+    let annotated = installed.replace("\"timeoutSeconds\"", "/* my timeout */ \"timeoutSeconds\"");
+    assert_ne!(annotated, installed);
+    fs::write(&config, annotated).expect("annotated config");
+    let mut update = command("--install");
+    update.args(["--mcp-tool-timeout", "61"]);
+    run_ok(&mut update);
+    let updated = fs::read_to_string(&config).expect("updated");
+    assert!(updated.contains("/* my timeout */ \"timeoutSeconds\": 61"));
+    run_ok(&mut update);
+    assert_eq!(fs::read_to_string(&config).expect("reinstalled"), updated);
+    run_ok(&mut command("--uninstall"));
+    let remaining = fs::read_to_string(&config).expect("uninstalled");
+    assert!(remaining.starts_with(header) && remaining.contains(other));
+    assert!(!remaining.contains("\"zvec_grep\""));
+    run_ok(&mut command("--uninstall"));
+    assert_eq!(
+        fs::read_to_string(&config).expect("uninstalled again"),
+        remaining
+    );
+}
+
+#[test]
+fn antigravity_detects_each_ide_launcher_before_config_exists() {
+    for name in ["agy-ide", "antigravity-ide"] {
+        let temporary = TempDir::new().expect("tempdir");
+        let home = temporary.path();
+        let bin = home.join("bin");
+        fs::create_dir(&bin).expect("bin");
+        let launcher = bin.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+        fs::write(&launcher, "").expect("launcher");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).expect("permissions");
+        }
+        let config = home.join(".gemini/config/mcp_config.json");
+        assert!(!config.exists());
+        run_ok(
+            zg().args(["--install", "--yes"])
+                .env("HOME", home)
+                .env("USERPROFILE", home)
+                .env("PATH", &bin)
+                .env("PATHEXT", ".EXE")
+                .env("QODER_IDE_EXECUTABLE", bin.join("qoder-ide"))
+                .env("GROK_HOME", home.join(".grok"))
+                .env("PI_CODING_AGENT_DIR", home.join(".pi"))
+                .env("VSCODE_USER_DIR", home.join("vscode"))
+                .env("ZVEC_GREP_HOME", home.join("runtime")),
+        );
+        assert_eq!(
+            json(&config)["mcpServers"]["zvec_grep"]["command"],
+            "zg",
+            "{name}"
+        );
+    }
+}
+
+#[test]
 fn antigravity_uninstall_preserves_unmarked_rules_and_rolls_back_on_config_failure() {
     let temporary = TempDir::new().expect("tempdir");
     let home = temporary.path();

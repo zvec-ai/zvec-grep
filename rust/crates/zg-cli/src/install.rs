@@ -663,6 +663,8 @@ fn detect_agents() -> BTreeSet<Agent> {
             Agent::Antigravity => {
                 executable_available("agy")
                     || executable_available("antigravity")
+                    || executable_available("agy-ide")
+                    || executable_available("antigravity-ide")
                     || antigravity::config_path().is_file()
             }
         })
@@ -1224,7 +1226,7 @@ fn uninstall_claude() -> Result<(), InstallError> {
     } else {
         home_dir().join(".claude.json")
     };
-    remove_strict_json_server(&mcp_path, is_managed_json_server)?;
+    remove_strict_json_server(&mcp_path, "mcpServers")?;
     update_claude_permission(&directory.join("settings.json"), false)?;
     remove_marked_file(&directory.join("CLAUDE.md"), GUIDANCE_START, GUIDANCE_END)
 }
@@ -1495,7 +1497,7 @@ fn install_copilot(options: &AgentOptions) -> Result<(), InstallError> {
 fn uninstall_copilot() -> Result<(), InstallError> {
     remove_marked_file(&copilot_cli_guidance_path(), GUIDANCE_START, GUIDANCE_END)?;
     if !file_has_managed_block(&vscode_guidance_path())? {
-        remove_strict_json_server(&copilot_config_path(), is_managed_json_server)?;
+        remove_strict_json_server(&copilot_config_path(), "mcpServers")?;
     }
     Ok(())
 }
@@ -1630,7 +1632,7 @@ fn uninstall_vscode() -> Result<(), InstallError> {
     }
     remove_vscode_guidance(&vscode_guidance_path())?;
     if !file_has_managed_block(&copilot_cli_guidance_path())? {
-        remove_strict_json_server(&copilot_config_path(), is_managed_json_server)?;
+        remove_strict_json_server(&copilot_config_path(), "mcpServers")?;
     }
     Ok(())
 }
@@ -1934,21 +1936,24 @@ fn preflight_strict_json_server(
     )
 }
 
-fn remove_strict_json_server(path: &Path, managed: fn(&Value) -> bool) -> Result<(), InstallError> {
+fn remove_strict_json_server(path: &Path, container_key: &str) -> Result<(), InstallError> {
     let source = read_if_exists(path)?;
     if source.trim().is_empty() {
         return Ok(());
     }
     let mut root = parse_json_object(path, &source)?;
-    let Some(container) = root.get_mut("mcpServers").and_then(Value::as_object_mut) else {
+    let Some(container) = root.get_mut(container_key).and_then(Value::as_object_mut) else {
         return Ok(());
     };
-    if !container.get("zvec_grep").is_some_and(managed) {
+    if !container
+        .get("zvec_grep")
+        .is_some_and(is_managed_json_server)
+    {
         return Ok(());
     }
     container.shift_remove("zvec_grep");
     if container.is_empty() {
-        root.shift_remove("mcpServers");
+        root.shift_remove(container_key);
     }
     write_json_object(path, &root)
 }
@@ -2750,7 +2755,7 @@ fn parse_jsonc_object_options(
     label: &str,
     allow_trailing_comma: bool,
 ) -> Result<Map<String, Value>, InstallError> {
-    let mut stripped = strip_jsonc_comments(source)?;
+    let mut stripped = strip_jsonc_comments(source.strip_prefix('\u{feff}').unwrap_or(source))?;
     if allow_trailing_comma {
         stripped = crate::jsonc::without_trailing_commas(&stripped).map_err(|_| {
             InstallError::Message(format!(
