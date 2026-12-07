@@ -8,7 +8,7 @@ use std::{
 use std::sync::{Arc, Mutex};
 
 use tokio_util::sync::CancellationToken;
-use zg_host_native::NativeScanner;
+use zg_host_native::{NativeScanner, WorkspaceScannerPort};
 
 use crate::{
     EngineError,
@@ -22,11 +22,14 @@ use crate::{
         },
         info::{
             InfoOptions, InfoResult,
-            result::{IndexCompatibility, InfoSource, WorkspaceIndexInfo, WorkspaceIndexPolicy},
+            result::{
+                IndexCompatibility, IndexStats, InfoSource, WorkspaceIndexInfo,
+                WorkspaceIndexPolicy,
+            },
         },
     },
     domain::{
-        IndexDescriptor, IndexState, Workspace, WorkspaceLayout,
+        FileRecord, FtsConfig, IndexDescriptor, IndexState, Workspace, WorkspaceLayout,
         model::{Device, EncryptedApiKey, HttpAuth, HttpEmbeddingConfig, ModelConfig},
     },
     models::{
@@ -56,13 +59,14 @@ use super::{
     input_budget::embedding_input_budget,
     pipeline::{
         IndexEmbeddingRuntime, IndexingContext, get_workspace_index_status, index_workspace,
+        workspace_index_status_from_files,
     },
 };
 
 #[derive(Clone)]
 pub(crate) struct WorkspaceIndexService {
     pub(crate) writers: crate::pipelines::indexed_search::writer::WriterContexts,
-    scanner: NativeScanner,
+    scanner: Arc<dyn WorkspaceScannerPort>,
     #[cfg(test)]
     fail_index_completion: bool,
     #[cfg(test)]
@@ -75,7 +79,7 @@ impl WorkspaceIndexService {
     pub(crate) fn new() -> Self {
         Self {
             writers: crate::pipelines::indexed_search::writer::WriterContexts::default(),
-            scanner: NativeScanner::default(),
+            scanner: Arc::new(NativeScanner::default()),
             #[cfg(test)]
             fail_index_completion: false,
             #[cfg(test)]
@@ -116,7 +120,29 @@ impl WorkspaceIndexService {
                 .await?,
         );
         // Check the on-disk version before any recovery or storage mutation.
-        let existing = load_index_workspace(&requested_root, &layout, &options)?;
+        let manifest = inspect_workspace_manifest(&requested_root, &layout)?;
+        let new_workspace = matches!(manifest, ManifestState::Missing);
+        let existing = index_workspace_from_manifest(&requested_root, manifest, &options)?;
+        let previous_fts = existing
+            .as_ref()
+            .and_then(|workspace| workspace.index().descriptor())
+            .map(IndexDescriptor::fts);
+        let fts = match &previous_fts {
+            Some(config) => options.fts.apply(config)?,
+            None if new_workspace => options.fts.apply(&crate::config::fts_defaults()?)?,
+            None => options.fts.apply(&FtsConfig::jieba_lowercase())?,
+        };
+        if options.rebuild || previous_fts.is_none() || !options.fts.is_empty() {
+            crate::storage::validate_fts(&fts)?;
+        }
+        if !options.rebuild
+            && previous_fts
+                .as_ref()
+                .is_some_and(|previous| previous != &fts)
+        {
+            return Err(EngineError::invalid_argument("existing index uses a different FTS configuration")
+                .with_help("Repeat the FTS options with `zg --index --rebuild` to change the workspace analysis."));
+        }
         // Validate selection before recovery, storage, or model mutations.
         options.scan.normalize_ignore_paths(&requested_root)?;
         let scan = resolve_scan(existing.as_ref().map(Workspace::scan), &options)?;
@@ -183,7 +209,7 @@ impl WorkspaceIndexService {
         let IndexModels {
             runtimes: acquired,
             descriptor,
-        } = acquire_index_models(models, existing.as_ref(), &options, graph_indexing)?;
+        } = acquire_index_models(models, existing.as_ref(), &options, graph_indexing, fts)?;
         if !rebuilding
             && let Some(previous) = existing
                 .as_ref()
@@ -266,6 +292,11 @@ impl WorkspaceIndexService {
                 .is_some_and(IndexDescriptor::graph_indexing),
             storage_path: storage_path.to_path_buf(),
             embeddings: models.iter().map(|model| model.info().clone()).collect(),
+            fts: workspace
+                .index()
+                .descriptor()
+                .expect("indexed workspace")
+                .fts(),
         })
         .map_err(|mut error| {
             if let Some(help) = error.help() {
@@ -309,7 +340,7 @@ impl WorkspaceIndexService {
         let result = index_workspace(&IndexingContext {
             workspace,
             storage: &writer.session.storage,
-            scanner: &self.scanner,
+            scanner: self.scanner.as_ref(),
             extractor: &extractor,
             embedding_models: &embedding_models,
             embedding_concurrency: options.embedding_concurrency,
@@ -423,7 +454,8 @@ impl WorkspaceIndexService {
             storage_path: workspace.layout().index_dir().to_path_buf(),
         })?;
         let status =
-            get_workspace_index_status(&workspace, &storage, &self.scanner, signal, false).await;
+            get_workspace_index_status(&workspace, &storage, self.scanner.as_ref(), signal, false)
+                .await;
         let close = storage.close();
         let status = status?;
         close?;
@@ -432,6 +464,29 @@ impl WorkspaceIndexService {
             || status.files_deleted > 0
             || status.files_pending > 0
             || status.files_failed > 0)
+    }
+
+    pub(in crate::pipelines) async fn detailed_status(
+        &self,
+        workspace: &Workspace,
+        stored_files: impl Future<Output = Result<Vec<FileRecord>, EngineError>>,
+        signal: Option<CancellationToken>,
+    ) -> Result<IndexStats, EngineError> {
+        let started = std::time::Instant::now();
+        tracing::debug!("starting workspace index status scan");
+        let stats = workspace_index_status_from_files(
+            workspace,
+            stored_files,
+            self.scanner.as_ref(),
+            signal,
+            true,
+        )
+        .await?;
+        tracing::debug!(
+            elapsed_us = started.elapsed().as_micros(),
+            "checked workspace index status"
+        );
+        Ok(stats)
     }
 
     pub(crate) async fn info(&self, options: InfoOptions) -> Result<InfoResult, EngineError> {
@@ -481,25 +536,25 @@ impl WorkspaceIndexService {
                     .is_some_and(IndexDescriptor::graph_indexing),
                 storage_path: workspace.layout().index_dir().to_path_buf(),
             })?;
-            let status =
-                get_workspace_index_status(&workspace, &storage, &self.scanner, None, true)
-                    .await
-                    .and_then(|mut status| {
-                        if options.include_counts {
-                            #[cfg(test)]
-                            {
-                                self.fragment_count_reads
-                                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-                                if self.fail_fragment_count {
-                                    return Err(EngineError::storage_failure(
-                                        "injected fragment count failure",
-                                    ));
-                                }
+            let status = self
+                .detailed_status(&workspace, async { storage.list_files() }, None)
+                .await
+                .and_then(|mut status| {
+                    if options.include_counts {
+                        #[cfg(test)]
+                        {
+                            self.fragment_count_reads
+                                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                            if self.fail_fragment_count {
+                                return Err(EngineError::storage_failure(
+                                    "injected fragment count failure",
+                                ));
                             }
-                            status.fragments_indexed = Some(storage.count_fragments()?);
                         }
-                        Ok(status)
-                    });
+                        status.fragments_indexed = Some(storage.count_fragments()?);
+                    }
+                    Ok(status)
+                });
             let close = storage.close();
             let status = status?;
             close?;
@@ -557,19 +612,20 @@ pub(crate) async fn resolve_index_embedding(
 ) -> Result<crate::api::index::embedding::EmbeddingSelection, EngineError> {
     let root = resolve_directory(options.root.as_deref())?;
     let layout = WorkspaceLayout::new(root.join(".zvec-grep"))?;
-    let existing = load_index_workspace(&root, &layout, &options)?;
+    let manifest = inspect_workspace_manifest(&root, &layout)?;
+    let existing = index_workspace_from_manifest(&root, manifest, &options)?;
     options.scan.normalize_ignore_paths(&root)?;
     let scan = resolve_scan(existing.as_ref().map(Workspace::scan), &options)?;
     crate::file_selection::ScanPolicy::new(&root, &scan)?;
     embedding_policy::select(&root, &scan, existing.as_ref(), &options).await
 }
 
-fn load_index_workspace(
+fn index_workspace_from_manifest(
     root: &Path,
-    layout: &WorkspaceLayout,
+    manifest: ManifestState,
     options: &IndexOptions,
 ) -> Result<Option<Workspace>, EngineError> {
-    let existing = inspect_workspace_manifest(root, layout)?.into_workspace(options.rebuild)?;
+    let existing = manifest.into_workspace(options.rebuild)?;
     // Recheck after admission: a queued refresh must not become a first build.
     if options.require_existing_index && !existing.as_ref().is_some_and(Workspace::index_enabled) {
         return Err(missing_refresh_index(root));
@@ -653,7 +709,6 @@ impl fmt::Debug for WorkspaceIndexService {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("WorkspaceIndexService")
-            .field("scanner", &self.scanner)
             .finish_non_exhaustive()
     }
 }
@@ -736,6 +791,7 @@ fn acquire_index_models(
     existing: Option<&Workspace>,
     options: &IndexOptions,
     graph_indexing: bool,
+    fts: crate::domain::FtsConfig,
 ) -> Result<IndexModels, EngineError> {
     let model = acquire_model(models, existing, options)?;
     let configs = model
@@ -757,7 +813,7 @@ fn acquire_index_models(
         std::collections::BTreeMap::new(),
         configs,
         graph_indexing,
-        crate::domain::FTS_CONFIG,
+        fts,
     )?;
     if !descriptor
         .content_indexes()
@@ -1327,8 +1383,14 @@ mod tests {
             allow_remote: true,
             ..IndexOptions::default()
         };
-        let acquired =
-            super::acquire_index_models(&models, None, &options, false).expect("model metadata");
+        let acquired = super::acquire_index_models(
+            &models,
+            None,
+            &options,
+            false,
+            crate::domain::FtsConfig::default(),
+        )
+        .expect("model metadata");
         let workspace = super::index_workspace_state(
             directory.path(),
             &layout,
@@ -1478,7 +1540,7 @@ mod tests {
                     },
                 )]),
                 false,
-                crate::domain::FTS_CONFIG,
+                crate::domain::FtsConfig::default(),
             )
             .expect("index descriptor");
             let updated = super::index_workspace_state(
@@ -1533,7 +1595,7 @@ mod tests {
             std::collections::BTreeMap::new(),
             std::collections::BTreeMap::from([("http/private".into(), saved_config.clone())]),
             false,
-            crate::domain::FTS_CONFIG,
+            crate::domain::FtsConfig::default(),
         )
         .expect("bearer HTTP index may store encrypted API key");
         let workspace = Workspace::new(
@@ -1605,7 +1667,7 @@ mod tests {
                 std::collections::BTreeMap::new(),
                 std::collections::BTreeMap::from([("http/private".into(), none_config)]),
                 false,
-                crate::domain::FTS_CONFIG,
+                crate::domain::FtsConfig::default(),
             )
             .is_err()
         );
@@ -2450,6 +2512,339 @@ mod tests {
                 device: Device::Cpu,
             }),
             ..IndexOptions::default()
+        }
+    }
+
+    mod query_status {
+        mod shared_scanner;
+
+        use std::{
+            fs::File,
+            path::{Path, PathBuf},
+            sync::{
+                Arc,
+                atomic::{AtomicUsize, Ordering},
+            },
+            time::Duration,
+        };
+        use tempfile::tempdir;
+        use tokio::sync::Notify;
+        use zg_host_native::{
+            HostError, NativeScanner, ReadBatchRequest, ScanRequest, ScanSnapshot, SourceFile,
+            TaskControl, WorkspaceScannerPort,
+        };
+
+        use super::{
+            ModelRuntimeManager, WorkspaceIndexService, WorkspaceLayout, empty_index_options,
+        };
+        use crate::api::{
+            context::{
+                ContextOptions,
+                options::{ContextRoute, ContextRouteMode},
+            },
+            index::progress::IndexProgressReporter,
+        };
+        use crate::{
+            domain::{
+                Content,
+                model::{EmbeddingModelInfo, EmbeddingResult},
+            },
+            models::{
+                EmbeddingConcurrencyDefaults, EmbeddingOptions, EmbeddingPrepareOptions, ModelError,
+            },
+            pipelines::{
+                indexed_search::service::context,
+                indexing::pipeline::{IndexEmbeddingRuntime, IndexingContext, index_workspace},
+            },
+            storage::{IndexStore, types::WorkspaceIndexStorageOptions},
+            workspace::{
+                lock::{LockMode, LockWait},
+                manifest::read_workspace_manifest,
+            },
+        };
+
+        #[derive(Default)]
+        struct GatedScanner {
+            storage_lock: Option<File>,
+            entered: Notify,
+            release: Notify,
+        }
+
+        #[async_trait::async_trait]
+        impl WorkspaceScannerPort for GatedScanner {
+            async fn discover(
+                &self,
+                request: &ScanRequest,
+                control: &TaskControl,
+            ) -> Result<ScanSnapshot, HostError> {
+                let scanner = NativeScanner::new();
+                // Dispatch the real walk before signaling entry, then let the test
+                // control when discovery may return.
+                let (snapshot, ()) = tokio::join!(biased; scanner.discover(request, control), async {
+                    if let Some(lock) = &self.storage_lock {
+                        lock.unlock().expect("allow index open");
+                    }
+                    self.entered.notify_one();
+                    self.release.notified().await;
+                });
+                snapshot
+            }
+
+            async fn read_batch(
+                &self,
+                request: &ReadBatchRequest,
+                control: &TaskControl,
+            ) -> Result<Vec<SourceFile>, HostError> {
+                NativeScanner::new().read_batch(request, control).await
+            }
+        }
+
+        fn inspected_fts(root: &Path) -> ContextOptions {
+            ContextOptions {
+                root: Some(root.to_path_buf()),
+                auto_update: false,
+                inspect_index_status: true,
+                routes: vec![ContextRoute {
+                    mode: ContextRouteMode::Fts,
+                    query: "needle".into(),
+                }],
+                ..ContextOptions::default()
+            }
+        }
+
+        #[tokio::test]
+        async fn direct_query_opens_and_releases_index_during_status_discovery() {
+            let directory = tempdir().expect("workspace");
+            let root = directory.path();
+            let mut service = WorkspaceIndexService::new();
+            let models = ModelRuntimeManager::new();
+            service
+                .index(&models, empty_index_options(root))
+                .await
+                .expect("initial index");
+            std::fs::write(root.join("added.txt"), "new file").expect("workspace drift");
+            let layout = WorkspaceLayout::new(root.join(".zvec-grep")).expect("layout");
+            let storage_lock = File::options()
+                .read(true)
+                .write(true)
+                .open(layout.index_dir().join("storage.lock"))
+                .expect("index lock");
+            storage_lock.try_lock().expect("prevent early index open");
+            let scanner = Arc::new(GatedScanner {
+                storage_lock: Some(storage_lock),
+                ..GatedScanner::default()
+            });
+            service.scanner = scanner.clone();
+            let options = inspected_fts(root);
+            let query = context(&service, &models, &options, None, false);
+            let writer = async {
+                scanner.entered.notified().await;
+                let _writer = LockWait::new(None, None)?
+                    .acquire(root, &layout, LockMode::Exclusive, "queued writer")
+                    .await?;
+                scanner.release.notify_one();
+                Ok(())
+            };
+            let operations = Box::pin(async { tokio::try_join!(biased; query, writer) });
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(30), operations)
+                .await
+                .expect("writer admitted while discovery is paused")
+                .expect("query and writer");
+            let status = result.indexing.expect("observed drift");
+            assert_eq!(
+                (status.state.as_str(), status.completed, status.total),
+                ("idle", Some(0), Some(1))
+            );
+        }
+
+        struct FixtureEmbedding(EmbeddingModelInfo);
+
+        #[async_trait::async_trait]
+        impl IndexEmbeddingRuntime for FixtureEmbedding {
+            fn info(&self) -> &EmbeddingModelInfo {
+                &self.0
+            }
+
+            fn concurrency_defaults(&self) -> EmbeddingConcurrencyDefaults {
+                EmbeddingConcurrencyDefaults {
+                    initial: 1,
+                    maximum: 1,
+                }
+            }
+
+            async fn prepare(
+                &self,
+                _options: EmbeddingPrepareOptions,
+                _progress: Option<IndexProgressReporter>,
+            ) -> Result<(), ModelError> {
+                Ok(())
+            }
+
+            async fn embed(
+                &self,
+                contents: &[Vec<Content>],
+                _options: EmbeddingOptions,
+                _progress: Option<IndexProgressReporter>,
+            ) -> Result<EmbeddingResult, ModelError> {
+                let dims = self.0.dimension();
+                Ok(EmbeddingResult {
+                    vectors: contents.iter().map(|_| vec![1.0; dims]).collect(),
+                    truncated: Vec::new(),
+                })
+            }
+        }
+
+        struct ResavingScanner {
+            note: PathBuf,
+            second_edit: &'static str,
+            reads: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl WorkspaceScannerPort for ResavingScanner {
+            async fn discover(
+                &self,
+                request: &ScanRequest,
+                control: &TaskControl,
+            ) -> Result<ScanSnapshot, HostError> {
+                let snapshot = NativeScanner::new().discover(request, control).await?;
+                // Simulate a second save landing between discovery and hash verification.
+                std::fs::write(&self.note, self.second_edit).expect("concurrent save");
+                Ok(snapshot)
+            }
+
+            async fn read_batch(
+                &self,
+                request: &ReadBatchRequest,
+                control: &TaskControl,
+            ) -> Result<Vec<SourceFile>, HostError> {
+                self.reads.fetch_add(1, Ordering::AcqRel);
+                NativeScanner::new().read_batch(request, control).await
+            }
+        }
+
+        #[tokio::test]
+        async fn direct_query_retains_hits_and_stale_status_when_modified_file_is_resaved() {
+            let directory = tempdir().expect("workspace");
+            let root = directory.path();
+            let note = root.join("notes.md");
+            let mut service = WorkspaceIndexService::new();
+            let models = ModelRuntimeManager::new();
+            service
+                .index(&models, empty_index_options(root))
+                .await
+                .expect("empty index");
+            std::fs::write(root.join("main.rs"), "fn needle() {}\n").expect("source");
+            std::fs::write(&note, "initial\n").expect("note");
+            let layout = WorkspaceLayout::new(root.join(".zvec-grep")).expect("layout");
+            let workspace = read_workspace_manifest(root, &layout)
+                .expect("manifest")
+                .expect("workspace");
+            let descriptor = workspace.index().descriptor().expect("descriptor");
+            let model_info = descriptor.default_embedding_model().clone();
+            let storage = IndexStore::open(WorkspaceIndexStorageOptions::ReadWrite {
+                fts: descriptor.fts(),
+                graph_enabled: false,
+                storage_path: workspace.layout().index_dir().to_path_buf(),
+                embeddings: vec![model_info.clone()],
+            })
+            .expect("seed storage");
+            let model = FixtureEmbedding(model_info);
+            let native_scanner = NativeScanner::new();
+            let indexed = index_workspace(&IndexingContext {
+                workspace: &workspace,
+                storage: &storage,
+                scanner: &native_scanner,
+                extractor: &crate::extraction::ExtractionService::default(),
+                embedding_models: &[&model],
+                embedding_concurrency: None,
+                on_progress: None,
+                signal: None,
+                changes: &[],
+            })
+            .await
+            .expect("seed index");
+            assert_eq!((indexed.files_added, indexed.files_failed), (2, 0));
+            storage.close().expect("close seed storage");
+
+            std::fs::write(&note, "first edit\n").expect("first edit");
+            let scanner = Arc::new(ResavingScanner {
+                note,
+                second_edit: "longer second edit\n",
+                reads: AtomicUsize::new(0),
+            });
+            service.scanner = scanner.clone();
+            let options = inspected_fts(root);
+            let result = context(&service, &models, &options, None, false)
+                .await
+                .expect("query must keep hits across concurrent save");
+            assert_eq!(scanner.reads.load(Ordering::Acquire), 1);
+            assert_eq!(
+                result
+                    .items
+                    .iter()
+                    .map(|item| item.relative_path.as_path())
+                    .collect::<Vec<_>>(),
+                vec![Path::new("main.rs")]
+            );
+            let status = result.indexing.expect("stale index status");
+            assert_eq!(
+                (status.state.as_str(), status.completed, status.total),
+                ("idle", Some(1), Some(2))
+            );
+        }
+
+        #[tokio::test]
+        async fn incremental_writer_publishes_while_borrowing_query_scans() {
+            let directory = tempdir().expect("workspace");
+            let root = directory.path();
+            let models = ModelRuntimeManager::new();
+            let mut updating = WorkspaceIndexService::new();
+            updating
+                .index(&models, empty_index_options(root))
+                .await
+                .expect("initial index");
+
+            // Both services see the same writer registration. Pause their walks independently.
+            let mut querying = updating.clone();
+            let update_scan = Arc::new(GatedScanner::default());
+            let status_scan = Arc::new(GatedScanner::default());
+            updating.scanner = update_scan.clone();
+            querying.scanner = status_scan.clone();
+
+            let layout = WorkspaceLayout::new(root.join(".zvec-grep")).expect("layout");
+            let mut update_options = empty_index_options(root);
+            update_options.scan.include_hidden = Some(true);
+            let publish = async {
+                updating.index(&models, update_options).await?;
+                let workspace =
+                    read_workspace_manifest(root, &layout)?.expect("published workspace");
+                assert!(
+                    workspace.scan().include_hidden(),
+                    "incremental settings published"
+                );
+                let _next_writer = LockWait::new(None, Some(0))?
+                    .acquire(root, &layout, LockMode::Exclusive, "after publication")
+                    .await?;
+                status_scan.release.notify_one();
+                Ok(())
+            };
+            let options = inspected_fts(root);
+            let query = async {
+                update_scan.entered.notified().await;
+                context(&querying, &models, &options, None, false).await
+            };
+            let resume_update = async {
+                status_scan.entered.notified().await;
+                update_scan.release.notify_one();
+                Ok(())
+            };
+            let operations = Box::pin(async { tokio::try_join!(publish, query, resume_update) });
+            let ((), result, ()) = tokio::time::timeout(Duration::from_secs(30), operations)
+                .await
+                .expect("incremental writer publishes while status discovery is paused")
+                .expect("update and query");
+            assert_eq!(result.indexing.expect("borrowed writer").state, "running");
         }
     }
 

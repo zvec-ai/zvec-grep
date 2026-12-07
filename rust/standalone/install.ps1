@@ -53,6 +53,8 @@ $staging = [IO.Path]::GetFullPath((Join-Path $tempBase ('zg-install-' + [Guid]::
 [IO.Directory]::CreateDirectory($staging) | Out-Null
 
 function Download([string]$Url, [string]$Destination) {
+    # Windows PowerShell progress rendering can slow large archive downloads.
+    $ProgressPreference = 'SilentlyContinue'
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
     Invoke-WebRequest -UseBasicParsing -Uri $Url -OutFile $Destination -TimeoutSec 600
 }

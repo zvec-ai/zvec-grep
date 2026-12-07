@@ -1,5 +1,6 @@
 //! Types used by [`crate::ZvecGrep::index`].
 
+pub use crate::domain::{FtsConfig, FtsConfigUpdate};
 pub use options::IndexOptions;
 pub use result::IndexResult;
 
@@ -28,6 +29,9 @@ pub mod options {
         pub root: Option<PathBuf>,
         /// Build from empty storage and replace the active index only after success.
         pub rebuild: bool,
+        /// Explicit workspace analysis overrides. Changes require a rebuild.
+        #[serde(default, skip_serializing_if = "super::FtsConfigUpdate::is_empty")]
+        pub fts: super::FtsConfigUpdate,
         /// Turns walk-time code graph indexing on or off for this workspace.
         ///
         /// Omitted keeps the saved setting, and a workspace saved before this
@@ -776,6 +780,8 @@ pub mod result {
         pub entities_created: usize,
         pub duration_micros: u64,
         pub timings: Vec<TimingEntry>,
+        /// Bounded samples of paths whose content holds no indexable text,
+        /// covering both scan-time rejects and preparation-time decode failures.
         pub skipped: Vec<SkippedFile>,
         /// Full skip counts, independent of the bounded diagnostic samples.
         #[serde(default)]
@@ -796,6 +802,7 @@ pub mod result {
         Empty,
         TooLarge,
         Unsupported,
+        /// The bytes hold binary content rather than text.
         Binary,
     }
 

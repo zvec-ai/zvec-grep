@@ -1345,6 +1345,9 @@ fn map_change(change: WorkspaceChange) -> IndexChange {
 
 fn map_host_error(error: HostError) -> EngineError {
     match error {
+        HostError::SourceChanged { message, origin } => {
+            host_engine_error(EngineError::resource_busy(message), origin)
+        }
         HostError::InvalidArgument { message, origin } => {
             host_engine_error(EngineError::invalid_argument(message), origin)
         }
@@ -2436,6 +2439,10 @@ mod tests {
                         max_depth: Some(None),
                         ..ScanRulesUpdate::default()
                     },
+                    fts: zg_engine::api::index::FtsConfigUpdate {
+                        tokenizer: Some("standard".into()),
+                        ..Default::default()
+                    },
                     graph_indexing: Some(true),
                     ..IndexOptions::default()
                 },
@@ -2455,6 +2462,7 @@ mod tests {
         {
             let calls = executor.calls.lock().expect("calls");
             assert_eq!(calls[1].embedding_concurrency, Some(8));
+            assert_eq!(calls[1].fts.tokenizer.as_deref(), Some("standard"));
             let watched = &calls[2];
             assert_eq!(
                 watched,

@@ -1,4 +1,4 @@
-"""One fixed seven-column performance table."""
+"""Render measured performance and sample quality for each workload."""
 import html
 import json
 import math
@@ -11,9 +11,16 @@ from evidence import digest, save
 from execution import execution_label, execution_records
 
 REPORT_HASH = fingerprint([digest(Path(__file__)), digest(Path(__file__).with_name("execution.py"))])
-HEADERS = ["模型 / L / B / C / 设备",
+V5_HEADERS = ["模型 / L / B / C / 设备",
            "批延迟 p50 ms", "吞吐 vectors/s", "峰值 RSS MiB",
            "进程显存峰值 MiB", "CPU 均值 / 1秒峰值 %", "GPU 全卡均值 / 峰值 %"]
+
+HEADERS = ["模型 / L / B / K / 设备", "批延迟 p50 ms", "批延迟 p95 ms", *V5_HEADERS[2:],
+           "完成请求", "失败请求（含超时）", "提示"]
+
+
+def workload_label(case):
+    return f'K={case["clients"]}' if "clients" in case else f'C={case["budget"]}'
 
 
 def get(value, *path):
@@ -37,12 +44,13 @@ def display(stats, digits=2, spread=True):
 
 def case_label(case, execution=()):
     label = (f'{case["model"].removeprefix("local/")} · L={case["input_tokens"]} '
-             f'· B={case["batch_size"]} · C={case["budget"]} · {case["device"].upper()}')
+             f'· B={case["batch_size"]} · {workload_label(case)} · {case["device"].upper()}')
     observed = execution_label(execution)
     return label + (" · " + observed if observed else "")
 
 
 def summarize_case(root, case, rounds, experiment):
+    version = 6 if "clients" in case else 5
     folder = case_path(root,case)
     paths = sorted(p for p in folder.glob("r*/result.json") if p.parent.name[1:].isdigit())
     signatures = [(str(p.relative_to(root)),p.stat().st_size,p.stat().st_mtime_ns) for p in paths]
@@ -59,7 +67,7 @@ def summarize_case(root, case, rounds, experiment):
     cached = folder/"result.json"
     if cached.exists():
         previous = json.loads(cached.read_text())
-        if (previous.get("schema_version") == 5 and previous.get("renderer_sha256") == REPORT_HASH
+        if (previous.get("schema_version") == version and previous.get("renderer_sha256") == REPORT_HASH
                 and previous.get("case_key") == case and previous.get("experiment_fingerprint") == experiment
                 and previous.get("signatures") == [list(s) for s in signatures]
                 and previous.get("expected_rounds") == rounds):
@@ -68,7 +76,7 @@ def summarize_case(root, case, rounds, experiment):
     for path in paths:
         index = int(path.parent.name[1:])
         record = json.loads(path.read_text())
-        if (record.get("schema_version") != 5 or not 1 <= index <= rounds
+        if (record.get("schema_version") != version or not 1 <= index <= rounds
                 or record.get("experiment_fingerprint") != experiment
                 or record.get("case_fingerprint") != case_identity(experiment,case,index)):
             raise RuntimeError(f"Cannot summarize another experiment or schema: {path}")
@@ -114,6 +122,9 @@ def summarize_case(root, case, rounds, experiment):
             quality_notes.append(f"进程硬超时 {hard_timeouts} 轮，批次计数可能不完整")
         if sample_target_missed:
             quality_notes.append(f"样本目标未达 {sample_target_missed} 轮")
+        if version == 6 and not sample_target_missed and any(
+                0 < (get(r,"benchmark","embedding","completed") or 0) < 100 for r in successful):
+            quality_notes.append("p95 样本不足（每轮至少 100 个成功请求）")
         if background:
             quality_notes.append(f"后台负载告警 {background} 轮")
         if sampling_bad:
@@ -122,11 +133,17 @@ def summarize_case(root, case, rounds, experiment):
             quality_notes.append(f"CPU 峰值不可用 {cpu_unavailable} 轮")
     execution = execution_records(successful)
     row = [case_label(case, execution),latencies["p50"],throughput,rss,vram,cpu,gpu]
+    if version == 6:
+        row.insert(2, latencies["p95"])
     if (status or len(records) != rounds or failures or hard_timeouts
             or counts["errors"] or counts["timeout"] or not accounting_complete):
-        row[1:] = ["-"]*(len(HEADERS)-1)
-    aggregate = dict(schema_version=5,case_key=case,experiment_fingerprint=experiment,
-        model=case["model"],requested_device=case["device"],concurrency=case["budget"],
+        row[1:] = ["-"]*(len(row)-1)
+    if version == 6:
+        row.extend([counts["completed"] if accounting_complete else "N/A",
+                    counts["errors"] + counts["timeout"] if accounting_complete else "N/A",
+                    "，".join(quality_notes) or "—"])
+    aggregate = dict(schema_version=version,case_key=case,experiment_fingerprint=experiment,
+        model=case["model"],requested_device=case["device"],**({"clients":case["clients"]} if version == 6 else {"concurrency":case["budget"]}),
         input_tokens=case["input_tokens"],batch_size=case["batch_size"],expected_rounds=rounds,
         completed_rounds=len(records),protocol_pass_rounds=len(successful),failed_rounds=failures,
         hard_timeout_rounds=hard_timeouts,smoke_rounds=smoke_rounds,sample_target_missed_rounds=sample_target_missed,
@@ -165,9 +182,9 @@ def environment_intro(root, config):
     ram = machine.get("ram_bytes")
     ram_text = f"{ram/1024**3:g} GiB" if isinstance(ram,(int,float)) and ram > 0 else "N/A"
     os_name = machine.get("os") or "N/A"
-    title = "本地模型性能基准 v5"+("（短时验证）" if get(config,"profile","name") == "smoke" else "")
+    title = f"本地模型性能基准 v{config['policy']['schema_version']}"+("（短时验证）" if get(config,"profile","name") == "smoke" else "")
     if get(config,"profile","fixed_batch"):
-        title += "（固定 native batch）"
+        title += "（固定请求 batch）" if config["policy"]["schema_version"] == 6 else "（固定 native batch）"
     return (f"# {title}\n\n"
             f"机型：{model} · CPU：{cpu}（{physical} 物理核 / {logical} 逻辑核）\n\n"
             f"GPU：{gpus} · 内存：{ram_text} · 系统：{os_name}\n\n")
@@ -176,8 +193,10 @@ def environment_intro(root, config):
 def generate(root):
     manifest = json.loads((root/"manifest.json").read_text())
     config = manifest["configuration"]
-    if get(config,"policy","schema_version") != 5:
-        raise RuntimeError("The v5 renderer requires a performance-only v5 manifest; historical results must remain unchanged")
+    version = get(config,"policy","schema_version")
+    if version not in (5, 6):
+        raise RuntimeError("Expected a v5 or v6 performance manifest")
+    headers = HEADERS if version == 6 else V5_HEADERS
     rows,aggregates = [],[]
     for case in config["cases"]:
         row,aggregate = summarize_case(root,case,config["rounds"],manifest["fingerprint"])
@@ -198,26 +217,30 @@ def generate(root):
         failed_batches=sum(c["batch_counts"]["errors"] for c in aggregates),
         timed_out_batches=sum(c["batch_counts"]["timeout"] for c in aggregates))
     save(root/"summary-stats.json",stats)
-    save(root/"summary.json",[dict(zip(HEADERS,row)) for row in rows])
+    save(root/"summary.json",[dict(zip(headers,row)) for row in rows])
     save(root/"metrics.json",aggregates)
     intro = environment_intro(root,config)
-    markdown = intro+"|"+"|".join(HEADERS)+"|\n|"+"|".join(["---"]*len(HEADERS))+"|\n"
+    markdown = intro+"|"+"|".join(headers)+"|\n|"+"|".join(["---"]*len(headers))+"|\n"
     for row,aggregate in zip(rows,aggregates):
         cells = [str(v).replace("|","\\|").replace("\n"," ") for v in row]
         cells[0] = f'[{cells[0]}]({aggregate["result_path"]})'
+        if version == 5 and aggregate["quality_notes"]:
+            cells[0] += " · " + "，".join(aggregate["quality_notes"])
         markdown += "|"+"|".join(cells)+"|\n"
     (root/"REPORT.md").write_text(markdown)
-    render_html(root,intro,rows,aggregates)
+    render_html(root,intro,rows,aggregates,headers)
 
 
-def render_html(root,intro,rows,aggregates):
-    headers = "".join(f'<th scope="col">{html.escape(h)}</th>' for h in HEADERS)
+def render_html(root,intro,rows,aggregates,columns):
+    headers = "".join(f'<th scope="col">{html.escape(h)}</th>' for h in columns)
     body = []
     for row,aggregate in zip(rows,aggregates):
         case = aggregate["case_key"]
         notes = html.escape("；".join(aggregate.get("quality_notes",[])))
         identity = (f'<a href="{html.escape(aggregate["result_path"])}" title="{notes}">{html.escape(case["model"].removeprefix("local/"))}</a>'
-                    f'<span class="case-shape" title="L = 输入长度配置；B = batch size；C = CLI --embedding-concurrency；设备为请求配置">L={case["input_tokens"]} · B={case["batch_size"]} · C={html.escape(str(case["budget"]))} · {html.escape(case["device"].upper())}</span>')
+                    f'<span class="case-shape">L={case["input_tokens"]} · B={case["batch_size"]} · {html.escape(workload_label(case))} · {html.escape(case["device"].upper())}</span>')
+        if "clients" not in case and notes:
+            identity += f'<span class="case-shape">{notes}</span>'
         execution = aggregate.get("execution", [])
         if execution:
             providers = "/".join(sorted({r["actual_provider"] for r in execution}))
@@ -241,7 +264,7 @@ td{background:#fff;min-width:150px;max-width:260px;overflow-wrap:anywhere}tbody 
 th:first-child,td:first-child{position:sticky;left:0;z-index:1;white-space:nowrap;min-width:220px;max-width:none;border-right:2px solid #ccd5df}
 th:first-child{z-index:3}.case-shape{display:block;margin-top:5px;font-size:12px;color:#526174}
 </style></head><body><h1>'''+title+'''</h1>'''+paragraphs+f'''
-<input id="filter" aria-label="筛选结果" placeholder="筛选模型、L/B/C、设备">
+<input id="filter" aria-label="筛选结果" placeholder="筛选模型、输入规格、设备">
 <div class="table-wrap"><table><thead><tr>{headers}</tr></thead><tbody>{''.join(body)}</tbody></table></div>
 <script>
 const rows = Array.from(document.querySelectorAll("tbody tr"));

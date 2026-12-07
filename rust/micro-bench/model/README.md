@@ -1,7 +1,6 @@
-# Model module micro-benchmark contract v5
+# Model module micro-benchmark contract v6
 
-One case is **model × input length L in words × batch size B × CLI
-embedding concurrency C × requested device**. One timed workload, `embedding`,
+One case is **model × input length L in words × batch size B × independent callers K × requested device**. One timed workload, `embedding`,
 measures batch-call latency, throughput and external resource usage.
 
 The measurement boundary is the existing private model module. It includes
@@ -20,17 +19,16 @@ Defaults:
 - All local catalog models; no remote or paid models.
 - Input lengths L (whitespace-separated words): `32 256 1024`.
 - Batch sizes B: `1 4 16`.
-- CLI embedding concurrency C: `default 1 2 4 8`.
+- Independent callers K: `1 2 4 8`.
 - Requested devices: `cpu metal`; CUDA is selectable with a CUDA build.
 - One process round per executable case; use `--rounds` to request repeats.
 
-Resolve each configured L to `min(L, model.max_input_tokens)` and B to
-`min(B, model.max_batch_size)`, then deduplicate those values per model. This is
-configuration resolution against catalog limits, not validation of tokenized
-inputs. Store requested tiers and resolved cases in the manifest. Case paths are:
+Generate exactly L words per input. The model's tokenizer and truncation policy
+apply when the engine embeds the request. Record unsupported batch sizes
+above the catalog limit in the report. Case paths are:
 
 ```text
-MODEL/DEVICE/lL/bBATCH/cCONCURRENCY/r01/result.json
+MODEL/DEVICE/lL/bBATCH/kCLIENTS/r01/result.json
 ```
 
 Generate a deterministic pool of eight input variants, each containing L
@@ -47,70 +45,35 @@ The raw field names `input_tokens` and
 `nominal_tokens_per_second` are retained for compatibility. Identical L values
 do not establish identical native token counts across models.
 
-Timed workers draw batches from a deterministic shared queue. Keep B and C fixed
+Timed workers draw batches from a deterministic shared queue. Keep B and K fixed
 within a case. A successful batch means that the embedding API returned `Ok`;
 record the number of returned vectors without asserting its size or contents.
 
 ## Concurrency and device configuration
 
-Use production `resolve_index_concurrency` and
-`model.index_batch_concurrency(index_limit)`, falling back to the model's initial
-concurrency only when no explicit admission policy is provided. Clear inherited
-indexing concurrency overrides so `default` uses the backend default:
+Use `--clients K [K ...]` to set the number of independent callers. Each fresh
+process starts one resident runtime manager and prepares the model once. Each
+caller acquires its own operation lease on the shared model and submits one
+batch at a time. As soon as its call finishes it submits another. Request
+latency includes runtime admission and queuing. Every raw request records its
+caller ID and submission/completion timestamps.
 
-- llama.cpp uses C concurrent contexts on CPU, Metal and CUDA. Calls from one
-  operation share its C allowance; Server requests are capped by the fixed startup
-  context capacity. Each operation admits one batch at a time, independent of C;
-  production indexing therefore uses one caller. CPU threads per context are
-  configured independently.
-- Transformers/ONNX uses C sessions in direct mode. Resident mode fixes pool
-  capacity at server startup and caps request C to that capacity. All Sessions
-  share the process-global intra-op pool configured by T. The runtime selects Q.
-- model2vec uses its production default (currently two) or the explicit budget.
+By default the resident engine uses its production settings. For a comparison,
+launch separate experiments with the same L/B/K and corpus. Set any engine
+overrides in the launch environment (for example
+`ZVEC_GREP_LLAMA_CONTEXT_PARALLELISM=8`) and use separate output directories.
+The manifest fingerprints these settings. Backend session counts, context
+budgets and native thread settings are diagnostic information.
 
-Record requested C, resolved index budget, effective execution budget and actual
-admission worker count. The benchmark starts exactly the production admission Q.
-`default` remains a distinct case from an explicit value even if they resolve to
-the same budget. Do not add extra batch workers on top of a native context budget.
-
-The first column records requested device and, when runtime diagnostics are
-available, actual provider, effective C, Q, native session count, CPU threads and
-mean native batch rows. An observed `METAL → cpu` is explicitly labeled CPU
-fallback. The provider is the backend's observation, not inferred from CPU/GPU
-activity; it does not assert that every graph node ran on an accelerator. Older
-records without diagnostics retain their requested-device label without inventing
-an actual provider. External GPU utilization is device-wide, including activity
-from other applications even for a CPU-fallback case.
-
-The matrix uses production batching: every request keeps its input batch, with
-no cross-request merging or batching delay. MiniLM's catalog limit remains four
-texts per request. Native row diagnostics verify the observed batch shape.
-The `fixed_batch: true` result/profile field records this behavior; it is not a
-runtime control. Historical records with dynamic batching retain their original
-metadata and must use separate output directories.
-
-`--server-concurrency C` selects resident runtime behavior and fixes the pool
-capacity with `ZVEC_GREP_EMBEDDING_CONCURRENCY` for ORT and
-`ZVEC_GREP_LLAMA_CONTEXT_PARALLELISM` for llama.cpp. Omit it for direct mode, where
-each measured C controls session/context count. `--ort-thread-budget T`
-sets `ZVEC_GREP_ORT_THREAD_BUDGET`; omission uses the production automatic default.
-Ambient C/T overrides are cleared. Use separate output directories for different
-server capacities and T values. `--clients K` fixes caller count independently of
-production admission; omit it for the production workload. These controls are
-fingerprinted and validated against observed results.
-
-The fixed-shape case sends all clients through one operation lease. For llama.cpp,
-`--clients K` therefore measures K callers waiting for that operation's single
-batch admission slot; each admitted batch can still use C contexts. It does not
-simulate K independent Server requests, which acquire separate operation leases.
-Compare versions with identical clients and thread settings before attributing
-latency changes to native execution.
+The requested and observed provider appear in the report when diagnostics exist.
+A reported CPU fallback is based on the backend observation. Device-wide GPU
+utilization includes activity from other applications.
+Production batching preserves request boundaries; the catalog determines the
+maximum input rows per call.
 
 Reports record session count, global intra-op configuration, effective execution
 concurrency, admission and native batch shape. They never multiply shared thread
-configuration by session count. Changing request C in resident mode must preserve
-both the pool and its native Sessions. Each shape case uses a fresh process;
-shared-runtime reuse is covered separately by the mixed regression below.
+configuration by session count. Each shape case uses a fresh process and shares its model across the K callers.
 
 The known CPU-only model2vec capability can skip non-CPU cases. Save a bound
 `case-status.json` with the reason, keep its table row, and omit its measurement
@@ -124,7 +87,7 @@ pool, then warm at least three worker waves while covering the input-pool batch
 cycle. Warmup calls exercise the engine without comparing outputs; call failures
 remain execution failures. Preparation and warmup are outside measurement.
 
-Run one continuous closed-loop phase: each completed worker immediately takes
+Run one continuous closed-loop phase. Each caller that receives a response immediately takes
 its next batch. The baseline targets both **15 seconds** and **100 completed
 batches**, ending at a balanced input-cycle boundary. Stop new submissions after
 **120 seconds** and drain already-issued calls. Preserve an unmet sample target
@@ -145,7 +108,7 @@ storage-cold timing.
 
 - **Batch latency:** time the whole embedding call, including runtime waiting and
   preprocessing. Compute p50/p95/p99 over successful batches; never divide a batch
-  percentile by B or C.
+  percentile by B or K.
 - **Vector throughput:** returned vectors from successful calls divided by the
   entire measured phase duration, including tail drain.
 - **Input-word throughput:** successful batches × B × L divided by that same
@@ -153,8 +116,7 @@ storage-cold timing.
   measured native token throughput.
 - **Counts:** completed, failed and timed-out batches. Process watchdog timeouts
   are separate from known batch timeout counts. Missing batch evidence is N/A or
-  explicitly partial, never an invented zero or one. Keep counts and failure
-  information in JSON rather than a table column.
+  explicitly partial, never an invented zero or one. Report completed and failed request counts in the table and preserve the detailed breakdown in JSON.
 - **Execution diagnostics:** retain snapshots immediately before and after the
   measured phase. Subtract cumulative prepared-batch, native-run, native-row,
   padded-token and preparation/inference/postprocessing/queue-wait nanosecond
@@ -188,7 +150,7 @@ time. These warnings do not prove performance loss. Do not stop other processes;
 record thermal state only when observed.
 
 Compute metrics per round, then aggregate independent rounds. The table displays
-only p50 batch latency; p95/p99 remain in JSON. p95 requires 100 successful batches
+p50 and p95 request latency. JSON also includes p99. p95 requires 100 successful batches
 and p99 requires 1,000; otherwise record N/A. The table shows the median of round
 metrics; non-percentile metrics also show min–max ranges, which are not confidence
 intervals. Preserve failed rounds and their counts/logs.
@@ -219,39 +181,19 @@ checks recorded evidence, not model outputs or independent provider correctness.
 correctness. Performance-comparison eligibility additionally requires the
 baseline profile and adequate resource sampling. Unavailable metrics stay N/A.
 
-Schema 5 uses new result directories. Do not rewrite or resume historical v3/v4
-datasets under this protocol. Execution diagnostics and batching profile fields
-are additive to schema 5; older schema 5 records without them remain readable.
-The new policy/source fingerprint still requires a fresh experiment directory.
+Schema 6 uses new result directories and records independent callers under
+`kK`. The renderer and verifier also read historical v5 shared-operation
+datasets with their original `cC` identities. Each manifest binds the workload,
+source, SDK and engine settings to its own experiment.
 
 ## Single-table output
 
-`REPORT.html` contains one fixed seven-column table. The first column is sticky;
-there are no expanded details, full-view switches or extra report pages. Model
-labels link to aggregate JSON and raw rounds. Above the table, show only the
-title, hardware/OS information and a filter field. Historical reports may fill
-missing hardware labels from a timestamped `environment-extra.json` bound to the
-original machine record; never replace recorded values or modify the manifest.
-
-1. Model / L / B / requested C/device, plus observed execution diagnostics when available.
-2. Batch p50 latency in milliseconds.
-3. Vector throughput in vectors/s.
-4. Embedding-phase RSS peak in MiB.
-5. Process GPU memory peak in MiB, or N/A.
-6. CPU mean / one-second peak in percent.
-7. Device-wide GPU mean / peak in percent.
-
-Markdown and `summary.json` have the same seven fields. For any case with an
-execution/collection failure in any round, batch errors or timeouts, a process
-hard timeout, incomplete rounds or an unsupported device, retain its first-column
-identity and show `-` in every other table cell. Do not display successful-round
-metrics for such a case. Successful cases still show N/A for unavailable resource
-metrics.
-
-`metrics.json` retains case identities, all latency percentiles, input-word
-throughput, round and batch counts, failure information, numeric distributions,
-sample counts, exclusions and raw-round links. Short validation runs are marked in the
-report title; quality details remain available through case tooltips and JSON.
+HTML, Markdown and summary JSON display L/B/K, device, request p50/p95,
+vectors per second, memory, CPU and GPU usage, completed and failed request
+counts, and visible quality notes. Failed request counts include timeouts.
+When the child cannot report complete counts, the counts are N/A. Failed or
+incomplete cases retain counts and warnings while performance cells display
+`-`. Each case links to its aggregate and raw rounds.
 
 ## Invocation
 
@@ -265,14 +207,14 @@ python3 -m venv .venv
 . .venv/bin/activate
 python3 -m pip install psutil==7.2.2
 python3 -m unittest discover -s micro-bench/model -p 'test_benchmark.py'
-cargo +1.98.0 test -p zg-engine --release --lib --no-run --message-format=json > build-v5.jsonl
-python3 micro-bench/model/suite.py --build-json build-v5.jsonl --cache /absolute/cache --output /absolute/setup-v5 --prepare-only
-python3 micro-bench/model/suite.py --build-json build-v5.jsonl --cache /absolute/cache --output /absolute/results-v5 --lengths 32 256 1024 --batch-sizes 1 4 16 --embedding-concurrency default 1 2 4 8 --devices cpu metal
-python3 micro-bench/model/verify.py /absolute/results-v5
+cargo +1.98.0 test -p zg-engine --release --lib --no-run --message-format=json > build-v6.jsonl
+python3 micro-bench/model/suite.py --build-json build-v6.jsonl --cache /absolute/cache --output /absolute/setup-v6 --prepare-only
+python3 micro-bench/model/suite.py --build-json build-v6.jsonl --cache /absolute/cache --output /absolute/results-v6 --lengths 32 256 1024 --batch-sizes 1 4 16 --clients 1 2 4 8 --devices cpu metal
+python3 micro-bench/model/verify.py /absolute/results-v6
 ```
 
 For a MiniLM CUDA execution comparison, append
-`--models local/all-minilm-l6-v2 --devices cuda --embedding-concurrency 1 2`.
+`--models local/all-minilm-l6-v2 --devices cuda --clients 1 2`.
 
 Use `--models` for a subset, `--devices cpu` for CPU-only execution and `--smoke`
 for bounded runner validation. Build and runner tests precede performance runs;
@@ -289,9 +231,8 @@ including admission. `session_initializations` counts
 native Session creations; `pool_fallbacks` counts successful whole-pool GPU-to-CPU
 transitions. Neither should increase during a steady measured phase.
 
-Historical main records without execution diagnostics remain readable. Intermediate
-PR reports use their archived source snapshot or the harness at their recorded
-commit; the current harness validates only the final execution format.
+To validate archived reports with an older execution format, use the harness
+from the recorded commit.
 
 ## Optional mixed MiniLM regression
 
@@ -310,14 +251,3 @@ configuration and initialization counts. The separate
 requests against pools of 1/2/4 Sessions, including correctness and cancellation.
 This is a correctness/latency regression, not a performance-only shape case or
 an end-to-end indexing/storage/retrieval benchmark.
-
-For llama.cpp, C always controls context concurrency. `--server-concurrency N`
-sets the fixed Server context capacity; requests are capped to N and share the
-same pool. Direct mode sizes the pool from C. In both modes,
-`ZVEC_GREP_LLAMA_THREADS_PER_CONTEXT` can fix CPU threads per context;
-otherwise the default is half the available logical
-CPUs divided by pool capacity, floored and at least one. CUDA/Metal use one CPU
-helper thread per context. Resume checks include `--server-concurrency` and
-`ZVEC_GREP_LLAMA_THREADS_PER_CONTEXT`, excluding the unused ambient context override.
-Results from the earlier CPU-thread-budget implementation are not comparable at
-the same C without matching resources.

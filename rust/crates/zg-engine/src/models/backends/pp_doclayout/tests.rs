@@ -1,8 +1,29 @@
 use super::{
-    model::decode,
+    model::{artifact_sources, decode},
     preprocess::{SIDE, preprocess},
 };
 use crate::models::spi::{LayoutImage, LayoutKind};
+
+#[test]
+fn pp_s_preserves_primary_cache_and_separates_mirror_snapshot() {
+    let root = tempfile::tempdir().expect("isolated model cache");
+    let sources = artifact_sources(root.path());
+    let artifact = &crate::models::catalog::layout::PP_S_DOWNLOAD.artifacts[0];
+    assert_eq!(sources.len(), 2);
+    assert_eq!(
+        sources[0].local_path(artifact).expect("primary cache"),
+        root.path().join(
+            "layout/pp-doclayout-s/7e851b9e5ad66613d7318a3213ab3336ebe0a514/pp_doclayout_s.onnx"
+        ),
+    );
+    assert_eq!(
+        sources[1].local_path(artifact).expect("mirror cache"),
+        root.path().join(
+            "modelscope/layout/bigbob--PP-DocLayout-S-ONNX/f18a5605c57d3bdd6c29b2a438252f90fbcde152/pp_doclayout_s.onnx"
+        ),
+    );
+    assert_eq!(std::fs::read_dir(root.path()).expect("cache").count(), 0);
+}
 
 #[test]
 fn pp_s_handles_constant_rgb_and_invalid_dimensions() {

@@ -53,6 +53,12 @@ pub enum HostError {
     },
 
     #[error("{message}")]
+    SourceChanged {
+        message: String,
+        origin: HostErrorSite,
+    },
+
+    #[error("{message}")]
     Cancelled {
         message: String,
         origin: HostErrorSite,
@@ -92,6 +98,15 @@ impl HostError {
     pub fn storage_failure(component: impl Into<String>, message: impl Into<String>) -> Self {
         Self::StorageFailure {
             component: component.into(),
+            message: message.into(),
+            origin: HostErrorSite::capture(),
+        }
+    }
+
+    #[track_caller]
+    #[must_use]
+    pub fn source_changed(message: impl Into<String>) -> Self {
+        Self::SourceChanged {
             message: message.into(),
             origin: HostErrorSite::capture(),
         }

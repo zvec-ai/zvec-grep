@@ -15,6 +15,7 @@ import { QUALITY_METRICS } from "../reports/ci.mjs";
 import { QA_ENTITY_METRICS } from "../reports/zg.mjs";
 import { QA_SCORING } from "../core/suite.mjs";
 import { summarizeIndexSettings } from "../core/index-settings.mjs";
+import { REMOTE_EMBEDDING_MODEL } from "../core/embedding.mjs";
 import {
   PILOT_FILE_RECALL_METRICS,
   PILOT_NAMES,
@@ -28,6 +29,9 @@ const baseSha = "a".repeat(40),
 const metadata = {
   baseline: { repository: "upstream/zg", commit: baseSha },
   candidate: { repository: "fork/zg", commit: headSha },
+};
+const aacrAudits = {
+  corpus: { source_sha256: "a".repeat(64), model_sha256: "b".repeat(64) },
 };
 function tableRow(markdown, suite, mode, level) {
   const section = markdown.split(`### ${suite}\n`)[1]?.split("\n### ")[0];
@@ -65,7 +69,28 @@ function result(commit, value = 0.5) {
         {
           status: "success",
           model: "local/multilingual",
-          report: { preview: "full", summary: structuredClone(rows) },
+          report: {
+            preview: "full",
+            summary: structuredClone(rows).map((row) =>
+              name === "aacr"
+                ? {
+                    ...row,
+                    completed: 7,
+                    qa_retrieval: { planned_tasks: 6 },
+                    lookup_control: {
+                      task_ids: ["Q09"],
+                      metrics: { file_recall_at_10: 1 },
+                      qa_retrieval: {
+                        diagnostic: { entity: { recall_at_10: 1 } },
+                      },
+                    },
+                  }
+                : row,
+            ),
+            ...(name === "aacr"
+              ? { source_audits: structuredClone(aacrAudits) }
+              : {}),
+          },
         },
       ]),
     ),
@@ -77,7 +102,7 @@ test("all suites and modes retain exact deltas and render compact baseline-to-ca
     after = result(headSha, 0.5);
   after.pilots.beir.report.summary[0].metrics.file_hit_at_1 = 1;
   const comparison = compareCombinedResults(before, after, metadata);
-  assert.equal(comparison.rows.length, 12);
+  assert.equal(comparison.rows.length, (PILOT_NAMES.length + 1) * 3);
   assert.equal(comparison.preview, "full");
   assert.deepEqual(comparison.qa_scoring, QA_SCORING);
   assert.equal(comparison.rows[0].metrics.file_hit_at_1.delta, -0.25);
@@ -86,18 +111,27 @@ test("all suites and modes retain exact deltas and render compact baseline-to-ca
   assert.doesNotMatch(markdown, /Stage capture incomplete/);
   assert.deepEqual(
     [...markdown.matchAll(/^### (.+)$/gm)].map((match) => match[1]),
-    ["SWE-QA20", "BEIR", "DuRetrieval", "Quarry"],
+    [
+      "SWE-QA20",
+      ...Object.values(PILOT_SUITES).map((suite) => suite.report.comparison),
+    ],
   );
-  assert.equal((markdown.match(/^\| Mode \| Level \|/gm) ?? []).length, 4);
+  assert.equal(
+    (markdown.match(/^\| Mode \| Level \|/gm) ?? []).length,
+    PILOT_NAMES.length + 1,
+  );
   assert.equal(
     (
       markdown.match(
         /Indexed corpus: \*\*N\/A Entities · N\/A Fragments\*\*\./g,
       ) ?? []
     ).length,
-    4,
+    PILOT_NAMES.length + 1,
   );
-  for (const suite of ["SWE-QA20", "BEIR", "DuRetrieval", "Quarry"])
+  for (const suite of [
+    "SWE-QA20",
+    ...Object.values(PILOT_SUITES).map((suite) => suite.report.comparison),
+  ])
     for (const mode of ["fts", "vector", "hybrid"]) {
       const file = tableRow(markdown, suite, mode, "File");
       assert.equal(file.length, 10);
@@ -123,6 +157,51 @@ test("all suites and modes retain exact deltas and render compact baseline-to-ca
     identical.rows.every((row) =>
       QUALITY_METRICS.every((metric) => row.metrics[metric].delta === 0),
     ),
+  );
+});
+
+test("a Q09 regression is visible independently of semantic scores", () => {
+  const before = result(baseSha);
+  const after = result(headSha);
+  const old = compareCombinedResults(before, after, metadata);
+  const control = after.pilots.aacr.report.summary[0].lookup_control;
+  control.metrics.file_recall_at_10 = 0.6;
+  control.qa_retrieval.diagnostic.entity.recall_at_10 = 0;
+  const comparison = compareCombinedResults(before, after, metadata);
+  assert.deepEqual(comparison.aacr_scope, {
+    run_queries: 7,
+    semantic_queries: 6,
+  });
+  const expected = structuredClone(old);
+  expected.rows.find(
+    (row) => row.suite === "aacr" && row.mode === "hybrid",
+  ).lookup_control.candidate = {
+    file_recall_at_10: 0.6,
+    entity_recall_at_10: 0,
+  };
+  assert.deepEqual(comparison, expected);
+  const markdown = markdownVersionComparison(comparison);
+  assert.match(
+    markdown,
+    /7 queries run per mode\. The semantic means cover 6 queries/,
+  );
+  assert.match(markdown, /#### Q09 exact-lookup control/);
+  assert.ok(
+    markdown.includes("| hybrid | 100.00% | 60.00% | 100.00% | 0.00% |"),
+  );
+  assert.ok(
+    markdown.includes("| fts | 100.00% | 100.00% | 100.00% | 100.00% |"),
+  );
+  after.pilots.aacr.report.summary[1].qa_retrieval.planned_tasks = 7;
+  assert.throws(
+    () => compareCombinedResults(before, after, metadata),
+    /semantic query count/,
+  );
+  after.pilots.aacr.report.summary[1].qa_retrieval.planned_tasks = 6;
+  control.task_ids = ["Q02"];
+  assert.throws(
+    () => compareCombinedResults(before, after, metadata),
+    /Missing Q09/,
   );
 });
 
@@ -174,6 +253,7 @@ test("indexed corpus counts compare once per suite and preserve unknown totals",
       "Indexed corpus: **1,007 → 1,008 Entities · 2,011 Fragments**.",
       "Indexed corpus: **N/A Entities · N/A → 11 Fragments**.",
       "Indexed corpus: **N/A Entities · N/A Fragments**.",
+      "Indexed corpus: **N/A Entities · N/A Fragments**.",
     ],
   );
   before.sweqa.index_counts.corpora[0].entities = 0;
@@ -204,7 +284,10 @@ test("comparison links HTML without forwarding stage summaries to comments", () 
     markdownVersionComparison(comparison),
     /Download stage trace/,
   );
-  assert.equal((markdown.match(/^\| Mode \| Level \|/gm) ?? []).length, 4);
+  assert.equal(
+    (markdown.match(/^\| Mode \| Level \|/gm) ?? []).length,
+    PILOT_NAMES.length + 1,
+  );
 });
 
 test("a newly registered suite retains its trusted report title", async () => {
@@ -251,7 +334,10 @@ test("model budgets propagate to each dataset without changing retrieval metrics
     budget,
   );
   const markdown = markdownVersionComparison(comparison);
-  assert.equal((markdown.match(/^Embedding:/gm) ?? []).length, 4);
+  assert.equal(
+    (markdown.match(/^Embedding:/gm) ?? []).length,
+    PILOT_NAMES.length + 1,
+  );
   assert.match(markdown, /N\/A → 1,024 tokens/);
   assert.match(markdown, /before metadata allowance/);
   after.sweqa.index_settings = summarizeIndexSettings([
@@ -339,6 +425,24 @@ test("incomplete, mixed-harness, wrong-commit and mixed-model results are reject
       compareCombinedResults(before, result(headSha), metadata),
     );
   }
+});
+
+test("AACR version comparisons require equal source and local model identities", () => {
+  const before = result(baseSha);
+  const after = result(headSha);
+  const compare = () => compareCombinedResults(before, after, metadata);
+  assert.doesNotThrow(compare);
+  const { corpus } = after.pilots.aacr.report.source_audits;
+  for (const field of ["source_sha256", "model_sha256"]) {
+    corpus[field] = "c".repeat(64);
+    assert.throws(compare, /AACR source or local model identity differs/);
+    corpus[field] = aacrAudits.corpus[field];
+  }
+  before.pilots.aacr.model = after.pilots.aacr.model = REMOTE_EMBEDDING_MODEL;
+  assert.throws(compare, /requires verified local model artifacts/);
+  before.pilots.aacr.model = after.pilots.aacr.model = "local/multilingual";
+  delete after.pilots.aacr.report.source_audits;
+  assert.throws(compare, /Missing AACR source audits/);
 });
 
 test("File and Entity diagnostics retain their own scores and question counts", () => {

@@ -7,6 +7,7 @@ contains the legacy TypeScript implementation.
 ## Use zvec-grep
 
 - [User documentation](https://zvec.org/en/docs/zvec-grep/): installation and everyday use.
+- [Full-text analysis](crates/zg-engine/README.md#full-text-analysis): workspace defaults and language presets.
 - [Standalone installation](standalone/README.md): native bundles without Node/npm.
 - [npm installation](npm/meta/README.md): native packages distributed through npm.
 - [Agent integration](https://zvec.org/en/docs/zvec-grep/agents/): client configuration.
@@ -41,7 +42,7 @@ The [contributor guide](CONTRIBUTING.md) lists individual checks and conventions
 | CI and real-runtime checks | [Validation](docs/development/validation.md) |
 | Native packaging and publication | [Releasing](docs/development/releasing.md) |
 | Compatibility fixtures | [Compatibility](compat/README.md) |
-| Retrieval and model benchmarks | [Benchmarks](benchmarks/README.md), [model micro-benchmark](micro-bench/model/README.md) |
+| Retrieval and component benchmarks | [Benchmarks](benchmarks/README.md), [model micro-benchmark](micro-bench/model/README.md), [PDF extraction quality](micro-bench/pdf-quality/README.md) |
 | Preparing to move Rust to the repository root | [Migration checklist](docs/migration.md) |
 
 Keep detailed behavior and operational procedures in the topic guides. This

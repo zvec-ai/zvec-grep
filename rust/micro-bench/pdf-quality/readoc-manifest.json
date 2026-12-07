@@ -1,0 +1,755 @@
+{
+  "schema_version": 1,
+  "seed": "zg-fast-readoc-subset40-v1",
+  "hash_input": "UTF-8(seed + exact ZIP member filename), no delimiter",
+  "ranking": "ascending SHA-256 hex digest, filename tie-breaker; first 20 per subset",
+  "frozen_before_candidate_outputs_at": "2026-11-05T03:56:48.388385+00:00",
+  "code_commit": "afa047715184ac319046ce0230a6109cd270e6fc",
+  "dataset_commit": "782bf954e4d9a31ae2bcfe14ff59f1f4b2467592",
+  "universe": {
+    "arxiv": 1009,
+    "github": 1224
+  },
+  "length_filter": "none: official file index/ZIP metadata supplies no page counts; no outcome-dependent replacement",
+  "native_support_filter": "none: native text inspected after selection; counts diagnostic only",
+  "selection_universe_sha256": "10e159d5dbeace94c520a05f6e20dbf6247bbcc14eade488af7125623d3606df",
+  "document_count": 40,
+  "total_pages": 458,
+  "selection_frozen_sha256": "728f524dc934d4f41e4d5cb4733229bb2bb3acc4c93eb123a6fd991f2e662eaf",
+  "dataset_url": "https://huggingface.co/datasets/lazyc/READoc",
+  "code_url": "https://github.com/icip-cas/READoc",
+  "dataset_license": "MIT (dataset card); source documents retain their upstream rights",
+  "code_license": "No LICENSE file at the pinned commit; fetched for evaluation, not vendored",
+  "excluded_prior_arxiv_ids": [
+    "1512.03385",
+    "1706.03762",
+    "1810.04805",
+    "2610.27508"
+  ],
+  "archive_sizes": {
+    "arxiv": 1186999303,
+    "github": 588459769
+  },
+  "files": [
+    {
+      "subset": "arxiv",
+      "source_id": "1001.1811",
+      "pages": 6,
+      "sha256": "ab9562548bc00fca19849f68f1599cd5cd283e3b8c029229968b936f18241515",
+      "gold_sha256": "62493cc65bd00b8da0a5c3a0ce818f091e45a8074c2d8bcc2b1c530abe6e703f",
+      "archive_member": "arxiv/pdf/1001.1811.pdf",
+      "ground_truth_source": "arxiv_ground_truth/1001.1811.md",
+      "selection_sha256": "002e883db509f175a8b13cc1739e2c3985a042ad6ea5d0bb20d1ec6a16fd981b",
+      "id": "arxiv__1001.1811",
+      "zip": {
+        "size": 164831,
+        "compressed_size": 136899,
+        "crc32": 3935940218,
+        "method": 8,
+        "header_offset": 1164848009
+      }
+    },
+    {
+      "subset": "arxiv",
+      "source_id": "2403.20039",
+      "pages": 22,
+      "sha256": "77bebf05c8f7807b03ba3710c365dc1a7b1d73008e8401d7c976bbb4e1aa1c92",
+      "gold_sha256": "e9306214446c8f7097781681f0ba8865995105377f4efdbf8ee7fb675ff055a4",
+      "archive_member": "arxiv/pdf/2403.20039.pdf",
+      "ground_truth_source": "arxiv_ground_truth/2403.20039.md",
+      "selection_sha256": "005a4ae7a261d533c8e874b65ebf797b893a9dc6e7d6933cb691d70637c0ad10",
+      "id": "arxiv__2403.20039",
+      "zip": {
+        "size": 576108,
+        "compressed_size": 515499,
+        "crc32": 3688603009,
+        "method": 8,
+        "header_offset": 691525665
+      }
+    },
+    {
+      "subset": "arxiv",
+      "source_id": "2001.01347",
+      "pages": 7,
+      "sha256": "527d3ecba214d05a63b971bf91c6253ec0c40197b6d2ce9d5c9f44e469d98e5d",
+      "gold_sha256": "bc8a888cc3683d3677ba1599065ea0f38ef62d3cbf2c4effc589422fab2e0cf8",
+      "archive_member": "arxiv/pdf/2001.01347.pdf",
+      "ground_truth_source": "arxiv_ground_truth/2001.01347.md",
+      "selection_sha256": "0079c5fe2ce7f720312a6de7eb09578ead78827f8d04df5bf39b274014f59099",
+      "id": "arxiv__2001.01347",
+      "zip": {
+        "size": 883466,
+        "compressed_size": 834020,
+        "crc32": 4230717789,
+        "method": 8,
+        "header_offset": 793078144
+      }
+    },
+    {
+      "subset": "arxiv",
+      "source_id": "2112.12621",
+      "pages": 22,
+      "sha256": "fc7b4b10b8f8b12cba01df01c4b7dcf43a4eee7a84043affd89f4185584c67de",
+      "gold_sha256": "6949a4cd4124853d90c4a5174b9aa58bfe311baac4b2f1b832e4effcaa8e22ea",
+      "archive_member": "arxiv/pdf/2112.12621.pdf",
+      "ground_truth_source": "arxiv_ground_truth/2112.12621.md",
+      "selection_sha256": "00d4baaaeff5915bdf0d48c5041ac4e327456695009cfb69db9b8c8d45f169ff",
+      "id": "arxiv__2112.12621",
+      "zip": {
+        "size": 369852,
+        "compressed_size": 265140,
+        "crc32": 961319875,
+        "method": 8,
+        "header_offset": 492730044
+      }
+    },
+    {
+      "subset": "arxiv",
+      "source_id": "1307.7798",
+      "pages": 17,
+      "sha256": "8f483b3e6a918b19decfe7a380feb3109184de37651a05fcb4f7de6568086cd4",
+      "gold_sha256": "3a0f19411e09ead9124f51b489a57ccddae2c97622018679e62ee474740b0d29",
+      "archive_member": "arxiv/pdf/1307.7798.pdf",
+      "ground_truth_source": "arxiv_ground_truth/1307.7798.md",
+      "selection_sha256": "011d4abf40860ecc75a8f8daa8f8626aefc18081c21c12f45e9a2c5d71837a88",
+      "id": "arxiv__1307.7798",
+      "zip": {
+        "size": 2277658,
+        "compressed_size": 2060623,
+        "crc32": 1842203576,
+        "method": 8,
+        "header_offset": 927389312
+      }
+    },
+    {
+      "subset": "arxiv",
+      "source_id": "1411.4070",
+      "pages": 10,
+      "sha256": "6eade5ec5ba6753850476d3f7aeb2d3212393c81ad9ca70faceb36039423cbba",
+      "gold_sha256": "b0d03f359cdfb54bdfd8206d7c375459d5420fd33cced4d3fc1c134ac472cd9b",
+      "archive_member": "arxiv/pdf/1411.4070.pdf",
+      "ground_truth_source": "arxiv_ground_truth/1411.4070.md",
+      "selection_sha256": "014ec3fa9d5e35b1864beb32907b033a2d37e4be78bc67f444bc44061708f6c9",
+      "id": "arxiv__1411.4070",
+      "zip": {
+        "size": 226545,
+        "compressed_size": 178469,
+        "crc32": 3976982794,
+        "method": 8,
+        "header_offset": 189326267
+      }
+    },
+    {
+      "subset": "arxiv",
+      "source_id": "2312.00955",
+      "pages": 34,
+      "sha256": "24d11b05e70ba41e2594c8ced94f7612451245fc3c607ec0a125148788812af0",
+      "gold_sha256": "29f40936aa05700064f7bfb9333b7a7b29548663537f121bf506fdf0dac51373",
+      "archive_member": "arxiv/pdf/2312.00955.pdf",
+      "ground_truth_source": "arxiv_ground_truth/2312.00955.md",
+      "selection_sha256": "0171029daf6b90df96c6a397a4e884e39355a4aaa38abb5e7a68a3073393d403",
+      "id": "arxiv__2312.00955",
+      "zip": {
+        "size": 578357,
+        "compressed_size": 452011,
+        "crc32": 2467794242,
+        "method": 8,
+        "header_offset": 170770899
+      }
+    },
+    {
+      "subset": "arxiv",
+      "source_id": "1307.3386",
+      "pages": 4,
+      "sha256": "999e77111ec883a7f4e460e463757796eafcd59bb800e992d6dfad502abab68f",
+      "gold_sha256": "3a8f7590e632ffdfac0c4bfa283701e6743fc9b0397512ce74e03fcb3a546194",
+      "archive_member": "arxiv/pdf/1307.3386.pdf",
+      "ground_truth_source": "arxiv_ground_truth/1307.3386.md",
+      "selection_sha256": "01950c6c10422e3f7ad525a93a7cbf0e60c04263ffcf697d86c870de94803974",
+      "id": "arxiv__1307.3386",
+      "zip": {
+        "size": 432597,
+        "compressed_size": 389369,
+        "crc32": 2902480031,
+        "method": 8,
+        "header_offset": 1161481070
+      }
+    },
+    {
+      "subset": "arxiv",
+      "source_id": "1312.3589",
+      "pages": 6,
+      "sha256": "d5fe2914b825947876b81f96cd4dd3b86f49e6a12416793fe3f67f3964b17496",
+      "gold_sha256": "f5695d6e6f6e97684ea368b2317313fef946fad95e4d2d138bc1c4a7aaadccf3",
+      "archive_member": "arxiv/pdf/1312.3589.pdf",
+      "ground_truth_source": "arxiv_ground_truth/1312.3589.md",
+      "selection_sha256": "01a73c1d86f0253b3012671b5a1bc45b1445e7ea8b4edd0717cd2589d5a556dd",
+      "id": "arxiv__1312.3589",
+      "zip": {
+        "size": 132686,
+        "compressed_size": 97145,
+        "crc32": 3540943730,
+        "method": 8,
+        "header_offset": 39910704
+      }
+    },
+    {
+      "subset": "arxiv",
+      "source_id": "1610.09400",
+      "pages": 21,
+      "sha256": "2f1298c12db7f244e6d4e12e97750e50b0f9ca02afa69a6b432e9c326b8b0677",
+      "gold_sha256": "8554902bee1308758615d9354dd07bbe343bb6cd421287da94d07bad25729582",
+      "archive_member": "arxiv/pdf/1610.09400.pdf",
+      "ground_truth_source": "arxiv_ground_truth/1610.09400.md",
+      "selection_sha256": "01e94ec47035f8a90f72c8c74a63ae49fb2c112bfa30b7802d9b4588244788fa",
+      "id": "arxiv__1610.09400",
+      "zip": {
+        "size": 494748,
+        "compressed_size": 420500,
+        "crc32": 3037300023,
+        "method": 8,
+        "header_offset": 256481991
+      }
+    },
+    {
+      "subset": "arxiv",
+      "source_id": "1611.06344",
+      "pages": 24,
+      "sha256": "0f0baa18f9780d7c1d528d61f67a3b258f26b5caaecdd6bda4c1e4e7655937b6",
+      "gold_sha256": "0fc83d747225d31133c1303ff48e77a5ba7f05c49001a4da1479dd1e451a96e4",
+      "archive_member": "arxiv/pdf/1611.06344.pdf",
+      "ground_truth_source": "arxiv_ground_truth/1611.06344.md",
+      "selection_sha256": "02152f17ef08726435934b3ce4878f296282120303278b1c4c9bf3296de7bda5",
+      "id": "arxiv__1611.06344",
+      "zip": {
+        "size": 644244,
+        "compressed_size": 572451,
+        "crc32": 3682892135,
+        "method": 8,
+        "header_offset": 853862416
+      }
+    },
+    {
+      "subset": "arxiv",
+      "source_id": "1607.02743",
+      "pages": 23,
+      "sha256": "eef0cb606e9e63e7134b4d940c6776059dbd871de0010b6a76ed71fc6485772a",
+      "gold_sha256": "bd7410c787f159033a3020f3f178e84fe1013ef2b6f9844c145a0bf2bc37e867",
+      "archive_member": "arxiv/pdf/1607.02743.pdf",
+      "ground_truth_source": "arxiv_ground_truth/1607.02743.md",
+      "selection_sha256": "021d4aa780fa1bd7bc0d2bd5106cf11b9008fa36ec08f53f56d47f03149d6208",
+      "id": "arxiv__1607.02743",
+      "zip": {
+        "size": 243265,
+        "compressed_size": 194034,
+        "crc32": 778724219,
+        "method": 8,
+        "header_offset": 477134693
+      }
+    },
+    {
+      "subset": "arxiv",
+      "source_id": "1205.6754",
+      "pages": 5,
+      "sha256": "0d93f356f786d425e948222499916aadcd07b8017453a027072a87c9c594702d",
+      "gold_sha256": "b2cae4c1735efc4d880957e51aa192841501a6e06c03a6cb555877fd0c8f7af6",
+      "archive_member": "arxiv/pdf/1205.6754.pdf",
+      "ground_truth_source": "arxiv_ground_truth/1205.6754.md",
+      "selection_sha256": "025e6cf14e34e58783cc043b5663dfaf6a5a96afec923bbd909a06972c539b1f",
+      "id": "arxiv__1205.6754",
+      "zip": {
+        "size": 315527,
+        "compressed_size": 249321,
+        "crc32": 1503366889,
+        "method": 8,
+        "header_offset": 538182522
+      }
+    },
+    {
+      "subset": "arxiv",
+      "source_id": "1109.6154",
+      "pages": 50,
+      "sha256": "eeafec775e7aab307772ef2572b5d8686dd3f6aee0bc2aae47c7536917269ba6",
+      "gold_sha256": "477738636706d8079c15a9b68e38e3d20cc88e6031fa1a15077aecb07483ab63",
+      "archive_member": "arxiv/pdf/1109.6154.pdf",
+      "ground_truth_source": "arxiv_ground_truth/1109.6154.md",
+      "selection_sha256": "02763ed96faa2513881aeb94f955110bcafb10dfdb92914bd1f1516e221a963e",
+      "id": "arxiv__1109.6154",
+      "zip": {
+        "size": 659678,
+        "compressed_size": 509650,
+        "crc32": 177547068,
+        "method": 8,
+        "header_offset": 176521714
+      }
+    },
+    {
+      "subset": "arxiv",
+      "source_id": "2004.08204",
+      "pages": 6,
+      "sha256": "52b04f65350b292b7c995dcc81c74c89be8e69dfd0991d46f594acfbb25fdd4d",
+      "gold_sha256": "368c7fb1ce27e0ba161a696f07b6f7208c607fdefe0b80fdc56ff78601ab19cf",
+      "archive_member": "arxiv/pdf/2004.08204.pdf",
+      "ground_truth_source": "arxiv_ground_truth/2004.08204.md",
+      "selection_sha256": "02a1fe620dba2d6b0135a0f8cf8a9ede7c8ca47f371dcb4af52ea3759f3fea5e",
+      "id": "arxiv__2004.08204",
+      "zip": {
+        "size": 275245,
+        "compressed_size": 211294,
+        "crc32": 1911856345,
+        "method": 8,
+        "header_offset": 793912246
+      }
+    },
+    {
+      "subset": "arxiv",
+      "source_id": "1602.03238",
+      "pages": 32,
+      "sha256": "0cf66a9e3e2cc5ecb45d70060dc2130abbfc3fe9c9ffb3746beba35d2af6a0a9",
+      "gold_sha256": "2b4c1573b1f8a3a310aeed74134165d9b3354e2ea74300cb0049089cbcedcdcb",
+      "archive_member": "arxiv/pdf/1602.03238.pdf",
+      "ground_truth_source": "arxiv_ground_truth/1602.03238.md",
+      "selection_sha256": "03a6f4c118a681e0a87a99dae19a7bf631d5eb259fecde31f538aac08d02fc3f",
+      "id": "arxiv__1602.03238",
+      "zip": {
+        "size": 403799,
+        "compressed_size": 329434,
+        "crc32": 2057541670,
+        "method": 8,
+        "header_offset": 483417108
+      }
+    },
+    {
+      "subset": "arxiv",
+      "source_id": "2001.06033",
+      "pages": 7,
+      "sha256": "ca81a58d251a860760aa4fd94160ceb439831c9083ab75f64e2e6695d366a9c0",
+      "gold_sha256": "3d3750f28ea325157d4333b2b8289725c84cd8cfaff52ac21c1f0b24473ba92a",
+      "archive_member": "arxiv/pdf/2001.06033.pdf",
+      "ground_truth_source": "arxiv_ground_truth/2001.06033.md",
+      "selection_sha256": "03cc56fd69cc6d50860f7782c30c8777a95fbab4d653d180bd98219a837bcb5f",
+      "id": "arxiv__2001.06033",
+      "zip": {
+        "size": 552864,
+        "compressed_size": 484777,
+        "crc32": 3031346620,
+        "method": 8,
+        "header_offset": 487710236
+      }
+    },
+    {
+      "subset": "arxiv",
+      "source_id": "1507.05870",
+      "pages": 7,
+      "sha256": "32bf809efef5bf77c5bd08592193d7029fa9817122e205709eef3d32ba8c3d28",
+      "gold_sha256": "616d65fdab94a0b304c0c32dccfa558132e00e439173e391a170b617cc260f7a",
+      "archive_member": "arxiv/pdf/1507.05870.pdf",
+      "ground_truth_source": "arxiv_ground_truth/1507.05870.md",
+      "selection_sha256": "03da3d07808793d2eb051588f126b7cd588d07580bea398717c969461d5c8f7d",
+      "id": "arxiv__1507.05870",
+      "zip": {
+        "size": 140260,
+        "compressed_size": 107811,
+        "crc32": 623107678,
+        "method": 8,
+        "header_offset": 840112443
+      }
+    },
+    {
+      "subset": "arxiv",
+      "source_id": "2011.09209",
+      "pages": 9,
+      "sha256": "a4eae4c59b3aff936c0305913cc03ec662317c0650b008b0395277c20503bf17",
+      "gold_sha256": "23027c678de6fd6663c50d3d4f2f502de6b3a4e1996d1c058ccabd350141ba3d",
+      "archive_member": "arxiv/pdf/2011.09209.pdf",
+      "ground_truth_source": "arxiv_ground_truth/2011.09209.md",
+      "selection_sha256": "040b486a4823942585fcdf2f2df233790440b013fc5e43a839e93495ba65c481",
+      "id": "arxiv__2011.09209",
+      "zip": {
+        "size": 1654659,
+        "compressed_size": 1579805,
+        "crc32": 685382454,
+        "method": 8,
+        "header_offset": 618520970
+      }
+    },
+    {
+      "subset": "arxiv",
+      "source_id": "2103.08679",
+      "pages": 6,
+      "sha256": "ffcdcd0f6c1a10944bba0635095b32ccf9c95e4af67d52545dde1ab9d02aa059",
+      "gold_sha256": "afd92bf89034b1763cbeb2b68840b2ce6a321445f81f9dce68578c1d9ec85510",
+      "archive_member": "arxiv/pdf/2103.08679.pdf",
+      "ground_truth_source": "arxiv_ground_truth/2103.08679.md",
+      "selection_sha256": "04d344ac6b57ee05ab7d23e2c4e15d909b401f0158effade65a4dbcc81092518",
+      "id": "arxiv__2103.08679",
+      "zip": {
+        "size": 201810,
+        "compressed_size": 183906,
+        "crc32": 939576795,
+        "method": 8,
+        "header_offset": 459389350
+      }
+    },
+    {
+      "subset": "github",
+      "source_id": "130077001",
+      "pages": 6,
+      "sha256": "20b1d0ea57042993e18077e08360862e42edb4d182f2e5c9141c24d0c5ec7586",
+      "gold_sha256": "eb695381c48f88776ea118aa9d3319ff781c3fd828b555ec2dd81b33ec536596",
+      "archive_member": "github/pdf/130077001.pdf",
+      "ground_truth_source": "github_ground_truth/130077001.md",
+      "selection_sha256": "000c6ea0ff6db5c88b600437632e7f108114aaa6de088cf235cd81df19d93d15",
+      "id": "github__130077001",
+      "zip": {
+        "size": 136641,
+        "compressed_size": 128731,
+        "crc32": 4195975851,
+        "method": 8,
+        "header_offset": 571161956
+      }
+    },
+    {
+      "subset": "github",
+      "source_id": "37345937",
+      "pages": 24,
+      "sha256": "ba71568bf7eabed0b12f8f4c90376f87f6833aa4f233024c8c74fc6769557f1a",
+      "gold_sha256": "2aed42f5f59cfa1ca3589073900be18a5ac3c096751ae3e3d92d8a93bb2d099f",
+      "archive_member": "github/pdf/37345937.pdf",
+      "ground_truth_source": "github_ground_truth/37345937.md",
+      "selection_sha256": "0020ca830bcdf3dc0b38d977fcd7ef8e2784b1996ba407dd0112209d077b00a6",
+      "id": "github__37345937",
+      "zip": {
+        "size": 621693,
+        "compressed_size": 600981,
+        "crc32": 2237922210,
+        "method": 8,
+        "header_offset": 541848437
+      }
+    },
+    {
+      "subset": "github",
+      "source_id": "165477360",
+      "pages": 5,
+      "sha256": "60391591193bcc9099f3e57fab6ea8187f3949691e07dec605ffb0dc96f7aa98",
+      "gold_sha256": "94f329fc5d174116021ff49cce6a64e95f25b7441082c6658f950e422521ab87",
+      "archive_member": "github/pdf/165477360.pdf",
+      "ground_truth_source": "github_ground_truth/165477360.md",
+      "selection_sha256": "00793500bbf811a261debf1a815dd0b3cd0242a7312dd27e64d551e419f6693d",
+      "id": "github__165477360",
+      "zip": {
+        "size": 549676,
+        "compressed_size": 547606,
+        "crc32": 2039332063,
+        "method": 8,
+        "header_offset": 435494738
+      }
+    },
+    {
+      "subset": "github",
+      "source_id": "169598303",
+      "pages": 4,
+      "sha256": "bb8ecf5baabdf9979c827b9170490400f95c029f9874b4252639fd2c3a9eb2b9",
+      "gold_sha256": "b8c0ee59226c8b9fb05c07031cd8862f458143e331b1ae1f75a83ee074dae885",
+      "archive_member": "github/pdf/169598303.pdf",
+      "ground_truth_source": "github_ground_truth/169598303.md",
+      "selection_sha256": "00a3763284dcdf48bac991728c175ee6ea35c7470de3516e0e8c95d40346a54a",
+      "id": "github__169598303",
+      "zip": {
+        "size": 561505,
+        "compressed_size": 558180,
+        "crc32": 2265011100,
+        "method": 8,
+        "header_offset": 518352673
+      }
+    },
+    {
+      "subset": "github",
+      "source_id": "501380780",
+      "pages": 6,
+      "sha256": "ff93371b6d50e3cc8a1715f81d68921b1e0b3e3fa97b961382e78119433568b5",
+      "gold_sha256": "f2fd43206dcda8e6a093aee9c2db270872e8af2a1396a9285f829eaa43b612c8",
+      "archive_member": "github/pdf/501380780.pdf",
+      "ground_truth_source": "github_ground_truth/501380780.md",
+      "selection_sha256": "00c1ab8aa158fdeeeb0aba7607568e0bddf0364d9f3c8e3902e65154253bd666",
+      "id": "github__501380780",
+      "zip": {
+        "size": 47192,
+        "compressed_size": 45870,
+        "crc32": 3574123924,
+        "method": 8,
+        "header_offset": 429468407
+      }
+    },
+    {
+      "subset": "github",
+      "source_id": "142810315",
+      "pages": 12,
+      "sha256": "267fb31117adcf4105f52c62e440d7ab9aee816412d3475bae157279602d4d39",
+      "gold_sha256": "0c0ad1cd87df4f8a7265109e620ae911fd2ff747fa50d78e60450badb6744bde",
+      "archive_member": "github/pdf/142810315.pdf",
+      "ground_truth_source": "github_ground_truth/142810315.md",
+      "selection_sha256": "016998b137f184c59ba1fc02d69da410a7cb4cf4781b0180c1f1523655deb85b",
+      "id": "github__142810315",
+      "zip": {
+        "size": 61615,
+        "compressed_size": 59353,
+        "crc32": 600093052,
+        "method": 8,
+        "header_offset": 499561635
+      }
+    },
+    {
+      "subset": "github",
+      "source_id": "23442278",
+      "pages": 5,
+      "sha256": "6ad2242524c84b9b39031f80ebb16650252c3c858c98b921289c53fb51e09ebe",
+      "gold_sha256": "c42ebb17f386dfce88bb640d52d988bbeb2e8016ec654f2cb5a3d62ed0ebbd8b",
+      "archive_member": "github/pdf/23442278.pdf",
+      "ground_truth_source": "github_ground_truth/23442278.md",
+      "selection_sha256": "016d7136ed681015d22ba86901990297b0c3c8aa646f4ecc61eca18492b00a69",
+      "id": "github__23442278",
+      "zip": {
+        "size": 43597,
+        "compressed_size": 42362,
+        "crc32": 1239121748,
+        "method": 8,
+        "header_offset": 28988505
+      }
+    },
+    {
+      "subset": "github",
+      "source_id": "116374082",
+      "pages": 6,
+      "sha256": "956e88dcd2ea55c34f2221d7687d576eae503f8655cad43188ae34761c8a9521",
+      "gold_sha256": "8b60de5d811aca2ad58d0dc74365b6169614d0b6f1c20e63ae91d8f8110bfcde",
+      "archive_member": "github/pdf/116374082.pdf",
+      "ground_truth_source": "github_ground_truth/116374082.md",
+      "selection_sha256": "0183c17949ea6bdfeb7a9ae050840917ea7282f01c03ad41b34e45445a719e58",
+      "id": "github__116374082",
+      "zip": {
+        "size": 290298,
+        "compressed_size": 272324,
+        "crc32": 1009127445,
+        "method": 8,
+        "header_offset": 218386138
+      }
+    },
+    {
+      "subset": "github",
+      "source_id": "6249598",
+      "pages": 12,
+      "sha256": "83ec7775aaa7caf3e310fe3d86aec930aa9e6250ba4196548d67c34426346c1f",
+      "gold_sha256": "906097bcd697e66ba4b80d7be9ee8ba40cdf4ea169c89e93d8a0935446e65396",
+      "archive_member": "github/pdf/6249598.pdf",
+      "ground_truth_source": "github_ground_truth/6249598.md",
+      "selection_sha256": "025101bd17cdccd551ea8b194cb2a25290bb3c3bf017a98e770bf77e73e1685d",
+      "id": "github__6249598",
+      "zip": {
+        "size": 80071,
+        "compressed_size": 77007,
+        "crc32": 53965903,
+        "method": 8,
+        "header_offset": 541406698
+      }
+    },
+    {
+      "subset": "github",
+      "source_id": "24548375",
+      "pages": 3,
+      "sha256": "8684599fb6141d272a86480880f56c55a433b801a0ec2fae7bf9c9871ce65546",
+      "gold_sha256": "229cbfc278be98580dd3561c5d7428fe27a2904c867f3736fe348acbb1a4789b",
+      "archive_member": "github/pdf/24548375.pdf",
+      "ground_truth_source": "github_ground_truth/24548375.md",
+      "selection_sha256": "026934cad4502c4299274bf6af2f9a5b3ea38fe70ed84276ceec4d2fbd2c81e0",
+      "id": "github__24548375",
+      "zip": {
+        "size": 143402,
+        "compressed_size": 141352,
+        "crc32": 445229366,
+        "method": 8,
+        "header_offset": 324157636
+      }
+    },
+    {
+      "subset": "github",
+      "source_id": "5519412",
+      "pages": 8,
+      "sha256": "c53424f343a58b14c8c73dcd9b02757499aa7f6db8c0576495ad1c138593f95d",
+      "gold_sha256": "c96e9fc744bc456bd00af3eabde4889c2494b5869f93c0e339f834cb9f25986c",
+      "archive_member": "github/pdf/5519412.pdf",
+      "ground_truth_source": "github_ground_truth/5519412.md",
+      "selection_sha256": "028e4d40c012a1c7d809b8ac7568a9c8b77b3a7c90dd053d87c858bf570e8989",
+      "id": "github__5519412",
+      "zip": {
+        "size": 50299,
+        "compressed_size": 48703,
+        "crc32": 795335640,
+        "method": 8,
+        "header_offset": 402467820
+      }
+    },
+    {
+      "subset": "github",
+      "source_id": "189943818",
+      "pages": 6,
+      "sha256": "effe5026951830c2c1bc591e8d45e137bc615e2b61406d437d2a51970c38b2c3",
+      "gold_sha256": "e8c358af184a7a35b66a08bc820cbd754e20be810c636e5133123b604d03b03b",
+      "archive_member": "github/pdf/189943818.pdf",
+      "ground_truth_source": "github_ground_truth/189943818.md",
+      "selection_sha256": "029f55bba11a982bfe2405485c1429f3ba95596c9e7a20ab18b956c1d29772a3",
+      "id": "github__189943818",
+      "zip": {
+        "size": 66960,
+        "compressed_size": 63967,
+        "crc32": 3540388366,
+        "method": 8,
+        "header_offset": 213997714
+      }
+    },
+    {
+      "subset": "github",
+      "source_id": "53133613",
+      "pages": 4,
+      "sha256": "0d28079c70a94f88d9cf53eeac50f446c12ec942b4b453c63bb6c6312b4d488d",
+      "gold_sha256": "5b55a1142dae7210e67a28056072d239e18adea2c501b4d97907132c7d563204",
+      "archive_member": "github/pdf/53133613.pdf",
+      "ground_truth_source": "github_ground_truth/53133613.md",
+      "selection_sha256": "02bdf71007c866e2970e69579226b9acf1a984ad6aa1c7d91660c32d2eb37acf",
+      "id": "github__53133613",
+      "zip": {
+        "size": 38172,
+        "compressed_size": 35649,
+        "crc32": 3848330945,
+        "method": 8,
+        "header_offset": 256995713
+      }
+    },
+    {
+      "subset": "github",
+      "source_id": "159791040",
+      "pages": 7,
+      "sha256": "ff95eaec98e4ffdb3da0739b7841fd50cf980febc0762bdd0f1134eae4b94fd1",
+      "gold_sha256": "082dbfd780585e23a1aad2468f65d6136d5cc95dd810e80293282e319e94ced2",
+      "archive_member": "github/pdf/159791040.pdf",
+      "ground_truth_source": "github_ground_truth/159791040.md",
+      "selection_sha256": "0369d23ef6b413ad168612911817a0e265616de2c7674086e79d9d79c0868b27",
+      "id": "github__159791040",
+      "zip": {
+        "size": 177674,
+        "compressed_size": 168663,
+        "crc32": 1755214415,
+        "method": 8,
+        "header_offset": 575171243
+      }
+    },
+    {
+      "subset": "github",
+      "source_id": "67702750",
+      "pages": 11,
+      "sha256": "15cd92f1487b6d12bfb3b2ac2cf3dcaf12eff9874f4d2f0e2ae7021060b9d705",
+      "gold_sha256": "6859c5f39fa3f8a6062f0eb281f53797fb5f66694d67593893c6ab3318033c76",
+      "archive_member": "github/pdf/67702750.pdf",
+      "ground_truth_source": "github_ground_truth/67702750.md",
+      "selection_sha256": "0390dd03e58951b837467d1d9b6ad4b4060f63430624a1272a1e97abd186c174",
+      "id": "github__67702750",
+      "zip": {
+        "size": 58814,
+        "compressed_size": 57080,
+        "crc32": 1673249141,
+        "method": 8,
+        "header_offset": 138205330
+      }
+    },
+    {
+      "subset": "github",
+      "source_id": "222982416",
+      "pages": 3,
+      "sha256": "f45e32637ec0b59789295bc893085353f40b0fad329782c27fc6a25d9530f126",
+      "gold_sha256": "88bb9b55b96d677ed7ea741875ce739b78ff81b670cd52bfacc505a0d07a8b9f",
+      "archive_member": "github/pdf/222982416.pdf",
+      "ground_truth_source": "github_ground_truth/222982416.md",
+      "selection_sha256": "039e70c2da4b792b35793f97b2ff7c31e44f34f4e16d275c4e611b5b75b6a443",
+      "id": "github__222982416",
+      "zip": {
+        "size": 791629,
+        "compressed_size": 784141,
+        "crc32": 290575575,
+        "method": 8,
+        "header_offset": 210051673
+      }
+    },
+    {
+      "subset": "github",
+      "source_id": "159687941",
+      "pages": 6,
+      "sha256": "48e9c90b7bfca47b81f57170094f633eafbe5fa7626fcb603ad2175375a64bb0",
+      "gold_sha256": "0d6ec5bcdee159d279e448fa56faa7ae088759b823736f1afb772ff1c2ef1944",
+      "archive_member": "github/pdf/159687941.pdf",
+      "ground_truth_source": "github_ground_truth/159687941.md",
+      "selection_sha256": "03a835bd3e1b1c63e938795aea4d95318358b9970426518a136c27cd81287559",
+      "id": "github__159687941",
+      "zip": {
+        "size": 48513,
+        "compressed_size": 46872,
+        "crc32": 1198046323,
+        "method": 8,
+        "header_offset": 432026244
+      }
+    },
+    {
+      "subset": "github",
+      "source_id": "118540522",
+      "pages": 5,
+      "sha256": "10e893de7d12b8f3b1428d721bd2ce09084c8483e9a95f2aea7920d18e53407e",
+      "gold_sha256": "7e3661bc783d844f3d23b93a01b7ec0443a49387f9e65f44048fc53e0404cdd7",
+      "archive_member": "github/pdf/118540522.pdf",
+      "ground_truth_source": "github_ground_truth/118540522.md",
+      "selection_sha256": "03d0176c871e751dde9168ce0ed4456bccc1862a2ff6655999b657fb41084719",
+      "id": "github__118540522",
+      "zip": {
+        "size": 93883,
+        "compressed_size": 81544,
+        "crc32": 543174366,
+        "method": 8,
+        "header_offset": 119042988
+      }
+    },
+    {
+      "subset": "github",
+      "source_id": "115035639",
+      "pages": 4,
+      "sha256": "55f90740b67036d4634e51aefc35ab97d53f17dbade4e96647dfd9d7514f0691",
+      "gold_sha256": "880bac36ab7c3d39cdf006043f8feee24986a810ef2f773fb8a9437a0d246781",
+      "archive_member": "github/pdf/115035639.pdf",
+      "ground_truth_source": "github_ground_truth/115035639.md",
+      "selection_sha256": "03d85149bd719e4dd983e137a7d7baad408077f49beafc58d4b82ffaa985d9f9",
+      "id": "github__115035639",
+      "zip": {
+        "size": 263962,
+        "compressed_size": 258688,
+        "crc32": 2470840767,
+        "method": 8,
+        "header_offset": 516722063
+      }
+    },
+    {
+      "subset": "github",
+      "source_id": "14605416",
+      "pages": 3,
+      "sha256": "9f6567e9c26da4b89c1f230ab0ab838b53391fd02dcfab10497976bc08133cda",
+      "gold_sha256": "f2c46f685989a6d285c21d7b8cd3867703cbffcc4c15586455cdebaa1e1f953b",
+      "archive_member": "github/pdf/14605416.pdf",
+      "ground_truth_source": "github_ground_truth/14605416.md",
+      "selection_sha256": "04a977b602e357bdd60cca21fb73bb334747f21f59702babe3762773f32b0016",
+      "id": "github__14605416",
+      "zip": {
+        "size": 35297,
+        "compressed_size": 33017,
+        "crc32": 2217840582,
+        "method": 8,
+        "header_offset": 164106924
+      }
+    }
+  ]
+}
