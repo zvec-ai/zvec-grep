@@ -48,6 +48,7 @@ fn install_server(path: &Path, options: &AgentOptions) -> Result<(), InstallErro
         &source
     };
     let mut root = parse_jsonc_object_options(path, source, "Antigravity", true)?;
+    super::check_jsonc_server_keys(path, source, "mcpServers")?;
     let servers = object_field_mut(&mut root, "mcpServers", false, path)?;
     let current = servers.get("zvec_grep");
     let managed = current.filter(|server| is_managed(server));

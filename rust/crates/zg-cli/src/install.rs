@@ -2681,6 +2681,7 @@ fn remove_jsonc_container(
     if !servers.get("zvec_grep").is_some_and(managed) {
         return Ok(());
     }
+    check_jsonc_server_keys(path, &source, container)?;
     let path_to_remove: &[&str] = if servers.len() == 1 && !has_jsonc_comments(&source) {
         &[container]
     } else {
@@ -2851,6 +2852,11 @@ fn ensure_newline(mut source: String) -> String {
         source.push('\n');
     }
     source
+}
+
+fn check_jsonc_server_keys(path: &Path, source: &str, container: &str) -> Result<(), InstallError> {
+    crate::jsonc::check_unique_object_keys(source, &[container, "zvec_grep"])
+        .map_err(|error| InstallError::Message(format!("{}: {error}", path.display())))
 }
 
 fn jsonc_set_path(source: &str, path: &[&str], value: &Value) -> Result<String, InstallError> {

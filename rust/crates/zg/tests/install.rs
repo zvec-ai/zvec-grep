@@ -150,6 +150,60 @@ fn antigravity_edits_commented_config_in_place() {
 }
 
 #[test]
+fn antigravity_rejects_ambiguous_config_edits_without_changing_either_file() {
+    let temporary = TempDir::new().expect("tempdir");
+    let home = temporary.path();
+    let config = home.join(".gemini/config/mcp_config.json");
+    fs::create_dir_all(config.parent().expect("parent")).expect("config dir");
+    let rules = home.join(".gemini/AGENTS.md");
+    let guidance = "<!-- ZVEC_GREP_AGY_START -->\nold instructions\n<!-- ZVEC_GREP_AGY_END -->\n";
+    fs::write(&rules, guidance).expect("guidance");
+    for (action, source, key) in [
+        (
+            "--install",
+            r#"{"mcpServers":{"zvec_grep":{"x-zvec-grep-managed":true,"serverUrl":"http://localhost:8881/mcp","headers":{},"headers":{"Authorization":"old token"}}}}"#,
+            "headers",
+        ),
+        (
+            "--uninstall",
+            r#"{"mcpServers":{"other":{},"zvec_grep":{"command":"handwritten"},"zvec_grep":{"x-zvec-grep-managed":true}}}"#,
+            "zvec_grep",
+        ),
+        (
+            "--uninstall",
+            r#"{"mcpServers":{"other":{}},"mcpServers":{"zvec_grep":{"x-zvec-grep-managed":true}}}"#,
+            "mcpServers",
+        ),
+    ] {
+        fs::write(&config, source).expect("config");
+        let mut command = zg();
+        command
+            .args([action, "--target", "agy", "--yes"])
+            .env("HOME", home)
+            .env("USERPROFILE", home);
+        if action == "--install" {
+            command
+                .args(["--mcp-transport", "http"])
+                .env("ZVEC_GREP_SERVER_URL", "http://localhost:8882/mcp");
+        }
+        let output = command.output().expect("run");
+        assert!(!output.status.success());
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .contains(&format!("duplicate property \"{key}\""))
+        );
+        assert_eq!(
+            fs::read_to_string(&config).expect("config after error"),
+            source
+        );
+        assert_eq!(
+            fs::read_to_string(&rules).expect("rules after error"),
+            guidance
+        );
+    }
+}
+
+#[test]
 fn antigravity_detects_each_ide_launcher_before_config_exists() {
     for name in ["agy-ide", "antigravity-ide"] {
         let temporary = TempDir::new().expect("tempdir");
