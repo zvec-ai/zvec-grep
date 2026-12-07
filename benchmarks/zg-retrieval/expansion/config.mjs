@@ -18,7 +18,6 @@ export const PILOT_SUITES = {
   beir: {
     suite: "beir20",
     goldVersion: 2,
-    lockFile: "beir20.json",
     taskCount: 20,
     model: "local/bekko-256-int8",
     targetKind: "qrels",
@@ -39,7 +38,6 @@ export const PILOT_SUITES = {
   duretrieval: {
     suite: "duretrieval10",
     goldVersion: 1,
-    lockFile: "duretrieval10.json",
     taskCount: 10,
     model: "local/bekko-256-int8",
     targetKind: "qrels",
@@ -59,7 +57,6 @@ export const PILOT_SUITES = {
   quarry: {
     suite: "quarry20",
     goldVersion: 1,
-    lockFile: "quarry20.json",
     taskCount: 20,
     model: "local/potion-code-16m-v2",
     targetKind: "positive_units",
@@ -88,7 +85,6 @@ export const PILOT_SUITES = {
   aacr: {
     suite: "aacr7",
     goldVersion: 2,
-    lockFile: "aacr.json",
     taskCount: 7,
     model: "local/potion-code-16m-v2",
     targetKind: "positive_units",

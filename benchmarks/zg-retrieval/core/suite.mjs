@@ -4,6 +4,7 @@ import { dirname, join, resolve, isAbsolute } from "node:path";
 import { fileURLToPath } from "node:url";
 import { readJson, sha256, objectHash, inside, fileHash } from "./io.mjs";
 import { embeddingModel } from "./embedding.mjs";
+import { loadSourceLockPath } from "./source-locks.mjs";
 import { validateQaPair } from "../metrics/entities.mjs";
 
 export const suiteDirectory = resolve(
@@ -20,7 +21,7 @@ export const QA_SCORING = Object.freeze({
 export async function loadSuite({
   embedding = process.env.RETRIEVAL_EMBEDDING ?? "local",
 } = {}) {
-  const lock = await readJson(join(suiteDirectory, "data/source.lock.json"));
+  const lock = await readJson(await loadSourceLockPath("sweqa"));
   const protocol = await readJson(
     join(suiteDirectory, "configs/protocol.json"),
   );

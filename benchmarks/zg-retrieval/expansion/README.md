@@ -3,14 +3,16 @@
 These pilots use the Rust public MCP search route. They run independently of
 the frozen SWE-QA20 suite and report File metrics and diagnostic Entity metrics.
 
-`config.mjs` is the editable registry for pilot suite metadata: lock filename,
+`config.mjs` is the editable registry for pilot suite metadata:
 expected query count, embedding model, gold projection, report labels, optional
 breakdown, and index timeout. PR comparison titles come from its
 `report.comparison` field. Quarry's indexed language extensions live there
-too. Original queries, relevance labels, corpus revisions, and source hashes
-remain in the pinned `data/*.json` files. Adding a pilot still requires a
-corpus preparation adapter and its own CI job; the registry keeps the shared
-runner and combined report free of repeated suite-specific constants.
+too. The runner and PR comment publisher select source locks using
+[`../data/suite-locks.json`](../data/suite-locks.json). Update this mapping when
+renaming a lock. Original queries, relevance labels, corpus revisions, and
+source hashes remain in the pinned `data/*.json` files. Adding a pilot still
+requires a corpus preparation adapter and its own CI job. The registry keeps
+the shared runner and combined report free of repeated suite-specific constants.
 
 - **BEIR test:** the original ten SciFact claims, plus four NFCorpus questions,
   three ArguAna arguments and three FiQA questions. Each dataset uses its full

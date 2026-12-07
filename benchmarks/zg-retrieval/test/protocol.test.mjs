@@ -9,7 +9,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, relative } from "node:path";
 import { pathToFileURL } from "node:url";
 import test from "node:test";
 import {
@@ -24,6 +24,7 @@ import {
   validateGoldSources,
   writeJson,
 } from "../core/lib.mjs";
+import { loadSourceLockPath } from "../core/source-locks.mjs";
 import {
   callPlan,
   requestArguments,
@@ -121,7 +122,10 @@ test("loadSuite rejects a rewritten Unicode query even when all task IDs are unc
 
 test("loadSuite rejects stale question hashes and repository revision drift", async (t) => {
   const fixture = await isolatedSuite(t);
-  const path = join(fixture.directory, "data/source.lock.json");
+  const path = join(
+    fixture.directory,
+    relative(suiteDirectory, await loadSourceLockPath("sweqa")),
+  );
   const lock = await readJson(path);
   const changedQuestion = clone(lock);
   changedQuestion.tasks[0].query += " extra locator";

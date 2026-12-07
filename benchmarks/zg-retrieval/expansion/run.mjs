@@ -835,7 +835,7 @@ export async function main(args = process.argv.slice(2)) {
       for (const dataset of pilot.lock.datasets) {
         let groups;
         try {
-          groups = await prepareBeirDataset(dataset, output);
+          groups = await prepareBeirDataset(pilot, dataset, output);
         } catch (error) {
           for (const task of dataset.tasks)
             report.failures.push({

@@ -9,6 +9,10 @@ import {
 } from "../../benchmarks/zg-retrieval/expansion/compare.mjs";
 import { QUALITY_METRICS } from "../../benchmarks/zg-retrieval/reports/ci.mjs";
 import { QA_SCORING } from "../../benchmarks/zg-retrieval/core/suite.mjs";
+import {
+  SOURCE_LOCK_MAP,
+  sourceLockPath,
+} from "../../benchmarks/zg-retrieval/core/source-locks.mjs";
 import { validateIndexCounts } from "../../benchmarks/zg-retrieval/core/index-counts.mjs";
 import { validateIndexSettings } from "../../benchmarks/zg-retrieval/core/index-settings.mjs";
 import { pilotCorpusIds } from "../../benchmarks/zg-retrieval/expansion/datasets.mjs";
@@ -20,14 +24,17 @@ import {
 } from "../../benchmarks/zg-retrieval/expansion/config.mjs";
 
 const legacyPilots = ["beir", "duretrieval", "quarry"];
-const sourceLockPaths = {
-  sweqa: "benchmarks/zg-retrieval/data/source.lock.json",
-  ...Object.fromEntries(
-    PILOT_NAMES.map((name) => [
-      name,
-      `benchmarks/zg-retrieval/expansion/data/${PILOT_SUITES[name].lockFile}`,
-    ]),
-  ),
+const retrievalRoot = "benchmarks/zg-retrieval/";
+// Older harnesses predate the shared source lock mapping.
+const legacySourceLockMap = {
+  schema_version: 1,
+  locks: {
+    sweqa: "data/source.lock.json",
+    beir: "expansion/data/beir20.json",
+    duretrieval: "expansion/data/duretrieval10.json",
+    quarry: "expansion/data/quarry20.json",
+    aacr: "expansion/data/aacr.json",
+  },
 };
 
 const marker = "<!-- zg-retrieval-pr -->";
@@ -77,7 +84,10 @@ function taskIds(tasks, idField, name) {
 }
 
 export function validateComparisonLock(name, lock) {
-  assert.ok(Object.hasOwn(sourceLockPaths, name), "Unknown benchmark suite");
+  assert.ok(
+    name === "sweqa" || Object.hasOwn(PILOT_SUITES, name),
+    "Unknown benchmark suite",
+  );
   assert.equal(lock?.schema_version, 1, `Unsupported ${name} source lock`);
   const { suite, repositories, tasks } = lock;
   if (name !== "sweqa") {
@@ -256,7 +266,7 @@ function validateDiagnostic(
 export function validateComparison(
   report,
   request,
-  { harnessCommit, suiteContracts },
+  { harnessCommit, suiteContracts, hasLockMap },
 ) {
   const aacr = suiteContracts.aacr;
   const includesAacr = aacr !== undefined;
@@ -425,6 +435,12 @@ export function validateComparison(
     }
   }
   for (const suite of suites) {
+    if (hasControl || hasLockMap)
+      for (const side of ["baseline", "candidate"])
+        assert.ok(
+          indexCounts[suite]?.[side] || indexSettings[suite]?.[side],
+          `${suite}/${side}: missing indexed corpus evidence`,
+        );
     for (const mode of ["hybrid", "fts", "vector"]) {
       const matches = report.rows.filter(
         (row) => row?.suite === suite && row.mode === mode,
@@ -643,6 +659,15 @@ async function readHarnessFile(github, repo, ref, path) {
   return Buffer.from(file.content, "base64");
 }
 
+function parseHarnessJson(bytes, label) {
+  try {
+    return JSON.parse(bytes);
+  } catch (error) {
+    if (error instanceof SyntaxError) assert.fail(`Invalid ${label} JSON`);
+    throw error;
+  }
+}
+
 async function readComparisonVersion(github, repo, run) {
   const path = ".github/workflows/retrieval-only.yml";
   const workflowPrefix = `${repo.owner}/${repo.repo}/${path}@`.toLowerCase();
@@ -689,31 +714,41 @@ async function readComparisonVersion(github, repo, run) {
     expected.sort(),
     "Unsupported benchmark suite dependencies",
   );
+  const mapBytes = await readHarnessFile(
+    github,
+    repo,
+    harnessCommit,
+    retrievalRoot + SOURCE_LOCK_MAP,
+  ).catch((error) => {
+    if (error.status !== 404) throw error;
+  });
+  const lockMap =
+    mapBytes === undefined
+      ? legacySourceLockMap
+      : parseHarnessJson(mapBytes, "suite lock mapping");
+  const lockPaths = expected.map((name) => [
+    name,
+    retrievalRoot + sourceLockPath(lockMap, name),
+  ]);
   const suiteContracts = Object.fromEntries(
     await Promise.all(
-      expected.map(async (name) => {
-        let lock;
-        try {
-          lock = JSON.parse(
-            await readHarnessFile(
-              github,
-              repo,
-              harnessCommit,
-              sourceLockPaths[name],
-            ),
-          );
-        } catch (error) {
+      lockPaths.map(async ([name, path]) => {
+        const bytes = await readHarnessFile(
+          github,
+          repo,
+          harnessCommit,
+          path,
+        ).catch((error) => {
           if (error.status === 404)
             assert.fail(`Missing ${name} source lock at the harness commit`);
-          if (error instanceof SyntaxError)
-            assert.fail(`Invalid ${name} source lock JSON`);
           throw error;
-        }
+        });
+        const lock = parseHarnessJson(bytes, `${name} source lock`);
         return [name, validateComparisonLock(name, lock)];
       }),
     ),
   );
-  return { harnessCommit, suiteContracts };
+  return { harnessCommit, suiteContracts, hasLockMap: mapBytes !== undefined };
 }
 
 export async function publish({ github, context, core, directory }) {

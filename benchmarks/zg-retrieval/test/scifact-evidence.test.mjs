@@ -21,10 +21,8 @@ const fixture = JSON.parse(
 const gold = JSON.parse(
   await readFile(new URL("../expansion/gold/beir.json", import.meta.url)),
 );
-const lockBytes = await readFile(
-  new URL("../expansion/data/beir20.json", import.meta.url),
-);
 const pilot = await loadPilot("beir");
+const lockBytes = await readFile(pilot.lockPath);
 const cases = new Map(fixture.cases.map((row) => [row.id, row]));
 
 // Only the four evidence documents are needed here. The production manifest

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFile, readdir } from "node:fs/promises";
 import test from "node:test";
+import { loadSourceLockPath } from "../core/source-locks.mjs";
 
 const repository = new URL("../../../", import.meta.url);
 const workflow = await readFile(
@@ -242,10 +243,7 @@ test("the five suites run in independent jobs using one candidate package", asyn
   assert.equal(protocol.preview, "full");
   assert.equal(protocol.request.preview, "full");
   const lock = JSON.parse(
-    await readFile(
-      new URL("benchmarks/zg-retrieval/data/source.lock.json", repository),
-      "utf8",
-    ),
+    await readFile(await loadSourceLockPath("sweqa"), "utf8"),
   );
   assert.equal(lock.repositories.length, 11);
   assert.equal(

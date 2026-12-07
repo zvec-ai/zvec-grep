@@ -2,13 +2,16 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
+import { loadSourceLockPath } from "../core/source-locks.mjs";
 
 const root = new URL("../", import.meta.url);
 const readJson = async (path) =>
   JSON.parse(await readFile(new URL(path, root), "utf8"));
 const sha256 = (value) => createHash("sha256").update(value).digest("hex");
 const pairs = await readJson("gold/qa-pairs-v1.json");
-const lock = await readJson("data/source.lock.json");
+const lock = JSON.parse(
+  await readFile(await loadSourceLockPath("sweqa"), "utf8"),
+);
 const queryRows = (await readFile(new URL("data/queries.jsonl", root), "utf8"))
   .trim()
   .split("\n")

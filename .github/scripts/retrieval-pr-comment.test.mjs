@@ -1,7 +1,16 @@
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import {
+  cp,
+  mkdtemp,
+  mkdir,
+  readFile,
+  realpath,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { spawnSync } from "node:child_process";
 import test from "node:test";
 import {
@@ -10,6 +19,10 @@ import {
   validateComparison as validatePublishedComparison,
 } from "./retrieval-pr-comment.mjs";
 import { QA_SCORING } from "../../benchmarks/zg-retrieval/core/suite.mjs";
+import {
+  SOURCE_LOCK_MAP,
+  sourceLockPath,
+} from "../../benchmarks/zg-retrieval/core/source-locks.mjs";
 import { summarizeIndexCounts } from "../../benchmarks/zg-retrieval/core/index-counts.mjs";
 import { summarizeIndexSettings } from "../../benchmarks/zg-retrieval/core/index-settings.mjs";
 import { pilotCorpusIds } from "../../benchmarks/zg-retrieval/expansion/datasets.mjs";
@@ -50,15 +63,15 @@ const models = {
 const readTrustedJson = async (path) =>
   JSON.parse(await readFile(new URL(path, import.meta.url), "utf8"));
 const workflowPath = ".github/workflows/retrieval-only.yml";
-const sourceLockPaths = {
-  sweqa: "benchmarks/zg-retrieval/data/source.lock.json",
-  ...Object.fromEntries(
-    Object.entries(PILOT_SUITES).map(([name, { lockFile }]) => [
-      name,
-      `benchmarks/zg-retrieval/expansion/data/${lockFile}`,
-    ]),
-  ),
-};
+const retrievalRoot = "benchmarks/zg-retrieval/";
+const mapPath = retrievalRoot + SOURCE_LOCK_MAP;
+const sourceLockMap = await readTrustedJson(`../../${mapPath}`);
+const sourceLockPaths = Object.fromEntries(
+  Object.keys(models).map((name) => [
+    name,
+    retrievalRoot + sourceLockPath(sourceLockMap, name),
+  ]),
+);
 const sourceLocks = Object.fromEntries(
   await Promise.all(
     Object.entries(sourceLockPaths).map(async ([name, path]) => [
@@ -207,6 +220,7 @@ async function fixture(t) {
   let prReads = 0;
   const x = { context, directory, run, pr, calls, comments, artifacts, info };
   x.workflow = workflow;
+  x.harnessFiles = new Map();
   x.sourceLocks = { ...sourceLocks };
   x.github = {
     rest: {
@@ -231,11 +245,18 @@ async function fixture(t) {
           const name = Object.keys(sourceLockPaths).find(
             (suite) => sourceLockPaths[suite] === path,
           );
-          assert.ok(path === workflowPath || name);
-          const content =
-            path === workflowPath
-              ? x.workflow
-              : JSON.stringify(x.sourceLocks[name]);
+          let content;
+          if (path === workflowPath) content = x.workflow;
+          else if (path === mapPath) {
+            if (x.lockMap === undefined)
+              throw Object.assign(new Error("Not Found"), { status: 404 });
+            content = JSON.stringify(x.lockMap);
+          } else if (x.harnessFiles.has(path)) {
+            content = x.harnessFiles.get(path);
+          } else {
+            assert.ok(name, `Unexpected harness file: ${path}`);
+            content = JSON.stringify(x.sourceLocks[name]);
+          }
           return {
             data: {
               type: "file",
@@ -469,11 +490,72 @@ test("a valid legacy run publishes a complete four-suite comparison", async (t) 
     paths.sort(),
     [
       workflowPath,
+      mapPath,
       sourceLockPaths.sweqa,
       sourceLockPaths.beir,
       sourceLockPaths.duretrieval,
       sourceLockPaths.quarry,
     ].sort(),
+  );
+});
+
+test("the runner and publisher follow a renamed BEIR lock while its old file remains", async (t) => {
+  const x = await fixture(t);
+  const harness = join(x.directory, "harness");
+  await cp(new URL(`../../${retrievalRoot}`, import.meta.url), harness, {
+    recursive: true,
+  });
+  const oldPath = sourceLockMap.locks.beir;
+  const newPath = "expansion/data/beir-renamed.json";
+  x.lockMap = {
+    ...sourceLockMap,
+    locks: { ...sourceLockMap.locks, beir: newPath },
+  };
+  const current = await readFile(join(harness, oldPath), "utf8");
+  const old = JSON.parse(current);
+  old.datasets[0].tasks.pop();
+  await writeFile(join(harness, newPath), current);
+  await writeFile(join(harness, oldPath), JSON.stringify(old));
+  await writeFile(join(harness, SOURCE_LOCK_MAP), JSON.stringify(x.lockMap));
+  const { loadPilot } = await import(
+    pathToFileURL(join(harness, "expansion/datasets.mjs"))
+  );
+  const pilot = await loadPilot("beir");
+  assert.equal(pilot.lockPath, await realpath(join(harness, newPath)));
+  assert.equal(pilot.lock.tasks.length, 20);
+
+  x.sourceLocks.beir = old;
+  x.harnessFiles.set(retrievalRoot + newPath, current);
+  const comparison = structuredClone(report);
+  addPilotQa(comparison, "beir", 20);
+  addIndexEvidence(comparison, corpusIds);
+  await x.write("comparison/summary.json", comparison);
+  await publish(x);
+  assert.match(x.comments[0].body, /✅ Complete/);
+  const paths = x.calls
+    .filter(([type]) => type === "harness-file")
+    .map(([, path]) => path);
+  assert.ok(paths.includes(retrievalRoot + newPath));
+  assert.ok(!paths.includes(retrievalRoot + oldPath));
+});
+
+test("a pinned mapping cannot select a file outside its suite data directory", async (t) => {
+  const x = await fixture(t);
+  x.lockMap = {
+    ...sourceLockMap,
+    locks: { ...sourceLockMap.locks, beir: "expansion/data/../outside.json" },
+  };
+  await publish(x);
+  assert.match(x.comments[0].body, /Failed \/ incomplete/);
+  assert.ok(
+    x.info.some((message) => message.includes("Invalid beir source lock path")),
+  );
+  assert.deepEqual(
+    x.calls.filter(([type]) => type === "harness-file"),
+    [
+      ["harness-file", workflowPath],
+      ["harness-file", mapPath],
+    ],
   );
 });
 
@@ -498,6 +580,7 @@ function addIndexEvidence(payload, idsBySuite) {
 
 test("AACR publication uses the pinned harness counts and corpora across revisions", async (t) => {
   const x = await fixture(t);
+  x.lockMap = sourceLockMap;
   const expanded = structuredClone(aacrLock);
   expanded.suite = "aacr";
   const repository = "example/review";
@@ -551,6 +634,7 @@ test("AACR publication uses the pinned harness counts and corpora across revisio
 
 test("SWE-QA20 and the other pilots use the counts and corpora of the pinned harness", async (t) => {
   const x = await fixture(t);
+  x.lockMap = sourceLockMap;
   const locks = structuredClone(sourceLocks);
   const repository = "example/another-review";
   const commit = "d".repeat(40);
@@ -753,16 +837,8 @@ test("schema 1 rejects schema 2 fields even when only one is present", async (t)
 
 test("schema 2 publishes separate Q09 scores and requires both sides in every mode", async (t) => {
   const x = await fixture(t);
-  const updated = structuredClone(report);
-  updated.schema_version = 2;
-  updated.aacr_scope = { run_queries: 7, semantic_queries: 6 };
+  const updated = schema2Report();
   const controls = updated.rows.filter((row) => row.suite === "aacr");
-  for (const row of controls)
-    row.lookup_control = {
-      task_id: "Q09",
-      baseline: { file_recall_at_10: 1, entity_recall_at_10: 1 },
-      candidate: { file_recall_at_10: 0, entity_recall_at_10: null },
-    };
   await x.write("comparison/summary.json", updated);
   await publish(x);
   const { body } = x.messages()[0][1];
@@ -793,6 +869,55 @@ test("schema 2 publishes separate Q09 scores and requires both sides in every mo
     () => validateComparison(updated, request),
     /Invalid Q09 Entity/,
   );
+});
+
+function schema2Report() {
+  const updated = structuredClone(report);
+  updated.schema_version = 2;
+  updated.aacr_scope = { run_queries: 7, semantic_queries: 6 };
+  const controls = updated.rows.filter((row) => row.suite === "aacr");
+  for (const row of controls)
+    row.lookup_control = {
+      task_id: "Q09",
+      baseline: { file_recall_at_10: 1, entity_recall_at_10: 1 },
+      candidate: { file_recall_at_10: 0, entity_recall_at_10: null },
+    };
+  addIndexEvidence(updated, corpusIds);
+  return updated;
+}
+
+test("schema 2 needs corpus evidence from counts or settings for each suite and side", async (t) => {
+  for (const field of ["index_counts", "index_settings"]) {
+    const single = schema2Report();
+    delete single[field];
+    assert.equal(validateComparison(single, request).status, "success");
+  }
+  const missing = schema2Report();
+  delete missing.index_counts;
+  delete missing.index_settings;
+  assert.throws(
+    () => validateComparison(missing, request),
+    /missing indexed corpus evidence/,
+  );
+  const partial = schema2Report();
+  partial.index_counts.aacr.candidate = null;
+  assert.equal(validateComparison(partial, request).status, "success");
+  partial.index_settings.aacr.candidate = null;
+  assert.throws(
+    () => validateComparison(partial, request),
+    /aacr\/candidate: missing indexed corpus evidence/,
+  );
+  const x = await fixture(t);
+  await x.write("comparison/summary.json", partial);
+  await publish(x);
+  assert.match(x.comments[0].body, /Failed \/ incomplete/);
+});
+
+test("a mapped harness still requires corpus evidence with a schema 1 report", async (t) => {
+  const x = await fixture(t);
+  x.lockMap = sourceLockMap;
+  await publish(x);
+  assert.match(x.comments[0].body, /Failed \/ incomplete/);
 });
 
 test("the publisher labels validated full preview without relabeling historical results", async (t) => {

@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "locks": {
+    "sweqa": "data/source.lock.json",
+    "beir": "expansion/data/beir20.json",
+    "duretrieval": "expansion/data/duretrieval10.json",
+    "quarry": "expansion/data/quarry20.json",
+    "aacr": "expansion/data/aacr.json"
+  }
+}

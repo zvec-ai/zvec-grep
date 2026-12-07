@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import { fileHash, inside, readJson, run } from "../core/io.mjs";
 import { embeddingModel } from "../core/embedding.mjs";
 import { prepareCorpus } from "../core/corpus.mjs";
+import { loadSourceLockPath } from "../core/source-locks.mjs";
 import { PILOT_SUITES } from "./config.mjs";
 import { loadPilotGold } from "./gold.mjs";
 import { validateAacrLock, aacrCorpusId } from "./aacr.mjs";
@@ -18,7 +19,8 @@ export async function loadPilot(
 ) {
   assert.ok(Object.hasOwn(PILOT_SUITES, name), `unknown pilot: ${name}`);
   const config = PILOT_SUITES[name];
-  const lockBytes = await readFile(join(data, config.lockFile));
+  const lockPath = await loadSourceLockPath(name);
+  const lockBytes = await readFile(lockPath);
   const lock = JSON.parse(lockBytes);
   assert.equal(lock.schema_version, 1);
   assert.equal(lock.suite, config.suite);
@@ -63,6 +65,7 @@ export async function loadPilot(
     name,
     config,
     lock,
+    lockPath,
     gold: await loadPilotGold(name, lock, lockBytes),
     model: embeddingModel(lock.model, embedding),
     modes: MODES,
@@ -121,7 +124,7 @@ export function pilotCorpusIds(pilot) {
   return pilot.lock.tasks.map((_, index) => `task-${index + 1}`);
 }
 
-export async function prepareBeirDataset(dataset, directory) {
+export async function prepareBeirDataset(pilot, dataset, directory) {
   const source = join(directory, "source", "beir");
   for (const part of ["corpus", "queries"]) {
     const filename = `${part}-00000-of-00001.parquet`;
@@ -143,7 +146,7 @@ export async function prepareBeirDataset(dataset, directory) {
     [
       join(dirname(fileURLToPath(import.meta.url)), "prepare-beir.py"),
       "--lock",
-      join(data, PILOT_SUITES.beir.lockFile),
+      pilot.lockPath,
       "--dataset",
       dataset.id,
       "--source",
@@ -176,7 +179,7 @@ export async function prepareDuRetrieval(pilot, directory) {
     [
       join(dirname(fileURLToPath(import.meta.url)), "prepare-duretrieval.py"),
       "--lock",
-      join(data, pilot.config.lockFile),
+      pilot.lockPath,
       "--source",
       source,
       "--root",

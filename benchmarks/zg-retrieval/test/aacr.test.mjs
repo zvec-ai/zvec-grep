@@ -36,8 +36,9 @@ import {
 import { scoreFileRetrieval } from "../metrics/files.mjs";
 import { scoreNdcg } from "../metrics/ndcg.mjs";
 import { objectHash, run, sha256 } from "../core/io.mjs";
+import { loadSourceLockPath } from "../core/source-locks.mjs";
 
-const data = new URL("../expansion/data/aacr.json", import.meta.url);
+const data = await loadSourceLockPath("aacr");
 const gold = new URL("../expansion/gold/aacr.json", import.meta.url);
 
 test("AACR model identity follows model file contents across mirrors", async (t) => {
