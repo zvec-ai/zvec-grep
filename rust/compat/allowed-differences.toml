@@ -38,12 +38,6 @@ reason = "Rust adds the pi install/uninstall target for native user-level MCP, s
 removal_condition = "The TypeScript installer gains equivalent support or its compatibility surface is retired."
 
 [[difference]]
-id = "rust-antigravity-agent-integration"
-owner = "CLI/installer"
-reason = "The native installer configures user-level Antigravity MCP and guidance for stdio and HTTP. The legacy TypeScript installer has no Antigravity target."
-removal_condition = "The TypeScript installer gains equivalent support or its compatibility surface is retired."
-
-[[difference]]
 id = "watcher-same-path-last-event-wins"
 owner = "watcher/scanner"
 reason = "修复 TypeScript ChangeSet 在 delete 后同路径 recreate 被旧删除事件吞掉的问题；同一路径按事件到达顺序以后到事件为准。"
