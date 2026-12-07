@@ -110,11 +110,11 @@ capture or scoring rules.
 | BEIR | Original positive document qrels | Original SciFact evidence sentences where available, LLM-annotated evidence spans for NFCorpus and FiQA, and the paired ArguAna argument body |
 | DuRetrieval | Original positive passage qrels | LLM-annotated answer spans within the published passages |
 | Quarry | Unique paths of original positive units | Original function ranges on the pinned preimage, with indentation and separators outside the function excluded |
-| AACR | Reviewed source files | Reviewed source spans and complete evidence sets |
+| AACR | Reviewed semantic File targets. Q09 control separate. | Reviewed semantic Entity targets. Q09 is one separate two-span control target. |
 
 AACR is scored with the same File and Entity rules as the other suites. Its
-semantic queries feed the aggregate means. Q09 is reported separately as an
-exact-lookup control.
+semantic queries feed the aggregate means. The Q09 exact-lookup control is
+excluded from the means and reported separately.
 
 ZG's [Gold manifests](gold/) are assembled, annotated, and checked with LLM
 assistance against the pinned data above. Entity scores are diagnostic, not

@@ -61,10 +61,12 @@ files and source targets. Q213 covers the complete `mp_load_builtin_scripts`
 definition in `player/scripting.c`. The declaration and call site provide
 context outside the Gold.
 
-The Q42 saved-run diagnostic uses the API key and secret groups in
-`gold/aacr-review.json`. A group hits when any member appears in the final
-Top 10. File and Entity hits are counted separately over five calls per mode.
-This diagnostic is reported separately from the suite aggregates.
+The Q42 saved-run diagnostic measures Top 10 coverage of service-specific
+constructors that pass API key or secret environment variable names. The two
+groups are listed in `gold/aacr-review.json`. A group hits when any member
+appears in the final Top 10. File and Entity hits are counted separately over
+five calls per mode. The shared method, AliTranslate's constructor with generic
+names, and Bing Search's token constructor remain in the ten-target Gold.
 
 The contributor retains the review archives identified by filename and SHA-256
 in that summary. They contain the original findings and adjudications.

@@ -152,6 +152,7 @@
         "Q42/youdaotranslate-constructor"
       ],
       "evidence_group_diagnostic": {
+        "scope": "Service-specific constructors that pass an API key or secret environment variable name. The shared method, the AliTranslate constructor with generic names, and the Bing Search token constructor remain in the ten-target Gold.",
         "top_k": 10,
         "groups": {
           "api_key": [
