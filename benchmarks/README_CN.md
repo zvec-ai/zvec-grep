@@ -10,7 +10,7 @@ Retrieval-only 衡量不同产品版本的检索质量；e2e 衡量 Agent 接入
 
 | Benchmark           | 范围                                                                                                             | 本地运行说明                                                                                                        |
 | ------------------- | ---------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
-| Retrieval-only      | SWE-QA20、BEIR、DuRetrieval、Quarry、AACR traces（语义诊断和一题精确查找对照）；hybrid、fts、vector 三种模式 | [SWE-QA20 runner](zg-retrieval/README.md#run-swe-qa20-locally)、[扩展套件 runner](zg-retrieval/expansion/README.md) |
+| Retrieval-only      | SWE-QA20、BEIR、DuRetrieval、Quarry、AACR traces（10 题，9 题语义诊断和 1 题精确查找对照）；hybrid、fts、vector 三种模式 | [SWE-QA20 runner](zg-retrieval/README.md#run-swe-qa20-locally)、[扩展套件 runner](zg-retrieval/expansion/README.md) |
 | SWE-QA e2e          | 20 道软件工程问答；baseline 与 zvec-grep 两组 Agent                                                              | [配置与小规模运行](swe-qa-bench/README_CN.md#本地配置)                                                              |
 | BrowseComp-Plus e2e | 固定文档库上的 100 道问答                                                                                        | [配置与运行](browse-comp-plus/README_CN.md)                                                                         |
 

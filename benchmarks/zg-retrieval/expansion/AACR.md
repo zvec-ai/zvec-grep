@@ -1,7 +1,7 @@
 # AACR code-review searches
 
-`aacr` is a retrieval-only diagnostic suite of selected code-review searches
-from public PR snapshots. The runner sends the pinned queries directly to the
+`aacr` is a retrieval-only diagnostic suite of 10 code-review queries from seven
+public PR snapshots. The runner sends these queries directly to the
 search tool and scores File and Entity retrieval against reviewed source evidence.
 
 | ID | PR | Query |
@@ -27,7 +27,7 @@ same PR in the same development/test partition.
 
 ## Gold and scope
 
-Semantic queries feed the quality means. Q09 is reported separately as an
+Nine semantic queries feed the quality means. Q09 is reported separately as an
 exact-lookup control with one File and one Entity target. Operational counts
 include every query.
 The PR comparison lists Q09 File Recall@10 and Entity Recall@10 for baseline

@@ -38,8 +38,8 @@ runner and combined report free of repeated suite-specific constants.
   queries, qrels and target IDs. This is a ten-query pilot on the C-MTEB corpus
   subset, not a score on DuReader's original full 8.09-million-passage corpus.
 
-- **AACR search traces** use pinned PR snapshots for semantic diagnostics and
-  a separately reported exact-lookup control. See
+- **AACR search traces** use 10 queries from seven pinned PR snapshots, with
+  nine semantic diagnostics and one separately reported exact-lookup control. See
   [inputs, source-review scope and reproduction](AACR.md).
 
 Each suite uses its own specified embedding model. The MCP requests use the
@@ -58,7 +58,7 @@ overall nDCG, while these pilots use a query average. Absolute scores across
 suites do not share a corpus or relevance definition.
 
 Indexed Entity and Fragment totals sum the independently built corpus indexes:
-six for BEIR, one for DuRetrieval, twenty for Quarry and one per AACR PR snapshot. Shared content across
+six for BEIR, one for DuRetrieval, twenty for Quarry and seven for AACR. Shared content across
 separate indexes is counted in each index; modes and repeated calls do not
 multiply counts. The JSON retains each index's counts. Missing counts remain
 N/A, including Fragment counts from older candidates that did not expose them.
@@ -113,7 +113,7 @@ capture or scoring rules.
 | AACR | Reviewed semantic File targets. Q09 control separate. | Reviewed semantic Entity targets. Q09 is one separate two-span control target. |
 
 AACR is scored with the same File and Entity rules as the other suites. Its
-semantic queries feed the aggregate means. The Q09 exact-lookup control is
+nine semantic queries feed the aggregate means. The Q09 exact-lookup control is
 excluded from the means and reported separately.
 
 ZG's [Gold manifests](gold/) are assembled, annotated, and checked with LLM
