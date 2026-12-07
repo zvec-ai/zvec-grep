@@ -4,7 +4,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import test from "node:test";
-import { publish, validateComparison } from "./retrieval-pr-comment.mjs";
+import {
+  publish,
+  validateAacrComparisonLock,
+  validateComparison as validatePublishedComparison,
+} from "./retrieval-pr-comment.mjs";
 import { QA_SCORING } from "../../benchmarks/zg-retrieval/core/suite.mjs";
 import { summarizeIndexCounts } from "../../benchmarks/zg-retrieval/core/index-counts.mjs";
 import { summarizeIndexSettings } from "../../benchmarks/zg-retrieval/core/index-settings.mjs";
@@ -45,6 +49,12 @@ const models = {
 };
 const readTrustedJson = async (path) =>
   JSON.parse(await readFile(new URL(path, import.meta.url), "utf8"));
+const workflowPath = ".github/workflows/retrieval-only.yml";
+const aacrLockPath = "benchmarks/zg-retrieval/expansion/data/aacr.json";
+const aacrLock = await readTrustedJson(`../../${aacrLockPath}`);
+const aacr = validateAacrComparisonLock(aacrLock);
+const validateComparison = (value, context) =>
+  validatePublishedComparison(value, context, { aacr });
 const corpusIds = {
   sweqa: (
     await readTrustedJson("../../benchmarks/zg-retrieval/data/source.lock.json")
@@ -178,6 +188,7 @@ async function fixture(t) {
   let prReads = 0;
   const x = { context, directory, run, pr, calls, comments, artifacts, info };
   x.workflow = workflow;
+  x.aacrLock = aacrLock;
   x.github = {
     rest: {
       actions: {
@@ -192,18 +203,21 @@ async function fixture(t) {
         },
       },
       repos: {
-        async getContent(input) {
-          assert.deepEqual(input, {
+        async getContent({ path, ...source }) {
+          calls.push(["harness-file", path]);
+          assert.deepEqual(source, {
             ...context.repo,
             ref: run.referenced_workflows[0].sha,
-            path: ".github/workflows/retrieval-only.yml",
           });
+          assert.ok([workflowPath, aacrLockPath].includes(path));
+          const content =
+            path === workflowPath ? x.workflow : JSON.stringify(x.aacrLock);
           return {
             data: {
               type: "file",
               encoding: "base64",
-              size: Buffer.byteLength(x.workflow),
-              content: Buffer.from(x.workflow).toString("base64"),
+              size: Buffer.byteLength(content),
+              content: Buffer.from(content).toString("base64"),
             },
           };
         },
@@ -424,6 +438,94 @@ test("a valid legacy run publishes a complete four-suite comparison", async (t) 
   assert.match(body, /✅ Complete/);
   assert.equal((body.match(/^### /gm) ?? []).length, 4);
   assert.doesNotMatch(body, /### AACR|Failed \/ incomplete/);
+  assert.deepEqual(
+    x.calls.filter(([type]) => type === "harness-file"),
+    [["harness-file", workflowPath]],
+  );
+});
+
+test("AACR publication uses the pinned harness counts and corpora across revisions", async (t) => {
+  const x = await fixture(t);
+  const expanded = structuredClone(aacrLock);
+  expanded.suite = "aacr";
+  const repository = "example/review";
+  const commit = "d".repeat(40);
+  expanded.repositories.push({ repository, commit });
+  expanded.tasks.push({ id: "Q42", repository, revision: commit });
+  x.aacrLock = expanded;
+
+  const updated = structuredClone(report);
+  updated.schema_version = 2;
+  updated.aacr_scope = { run_queries: 8, semantic_queries: 7 };
+  addPilotQa(updated, "aacr", 7);
+  updated.pilot_qa_gold.aacr.id = "aacr-entity-v2";
+  for (const row of updated.rows.filter(({ suite }) => suite === "aacr")) {
+    const scores = { file_recall_at_10: 1, entity_recall_at_10: 1 };
+    row.lookup_control = {
+      task_id: "Q09",
+      baseline: scores,
+      candidate: scores,
+    };
+  }
+
+  const idsBySuite = {
+    ...corpusIds,
+    aacr: [...corpusIds.aacr, `${repository}@${commit}`],
+  };
+  updated.index_counts = Object.fromEntries(
+    Object.entries(idsBySuite).map(([suite, ids]) => {
+      const counts = summarizeIndexCounts(
+        ids.map((id) => ({ id, entities: 1, fragments: 1 })),
+      );
+      return [suite, { baseline: counts, candidate: counts }];
+    }),
+  );
+  updated.index_settings = Object.fromEntries(
+    Object.entries(idsBySuite).map(([suite, ids]) => {
+      const settings = summarizeIndexSettings(
+        ids.map((id) => ({ id, model: models[suite], input_budget: null })),
+      );
+      return [suite, { baseline: settings, candidate: settings }];
+    }),
+  );
+  await x.write("comparison/summary.json", updated);
+  await publish(x);
+  assert.match(x.comments[0].body, /✅ Complete/);
+  assert.match(
+    x.comments[0].body,
+    /8 queries run per mode\. The semantic means cover 7 queries/,
+  );
+
+  for (const field of ["index_counts", "index_settings"]) {
+    const invalid = structuredClone(updated);
+    const corpus = invalid[field].aacr.candidate.corpora.find(
+      ({ id }) => id === `${repository}@${commit}`,
+    );
+    corpus.id = `${repository}@${"e".repeat(40)}`;
+    await x.write("comparison/summary.json", invalid);
+    await publish(x);
+    assert.match(x.comments[0].body, /Failed \/ incomplete/);
+  }
+
+  x.aacrLock = aacrLock;
+  await x.write("comparison/summary.json", updated);
+  await publish(x);
+  assert.match(x.comments[0].body, /Failed \/ incomplete/);
+});
+
+test("a missing pinned AACR lock leaves the comparison incomplete", async (t) => {
+  const x = await fixture(t);
+  const { getContent } = x.github.rest.repos;
+  x.github.rest.repos.getContent = async (input) => {
+    if (input.path === aacrLockPath)
+      throw Object.assign(new Error("Not Found"), { status: 404 });
+    return getContent(input);
+  };
+  await publish(x);
+  assert.match(x.comments[0].body, /Failed \/ incomplete/);
+  assert.ok(
+    x.info.some((message) => message.includes("Missing AACR source lock")),
+  );
 });
 
 test("renaming the AACR job accepts all fifteen rows and still rejects a truncated comparison", async (t) => {
