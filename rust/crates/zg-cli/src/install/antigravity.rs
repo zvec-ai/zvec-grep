@@ -1,32 +1,22 @@
-use std::path::PathBuf;
+use std::{collections::HashSet, fs, io, path::PathBuf};
 
 use serde_json::{Value, json};
 
 use super::{
     AgentInstallResult, AgentOptions, GUIDANCE_END, GUIDANCE_START, InstallError,
-    McpInstallTransport, guidance_block, home_dir, is_managed_command, is_stdio_args,
-    object_field_mut, read_if_exists, read_json_object, remove_marked_file,
-    remove_strict_json_server, resolve_server_url, stdio_args, write_json_object,
-    write_marked_file,
+    McpInstallTransport, atomic_write, guidance_block, home_dir, object_field_mut, read_if_exists,
+    read_json_object, remove_strict_json_server, resolve_atomic_target, resolve_server_url,
+    stdio_args, write_json_object,
 };
+
+const MANAGED_KEY: &str = "x-zvec-grep-managed";
 
 pub(super) fn config_path() -> PathBuf {
     home_dir().join(".gemini/config/mcp_config.json")
 }
 
-fn guidance_path() -> PathBuf {
-    config_path().with_file_name("AGENTS.md")
-}
-
 fn is_managed(server: &Value) -> bool {
-    if let Some(command) = server.get("command") {
-        return command.as_str().is_some_and(is_managed_command)
-            && server.get("args").is_some_and(is_stdio_args);
-    }
-    server
-        .get("serverUrl")
-        .and_then(Value::as_str)
-        .is_some_and(|url| resolve_server_url().is_ok_and(|configured| url == configured))
+    server.get(MANAGED_KEY).and_then(Value::as_bool) == Some(true)
 }
 
 pub(super) fn install(options: &AgentOptions) -> Result<AgentInstallResult, InstallError> {
@@ -54,30 +44,28 @@ pub(super) fn install(options: &AgentOptions) -> Result<AgentInstallResult, Inst
             server.insert("args".to_owned(), json!(stdio_args(options.toolset)));
         }
         McpInstallTransport::Http => {
-            for key in ["command", "args", "cwd", "env"] {
+            let url = resolve_server_url()?;
+            let prior_url = server.get("serverUrl").or_else(|| server.get("url"));
+            if prior_url.and_then(Value::as_str) != Some(url.as_str()) {
+                for key in ["headers", "oauth", "authProviderType"] {
+                    server.shift_remove(key);
+                }
+            }
+            for key in ["command", "args", "cwd", "env", "url"] {
                 server.shift_remove(key);
             }
-            server.insert("serverUrl".to_owned(), json!(resolve_server_url()?));
+            server.insert("serverUrl".to_owned(), json!(url));
         }
     }
     server.insert("timeoutSeconds".to_owned(), json!(options.timeout_seconds));
-    let guidance = guidance_path();
-    read_if_exists(&guidance)?;
+    server.insert(MANAGED_KEY.to_owned(), json!(true));
     servers.insert("zvec_grep".to_owned(), Value::Object(server));
-    write_json_object(&path, &root)?;
-    write_marked_file(
-        &guidance,
-        GUIDANCE_START,
-        GUIDANCE_END,
-        &guidance_block(
-            "",
-            false,
-            "\nUse the tool names below with `call_mcp_tool` on the `zvec_grep` server when tools are lazy-loaded.\n",
-        ),
-        true,
-        None,
-        None,
-    )?;
+    let block = guidance_block(
+        "",
+        false,
+        "\nUse the tool names below with `call_mcp_tool` on the `zvec_grep` server when tools are lazy-loaded.\n",
+    );
+    update_files(Some(&block), || write_json_object(&path, &root))?;
     Ok(AgentInstallResult {
         config_path: Some(path),
         config_note: None,
@@ -85,6 +73,68 @@ pub(super) fn install(options: &AgentOptions) -> Result<AgentInstallResult, Inst
 }
 
 pub(super) fn uninstall() -> Result<(), InstallError> {
-    remove_strict_json_server(&config_path(), is_managed)?;
-    remove_marked_file(&guidance_path(), GUIDANCE_START, GUIDANCE_END)
+    update_files(None, || {
+        remove_strict_json_server(&config_path(), is_managed)
+    })
+}
+
+fn update_files(
+    block: Option<&str>,
+    write_config: impl FnOnce() -> Result<(), InstallError>,
+) -> Result<(), InstallError> {
+    let path = resolve_atomic_target(&home_dir().join(".gemini/AGENTS.md"), &mut HashSet::new())?;
+    let original = match fs::read_to_string(&path) {
+        Ok(source) => Some(source),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+        Err(err) => return Err(err.into()),
+    };
+    let source = original.as_deref().unwrap_or_default();
+    let next = updated_guidance(source, block).ok_or_else(|| {
+        InstallError::Message(format!(
+            "Unpaired zvec-grep guidance markers in {}",
+            path.display()
+        ))
+    })?;
+    if next == source {
+        return write_config();
+    }
+    atomic_write(&path, &next)?;
+    if let Err(err) = write_config() {
+        // Restore only our own write if another process edited the rules in the meantime.
+        if read_if_exists(&path)? == next {
+            match original {
+                Some(original) => atomic_write(&path, &original)?,
+                None => fs::remove_file(&path)?,
+            }
+        }
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn updated_guidance(source: &str, block: Option<&str>) -> Option<String> {
+    let (bom, text) = source
+        .strip_prefix('\u{feff}')
+        .map_or(("", source), |s| ("\u{feff}", s));
+    let mut result = String::from(bom);
+    let mut replacement = block.map(|block| format!("{block}\n"));
+    let mut inside = false;
+    for line in text.split_inclusive('\n') {
+        match line.trim() {
+            GUIDANCE_START if !inside => {
+                if let Some(block) = replacement.take() {
+                    result.push_str(&block);
+                }
+                inside = true;
+            }
+            GUIDANCE_END if inside => inside = false,
+            GUIDANCE_START | GUIDANCE_END => return None,
+            _ if !inside => result.push_str(line),
+            _ => {}
+        }
+    }
+    if let Some(block) = replacement {
+        result.insert_str(bom.len(), &block);
+    }
+    (!inside).then_some(result)
 }

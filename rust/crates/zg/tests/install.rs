@@ -31,7 +31,7 @@ fn antigravity_install_switches_transport_and_preserves_user_settings() {
     let temporary = TempDir::new().expect("tempdir");
     let home = temporary.path();
     let config = home.join(".gemini/config/mcp_config.json");
-    let guidance = config.with_file_name("AGENTS.md");
+    let guidance = home.join(".gemini/AGENTS.md");
     fs::create_dir_all(config.parent().expect("config parent")).expect("config dir");
     let original = json!({"mcpServers":{"other":{"command":"other"}}});
     fs::write(&config, original.to_string()).expect("config");
@@ -50,7 +50,7 @@ fn antigravity_install_switches_transport_and_preserves_user_settings() {
         run_ok(command("--install", target).args(["--mcp-toolset", "full"]));
         assert_eq!(
             json(&config)["mcpServers"]["zvec_grep"],
-            json!({"command":"zg", "args":["--server","--stdio","--mcp-toolset","full"], "timeoutSeconds":600})
+            json!({"command":"zg", "args":["--server","--stdio","--mcp-toolset","full"], "timeoutSeconds":600, "x-zvec-grep-managed":true})
         );
     }
     let rules = fs::read_to_string(&guidance).expect("installed guidance");
@@ -67,17 +67,31 @@ fn antigravity_install_switches_transport_and_preserves_user_settings() {
     ]));
     assert_eq!(
         json(&config)["mcpServers"]["zvec_grep"],
-        json!({"serverUrl":"http://127.0.0.1:9912/mcp","timeoutSeconds":61,"disabled":true})
+        json!({"serverUrl":"http://127.0.0.1:9912/mcp","timeoutSeconds":61,"disabled":true,"x-zvec-grep-managed":true})
     );
+    let mut customized = json(&config);
+    customized["mcpServers"]["zvec_grep"]["headers"] = json!({"Authorization":"test credential"});
+    fs::write(&config, customized.to_string()).expect("custom header");
+    let mut http = command("--install", "agy");
+    http.args(["--mcp-transport", "http", "--mcp-tool-timeout", "61"]);
+    run_ok(&mut http);
+    assert_eq!(json(&config), customized);
+    run_ok(http.env("ZVEC_GREP_SERVER_URL", "http://127.0.0.1:9913/mcp"));
+    let switched = json(&config);
+    assert_eq!(
+        switched["mcpServers"]["zvec_grep"]["serverUrl"],
+        "http://127.0.0.1:9913/mcp"
+    );
+    assert!(switched["mcpServers"]["zvec_grep"].get("headers").is_none());
     for _ in 0..2 {
-        run_ok(&mut command("--uninstall", "antigravity"));
+        run_ok(command("--uninstall", "antigravity").env_remove("ZVEC_GREP_SERVER_URL"));
         assert_eq!(json(&config), original);
         assert_eq!(
             fs::read_to_string(&guidance).expect("rules").trim(),
             "# My rules"
         );
     }
-    let foreign = json!({"mcpServers":{"zvec_grep":{"serverUrl":"https://other.example/mcp"}}});
+    let foreign = json!({"mcpServers":{"zvec_grep":{"serverUrl":"http://127.0.0.1:9912/mcp","disabled":true,"headers":{"X-Test":"user"}}}});
     fs::write(&config, foreign.to_string()).expect("foreign server");
     let result = command("--install", "antigravity")
         .output()
@@ -88,6 +102,41 @@ fn antigravity_install_switches_transport_and_preserves_user_settings() {
     assert_eq!(json(&config), foreign);
     run_ok(command("--install", "antigravity").arg("--force"));
     assert_eq!(json(&config)["mcpServers"]["zvec_grep"]["command"], "zg");
+}
+
+#[test]
+fn antigravity_uninstall_preserves_unmarked_rules_and_rolls_back_on_config_failure() {
+    let temporary = TempDir::new().expect("tempdir");
+    let home = temporary.path();
+    let config = home.join(".gemini/config/mcp_config.json");
+    let rules = home.join(".gemini/AGENTS.md");
+    fs::create_dir_all(config.parent().expect("parent")).expect("config dir");
+    let user_rules = b"\xef\xbb\xbfMy rules  \r\n\r\n";
+    fs::write(&rules, user_rules).expect("user rules");
+    let mut uninstall = zg();
+    uninstall
+        .args(["--uninstall", "--target", "agy", "--yes"])
+        .env("HOME", home)
+        .env("USERPROFILE", home);
+    run_ok(&mut uninstall);
+    assert_eq!(fs::read(&rules).expect("unmarked rules"), user_rules);
+    run_ok(
+        zg().args(["--install", "--target", "agy", "--yes"])
+            .env("HOME", home)
+            .env("USERPROFILE", home),
+    );
+    let before = fs::read(&rules).expect("managed rules");
+    let installed = fs::read(&config).expect("managed config");
+    fs::write(&config, "{invalid").expect("broken config");
+    assert!(!uninstall.output().expect("run zg").status.success());
+    assert_eq!(fs::read(&rules).expect("restored rules"), before);
+    assert_eq!(
+        fs::read_to_string(&config).expect("original config"),
+        "{invalid"
+    );
+    fs::write(&config, installed).expect("repair config");
+    run_ok(&mut uninstall);
+    assert_eq!(fs::read(&rules).expect("uninstalled rules"), user_rules);
 }
 
 #[test]

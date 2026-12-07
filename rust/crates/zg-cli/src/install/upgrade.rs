@@ -469,6 +469,7 @@ fn known_stdio_args(args: &[Value]) -> bool {
 
 fn launch(name: &str, server: &Value) -> Launch {
     let named = matches!(name, "zvec_grep" | "zvec-grep");
+    let http = launch::has_http_url(server);
     let Some(server) = server.as_object() else {
         return if named {
             Launch::Manual
@@ -481,13 +482,7 @@ fn launch(name: &str, server: &Value) -> Launch {
     } else {
         Launch::Ignore
     };
-    if server
-        .get("url")
-        .or_else(|| server.get("httpUrl"))
-        .or_else(|| server.get("serverUrl"))
-        .and_then(Value::as_str)
-        .is_some()
-    {
+    if http {
         return if named && !server.contains_key("command") {
             Launch::Compatible
         } else {
