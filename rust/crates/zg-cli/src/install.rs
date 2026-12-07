@@ -2669,6 +2669,7 @@ fn remove_jsonc_container(
         return Ok(());
     }
     let root = parse_jsonc_object_options(path, &source, label, allow_trailing_comma)?;
+    check_jsonc_server_keys(path, &source, container, "zvec_grep")?;
     if root.get(container).is_some_and(|value| !value.is_object()) {
         return Err(InstallError::Message(format!(
             "Invalid {container} configuration in {}.",
@@ -2681,7 +2682,6 @@ fn remove_jsonc_container(
     if !servers.get("zvec_grep").is_some_and(managed) {
         return Ok(());
     }
-    check_jsonc_server_keys(path, &source, container)?;
     let path_to_remove: &[&str] = if servers.len() == 1 && !has_jsonc_comments(&source) {
         &[container]
     } else {
@@ -2854,8 +2854,13 @@ fn ensure_newline(mut source: String) -> String {
     source
 }
 
-fn check_jsonc_server_keys(path: &Path, source: &str, container: &str) -> Result<(), InstallError> {
-    crate::jsonc::check_unique_object_keys(source, &[container, "zvec_grep"])
+fn check_jsonc_server_keys(
+    path: &Path,
+    source: &str,
+    container: &str,
+    name: &str,
+) -> Result<(), InstallError> {
+    crate::jsonc::check_unique_object_keys(source, &[container, name])
         .map_err(|error| InstallError::Message(format!("{}: {error}", path.display())))
 }
 

@@ -5,7 +5,7 @@ use thiserror::Error;
 pub(crate) enum JsoncEditError {
     #[error("invalid JSONC configuration")]
     Invalid,
-    #[error("ambiguous JSONC configuration: duplicate property {0:?}")]
+    #[error("Ambiguous configuration properties: duplicate property {0:?}")]
     DuplicateProperty(String),
     #[error(transparent)]
     Json(#[from] serde_json::Error),

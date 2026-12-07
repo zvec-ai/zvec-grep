@@ -171,6 +171,11 @@ fn antigravity_rejects_ambiguous_config_edits_without_changing_either_file() {
         ),
         (
             "--uninstall",
+            r#"{"mcpServers":{"zvec_grep":{"x-zvec-grep-managed":true},"zvec_grep":{"command":"handwritten"}}}"#,
+            "zvec_grep",
+        ),
+        (
+            "--uninstall",
             r#"{"mcpServers":{"other":{}},"mcpServers":{"zvec_grep":{"x-zvec-grep-managed":true}}}"#,
             "mcpServers",
         ),

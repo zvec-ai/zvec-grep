@@ -793,6 +793,27 @@ fn migrates_the_managed_npm_bin_path_even_after_it_has_become_a_native_binary() 
 }
 
 #[test]
+fn explicit_launcher_rejects_shadowed_arguments_before_writing() {
+    let fixture = Fixture::new();
+    let source = r#"{"mcpServers":{"zvec_grep":{"command":"zg","args":["custom"],"args":["--server","--stdio"]}}}"#;
+    let path = fixture.write(".gemini/config/mcp_config.json", source);
+    let output = fixture
+        .command()
+        .args([
+            "--install",
+            "--upgrade-installed",
+            "--launcher",
+            env!("CARGO_BIN_EXE_zg"),
+        ])
+        .output()
+        .expect("upgrade");
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("duplicate property \"args\""));
+    assert_eq!(fs::read_to_string(&path).expect("unchanged"), source);
+    assert!(backups(&path).is_empty());
+}
+
+#[test]
 fn ambiguous_duplicate_properties_are_reported_without_writing() {
     for source in [
         r#"{"mcpServers":{"zvec_grep":{"command":"zg","args":["server","--stdio"],"args":["server","--stdio"]}}}"#,

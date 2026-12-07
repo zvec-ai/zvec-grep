@@ -662,6 +662,7 @@ fn upgrade_json(
             replace_executable,
         } = launch
         {
+            super::check_jsonc_server_keys(&file.path, source, file.container, name)?;
             let path = &[file.container, name.as_str(), array];
             next = crate::jsonc::replace_array_string(&next, path, action_index, "--server")
                 .map_err(|error| InstallError::Message(error.to_string()))?;
