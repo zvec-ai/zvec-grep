@@ -63,9 +63,16 @@ Retrieval 使用同一份固定 harness、输入和本地模型配置比较两�
 从仓库根目录执行离线检查，再按需进行调用模型的实验：
 
 ```sh
+python3.12 -m venv .cache/pdf-hr-venv
+.cache/pdf-hr-venv/bin/python -m pip install -r benchmarks/zg-retrieval/pdf/hr/requirements.txt
+.cache/pdf-hr-venv/bin/python benchmarks/zg-retrieval/pdf/hr/prepare.py \
+  --sources-only --cache .cache/pdf-hr-downloads
 node --test benchmarks/zg-retrieval/test/*.test.mjs .github/scripts/*comment.test.mjs
 uv sync --project benchmarks/swe-qa-bench --frozen
 uv run --project benchmarks/swe-qa-bench python -m unittest discover -s benchmarks/swe-qa-bench/tests -v
 ```
+
+以上只准备固定版本的 PDF 标注和元数据，不下载 PDF 或模型。Windows 请将
+虚拟环境的 `bin/python` 路径替换为 `Scripts/python.exe`。
 
 改动工作流后运行 `actionlint`；评分与报告改动可先用保存的证据[离线重放](zg-retrieval/README.md#replay-saved-evidence)，工作流集成在 fork 上验证。失败处理、身份或重跑逻辑的变更应补充对应回归用例。具体某次运行的验证记录写在 PR 中，README 保留当前行为和复现步骤。

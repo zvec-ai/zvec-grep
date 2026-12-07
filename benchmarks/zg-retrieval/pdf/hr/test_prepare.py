@@ -1,9 +1,11 @@
 import copy
+import errno
 import importlib.util
 import io
 import json
 import pathlib
 import shutil
+import subprocess
 import tempfile
 import unittest
 from unittest import mock
@@ -324,6 +326,102 @@ class SourcePreparationTests(unittest.TestCase):
                 mock.patch("sys.stdout", new_callable=io.StringIO):
             prepare.main()
         hydrate.assert_called_once_with(self.cache, False, self.output)
+
+
+class PreparationBoundaryTests(unittest.TestCase):
+    """Small filesystem fixtures: no generated HR records, PDFs, or network are required."""
+
+    def test_autocrlf_checkout_preserves_byte_pinned_hr_json(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = pathlib.Path(temporary)
+            shutil.copyfile(prepare.HERE.parents[3] / ".gitattributes", root / ".gitattributes")
+            paths = [root / "benchmarks/zg-retrieval/pdf/hr" / name
+                     for name in ("source.lock.json", "small.json", "corpus-map.json", "pdfs.json")]
+            data = b'{"fixture":true}\n'
+            paths[0].parent.mkdir(parents=True)
+            for path in paths:
+                path.write_bytes(data)
+            def git(*args):
+                subprocess.run(["git", "-c", "core.autocrlf=true", "-C", str(root), *args],
+                               check=True, capture_output=True)
+            git("init", "-q")
+            git("add", ".")
+            for path in paths:
+                path.unlink()
+            git("checkout-index", "-f", "-a")
+            self.assertTrue(all(path.read_bytes() == data for path in paths))
+
+    def test_source_publish_checks_collision_winner_and_preserves_other_errors(self):
+        for code, valid in ((errno.EEXIST, True), (errno.ENOTEMPTY, True),
+                            (errno.ENOTEMPTY, False), (errno.EACCES, True)):
+            with self.subTest(errno=code, valid_winner=valid), tempfile.TemporaryDirectory() as temporary:
+                root = pathlib.Path(temporary)
+                output = root / "sources"
+                blobs = {name: b"[]\n" for name in prepare.GENERATED}
+                verified = []
+                def verify(directory, source_output):
+                    verified.append(source_output)
+                    if any((source_output / name).read_bytes() != data for name, data in blobs.items()):
+                        raise ValueError("winner source hash changed")
+                def collision(source, destination):
+                    destination.mkdir()
+                    for name, data in blobs.items():
+                        (destination / name).write_bytes(data if valid else b"corrupt")
+                    raise OSError(code, "fixture rename collision")
+                lock = {"counts": {}, "source_files": [{"local_path": n, "sha256": "fixture", "bytes": 3}
+                                                      for n in prepare.SOURCE_PATHS]}
+                with mock.patch.object(prepare, "load_lock", return_value=(lock, b"{}")), \
+                        mock.patch.object(prepare, "cached_source", return_value=(root / "unused", "verified-cache")), \
+                        mock.patch.object(prepare, "source_rows", return_value={}), \
+                        mock.patch.object(prepare, "generate_sources", return_value=blobs), \
+                        mock.patch.object(prepare, "load_frozen", side_effect=verify), \
+                        mock.patch.object(pathlib.Path, "rename", autospec=True, side_effect=collision):
+                    if code == errno.EACCES:
+                        with self.assertRaises(OSError) as raised:
+                            prepare.hydrate_sources(root / "cache", True, output, root)
+                        self.assertEqual(raised.exception.errno, errno.EACCES)
+                        self.assertNotIn(output, verified)
+                    elif not valid:
+                        with self.assertRaisesRegex(ValueError, "winner source hash changed"):
+                            prepare.hydrate_sources(root / "cache", True, output, root)
+                    else:
+                        self.assertEqual(prepare.hydrate_sources(root / "cache", True, output, root)["status"], "success")
+                        self.assertIn(output, verified)
+                self.assertFalse(list(root.glob(".hr-sources-*")))
+
+    def test_source_failure_retains_provenance_and_existing_output_is_untouched(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = pathlib.Path(temporary)
+            output = root / "prepared"
+            with mock.patch.object(prepare.urllib.request, "urlopen", side_effect=AssertionError("network used")):
+                with self.assertRaisesRegex(ValueError, "Parquet not cached in offline mode"):
+                    prepare.prepare(output, root / "cache", offline=True, source_output=root / "sources")
+            original = (output / "provenance.json").read_bytes()
+            provenance = json.loads(original)
+            self.assertEqual(provenance["status"], "failure")
+            self.assertEqual(provenance["failure_stage"], "source_preparation")
+            self.assertIn("Parquet not cached", provenance["error"])
+            self.assertEqual([p.name for p in output.iterdir()], ["provenance.json"])
+            with mock.patch.object(prepare, "hydrate_sources", side_effect=AssertionError("existing output touched")):
+                with self.assertRaises(FileExistsError):
+                    prepare.prepare(output, root / "cache", offline=True)
+            self.assertEqual((output / "provenance.json").read_bytes(), original)
+
+    def test_source_directory_environment_default_and_explicit_override(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = pathlib.Path(temporary)
+            for explicit in (False, True):
+                args = ["prepare.py", "--sources-only", "--cache", str(root / "cache")]
+                if explicit:
+                    args += ["--source-output", str(root / "explicit")]
+                with self.subTest(explicit=explicit), \
+                        mock.patch.dict(prepare.os.environ, {"ZG_PDF_HR_SOURCE_DIR": str(root / "env")}), \
+                        mock.patch.object(prepare.sys, "argv", args), \
+                        mock.patch.object(prepare, "hydrate_sources", return_value={"status": "success", "counts": {},
+                                                                                   "source_lock_sha256": "fixture"}) as hydrate, \
+                        mock.patch("sys.stdout", new_callable=io.StringIO):
+                    prepare.main()
+                hydrate.assert_called_once_with(root / "cache", False, root / ("explicit" if explicit else "env"))
 
 
 if __name__ == "__main__":

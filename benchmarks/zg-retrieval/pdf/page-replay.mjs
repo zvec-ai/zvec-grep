@@ -14,8 +14,10 @@ import {
   dirname,
   isAbsolute,
   join,
+  posix,
   relative,
   resolve,
+  win32,
 } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs, promisify } from "node:util";
@@ -206,7 +208,10 @@ function validateProtocol(source) {
   );
   assert.ok(
     typeof source.searchable_root === "string" &&
-      isAbsolute(source.searchable_root),
+      ((source.environment?.platform ?? process.platform) === "win32"
+        ? win32
+        : posix
+      ).isAbsolute(source.searchable_root),
     "historical acquisition cwd required",
   );
   assert.ok(
@@ -523,6 +528,7 @@ export async function replayPageRun(options, { onProgress = () => {} } = {}) {
           root: raw.cwd,
           documents: manifest.documents,
           limit: protocol.entity_limit,
+          platform: source.environment?.platform ?? process.platform,
         });
       }
       const sourceParsed =
@@ -578,15 +584,17 @@ export async function replayPageRun(options, { onProgress = () => {} } = {}) {
           query_id: query.id,
           repetitions: group.length,
           stable:
-            group.every((call) => call.execution_status === "success") &&
-            new Set(
-              group.map((call) =>
-                objectHash({
-                  native_results_sha256: call.native_results_sha256,
-                  pages: call.pages,
-                }),
-              ),
-            ).size === 1,
+            group.length < 2
+              ? null
+              : group.every((call) => call.execution_status === "success") &&
+                new Set(
+                  group.map((call) =>
+                    objectHash({
+                      native_results_sha256: call.native_results_sha256,
+                      pages: call.pages,
+                    }),
+                  ),
+                ).size === 1,
         });
       }
     assert.equal(

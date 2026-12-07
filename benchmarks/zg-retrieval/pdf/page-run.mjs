@@ -506,8 +506,10 @@ export async function executePageRun(
           query_id: query.id,
           repetitions: group.length,
           stable:
-            group.every((c) => c.execution_status === "success") &&
-            new Set(hashes).size === 1,
+            group.length < 2
+              ? null
+              : group.every((c) => c.execution_status === "success") &&
+                new Set(hashes).size === 1,
         });
         onProgress({
           phase: "query",

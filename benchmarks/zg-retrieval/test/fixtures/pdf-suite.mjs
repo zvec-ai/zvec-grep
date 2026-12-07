@@ -17,10 +17,15 @@ export function pdfReport(
 ) {
   const selected = getPdfProfile(profile);
   const fullGold = getPdfProfile("full").gold;
+  const fullFiles = [
+    ...new Set([...fullGold.values()].flat().map((g) => g.path)),
+  ];
   const rows = PDF_MODES.flatMap((mode) =>
     selected.queries.map(({ id, query }) => {
       const gold = selected.gold.get(id);
       const target = gold[0];
+      const goldFiles = new Set(gold.map((g) => g.path));
+      const nonGoldFile = fullFiles.find((path) => !goldFiles.has(path));
       const negatives = [
         ...new Map(
           [...fullGold.values()].flat().map((g) => [g.id, g]),
@@ -39,6 +44,13 @@ export function pdfReport(
         status: "success",
         latency_ms: 12,
         output_bytes: 2048,
+        native_top10: Array.from(
+          { length: firstRank === null ? 0 : Math.min(firstRank, 10) },
+          (_, index) => ({
+            rank: index + 1,
+            path: index + 1 === firstRank ? target.path : nonGoldFile,
+          }),
+        ),
         file_first_hit_rank: firstRank,
         ordered_page_ids: ordered,
         evidence: {

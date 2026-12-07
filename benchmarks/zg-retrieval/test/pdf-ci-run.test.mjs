@@ -22,6 +22,7 @@ import { candidateIdentity } from "../pdf/page-run.mjs";
 import { fileHash } from "../core/io.mjs";
 import { PDF_MODES, validatePdfReport } from "../reports/pdf.mjs";
 import { getPdfProfile, serializeProfileJson } from "../pdf/hr/profiles.mjs";
+import { sourceDirectory } from "../pdf/hr/select-small.mjs";
 
 const PDF_QUERIES = getPdfProfile("full").queries;
 
@@ -96,10 +97,9 @@ async function fullPreparedFixture(root) {
     "corpus-map.json",
   ])
     await copyFile(
-      new URL(
-        `../pdf/hr/${["source.lock.json", "corpus-map.json"].includes(name) ? "" : ".generated/"}${name}`,
-        import.meta.url,
-      ),
+      ["source.lock.json", "corpus-map.json"].includes(name)
+        ? new URL(`../pdf/hr/${name}`, import.meta.url)
+        : join(sourceDirectory(), name),
       join(records, name),
     );
   await copyFile(
@@ -247,6 +247,11 @@ test("PDF CI keeps native file ranks and distinguishes context from selected Gol
   const row = normalizePdfCall(call(), score, manifest, { b1: 1, b3: 2 });
   assert.equal(row.metrics.file_mrr_at_10, 1 / 3);
   assert.equal(row.file_first_hit_rank, 3);
+  assert.deepEqual(row.native_top10, [
+    { rank: 1, path: "a.pdf" },
+    { rank: 2, path: "a.pdf" },
+    { rank: 3, path: "b.pdf" },
+  ]);
   assert.equal(row.metrics.page_mrr_at_10, 0.5);
   assert.deepEqual(row.ordered_page_ids, ["a1", "b3"]);
   assert.deepEqual(
@@ -263,6 +268,33 @@ test("PDF CI keeps native file ranks and distinguishes context from selected Gol
   assert.equal(row.evidence.path, "acquisition/evidence/query-1.json.gz");
 });
 
+test("PDF file evidence includes non-Gold pages and truncates without compacting repeated files", () => {
+  const firstFile = call();
+  firstFile.entities[0] = { rank: 1, path: "b.pdf", pages: [2] };
+  const first = normalizePdfCall(firstFile, score, manifest, { b1: 1, b3: 2 });
+  assert.equal(first.file_first_hit_rank, 1);
+  assert.equal(first.metrics.file_mrr_at_10, 1);
+  assert.ok(first.gold.every((target) => target.native_entity_rank === 3));
+  assert.deepEqual(first.native_top10[0], { rank: 1, path: "b.pdf" });
+
+  const deepFile = call();
+  deepFile.entities = Array.from({ length: 11 }, (_, index) => ({
+    rank: index + 1,
+    path: index === 10 ? "b.pdf" : "a.pdf",
+    pages: [1],
+  }));
+  const deep = normalizePdfCall(deepFile, score, manifest, { b1: 1, b3: 2 });
+  assert.equal(deep.file_first_hit_rank, 11);
+  assert.equal(deep.metrics.file_mrr_at_10, 0);
+  assert.deepEqual(
+    deep.native_top10,
+    Array.from({ length: 10 }, (_, index) => ({
+      rank: index + 1,
+      path: "a.pdf",
+    })),
+  );
+});
+
 test("PDF CI preserves confirmed product failures but refuses unknown output", () => {
   const failed = {
     ...call(),
@@ -276,6 +308,7 @@ test("PDF CI preserves confirmed product failures but refuses unknown output", (
   assert.equal(row.status, "product_error");
   assert.ok(Object.values(row.metrics).every((value) => value === 0));
   assert.equal(row.file_first_hit_rank, null);
+  assert.deepEqual(row.native_top10, []);
   assert.match(row.error, /exit 1/);
   assert.throws(
     () =>

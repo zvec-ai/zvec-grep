@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import {
   loadFrozenInputs,
+  sourceDirectory,
   SMALL_SEED,
   selectionMetadata,
   sha256,
@@ -33,10 +34,11 @@ export const PDF_PROFILES = Object.freeze({
   }),
 });
 
-let frozen;
+const frozen = new Map();
 function frozenInputs() {
-  if (frozen) return frozen;
-  const loaded = loadFrozenInputs();
+  const directory = sourceDirectory();
+  if (frozen.has(directory)) return frozen.get(directory);
+  const loaded = loadFrozenInputs(directory);
   const metadata = selectionMetadata(loaded);
   const selectedMetadata = metadata.filter((r) => selectedIds.has(r.id));
   assert.equal(
@@ -56,8 +58,8 @@ function frozenInputs() {
   );
   // Validate the full projection even when the first requested profile is small.
   profileFromInputs("full", loaded);
-  frozen = loaded;
-  return frozen;
+  frozen.set(directory, loaded);
+  return loaded;
 }
 
 function profileFromInputs(name, frozen) {

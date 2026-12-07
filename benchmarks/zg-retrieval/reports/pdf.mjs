@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { PAGE_PROTOCOL } from "../pdf/page-ranking.mjs";
 import { getPdfProfile } from "../pdf/hr/profiles.mjs";
+import { sourceDirectory } from "../pdf/hr/select-small.mjs";
 import {
   validateIndexCounts,
   indexCountsMarkdown,
@@ -40,7 +42,7 @@ const trustedBytes = (name) =>
 const lockBytes = trustedBytes("source.lock.json");
 const lock = JSON.parse(lockBytes);
 function frozen(name) {
-  const bytes = trustedBytes(`.generated/${name}`);
+  const bytes = readFileSync(join(sourceDirectory(), name));
   assert.equal(
     hash(bytes),
     lock.frozen_files[name].sha256,
@@ -54,9 +56,10 @@ function frozen(name) {
   return JSON.parse(bytes);
 }
 export const PDF_CORPUS_ID = `${lock.dataset.id}@${lock.dataset.revision}`;
-let pages;
+const pages = new Map();
 function trustedPages() {
-  if (pages) return pages;
+  const directory = sourceDirectory();
+  if (pages.has(directory)) return pages.get(directory);
   const manifest = frozen("manifest.frozen.json");
   const { queries, corpus, gold } = getPdfProfile("full");
   const loaded = new Map(manifest.pages.map((page) => [page.id, page]));
@@ -68,8 +71,8 @@ function trustedPages() {
     [...gold.values()].reduce((n, targets) => n + targets.length, 0),
     corpus.positive_qrels,
   );
-  pages = loaded;
-  return pages;
+  pages.set(directory, loaded);
+  return loaded;
 }
 
 const mean = (values) =>
@@ -279,6 +282,7 @@ export function validatePdfReport(
   validatePdfIdentity(report);
   const profile = getPdfProfile(report.profile);
   const pages = trustedPages();
+  const documentPaths = new Set([...pages.values()].map((page) => page.path));
   assert.match(
     report.candidate_commit ?? "",
     /^[a-f0-9]{40}$/,
@@ -389,10 +393,57 @@ export function validatePdfReport(
         "PDF Gold differs from frozen qrels",
       );
       rank(call.file_first_hit_rank, "first file rank");
+      assert.ok(
+        Array.isArray(call.native_top10) && call.native_top10.length <= 10,
+        "Missing or invalid PDF native Top 10",
+      );
+      for (const [index, item] of call.native_top10.entries()) {
+        assert.equal(
+          item?.rank,
+          index + 1,
+          "PDF native Top 10 ranks are not consecutive",
+        );
+        assert.ok(
+          documentPaths.has(item.path),
+          "Unknown PDF native result file",
+        );
+      }
+      const goldFiles = new Set(gold.map((target) => target.path));
+      const firstFileTop10 =
+        call.native_top10.find((item) => goldFiles.has(item.path))?.rank ??
+        null;
+      assert.equal(
+        call.file_first_hit_rank !== null && call.file_first_hit_rank <= 10
+          ? call.file_first_hit_rank
+          : null,
+        firstFileTop10,
+        "PDF first file rank differs from native Top 10",
+      );
+      // Beyond Top 10, this field is a diagnostic from the full raw acquisition.
+      // The compact evidence proves its cutoff and bounds, not its exact deeper rank.
+      if (call.native_top10.length < 10)
+        assert.ok(
+          call.file_first_hit_rank === null ||
+            call.file_first_hit_rank <= call.native_top10.length,
+          "PDF first file rank exceeds the complete native result list",
+        );
       for (const target of call.gold) {
         rank(target.page_rank, "page rank", 100);
         rank(target.native_entity_rank, "native rank");
         rank(target.selected_entity_rank, "selected native rank");
+        if (target.native_entity_rank !== null) {
+          assert.ok(
+            call.file_first_hit_rank !== null &&
+              call.file_first_hit_rank <= target.native_entity_rank,
+            "PDF first file rank follows a retrieved Gold page",
+          );
+          if (target.native_entity_rank <= 10)
+            assert.equal(
+              call.native_top10[target.native_entity_rank - 1]?.path,
+              target.path,
+              "PDF Gold native rank differs from native Top 10",
+            );
+        }
         assert.equal(
           target.page_rank,
           call.ordered_page_ids.includes(target.id)
@@ -423,10 +474,7 @@ export function validatePdfReport(
         .slice(0, 10)
         .reduce((sum, g, i) => sum + g.grade / Math.log2(i + 2), 0);
       const expected = {
-        file_mrr_at_10:
-          call.file_first_hit_rank !== null && call.file_first_hit_rank <= 10
-            ? 1 / call.file_first_hit_rank
-            : 0,
+        file_mrr_at_10: firstFileTop10 === null ? 0 : 1 / firstFileTop10,
         page_recall_at_10: top10.length / gold.length,
         page_mrr_at_10: first !== null && first <= 10 ? 1 / first : 0,
         page_ndcg_at_10:
@@ -444,6 +492,11 @@ export function validatePdfReport(
           call.ordered_page_ids.length,
           0,
           "Failed PDF call returned pages",
+        );
+        assert.equal(
+          call.native_top10.length,
+          0,
+          "Failed PDF call returned native results",
         );
         assert.equal(call.file_first_hit_rank, null);
         assert.ok(

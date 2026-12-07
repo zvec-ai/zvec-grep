@@ -100,6 +100,10 @@ export function normalizePdfCall(call, score, manifest, judgments) {
       page_recall_at_100: score.recall_100,
       page_recip_rank: score.recip_rank,
     },
+    native_top10: call.entities
+      .slice(0, 10)
+      .map(({ rank, path }) => ({ rank, path })),
+    // The full acquisition can locate a file beyond rank 10; only Top 10 earns MRR credit.
     file_first_hit_rank: positiveFileRanks.length
       ? Math.min(...positiveFileRanks)
       : null,

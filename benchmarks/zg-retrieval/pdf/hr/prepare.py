@@ -8,8 +8,10 @@ projections are generated from hash-verified Parquet; page images are not downlo
 
 import argparse
 import concurrent.futures
+import errno
 import hashlib
 import json
+import os
 import pathlib
 import re
 import shutil
@@ -272,7 +274,9 @@ def hydrate_sources(cache, offline=False, source_output=None, directory=HERE):
         else:
             try:
                 staging.rename(output)
-            except FileExistsError:
+            except OSError as error:
+                if error.errno not in (errno.EEXIST, errno.ENOTEMPTY):
+                    raise
                 load_frozen(directory, output)
     result["acquisition"] = "generated"
     return result
@@ -359,9 +363,6 @@ def verify_prepared(output, bundle=None):
 
 
 def prepare(output, cache, offline=False, source_output=None):
-    hydrate_sources(cache, offline, source_output)
-    bundle = load_frozen(source_output=source_output)
-    pdf_library()
     require(not pathlib.Path(output).is_symlink(), "output must not be a symlink")
     output, cache = pathlib.Path(output).resolve(), pathlib.Path(cache).resolve()
     require(output != cache and output not in cache.parents and cache not in output.parents,
@@ -369,11 +370,19 @@ def prepare(output, cache, offline=False, source_output=None):
     output.parent.mkdir(parents=True, exist_ok=True)
     output.mkdir()  # Refuse existing outputs, including partial previous preparations.
     staging = output / ".prepared"
-    provenance = {"schema_version": 1, "status": "preparing", "dataset": bundle["manifest"]["dataset"],
-                  "source_lock_sha256": sha256(bundle["lock_bytes"]), "source_lock": bundle["lock"],
-                  "outputs": bundle["lock"]["outputs"], "counts": bundle["lock"]["counts"],
-                  "runtime": {"python": sys.version.split()[0], "pypdf": PYPDF_VERSION}, "documents": []}
+    provenance = {"schema_version": 1, "status": "preparing",
+                  "dataset": {"id": DATASET, "revision": REVISION, "split": "test", "language": "english"},
+                  "runtime": {"python": sys.version.split()[0]}, "documents": []}
+    stage = "source_preparation"
     try:
+        hydrate_sources(cache, offline, source_output)
+        bundle = load_frozen(source_output=source_output)
+        provenance.update(dataset=bundle["manifest"]["dataset"],
+                          source_lock_sha256=sha256(bundle["lock_bytes"]), source_lock=bundle["lock"],
+                          outputs=bundle["lock"]["outputs"], counts=bundle["lock"]["counts"])
+        stage = "pdf_preparation"
+        pdf_library()
+        provenance["runtime"]["pypdf"] = PYPDF_VERSION
         (staging / "corpus").mkdir(parents=True)
 
         def materialize(document):
@@ -403,6 +412,7 @@ def prepare(output, cache, offline=False, source_output=None):
     except Exception as error:
         shutil.rmtree(staging, ignore_errors=True)
         provenance["status"] = "failure"
+        provenance["failure_stage"] = stage
         provenance["error"] = str(error)
         (output / "provenance.json").write_bytes(json_bytes(provenance))
         raise
@@ -413,7 +423,8 @@ def main():
     parser.add_argument("--output", type=pathlib.Path, help="prepared input directory; must be new unless verifying")
     parser.add_argument("--verify-only", action="store_true", help="verify existing inputs without downloads or changes")
     parser.add_argument("--sources-only", action="store_true", help="generate locked source JSON without downloading PDFs")
-    parser.add_argument("--source-output", type=pathlib.Path, help="generated source directory (default: beside this script in .generated/)")
+    parser.add_argument("--source-output", type=pathlib.Path, default=os.environ.get("ZG_PDF_HR_SOURCE_DIR"),
+                        help="generated source directory (default: ZG_PDF_HR_SOURCE_DIR or .generated/ beside this script)")
     parser.add_argument("--cache", type=pathlib.Path, help="content-addressed Parquet/PDF download cache")
     parser.add_argument("--offline", action="store_true", help="require missing sources and PDFs in download cache")
     args = parser.parse_args()

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 export const SMALL_SEED = "vidore-v3-hr-pr-regression-v1";
@@ -20,18 +20,23 @@ const count = (values) =>
     ]),
   );
 
-export function loadFrozenInputs() {
+export const sourceDirectory = () =>
+  process.env.ZG_PDF_HR_SOURCE_DIR
+    ? resolve(process.env.ZG_PDF_HR_SOURCE_DIR)
+    : fileURLToPath(new URL(".generated/", import.meta.url));
+
+export function loadFrozenInputs(directory = sourceDirectory()) {
   const bytes = (name) => readFileSync(new URL(name, import.meta.url));
   const lockBytes = bytes("source.lock.json"),
     lock = JSON.parse(lockBytes);
   const readFrozen = (name) => {
     let value;
     try {
-      value = bytes(`.generated/${name}`);
+      value = readFileSync(join(directory, name));
     } catch (error) {
       if (error.code !== "ENOENT") throw error;
       throw new Error(
-        "HR sources are not prepared. Run python3 benchmarks/zg-retrieval/pdf/hr/prepare.py --sources-only --cache .cache/pdf-hr-downloads",
+        `HR sources are not prepared in ${directory}. Run python3 benchmarks/zg-retrieval/pdf/hr/prepare.py --sources-only --cache .cache/pdf-hr-downloads; set ZG_PDF_HR_SOURCE_DIR when using a custom --source-output directory.`,
         { cause: error },
       );
     }

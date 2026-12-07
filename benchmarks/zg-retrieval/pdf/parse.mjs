@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { stripVTControlCharacters } from "node:util";
-import { isAbsolute, relative, resolve } from "node:path";
+import { posix, win32 } from "node:path";
 import { validateBox } from "./box.mjs";
 
 const number = "[+-]?(?:\\d+(?:\\.\\d*)?|\\.\\d+)(?:[eE][+-]?\\d+)?";
@@ -12,7 +12,11 @@ const pointBoxRecord = new RegExp(
 );
 
 /** Parse only public CLI detail metadata; never interpret Source text as fields. */
-export function parseDetail(stdout, { root, documents, limit = 10 }) {
+export function parseDetail(
+  stdout,
+  { root, documents, limit = 10, platform = process.platform },
+) {
+  const paths = platform === "win32" ? win32 : posix;
   const text = stripVTControlCharacters(stdout).replaceAll("\r\n", "\n");
   assert.match(
     text,
@@ -34,7 +38,8 @@ export function parseDetail(stdout, { root, documents, limit = 10 }) {
     if (line.startsWith("    ") && !item?.inBoxes) continue;
     if ((m = /^File: (.+)$/.exec(line))) {
       path = m[1];
-      if (isAbsolute(path)) path = relative(root, resolve(path));
+      if (paths.isAbsolute(path))
+        path = paths.relative(root, paths.resolve(path));
       path = path.replaceAll("\\", "/");
       assert.ok(docMap.has(path), `unrecognized result file: ${path}`);
     } else if ((m = /^ {2}#(\d+) (.*)$/.exec(line))) {

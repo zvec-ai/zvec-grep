@@ -10,7 +10,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, posix, win32 } from "node:path";
 import { gzipSync } from "node:zlib";
 import { objectHash, sha256, writeJson } from "../core/io.mjs";
 import { parseDetail } from "../pdf/parse.mjs";
@@ -40,7 +40,13 @@ const compact = ({ rank, path, pages, matched_pages }) => ({
 
 async function fixture(
   t,
-  { schema = 2, repetitions = 1, modes = ["hybrid"], failure = false } = {},
+  {
+    schema = 2,
+    repetitions = 1,
+    modes = ["hybrid"],
+    failure = false,
+    platform = "linux",
+  } = {},
 ) {
   const base = await mkdtemp(join(tmpdir(), "zg-page-replay-"));
   t.after(() => rm(base, { recursive: true, force: true }));
@@ -67,7 +73,11 @@ async function fixture(
   await writeFile(join(input, "queries.json"), queryBytes);
   // Deliberately absent historical paths: replay must not execute the candidate,
   // open its model cache, or access its old cwd to normalize absolute File paths.
-  const cwd = "/historical-machine/no-longer-present/corpus";
+  const paths = platform === "win32" ? win32 : posix;
+  const cwd =
+    platform === "win32"
+      ? "C:\\historical-machine\\no-longer-present\\corpus"
+      : "/historical-machine/no-longer-present/corpus";
   const files = [{ name: "nonexistent-zg", sha256: "b".repeat(64) }];
   const protocol = {
     ...(schema === 2 ? legacy : PAGE_PROTOCOL),
@@ -95,6 +105,7 @@ async function fixture(
       label: "source-build",
     },
     searchable_root: cwd,
+    environment: { platform },
     inputs: {
       manifest_sha256: sha256(manifestBytes),
       queries_sha256: sha256(queryBytes),
@@ -148,7 +159,7 @@ async function fixture(
           ...(failed ? { error: "recorded product failure" } : {}),
         };
         const stdout =
-          `Context: ${cwd} workspace index\nCoverage: ranked_sample\nFiles: 1\nFile: ${cwd}/doc.pdf\n` +
+          `Context: ${cwd} workspace index\nCoverage: ranked_sample\nFiles: 1\nFile: ${paths.join(cwd, "doc.pdf")}\n` +
           "  #1 broad entity score=0.9000\n  Pages: 1,2,3\n  Matched: pages:3\n  Status: fresh\n" +
           "  #2 second entity score=0.8000\n  Pages: 2\n  Status: fresh\n";
         const result = {
@@ -168,6 +179,7 @@ async function fixture(
               root: cwd,
               documents: manifest.documents,
               limit: 17,
+              platform,
             });
         const original = schema === 2 ? parsed.map(stripMatched) : parsed;
         Object.assign(call, {
@@ -238,6 +250,7 @@ test("schema2 replay reparses Matched from moved raw evidence and separates acqu
   assert.equal(report.integrity, "verified");
   assert.equal(report.calls.length, 8);
   assert.equal(report.runs.length, 4);
+  assert.ok(report.stability.every((item) => item.stable === true));
   for (const call of report.calls) {
     assert.equal(call.source_cwd, f.source.searchable_root);
     assert.equal(
@@ -295,6 +308,7 @@ test("schema3 full metadata hashes are verified and recorded product failures st
   assert.equal(report.status, "completed_with_product_failures");
   assert.equal(report.integrity, "verified");
   assert.equal(report.failures.length, 1);
+  assert.ok(report.stability.every((item) => item.stable === null));
   assert.equal(report.calls[0].execution_status, "product_failure");
   assert.deepEqual(report.calls[0].entities, []);
   assert.equal(
@@ -305,6 +319,22 @@ test("schema3 full metadata hashes are verified and recorded product failures st
     q1: {},
     q2: { "page-3": 1, "page-2": 0.5 },
   });
+});
+
+test("replay interprets Windows evidence paths using the acquisition platform", async (t) => {
+  const f = await fixture(t, { schema: 3, platform: "win32" });
+  const report = await replayPageRun({ run: f.input, output: f.output });
+  assert.equal(report.status, "success");
+  for (const call of report.calls) {
+    assert.equal(call.source_cwd, f.source.searchable_root);
+    assert.equal(call.native_results_sha256, call.source_native_results_sha256);
+    assert.deepEqual(
+      call.entities.map((item) => item.path),
+      ["doc.pdf", "doc.pdf"],
+    );
+    assert.deepEqual(call.page_run, { "page-3": 1, "page-2": 0.5 });
+  }
+  assert.ok(report.stability.every((item) => item.stable === null));
 });
 
 test("incomplete populations, changed input bytes, and modified saved commands are rejected", async (t) => {

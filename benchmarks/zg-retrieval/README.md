@@ -126,9 +126,13 @@ Stage counts average each question's five observations, then sum across question
 
 ## Run SWE-QA20 locally
 
-Use Node.js, npm, Git, Rust and a platform supported by the packed product. Python 3 is needed for the offline scoring-reference tests. The first run downloads repositories, build dependencies and model files. From the repository root:
+Use Node.js, npm, Git, Rust and a platform supported by the packed product. Python 3.12 is needed for HR source preparation and offline scoring-reference tests. The first run downloads repositories, build dependencies and model files. From the repository root:
 
 ```sh
+python3.12 -m venv .cache/pdf-hr-venv
+.cache/pdf-hr-venv/bin/python -m pip install -r benchmarks/zg-retrieval/pdf/hr/requirements.txt
+.cache/pdf-hr-venv/bin/python benchmarks/zg-retrieval/pdf/hr/prepare.py \
+  --sources-only --cache .cache/pdf-hr-downloads
 node --test benchmarks/zg-retrieval/test/*.test.mjs
 retrieval_work="$(mktemp -d)"
 mkdir -p "$retrieval_work/package"
@@ -145,6 +149,11 @@ node benchmarks/zg-retrieval/run.mjs \
 
 node benchmarks/zg-retrieval/report.mjs "$retrieval_work/results"
 ```
+
+The test setup downloads only pinned annotation/metadata records, not PDFs or
+models. On Windows, use `.cache/pdf-hr-venv/Scripts/python.exe` for the virtual
+environment commands. See [HR preparation](pdf/hr/README.md#prepare-and-verify)
+for offline caches and custom source directories.
 
 `--package` accepts a tarball or a directory containing exactly one `.tgz`. Use a new output directory and fresh corpus; existing indexes are rejected. Model downloads and compiled packages may be cached, but corpus indexes are not reused. See [pilot local commands](expansion/README.md) for the four expansion suites and [complete HR preparation and local CI commands](pdf/hr/README.md) for PDF.
 

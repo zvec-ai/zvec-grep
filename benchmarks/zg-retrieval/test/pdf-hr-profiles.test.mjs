@@ -1,5 +1,13 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import {
+  copyFileSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
@@ -14,6 +22,7 @@ import {
   loadFrozenInputs,
   selectionMetadata,
   sha256,
+  sourceDirectory,
   summarizeSelection,
 } from "../pdf/hr/select-small.mjs";
 
@@ -146,7 +155,23 @@ test("metadata-only selection reproduces the committed IDs independently of inpu
   assert.deepEqual(buildSmallSelection(reordered), selection);
 });
 
-test("selection CLI checks the committed metadata decision without retrieval", () => {
+test("selection CLI and profile readers accept verified sources in a custom directory", (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "pdf-hr-sources-"));
+  const previous = process.env.ZG_PDF_HR_SOURCE_DIR;
+  t.after(() => {
+    if (previous === undefined) delete process.env.ZG_PDF_HR_SOURCE_DIR;
+    else process.env.ZG_PDF_HR_SOURCE_DIR = previous;
+    rmSync(directory, { recursive: true, force: true });
+  });
+  for (const name of [
+    "manifest.frozen.json",
+    "queries.raw.json",
+    "qrels.raw.json",
+  ])
+    copyFileSync(join(sourceDirectory(), name), join(directory, name));
+  const expected = getPdfProfile("small").inputs;
+  process.env.ZG_PDF_HR_SOURCE_DIR = directory;
+  assert.deepEqual(getPdfProfile("small").inputs, expected);
   const result = spawnSync(
     process.execPath,
     [
@@ -157,6 +182,9 @@ test("selection CLI checks the committed metadata decision without retrieval", (
   );
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /selection is reproducible/);
+  process.env.ZG_PDF_HR_SOURCE_DIR = join(directory, "missing");
+  mkdirSync(process.env.ZG_PDF_HR_SOURCE_DIR);
+  assert.throws(() => getPdfProfile("small"), /HR sources are not prepared/);
 });
 
 test("profile names are explicit and returned data cannot mutate another profile", () => {

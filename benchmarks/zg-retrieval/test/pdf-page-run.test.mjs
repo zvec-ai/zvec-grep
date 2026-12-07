@@ -244,6 +244,7 @@ test("runner retains Matched metadata and same-page provenance in compact report
   );
   const report = await executePageRun(f.options, dep.injected);
   assert.equal(report.protocol.id, "pdf-matched-pages-v2");
+  assert.equal(report.stability[0].stable, null);
   assert.deepEqual(report.calls[0].entities, [
     { rank: 1, path: "report.pdf", pages: [1, 2, 3], matched_pages: [2] },
     { rank: 2, path: "report.pdf", pages: [2] },
@@ -425,6 +426,7 @@ test("product query failure emits an empty run, retains failure evidence, and co
   assert.equal(report.status, "completed_with_product_failures");
   assert.equal(report.integrity, "verified");
   assert.equal(report.calls.length, 2);
+  assert.ok(report.stability.every((item) => item.stable === null));
   assert.equal(
     report.calls.find((c) => c.query_id === "fails").execution_status,
     "product_failure",

@@ -218,7 +218,14 @@ test("a successful run with missing trusted PDF sources publishes failure instea
     assert.doesNotMatch(body, /✅ Complete/);
   `,
     ],
-    { cwd: directory, encoding: "utf8" },
+    {
+      cwd: directory,
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        ZG_PDF_HR_SOURCE_DIR: join(directory, "missing-sources"),
+      },
+    },
   );
   assert.equal(child.status, 0, child.stderr);
 });

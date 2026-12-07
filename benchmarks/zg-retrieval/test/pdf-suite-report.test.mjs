@@ -196,6 +196,82 @@ test("PDF validation refuses legacy five-repeat reports and incomplete scoring r
   }
 });
 
+test("PDF File MRR is recomputed from native Top 10 and trusted file Gold", () => {
+  const original = pdfReport(undefined, 3, "small");
+  assert.equal(
+    validatePdfReport(original).rows[0].calls[0].metrics.file_mrr_at_10,
+    1 / 3,
+  );
+  for (const mutate of [
+    (call) => {
+      call.file_first_hit_rank = null;
+      call.metrics.file_mrr_at_10 = 0;
+    },
+    (call) => {
+      call.file_first_hit_rank = 2;
+      call.metrics.file_mrr_at_10 = 1 / 2;
+    },
+    (call) => {
+      delete call.native_top10;
+    },
+    (call) => {
+      call.native_top10[1].rank = 1;
+    },
+    (call) => {
+      call.native_top10[0].path = "unknown.pdf";
+    },
+    (call) => {
+      call.native_top10[2].path = call.native_top10[0].path;
+      call.file_first_hit_rank = null;
+      call.metrics.file_mrr_at_10 = 0;
+    },
+  ]) {
+    const changed = structuredClone(original);
+    mutate(changed.rows[0].calls[0]);
+    changed.summary = summarizePdfRows(changed.rows, "small");
+    assert.throws(() => validatePdfReport(changed), /PDF/);
+  }
+
+  // A different page from the same Gold file earns file credit before any Gold page.
+  const earlierFile = structuredClone(original);
+  const call = earlierFile.rows[0].calls[0];
+  call.native_top10[0].path = call.gold[0].path;
+  call.file_first_hit_rank = 1;
+  call.metrics.file_mrr_at_10 = 1;
+  earlierFile.summary = summarizePdfRows(earlierFile.rows, "small");
+  assert.equal(
+    validatePdfReport(earlierFile).rows[0].calls[0].metrics.file_mrr_at_10,
+    1,
+  );
+  assert.equal(call.gold[0].native_entity_rank, 3);
+});
+
+test("PDF deep file ranks remain diagnostic and cannot contradict Top 10 or retrieved Gold", () => {
+  const original = pdfReport(undefined, 11, "small");
+  assert.equal(
+    validatePdfReport(original).rows[0].calls[0].metrics.file_mrr_at_10,
+    0,
+  );
+  for (const mutate of [
+    (call) => {
+      call.file_first_hit_rank = null;
+    },
+    (call) => {
+      call.file_first_hit_rank = 12;
+    },
+    (call) => {
+      call.native_top10.pop();
+    },
+    (call) => {
+      call.native_top10.push({ rank: 11, path: call.gold[0].path });
+    },
+  ]) {
+    const changed = structuredClone(original);
+    mutate(changed.rows[0].calls[0]);
+    assert.throws(() => validatePdfReport(changed), /PDF/);
+  }
+});
+
 test("known product failures retain zero scores; invalid evidence is N/A and cannot be success", () => {
   const report = pdfReport(undefined, null);
   const call = report.rows[0].calls[0];
@@ -415,7 +491,14 @@ test("missing generated sources keep report imports available and reject saved s
     await writeFile("trace.html", await renderGoldTrace(trace));
   `,
     ],
-    { cwd: dir, encoding: "utf8" },
+    {
+      cwd: dir,
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        ZG_PDF_HR_SOURCE_DIR: join(dir, "missing-sources"),
+      },
+    },
   );
   assert.equal(child.status, 0, child.stderr);
   assert.match(
@@ -433,7 +516,14 @@ test("missing generated sources keep report imports available and reject saved s
       "--output",
       join(dir, "out"),
     ],
-    { cwd: dir, encoding: "utf8" },
+    {
+      cwd: dir,
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        ZG_PDF_HR_SOURCE_DIR: join(dir, "missing-sources"),
+      },
+    },
   );
   assert.equal(cli.status, 1, cli.stderr);
   const summary = JSON.parse(
@@ -491,6 +581,7 @@ test("comparison CLI without generated sources writes failed JSON, Markdown and 
       encoding: "utf8",
       env: {
         ...process.env,
+        ZG_PDF_HR_SOURCE_DIR: join(dir, "missing-sources"),
         RETRIEVAL_BASELINE_REPOSITORY: "upstream/zg",
         RETRIEVAL_CANDIDATE_REPOSITORY: "upstream/zg",
         RETRIEVAL_BASELINE_COMMIT: "a".repeat(40),

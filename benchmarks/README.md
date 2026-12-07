@@ -128,10 +128,18 @@ reusable workflows and updates status through [bench-comment.mjs](../.github/scr
 From the repository root, run offline checks before a model-backed experiment:
 
 ```sh
+python3.12 -m venv .cache/pdf-hr-venv
+.cache/pdf-hr-venv/bin/python -m pip install -r benchmarks/zg-retrieval/pdf/hr/requirements.txt
+.cache/pdf-hr-venv/bin/python benchmarks/zg-retrieval/pdf/hr/prepare.py \
+  --sources-only --cache .cache/pdf-hr-downloads
 node --test benchmarks/zg-retrieval/test/*.test.mjs .github/scripts/*comment.test.mjs
 uv sync --project benchmarks/swe-qa-bench --frozen
 uv run --project benchmarks/swe-qa-bench python -m unittest discover -s benchmarks/swe-qa-bench/tests -v
 ```
+
+This prepares only pinned PDF annotation/metadata records; no PDFs or models are
+downloaded for these checks. On Windows, use
+`.cache/pdf-hr-venv/Scripts/python.exe` instead of the `bin/python` path.
 
 Lint changed workflows with `actionlint`. Use [offline replay](zg-retrieval/README.md#replay-saved-evidence)
 to check scoring/report changes against saved evidence, and use a fork run to
