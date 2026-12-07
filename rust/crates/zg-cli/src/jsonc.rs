@@ -5,6 +5,8 @@ use thiserror::Error;
 pub(crate) enum JsoncEditError {
     #[error("invalid JSONC configuration")]
     Invalid,
+    #[error("Ambiguous configuration properties: duplicate property {0:?}")]
+    DuplicateProperty(String),
     #[error(transparent)]
     Json(#[from] serde_json::Error),
 }
@@ -46,7 +48,7 @@ impl<'a> Parser<'a> {
     fn parse(source: &'a str) -> Result<Node, JsoncEditError> {
         let mut parser = Self {
             source,
-            position: 0,
+            position: if source.starts_with('\u{feff}') { 3 } else { 0 },
         };
         parser.skip_trivia()?;
         let node = parser.parse_value()?;
@@ -226,6 +228,33 @@ impl<'a> Parser<'a> {
     fn byte_at(&self, offset: usize) -> Option<u8> {
         self.source.as_bytes().get(self.position + offset).copied()
     }
+}
+
+pub(crate) fn check_unique_object_keys(source: &str, path: &[&str]) -> Result<(), JsoncEditError> {
+    let root = Parser::parse(source)?;
+    let mut node = &root;
+    for &key in path {
+        let Kind::Object(properties) = &node.kind else {
+            return Ok(());
+        };
+        let mut matches = properties.iter().filter(|property| property.key == key);
+        let Some(property) = matches.next() else {
+            return Ok(());
+        };
+        if matches.next().is_some() {
+            return Err(JsoncEditError::DuplicateProperty(key.to_owned()));
+        }
+        node = &property.value;
+    }
+    if let Kind::Object(properties) = &node.kind {
+        let mut keys = std::collections::HashSet::new();
+        for property in properties {
+            if !keys.insert(&property.key) {
+                return Err(JsoncEditError::DuplicateProperty(property.key.clone()));
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn set_path(
