@@ -10,6 +10,7 @@ import {
 import { QUALITY_METRICS } from "../../benchmarks/zg-retrieval/reports/ci.mjs";
 import { QA_SCORING } from "../../benchmarks/zg-retrieval/core/suite.mjs";
 import {
+  MAX_SOURCE_LOCK_BYTES,
   SOURCE_LOCK_MAP,
   sourceLockPath,
 } from "../../benchmarks/zg-retrieval/core/source-locks.mjs";
@@ -643,22 +644,6 @@ async function readJson(path) {
   }
 }
 
-async function readHarnessFile(github, repo, ref, path) {
-  const { data: file } = await github.rest.repos.getContent({
-    ...repo,
-    ref,
-    path,
-  });
-  assert.ok(
-    file.type === "file" &&
-      file.encoding === "base64" &&
-      file.size <= 256 * 1024 &&
-      typeof file.content === "string",
-    `Invalid benchmark harness file: ${path}`,
-  );
-  return Buffer.from(file.content, "base64");
-}
-
 async function pinnedLockReader(github, repo, ref) {
   const git = github.rest.git;
   const { data: commit } = await git.getCommit({ ...repo, commit_sha: ref });
@@ -693,9 +678,12 @@ async function pinnedLockReader(github, repo, ref) {
     const entry = (await getTree(treeSha)).find(({ path }) => path === file);
     if (!entry) return undefined;
     assert.ok(
-      (entry.mode === "100644" || entry.mode === "100755") &&
-        entry.size <= 256 * 1024,
+      entry.mode === "100644" || entry.mode === "100755",
       `Invalid benchmark harness file: ${path}`,
+    );
+    assert.ok(
+      entry.size <= MAX_SOURCE_LOCK_BYTES,
+      `Suite source file exceeds ${MAX_SOURCE_LOCK_BYTES} bytes: ${path}`,
     );
     const { data: blob } = await git.getBlob({ ...repo, file_sha: entry.sha });
     assert.ok(
@@ -730,7 +718,18 @@ async function readComparisonVersion(github, repo, run) {
     /^[a-f0-9]{40}$/,
     "Missing benchmark harness",
   );
-  const workflow = await readHarnessFile(github, repo, harnessCommit, path);
+  const { data: file } = await github.rest.repos.getContent({
+    ...repo,
+    ref: harnessCommit,
+    path,
+  });
+  assert.ok(
+    file.type === "file" &&
+      file.encoding === "base64" &&
+      file.size <= 256 * 1024 &&
+      typeof file.content === "string",
+    "Invalid benchmark workflow file",
+  );
   // The pinned workflow is data. Read its job IDs and results dependencies
   // with the runner's standard YAML parser, without loading any harness code.
   const [jobs, needs] = JSON.parse(
@@ -743,7 +742,7 @@ async function readComparisonVersion(github, repo, run) {
         'jobs = YAML.safe_load(STDIN.read).fetch("jobs"); puts JSON.generate([jobs.keys, jobs.fetch("results").fetch("needs")])',
       ],
       {
-        input: workflow,
+        input: Buffer.from(file.content, "base64"),
         stdio: "pipe",
         timeout: 5000,
       },

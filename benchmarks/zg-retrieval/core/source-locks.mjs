@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import { readJson } from "./io.mjs";
 
 export const SOURCE_LOCK_MAP = "data/suite-locks.json";
+export const MAX_SOURCE_LOCK_BYTES = 256 * 1024;
 
 export function sourceLockPath(map, suite) {
   assert.equal(map?.schema_version, 1, "Unsupported suite lock mapping");
@@ -31,9 +32,11 @@ async function regularSourceFile(path) {
     );
   }
   const filePath = join(directory, file);
+  const info = await lstat(filePath);
+  assert.ok(info.isFile(), `Expected a regular file: ${path}`);
   assert.ok(
-    (await lstat(filePath)).isFile(),
-    `Expected a regular file: ${path}`,
+    info.size <= MAX_SOURCE_LOCK_BYTES,
+    `Suite source file exceeds ${MAX_SOURCE_LOCK_BYTES} bytes: ${path}`,
   );
   return filePath;
 }

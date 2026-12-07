@@ -22,6 +22,7 @@ import {
 } from "./retrieval-pr-comment.mjs";
 import { QA_SCORING } from "../../benchmarks/zg-retrieval/core/suite.mjs";
 import {
+  MAX_SOURCE_LOCK_BYTES,
   SOURCE_LOCK_MAP,
   sourceLockPath,
 } from "../../benchmarks/zg-retrieval/core/source-locks.mjs";
@@ -61,6 +62,10 @@ const models = {
   ...Object.fromEntries(
     Object.entries(PILOT_SUITES).map(([name, config]) => [name, config.model]),
   ),
+};
+const aacrScope = {
+  run_queries: PILOT_SUITES.aacr.taskCount,
+  semantic_queries: PILOT_SUITES.aacr.taskCount - 1,
 };
 const readTrustedJson = async (path) =>
   JSON.parse(await readFile(new URL(path, import.meta.url), "utf8"));
@@ -171,7 +176,7 @@ const report = {
     })),
   ),
 };
-addPilotQa(report, "aacr", 6);
+addPilotQa(report, "aacr", aacrScope.semantic_queries);
 
 async function fixture(t) {
   const directory = await mkdtemp(join(tmpdir(), "retrieval-pr-comment-"));
@@ -618,6 +623,58 @@ test("the runner and publisher reject symlinks to valid suite data", async (t) =
   }
 });
 
+test("the runner and publisher enforce the same size limit for suite source files", async (t) => {
+  for (const path of [SOURCE_LOCK_MAP, sourceLockMap.locks.beir]) {
+    await t.test(path, async (t) => {
+      const x = await fixture(t);
+      x.lockMap = sourceLockMap;
+      const harness = join(x.directory, "harness");
+      await cp(new URL(`../../${retrievalRoot}`, import.meta.url), harness, {
+        recursive: true,
+      });
+      const { loadSourceLockPath } = await import(
+        pathToFileURL(join(harness, "core/source-locks.mjs"))
+      );
+      const file = join(harness, path);
+      const contents = await readFile(file, "utf8");
+      const atLimit =
+        contents +
+        " ".repeat(MAX_SOURCE_LOCK_BYTES - Buffer.byteLength(contents));
+      const pinnedPath = retrievalRoot + path;
+      await x.write("comparison/summary.json", schema2Report());
+      await writeFile(file, atLimit);
+      x.harnessFiles.set(pinnedPath, atLimit);
+      assert.equal(
+        await loadSourceLockPath("beir"),
+        await realpath(join(harness, sourceLockMap.locks.beir)),
+      );
+      await publish(x);
+      assert.match(x.comments[0].body, /✅ Complete/);
+
+      const overLimit = atLimit + " ";
+      await writeFile(file, overLimit);
+      x.harnessFiles.set(pinnedPath, overLimit);
+      await assert.rejects(
+        loadSourceLockPath("beir"),
+        /Suite source file exceeds/,
+      );
+      const readsBefore = x.calls.length;
+      await publish(x);
+      assert.match(x.comments[0].body, /Failed \/ incomplete/);
+      assert.ok(
+        x.info.some((message) => message.includes(`bytes: ${pinnedPath}`)),
+      );
+      assert.ok(
+        !x.calls
+          .slice(readsBefore)
+          .some(
+            ([type, path]) => type === "harness-file" && path === pinnedPath,
+          ),
+      );
+    });
+  }
+});
+
 test("a pinned mapping cannot select a file outside its suite data directory", async (t) => {
   const x = await fixture(t);
   x.lockMap = {
@@ -665,33 +722,30 @@ test("AACR publication uses the pinned harness counts and corpora across revisio
   const repository = "example/review";
   const commit = "d".repeat(40);
   expanded.repositories.push({ repository, commit });
-  expanded.tasks.push({ id: "Q42", repository, revision: commit });
+  expanded.tasks.push({
+    id: "fixture-new-query",
+    repository,
+    revision: commit,
+  });
   x.sourceLocks.aacr = expanded;
 
-  const updated = structuredClone(report);
-  updated.schema_version = 2;
-  updated.aacr_scope = { run_queries: 8, semantic_queries: 7 };
-  addPilotQa(updated, "aacr", 7);
-  updated.pilot_qa_gold.aacr.id = "aacr-entity-v2";
-  for (const row of updated.rows.filter(({ suite }) => suite === "aacr")) {
-    const scores = { file_recall_at_10: 1, entity_recall_at_10: 1 };
-    row.lookup_control = {
-      task_id: "Q09",
-      baseline: scores,
-      candidate: scores,
-    };
-  }
-
-  addIndexEvidence(updated, {
+  const updated = schema2Report({
     ...corpusIds,
     aacr: [...corpusIds.aacr, `${repository}@${commit}`],
   });
+  updated.aacr_scope = {
+    run_queries: aacrScope.run_queries + 1,
+    semantic_queries: aacrScope.semantic_queries + 1,
+  };
+  addPilotQa(updated, "aacr", updated.aacr_scope.semantic_queries);
+  updated.pilot_qa_gold.aacr.id = "aacr-entity-v2";
   await x.write("comparison/summary.json", updated);
   await publish(x);
   assert.match(x.comments[0].body, /✅ Complete/);
-  assert.match(
-    x.comments[0].body,
-    /8 queries run per mode\. The semantic means cover 7 queries/,
+  assert.ok(
+    x.comments[0].body.includes(
+      `${updated.aacr_scope.run_queries} queries run per mode. The semantic means cover ${updated.aacr_scope.semantic_queries} queries`,
+    ),
   );
 
   for (const field of ["index_counts", "index_settings"]) {
@@ -896,9 +950,9 @@ test("AACR Entity diagnostics exclude the lookup control on either side", () => 
     const invalid = structuredClone(report);
     const group = invalid.rows.find((row) => row.suite === "aacr")
       .entity_diagnostic[side];
-    group.entity.metric_task_counts.recall_at_10 = 7;
+    group.entity.metric_task_counts.recall_at_10 = aacrScope.run_queries;
     assert.throws(() => validateComparison(invalid, request), /scored count/);
-    group.eligible_tasks = 7;
+    group.eligible_tasks = aacrScope.run_queries;
     assert.throws(() => validateComparison(invalid, request), /eligible count/);
   }
 });
@@ -912,7 +966,7 @@ test("schema 1 rejects schema 2 fields even when only one is present", async (t)
     baseline: { file_recall_at_10: 1, entity_recall_at_10: 1 },
     candidate: { file_recall_at_10: 0, entity_recall_at_10: 0 },
   };
-  invalid.aacr_scope = { run_queries: 7, semantic_queries: 6 };
+  invalid.aacr_scope = { ...aacrScope };
   await x.write("comparison/summary.json", invalid);
   await publish(x);
   assert.match(x.comments[0].body, /Failed \/ incomplete/);
@@ -925,15 +979,25 @@ test("schema 1 rejects schema 2 fields even when only one is present", async (t)
 
 test("schema 2 publishes separate Q09 scores and requires both sides in every mode", async (t) => {
   const x = await fixture(t);
-  const updated = schema2Report();
+  const updated = structuredClone(report);
+  updated.schema_version = 2;
+  updated.aacr_scope = { ...aacrScope };
   const controls = updated.rows.filter((row) => row.suite === "aacr");
+  for (const row of controls)
+    row.lookup_control = {
+      task_id: "Q09",
+      baseline: { file_recall_at_10: 1, entity_recall_at_10: 1 },
+      candidate: { file_recall_at_10: 0, entity_recall_at_10: null },
+    };
+  addIndexEvidence(updated, corpusIds);
   await x.write("comparison/summary.json", updated);
   await publish(x);
   const { body } = x.messages()[0][1];
   assert.match(body, /✅ Complete/);
-  assert.match(
-    body,
-    /7 queries run per mode\. The semantic means cover 6 queries/,
+  assert.ok(
+    body.includes(
+      `${aacrScope.run_queries} queries run per mode. The semantic means cover ${aacrScope.semantic_queries} queries`,
+    ),
   );
   for (const row of controls) {
     assert.ok(
@@ -946,12 +1010,12 @@ test("schema 2 publishes separate Q09 scores and requires both sides in every mo
       row.lookup_control[side] = scores;
     }
   }
-  updated.aacr_scope.semantic_queries = 7;
+  updated.aacr_scope.semantic_queries = aacrScope.run_queries;
   assert.throws(
     () => validateComparison(updated, request),
     /Invalid AACR query counts/,
   );
-  updated.aacr_scope.semantic_queries = 6;
+  updated.aacr_scope.semantic_queries = aacrScope.semantic_queries;
   controls[0].lookup_control.candidate.entity_recall_at_10 = 1.1;
   assert.throws(
     () => validateComparison(updated, request),
@@ -959,18 +1023,18 @@ test("schema 2 publishes separate Q09 scores and requires both sides in every mo
   );
 });
 
-function schema2Report() {
+function schema2Report(idsBySuite = corpusIds) {
   const updated = structuredClone(report);
   updated.schema_version = 2;
-  updated.aacr_scope = { run_queries: 7, semantic_queries: 6 };
-  const controls = updated.rows.filter((row) => row.suite === "aacr");
-  for (const row of controls)
+  updated.aacr_scope = { ...aacrScope };
+  const scores = { file_recall_at_10: 1, entity_recall_at_10: 1 };
+  for (const row of updated.rows.filter(({ suite }) => suite === "aacr"))
     row.lookup_control = {
       task_id: "Q09",
-      baseline: { file_recall_at_10: 1, entity_recall_at_10: 1 },
-      candidate: { file_recall_at_10: 0, entity_recall_at_10: null },
+      baseline: scores,
+      candidate: scores,
     };
-  addIndexEvidence(updated, corpusIds);
+  addIndexEvidence(updated, idsBySuite);
   return updated;
 }
 
