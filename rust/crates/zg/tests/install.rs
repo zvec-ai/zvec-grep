@@ -1,6 +1,6 @@
 use std::{fs, net::TcpListener, path::Path, process::Command};
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use tempfile::TempDir;
 
 fn zg() -> Command {
@@ -24,6 +24,96 @@ fn run_ok(command: &mut Command) -> String {
 
 fn json(path: &Path) -> Value {
     serde_json::from_str(&fs::read_to_string(path).expect("read JSON")).expect("valid JSON")
+}
+
+#[test]
+fn antigravity_install_switches_transport_and_preserves_user_settings() {
+    let temporary = TempDir::new().expect("tempdir");
+    let home = temporary.path();
+    let config = home.join(".gemini/config/mcp_config.json");
+    let guidance = config.with_file_name("AGENTS.md");
+    fs::create_dir_all(config.parent().expect("config parent")).expect("config dir");
+    let original = json!({"mcpServers":{"other":{"command":"other"}}});
+    fs::write(&config, original.to_string()).expect("config");
+    fs::write(&guidance, "# My rules\n").expect("guidance");
+    let command = |action, target| {
+        let mut command = zg();
+        command
+            .args([action, "--target", target, "--yes"])
+            .env("HOME", home)
+            .env("USERPROFILE", home)
+            .env("ZVEC_GREP_HOME", home.join("runtime"))
+            .env("ZVEC_GREP_SERVER_URL", "http://127.0.0.1:9912/mcp");
+        command
+    };
+    for target in ["antigravity", "11"] {
+        run_ok(command("--install", target).args(["--mcp-toolset", "full"]));
+        assert_eq!(
+            json(&config)["mcpServers"]["zvec_grep"],
+            json!({"command":"zg", "args":["--server","--stdio","--mcp-toolset","full"], "timeoutSeconds":600})
+        );
+    }
+    let rules = fs::read_to_string(&guidance).expect("installed guidance");
+    assert_eq!(rules.matches("ZVEC_GREP_START").count(), 1);
+    assert!(rules.contains("call_mcp_tool"));
+    let mut custom = json(&config);
+    custom["mcpServers"]["zvec_grep"]["disabled"] = json!(true);
+    fs::write(&config, custom.to_string()).expect("custom settings");
+    run_ok(command("--install", "agy").args([
+        "--mcp-transport",
+        "http",
+        "--mcp-tool-timeout",
+        "61",
+    ]));
+    assert_eq!(
+        json(&config)["mcpServers"]["zvec_grep"],
+        json!({"serverUrl":"http://127.0.0.1:9912/mcp","timeoutSeconds":61,"disabled":true})
+    );
+    for _ in 0..2 {
+        run_ok(&mut command("--uninstall", "antigravity"));
+        assert_eq!(json(&config), original);
+        assert_eq!(
+            fs::read_to_string(&guidance).expect("rules").trim(),
+            "# My rules"
+        );
+    }
+    let foreign = json!({"mcpServers":{"zvec_grep":{"serverUrl":"https://other.example/mcp"}}});
+    fs::write(&config, foreign.to_string()).expect("foreign server");
+    let result = command("--install", "antigravity")
+        .output()
+        .expect("run zg");
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("--force"));
+    run_ok(&mut command("--uninstall", "antigravity"));
+    assert_eq!(json(&config), foreign);
+    run_ok(command("--install", "antigravity").arg("--force"));
+    assert_eq!(json(&config)["mcpServers"]["zvec_grep"]["command"], "zg");
+}
+
+#[test]
+fn antigravity_rejects_http_token_env_before_modifying_any_target() {
+    let temporary = TempDir::new().expect("tempdir");
+    let home = temporary.path();
+    let output = zg()
+        .args([
+            "--install",
+            "--target",
+            "cursor,agy",
+            "--yes",
+            "--mcp-transport",
+            "http",
+            "--mcp-token-env",
+            "TEST_TOKEN",
+        ])
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .env("CURSOR_CONFIG_DIR", home.join(".cursor"))
+        .output()
+        .expect("run zg");
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("does not support --mcp-token-env"));
+    assert!(!home.join(".cursor/mcp.json").exists());
+    assert!(!home.join(".gemini/config/mcp_config.json").exists());
 }
 
 #[test]

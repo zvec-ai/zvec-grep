@@ -21,6 +21,7 @@ use crate::{
     write_message,
 };
 
+mod antigravity;
 mod upgrade;
 pub use upgrade::{
     IntegrationLaunch, IntegrationUpgradeEntry, IntegrationUpgradeEntryKind,
@@ -109,10 +110,11 @@ enum Agent {
     VsCode,
     Grok,
     Pi,
+    Antigravity,
 }
 
 impl Agent {
-    const ALL: [Self; 10] = [
+    const ALL: [Self; 11] = [
         Self::Claude,
         Self::Codex,
         Self::OpenCode,
@@ -123,6 +125,7 @@ impl Agent {
         Self::VsCode,
         Self::Grok,
         Self::Pi,
+        Self::Antigravity,
     ];
 
     const fn label(self) -> &'static str {
@@ -137,6 +140,7 @@ impl Agent {
             Self::VsCode => "VS Code",
             Self::Grok => "Grok Build",
             Self::Pi => "Pi",
+            Self::Antigravity => "Antigravity",
         }
     }
 
@@ -152,6 +156,7 @@ impl Agent {
             Self::VsCode => "vscode",
             Self::Grok => "grok",
             Self::Pi => "pi",
+            Self::Antigravity => "antigravity",
         }
     }
 }
@@ -208,6 +213,11 @@ pub fn execute_install(args: &InstallArgs) -> Result<InstallOutcome, InstallErro
         });
     }
     let transport = resolve_transport(args.transport, args.yes)?;
+    if agents.contains(&Agent::Antigravity) && args.mcp_token_env.is_some() {
+        return Err(InstallError::Message(
+            "Antigravity does not support --mcp-token-env in its global MCP config. Use stdio or configure HTTP authentication in Antigravity.".to_owned(),
+        ));
+    }
     let options = AgentOptions {
         launcher: args.launcher.clone(),
         force: args.force,
@@ -609,6 +619,9 @@ fn agents_from_tokens(
             "10" | "pi" => {
                 selected.insert(Agent::Pi);
             }
+            "11" | "antigravity" | "agy" => {
+                selected.insert(Agent::Antigravity);
+            }
             _ => {
                 return Err(InstallError::Message(format!(
                     "Unknown install target: {token}"
@@ -646,6 +659,11 @@ fn detect_agents() -> BTreeSet<Agent> {
             Agent::Grok => executable_available("grok") || grok_home().exists(),
             Agent::Pi => {
                 executable_available("pi") || resolve_pi_home().is_ok_and(|home| home.is_dir())
+            }
+            Agent::Antigravity => {
+                executable_available("agy")
+                    || executable_available("antigravity")
+                    || antigravity::config_path().is_file()
             }
         })
         .collect()
@@ -770,6 +788,7 @@ fn install_agent(agent: Agent, options: &AgentOptions) -> Result<AgentInstallRes
         Agent::VsCode => return install_vscode(options),
         Agent::Grok => return install_grok(options),
         Agent::Pi => return install_pi(options),
+        Agent::Antigravity => return antigravity::install(options),
     }?;
     Ok(AgentInstallResult::default())
 }
@@ -786,6 +805,7 @@ fn uninstall_agent(agent: Agent) -> Result<(), InstallError> {
         Agent::VsCode => uninstall_vscode(),
         Agent::Grok => uninstall_grok(),
         Agent::Pi => uninstall_pi(),
+        Agent::Antigravity => antigravity::uninstall(),
     }
 }
 
@@ -1204,7 +1224,7 @@ fn uninstall_claude() -> Result<(), InstallError> {
     } else {
         home_dir().join(".claude.json")
     };
-    remove_strict_json_server(&mcp_path, "mcpServers")?;
+    remove_strict_json_server(&mcp_path, is_managed_json_server)?;
     update_claude_permission(&directory.join("settings.json"), false)?;
     remove_marked_file(&directory.join("CLAUDE.md"), GUIDANCE_START, GUIDANCE_END)
 }
@@ -1475,7 +1495,7 @@ fn install_copilot(options: &AgentOptions) -> Result<(), InstallError> {
 fn uninstall_copilot() -> Result<(), InstallError> {
     remove_marked_file(&copilot_cli_guidance_path(), GUIDANCE_START, GUIDANCE_END)?;
     if !file_has_managed_block(&vscode_guidance_path())? {
-        remove_strict_json_server(&copilot_config_path(), "mcpServers")?;
+        remove_strict_json_server(&copilot_config_path(), is_managed_json_server)?;
     }
     Ok(())
 }
@@ -1610,7 +1630,7 @@ fn uninstall_vscode() -> Result<(), InstallError> {
     }
     remove_vscode_guidance(&vscode_guidance_path())?;
     if !file_has_managed_block(&copilot_cli_guidance_path())? {
-        remove_strict_json_server(&copilot_config_path(), "mcpServers")?;
+        remove_strict_json_server(&copilot_config_path(), is_managed_json_server)?;
     }
     Ok(())
 }
@@ -1909,24 +1929,21 @@ fn preflight_strict_json_server(
     )
 }
 
-fn remove_strict_json_server(path: &Path, container_key: &str) -> Result<(), InstallError> {
+fn remove_strict_json_server(path: &Path, managed: fn(&Value) -> bool) -> Result<(), InstallError> {
     let source = read_if_exists(path)?;
     if source.trim().is_empty() {
         return Ok(());
     }
     let mut root = parse_json_object(path, &source)?;
-    let Some(container) = root.get_mut(container_key).and_then(Value::as_object_mut) else {
+    let Some(container) = root.get_mut("mcpServers").and_then(Value::as_object_mut) else {
         return Ok(());
     };
-    if !container
-        .get("zvec_grep")
-        .is_some_and(is_managed_json_server)
-    {
+    if !container.get("zvec_grep").is_some_and(managed) {
         return Ok(());
     }
     container.shift_remove("zvec_grep");
     if container.is_empty() {
-        root.shift_remove(container_key);
+        root.shift_remove("mcpServers");
     }
     write_json_object(path, &root)
 }

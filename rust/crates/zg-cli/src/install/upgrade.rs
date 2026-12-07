@@ -10,10 +10,10 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use super::{
-    InstallError, atomic_write, copilot_config_path, env_path, env_path_non_empty, grok_home,
-    home_dir, install_theme, jsonc_set_path, parse_json_object, parse_jsonc_object_options,
-    qoder_ide_path, resolve_atomic_target, resolve_opencode_config, resolve_pi_home,
-    resolve_qwen_home, vscode_config_paths,
+    InstallError, antigravity, atomic_write, copilot_config_path, env_path, env_path_non_empty,
+    grok_home, home_dir, install_theme, jsonc_set_path, parse_json_object,
+    parse_jsonc_object_options, qoder_ide_path, resolve_atomic_target, resolve_opencode_config,
+    resolve_pi_home, resolve_qwen_home, vscode_config_paths,
 };
 use crate::{
     ColorMode, InstallArgs, MessageKind,
@@ -339,6 +339,7 @@ fn configuration_files() -> Vec<Result<ConfigFile, InstallError>> {
         ),
         json(qoder_ide_path(), "mcpServers", Format::Jsonc),
         json(copilot_config_path(), "mcpServers", Format::Json),
+        json(antigravity::config_path(), "mcpServers", Format::Json),
         resolve_pi_home().map(|path| ConfigFile {
             path: path.join("mcp.json"),
             container: "mcpServers",
@@ -483,6 +484,7 @@ fn launch(name: &str, server: &Value) -> Launch {
     if server
         .get("url")
         .or_else(|| server.get("httpUrl"))
+        .or_else(|| server.get("serverUrl"))
         .and_then(Value::as_str)
         .is_some()
     {
