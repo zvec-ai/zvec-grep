@@ -603,14 +603,7 @@ impl LlamaCppEmbeddingModel {
             .await??;
         loaded
             .contexts
-            .run_with_lease(
-                prepared,
-                context_size,
-                options.execution_concurrency,
-                options.execution_scope.clone(),
-                options.signal.as_ref(),
-                options.execution_lease.clone(),
-            )
+            .run_with_lease(prepared, context_size, options)
             .await
     }
 }

@@ -59,8 +59,28 @@ async fn queries_precede_documents() {
         panic!("query ready")
     };
     assert_eq!(selected.options.purpose, EmbeddingPurpose::Query);
-    assert_eq!(state.documents.len(), 1);
+    assert_eq!(state.pending.len(EmbeddingPurpose::Document), 1);
     assert!(matches!(state.next_eligible(|_| true), Work::Infer(_)));
+}
+
+#[tokio::test]
+async fn a_long_query_stream_does_not_force_an_expensive_document_batch() {
+    let queue = InferenceQueue::default();
+    let mut state = QueueState::default();
+    let (document, _doc) = request(&queue, EmbeddingPurpose::Document, 64).await;
+    state.push_back(document);
+    for _ in 0..512 {
+        let (query, _query) = request(&queue, EmbeddingPurpose::Query, 64).await;
+        state.push_back(query);
+        let Work::Infer(selected) = state.next_eligible(|_| true) else {
+            panic!("query ready");
+        };
+        assert_eq!(selected.options.purpose, EmbeddingPurpose::Query);
+    }
+    let Work::Infer(selected) = state.next_eligible(|_| true) else {
+        panic!("document ready after queries");
+    };
+    assert_eq!(selected.options.purpose, EmbeddingPurpose::Document);
 }
 
 #[tokio::test]
@@ -86,7 +106,7 @@ async fn each_request_runs_immediately_with_its_original_batch_shape() {
                 (rows, width)
             );
         }
-        assert!(state.documents.is_empty());
+        assert_eq!(state.pending.len(EmbeddingPurpose::Document), 0);
     }
 }
 
@@ -248,7 +268,12 @@ async fn dropping_a_worker_releases_pending_calls_without_stopping_a_new_generat
         generation: 1,
     });
     assert!(lock_std_mutex(&queue.state).running);
-    assert_eq!(lock_std_mutex(&queue.state).queries.len(), 1);
+    assert_eq!(
+        lock_std_mutex(&queue.state)
+            .pending
+            .len(EmbeddingPurpose::Query),
+        1
+    );
     drop(DriverGuard {
         queue: Arc::clone(&queue),
         generation: 2,
@@ -301,14 +326,14 @@ async fn single_lane_waiter_does_not_block_a_two_lane_request_or_an_eligible_que
         panic!("eligible C2 request");
     };
     assert_eq!(selected.options.execution_concurrency, 2);
-    assert_eq!(state.documents.len(), 1);
-    assert_eq!(state.queries.len(), 1);
+    assert_eq!(state.pending.len(EmbeddingPurpose::Document), 1);
+    assert_eq!(state.pending.len(EmbeddingPurpose::Query), 1);
     // Once lane 0 becomes available, the query wins over the waiting document.
     let Work::Infer(selected) = state.next_eligible(|_| true) else {
         panic!("eligible query");
     };
     assert_eq!(selected.options.purpose, EmbeddingPurpose::Query);
-    assert_eq!(state.documents.len(), 1);
+    assert_eq!(state.pending.len(EmbeddingPurpose::Document), 1);
     assert!(matches!(state.next_eligible(|_| false), Work::Blocked));
 }
 
