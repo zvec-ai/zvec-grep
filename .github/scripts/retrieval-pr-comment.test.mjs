@@ -12,6 +12,7 @@ import {
   pdfComparisonIdentity,
 } from "../../benchmarks/zg-retrieval/reports/pdf.mjs";
 import { pdfReport } from "../../benchmarks/zg-retrieval/test/fixtures/pdf-suite.mjs";
+import { copyHarnessWithoutPdfSources } from "../../benchmarks/zg-retrieval/test/fixtures/pdf-source-isolation.mjs";
 import { summarizeIndexCounts } from "../../benchmarks/zg-retrieval/core/index-counts.mjs";
 import { summarizeIndexSettings } from "../../benchmarks/zg-retrieval/core/index-settings.mjs";
 import { pilotCorpusIds } from "../../benchmarks/zg-retrieval/expansion/datasets.mjs";
@@ -181,6 +182,46 @@ function sixSuiteReport(profile = "small") {
     });
   return value;
 }
+
+test("a successful run with missing trusted PDF sources publishes failure instead of Complete", async (t) => {
+  const report = sixSuiteReport();
+  assert.equal(
+    validateComparison(report, request, { includesPdf: true }).status,
+    "success",
+  );
+  const directory = await copyHarnessWithoutPdfSources(t);
+  await writeFile(
+    join(directory, "input.json"),
+    JSON.stringify({
+      run: { id: 123, run_attempt: 1, conclusion: "success" },
+      request,
+      report,
+      serverUrl: "https://github.com",
+      repository: "Cuiyus/zvec-grep",
+      comparisonVersion: { includesPdf: true },
+    }),
+  );
+  const child = spawnSync(
+    process.execPath,
+    [
+      "--input-type=module",
+      "-e",
+      `
+    import assert from "node:assert/strict";
+    import { readFile } from "node:fs/promises";
+    import { commentBody, validateComparison } from "./.github/scripts/retrieval-pr-comment.mjs";
+    const input = JSON.parse(await readFile("input.json", "utf8"));
+    assert.throws(() => validateComparison(input.report, input.request, input.comparisonVersion), /HR sources are not prepared/);
+    const body = commentBody(input);
+    assert.ok(body.includes("Failed / incomplete"));
+    assert.ok(body.includes("Missing or invalid results are not zero scores"));
+    assert.doesNotMatch(body, /✅ Complete/);
+  `,
+    ],
+    { cwd: directory, encoding: "utf8" },
+  );
+  assert.equal(child.status, 0, child.stderr);
+});
 
 test("current pinned workflow requires all eighteen rows and validates PDF identity and metrics", async (t) => {
   const x = await fixture(t);

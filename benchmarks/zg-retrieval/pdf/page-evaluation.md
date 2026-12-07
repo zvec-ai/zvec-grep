@@ -5,9 +5,9 @@ select, download or filter a dataset. Corpus preparation and relevance review
 must be completed before acquisition. The default embedding remains
 `local/bekko-256-int8` on CPU.
 
-This is a separate protocol from the [existing text-evidence pilot](README.md).
-Its K counts distinct pages, while the pilot's K counts native entities. Existing
-pilot results and the same-file-penalty experiment are not rewritten.
+This is a separate protocol from the [archived text-evidence pilot](https://github.com/zvec-ai/zvec-grep/blob/837a2dba455359ca72d3630245ea4a649185652a/benchmarks/zg-retrieval/pdf/README.md).
+Its K counts distinct pages, while the pilot's K counts native entities. The
+archived pilot results and same-file-penalty experiment retain their original rules.
 
 ## Inputs
 

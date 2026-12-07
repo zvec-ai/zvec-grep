@@ -29,7 +29,10 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+      - name: Prepare trusted PDF source records
+        uses: ./.github/actions/retrieval-pdf-sources
       - name: Download PR identity
+        if: always() && !cancelled()
         continue-on-error: true
         uses: actions/download-artifact@v8
         with:
@@ -38,6 +41,7 @@ jobs:
           github-token: ${{ github.token }}
           run-id: ${{ github.event.workflow_run.id }}
       - name: Download version comparison
+        if: always() && !cancelled()
         continue-on-error: true
         uses: actions/download-artifact@v8
         with:
@@ -46,6 +50,7 @@ jobs:
           github-token: ${{ github.token }}
           run-id: ${{ github.event.workflow_run.id }}
       - name: Publish or update the PR result comment
+        if: always() && !cancelled()
         uses: actions/github-script@v8
         env:
           RETRIEVAL_COMMENT_REPORTS: ${{ runner.temp }}/retrieval-pr-comment

@@ -25,8 +25,17 @@ export function loadFrozenInputs() {
   const lockBytes = bytes("source.lock.json"),
     lock = JSON.parse(lockBytes);
   const readFrozen = (name) => {
-    const value = bytes(name),
-      identity = lock.frozen_files[name];
+    let value;
+    try {
+      value = bytes(`.generated/${name}`);
+    } catch (error) {
+      if (error.code !== "ENOENT") throw error;
+      throw new Error(
+        "HR sources are not prepared. Run python3 benchmarks/zg-retrieval/pdf/hr/prepare.py --sources-only --cache .cache/pdf-hr-downloads",
+        { cause: error },
+      );
+    }
+    const identity = lock.frozen_files[name];
     assert.equal(
       value.length,
       identity.bytes,

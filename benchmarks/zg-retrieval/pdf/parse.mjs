@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { stripVTControlCharacters } from "node:util";
 import { isAbsolute, relative, resolve } from "node:path";
-import { validateBox } from "./score.mjs";
+import { validateBox } from "./box.mjs";
 
 const number = "[+-]?(?:\\d+(?:\\.\\d*)?|\\.\\d+)(?:[eE][+-]?\\d+)?";
 const pointPageRecord = new RegExp(

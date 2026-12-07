@@ -6,7 +6,7 @@ Attribution: ViDoRe v3 authors and the European Union reports' authors and
 publishers. The dataset is licensed under
 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
 Original publisher URLs and per-document licenses are retained in
-`manifest.frozen.json`. Original PDFs are downloaded from this pinned dataset
+the generated `manifest.frozen.json`. Original PDFs are downloaded from this pinned dataset
 revision and are not included in Git.
 
 The preparation selects every original English query and its complete relevance

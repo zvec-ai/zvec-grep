@@ -250,11 +250,20 @@ function buildPdfPair(baseline, candidate) {
   const known =
     checked.find(Boolean) ??
     reports.find((report) => ["small", "full"].includes(report?.profile));
-  const profile = known ? getPdfProfile(known.profile) : null;
-  return {
-    baseline: buildPdfSide(baseline, profile),
-    candidate: buildPdfSide(candidate, profile),
-  };
+  try {
+    const profile = known ? getPdfProfile(known.profile) : null;
+    return {
+      baseline: buildPdfSide(baseline, profile),
+      candidate: buildPdfSide(candidate, profile),
+    };
+  } catch (error) {
+    const unavailable = () => ({
+      summary: null,
+      tasks: [],
+      error: `PDF population unavailable: ${error.message}`,
+    });
+    return { baseline: unavailable(), candidate: unavailable() };
+  }
 }
 
 export async function buildTraceData({ baseline, candidate, metadata = {} }) {

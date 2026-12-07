@@ -10,32 +10,19 @@ import {
 } from "./select-small.mjs";
 
 export { serializeProfileJson };
-const frozen = loadFrozenInputs();
-const { lock, manifest } = frozen;
+const lockBytes = readFileSync(new URL("source.lock.json", import.meta.url));
+const lock = JSON.parse(lockBytes);
 const selectionBytes = readFileSync(new URL("small.json", import.meta.url));
 const selection = JSON.parse(selectionBytes);
 assert.equal(selection.schema_version, 1);
 assert.equal(selection.profile, "small");
 assert.equal(selection.selection_version, "hr-small-metadata-v1");
 assert.equal(selection.seed, SMALL_SEED);
-assert.equal(selection.source_lock_sha256, frozen.source_lock_sha256);
+assert.equal(selection.source_lock_sha256, sha256(lockBytes));
 assert.deepEqual(selection.dataset, lock.dataset);
 assert.equal(selection.query_ids.length, 50);
 assert.equal(new Set(selection.query_ids).size, 50);
 const selectedIds = new Set(selection.query_ids);
-const metadata = selectionMetadata(frozen);
-const selectedMetadata = metadata.filter((r) => selectedIds.has(r.id));
-assert.equal(selectedMetadata.length, 50, "Unknown query in HR small profile");
-assert.deepEqual(
-  selection.query_ids,
-  selectedMetadata.map((r) => r.id),
-  "HR small IDs must be in original numeric order",
-);
-assert.deepEqual(
-  selection.coverage,
-  summarizeSelection(selectedMetadata),
-  "HR small coverage changed",
-);
 
 export const PDF_CORPUS_ID = `${lock.dataset.id}@${lock.dataset.revision}`;
 export const PDF_PROFILES = Object.freeze({
@@ -46,8 +33,35 @@ export const PDF_PROFILES = Object.freeze({
   }),
 });
 
-export function getPdfProfile(name = "full") {
-  assert.ok(Object.hasOwn(PDF_PROFILES, name), `Unknown PDF profile: ${name}`);
+let frozen;
+function frozenInputs() {
+  if (frozen) return frozen;
+  const loaded = loadFrozenInputs();
+  const metadata = selectionMetadata(loaded);
+  const selectedMetadata = metadata.filter((r) => selectedIds.has(r.id));
+  assert.equal(
+    selectedMetadata.length,
+    50,
+    "Unknown query in HR small profile",
+  );
+  assert.deepEqual(
+    selection.query_ids,
+    selectedMetadata.map((r) => r.id),
+    "HR small IDs must be in original numeric order",
+  );
+  assert.deepEqual(
+    selection.coverage,
+    summarizeSelection(selectedMetadata),
+    "HR small coverage changed",
+  );
+  // Validate the full projection even when the first requested profile is small.
+  profileFromInputs("full", loaded);
+  frozen = loaded;
+  return frozen;
+}
+
+function profileFromInputs(name, frozen) {
+  const { manifest } = frozen;
   const queries = frozen.queries
     .filter((q) => name === "full" || selectedIds.has(String(q.query_id)))
     .map(({ query_id, query }) => ({ id: String(query_id), query }));
@@ -103,4 +117,7 @@ export function getPdfProfile(name = "full") {
   };
 }
 
-getPdfProfile("full"); // Fail closed if serialization drifts from the original frozen inputs.
+export function getPdfProfile(name = "full") {
+  assert.ok(Object.hasOwn(PDF_PROFILES, name), `Unknown PDF profile: ${name}`);
+  return profileFromInputs(name, frozenInputs());
+}

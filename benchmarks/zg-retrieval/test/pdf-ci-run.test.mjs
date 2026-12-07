@@ -20,8 +20,10 @@ import {
 } from "../pdf/ci-run.mjs";
 import { candidateIdentity } from "../pdf/page-run.mjs";
 import { fileHash } from "../core/io.mjs";
-import { PDF_MODES, PDF_QUERIES, validatePdfReport } from "../reports/pdf.mjs";
+import { PDF_MODES, validatePdfReport } from "../reports/pdf.mjs";
 import { getPdfProfile, serializeProfileJson } from "../pdf/hr/profiles.mjs";
+
+const PDF_QUERIES = getPdfProfile("full").queries;
 
 async function temporary(t) {
   const path = await mkdtemp(join(tmpdir(), "pdf-ci-"));
@@ -94,7 +96,10 @@ async function fullPreparedFixture(root) {
     "corpus-map.json",
   ])
     await copyFile(
-      new URL(`../pdf/hr/${name}`, import.meta.url),
+      new URL(
+        `../pdf/hr/${["source.lock.json", "corpus-map.json"].includes(name) ? "" : ".generated/"}${name}`,
+        import.meta.url,
+      ),
       join(records, name),
     );
   await copyFile(

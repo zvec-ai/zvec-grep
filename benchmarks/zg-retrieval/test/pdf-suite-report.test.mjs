@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { Script } from "node:vm";
 import { fileURLToPath } from "node:url";
 import { pdfReport } from "./fixtures/pdf-suite.mjs";
+import { copyHarnessWithoutPdfSources } from "./fixtures/pdf-source-isolation.mjs";
 import { getPdfProfile } from "../pdf/hr/profiles.mjs";
 import {
   PDF_METRICS,
@@ -372,5 +373,143 @@ test("public combined entry point writes failed N/A artifacts and exits nonzero 
   assert.match(
     await readFile(join(dir, "out/summary.md"), "utf8"),
     /Scores: N\/A/,
+  );
+});
+
+test("missing generated sources keep report imports available and reject saved successful PDF evidence", async (t) => {
+  const dir = await copyHarnessWithoutPdfSources(t);
+  const report = pdfReport(undefined, 1, "small");
+  await writeFile(join(dir, "pdf.json"), JSON.stringify(report));
+  const child = spawnSync(
+    process.execPath,
+    [
+      "--input-type=module",
+      "-e",
+      `
+    import assert from "node:assert/strict";
+    import { readFile, writeFile } from "node:fs/promises";
+    await import("./.github/scripts/retrieval-pr-comment.mjs");
+    await import("./benchmarks/zg-retrieval/expansion/compare.mjs");
+    const { buildCombined, markdownCombined } = await import("./benchmarks/zg-retrieval/expansion/combined.mjs");
+    const { buildTraceData } = await import("./benchmarks/zg-retrieval/reports/trace-data.mjs");
+    const { renderGoldTrace } = await import("./benchmarks/zg-retrieval/reports/trace-html.mjs");
+    const { getPdfProfile } = await import("./benchmarks/zg-retrieval/pdf/hr/profiles.mjs");
+    assert.throws(() => getPdfProfile("small"), /HR sources are not prepared/);
+    const report = JSON.parse(await readFile("pdf.json", "utf8"));
+    const result = await buildCombined({pdf: report, candidateCommit: report.candidate_commit});
+    assert.equal(result.status, "failed");
+    assert.equal(result.pdf.status, "invalid");
+    assert.equal(result.pdf.report, null);
+    assert.match(result.pdf.error, /HR sources are not prepared/);
+    const markdown = markdownCombined(result);
+    assert.ok(markdown.includes("Failed / incomplete"));
+    assert.ok(markdown.includes("Scores: N/A"));
+    assert.doesNotMatch(markdown, /✅ Complete/);
+    const trace = await buildTraceData({baseline: {reports: {pdf: report}}, candidate: {reports: {pdf: report}}});
+    const pdf = trace.suites.find(suite => suite.id === "pdf");
+    for (const side of [pdf.baseline, pdf.candidate]) {
+      assert.equal(side.summary, null);
+      assert.deepEqual(side.tasks, []);
+      assert.match(side.error, /HR sources are not prepared/);
+    }
+    await writeFile("trace.html", await renderGoldTrace(trace));
+  `,
+    ],
+    { cwd: dir, encoding: "utf8" },
+  );
+  assert.equal(child.status, 0, child.stderr);
+  assert.match(
+    await readFile(join(dir, "trace.html"), "utf8"),
+    /HR sources are not prepared/,
+  );
+
+  const cli = spawnSync(
+    process.execPath,
+    [
+      join(dir, "benchmarks/zg-retrieval/ci-report.mjs"),
+      ...["zg", "beir", "duretrieval", "quarry", "aacr", "pdf"].flatMap(
+        (suite) => [`--${suite}`, join(dir, `${suite}.json`)],
+      ),
+      "--output",
+      join(dir, "out"),
+    ],
+    { cwd: dir, encoding: "utf8" },
+  );
+  assert.equal(cli.status, 1, cli.stderr);
+  const summary = JSON.parse(
+    await readFile(join(dir, "out/summary.json"), "utf8"),
+  );
+  assert.equal(summary.status, "failed");
+  assert.equal(summary.pdf.status, "invalid");
+  assert.match(summary.pdf.error, /HR sources are not prepared/);
+  assert.match(
+    await readFile(join(dir, "out/summary.md"), "utf8"),
+    /Scores: N\/A/,
+  );
+});
+
+test("comparison CLI without generated sources writes failed JSON, Markdown and HTML for saved run inputs", async (t) => {
+  const dir = await copyHarnessWithoutPdfSources(t);
+  for (const side of ["baseline", "candidate"]) {
+    const input = join(dir, side);
+    await mkdir(join(input, "reports"), { recursive: true });
+    await writeFile(
+      join(input, "summary.json"),
+      JSON.stringify({
+        schema_version: 2,
+        status: "success",
+        candidate: { commit: "a".repeat(40) },
+      }),
+    );
+    await writeFile(
+      join(input, "reports/pdf.json"),
+      JSON.stringify(pdfReport(undefined, 1, "small")),
+    );
+    for (const suite of ["zg", "beir", "duretrieval", "quarry", "aacr"])
+      await writeFile(
+        join(input, `reports/${suite}.json`),
+        JSON.stringify(
+          suite === "zg"
+            ? { repositories: [{ candidate_commit: "a".repeat(40) }] }
+            : {},
+        ),
+      );
+  }
+  const child = spawnSync(
+    process.execPath,
+    [
+      join(dir, "benchmarks/zg-retrieval/compare.mjs"),
+      "--baseline",
+      join(dir, "baseline"),
+      "--candidate",
+      join(dir, "candidate"),
+      "--output",
+      join(dir, "out"),
+    ],
+    {
+      cwd: dir,
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        RETRIEVAL_BASELINE_REPOSITORY: "upstream/zg",
+        RETRIEVAL_CANDIDATE_REPOSITORY: "upstream/zg",
+        RETRIEVAL_BASELINE_COMMIT: "a".repeat(40),
+        RETRIEVAL_CANDIDATE_COMMIT: "a".repeat(40),
+        RETRIEVAL_COMPARISON_JOBS: "{}",
+      },
+    },
+  );
+  assert.equal(child.status, 1, child.stderr);
+  const summary = JSON.parse(
+    await readFile(join(dir, "out/summary.json"), "utf8"),
+  );
+  assert.equal(summary.status, "failed");
+  assert.deepEqual(summary.rows, []);
+  const markdown = await readFile(join(dir, "out/summary.md"), "utf8");
+  assert.match(markdown, /Failed \/ incomplete/);
+  assert.doesNotMatch(markdown, /✅ Complete/);
+  assert.match(
+    await readFile(join(dir, "out/retrieval-trace.html"), "utf8"),
+    /Missing or invalid evidence is shown as N\/A/,
   );
 });

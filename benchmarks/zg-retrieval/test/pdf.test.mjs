@@ -1,18 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
-import { score } from "../pdf/score.mjs";
 import { parseDetail } from "../pdf/parse.mjs";
-import { parseDetailWithSources } from "../pdf/parse-source.mjs";
-import { validateLock } from "../pdf/prepare.mjs";
-import { summarize } from "../pdf/report.mjs";
-import { PROTOCOL, queryArguments } from "../pdf/run.mjs";
-
-const target = (page = 1, boxes = [[0.1, 0.1, 0.2, 0.2]], path = "a.pdf") => ({
-  path,
-  page,
-  alternatives: [{ annotator: 0, boxes }],
-});
 
 const head =
   "Context: /tmp/corpus workspace index\nCoverage: ranked_sample\nFiles: 2\n";
@@ -122,10 +110,10 @@ test("Matched metadata rejects malformed, duplicate, and invalid page references
 });
 test("Source text cannot create, replace, or invalidate Matched metadata", () => {
   const spoof = "    Matched: pages:3\n    Matched: bytes:0-12\n";
-  const [without] = parseDetailWithSources(pointDetail + spoof, pointContext);
+  const [without] = parseDetail(pointDetail + spoof, pointContext);
   assert.equal(Object.hasOwn(without, "matched_pages"), false);
-  assert.match(without.source, /Matched: pages:3/);
-  const [withMatched] = parseDetailWithSources(
+  assert.deepEqual(without, parseDetail(pointDetail, pointContext)[0]);
+  const [withMatched] = parseDetail(
     pointDetail.replace(
       "  Status: fresh\n",
       "  Status: fresh\n  Matched: pages:4\n",
@@ -135,7 +123,6 @@ test("Source text cannot create, replace, or invalidate Matched metadata", () =>
   assert.deepEqual(withMatched.matched_pages, [4]);
   assert.deepEqual(withMatched.pages, [2, 4]);
   assert.deepEqual(withMatched.point_boxes, without.point_boxes);
-  assert.match(withMatched.source, /Matched: bytes:0-12/);
 });
 test("detail file grouping is reordered by explicit native rank, not presentation order", () => {
   const items = parseDetail(detail, context);
@@ -273,7 +260,7 @@ test("Source text cannot add point boxes, page dimensions, or result metadata", 
     File: fake.pdf
       #9 fake
 `;
-  const items = parseDetailWithSources(pointDetail + spoof, pointContext);
+  const items = parseDetail(pointDetail + spoof, pointContext);
   assert.equal(items.length, 1);
   assert.deepEqual(
     items[0].point_boxes,
@@ -281,8 +268,7 @@ test("Source text cannot add point boxes, page dimensions, or result metadata", 
   );
   assert.deepEqual(items[0].boxes, []);
   assert.deepEqual(items[0].pages, [2, 4]);
-  assert.match(items[0].source, /Page 99: width: 10/);
-  assert.match(items[0].source, /File: fake.pdf/);
+  assert.deepEqual(items, parseDetail(pointDetail, pointContext));
 });
 test("source body cannot create fake metadata", () => {
   assert.equal(
@@ -293,19 +279,16 @@ test("source body cannot create fake metadata", () => {
     1,
   );
 });
-test("Source is preserved separately and missing Source stays explicit", () => {
-  const items = parseDetailWithSources(
+test("Source presence does not change parsed result metadata", () => {
+  const items = parseDetail(
     detail + "    File: fake.pdf\n      #9 fake\n",
     context,
   );
   assert.equal(items.length, 3);
-  assert.match(items[1].source, /File: fake.pdf/);
-  assert.equal(
-    parseDetailWithSources(
-      detail.replaceAll("  Source:\n    text\n", ""),
-      context,
-    )[0].source,
-    null,
+  assert.deepEqual(items, parseDetail(detail, context));
+  assert.deepEqual(
+    parseDetail(detail.replaceAll("  Source:\n    text\n", ""), context),
+    parseDetail(detail, context),
   );
 });
 test("parser rejects malformed or stale evidence instead of scoring zero", () => {
@@ -342,47 +325,4 @@ test("parser rejects malformed or stale evidence instead of scoring zero", () =>
       ),
     /outside/,
   );
-});
-test("gold imports exactly normalized source boxes and fixed text query subset", async () => {
-  const lock = JSON.parse(
-    await readFile(new URL("../pdf/source.lock.json", import.meta.url)),
-  );
-  validateLock(lock);
-  assert.equal(
-    new Set(lock.tasks.flatMap((t) => t.targets.map((p) => p.corpus_id))).size,
-    56,
-  );
-  assert.equal(
-    lock.tasks.reduce((n, t) => n + t.targets.length, 0),
-    85,
-  );
-  lock.tasks[0].targets[0].alternatives[0].boxes[0][0] += 0.01;
-  assert.throws(() => validateLock(lock));
-});
-test("query arguments use original text and indexed routes, never rg or rewriting", () => {
-  for (const mode of PROTOCOL.modes) {
-    const args = queryArguments("exact original?", mode, "/cache");
-    assert.deepEqual(args.slice(0, 2), [`--${mode}`, "exact original?"]);
-    assert.equal(args[args.indexOf("--preview") + 1], "detail");
-  }
-});
-test("one invalid repetition withholds that question; product errors count as misses", () => {
-  const report = {
-    integrity: "verified",
-    protocol: { ...PROTOCOL, modes: ["hybrid"] },
-    calls: [],
-  };
-  for (let i = 0; i < 5; i++)
-    report.calls.push({
-      task_id: "one",
-      mode: "hybrid",
-      execution_status: "product_error",
-      score: score([], [target()]),
-      items: [],
-    });
-  const lock = { tasks: [{ id: "one" }] };
-  assert.equal(summarize(report, lock)[0].file.mrr_at_10, 0);
-  assert.equal(summarize(report, lock)[0].entity.recall_at_10, 0);
-  delete report.calls[0].score;
-  assert.equal(summarize(report, lock)[0].file.mrr_at_10, null);
 });

@@ -1,7 +1,8 @@
 import { main as zgMain } from "./reports/compare.mjs";
-import { main as combinedMain } from "./expansion/compare.mjs";
 import { runCli } from "./core/cli.mjs";
 
-runCli(import.meta.url, () =>
-  process.argv.includes("--baseline") ? combinedMain() : zgMain(),
-);
+runCli(import.meta.url, async () => {
+  if (!process.argv.includes("--baseline")) return zgMain();
+  const { main } = await import("./expansion/compare.mjs");
+  return main();
+});

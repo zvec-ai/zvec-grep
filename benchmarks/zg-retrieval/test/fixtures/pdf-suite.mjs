@@ -1,7 +1,6 @@
 import { PAGE_PROTOCOL } from "../../pdf/page-ranking.mjs";
 import { getPdfProfile } from "../../pdf/hr/profiles.mjs";
 import {
-  PDF_GOLD,
   PDF_MODEL,
   PDF_MODES,
   PDF_PROTOCOL,
@@ -17,13 +16,14 @@ export function pdfReport(
   profile = "full",
 ) {
   const selected = getPdfProfile(profile);
+  const fullGold = getPdfProfile("full").gold;
   const rows = PDF_MODES.flatMap((mode) =>
     selected.queries.map(({ id, query }) => {
       const gold = selected.gold.get(id);
       const target = gold[0];
       const negatives = [
         ...new Map(
-          [...PDF_GOLD.values()].flat().map((g) => [g.id, g]),
+          [...fullGold.values()].flat().map((g) => [g.id, g]),
         ).values(),
       ].filter((g) => !gold.some((item) => item.id === g.id));
       const ordered =

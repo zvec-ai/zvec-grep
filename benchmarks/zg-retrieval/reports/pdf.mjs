@@ -40,7 +40,7 @@ const trustedBytes = (name) =>
 const lockBytes = trustedBytes("source.lock.json");
 const lock = JSON.parse(lockBytes);
 function frozen(name) {
-  const bytes = trustedBytes(name);
+  const bytes = trustedBytes(`.generated/${name}`);
   assert.equal(
     hash(bytes),
     lock.frozen_files[name].sha256,
@@ -53,23 +53,24 @@ function frozen(name) {
   );
   return JSON.parse(bytes);
 }
-const manifest = frozen("manifest.frozen.json");
-const fullProfile = getPdfProfile("full");
-// Compatibility aliases for full-population callers; suite execution uses an explicit profile.
-export const PDF_QUERIES = fullProfile.queries;
-export const PDF_INPUTS = fullProfile.inputs;
-export const PDF_CORPUS = fullProfile.corpus;
 export const PDF_CORPUS_ID = `${lock.dataset.id}@${lock.dataset.revision}`;
-const pages = new Map(manifest.pages.map((page) => [page.id, page]));
-export const PDF_GOLD = fullProfile.gold;
-assert.equal(PDF_QUERIES.length, PDF_CORPUS.queries);
-assert.equal(new Set(PDF_QUERIES.map(({ id }) => id)).size, PDF_CORPUS.queries);
-assert.equal(manifest.documents.length, PDF_CORPUS.documents);
-assert.equal(pages.size, PDF_CORPUS.pages);
-assert.equal(
-  [...PDF_GOLD.values()].reduce((n, gold) => n + gold.length, 0),
-  PDF_CORPUS.positive_qrels,
-);
+let pages;
+function trustedPages() {
+  if (pages) return pages;
+  const manifest = frozen("manifest.frozen.json");
+  const { queries, corpus, gold } = getPdfProfile("full");
+  const loaded = new Map(manifest.pages.map((page) => [page.id, page]));
+  assert.equal(queries.length, corpus.queries);
+  assert.equal(new Set(queries.map(({ id }) => id)).size, corpus.queries);
+  assert.equal(manifest.documents.length, corpus.documents);
+  assert.equal(loaded.size, corpus.pages);
+  assert.equal(
+    [...gold.values()].reduce((n, targets) => n + targets.length, 0),
+    corpus.positive_qrels,
+  );
+  pages = loaded;
+  return pages;
+}
 
 const mean = (values) =>
   values.length ? values.reduce((sum, n) => sum + n, 0) / values.length : null;
@@ -277,6 +278,7 @@ export function validatePdfReport(
   assert.equal(report.suite, "vidore-v3-hr", "Wrong PDF suite");
   validatePdfIdentity(report);
   const profile = getPdfProfile(report.profile);
+  const pages = trustedPages();
   assert.match(
     report.candidate_commit ?? "",
     /^[a-f0-9]{40}$/,

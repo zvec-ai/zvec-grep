@@ -1,7 +1,8 @@
 import { main as zgMain } from "./reports/ci.mjs";
-import { main as combinedMain } from "./expansion/combined.mjs";
 import { runCli } from "./core/cli.mjs";
 
-runCli(import.meta.url, () =>
-  process.argv.includes("--pdf") ? combinedMain() : zgMain(),
-);
+runCli(import.meta.url, async () => {
+  if (!process.argv.includes("--pdf")) return zgMain();
+  const { main } = await import("./expansion/combined.mjs");
+  return main();
+});

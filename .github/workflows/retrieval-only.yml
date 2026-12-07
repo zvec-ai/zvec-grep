@@ -113,6 +113,16 @@ jobs:
           python -m pip install \
             --requirement benchmarks/zg-retrieval/pdf/hr/requirements.txt \
             --requirement benchmarks/zg-retrieval/pdf/page-score-requirements.txt
+      - name: Cache pinned upstream source records
+        uses: actions/cache@v5
+        with:
+          path: ${{ runner.temp }}/pdf-hr-source-cache
+          key: retrieval-pdf-hr-sources-v1-${{ hashFiles('benchmarks/zg-retrieval/pdf/hr/source.lock.json') }}
+      - name: Reconstruct and verify trusted PDF source records
+        run: |
+          python benchmarks/zg-retrieval/pdf/hr/prepare.py \
+            --sources-only \
+            --cache "$RUNNER_TEMP/pdf-hr-source-cache"
       - name: Test retrieval metrics, replay protocols and upstream nDCG oracle
         run: node --test benchmarks/zg-retrieval/test/*.test.mjs
       - name: Test PDF preparation and the real CPU scoring backend
@@ -654,6 +664,9 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/retrieval-authorize
         id: access
+      - name: Prepare trusted PDF source records
+        if: ${{ always() && steps.access.outcome == 'success' }}
+        uses: ./.github/actions/retrieval-pdf-sources
       - name: Download ZG report
         if: ${{ always() && steps.access.outcome == 'success' }}
         continue-on-error: true

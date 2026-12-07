@@ -27,6 +27,18 @@ const rustAction = await readFile(
   new URL(".github/actions/rust-candidate-package/action.yml", repository),
   "utf8",
 );
+const pdfSourcesAction = await readFile(
+  new URL(".github/actions/retrieval-pdf-sources/action.yml", repository),
+  "utf8",
+);
+const ciWorkflow = await readFile(
+  new URL(".github/workflows/ci.yml", repository),
+  "utf8",
+);
+const offlineWorkflow = await readFile(
+  new URL(".github/workflows/swe-qa-offline.yml", repository),
+  "utf8",
+);
 
 // These bounded layout readers check our checked-in workflow contract. They are
 // not YAML parsers; actionlint validates the complete workflow/action syntax.
@@ -421,6 +433,173 @@ test("PDF prepares frozen inputs and runs the same package without exposing cred
     jobs["quality-contract"],
     /unittest discover -s benchmarks\/zg-retrieval\/test -p 'test_pdf\*\.py'/,
   );
+});
+
+test("trusted PDF records are hydrated before tests and reports without executing artifact code", () => {
+  assert.match(pdfSourcesAction, /using: composite/);
+  assert.match(pdfSourcesAction, /uses: actions\/setup-python@v6/);
+  assert.match(pdfSourcesAction, /python-version: "3\.12"/);
+  assert.match(
+    pdfSourcesAction,
+    /pip install --requirement benchmarks\/zg-retrieval\/pdf\/hr\/requirements\.txt/,
+  );
+  assert.match(
+    pdfSourcesAction,
+    /python benchmarks\/zg-retrieval\/pdf\/hr\/prepare\.py/,
+  );
+  assert.match(pdfSourcesAction, /--sources-only/);
+  assert.match(
+    pdfSourcesAction,
+    /--cache "\$RUNNER_TEMP\/pdf-hr-source-cache"/,
+  );
+  assert.match(
+    pdfSourcesAction,
+    /path: \$\{\{ runner\.temp \}\}\/pdf-hr-source-cache/,
+  );
+  assert.match(
+    pdfSourcesAction,
+    /key: retrieval-pdf-hr-sources-v1-\$\{\{ hashFiles\('benchmarks\/zg-retrieval\/pdf\/hr\/source\.lock\.json'\) \}\}/,
+  );
+  assert.doesNotMatch(
+    pdfSourcesAction,
+    /inputs:|secrets\.|github\.event|download-artifact|continue-on-error|\.tgz|page-run|ci-run|--output|\.generated\/\*|restore-keys/,
+  );
+
+  const quality = steps(jobs["quality-contract"]);
+  const hydrate = quality.findIndex((entry) =>
+    entry.includes("--sources-only"),
+  );
+  const install = quality.findIndex((entry) =>
+    entry.includes("python -m pip install"),
+  );
+  const tests = quality.findIndex((entry) => entry.includes("node --test"));
+  assert.ok(install >= 0 && hydrate > install && tests > hydrate);
+  assert.match(
+    quality[hydrate],
+    /--cache "\$RUNNER_TEMP\/pdf-hr-source-cache"/,
+  );
+  assert.doesNotMatch(quality[hydrate], /continue-on-error|secrets\./);
+  assert.equal(
+    quality.filter((entry) => entry.includes("actions/setup-python@")).length,
+    1,
+  );
+  assert.doesNotMatch(
+    jobs.pdf,
+    /--sources-only|actions\/retrieval-pdf-sources/,
+  );
+
+  for (const [job, consumer] of [
+    [jobs.results, "expansion/combined.mjs"],
+    [block(comparisonWorkflow, "compare", 2), "expansion/compare.mjs"],
+    [
+      block(publisherWorkflow, "comment", 2),
+      ".github/scripts/retrieval-pr-comment.mjs",
+    ],
+  ]) {
+    const entries = steps(job);
+    const prepare = entries.findIndex((entry) =>
+      entry.includes("uses: ./.github/actions/retrieval-pdf-sources"),
+    );
+    const invoke = entries.findIndex((entry) => entry.includes(consumer));
+    const download = entries.findIndex((entry) =>
+      entry.includes("actions/download-artifact@"),
+    );
+    assert.ok(
+      prepare > 0 && invoke > prepare && download > prepare,
+      `trusted hydration must precede ${consumer}`,
+    );
+    assert.doesNotMatch(
+      entries[prepare],
+      /continue-on-error|with:|github\.event|secrets\./,
+    );
+  }
+  const resultHydration = steps(jobs.results).find((entry) =>
+    entry.includes("uses: ./.github/actions/retrieval-pdf-sources"),
+  );
+  assert.match(
+    resultHydration,
+    /if:.*always\(\).*steps\.access\.outcome == 'success'/,
+  );
+  // workflow_run checks out only the default-branch harness; downloaded PR
+  // artifacts never supply Python code, source URLs, requirements or cache keys.
+  const publisher = steps(block(publisherWorkflow, "comment", 2));
+  assert.match(publisher[0], /uses: actions\/checkout@/);
+  assert.doesNotMatch(publisher[0], /\bref:|\brepository:/);
+  assert.equal(
+    publisher.filter((entry) => entry.includes("actions/checkout@")).length,
+    1,
+  );
+  for (const job of [
+    block(ciWorkflow, "quality", 2),
+    block(offlineWorkflow, "test", 2),
+  ]) {
+    const entries = steps(job);
+    const hydrate = entries.findIndex((entry) =>
+      entry.includes("uses: ./.github/actions/retrieval-pdf-sources"),
+    );
+    const tests = entries.findIndex((entry) =>
+      entry.includes(".github/scripts/retrieval-pr-comment.test.mjs"),
+    );
+    assert.ok(
+      hydrate > 0 && tests > hydrate,
+      "publisher tests require trusted PDF records",
+    );
+    assert.doesNotMatch(entries[hydrate], /continue-on-error|with:|secrets\./);
+  }
+});
+
+test("source hydration failures retain comparison and publication diagnostics without making the job pass", () => {
+  for (const [job, consumer, names] of [
+    [
+      block(comparisonWorkflow, "compare", 2),
+      "expansion/compare.mjs",
+      ["retrieval-base-results", "retrieval-head-results"],
+    ],
+    [
+      block(publisherWorkflow, "comment", 2),
+      ".github/scripts/retrieval-pr-comment.mjs",
+      ["retrieval-pr-context", "retrieval-comparison"],
+    ],
+  ]) {
+    const entries = steps(job);
+    const hydrate = entries.find((entry) =>
+      entry.includes("uses: ./.github/actions/retrieval-pdf-sources"),
+    );
+    assert.doesNotMatch(hydrate, /continue-on-error/);
+    const downloads = entries.filter((entry) =>
+      entry.includes("actions/download-artifact@"),
+    );
+    assert.equal(downloads.length, names.length);
+    for (const [index, entry] of downloads.entries()) {
+      assert.ok(entry.includes(`name: ${names[index]}`));
+      assert.match(entry, /if: always\(\) && !cancelled\(\)/);
+      assert.match(entry, /continue-on-error: true/);
+    }
+    const invoke = entries.find((entry) => entry.includes(consumer));
+    assert.match(invoke, /if: always\(\) && !cancelled\(\)/);
+    assert.doesNotMatch(invoke, /continue-on-error|\|\| true/);
+  }
+  assert.doesNotMatch(pdfSourcesAction, /continue-on-error|\|\| true/);
+  const results = steps(jobs.results);
+  const hydrate = results.find((entry) =>
+    entry.includes("uses: ./.github/actions/retrieval-pdf-sources"),
+  );
+  assert.doesNotMatch(hydrate, /continue-on-error/);
+  for (const entry of results.filter(
+    (entry) =>
+      entry.includes("actions/download-artifact@") ||
+      entry.includes("expansion/combined.mjs"),
+  )) {
+    assert.match(entry, /if:.*always\(\).*steps\.access\.outcome == 'success'/);
+  }
+  const compare = steps(block(comparisonWorkflow, "compare", 2));
+  for (const entry of compare.filter(
+    (entry) =>
+      entry.includes("$GITHUB_STEP_SUMMARY") ||
+      entry.includes("actions/upload-artifact@"),
+  )) {
+    assert.match(entry, /if: always\(\)/);
+  }
 });
 
 test("PDF failure artifacts retain evidence while excluding installed packages, indexed PDFs and runtime homes", () => {

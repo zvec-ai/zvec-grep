@@ -5,10 +5,9 @@ Compare FTS, Vector and Hybrid search on six frozen suites. Each request uses th
 The [ViDoRe v3 HR suite](pdf/hr/README.md) searches all 14 complete PDFs and
 1,110 pages in both profiles: PRs use the fixed stratified **small** selection
 of 50 original English queries; manual runs can select **full**, all 318.
-Both use the shared base/head CI, combined results and trace artifacts. The earlier
-[PDF text-evidence pilot](pdf/README.md) remains a separate 8-PDF, 314-page,
-20-query experiment with Source-text containment scoring; its results are not
-the full HR page scores.
+Both use the shared base/head CI, combined results and trace artifacts.
+PDF source records are downloaded from a pinned revision, hash-verified and
+generated locally; see [input preparation](pdf/hr/README.md#prepare-and-verify).
 
 The [dataset-independent PDF page evaluator](pdf/page-evaluation.md) supplies
 the page-ranking protocol and pinned CPU `pytrec_eval` scorer. It also accepts

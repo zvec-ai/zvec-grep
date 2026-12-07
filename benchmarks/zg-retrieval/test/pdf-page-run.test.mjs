@@ -220,11 +220,7 @@ test("runner isolates searchable PDFs, forwards original queries, and exports in
     pathToFileURL(join(f.output, "harness-snapshot/pdf/page-run.mjs"))
   );
   assert.equal(typeof savedHarness.executePageRun, "function");
-  for (const dependency of [
-    "core/index-settings.mjs",
-    "metrics/files.mjs",
-    "pdf/text-normalize.mjs",
-  ]) {
+  for (const dependency of ["core/index-settings.mjs", "pdf/box.mjs"]) {
     assert.match(report.harness[dependency], /^[a-f0-9]{64}$/);
     const savedBytes = await readFile(
       join(f.output, "harness-snapshot", dependency),
@@ -234,6 +230,8 @@ test("runner isolates searchable PDFs, forwards original queries, and exports in
       report.harness[dependency],
     );
   }
+  assert.equal(report.harness["pdf/score.mjs"], undefined);
+  assert.equal(report.harness["pdf/text-normalize.mjs"], undefined);
 });
 
 test("runner retains Matched metadata and same-page provenance in compact reports", async (t) => {

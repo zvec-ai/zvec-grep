@@ -52,19 +52,24 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+      - name: Prepare trusted PDF source records
+        uses: ./.github/actions/retrieval-pdf-sources
       - name: Download base results
+        if: always() && !cancelled()
         continue-on-error: true
         uses: actions/download-artifact@v8
         with:
           name: retrieval-base-results
           path: ${{ runner.temp }}/retrieval-comparison-input/base
       - name: Download head results
+        if: always() && !cancelled()
         continue-on-error: true
         uses: actions/download-artifact@v8
         with:
           name: retrieval-head-results
           path: ${{ runner.temp }}/retrieval-comparison-input/head
       - name: Compare validated base and head reports
+        if: always() && !cancelled()
         env:
           RETRIEVAL_BASELINE_COMMIT: ${{ inputs.baseline_ref }}
           RETRIEVAL_BASELINE_REPOSITORY: ${{ inputs.baseline_repository }}

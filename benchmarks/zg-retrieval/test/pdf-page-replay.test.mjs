@@ -284,6 +284,9 @@ test("schema2 replay reparses Matched from moved raw evidence and separates acqu
       sha256(await readFile(join(f.output, "harness-snapshot", name))),
       hash,
     );
+  assert.match(report.replay.harness["pdf/box.mjs"], /^[a-f0-9]{64}$/);
+  assert.equal(report.replay.harness["pdf/score.mjs"], undefined);
+  assert.equal(report.replay.harness["pdf/text-normalize.mjs"], undefined);
 });
 
 test("schema3 full metadata hashes are verified and recorded product failures stay empty", async (t) => {

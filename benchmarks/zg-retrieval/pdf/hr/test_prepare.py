@@ -35,6 +35,12 @@ class PreparationTests(unittest.TestCase):
         path.write_bytes(self.pdf)
         return path
 
+    def copy_frozen(self):
+        bundle = prepare.load_frozen()
+        for name, data in bundle["blobs"].items():
+            (self.root / name).write_bytes(data)
+        (self.root / "source.lock.json").write_bytes(bundle["lock_bytes"])
+
     def fixture_bundle(self):
         manifest = {"schema_version": 1, "dataset": {"id": "synthetic"}, "documents": [self.document],
                     "pages": [{"id": "opaque-0", "path": "fixture.pdf", "page": 1}]}
@@ -67,8 +73,7 @@ class PreparationTests(unittest.TestCase):
             self.assertEqual(grades[str(row["query_id"])][str(row["corpus_id"])], row["score"])
 
     def test_changed_frozen_bytes_fail_before_any_download(self):
-        for name in (*prepare.FROZEN, "source.lock.json"):
-            shutil.copyfile(prepare.HERE / name, self.root / name)
+        self.copy_frozen()
         with (self.root / "queries.raw.json").open("ab") as stream:
             stream.write(b" ")
         with self.assertRaisesRegex(ValueError, "byte count changed"):
@@ -77,8 +82,7 @@ class PreparationTests(unittest.TestCase):
     def test_semantic_mapping_and_duplicate_judgments_are_rejected(self):
         for file_name in ("manifest.frozen.json", "qrels.raw.json"):
             with self.subTest(file_name=file_name):
-                for name in (*prepare.FROZEN, "source.lock.json"):
-                    shutil.copyfile(prepare.HERE / name, self.root / name)
+                self.copy_frozen()
                 data = json.loads((self.root / file_name).read_bytes())
                 if file_name.startswith("manifest"):
                     data["pages"][0]["page"] = 2
@@ -149,7 +153,8 @@ class PreparationTests(unittest.TestCase):
         (self.cache / "answers.json").write_text('{"answer":"never searchable"}')
         output = self.root / "output"
         bundle = self.fixture_bundle()
-        with mock.patch.object(prepare, "load_frozen", return_value=bundle):
+        with mock.patch.object(prepare, "load_frozen", return_value=bundle), \
+                mock.patch.object(prepare, "hydrate_sources"):
             result = prepare.prepare(output, self.cache, offline=True)
             self.assertEqual(result["status"], "success")
             self.assertEqual([p.name for p in (output / "corpus").iterdir()], ["fixture.pdf"])
@@ -164,7 +169,8 @@ class PreparationTests(unittest.TestCase):
 
     def test_failed_preparation_preserves_failure_record_without_manifest(self):
         output = self.root / "failed"
-        with mock.patch.object(prepare, "load_frozen", return_value=self.fixture_bundle()):
+        with mock.patch.object(prepare, "load_frozen", return_value=self.fixture_bundle()), \
+                mock.patch.object(prepare, "hydrate_sources"):
             with self.assertRaisesRegex(ValueError, "offline"):
                 prepare.prepare(output, self.cache, offline=True)
         self.assertEqual(json.loads((output / "provenance.json").read_bytes())["status"], "failure")
@@ -175,7 +181,8 @@ class PreparationTests(unittest.TestCase):
     def test_verification_rejects_changed_raw_annotations_and_provenance(self):
         self.cached()
         bundle = self.fixture_bundle()
-        with mock.patch.object(prepare, "load_frozen", return_value=bundle):
+        with mock.patch.object(prepare, "load_frozen", return_value=bundle), \
+                mock.patch.object(prepare, "hydrate_sources"):
             output = self.root / "output"
             prepare.prepare(output, self.cache, offline=True)
             provenance_path = output / "provenance.json"
@@ -189,6 +196,134 @@ class PreparationTests(unittest.TestCase):
             (output / "source-records/qrels.raw.json").write_text("[]")
             with self.assertRaisesRegex(ValueError, "byte count changed"):
                 prepare.verify_prepared(output)
+
+
+class SourcePreparationTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = pathlib.Path(self.temporary.name)
+        self.cache = self.root / "cache"
+        self.output = self.root / "generated"
+        self.directory = self.root / "pins"
+        self.directory.mkdir()
+        self.bundle = prepare.load_frozen()
+        self.lock = copy.deepcopy(self.bundle["lock"])
+        self.downloads = {}
+        for source in self.lock["source_files"]:
+            data = b"fixture parquet " + source["local_path"].encode()
+            source.update(sha256=prepare.sha256(data), bytes=len(data))
+            self.downloads[source["url"]] = data
+        (self.directory / "source.lock.json").write_bytes(prepare.json_bytes(self.lock))
+        for name in ("corpus-map.json", "pdfs.json"):
+            shutil.copyfile(prepare.HERE / name, self.directory / name)
+        self.rows = {"queries.parquet": json.loads(self.bundle["blobs"]["queries.raw.json"]),
+                     "qrels.parquet": json.loads(self.bundle["blobs"]["qrels.raw.json"]),
+                     "documents_metadata.parquet": [d["metadata"] for d in self.bundle["manifest"]["documents"]]}
+
+    def hydrate(self, offline=False):
+        return prepare.hydrate_sources(self.cache, offline, self.output, self.directory)
+
+    def network(self, request, timeout):
+        self.assertEqual(timeout, 60)
+        return io.BytesIO(self.downloads[request.full_url])
+
+    def test_first_download_and_offline_cache_regeneration_match_all_original_bytes(self):
+        with mock.patch.object(prepare.urllib.request, "urlopen", side_effect=self.network) as opened, \
+                mock.patch.object(prepare, "source_rows", return_value=self.rows):
+            first = self.hydrate()
+        self.assertEqual(opened.call_count, 3)
+        self.assertTrue(all(s["acquisition"] == "downloaded" for s in first["sources"]))
+        for name in prepare.GENERATED:
+            self.assertEqual((self.output / name).read_bytes(), self.bundle["blobs"][name])
+        self.assertEqual(prepare.load_frozen(self.directory, self.output)["outputs"], self.bundle["outputs"])
+        shutil.rmtree(self.output)
+        with mock.patch.object(prepare.urllib.request, "urlopen", side_effect=AssertionError("network used")), \
+                mock.patch.object(prepare, "source_rows", return_value=self.rows):
+            second = self.hydrate(offline=True)
+        self.assertTrue(all(s["acquisition"] == "verified-cache" for s in second["sources"]))
+        self.assertEqual(len(list(self.cache.iterdir())), 3)
+
+    def test_invalid_parquet_downloads_never_publish_cache_or_generated_sources(self):
+        source = self.lock["source_files"][0]
+        data = self.downloads[source["url"]]
+        for invalid in (data[:-1], data + b"extra", b"x" * len(data)):
+            with self.subTest(data=invalid), \
+                    mock.patch.object(prepare.urllib.request, "urlopen", return_value=io.BytesIO(invalid)):
+                with self.assertRaises(ValueError):
+                    self.hydrate()
+                self.assertEqual(list(self.cache.iterdir()), [])
+                self.assertFalse(self.output.exists())
+
+    def test_corrupt_parquet_cache_and_symlink_are_rejected_without_replacement(self):
+        source = self.lock["source_files"][0]
+        self.cache.mkdir()
+        target = self.cache / (source["sha256"] + ".parquet")
+        target.write_bytes(b"x" * source["bytes"])
+        with mock.patch.object(prepare.urllib.request, "urlopen", side_effect=AssertionError("network used")):
+            with self.assertRaisesRegex(ValueError, "SHA-256 changed"):
+                self.hydrate()
+            self.assertEqual(target.read_bytes(), b"x" * source["bytes"])
+            target.unlink()
+            outside = self.root / "outside.parquet"
+            outside.write_bytes(self.downloads[source["url"]])
+            target.symlink_to(outside)
+            with self.assertRaisesRegex(ValueError, "regular file"):
+                self.hydrate()
+
+    def test_offline_missing_source_fails_without_network(self):
+        with mock.patch.object(prepare.urllib.request, "urlopen", side_effect=AssertionError("network used")):
+            with self.assertRaisesRegex(ValueError, "Parquet not cached in offline mode"):
+                self.hydrate(offline=True)
+        self.assertFalse(self.output.exists())
+
+    def test_changed_projection_or_pdf_checksum_is_not_published(self):
+        for change in ("answer", "pdf"):
+            with self.subTest(change=change):
+                rows = copy.deepcopy(self.rows)
+                if change == "answer":
+                    rows["queries.parquet"][0]["answer"] += " changed"
+                else:
+                    inventory = json.loads((self.directory / "pdfs.json").read_bytes())
+                    inventory[0]["sha256"] = "0" * 64
+                    (self.directory / "pdfs.json").write_bytes(prepare.json_bytes(inventory))
+                with mock.patch.object(prepare.urllib.request, "urlopen", side_effect=self.network), \
+                        mock.patch.object(prepare, "source_rows", return_value=rows):
+                    with self.assertRaisesRegex(ValueError, "byte count changed|SHA-256 changed"):
+                        self.hydrate()
+                self.assertFalse(self.output.exists())
+                self.assertFalse(list(self.output.parent.glob(".hr-sources-*")))
+
+    def test_existing_generated_drift_is_rejected_without_network_or_replacement(self):
+        with mock.patch.object(prepare.urllib.request, "urlopen", side_effect=self.network), \
+                mock.patch.object(prepare, "source_rows", return_value=self.rows):
+            self.hydrate()
+        with mock.patch.object(prepare.urllib.request, "urlopen", side_effect=AssertionError("network used")):
+            self.assertEqual(self.hydrate()["acquisition"], "verified-generated")
+            changed = self.output / "qrels.raw.json"
+            data = changed.read_bytes() + b" "
+            changed.write_bytes(data)
+            with self.assertRaisesRegex(ValueError, "byte count changed"):
+                self.hydrate()
+            self.assertEqual(changed.read_bytes(), data)
+
+    def test_verification_never_hydrates_missing_sources(self):
+        with mock.patch.object(prepare.urllib.request, "urlopen", side_effect=AssertionError("network used")), \
+                mock.patch.object(prepare, "hydrate_sources", side_effect=AssertionError("hydration used")), \
+                mock.patch.object(prepare.sys, "argv", ["prepare.py", "--verify-only", "--output", str(self.root / "prepared"),
+                                                       "--source-output", str(self.output)]):
+            with self.assertRaisesRegex(ValueError, "run --sources-only first"):
+                prepare.main()
+
+    def test_sources_only_cli_needs_no_output_and_never_downloads_pdfs(self):
+        with mock.patch.object(prepare.sys, "argv", ["prepare.py", "--sources-only", "--cache", str(self.cache),
+                                                   "--source-output", str(self.output)]), \
+                mock.patch.object(prepare, "hydrate_sources", return_value={"status": "success", "counts": {},
+                                                                           "source_lock_sha256": "fixture"}) as hydrate, \
+                mock.patch.object(prepare, "prepare", side_effect=AssertionError("PDF preparation used")), \
+                mock.patch("sys.stdout", new_callable=io.StringIO):
+            prepare.main()
+        hydrate.assert_called_once_with(self.cache, False, self.output)
 
 
 if __name__ == "__main__":
