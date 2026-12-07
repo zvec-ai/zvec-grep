@@ -196,6 +196,7 @@ impl LlamaCppEmbeddingModel {
                 Some(entry.context_size),
                 None,
             )
+            .and_then(|info| info.with_chunk_target_tokens(entry.chunk_target_tokens))
             .expect("valid embedding metadata"),
             model_cache_dir,
             device: options.device,

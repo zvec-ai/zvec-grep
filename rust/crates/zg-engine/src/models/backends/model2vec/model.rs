@@ -95,7 +95,7 @@ impl Model2VecEmbeddingModel {
                 None,
             )
             .expect("valid embedding metadata")
-            .with_chunk_target_tokens(entry.chunk_target_tokens)
+            .with_chunk_target_tokens(Some(entry.chunk_target_tokens))
             .expect("valid chunk target"),
             model_cache_dir,
             compute_runtime,

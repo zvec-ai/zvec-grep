@@ -9,7 +9,7 @@ pub(crate) struct EmbeddingModelInfo {
     dimension: usize,
     metric: EmbeddingMetric,
     max_input_tokens: Option<usize>,
-    /// Explicit indexing target for models whose encoder has no fixed input limit.
+    /// Explicit indexing target when chunk size and encoder limit are independent.
     #[serde(skip_serializing_if = "Option::is_none")]
     chunk_target_tokens: Option<usize>,
     max_image_bytes: Option<usize>,
@@ -61,18 +61,18 @@ impl EmbeddingModelInfo {
         self.max_input_tokens
     }
 
-    pub(crate) fn with_chunk_target_tokens(mut self, target: usize) -> EngineResult<Self> {
-        if target == 0 {
+    pub(crate) fn with_chunk_target_tokens(mut self, target: Option<usize>) -> EngineResult<Self> {
+        if target == Some(0) {
             return Err(EngineError::invalid_argument(format!(
                 "embedding model {} chunk_target_tokens must be greater than zero",
                 self.model.reference()
             )));
         }
-        self.chunk_target_tokens = Some(target);
+        self.chunk_target_tokens = target;
         Ok(self)
     }
 
-    /// Existing descriptors and bounded encoders use their input limit for chunking.
+    /// Fall back to the encoder limit when no separate indexing target is configured.
     pub(crate) fn chunk_target_tokens(&self) -> Option<usize> {
         self.chunk_target_tokens.or(self.max_input_tokens)
     }
@@ -119,20 +119,15 @@ impl<'de> Deserialize<'de> for EmbeddingModelInfo {
         }
 
         let fields = Fields::deserialize(deserializer)?;
-        let info = Self::new(
+        Self::new(
             fields.model,
             fields.dimension,
             fields.metric,
             fields.max_input_tokens,
             fields.max_image_bytes,
         )
-        .map_err(serde::de::Error::custom)?;
-        match fields.chunk_target_tokens {
-            Some(target) => info
-                .with_chunk_target_tokens(target)
-                .map_err(serde::de::Error::custom),
-            None => Ok(info),
-        }
+        .and_then(|info| info.with_chunk_target_tokens(fields.chunk_target_tokens))
+        .map_err(serde::de::Error::custom)
     }
 }
 

@@ -946,14 +946,15 @@ Supported text embedding models (one per workspace):
   local/potion-code-16m-v2            local    text         256  no cap  model2vec
   local/potion-multilingual-128m      local    text         256  no cap  model2vec
   local/potion-retrieval-32m          local    text         512  no cap  model2vec
-  local/qwen3-embedding-0.6b          local    text        1024    8192  llama-cpp
+  local/qwen3-embedding-0.6b          local    text        1024   32768  llama-cpp
   qwen/qwen3-vl-embedding             remote   text        2560   32000  qwen
   qwen/qwen3.7-text-embedding         remote   text        1024  128000  qwen
   qwen/qwen3.7-text-embedding-flash   remote   text        1024  128000  qwen
   qwen/text-embedding-v4              remote   text        1024    8192  qwen
 
 TOKENS is the encoder input limit. Model2Vec uses a 1,024-token target for
-index chunking and embeds each resulting input in full.
+index chunking and embeds each resulting input in full. The local Qwen3
+0.6B model uses an 8,192-token chunk target within its 32,768-token window.
 
 Local models are downloaded to the model cache on first use. Remote models
 require provider credentials plus --allow-remote or a Workspace authorization.

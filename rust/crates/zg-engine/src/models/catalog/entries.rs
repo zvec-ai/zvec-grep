@@ -250,6 +250,7 @@ const CATALOG: [EmbeddingCatalogEntry; 17] = [
         metric: EmbeddingMetric::Cosine,
         format: "embeddinggemma",
         context_size: 2_048,
+        chunk_target_tokens: None,
         max_batch_size: 16,
     }),
     EmbeddingCatalogEntry::LlamaCpp(LlamaCppConfig {
@@ -273,6 +274,7 @@ const CATALOG: [EmbeddingCatalogEntry; 17] = [
         metric: EmbeddingMetric::Cosine,
         format: "embeddinggemma",
         context_size: 8_192,
+        chunk_target_tokens: None,
         max_batch_size: 16,
     }),
     EmbeddingCatalogEntry::LlamaCpp(LlamaCppConfig {
@@ -295,7 +297,9 @@ const CATALOG: [EmbeddingCatalogEntry; 17] = [
         dimension: 1_024,
         metric: EmbeddingMetric::Cosine,
         format: "qwen3",
-        context_size: 8_192,
+        // https://huggingface.co/Qwen/Qwen3-Embedding-0.6B/blob/main/config.json
+        context_size: 32_768,
+        chunk_target_tokens: Some(8_192),
         max_batch_size: 8,
     }),
     EmbeddingCatalogEntry::Qwen(QwenConfig {

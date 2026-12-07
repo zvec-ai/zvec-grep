@@ -42,8 +42,9 @@ cached separately.
   The current format is v3, with PDF source mappings. Incompatible indexes
   require `zg --index --rebuild`. Rebuilding a readable v2 manifest preserves
   embedding, scan and graph settings; explicit options override saved settings.
-  Model2Vec indexes built with the former 1,024-token limit also require a
-  rebuild before searching or refreshing. Rebuilding keeps their saved settings.
+  Model2Vec indexes built with the former 1,024-token limit and local
+  Qwen3-Embedding-0.6B indexes built with the former 8,192-token limit require
+  a rebuild before searching or refreshing. Rebuilding keeps their saved settings.
   Unreadable settings must be supplied again.
 
 ## Read and write coordination

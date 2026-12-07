@@ -98,6 +98,7 @@ pub(crate) struct LlamaCppConfig {
     pub(crate) metric: EmbeddingMetric,
     pub(crate) format: &'static str,
     pub(crate) context_size: usize,
+    pub(crate) chunk_target_tokens: Option<usize>,
     pub(crate) max_batch_size: usize,
 }
 

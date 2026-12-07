@@ -177,7 +177,7 @@ pub(crate) fn inspect_workspace_manifest(
             });
         }
     };
-    if let Some(reason) = model2vec_rebuild_reason(&workspace) {
+    if let Some(reason) = embedding_limit_rebuild_reason(&workspace) {
         return Ok(ManifestState::RebuildRequired {
             source_root: source_root.to_path_buf(),
             actual_version: Some(version),
@@ -188,9 +188,8 @@ pub(crate) fn inspect_workspace_manifest(
     Ok(ManifestState::Current(Box::new(workspace)))
 }
 
-/// Published `Model2Vec` descriptors with a hard token limit used prefix-only
-/// pooling. Keep their settings for a fresh build without reusing any vectors.
-fn model2vec_rebuild_reason(workspace: &Workspace) -> Option<String> {
+/// Keep saved settings when rebuilding vectors produced with an obsolete encoder limit.
+fn embedding_limit_rebuild_reason(workspace: &Workspace) -> Option<String> {
     use crate::models::{EmbeddingCatalogEntry, get_embedding_model_catalog_entry};
 
     let descriptor = workspace.index().descriptor()?;
@@ -199,11 +198,11 @@ fn model2vec_rebuild_reason(workspace: &Workspace) -> Option<String> {
         .find_map(|model| {
             let limit = model.max_input_tokens()?;
             let reference = model.model().reference();
-            matches!(
+            let obsolete = matches!(
                 get_embedding_model_catalog_entry(&reference),
                 Some(EmbeddingCatalogEntry::Model2Vec(_))
-            )
-            .then(|| {
+            ) || (reference == "local/qwen3-embedding-0.6b" && limit == 8_192);
+            obsolete.then(|| {
                 format!("index uses {reference} with the previous {limit}-token embedding limit")
             })
         })
@@ -432,19 +431,21 @@ mod tests {
     }
 
     #[test]
-    fn only_capped_model2vec_routes_require_a_new_index_generation() {
+    fn routes_with_obsolete_encoder_limits_require_a_new_index_generation() {
         let directory = tempdir().expect("workspace");
         let layout = WorkspaceLayout::new(directory.path().join(".zvec-grep")).expect("layout");
         fs::create_dir(layout.storage_dir()).expect("storage directory");
         let mut value = serde_json::to_value(fixture_manifest(&layout)).expect("manifest");
         let descriptor = &mut value["index"]["descriptor"];
         let mut route = descriptor["defaultEmbeddingModel"].clone();
-        // A non-Model2Vec default must not hide a Model2Vec code route.
+        // A compatible default must not hide an incompatible code route.
         for (name, limit, compatible) in [
             ("potion-code-16m-v2", Some(1024), false),
             ("potion-retrieval-32m", Some(1024), false),
             ("potion-multilingual-128m", Some(1024), false),
             ("potion-code-16m-v2", None, true),
+            ("qwen3-embedding-0.6b", Some(8192), false),
+            ("qwen3-embedding-0.6b", Some(32768), true),
             ("bekko-256-int8", Some(1024), true),
         ] {
             route["model"]["name"] = serde_json::json!(name);
