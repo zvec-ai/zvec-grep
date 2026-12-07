@@ -1245,8 +1245,11 @@
                 ? `<p class="capture-note">${esc(SIDE_LABEL[side])}: ${esc(s[side].error)}</p>`
                 : "",
             ).join("");
-          $("count-note").textContent =
-            "318 queries · 1,731 graded page judgments";
+          const population = s.baseline?.corpus ?? s.candidate?.corpus;
+          const profile = s.baseline?.profile ?? s.candidate?.profile;
+          $("count-note").textContent = population
+            ? `${profile} profile · ${population.queries} queries · ${population.positive_qrels.toLocaleString("en-US")} graded page judgments · ${population.documents} complete PDFs · ${population.pages.toLocaleString("en-US")} pages`
+            : "PDF profile unavailable";
           return;
         }
         $("overview-title").textContent =

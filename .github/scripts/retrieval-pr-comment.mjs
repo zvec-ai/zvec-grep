@@ -189,6 +189,11 @@ export function validateComparison(
   if (includesPdf) {
     assert.ok(includesAacr, "PDF comparison requires all preceding suites");
     assert.equal(
+      pdfIdentity.profile,
+      "small",
+      "Automatic PR comments require the frozen small PDF profile",
+    );
+    assert.equal(
       pdfIdentity.model,
       PDF_MODEL,
       "Unexpected PDF embedding model",

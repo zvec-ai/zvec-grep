@@ -10,10 +10,7 @@ import { summarizeIndexSettings } from "../core/index-settings.mjs";
 import { packageCandidate } from "../engines/zg/run.mjs";
 import { scoreFileRetrieval } from "../metrics/files.mjs";
 import {
-  PDF_CORPUS,
   PDF_CORPUS_ID,
-  PDF_INPUTS,
-  PDF_QUERIES,
   PDF_MODEL,
   PDF_MODES,
   PDF_PROTOCOL,
@@ -24,24 +21,23 @@ import {
 } from "../reports/pdf.mjs";
 import { PAGE_PROTOCOL } from "./page-ranking.mjs";
 import { executePageRun } from "./page-run.mjs";
+import { getPdfProfile, serializeProfileJson } from "./hr/profiles.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const suiteRoot = resolve(here, "..");
 
 // These are scoring-side artifacts. The acquisition only receives PDFs,
 // manifest and the unchanged original queries, never qrels or reference answers.
-const INPUT_FILES = [
-  "manifest.json",
-  "queries.json",
-  "qrels.json",
-  "provenance.json",
-];
+const INPUT_FILES = ["manifest.json", "queries.json", "qrels.json"];
 const HARNESS_FILES = [
   "pdf/ci-run.mjs",
   "pdf/page-score.py",
   "pdf/page-score-requirements.txt",
   "pdf/hr/prepare.py",
   "pdf/hr/requirements.txt",
+  "pdf/hr/profiles.mjs",
+  "pdf/hr/small.json",
+  "pdf/hr/select-small.mjs",
   "reports/pdf.mjs",
   "metrics/files.mjs",
   "metrics/ndcg.mjs",
@@ -146,7 +142,13 @@ export function normalizePdfCall(call, score, manifest, judgments) {
   };
 }
 
-export async function verifyScoreIdentity(score, paths, expectedScorerHash) {
+export async function verifyScoreIdentity(
+  score,
+  paths,
+  expectedScorerHash,
+  profileName = "full",
+) {
+  const profile = getPdfProfile(profileName);
   assert.equal(score.kind, "pdf-independent-page-score");
   assert.equal(score.protocol, "pdf-page-pytrec-eval-v1");
   assert.equal(score.input_hash_kind, "file-bytes");
@@ -159,27 +161,31 @@ export async function verifyScoreIdentity(score, paths, expectedScorerHash) {
       await fileHash(path),
       `scorer ${key} identity differs`,
     );
-  assert.equal(score.query_count, PDF_CORPUS.queries);
-  assert.equal(score.run_query_count, PDF_CORPUS.queries);
+  assert.equal(score.query_count, profile.corpus.queries);
+  assert.equal(score.run_query_count, profile.corpus.queries);
   assert.deepEqual(score.missing_run_queries, []);
   assert.deepEqual(score.extra_run_queries, []);
   assert.deepEqual(score.queries_without_positive_qrels, []);
   assert.deepEqual(
     Object.keys(score.per_query).sort(),
-    PDF_QUERIES.map((q) => q.id).sort(),
+    profile.queries.map((q) => q.id).sort(),
   );
 }
 
 /** Reject incomplete, duplicated or legacy repeated acquisitions before scoring. */
-export function validateAcquisitionPopulation(acquisition) {
+export function validateAcquisitionPopulation(
+  acquisition,
+  profileName = "full",
+) {
+  const profile = getPdfProfile(profileName);
   assert.equal(acquisition.protocol.repetitions, PDF_REPETITIONS);
   assert.deepEqual(acquisition.protocol.modes, PDF_MODES);
   assert.equal(
     acquisition.calls.length,
-    PDF_CORPUS.queries * PDF_MODES.length * PDF_REPETITIONS,
+    profile.corpus.queries * PDF_MODES.length * PDF_REPETITIONS,
     "incomplete acquisition",
   );
-  const queries = new Set(PDF_QUERIES.map(({ id }) => id));
+  const queries = new Set(profile.queries.map(({ id }) => id));
   const calls = new Set();
   for (const call of acquisition.calls) {
     assert.ok(queries.has(call.query_id), "unknown acquisition query");
@@ -201,6 +207,62 @@ export function validateAcquisitionPopulation(acquisition) {
     assert.ok(!modes.has(run.mode), "duplicate page run mode");
     modes.add(run.mode);
   }
+}
+
+/** Keep full source provenance separate from the selected scoring inputs. */
+export async function prepareProfileInputs(input, output, profileName) {
+  const full = getPdfProfile("full"),
+    profile = getPdfProfile(profileName);
+  await mkdir(output);
+  for (const name of INPUT_FILES)
+    await copyFile(join(input, name), join(output, name));
+  await copyFile(
+    join(here, "hr/source.lock.json"),
+    join(output, "source.lock.json"),
+  );
+  await cp(join(input, "source-records"), join(output, "source-records"), {
+    recursive: true,
+  });
+  for (const name of ["manifest", "queries", "qrels", "source.lock"])
+    assert.equal(
+      await fileHash(join(output, `${name}.json`)),
+      full.inputs[`${name === "source.lock" ? "source_lock" : name}_sha256`],
+      `full source ${name} differs`,
+    );
+  await copyFile(
+    join(input, "provenance.json"),
+    join(output, "source-preparation.json"),
+  );
+  if (profile.name !== "full") {
+    await writeFile(
+      join(output, "queries.json"),
+      serializeProfileJson(profile.queries),
+    );
+    await writeFile(
+      join(output, "qrels.json"),
+      serializeProfileJson(profile.qrels),
+    );
+  }
+  for (const name of ["manifest", "queries", "qrels"])
+    assert.equal(
+      await fileHash(join(output, `${name}.json`)),
+      profile.inputs[`${name}_sha256`],
+      `selected ${name} differs`,
+    );
+  const provenance = {
+    schema_version: 1,
+    kind: "pdf-query-selection",
+    profile: profile.name,
+    source_preparation: {
+      path: "source-preparation.json",
+      sha256: await fileHash(join(output, "source-preparation.json")),
+    },
+    source_inputs: full.inputs,
+    inputs: profile.inputs,
+    corpus: profile.corpus,
+  };
+  await writeJson(join(output, "provenance.json"), provenance);
+  return provenance;
 }
 
 export async function executePdfSuite(
@@ -231,6 +293,7 @@ export async function executePdfSuite(
   const output = resolve(options.output),
     input = resolve(options.input);
   const python = options.python ?? "python3";
+  const profile = getPdfProfile(options.profile ?? "small");
   const model = embeddingModel(
     PDF_MODEL,
     environment.RETRIEVAL_EMBEDDING ?? "local",
@@ -241,6 +304,7 @@ export async function executePdfSuite(
     schema_version: 1,
     kind: "pdf-retrieval-suite",
     suite: "vidore-v3-hr",
+    profile: profile.name,
     protocol: PDF_PROTOCOL,
     page_protocol: {
       ...PAGE_PROTOCOL,
@@ -250,9 +314,9 @@ export async function executePdfSuite(
     model,
     candidate_commit: options["candidate-commit"],
     repetitions: PDF_REPETITIONS,
-    inputs: PDF_INPUTS,
-    corpus: PDF_CORPUS,
-    queries: PDF_QUERIES,
+    inputs: profile.inputs,
+    corpus: profile.corpus,
+    queries: profile.queries,
     scoring: {
       backend: { name: "pytrec-eval-terrier", version: "0.5.11" },
       scorer_sha256: await fileHash(join(here, "page-score.py")),
@@ -282,23 +346,11 @@ export async function executePdfSuite(
       join(output, "input-verification.json"),
     );
     const inputs = join(output, "input");
-    await mkdir(inputs);
-    for (const name of INPUT_FILES)
-      await copyFile(join(input, name), join(inputs, name));
-    await copyFile(
-      join(here, "hr/source.lock.json"),
-      join(inputs, "source.lock.json"),
+    report.preparation = await prepareProfileInputs(
+      input,
+      inputs,
+      profile.name,
     );
-    await cp(join(input, "source-records"), join(inputs, "source-records"), {
-      recursive: true,
-    });
-    for (const name of ["manifest", "queries", "qrels", "source.lock"])
-      assert.equal(
-        await fileHash(join(inputs, `${name}.json`)),
-        PDF_INPUTS[`${name === "source.lock" ? "source_lock" : name}_sha256`],
-        `frozen ${name} differs`,
-      );
-    report.preparation = await readJson(join(inputs, "provenance.json"));
     const manifest = await readJson(join(inputs, "manifest.json"));
     const qrels = await readJson(join(inputs, "qrels.json"));
     report.suite_harness = {};
@@ -308,6 +360,12 @@ export async function executePdfSuite(
       await copyFile(join(suiteRoot, name), target);
       report.suite_harness[name] = await fileHash(target);
     }
+    if (profile.name === "small")
+      assert.equal(
+        report.suite_harness["pdf/hr/small.json"],
+        profile.inputs.selection_sha256,
+        "selected query list changed before the harness snapshot",
+      );
     const candidate = await install(resolve(options.package), output);
     report.package_identity = candidate.identity;
     const acquisition = await acquire(
@@ -334,10 +392,13 @@ export async function executePdfSuite(
     );
     assert.equal(
       acquisition.inputs.manifest_sha256,
-      PDF_INPUTS.manifest_sha256,
+      profile.inputs.manifest_sha256,
     );
-    assert.equal(acquisition.inputs.queries_sha256, PDF_INPUTS.queries_sha256);
-    validateAcquisitionPopulation(acquisition);
+    assert.equal(
+      acquisition.inputs.queries_sha256,
+      profile.inputs.queries_sha256,
+    );
+    validateAcquisitionPopulation(acquisition, profile.name);
     report.page_protocol = acquisition.protocol;
     report.acquisition = {
       path: "acquisition/report.json",
@@ -391,7 +452,12 @@ export async function executePdfSuite(
         join(output, metricName.replace(/\.json$/, ".log.json")),
       );
       const score = await readJson(join(output, metricName));
-      await verifyScoreIdentity(score, paths, report.scoring.scorer_sha256);
+      await verifyScoreIdentity(
+        score,
+        paths,
+        report.scoring.scorer_sha256,
+        profile.name,
+      );
       const key = `${entry.mode}/${entry.repetition}`;
       assert.ok(!scores.has(key), "duplicate scoring run");
       scores.set(key, score);
@@ -410,7 +476,7 @@ export async function executePdfSuite(
       calls.set(key, call);
     }
     for (const mode of PDF_MODES)
-      for (const query of PDF_QUERIES) {
+      for (const query of profile.queries) {
         const row = { task_id: query.id, query: query.query, mode, calls: [] };
         for (let repetition = 1; repetition <= PDF_REPETITIONS; repetition++) {
           const call = calls.get(`${query.id}/${mode}/${repetition}`);
@@ -439,7 +505,7 @@ export async function executePdfSuite(
         `suite harness changed during run: ${name}`,
       );
     report.status = report.failures.length ? "failed" : "success";
-    report.summary = summarizePdfRows(report.rows);
+    report.summary = summarizePdfRows(report.rows, profile.name);
     validatePdfReport(report);
   } catch (error) {
     report.status = "failed";
@@ -453,7 +519,7 @@ export async function executePdfSuite(
     // A failed integrity check cannot retain plausible-looking scored rows.
     report.rows = [];
   } finally {
-    report.summary = summarizePdfRows(report.rows);
+    report.summary = summarizePdfRows(report.rows, profile.name);
     report.finished_at = new Date().toISOString();
     await writeJson(join(output, "report.json"), report);
     await writeFile(join(output, "report.md"), markdownPdfReport(report));
@@ -470,13 +536,14 @@ async function main() {
       "model-cache": { type: "string" },
       "candidate-commit": { type: "string" },
       python: { type: "string" },
+      profile: { type: "string", default: "small" },
       "gold-stages": { type: "boolean", default: false },
       help: { type: "boolean", default: false },
     },
   });
   if (values.help) {
     console.log(
-      "node benchmarks/zg-retrieval/pdf/ci-run.mjs --package CANDIDATE.tgz --input PREPARED_HR --output NEW_DIR --model-cache CACHE --candidate-commit FULL_SHA [--python PYTHON] [--gold-stages]\nUses all 318 English queries, three modes, one call per query/mode (954 total); RETRIEVAL_EMBEDDING=local (default) or remote.",
+      "node benchmarks/zg-retrieval/pdf/ci-run.mjs --package CANDIDATE.tgz --input PREPARED_HR --output NEW_DIR --model-cache CACHE --candidate-commit FULL_SHA [--profile small|full] [--python PYTHON] [--gold-stages]\nKeeps all 14 PDFs; small (default) uses 50 fixed English queries / 150 calls, full uses all 318 / 954 calls. Three modes, one call per query/mode; RETRIEVAL_EMBEDDING=local (default) or remote.",
     );
     return;
   }

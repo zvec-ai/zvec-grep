@@ -4,7 +4,8 @@ import { PILOT_NAMES, PILOT_SUITES } from "../expansion/config.mjs";
 import { loadPilot } from "../expansion/datasets.mjs";
 import { GOLD_STAGES, summarizeGoldStages } from "../metrics/gold-stages.mjs";
 import { validateGoldStageSummary } from "./gold-stages.mjs";
-import { PDF_QUERIES, validatePdfReport } from "./pdf.mjs";
+import { validatePdfReport } from "./pdf.mjs";
+import { getPdfProfile } from "../pdf/hr/profiles.mjs";
 
 const MODES = ["fts", "vector", "hybrid"];
 
@@ -166,8 +167,8 @@ function buildSide(side, name, definitions, repetitions) {
   }
 }
 
-function buildPdfSide(side) {
-  const tasks = PDF_QUERIES.map(({ id, query }) => ({
+function buildPdfSide(side, profile) {
+  const tasks = (profile?.queries ?? []).map(({ id, query }) => ({
     id,
     query,
     corpus: "ViDoRe v3 HR",
@@ -175,15 +176,20 @@ function buildPdfSide(side) {
     variants: {},
     groups: {},
   }));
+  const population = profile
+    ? { profile: profile.name, corpus: profile.corpus }
+    : {};
   try {
     const report = side?.reports?.pdf;
     if (!report)
       return {
         summary: null,
+        ...population,
         tasks,
         error: "PDF report unavailable; retrieval quality is unknown.",
       };
     validatePdfReport(report);
+    assert.equal(report.profile, profile?.name, "PDF trace profiles differ");
     const byId = new Map(tasks.map((task) => [task.id, task]));
     for (const row of report.rows)
       byId.get(row.task_id).variants[row.mode] = row.calls.map((call) => ({
@@ -199,6 +205,7 @@ function buildPdfSide(side) {
       }));
     return {
       summary: report.summary,
+      ...population,
       repetitions: report.repetitions,
       tasks,
       projection_protocol: report.page_protocol.id,
@@ -207,10 +214,47 @@ function buildPdfSide(side) {
   } catch (error) {
     return {
       summary: null,
+      ...population,
       tasks,
       error: `PDF evidence unavailable: ${error.message}`,
     };
   }
+}
+
+function buildPdfPair(baseline, candidate) {
+  const reports = [baseline?.reports?.pdf, candidate?.reports?.pdf];
+  const checked = reports.map((report) => {
+    try {
+      return validatePdfReport(report);
+    } catch {
+      return null;
+    }
+  });
+  if (checked.every(Boolean)) {
+    try {
+      assert.deepEqual(
+        { profile: checked[0].profile, inputs: checked[0].inputs },
+        { profile: checked[1].profile, inputs: checked[1].inputs },
+        "PDF trace profiles or input identities differ",
+      );
+    } catch (error) {
+      const unavailable = () => ({
+        summary: null,
+        tasks: [],
+        error: `PDF comparison unavailable: ${error.message}`,
+      });
+      return { baseline: unavailable(), candidate: unavailable() };
+    }
+  }
+  // Missing/invalid evidence inherits only a trusted population, never zero scores.
+  const known =
+    checked.find(Boolean) ??
+    reports.find((report) => ["small", "full"].includes(report?.profile));
+  const profile = known ? getPdfProfile(known.profile) : null;
+  return {
+    baseline: buildPdfSide(baseline, profile),
+    candidate: buildPdfSide(candidate, profile),
+  };
 }
 
 export async function buildTraceData({ baseline, candidate, metadata = {} }) {
@@ -273,8 +317,7 @@ export async function buildTraceData({ baseline, candidate, metadata = {} }) {
         id: "pdf",
         kind: "pdf",
         label: "ViDoRe v3 HR · PDF",
-        baseline: buildPdfSide(baseline),
-        candidate: buildPdfSide(candidate),
+        ...buildPdfPair(baseline, candidate),
       },
     ],
   };

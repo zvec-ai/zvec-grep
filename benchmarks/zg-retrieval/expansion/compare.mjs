@@ -9,6 +9,7 @@ import { validateIndexCounts } from "../core/index-counts.mjs";
 import { validateIndexSettings } from "../core/index-settings.mjs";
 import { buildTraceData } from "../reports/trace-data.mjs";
 import { renderGoldTrace } from "../reports/trace-html.mjs";
+import { getPdfProfile } from "../pdf/hr/profiles.mjs";
 import { indexSettingsComparisonMarkdown } from "../reports/index-settings.mjs";
 import { QA_SCORING } from "../core/suite.mjs";
 import { buildCombined } from "./combined.mjs";
@@ -256,7 +257,7 @@ export function compareCombinedResults(baseline, candidate, metadata) {
     assert.deepEqual(
       pdfComparisonIdentity(checked.candidate),
       pdfIdentity,
-      "PDF inputs, page protocol, scorer or model identity differs between versions",
+      "PDF profile, inputs, page protocol, scorer or model identity differs between versions",
     );
     for (const field of ["index_counts", "index_settings"]) {
       const validate =
@@ -436,6 +437,7 @@ export function markdownVersionComparison(result, { traceUrl } = {}) {
     for (const [suite, title] of SUITE_TITLES) {
       if (!result.rows.some((row) => row.suite === suite)) continue;
       if (suite === "pdf") {
+        const { name, corpus } = getPdfProfile(result.pdf_identity.profile);
         lines.push(
           "",
           `### ${title}`,
@@ -447,7 +449,7 @@ export function markdownVersionComparison(result, { traceUrl } = {}) {
             result.rows.find((row) => row.suite === "pdf")?.model,
           ),
           "",
-          "318 original English queries · 14 complete PDFs · 1,110 pages · 1,731 graded page judgments · one call per query/mode (954 calls; three page-scoring runs). Repeat stability is N/A. File MRR retains native entity ranks; page metrics use the same Matched/fallback projection and linear graded nDCG on both versions. Page RR (100) is distinct from MRR@10. Internal retrieval stages are unavailable; the trace contains observed native-to-page ranks.",
+          `${name} profile · ${corpus.queries} original English queries · ${corpus.documents} complete PDFs · ${corpus.pages.toLocaleString("en-US")} pages · ${corpus.positive_qrels.toLocaleString("en-US")} graded page judgments · one call per query/mode (${corpus.queries * MODES.length} calls; three page-scoring runs). Repeat stability is N/A. File MRR retains native entity ranks; page metrics use the same Matched/fallback projection and linear graded nDCG on both versions. Page RR (100) is distinct from MRR@10. Internal retrieval stages are unavailable; the trace contains observed native-to-page ranks.`,
           "",
           `| Mode | ${PDF_METRIC_LABELS.map(([label]) => label).join(" | ")} |`,
           `| --- | ${PDF_METRICS.map(() => "---:").join(" | ")} |`,

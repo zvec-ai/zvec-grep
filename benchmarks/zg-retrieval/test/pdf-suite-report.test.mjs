@@ -7,6 +7,7 @@ import { spawnSync } from "node:child_process";
 import { Script } from "node:vm";
 import { fileURLToPath } from "node:url";
 import { pdfReport } from "./fixtures/pdf-suite.mjs";
+import { getPdfProfile } from "../pdf/hr/profiles.mjs";
 import {
   PDF_METRICS,
   summarizePdfRows,
@@ -20,7 +21,8 @@ import { renderGoldTrace } from "../reports/trace-html.mjs";
 test("full PDF contract preserves 318 questions, graded nDCG and distinct RR cutoffs", () => {
   const report = pdfReport(undefined, 11);
   const checked = validatePdfReport(report);
-  assert.equal(checked.protocol, "vidore-v3-hr-retrieval-only-v2");
+  assert.equal(checked.protocol, "vidore-v3-hr-retrieval-only-v3");
+  assert.equal(checked.profile, "full");
   assert.equal(checked.repetitions, 1);
   assert.equal(checked.page_protocol.repetitions, 1);
   assert.equal(checked.rows.length, 954);
@@ -40,6 +42,85 @@ test("full PDF contract preserves 318 questions, graded nDCG and distinct RR cut
   );
   assert.match(markdownPdfReport(checked), /\| hybrid \| 318\/318 \| N\/A \|/);
   assert.match(markdownPdfReport(checked), /RR \(100\).*differs from MRR@10/s);
+});
+
+test("small PDF profile scores exactly 50 unchanged queries against the complete corpus", async () => {
+  const report = pdfReport(undefined, 1, "small");
+  const checked = validatePdfReport(report);
+  assert.equal(checked.profile, "small");
+  assert.equal(checked.queries.length, 50);
+  assert.equal(checked.rows.length, 150);
+  assert.equal(checked.rows.flatMap((row) => row.calls).length, 150);
+  assert.equal(checked.scoring_runs.length, 3);
+  assert.equal(checked.corpus.documents, 14);
+  assert.equal(checked.corpus.pages, 1110);
+  assert.equal(checked.summary[0].planned, 50);
+  assert.equal(checked.summary[0].completed, 50);
+  assert.equal(checked.summary[0].measurements.latency_sample_count, 50);
+  assert.equal(checked.summary[0].ranking_repeatable_cases, null);
+  assert.match(
+    markdownPdfReport(checked),
+    /small profile.*50 original English queries/,
+  );
+  assert.match(markdownPdfReport(checked), /\| hybrid \| 50\/50 \| N\/A \|/);
+  assert.doesNotMatch(
+    markdownPdfReport(checked),
+    /318 original English queries|954 total/,
+  );
+  const combined = await buildCombined({
+    pdf: report,
+    candidateCommit: report.candidate_commit,
+  });
+  assert.match(markdownCombined(combined), /PDF · small.*50\/50/);
+});
+
+test("PDF profiles reject renamed populations, substituted queries and incomplete Gold", () => {
+  const original = pdfReport(undefined, 1, "small");
+  const full = getPdfProfile("full");
+  const outside = full.queries.find(
+    (q) => !original.queries.some(({ id }) => id === q.id),
+  );
+  for (const mutate of [
+    (r) => {
+      delete r.profile;
+    },
+    (r) => {
+      r.profile = "full";
+    },
+    (r) => {
+      r.profile = "other";
+    },
+    (r) => {
+      r.inputs.selection_sha256 = null;
+    },
+    (r) => {
+      r.inputs.qrels_sha256 = full.inputs.qrels_sha256;
+    },
+    (r) => {
+      r.queries[0] = { ...outside };
+    },
+    (r) => {
+      r.rows[0].task_id = outside.id;
+      r.rows[0].query = outside.query;
+    },
+    (r) => {
+      r.rows[0].calls[0].gold.pop();
+    },
+    (r) => {
+      r.rows.pop();
+      r.summary = summarizePdfRows(r.rows, "small");
+    },
+    (r) => {
+      r.summary = summarizePdfRows(r.rows, "full");
+    },
+  ]) {
+    const changed = structuredClone(original);
+    mutate(changed);
+    assert.throws(() => validatePdfReport(changed));
+  }
+  const mislabeledFull = pdfReport();
+  mislabeledFull.profile = "small";
+  assert.throws(() => validatePdfReport(mislabeledFull));
 });
 
 test("PDF aggregation weights single observations equally and cannot assess repeatability", () => {
@@ -92,6 +173,7 @@ test("PDF validation refuses legacy five-repeat reports and incomplete scoring r
   const original = pdfReport();
   for (const mutate of [
     (r) => (r.protocol = "vidore-v3-hr-retrieval-only-v1"),
+    (r) => (r.protocol = "vidore-v3-hr-retrieval-only-v2"),
     (r) => (r.repetitions = 5),
     (r) => (r.page_protocol.repetitions = 5),
     (r) => {
@@ -151,80 +233,117 @@ test("six-suite combined summary requires PDF artifact and job independently", a
   assert.match(markdownCombined(value), /Page nDCG@10/);
 });
 
-test("shared HTML displays single-call PDF scores and Gold projection without inventing internal stages", async () => {
-  const report = pdfReport();
-  const data = await buildTraceData({
-    baseline: { reports: { pdf: report } },
-    candidate: { reports: { pdf: report } },
+for (const profile of ["full", "small"])
+  test(`shared HTML displays ${profile} PDF scores and Gold projection without inventing internal stages`, async () => {
+    const report = pdfReport(undefined, 1, profile);
+    const data = await buildTraceData({
+      baseline: { reports: { pdf: report } },
+      candidate: { reports: { pdf: report } },
+    });
+    const pdf = data.suites.find((suite) => suite.id === "pdf");
+    assert.equal(data.suites.length, 6);
+    assert.equal(pdf.baseline.tasks.length, report.queries.length);
+    assert.equal(pdf.baseline.profile, profile);
+    assert.equal(pdf.baseline.repetitions, 1);
+    assert.equal(pdf.baseline.tasks[0].variants.hybrid.length, 1);
+    assert.equal(pdf.baseline.tasks[0].variants.hybrid[0].gold[0].page_rank, 1);
+    assert.equal(pdf.baseline.tasks[0].variants.hybrid[0].routes, undefined);
+    const html = await renderGoldTrace(data);
+    assert.match(html, /Internal FTS\/Vector\/RRF stages were not captured/);
+    const scripts = [
+      ...html.matchAll(/<script(?:\s[^>]*)?>([\s\S]*?)<\/script>/g),
+    ].map((m) => m[1]);
+    const elements = new Map();
+    const element = (id) => {
+      if (!elements.has(id))
+        elements.set(id, {
+          textContent: "",
+          innerHTML: "",
+          listeners: {},
+          attributes: {},
+          hidden: false,
+          addEventListener(event, handler) {
+            this.listeners[event] = handler;
+          },
+          setAttribute(key, value) {
+            this.attributes[key] = value;
+          },
+          closest() {
+            return element(`${id}-parent`);
+          },
+        });
+      return elements.get(id);
+    };
+    element("trace-data").textContent = JSON.stringify(data);
+    new Script(scripts.at(-1)).runInNewContext({
+      URL,
+      document: { getElementById: element, querySelectorAll: () => [] },
+    });
+    element("suite-tabs").listeners.click({
+      target: { closest: () => ({ dataset: { suite: "pdf" } }) },
+    });
+    assert.equal(element("level-tabs").hidden, true);
+    assert.match(element("overview-title").textContent, /Page retrieval/);
+    assert.match(
+      element("count-note").textContent,
+      new RegExp(`${profile} profile · ${report.queries.length} queries`),
+    );
+    assert.match(element("aggregate-table").innerHTML, /Page Recall@100/);
+    assert.match(element("question").innerHTML, /Original query/);
+    assert.match(element("question").innerHTML, /<td>100\.00%<\/td>/);
+    assert.doesNotMatch(element("question").innerHTML, /<td>N\/A<\/td>/);
+    assert.match(element("question").innerHTML, /Repetition 1/);
+    assert.doesNotMatch(element("question").innerHTML, /Repetition [2-9]/);
+    assert.match(element("call-detail").innerHTML, /Full entity pool/);
+    element("question").listeners.change({
+      target: { id: "repetition", value: "1" },
+    });
+    assert.match(element("call-detail").innerHTML, /SHA-256/);
+    element("question").listeners.click({
+      target: {
+        closest: (selector) =>
+          selector === "[data-side]" ? { dataset: { side: "baseline" } } : null,
+      },
+    });
+    assert.match(element("question").innerHTML, /Baseline call/);
+    const invalid = structuredClone(report);
+    invalid.rows[0].calls[0].gold[0].grade = 0;
+    const bad = (
+      await buildTraceData({ candidate: { reports: { pdf: invalid } } })
+    ).suites.find((suite) => suite.id === "pdf");
+    assert.match(bad.candidate.error, /PDF Gold/);
+    assert.deepEqual(bad.candidate.tasks[0].variants, {});
   });
-  const pdf = data.suites.find((suite) => suite.id === "pdf");
-  assert.equal(data.suites.length, 6);
-  assert.equal(pdf.baseline.tasks.length, 318);
-  assert.equal(pdf.baseline.repetitions, 1);
-  assert.equal(pdf.baseline.tasks[0].variants.hybrid.length, 1);
-  assert.equal(pdf.baseline.tasks[0].variants.hybrid[0].gold[0].page_rank, 1);
-  assert.equal(pdf.baseline.tasks[0].variants.hybrid[0].routes, undefined);
-  const html = await renderGoldTrace(data);
-  assert.match(html, /Internal FTS\/Vector\/RRF stages were not captured/);
-  const scripts = [
-    ...html.matchAll(/<script(?:\s[^>]*)?>([\s\S]*?)<\/script>/g),
-  ].map((m) => m[1]);
-  const elements = new Map();
-  const element = (id) => {
-    if (!elements.has(id))
-      elements.set(id, {
-        textContent: "",
-        innerHTML: "",
-        listeners: {},
-        attributes: {},
-        hidden: false,
-        addEventListener(event, handler) {
-          this.listeners[event] = handler;
-        },
-        setAttribute(key, value) {
-          this.attributes[key] = value;
-        },
-        closest() {
-          return element(`${id}-parent`);
-        },
-      });
-    return elements.get(id);
-  };
-  element("trace-data").textContent = JSON.stringify(data);
-  new Script(scripts.at(-1)).runInNewContext({
-    URL,
-    document: { getElementById: element, querySelectorAll: () => [] },
-  });
-  element("suite-tabs").listeners.click({
-    target: { closest: () => ({ dataset: { suite: "pdf" } }) },
-  });
-  assert.equal(element("level-tabs").hidden, true);
-  assert.match(element("overview-title").textContent, /Page retrieval/);
-  assert.match(element("aggregate-table").innerHTML, /Page Recall@100/);
-  assert.match(element("question").innerHTML, /Original query/);
-  assert.match(element("question").innerHTML, /<td>100\.00%<\/td>/);
-  assert.doesNotMatch(element("question").innerHTML, /<td>N\/A<\/td>/);
-  assert.match(element("question").innerHTML, /Repetition 1/);
-  assert.doesNotMatch(element("question").innerHTML, /Repetition [2-9]/);
-  assert.match(element("call-detail").innerHTML, /Full entity pool/);
-  element("question").listeners.change({
-    target: { id: "repetition", value: "1" },
-  });
-  assert.match(element("call-detail").innerHTML, /SHA-256/);
-  element("question").listeners.click({
-    target: {
-      closest: (selector) =>
-        selector === "[data-side]" ? { dataset: { side: "baseline" } } : null,
-    },
-  });
-  assert.match(element("question").innerHTML, /Baseline call/);
-  const invalid = structuredClone(report);
-  invalid.rows[0].calls[0].gold[0].grade = 0;
-  const bad = (
-    await buildTraceData({ candidate: { reports: { pdf: invalid } } })
+
+test("PDF trace rejects mixed profiles and keeps a missing side unknown on the selected population", async () => {
+  const full = pdfReport();
+  const small = pdfReport(undefined, 1, "small");
+  const mixed = (
+    await buildTraceData({
+      baseline: { reports: { pdf: full } },
+      candidate: { reports: { pdf: small } },
+    })
   ).suites.find((suite) => suite.id === "pdf");
-  assert.match(bad.candidate.error, /PDF Gold/);
-  assert.deepEqual(bad.candidate.tasks[0].variants, {});
+  for (const side of [mixed.baseline, mixed.candidate]) {
+    assert.equal(side.summary, null);
+    assert.deepEqual(side.tasks, []);
+    assert.match(side.error, /profiles or input identities differ/);
+  }
+  const missing = (
+    await buildTraceData({
+      candidate: { reports: { pdf: small } },
+    })
+  ).suites.find((suite) => suite.id === "pdf");
+  assert.equal(missing.baseline.summary, null);
+  assert.equal(missing.baseline.profile, "small");
+  assert.equal(missing.baseline.tasks.length, 50);
+  assert.ok(
+    missing.baseline.tasks.every(
+      (task) => Object.keys(task.variants).length === 0,
+    ),
+  );
+  assert.match(missing.baseline.error, /unknown/);
+  assert.equal(missing.candidate.summary[0].completed, 50);
 });
 
 test("public combined entry point writes failed N/A artifacts and exits nonzero for missing suites", async (t) => {

@@ -1,22 +1,25 @@
 import { PAGE_PROTOCOL } from "../../pdf/page-ranking.mjs";
+import { getPdfProfile } from "../../pdf/hr/profiles.mjs";
 import {
-  PDF_CORPUS,
   PDF_GOLD,
-  PDF_INPUTS,
   PDF_MODEL,
   PDF_MODES,
   PDF_PROTOCOL,
-  PDF_QUERIES,
   PDF_REPETITIONS,
   PDF_SCORING,
   summarizePdfRows,
 } from "../../reports/pdf.mjs";
 
-// Full frozen population, tiny synthetic returned runs. No PDF/model access.
-export function pdfReport(candidateCommit = "a".repeat(40), firstRank = 1) {
+// Frozen profile population, tiny synthetic returned runs. No PDF/model access.
+export function pdfReport(
+  candidateCommit = "a".repeat(40),
+  firstRank = 1,
+  profile = "full",
+) {
+  const selected = getPdfProfile(profile);
   const rows = PDF_MODES.flatMap((mode) =>
-    PDF_QUERIES.map(({ id, query }) => {
-      const gold = PDF_GOLD.get(id);
+    selected.queries.map(({ id, query }) => {
+      const gold = selected.gold.get(id);
       const target = gold[0];
       const negatives = [
         ...new Map(
@@ -76,6 +79,7 @@ export function pdfReport(candidateCommit = "a".repeat(40), firstRank = 1) {
     kind: "pdf-retrieval-suite",
     suite: "vidore-v3-hr",
     protocol: PDF_PROTOCOL,
+    profile,
     page_protocol: {
       ...PAGE_PROTOCOL,
       modes: [...PDF_MODES],
@@ -85,8 +89,8 @@ export function pdfReport(candidateCommit = "a".repeat(40), firstRank = 1) {
     model_identity: { kind: "local-artifacts", sha256: "e".repeat(64) },
     candidate_commit: candidateCommit,
     repetitions: PDF_REPETITIONS,
-    inputs: { ...PDF_INPUTS },
-    corpus: { ...PDF_CORPUS },
+    inputs: { ...selected.inputs },
+    corpus: { ...selected.corpus },
     scoring: structuredClone(PDF_SCORING),
     scoring_runs: PDF_MODES.map((mode) => ({
       mode,
@@ -94,9 +98,9 @@ export function pdfReport(candidateCommit = "a".repeat(40), firstRank = 1) {
       path: `metrics/${mode}-rep-1.json`,
       sha256: "f".repeat(64),
     })),
-    queries: structuredClone(PDF_QUERIES),
+    queries: structuredClone(selected.queries),
     rows,
-    summary: summarizePdfRows(rows),
+    summary: summarizePdfRows(rows, profile),
     status: "success",
     failures: [],
     stage_capture: {

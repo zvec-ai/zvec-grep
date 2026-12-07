@@ -1,8 +1,10 @@
 # PDF retrieval benchmark · current Bekko result
 
-The [complete ViDoRe v3 HR CI suite](hr/README.md) runs all 14 PDFs,
-1,110 pages and 318 English queries through the shared manual, PR and base/head
-comparison workflows, reports and trace artifacts. Its original page-qrel scores
+The [ViDoRe v3 HR CI suite](hr/README.md) searches all 14 PDFs and 1,110 pages
+through the shared manual, PR and base/head workflows. PRs use its fixed
+stratified `small` profile (50 English queries, 150 calls per candidate);
+manual runs can select `full` (318 queries, 954 calls). Both retain the complete
+corpus and original page judgments for every selected query. Their page-qrel scores
 are separate from this older 8-PDF, 20-query text-evidence pilot.
 
 For new datasets, use the [independent page evaluation tool](page-evaluation.md).

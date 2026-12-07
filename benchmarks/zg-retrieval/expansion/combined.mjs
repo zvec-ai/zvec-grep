@@ -359,7 +359,7 @@ export function markdownCombined(result) {
       ? Math.min(...result.pdf.report.summary.map((row) => row.completed))
       : 0;
     lines.push(
-      `| ViDoRe v3 HR · PDF | ${result.pdf.status === "success" ? "✅ Complete" : "❌ Incomplete"} | ${completed}/318 | \`${result.pdf.model}\` |`,
+      `| ViDoRe v3 HR · PDF${result.pdf.report ? ` · ${result.pdf.report.profile}` : ""} | ${result.pdf.status === "success" ? "✅ Complete" : "❌ Incomplete"} | ${result.pdf.report ? `${completed}/${result.pdf.report.corpus.queries}` : "N/A"} | \`${result.pdf.model}\` |`,
     );
   }
   lines.push(

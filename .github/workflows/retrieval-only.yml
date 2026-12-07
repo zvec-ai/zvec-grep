@@ -1,6 +1,6 @@
 name: Retrieval-only
 
-run-name: Retrieval-only · ${{ inputs.embedding }} embedding · harness ${{ github.ref_name }} · candidate ${{ inputs.candidate_ref }}
+run-name: Retrieval-only · PDF ${{ inputs.pdf_profile }} · ${{ inputs.embedding }} embedding · harness ${{ github.ref_name }} · candidate ${{ inputs.candidate_ref }}
 
 on:
   workflow_call:
@@ -20,6 +20,9 @@ on:
       gold_stages:
         default: false
         type: boolean
+      pdf_profile:
+        default: small
+        type: string
     secrets:
       QWEN_EMBEDDING_API_KEY:
         required: false
@@ -42,6 +45,14 @@ on:
         description: Capture Gold coverage at supported search stages (PDF records unavailable)
         type: boolean
         default: false
+      pdf_profile:
+        description: PDF query profile (both retain all 14 PDFs)
+        required: true
+        default: small
+        type: choice
+        options:
+          - small
+          - full
 
 permissions:
   contents: read
@@ -50,7 +61,7 @@ env:
   RETRIEVAL_EMBEDDING: ${{ inputs.embedding }}
 
 concurrency:
-  group: retrieval-only-${{ github.ref }}-${{ inputs.candidate_ref }}-${{ inputs.embedding }}-${{ inputs.artifact_prefix || 'retrieval' }}
+  group: retrieval-only-${{ github.ref }}-${{ inputs.candidate_ref }}-${{ inputs.embedding }}-${{ inputs.pdf_profile }}-${{ inputs.artifact_prefix || 'retrieval' }}
   cancel-in-progress: true
 
 jobs:
@@ -518,7 +529,7 @@ jobs:
           retention-days: 14
 
   pdf:
-    name: PDF / complete HR (318 queries)
+    name: PDF / HR (${{ inputs.pdf_profile }})
     env:
       RETRIEVAL_EMBEDDING: ${{ inputs.embedding }}
     needs: [authorize, package-candidate]
@@ -569,14 +580,16 @@ jobs:
             --output "$RUNNER_TEMP/pdf-input" \
             --cache "$RUNNER_TEMP/pdf-hr-cache" \
             2>&1 | tee "$RUNNER_TEMP/pdf-prepare.log"
-      - name: Run the complete PDF retrieval suite
+      - name: Run the selected PDF retrieval profile
         env:
+          RETRIEVAL_PDF_PROFILE: ${{ inputs.pdf_profile }}
           ZVEC_GREP_API_KEY: ${{ inputs.embedding == 'remote' && secrets.QWEN_EMBEDDING_API_KEY || '' }}
           ZVEC_GREP_ENDPOINT: ${{ inputs.embedding == 'remote' && vars.QWEN_EMBEDDING_ENDPOINT || '' }}
         run: |
           node benchmarks/zg-retrieval/pdf/ci-run.mjs \
             --package "$RUNNER_TEMP/package/candidate.tgz" \
             --input "$RUNNER_TEMP/pdf-input" \
+            --profile "$RETRIEVAL_PDF_PROFILE" \
             --output "$RUNNER_TEMP/pdf" \
             --model-cache "$RUNNER_TEMP/pdf-model-cache" \
             --candidate-commit "${{ needs.package-candidate.outputs.candidate-commit }}" \

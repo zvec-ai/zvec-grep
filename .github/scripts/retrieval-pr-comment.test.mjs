@@ -156,7 +156,7 @@ const report = {
 };
 addPilotQa(report, "aacr", 6);
 
-function sixSuiteReport() {
+function sixSuiteReport(profile = "small") {
   const value = structuredClone(report);
   value.schema_version = 3;
   value.aacr_scope = { run_queries: 7, semantic_queries: 6 };
@@ -166,7 +166,7 @@ function sixSuiteReport() {
       baseline: { file_recall_at_10: 1, entity_recall_at_10: 1 },
       candidate: { file_recall_at_10: 1, entity_recall_at_10: 1 },
     };
-  value.pdf_identity = pdfComparisonIdentity(pdfReport());
+  value.pdf_identity = pdfComparisonIdentity(pdfReport(undefined, 1, profile));
   for (const mode of ["hybrid", "fts", "vector"])
     value.rows.push({
       suite: "pdf",
@@ -188,7 +188,9 @@ test("current pinned workflow requires all eighteen rows and validates PDF ident
   const value = sixSuiteReport();
   const checked = validateComparison(value, request, { includesPdf: true });
   assert.equal(checked.rows.length, 18);
-  assert.equal(checked.pdf_identity.protocol, "vidore-v3-hr-retrieval-only-v2");
+  assert.equal(checked.pdf_identity.protocol, "vidore-v3-hr-retrieval-only-v3");
+  assert.equal(checked.pdf_identity.profile, "small");
+  assert.equal(checked.pdf_identity.corpus.queries, 50);
   assert.equal(checked.pdf_identity.repetitions, 1);
   assert.deepEqual(Object.keys(checked.rows[15].metrics), PDF_METRICS);
   await x.write("comparison/summary.json", value);
@@ -200,7 +202,8 @@ test("current pinned workflow requires all eighteen rows and validates PDF ident
     x.messages()[0][1].body,
     /PDF uses one call per question and mode/,
   );
-  assert.match(x.messages()[0][1].body, /954 calls; three page-scoring runs/);
+  assert.match(x.messages()[0][1].body, /150 calls; three page-scoring runs/);
+  assert.match(x.messages()[0][1].body, /small/);
   assert.match(x.messages()[0][1].body, /Repeat stability is N\/A/);
   for (const mutate of [
     (r) => {
@@ -208,6 +211,15 @@ test("current pinned workflow requires all eighteen rows and validates PDF ident
     },
     (r) => {
       delete r.pdf_identity;
+    },
+    (r) => {
+      delete r.pdf_identity.profile;
+    },
+    (r) => {
+      r.pdf_identity.profile = "unfrozen";
+    },
+    (r) => {
+      r.pdf_identity.inputs.selection_sha256 = "0".repeat(64);
     },
     (r) => {
       r.pdf_identity.inputs.qrels_sha256 = "0".repeat(64);
@@ -225,6 +237,9 @@ test("current pinned workflow requires all eighteen rows and validates PDF ident
       r.pdf_identity.protocol = "vidore-v3-hr-retrieval-only-v1";
     },
     (r) => {
+      r.pdf_identity.protocol = "vidore-v3-hr-retrieval-only-v2";
+    },
+    (r) => {
       r.pdf_identity.model_identity = { kind: "provider-alias" };
     },
     (r) => {
@@ -240,6 +255,13 @@ test("current pinned workflow requires all eighteen rows and validates PDF ident
       validateComparison(invalid, request, { includesPdf: true }),
     );
   }
+  assert.throws(
+    () =>
+      validateComparison(sixSuiteReport("full"), request, {
+        includesPdf: true,
+      }),
+    /Automatic PR comments require the frozen small PDF profile/,
+  );
   await x.write("comparison/summary.json", report);
   await publish(x);
   assert.match(x.messages()[1][1].body, /Failed \/ incomplete/);

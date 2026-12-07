@@ -1,6 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import {
+  copyFile,
+  mkdtemp,
+  mkdir,
+  readFile,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -9,10 +16,12 @@ import {
   verifyScoreIdentity,
   recordInvocation,
   validateAcquisitionPopulation,
+  prepareProfileInputs,
 } from "../pdf/ci-run.mjs";
 import { candidateIdentity } from "../pdf/page-run.mjs";
 import { fileHash } from "../core/io.mjs";
 import { PDF_MODES, PDF_QUERIES, validatePdfReport } from "../reports/pdf.mjs";
+import { getPdfProfile, serializeProfileJson } from "../pdf/hr/profiles.mjs";
 
 async function temporary(t) {
   const path = await mkdtemp(join(tmpdir(), "pdf-ci-"));
@@ -49,6 +58,112 @@ test("PDF acquisition requires every original query in all three modes exactly o
     mutate(changed);
     assert.throws(() => validateAcquisitionPopulation(changed));
   }
+});
+
+test("small acquisition uses the frozen 50 IDs and cannot be scored as full", () => {
+  const profile = getPdfProfile("small");
+  const acquisition = {
+    protocol: { modes: [...PDF_MODES], repetitions: 1 },
+    calls: PDF_MODES.flatMap((mode) =>
+      profile.queries.map(({ id }) => ({ query_id: id, mode, repetition: 1 })),
+    ),
+    runs: PDF_MODES.map((mode) => ({ mode, repetition: 1 })),
+  };
+  assert.equal(acquisition.calls.length, 150);
+  validateAcquisitionPopulation(acquisition, "small");
+  assert.throws(() => validateAcquisitionPopulation(acquisition, "full"));
+  const selected = new Set(profile.queries.map(({ id }) => id));
+  acquisition.calls[0].query_id = PDF_QUERIES.find(
+    ({ id }) => !selected.has(id),
+  ).id;
+  assert.throws(
+    () => validateAcquisitionPopulation(acquisition, "small"),
+    /unknown acquisition query/,
+  );
+});
+
+async function fullPreparedFixture(root) {
+  const input = join(root, "inputs"),
+    records = join(input, "source-records");
+  await mkdir(records, { recursive: true });
+  for (const name of [
+    "source.lock.json",
+    "manifest.frozen.json",
+    "queries.raw.json",
+    "qrels.raw.json",
+    "corpus-map.json",
+  ])
+    await copyFile(
+      new URL(`../pdf/hr/${name}`, import.meta.url),
+      join(records, name),
+    );
+  await copyFile(
+    join(records, "manifest.frozen.json"),
+    join(input, "manifest.json"),
+  );
+  const full = getPdfProfile("full");
+  await writeFile(
+    join(input, "queries.json"),
+    serializeProfileJson(full.queries),
+  );
+  await writeFile(join(input, "qrels.json"), serializeProfileJson(full.qrels));
+  await writeFile(
+    join(input, "provenance.json"),
+    JSON.stringify({ status: "success", counts: { english_queries: 318 } }),
+  );
+  return input;
+}
+
+test("profile projection keeps full source provenance and all selected original judgments", async (t) => {
+  const root = await temporary(t),
+    input = await fullPreparedFixture(root);
+  for (const name of ["small", "full"]) {
+    const profile = getPdfProfile(name),
+      output = join(root, name);
+    const provenance = await prepareProfileInputs(input, output, name);
+    assert.deepEqual(provenance.inputs, profile.inputs);
+    assert.deepEqual(provenance.corpus, profile.corpus);
+    assert.equal(provenance.profile, name);
+    assert.deepEqual(
+      JSON.parse(await readFile(join(output, "queries.json"))),
+      profile.queries,
+    );
+    assert.deepEqual(
+      JSON.parse(await readFile(join(output, "qrels.json"))),
+      profile.qrels,
+    );
+    assert.deepEqual(
+      await readFile(join(output, "source-preparation.json")),
+      await readFile(join(input, "provenance.json")),
+    );
+    assert.equal(
+      await fileHash(join(output, "manifest.json")),
+      getPdfProfile("full").inputs.manifest_sha256,
+    );
+    assert.equal(
+      provenance.source_inputs.queries_sha256,
+      getPdfProfile("full").inputs.queries_sha256,
+    );
+    if (name === "full")
+      for (const file of ["queries.json", "qrels.json"])
+        assert.deepEqual(
+          await readFile(join(output, file)),
+          await readFile(join(input, file)),
+        );
+  }
+  assert.equal(
+    JSON.parse(await readFile(join(input, "queries.json"))).length,
+    318,
+  );
+  // Even an unselected source judgment must not silently change during projection.
+  const fullQrels = JSON.parse(await readFile(join(input, "qrels.json")));
+  const selected = new Set(getPdfProfile("small").queries.map(({ id }) => id));
+  delete fullQrels[PDF_QUERIES.find(({ id }) => !selected.has(id)).id];
+  await writeFile(join(input, "qrels.json"), serializeProfileJson(fullQrels));
+  await assert.rejects(
+    prepareProfileInputs(input, join(root, "bad"), "small"),
+    /full source qrels differs/,
+  );
 });
 
 test("preparation/scorer failures retain complete stdout, stderr and exit evidence", async (t) => {
@@ -193,6 +308,8 @@ test("PDF CI fails visibly before candidate execution when prepared inputs are i
   assert.equal(report.status, "failed");
   assert.equal(report.repetitions, 1);
   assert.equal(report.page_protocol.repetitions, 1);
+  assert.equal(report.profile, "small");
+  assert.equal(report.corpus.queries, 50);
   assert.match(report.error, /SHA mismatch/);
   assert.ok(
     report.summary.every(
@@ -234,6 +351,17 @@ test("PDF scoring output is tied to exact qrels/run/input bytes and frozen query
     per_query: Object.fromEntries(PDF_QUERIES.map((query) => [query.id, {}])),
   };
   await verifyScoreIdentity(scored, paths, "b".repeat(64));
+  const small = getPdfProfile("small");
+  const smallScore = {
+    ...scored,
+    query_count: 50,
+    run_query_count: 50,
+    per_query: Object.fromEntries(small.queries.map(({ id }) => [id, {}])),
+  };
+  await verifyScoreIdentity(smallScore, paths, "b".repeat(64), "small");
+  await assert.rejects(
+    verifyScoreIdentity(smallScore, paths, "b".repeat(64), "full"),
+  );
   await writeFile(paths.qrels, "changed Gold");
   await assert.rejects(
     verifyScoreIdentity(scored, paths, "b".repeat(64)),

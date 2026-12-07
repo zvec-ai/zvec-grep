@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { PAGE_PROTOCOL } from "../pdf/page-ranking.mjs";
+import { getPdfProfile } from "../pdf/hr/profiles.mjs";
 import {
   validateIndexCounts,
   indexCountsMarkdown,
@@ -21,7 +22,7 @@ export const PDF_METRIC_LABELS = Object.freeze([
 export const PDF_METRICS = Object.freeze(
   PDF_METRIC_LABELS.map(([, key]) => key),
 );
-export const PDF_PROTOCOL = "vidore-v3-hr-retrieval-only-v2";
+export const PDF_PROTOCOL = "vidore-v3-hr-retrieval-only-v3";
 export const PDF_REPETITIONS = 1;
 export const PDF_MODEL = "local/bekko-256-int8";
 const hash = (bytes) => createHash("sha256").update(bytes).digest("hex");
@@ -53,43 +54,14 @@ function frozen(name) {
   return JSON.parse(bytes);
 }
 const manifest = frozen("manifest.frozen.json");
-export const PDF_QUERIES = Object.freeze(
-  frozen("queries.raw.json").map(({ query_id, query }) => ({
-    id: String(query_id),
-    query,
-  })),
-);
-export const PDF_INPUTS = Object.freeze({
-  source_lock_sha256: hash(lockBytes),
-  ...Object.fromEntries(
-    ["manifest", "queries", "qrels"].map((name) => [
-      `${name}_sha256`,
-      lock.outputs[`${name}.json`].sha256,
-    ]),
-  ),
-});
-export const PDF_CORPUS = Object.freeze({
-  documents: 14,
-  pages: 1110,
-  queries: 318,
-  positive_qrels: 1731,
-});
+const fullProfile = getPdfProfile("full");
+// Compatibility aliases for full-population callers; suite execution uses an explicit profile.
+export const PDF_QUERIES = fullProfile.queries;
+export const PDF_INPUTS = fullProfile.inputs;
+export const PDF_CORPUS = fullProfile.corpus;
 export const PDF_CORPUS_ID = `${lock.dataset.id}@${lock.dataset.revision}`;
 const pages = new Map(manifest.pages.map((page) => [page.id, page]));
-export const PDF_GOLD = new Map(PDF_QUERIES.map(({ id }) => [id, []]));
-for (const row of frozen("qrels.raw.json")) {
-  const page = pages.get(String(row.corpus_id));
-  assert.ok(
-    page && PDF_GOLD.has(String(row.query_id)),
-    "Invalid frozen PDF qrel",
-  );
-  PDF_GOLD.get(String(row.query_id)).push({
-    id: page.id,
-    path: page.path,
-    page: page.page,
-    grade: row.score,
-  });
-}
+export const PDF_GOLD = fullProfile.gold;
 assert.equal(PDF_QUERIES.length, PDF_CORPUS.queries);
 assert.equal(new Set(PDF_QUERIES.map(({ id }) => id)).size, PDF_CORPUS.queries);
 assert.equal(manifest.documents.length, PDF_CORPUS.documents);
@@ -119,7 +91,8 @@ const percentile50 = (values) => {
 };
 
 /** One call per question, with equal question weights. Unknown evidence stays N/A. */
-export function summarizePdfRows(rows) {
+export function summarizePdfRows(rows, profile = "full") {
+  const { corpus } = getPdfProfile(profile);
   return PDF_MODES.map((mode) => {
     const selected = rows.filter((row) => row.mode === mode);
     const scored = selected.filter(completeRow);
@@ -139,9 +112,9 @@ export function summarizePdfRows(rows) {
     return {
       mode,
       completed: scored.length,
-      planned: PDF_CORPUS.queries,
+      planned: corpus.queries,
       status:
-        scored.length !== PDF_CORPUS.queries
+        scored.length !== corpus.queries
           ? "partial"
           : productErrors
             ? "product_error"
@@ -198,6 +171,7 @@ function checkEvidence(evidence) {
 export function pdfComparisonIdentity(report) {
   return {
     protocol: report.protocol,
+    profile: report.profile,
     page_protocol: report.page_protocol,
     inputs: report.inputs,
     scoring: report.scoring,
@@ -210,12 +184,21 @@ export function pdfComparisonIdentity(report) {
 
 export function validatePdfIdentity(value) {
   assert.equal(value.protocol, PDF_PROTOCOL, "PDF suite protocol changed");
+  assert.ok(
+    ["small", "full"].includes(value.profile),
+    "Missing or unknown PDF profile",
+  );
+  const profile = getPdfProfile(value.profile);
   assert.deepEqual(
     value.inputs,
-    PDF_INPUTS,
+    profile.inputs,
     "PDF frozen input identities changed",
   );
-  assert.deepEqual(value.corpus, PDF_CORPUS, "PDF full HR population changed");
+  assert.deepEqual(
+    value.corpus,
+    profile.corpus,
+    "PDF profile population changed",
+  );
   assert.equal(
     value.repetitions,
     PDF_REPETITIONS,
@@ -293,6 +276,7 @@ export function validatePdfReport(
   assert.equal(report.kind, "pdf-retrieval-suite", "Not a PDF suite report");
   assert.equal(report.suite, "vidore-v3-hr", "Wrong PDF suite");
   validatePdfIdentity(report);
+  const profile = getPdfProfile(report.profile);
   assert.match(
     report.candidate_commit ?? "",
     /^[a-f0-9]{40}$/,
@@ -301,7 +285,7 @@ export function validatePdfReport(
   assert.equal(report.candidate_commit, candidateCommit, "Wrong PDF candidate");
   assert.deepEqual(
     report.queries,
-    PDF_QUERIES,
+    profile.queries,
     "PDF queries differ from frozen originals",
   );
   assert.ok(
@@ -335,7 +319,7 @@ export function validatePdfReport(
       assert.equal(settings.model, report.model, "Wrong PDF indexed model");
   }
   const seen = new Set(),
-    queries = new Map(PDF_QUERIES.map((q) => [q.id, q.query]));
+    queries = new Map(profile.queries.map((q) => [q.id, q.query]));
   let failedCalls = 0;
   for (const row of report.rows) {
     assert.ok(
@@ -393,7 +377,7 @@ export function validatePdfReport(
         call.ordered_page_ids.every((id) => pages.has(id)),
         "Unknown PDF page result",
       );
-      const gold = PDF_GOLD.get(row.task_id);
+      const gold = profile.gold.get(row.task_id);
       assert.ok(Array.isArray(call.gold), "Missing PDF Gold diagnostics");
       assert.deepEqual(
         call.gold
@@ -474,7 +458,7 @@ export function validatePdfReport(
       }
     }
   }
-  const summary = summarizePdfRows(report.rows);
+  const summary = summarizePdfRows(report.rows, report.profile);
   assert.deepEqual(
     report.summary,
     summary,
@@ -498,7 +482,7 @@ export function validatePdfReport(
     }
     assert.equal(
       report.rows.length,
-      PDF_CORPUS.queries * PDF_MODES.length,
+      profile.corpus.queries * PDF_MODES.length,
       "Incomplete PDF query population",
     );
     assert.ok(
@@ -529,10 +513,11 @@ const cell = (value) =>
 const percent = (value) =>
   Number.isFinite(value) ? `${(value * 100).toFixed(2)}%` : "N/A";
 export function markdownPdfReport(report) {
+  const { corpus, name } = getPdfProfile(report.profile);
   const lines = [
     "## ViDoRe v3 HR · PDF",
     "",
-    `**${report.status === "success" ? "✅ Complete" : "❌ Failed / incomplete"}** · 318 original English queries · 14 complete PDFs · 1,110 pages · 1,731 graded page judgments · one call per query/mode (954 total).`,
+    `**${report.status === "success" ? "✅ Complete" : "❌ Failed / incomplete"}** · ${name} profile · ${corpus.queries} original English queries · ${corpus.documents} complete PDFs · ${corpus.pages.toLocaleString("en-US")} pages · ${corpus.positive_qrels.toLocaleString("en-US")} graded page judgments · one call per query/mode (${corpus.queries * PDF_MODES.length} total).`,
     "",
     indexCountsMarkdown(report.index_counts),
     "",
@@ -543,7 +528,7 @@ export function markdownPdfReport(report) {
   ];
   for (const row of report.summary)
     lines.push(
-      `| ${row.mode} | ${row.completed}/318 | N/A | ${PDF_METRICS.map((key) => percent(row.metrics[key])).join(" | ")} | ${row.measurements.output_bytes_mean === null ? "N/A" : (row.measurements.output_bytes_mean / 1024).toFixed(2)} | ${row.measurements.latency_ms_mean?.toFixed(2) ?? "N/A"} | ${row.measurements.latency_ms_p50?.toFixed(2) ?? "N/A"} |`,
+      `| ${row.mode} | ${row.completed}/${corpus.queries} | N/A | ${PDF_METRICS.map((key) => percent(row.metrics[key])).join(" | ")} | ${row.measurements.output_bytes_mean === null ? "N/A" : (row.measurements.output_bytes_mean / 1024).toFixed(2)} | ${row.measurements.latency_ms_mean?.toFixed(2) ?? "N/A"} | ${row.measurements.latency_ms_p50?.toFixed(2) ?? "N/A"} |`,
     );
   lines.push(
     "",

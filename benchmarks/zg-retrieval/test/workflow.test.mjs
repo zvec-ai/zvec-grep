@@ -82,7 +82,21 @@ test("Retrieval-only retains its reusable and manual candidate/embedding inputs"
     6,
   );
   assert.match(reusableGoldStages, /^ {8}type: boolean$/m);
-  assert.equal((dispatch.match(/^ {6}[a-z_]+:$/gm) ?? []).length, 3);
+  const profile = block(dispatch, "pdf_profile", 6);
+  assert.match(profile, /^ {8}type: choice$/m);
+  assert.match(profile, /^ {8}default: small$/m);
+  assert.deepEqual(
+    [...profile.matchAll(/^ {10}- (\w+)$/gm)].map((m) => m[1]),
+    ["small", "full"],
+  );
+  const reusableProfile = block(
+    block(workflow, "workflow_call", 2),
+    "pdf_profile",
+    6,
+  );
+  assert.match(reusableProfile, /^ {8}type: string$/m);
+  assert.match(reusableProfile, /^ {8}default: small$/m);
+  assert.equal((dispatch.match(/^ {6}[a-z_]+:$/gm) ?? []).length, 4);
   const files = await readdir(new URL(".github/workflows/", repository));
   assert.deepEqual(
     files.filter((file) => /^retrieval.*\.ya?ml$/.test(file)).sort(),
@@ -143,6 +157,21 @@ test("PR updates run Retrieval-only at the fork head SHA with local embedding an
     job,
     /baseline_repository: \$\{\{ inputs\.baseline_repository \|\| github\.event\.pull_request\.base\.repo\.full_name \}\}/,
   );
+  assert.match(
+    job,
+    /pdf_profile: \$\{\{ github\.event_name == 'workflow_dispatch' && inputs\.pdf_profile \|\| 'small' \}\}/,
+  );
+  const profile = block(
+    block(prWorkflow, "workflow_dispatch", 2),
+    "pdf_profile",
+    6,
+  );
+  assert.match(profile, /^ {8}default: small$/m);
+  assert.match(profile, /^ {8}type: choice$/m);
+  assert.deepEqual(
+    [...profile.matchAll(/^ {10}- (\w+)$/gm)].map((m) => m[1]),
+    ["small", "full"],
+  );
   assert.doesNotMatch(
     prWorkflow,
     /secrets:|secrets\.|inherit|: write|swe-qa-bench\.yml/,
@@ -160,8 +189,10 @@ test("automatic PR concurrency cancels older commits without cancelling manual b
     /group: retrieval-pr-\$\{\{ github\.event\.pull_request\.number \|\| github\.run_id \}\}/,
   );
   assert.match(concurrency, /cancel-in-progress: true/);
+  assert.match(concurrency, /inputs\.pdf_profile \|\| 'small'/);
   assert.doesNotMatch(concurrency, /head\.sha/);
   assert.match(block(workflow, "concurrency", 0), /group: retrieval-only-/);
+  assert.match(block(workflow, "concurrency", 0), /inputs\.pdf_profile/);
 });
 
 test("version comparison keeps artifact namespaces separate and uses local models without secrets", () => {
@@ -174,7 +205,15 @@ test("version comparison keeps artifact namespaces separate and uses local model
     assert.match(source, /embedding: local/);
     assert.ok(source.includes(`artifact_prefix: ${prefix}`));
     assert.match(source, /^ {6}gold_stages: true$/m);
+    assert.match(source, /^ {6}pdf_profile: \$\{\{ inputs\.pdf_profile \}\}$/m);
   }
+  const profile = block(
+    block(comparisonWorkflow, "workflow_call", 2),
+    "pdf_profile",
+    6,
+  );
+  assert.match(profile, /^ {8}default: small$/m);
+  assert.match(profile, /^ {8}type: string$/m);
   assert.doesNotMatch(
     comparisonWorkflow,
     /secrets:|secrets\.|: write|swe-qa-bench/,
@@ -334,12 +373,18 @@ test("PDF prepares frozen inputs and runs the same package without exposing cred
   assert.match(prepare, /--output "\$RUNNER_TEMP\/pdf-input"/);
   assert.match(prepare, /--cache "\$RUNNER_TEMP\/pdf-hr-cache"/);
   assert.match(prepare, /tee "\$RUNNER_TEMP\/pdf-prepare\.log"/);
+  assert.doesNotMatch(prepare, /--profile|inputs\.pdf_profile/);
   assert.doesNotMatch(
     prepare,
     /secrets\.|ZVEC_GREP_API_KEY|ZVEC_GREP_ENDPOINT/,
   );
   assert.match(runner, /--package "\$RUNNER_TEMP\/package\/candidate\.tgz"/);
   assert.match(runner, /--input "\$RUNNER_TEMP\/pdf-input"/);
+  assert.match(
+    runner,
+    /RETRIEVAL_PDF_PROFILE: \$\{\{ inputs\.pdf_profile \}\}/,
+  );
+  assert.match(runner, /--profile "\$RETRIEVAL_PDF_PROFILE"/);
   assert.match(runner, /--output "\$RUNNER_TEMP\/pdf"/);
   assert.match(runner, /--model-cache "\$RUNNER_TEMP\/pdf-model-cache"/);
   assert.match(

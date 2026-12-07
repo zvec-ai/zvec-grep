@@ -1,10 +1,14 @@
-# Complete ViDoRe v3 HR retrieval suite
+# ViDoRe v3 HR retrieval suite
 
 This is the sixth suite in the shared [Retrieval-only benchmark](../../README.md).
 It runs in the same manual, PR and pinned base/head workflows and appears in
 combined results and `retrieval-trace.html`. It uses the packaged native ZG
 product's public direct CLI detail output, with unchanged questions and a fresh
 index. There is no answering agent, query rewriting or LLM judge.
+
+PRs use **small**, a frozen stratified selection of 50 original English queries.
+Manual runs can select **full**, all 318. Both profiles search all 14 complete
+PDFs and all 1,110 physical pages; only the query and qrel inputs are projected.
 
 The earlier [8-PDF text-evidence pilot](../README.md) remains separate. This
 suite uses the [independent page evaluator](../page-evaluation.md), original
@@ -18,8 +22,8 @@ same-file decay or apply a benchmark-specific product optimization.
 | Dataset | [`vidore/vidore_v3_hr`](https://huggingface.co/datasets/vidore/vidore_v3_hr/tree/0cdf0979f2c5a0fd3e335e6373b9da48a9fe3bc3), test split |
 | Revision | `0cdf0979f2c5a0fd3e335e6373b9da48a9fe3bc3` |
 | Search corpus | All 14 complete original PDFs, 1,110 physical pages |
-| Queries | All 318 original English queries, including every content type |
-| Gold | All 1,731 original English query/page judgments: 1,450 grade 1 and 281 grade 2 |
+| Prepared queries | All 318 original English queries, including every content type |
+| Prepared Gold | All 1,731 original English query/page judgments: 1,450 grade 1 and 281 grade 2 |
 
 [source.lock.json](source.lock.json) records the upstream Parquet and dataset-card
 hashes, immutable PDF inventory, frozen record hashes and exact prepared-input
@@ -35,6 +39,26 @@ filtering. It projects the original query IDs, page IDs and grades into evaluato
 JSON, rejecting duplicate query/page rows rather than merging grades. These are
 imported upstream annotations, not a new human adjudication or a claim of
 exhaustive answer coverage.
+
+[small.json](small.json) freezes the 50 selected query IDs and selection
+provenance. [select-small.mjs](select-small.mjs) allocates content-type ×
+query-format strata by largest remainder, then uses a fixed SHA-256 seed order
+and deterministic swaps within each stratum to cover all 14 Gold documents,
+all seven query types, multi-file questions and Gold-page-count ranges.
+It uses only frozen annotation metadata, never retrieval results. Small retains
+all **247** original positive judgments for its selected queries, covering 202
+distinct Gold pages. Original question text, grades and all relevant pages for
+each selected query are unchanged. Reproduce the selection without retrieval:
+
+```sh
+node benchmarks/zg-retrieval/pdf/hr/select-small.mjs --check
+```
+
+[profiles.mjs](profiles.mjs) defines both exact query/qrel projections and their
+hashes. The small selection manifest hash is part of its report identity;
+full uses a null selection hash. Reports with different profiles cannot be
+compared as a base/head pair. This sample is a PR regression set, not an estimate
+of all ViDoRe v3 scenarios or a replacement for full HR evaluation.
 
 The dataset declares **CC BY 4.0**. [NOTICE.md](NOTICE.md) gives attribution and
 describes the transformations; original publisher URLs and per-document license
@@ -88,6 +112,10 @@ no downloads or changes: it checks the source-lock identity, all frozen source
 records and scoring inputs, the exact corpus file list, PDF hashes and byte
 counts, and physical page counts read by pypdf.
 
+Preparation always produces the complete inputs above, regardless of the later
+run profile. Do not pass `--profile` to `prepare.py`; the CI wrapper verifies the
+full prepared inputs before projecting queries and qrels.
+
 The cache stores only content-addressed `<sha256>.pdf` downloads and revalidates
 every reuse. Downloads are published atomically after validation; a failed
 download does not become a usable cache entry. A corrupt or symlink cache entry
@@ -96,7 +124,7 @@ fails rather than being silently replaced. Once all PDFs are cached, add
 outputs are never overwritten. Keep the output and cache separate, with neither
 inside the other. Failed preparation retains failure provenance.
 
-## Run the full suite locally
+## Run locally
 
 Use the official native npm package, `@zvec/zvec-grep`. The CI
 `package-candidate` artifact supplies a verified `candidate.tgz` for its pinned
@@ -111,6 +139,7 @@ cp rust/dist/npm/*.tgz "$pdf_work/package/"
 node benchmarks/zg-retrieval/pdf/ci-run.mjs \
   --package "$pdf_work/package" \
   --input "$pdf_work/input" \
+  --profile small \
   --output "$pdf_work/pdf" \
   --model-cache "$PWD/.cache/pdf-models" \
   --candidate-commit "$pdf_candidate_commit" \
@@ -125,10 +154,16 @@ model downloads may be cached; indexes and output directories are not reused.
 The PDF index preserves the candidate's default FTS settings and records them;
 the five code/text suites separately use `--fts-lang zh`.
 
+`--profile small` is the default and makes **50 × 3 × 1 = 150 calls** per
+candidate. Use `--profile full` and a new output directory for all
+**318 × 3 × 1 = 954 calls**. PR runs explicitly select small; both manual
+workflow entry points offer small/full, defaulting to small. Paired runs must
+use the same profile on both candidates.
+
 The default model is `local/bekko-256-int8`. The shared
 [remote embedding option](../../README.md#remote-embedding) applies to manual
-runs; PR comparisons use local embedding. The suite has no subset or best-run
-selection: **318 queries × 3 modes × 1 repetition = 954 calls**. Each original
+runs; PR comparisons use local embedding. Neither profile selects a best run or
+changes selection based on observed scores. Each original
 question is passed directly to `--hybrid`, `--fts` or `--vector`, with detail
 output, refresh off and `--limit 1000`. The adapter exports at most 100 distinct
 pages. The scorer runs three times, once for each mode's `rep-1.json` page run.
@@ -163,11 +198,12 @@ them automatically. Use the harness commit that generated the supplied reports.
 
 ## Page scoring and failure semantics
 
-Suite protocol `vidore-v3-hr-retrieval-only-v2` uses one call per query/mode;
-v1 used five. The dataset, queries, Gold, embedding choice, limits and scoring
-rules are unchanged. Preserve v1 artifacts and compare base/head only under the
-same repetition protocol. The five code/text suites and historical 20-query PDF
-pilot retain five calls.
+Suite protocol `vidore-v3-hr-retrieval-only-v3` adds the explicit frozen profile
+identity. It keeps one call per query/mode, the same full corpus, embedding
+choice, limits and scoring rules. Historical v2 used all 318 queries once;
+v1 used all 318 five times. Preserve their artifacts and compare base/head only
+under the same protocol and profile. The five code/text suites and historical
+20-query PDF pilot retain five calls.
 
 The page protocol remains `pdf-matched-pages-v2` and the scorer remains
 `pdf-page-pytrec-eval-v1`. Explicit Matched page
@@ -179,9 +215,10 @@ Later supporting entities remain diagnostic evidence without voting or score
 bonuses. Sparse page references do not imply intervening pages. Exported page
 ranks are independent, distinct-page positions with reciprocal-rank run scores.
 
-The pinned scorer uses all 318 queries and their original qrels. Positive grades
+The pinned scorer uses all selected queries and their complete original qrels. Positive grades
 count as relevant for Recall and RR; nDCG uses original linear grades. Within
-each mode, metrics give each of the 318 queries' single calls equal weight:
+each mode, metrics give each selected query's single call equal weight
+(50 small / 318 full):
 
 - **File MRR@10** uses relevant files derived from positive page qrels and native
   entity positions. It does not collapse results into a new distinct-file rank.
@@ -191,8 +228,8 @@ each mode, metrics give each of the 318 queries' single calls equal weight:
 
 There is no Entity containment score in this suite. Source text, normalized
 boxes and raw point boxes remain diagnostics; they do not replace original page
-Gold or certify complete extraction. No queries or difficult content types
-are removed, and no mode is chosen using Gold. Quality scores have no arbitrary
+Gold or certify complete extraction. No queries are removed after the profile is
+frozen, and no mode is chosen using Gold. Quality scores have no arbitrary
 pass threshold.
 
 A recorded product query failure retains its raw evidence, contributes an empty

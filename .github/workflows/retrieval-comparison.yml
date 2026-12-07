@@ -15,6 +15,9 @@ on:
       candidate_repository:
         required: true
         type: string
+      pdf_profile:
+        default: small
+        type: string
 
 permissions:
   contents: read
@@ -28,6 +31,7 @@ jobs:
       embedding: local
       artifact_prefix: retrieval-base
       gold_stages: true
+      pdf_profile: ${{ inputs.pdf_profile }}
 
   candidate:
     uses: ./.github/workflows/retrieval-only.yml
@@ -37,6 +41,7 @@ jobs:
       embedding: local
       artifact_prefix: retrieval-head
       gold_stages: true
+      pdf_profile: ${{ inputs.pdf_profile }}
 
   compare:
     needs: [baseline, candidate]
