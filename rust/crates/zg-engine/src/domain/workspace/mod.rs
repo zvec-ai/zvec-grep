@@ -13,7 +13,7 @@ use crate::{
 use super::{FileFormat, GlobRule, IndexState, SourcePath};
 
 mod layout;
-pub(crate) use layout::{IndexLayout, WorkspaceLayout};
+pub(crate) use layout::WorkspaceLayout;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -91,7 +91,7 @@ impl Workspace {
         workspace.validate()?;
         if changed {
             workspace.model_cache_dir = None;
-            workspace.index.invalidate_runtime_settings();
+            workspace.index.reset_runtime_settings();
         }
         Ok(workspace)
     }
@@ -142,16 +142,7 @@ impl Workspace {
     }
 
     pub(crate) fn model_cache_dir(&self) -> Option<&Path> {
-        self.model_cache_dir.as_deref().or_else(|| {
-            // Released manifests stored the preference on the current embedding
-            // model. Read that model's setting even when selecting a new model.
-            let index = self.index.descriptor()?;
-            index
-                .embedding_configs()
-                .get(&index.default_embedding_model().model().reference())?
-                .cache_dir
-                .as_deref()
-        })
+        self.model_cache_dir.as_deref()
     }
 
     pub(crate) fn with_model_cache_dir(mut self, cache_dir: Option<PathBuf>) -> Self {
@@ -430,11 +421,11 @@ mod tests {
         let embedding = EmbeddingModelInfo::new(model, 8, EmbeddingMetric::Cosine, None, None)
             .expect("embedding metadata");
         let index = IndexDescriptor::new(
-            embedding,
-            BTreeMap::new(),
-            BTreeMap::new(),
-            false,
             FtsConfig::default(),
+            BTreeMap::new(),
+            BTreeMap::new(),
+            embedding,
+            false,
         )
         .expect("index descriptor");
         Workspace::new(

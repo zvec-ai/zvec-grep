@@ -976,7 +976,7 @@ pub struct IndexInput {
     /// FTS language preset from built-ins or the server user's `fts-languages.json`. Explicit FTS fields override it; changes require rebuild.
     #[schemars(length(min = 1, max = 64))]
     pub fts_lang: Option<String>,
-    /// Full-text tokenizer for this workspace. New workspaces inherit the global tokenizer (default: standard), including when only filters or extra parameters are set. Existing indexes keep their saved analysis or historical jieba + lowercase. Changes require rebuild.
+    /// Full-text tokenizer for this workspace. New indexes inherit the global tokenizer (default: standard), including when only filters or extra parameters are set. Compatible indexes keep their saved analysis. Changes require rebuild.
     pub fts_tokenizer: Option<String>,
     /// Ordered native full-text filter names replacing the saved list. An empty list disables filters.
     pub fts_filters: Option<Vec<String>>,
@@ -1898,11 +1898,9 @@ impl IndexInput {
                 graph_indexing: self.graph_indexing,
                 fts: zg_engine::config::fts_languages::resolve(
                     self.fts_lang.as_deref(),
-                    zg_engine::api::index::FtsConfigUpdate {
-                        tokenizer: self.fts_tokenizer,
-                        filters: self.fts_filters,
-                        extra_params: self.fts_extra_params,
-                    },
+                    self.fts_tokenizer,
+                    self.fts_filters,
+                    self.fts_extra_params,
                 )
                 .map_err(|error| error.to_string())?,
                 reset_paths: self.reset_paths.unwrap_or(false),
@@ -3664,9 +3662,10 @@ mod tests {
         let IndexToolRequest::Index { options, .. } = parsed.into_request().expect("index") else {
             panic!("expected index");
         };
-        assert_eq!(options.fts.tokenizer.as_deref(), Some("standard"));
-        assert_eq!(options.fts.filters, Some(vec![]));
-        assert_eq!(options.fts.extra_params, Some(serde_json::Map::new()));
+        assert_eq!(
+            serde_json::to_value(&options.fts).expect("FTS update"),
+            serde_json::json!({"tokenizer":"standard","filters":[],"extraParams":{}})
+        );
         for field in ["ftsTokenizer", "ftsFilters", "ftsExtraParams"] {
             let mut drop = serde_json::json!({"root": test_root(), "drop": true});
             drop[field] = input[field].clone();

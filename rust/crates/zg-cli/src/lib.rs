@@ -237,10 +237,11 @@ impl FtsArgs {
     /// Returns preset loading or analysis validation errors.
     pub fn into_update(
         self,
-    ) -> Result<zg_engine::api::index::FtsConfigUpdate, zg_engine::EngineError> {
-        let update = zg_engine::api::index::FtsConfigUpdate {
-            tokenizer: self.tokenizer,
-            filters: self.filters.map(|filters| {
+    ) -> Result<Option<zg_engine::api::index::FtsConfigUpdate>, zg_engine::EngineError> {
+        zg_engine::config::fts_languages::resolve(
+            self.lang.as_deref(),
+            self.tokenizer,
+            self.filters.map(|filters| {
                 if filters.is_empty() {
                     Vec::new()
                 } else {
@@ -250,9 +251,8 @@ impl FtsArgs {
                         .collect()
                 }
             }),
-            extra_params: self.extra_params,
-        };
-        zg_engine::config::fts_languages::resolve(self.lang.as_deref(), update)
+            self.extra_params,
+        )
     }
 }
 
@@ -3449,9 +3449,10 @@ mod tests {
             else {
                 panic!("index");
             };
-            assert_eq!(request.fts.tokenizer.as_deref(), Some("native-tokenizer"));
-            assert_eq!(request.fts.filters, Some(vec![]));
-            assert_eq!(request.fts.extra_params, Some(serde_json::Map::new()));
+            assert_eq!(
+                serde_json::to_value(&request.fts).expect("FTS update"),
+                serde_json::json!({"tokenizer":"native-tokenizer","filters":[],"extraParams":{}})
+            );
         }
         let cli = Cli::try_parse_from(["zg", "--index", "--drop", "--fts-filter", ""])
             .expect("drop syntax");

@@ -314,7 +314,7 @@ fn fts_partial_options_inherit_the_tokenizer_in_new_workspaces() {
 }
 
 #[test]
-fn fts_upgrade_preserves_historical_analysis_on_refresh_and_rebuild() {
+fn version_mismatch_rebuild_uses_current_fts_defaults_in_direct_and_server_modes() {
     for mode in ["direct", "server"] {
         let fixture = Fixture::new();
         let _cleanup = ServerCleanup(&fixture);
@@ -326,7 +326,6 @@ fn fts_upgrade_preserves_historical_analysis_on_refresh_and_rebuild() {
                 &format!("127.0.0.1:{}", available_port()),
             ]);
         }
-        // Create the same native Jieba index that older binaries used.
         fixture.success(&[
             "--index",
             "--mode",
@@ -336,38 +335,26 @@ fn fts_upgrade_preserves_historical_analysis_on_refresh_and_rebuild() {
             "--fts-tokenizer",
             "jieba",
         ]);
-        let home = fixture.root.path().join(".zvec-grep");
-        let historical = json!({"tokenizer":"jieba","filters":["lowercase"],"extraParams":{}});
-        for (file, pointer) in [
-            ("manifest.json", "/index/descriptor"),
-            ("index/schema.json", ""),
-        ] {
-            let path = home.join(file);
-            let mut record: serde_json::Value =
-                serde_json::from_slice(&fs::read(&path).expect("metadata")).expect("JSON");
-            assert_eq!(
-                record
-                    .pointer_mut(pointer)
-                    .expect("descriptor")
-                    .as_object_mut()
-                    .expect("fields")
-                    .remove("fts"),
-                Some(historical.clone())
-            );
-            fs::write(path, record.to_string()).expect("pre-FTS metadata");
-        }
+        let path = fixture.root.path().join(".zvec-grep/manifest.json");
+        let read_manifest = || -> serde_json::Value {
+            serde_json::from_slice(&fs::read(&path).expect("manifest")).expect("JSON")
+        };
+        let mut previous = read_manifest();
+        assert_eq!(previous["index"]["descriptor"]["fts"]["tokenizer"], "jieba");
+        previous["indexVersion"] = json!(2);
+        fs::write(&path, previous.to_string()).expect("previous version");
+
         fixture.success(&["--config", "fts", "set", "--fts-lang", "en"]);
-        fs::write(fixture.root.path().join("note.md"), "").expect("empty source");
-        fixture.success(&["--index", "--mode", mode]);
-        let status = fixture.success(&["--status", "--mode", mode]);
-        assert!(
-            String::from_utf8_lossy(&status.stdout).contains("tokenizer=jieba filters=lowercase")
-        );
+        let refresh = fixture.run(&["--index", "--mode", mode]);
+        assert!(!refresh.status.success());
+        assert!(String::from_utf8_lossy(&refresh.stderr).contains("--rebuild"));
         fixture.success(&["--index", "--rebuild", "--mode", mode]);
-        let manifest: serde_json::Value =
-            serde_json::from_slice(&fs::read(home.join("manifest.json")).expect("manifest"))
-                .expect("JSON");
-        assert_eq!(manifest["index"]["descriptor"]["fts"], historical);
+        let rebuilt = read_manifest();
+        assert_ne!(rebuilt["storageGeneration"], previous["storageGeneration"]);
+        assert_eq!(
+            rebuilt["index"]["descriptor"]["fts"],
+            json!({"tokenizer": "standard", "filters": ["lowercase", "stemmer"], "extraParams": {"stemmer_lang": "english"}})
+        );
     }
 }
 

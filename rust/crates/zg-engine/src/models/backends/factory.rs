@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{path::PathBuf, sync::Arc};
 
 use super::{
     bekko::BekkoEmbeddingModel, llama_cpp::LlamaCppEmbeddingModel,
@@ -43,6 +43,7 @@ pub(crate) fn create_layout_model(
 pub fn create_embedding_model(
     reference: &str,
     options: Option<ModelConfig>,
+    cache_dir: Option<PathBuf>,
     compute_runtime: ModelComputeRuntime,
     session_count: usize,
     llama: Option<Arc<LlamaResources>>,
@@ -63,23 +64,30 @@ pub fn create_embedding_model(
     match entry {
         EmbeddingCatalogEntry::Bekko(config) => Ok(Arc::new(BekkoEmbeddingModel::new(
             config,
-            options,
+            cache_dir,
             compute_runtime,
         ))),
         EmbeddingCatalogEntry::Model2Vec(config) => Ok(Arc::new(Model2VecEmbeddingModel::new(
             config,
-            options,
+            cache_dir,
             compute_runtime,
         ))),
         EmbeddingCatalogEntry::Qwen(config) => {
             Ok(Arc::new(QwenEmbeddingModel::new(config, options)?))
         }
-        EmbeddingCatalogEntry::Transformers(config) => Ok(Arc::new(
-            TransformersEmbeddingModel::new(config, options, compute_runtime, session_count),
-        )),
+        EmbeddingCatalogEntry::Transformers(config) => {
+            Ok(Arc::new(TransformersEmbeddingModel::new(
+                config,
+                cache_dir,
+                options.device,
+                compute_runtime,
+                session_count,
+            )))
+        }
         EmbeddingCatalogEntry::LlamaCpp(config) => Ok(Arc::new(LlamaCppEmbeddingModel::new(
             config,
-            options,
+            cache_dir,
+            options.device,
             compute_runtime,
             llama.unwrap_or_else(|| LlamaSettings::capture().resources(1)),
         ))),
@@ -103,6 +111,7 @@ mod tests {
             let model = create_embedding_model(
                 entry.reference(),
                 options,
+                None,
                 crate::models::runtime::ModelComputeRuntime::shared(),
                 1,
                 None,
@@ -115,6 +124,7 @@ mod tests {
 
         let unknown = create_embedding_model(
             "missing",
+            None,
             None,
             crate::models::runtime::ModelComputeRuntime::shared(),
             1,

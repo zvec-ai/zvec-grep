@@ -26,11 +26,11 @@ impl Fixture {
             1,
             IndexState::Enabled(Box::new(
                 IndexDescriptor::new(
-                    schema(),
-                    BTreeMap::new(),
-                    BTreeMap::new(),
-                    true,
                     FtsConfig::default(),
+                    BTreeMap::new(),
+                    BTreeMap::new(),
+                    schema(),
+                    true,
                 )
                 .expect("index descriptor"),
             )),

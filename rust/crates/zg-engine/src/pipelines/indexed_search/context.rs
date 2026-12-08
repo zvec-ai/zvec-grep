@@ -1015,6 +1015,9 @@ mod tests {
         .expect("request");
         let index = IndexState::Enabled(Box::new(
             IndexDescriptor::new(
+                crate::domain::FtsConfig::default(),
+                std::collections::BTreeMap::new(),
+                std::collections::BTreeMap::new(),
                 EmbeddingModelInfo::new(
                     crate::domain::model::ModelInfo::new(
                         "local".to_owned(),
@@ -1033,10 +1036,7 @@ mod tests {
                     None,
                 )
                 .expect("valid embedding metadata"),
-                std::collections::BTreeMap::new(),
-                std::collections::BTreeMap::new(),
                 false,
-                crate::domain::FtsConfig::default(),
             )
             .expect("index descriptor"),
         ));

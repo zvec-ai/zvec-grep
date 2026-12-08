@@ -96,7 +96,7 @@ fn authorization_for_manifest(
     let model = selection.model;
     let saved = existing
         .and_then(|m| m.index().descriptor())
-        .and_then(|index| index.embedding_configs().get(&model));
+        .and_then(|index| index.embedding_config(&model));
     let explicit_endpoint = options.endpoint.as_deref().or_else(|| {
         options
             .embedding
@@ -412,7 +412,7 @@ pub fn grant(
             manifest
                 .as_ref()
                 .and_then(|m| m.index().descriptor())
-                .and_then(|index| index.embedding_configs().get(&model))
+                .and_then(|index| index.embedding_config(&model))
                 .and_then(|runtime| runtime.endpoint.as_deref())
         }),
     )?;
@@ -1272,6 +1272,15 @@ mod tests {
             1,
             IndexState::Enabled(Box::new(
                 IndexDescriptor::new(
+                    crate::domain::FtsConfig::default(),
+                    std::collections::BTreeMap::from([(
+                        "qwen/text-embedding-v4".into(),
+                        crate::domain::model::ModelConfig {
+                            endpoint: Some(endpoint.into()),
+                            ..Default::default()
+                        },
+                    )]),
+                    std::collections::BTreeMap::new(),
                     EmbeddingModelInfo::new(
                         crate::domain::model::ModelInfo::new(
                             "qwen",
@@ -1290,16 +1299,7 @@ mod tests {
                         None,
                     )
                     .expect("valid embedding metadata"),
-                    std::collections::BTreeMap::new(),
-                    std::collections::BTreeMap::from([(
-                        "qwen/text-embedding-v4".into(),
-                        crate::domain::model::ModelConfig {
-                            endpoint: Some(endpoint.into()),
-                            ..Default::default()
-                        },
-                    )]),
                     false,
-                    crate::domain::FtsConfig::default(),
                 )
                 .expect("index descriptor"),
             )),

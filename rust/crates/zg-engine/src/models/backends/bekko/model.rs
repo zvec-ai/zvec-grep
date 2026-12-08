@@ -8,7 +8,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     domain::{
         Content,
-        model::{EmbeddingModelInfo, EmbeddingResult, ModelConfig, ModelProgress},
+        model::{EmbeddingModelInfo, EmbeddingResult, ModelProgress},
     },
     models::{
         artifacts::{
@@ -46,14 +46,13 @@ struct Loaded {
 impl BekkoEmbeddingModel {
     pub(crate) fn new(
         entry: BekkoConfig,
-        options: ModelConfig,
+        cache_dir: Option<PathBuf>,
         compute: ModelComputeRuntime,
     ) -> Self {
         Self {
             entry,
             info: EmbeddingCatalogEntry::Bekko(entry).embedding_info(),
-            cache: options
-                .cache_dir
+            cache: cache_dir
                 .or_else(|| env::var_os("ZVEC_GREP_MODEL_CACHE").map(PathBuf::from))
                 .unwrap_or_else(|| default_model_cache(LocalModelBackend::Bekko)),
             compute,

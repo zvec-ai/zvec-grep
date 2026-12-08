@@ -13,9 +13,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::utils::atomic_write;
 use crate::{
-    domain::model::{
-        EmbeddingModelInfo, EmbeddingPurpose, EmbeddingResult, ModelConfig, ModelProgress,
-    },
+    domain::model::{EmbeddingModelInfo, EmbeddingPurpose, EmbeddingResult, ModelProgress},
     models::{
         artifacts::{
             ArtifactHttpClient, ArtifactSource, LocalModelBackend, ModelDownloadProgressReporter,
@@ -54,12 +52,12 @@ struct LoadedModel {
 impl Model2VecEmbeddingModel {
     pub(crate) fn new(
         entry: Model2VecConfig,
-        options: ModelConfig,
+        cache_dir: Option<PathBuf>,
         compute_runtime: ModelComputeRuntime,
     ) -> Self {
         Self::with_dependencies(
             entry,
-            options,
+            cache_dir,
             Arc::new(DefaultModel2VecDependencies::new()),
             compute_runtime,
         )
@@ -67,12 +65,11 @@ impl Model2VecEmbeddingModel {
 
     fn with_dependencies(
         entry: Model2VecConfig,
-        options: ModelConfig,
+        cache_dir: Option<PathBuf>,
         dependencies: Arc<dyn Model2VecDependencies>,
         compute_runtime: ModelComputeRuntime,
     ) -> Self {
-        let model_cache_dir = options
-            .cache_dir
+        let model_cache_dir = cache_dir
             .or_else(|| env::var_os("ZVEC_GREP_MODEL_CACHE").map(PathBuf::from))
             .unwrap_or_else(|| default_model_cache(LocalModelBackend::Model2Vec));
         Self {

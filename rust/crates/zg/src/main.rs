@@ -396,7 +396,10 @@ fn execute_config(args: zg_cli::ConfigArgs) -> Result<(), Box<dyn Error>> {
         ConfigAction::Fts {
             action: FtsAction::Set(args),
         } => {
-            let path = zg_engine::config::set_fts(&args.into_update()?)?;
+            let update = args.into_update()?.ok_or_else(|| {
+                zg_engine::EngineError::invalid_argument("at least one FTS option is required")
+            })?;
+            let path = zg_engine::config::set_fts(&update)?;
             ("FTS", "defaults for new indexes".to_owned(), path)
         }
         ConfigAction::Fts {

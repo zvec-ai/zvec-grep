@@ -2,7 +2,6 @@
 
 mod content;
 mod entity;
-mod fts;
 mod glob;
 mod graph;
 mod index;
@@ -27,9 +26,10 @@ pub(crate) use entity::content_has_value;
 pub use glob::GlobRule;
 
 // Indexes.
-pub use fts::{FtsConfig, FtsConfigUpdate};
 pub(crate) use index::IndexDescriptor;
+pub(crate) use index::IndexLayout;
 pub(crate) use index::IndexState;
+pub use index::{FtsConfig, FtsConfigUpdate};
 
 // Metadata.
 pub use metadata::CodeMetadata;
@@ -78,7 +78,6 @@ pub(crate) use source::{PdfBlock, PdfRange, PdfSourceMap, PdfSourcePart};
 pub(crate) use source::{formats_for_path, reference_compatible_with};
 
 // Workspaces.
-pub(crate) use workspace::IndexLayout;
 pub use workspace::ScanRules;
 pub(crate) use workspace::SourceRoot;
 pub(crate) use workspace::Workspace;

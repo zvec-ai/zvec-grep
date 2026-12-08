@@ -150,7 +150,7 @@ fn write_fixture(root: &Path, texts: &[&[(u32, &str)]], names: &[&str], offsets:
         1,
         1,
         IndexState::Enabled(Box::new(
-            IndexDescriptor::new(schema, BTreeMap::new(), BTreeMap::new(), false, fts)
+            IndexDescriptor::new(fts, BTreeMap::new(), BTreeMap::new(), schema, false)
                 .expect("descriptor"),
         )),
     )

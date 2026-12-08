@@ -65,11 +65,11 @@ impl Fixture {
             1,
             IndexState::Enabled(Box::new(
                 IndexDescriptor::new(
-                    schema(),
-                    std::collections::BTreeMap::new(),
-                    std::collections::BTreeMap::new(),
-                    false,
                     crate::domain::FtsConfig::default(),
+                    std::collections::BTreeMap::new(),
+                    std::collections::BTreeMap::new(),
+                    schema(),
+                    false,
                 )
                 .expect("index descriptor"),
             )),

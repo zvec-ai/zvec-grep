@@ -362,6 +362,12 @@ mod tests {
             2,
             IndexState::Enabled(Box::new(
                 IndexDescriptor::new(
+                    crate::domain::FtsConfig::default(),
+                    std::collections::BTreeMap::from([(
+                        "local/example".into(),
+                        crate::domain::model::ModelConfig::default(),
+                    )]),
+                    std::collections::BTreeMap::new(),
                     EmbeddingModelInfo::new(
                         crate::domain::model::ModelInfo::new(
                             "local",
@@ -379,13 +385,7 @@ mod tests {
                         None,
                     )
                     .expect("embedding model"),
-                    std::collections::BTreeMap::new(),
-                    std::collections::BTreeMap::from([(
-                        "local/example".into(),
-                        crate::domain::model::ModelConfig::default(),
-                    )]),
                     false,
-                    crate::domain::FtsConfig::default(),
                 )
                 .expect("index descriptor"),
             )),
@@ -829,28 +829,21 @@ mod tests {
 
     fn with_api_key(workspace: &Workspace, api_key: &str) -> Workspace {
         let index = workspace.index().descriptor().expect("index");
-        let mut configs = index.embedding_configs().clone();
-        configs.insert(
-            "local/example".into(),
-            crate::domain::model::ModelConfig {
-                api_key: Some(
-                    crate::workspace::credentials::encrypt_api_key(
-                        workspace.layout(),
-                        "local/example",
-                        api_key,
-                    )
-                    .expect("encrypted key"),
-                ),
-                endpoint: None,
-                ..Default::default()
-            },
+        let reference = index.default_embedding_model().model().reference();
+        let mut config = index
+            .embedding_config(&reference)
+            .expect("model config")
+            .clone();
+        config.api_key = Some(
+            crate::workspace::credentials::encrypt_api_key(workspace.layout(), &reference, api_key)
+                .expect("encrypted key"),
         );
         let index = crate::domain::IndexDescriptor::new(
-            index.default_embedding_model().clone(),
-            index.embedding_routes().clone(),
-            configs,
-            index.graph_indexing(),
             index.fts(),
+            std::collections::BTreeMap::from([(reference, config)]),
+            index.embedding_routes().clone(),
+            index.default_embedding_model().clone(),
+            index.graph(),
         )
         .expect("descriptor");
         crate::domain::Workspace::new(
@@ -898,7 +891,8 @@ mod tests {
                 .index()
                 .descriptor()
                 .expect("indexed workspace")
-                .embedding_configs()["local/example"]
+                .embedding_config("local/example")
+                .expect("model config")
                 .api_key
                 .as_ref()
                 .map(|key| crate::workspace::credentials::decrypt_api_key(
@@ -924,7 +918,8 @@ mod tests {
                 .index()
                 .descriptor()
                 .expect("indexed workspace")
-                .embedding_configs()["local/example"]
+                .embedding_config("local/example")
+                .expect("model config")
                 .api_key
                 .as_ref()
                 .map(|key| crate::workspace::credentials::decrypt_api_key(

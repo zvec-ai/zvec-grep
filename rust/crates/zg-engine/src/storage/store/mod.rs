@@ -90,7 +90,6 @@ pub(crate) struct IndexedSourceEntity {
 struct SchemaRecord {
     path_encoding: PathEncoding,
     embeddings: Vec<EmbeddingModelInfo>,
-    #[serde(default = "crate::domain::FtsConfig::jieba_lowercase")]
     fts: crate::domain::FtsConfig,
 }
 
@@ -928,11 +927,9 @@ fn load_schema(
             embeddings, fts, ..
         } = &options
         {
-            if &schema.fts != fts {
-                return Err(EngineError::invalid_argument(
-                    "FTS configuration changed; rebuild the index",
-                ));
-            }
+            schema.fts.ensure_index_compatible(fts).map_err(|error| {
+                error.with_help("Rebuild the index with `zg --index --rebuild`.")
+            })?;
             if schema.embeddings.len() != embeddings.len() {
                 return Err(EngineError::invalid_argument(
                     "embedding model set changed; rebuild the index",
@@ -988,7 +985,6 @@ fn load_schema(
             "workspace storage schema does not exist",
         ));
     };
-    validate_models(&embeddings)?;
     let schema = SchemaRecord::new(&embeddings, fts);
     write_record(
         &descriptor,

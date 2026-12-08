@@ -626,8 +626,7 @@ FTS settings apply to the whole workspace index. Without FTS options or global
 FTS defaults, a new workspace uses standard + lowercase with no extra parameters.
 Explicit fields override the selected preset and global defaults. Setting only
 filters or extra parameters inherits the global tokenizer, which defaults to standard.
-Existing indexes retain their saved analysis, including during --rebuild without
-FTS options. Historical indexes without FTS metadata use jieba + lowercase.
+Compatible indexes retain their saved analysis during --rebuild without FTS options.
 Changing any saved setting requires --rebuild. Supplied filters and
 extra parameters replace the complete list/object. Indexing and querying use the
 same saved analysis; zg --status reports the effective configuration.
@@ -721,10 +720,10 @@ Enter to confirm, and Esc to exit. Remote models require data authorization.
 CLI searches wait for the complete index, including in --mode server.
 Non-interactive searches never create an index; run zg --index first.
 Model changes require --rebuild. Failed files are recorded; successful files
-remain searchable after a rebuild. Rebuilds reuse readable stored settings,
-including v2 embedding, scan and graph configuration; explicit options override
-them. If settings cannot be read, supply them again; model selection otherwise
-uses environment, configured default, or the workspace recommendation.
+remain searchable after a rebuild. Rebuilding a compatible index keeps saved
+settings unless you override them. After an index version mismatch, run
+zg --index --rebuild with the options you want. It uses new-index defaults
+for omitted settings.
 
 Environment:
   ZVEC_GREP_MODE         Default client mode: direct, server, or auto
@@ -782,9 +781,9 @@ FTS options:
   --fts-extra-params <json>           Parameter object, e.g. stemmer_lang or cut_mode; {} clears
 
 At least one FTS option is required. Supplied lists and parameter objects replace
-the previous value; omitted fields are preserved. FTS defaults apply only to new
-workspace indexes. Existing indexes retain their analysis, including during an
-ordinary rebuild. Use zg --index --rebuild with FTS options to change it.
+the previous value; omitted fields are preserved. FTS defaults apply to new
+indexes and rebuilds after a version mismatch. Compatible indexes retain their
+analysis. Use zg --index --rebuild with FTS options to change it.
 These defaults are saved in ~/.zvec-grep/fts.json (tokenizer, filters, extraParams).
 The initial defaults are standard + lowercase. Updating only filters or extra
 parameters preserves the configured tokenizer.

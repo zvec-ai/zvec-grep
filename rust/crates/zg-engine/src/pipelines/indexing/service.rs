@@ -29,7 +29,7 @@ use crate::{
         },
     },
     domain::{
-        FileRecord, FtsConfig, IndexDescriptor, IndexState, Workspace, WorkspaceLayout,
+        FileRecord, IndexDescriptor, IndexState, Workspace, WorkspaceLayout,
         model::{Device, EncryptedApiKey, HttpAuth, HttpEmbeddingConfig, ModelConfig},
     },
     models::{
@@ -121,27 +121,27 @@ impl WorkspaceIndexService {
         );
         // Check the on-disk version before any recovery or storage mutation.
         let manifest = inspect_workspace_manifest(&requested_root, &layout)?;
-        let new_workspace = matches!(manifest, ManifestState::Missing);
         let existing = index_workspace_from_manifest(&requested_root, manifest, &options)?;
         let previous_fts = existing
             .as_ref()
             .and_then(|workspace| workspace.index().descriptor())
             .map(IndexDescriptor::fts);
-        let fts = match &previous_fts {
-            Some(config) => options.fts.apply(config)?,
-            None if new_workspace => options.fts.apply(&crate::config::fts_defaults()?)?,
-            None => options.fts.apply(&FtsConfig::jieba_lowercase())?,
+        let has_previous_fts = previous_fts.is_some();
+        let base_fts = match previous_fts {
+            Some(config) => config,
+            None => crate::config::fts_defaults()?,
         };
-        if options.rebuild || previous_fts.is_none() || !options.fts.is_empty() {
+        let fts = match &options.fts {
+            Some(update) => update.apply(&base_fts)?,
+            None => base_fts.clone(),
+        };
+        if options.rebuild || !has_previous_fts || options.fts.is_some() {
             crate::storage::validate_fts(&fts)?;
         }
-        if !options.rebuild
-            && previous_fts
-                .as_ref()
-                .is_some_and(|previous| previous != &fts)
-        {
-            return Err(EngineError::invalid_argument("existing index uses a different FTS configuration")
-                .with_help("Repeat the FTS options with `zg --index --rebuild` to change the workspace analysis."));
+        if !options.rebuild && has_previous_fts && options.fts.is_some() {
+            base_fts.ensure_index_compatible(&fts).map_err(|error| {
+                error.with_help("Repeat the FTS options with `zg --index --rebuild` to change the workspace analysis.")
+            })?;
         }
         // Validate selection before recovery, storage, or model mutations.
         options.scan.normalize_ignore_paths(&requested_root)?;
@@ -156,7 +156,7 @@ impl WorkspaceIndexService {
         // flipped switch is a configuration change like a different embedding
         // model: it is applied only by an explicit rebuild, and a plain refresh
         // is rejected by the descriptor compatibility check below.
-        let graph_indexing = resolve_graph_indexing(existing.as_ref(), &options);
+        let graph = resolve_graph_indexing(existing.as_ref(), &options);
         let rebuilding =
             options.rebuild || !existing.as_ref().is_some_and(Workspace::index_enabled);
         if options.reset_paths
@@ -209,7 +209,7 @@ impl WorkspaceIndexService {
         let IndexModels {
             runtimes: acquired,
             descriptor,
-        } = acquire_index_models(models, existing.as_ref(), &options, graph_indexing, fts)?;
+        } = acquire_index_models(models, existing.as_ref(), &options, fts, graph)?;
         if !rebuilding
             && let Some(previous) = existing
                 .as_ref()
@@ -218,7 +218,7 @@ impl WorkspaceIndexService {
             previous
                 .ensure_index_compatible(&descriptor)
                 .map_err(|error| {
-                    error.with_help(if descriptor.graph_indexing() {
+                    error.with_help(if descriptor.graph() {
                         "Rebuild the index with `zg --index --rebuild --graph`."
                     } else {
                         "Rebuild the index with `zg --index --rebuild`."
@@ -289,7 +289,7 @@ impl WorkspaceIndexService {
             graph_enabled: workspace
                 .index()
                 .descriptor()
-                .is_some_and(IndexDescriptor::graph_indexing),
+                .is_some_and(IndexDescriptor::graph),
             storage_path: storage_path.to_path_buf(),
             embeddings: models.iter().map(|model| model.info().clone()).collect(),
             fts: workspace
@@ -450,7 +450,7 @@ impl WorkspaceIndexService {
             graph_enabled: workspace
                 .index()
                 .descriptor()
-                .is_some_and(IndexDescriptor::graph_indexing),
+                .is_some_and(IndexDescriptor::graph),
             storage_path: workspace.layout().index_dir().to_path_buf(),
         })?;
         let status =
@@ -533,7 +533,7 @@ impl WorkspaceIndexService {
                 graph_enabled: workspace
                     .index()
                     .descriptor()
-                    .is_some_and(IndexDescriptor::graph_indexing),
+                    .is_some_and(IndexDescriptor::graph),
                 storage_path: workspace.layout().index_dir().to_path_buf(),
             })?;
             let status = self
@@ -640,13 +640,12 @@ fn missing_refresh_index(root: &Path) -> EngineError {
     ))
 }
 
-/// Resolves the workspace's graph setting: an explicit request wins, and a
-/// workspace saved before the switch existed keeps indexing without a graph.
+/// A saved workspace graph setting applies unless the request overrides it.
 fn resolve_graph_indexing(existing: Option<&Workspace>, options: &IndexOptions) -> bool {
     options.graph_indexing.unwrap_or_else(|| {
         existing
             .and_then(|workspace| workspace.index().descriptor())
-            .is_some_and(IndexDescriptor::graph_indexing)
+            .is_some_and(IndexDescriptor::graph)
     })
 }
 
@@ -680,11 +679,11 @@ fn index_workspace_state(
         })
         .collect::<Result<BTreeMap<_, _>, EngineError>>()?;
     let descriptor = IndexDescriptor::new(
-        descriptor.default_embedding_model().clone(),
-        descriptor.embedding_routes().clone(),
-        configs,
-        descriptor.graph_indexing(),
         descriptor.fts(),
+        configs,
+        descriptor.embedding_routes().clone(),
+        descriptor.default_embedding_model().clone(),
+        descriptor.graph(),
     )?;
     let workspace = Workspace::new(
         source_root,
@@ -790,8 +789,8 @@ fn acquire_index_models(
     models: &ModelRuntimeManager,
     existing: Option<&Workspace>,
     options: &IndexOptions,
-    graph_indexing: bool,
     fts: crate::domain::FtsConfig,
+    graph: bool,
 ) -> Result<IndexModels, EngineError> {
     let model = acquire_model(models, existing, options)?;
     let configs = model
@@ -809,16 +808,15 @@ fn acquire_index_models(
         .into_iter()
         .collect();
     let descriptor = IndexDescriptor::new(
-        model.info().clone(),
-        std::collections::BTreeMap::new(),
-        configs,
-        graph_indexing,
         fts,
+        configs,
+        std::collections::BTreeMap::new(),
+        model.info().clone(),
+        graph,
     )?;
-    if !descriptor
-        .content_indexes()
-        .iter()
-        .any(|index| index.kind == crate::domain::ContentKind::Text)
+    if descriptor
+        .embedding_model_for(crate::domain::ContentKind::Text)
+        .is_none()
     {
         return Err(EngineError::unsupported(
             "text indexing requires a model that supports text content",
@@ -856,8 +854,7 @@ fn acquire_model(
         ));
     }
     let existing_index = existing.and_then(|workspace| workspace.index().descriptor());
-    let existing_runtime =
-        existing_index.and_then(|index| index.embedding_configs().get(&reference));
+    let existing_runtime = existing_index.and_then(|index| index.embedding_config(&reference));
     let explicit_endpoint = options.endpoint.as_deref().or_else(|| {
         options
             .embedding
@@ -939,18 +936,19 @@ fn acquire_model(
     } else {
         index_model_cache(&config, existing, options)
     };
+    let request = ModelRuntimeRequest::new(
+        reference,
+        ModelConfig {
+            http: http_descriptor,
+            api_key,
+            endpoint,
+            device,
+        },
+        options.embedding_concurrency,
+    )
+    .with_cache_dir(cache_dir);
     models
-        .acquire(ModelRuntimeRequest::new(
-            reference,
-            ModelConfig {
-                http: http_descriptor,
-                api_key,
-                endpoint,
-                cache_dir,
-                device,
-            },
-            options.embedding_concurrency,
-        ))
+        .acquire(request)
         .map_err(ModelError::into_engine_error)
 }
 
@@ -1068,7 +1066,7 @@ fn saved_embedding_config(
             workspace
                 .index()
                 .descriptor()
-                .and_then(|index| index.embedding_configs().get(&reference))
+                .and_then(|index| index.embedding_config(&reference))
                 .cloned()
         })
         .unwrap_or_default();
@@ -1107,8 +1105,6 @@ fn saved_embedding_config(
             stored.api_key = Some(encrypt_api_key(layout, &reference, key)?);
         }
     }
-    // Artifact caches are shared workspace settings, not per-model settings.
-    stored.cache_dir = None;
     Ok(stored)
 }
 
@@ -1339,30 +1335,6 @@ mod tests {
         .expect("build target")
     }
 
-    fn write_previous_index_version(home: &std::path::Path, manifest: &crate::domain::Workspace) {
-        let mut previous = serde_json::to_value(manifest).expect("manifest JSON");
-        previous["indexVersion"] = serde_json::json!(super::CURRENT_INDEX_VERSION - 1);
-        if let Some(cache) = previous
-            .as_object_mut()
-            .expect("manifest")
-            .remove("modelCacheDir")
-        {
-            let reference = manifest
-                .index()
-                .descriptor()
-                .expect("index")
-                .default_embedding_model()
-                .model()
-                .reference();
-            previous["index"]["descriptor"]["embeddingConfigs"][reference]["cacheDir"] = cache;
-        }
-        std::fs::write(
-            home.join("manifest.json"),
-            serde_json::to_vec(&previous).expect("previous manifest JSON"),
-        )
-        .expect("previous index metadata");
-    }
-
     #[test]
     fn saved_credentials_are_decrypted_only_when_selected_for_execution() {
         let directory = tempdir().expect("workspace");
@@ -1387,8 +1359,8 @@ mod tests {
             &models,
             None,
             &options,
-            false,
             crate::domain::FtsConfig::default(),
+            false,
         )
         .expect("model metadata");
         let workspace = super::index_workspace_state(
@@ -1433,8 +1405,7 @@ mod tests {
                 .index()
                 .descriptor()
                 .expect("descriptor")
-                .embedding_configs()
-                .get("qwen/text-embedding-v4")
+                .embedding_config("qwen/text-embedding-v4")
         );
         assert_eq!(
             std::fs::read_to_string(layout.manifest_path()).expect("unchanged manifest"),
@@ -1529,8 +1500,7 @@ mod tests {
             (IndexOptions::default(), Some(&replacement)),
         ] {
             let descriptor = IndexDescriptor::new(
-                model.info().clone(),
-                std::collections::BTreeMap::new(),
+                crate::domain::FtsConfig::default(),
                 std::collections::BTreeMap::from([(
                     reference.clone(),
                     super::ModelConfig {
@@ -1539,8 +1509,9 @@ mod tests {
                         ..Default::default()
                     },
                 )]),
+                std::collections::BTreeMap::new(),
+                model.info().clone(),
                 false,
-                crate::domain::FtsConfig::default(),
             )
             .expect("index descriptor");
             let updated = super::index_workspace_state(
@@ -1559,12 +1530,18 @@ mod tests {
                 expected.map(PathBuf::as_path),
                 "{reference}"
             );
-            let saved = &updated
+            let saved = updated
                 .index()
                 .descriptor()
                 .expect("index")
-                .embedding_configs()[&reference];
-            assert_eq!(saved.cache_dir, None, "cache is shared, not per model");
+                .embedding_config(&reference)
+                .expect("saved model settings");
+            assert!(
+                serde_json::to_value(saved)
+                    .expect("saved model settings")
+                    .get("cacheDir")
+                    .is_none()
+            );
             super::write_workspace_manifest(layout.manifest_path(), &updated).expect("write");
             workspace = super::read_workspace_manifest(directory.path(), &layout).expect("read");
             assert_eq!(workspace.as_ref(), Some(&updated));
@@ -1591,11 +1568,11 @@ mod tests {
             ..Default::default()
         };
         let descriptor = IndexDescriptor::new(
-            model_info.clone(),
-            std::collections::BTreeMap::new(),
-            std::collections::BTreeMap::from([("http/private".into(), saved_config.clone())]),
-            false,
             crate::domain::FtsConfig::default(),
+            std::collections::BTreeMap::from([("http/private".into(), saved_config.clone())]),
+            std::collections::BTreeMap::new(),
+            model_info.clone(),
+            false,
         )
         .expect("bearer HTTP index may store encrypted API key");
         let workspace = Workspace::new(
@@ -1663,11 +1640,11 @@ mod tests {
         };
         assert!(
             IndexDescriptor::new(
-                model_info,
-                std::collections::BTreeMap::new(),
-                std::collections::BTreeMap::from([("http/private".into(), none_config)]),
-                false,
                 crate::domain::FtsConfig::default(),
+                std::collections::BTreeMap::from([("http/private".into(), none_config)]),
+                std::collections::BTreeMap::new(),
+                model_info,
+                false,
             )
             .is_err()
         );
@@ -2085,73 +2062,59 @@ mod tests {
 
     #[tokio::test]
     async fn model_cache_survives_switching_embedding_models() {
-        for legacy in [false, true] {
-            let directory = tempdir().expect("workspace");
-            let cache = directory.path().join("shared-models");
-            std::fs::create_dir(&cache).expect("cached models");
-            let service = WorkspaceIndexService::new();
-            let models = ModelRuntimeManager::new();
-            let mut options = empty_index_options(directory.path());
-            options.model_cache = Some(cache.clone());
-            service
-                .index(&models, options.clone())
-                .await
-                .expect("model A");
-            let layout = WorkspaceLayout::new(directory.path().join(".zvec-grep")).expect("layout");
-            let mut active = super::read_workspace_manifest(directory.path(), &layout)
-                .expect("read")
-                .expect("workspace");
-            if legacy {
-                write_previous_index_version(layout.storage_dir(), &active);
-                active = crate::workspace::manifest::inspect_workspace_manifest(
-                    directory.path(),
-                    &layout,
-                )
-                .expect("legacy manifest")
-                .into_workspace(true)
-                .expect("rebuild settings")
-                .expect("workspace");
-            }
-            options.rebuild = true;
-            options.model_cache = None;
-            options.embedding.as_mut().expect("model B").reference =
-                "local/all-minilm-l6-v2".into();
-            let expected = std::env::var_os("ZVEC_GREP_MODEL_CACHE")
-                .map_or_else(|| cache.clone(), PathBuf::from);
-            assert_eq!(
-                super::index_model_cache(&serde_json::json!({}), Some(&active), &options),
-                Some(expected.clone()),
-            );
-            service
-                .index(&models, options)
-                .await
-                .expect("rebuild with model B");
-            let rebuilt = super::read_workspace_manifest(directory.path(), &layout)
-                .expect("read")
-                .expect("workspace");
-            assert_eq!(
-                super::index_model_cache(
-                    &serde_json::json!({}),
-                    Some(&rebuilt),
-                    &IndexOptions::default()
-                ),
-                Some(expected),
-            );
-            assert_eq!(rebuilt.model_cache_dir(), Some(cache.as_path()));
-            let serialized = serde_json::to_value(&rebuilt).expect("manifest");
-            assert_eq!(serialized["modelCacheDir"], serde_json::json!(cache));
-            assert!(!serialized.to_string().contains("\"cacheDir\""));
-            let cached_runtimes = models.snapshot().cached_runtimes;
-            let query = crate::pipelines::indexed_search::service::acquire_search_model(
-                &models,
-                &rebuilt,
-                &crate::api::context::ContextOptions::default(),
-            )
-            .expect("query uses shared cache");
-            assert_eq!(models.snapshot().cached_runtimes, cached_runtimes);
-            drop(query);
-            models.close();
-        }
+        let directory = tempdir().expect("workspace");
+        let cache = directory.path().join("shared-models");
+        std::fs::create_dir(&cache).expect("cached models");
+        let service = WorkspaceIndexService::new();
+        let models = ModelRuntimeManager::new();
+        let mut options = empty_index_options(directory.path());
+        options.model_cache = Some(cache.clone());
+        service
+            .index(&models, options.clone())
+            .await
+            .expect("model A");
+        let layout = WorkspaceLayout::new(directory.path().join(".zvec-grep")).expect("layout");
+        let active = super::read_workspace_manifest(directory.path(), &layout)
+            .expect("read")
+            .expect("workspace");
+        options.rebuild = true;
+        options.model_cache = None;
+        options.embedding.as_mut().expect("model B").reference = "local/all-minilm-l6-v2".into();
+        let expected =
+            std::env::var_os("ZVEC_GREP_MODEL_CACHE").map_or_else(|| cache.clone(), PathBuf::from);
+        assert_eq!(
+            super::index_model_cache(&serde_json::json!({}), Some(&active), &options),
+            Some(expected.clone()),
+        );
+        service
+            .index(&models, options)
+            .await
+            .expect("rebuild with model B");
+        let rebuilt = super::read_workspace_manifest(directory.path(), &layout)
+            .expect("read")
+            .expect("workspace");
+        assert_eq!(
+            super::index_model_cache(
+                &serde_json::json!({}),
+                Some(&rebuilt),
+                &IndexOptions::default()
+            ),
+            Some(expected),
+        );
+        assert_eq!(rebuilt.model_cache_dir(), Some(cache.as_path()));
+        let serialized = serde_json::to_value(&rebuilt).expect("manifest");
+        assert_eq!(serialized["modelCacheDir"], serde_json::json!(cache));
+        assert!(!serialized.to_string().contains("\"cacheDir\""));
+        let cached_runtimes = models.snapshot().cached_runtimes;
+        let query = crate::pipelines::indexed_search::service::acquire_search_model(
+            &models,
+            &rebuilt,
+            &crate::api::context::ContextOptions::default(),
+        )
+        .expect("query uses shared cache");
+        assert_eq!(models.snapshot().cached_runtimes, cached_runtimes);
+        drop(query);
+        models.close();
     }
 
     #[tokio::test]
@@ -2180,18 +2143,7 @@ mod tests {
         let refreshed = super::read_workspace_manifest(directory.path(), &layout)
             .expect("read")
             .expect("manifest");
-        assert_eq!(
-            refreshed
-                .index()
-                .descriptor()
-                .expect("indexed workspace")
-                .embedding_configs(),
-            manifest
-                .index()
-                .descriptor()
-                .expect("indexed workspace")
-                .embedding_configs()
-        );
+        assert_eq!(refreshed.index(), manifest.index());
         assert_eq!(refreshed.model_cache_dir(), manifest.model_cache_dir());
         service
             .index(
@@ -2286,15 +2238,15 @@ mod tests {
         .expect("workspace");
         target = {
             let index = target.index().descriptor().expect("index");
-            let mut configs = index.embedding_configs().clone();
-            configs.values_mut().next().expect("runtime").endpoint =
-                Some("https://abandoned.test/embeddings".into());
+            let reference = index.default_embedding_model().model().reference();
+            let mut config = index.embedding_config(&reference).expect("runtime").clone();
+            config.endpoint = Some("https://abandoned.test/embeddings".into());
             let index = crate::domain::IndexDescriptor::new(
-                index.default_embedding_model().clone(),
-                index.embedding_routes().clone(),
-                configs,
-                index.graph_indexing(),
                 index.fts(),
+                std::collections::BTreeMap::from([(reference, config)]),
+                index.embedding_routes().clone(),
+                index.default_embedding_model().clone(),
+                index.graph(),
             )
             .expect("descriptor");
             crate::domain::Workspace::new(
@@ -2331,18 +2283,7 @@ mod tests {
         .expect("active");
         assert_eq!(updated.storage_generation(), active.storage_generation());
         assert_eq!(updated.scan(), active.scan());
-        assert_eq!(
-            updated
-                .index()
-                .descriptor()
-                .expect("indexed workspace")
-                .embedding_configs(),
-            active
-                .index()
-                .descriptor()
-                .expect("indexed workspace")
-                .embedding_configs()
-        );
+        assert_eq!(updated.index(), active.index());
         assert!(!abandoned.layout().staged_index_dir().exists());
         assert!(!layout.has_build_record().expect("build record"));
         models.close();
@@ -2855,7 +2796,7 @@ mod tests {
         workspace
             .index()
             .descriptor()
-            .is_some_and(IndexDescriptor::graph_indexing)
+            .is_some_and(IndexDescriptor::graph)
     }
 
     #[tokio::test]
@@ -3377,7 +3318,9 @@ mod tests {
             .expect_err("enabling graph indexing needs an explicit rebuild");
         assert_eq!(error.code(), crate::EngineError::INVALID_ARGUMENT);
         assert!(
-            error.message().contains("has no code graph"),
+            error
+                .message()
+                .contains("graph indexing would change from disabled to enabled"),
             "{}",
             error.message()
         );
@@ -3431,7 +3374,9 @@ mod tests {
             .expect_err("disabling graph indexing needs an explicit rebuild");
         assert_eq!(error.code(), crate::EngineError::INVALID_ARGUMENT);
         assert!(
-            error.message().contains("stores the code graph"),
+            error
+                .message()
+                .contains("graph indexing would change from enabled to disabled"),
             "{}",
             error.message()
         );
@@ -3941,7 +3886,13 @@ mod tests {
         drop(lease);
 
         // An incompatible physical index requires an explicit rebuild.
-        write_previous_index_version(&info.home, &manifest);
+        let mut previous = serialized;
+        previous["indexVersion"] = serde_json::json!(super::CURRENT_INDEX_VERSION - 1);
+        std::fs::write(
+            layout.manifest_path(),
+            serde_json::to_vec(&previous).expect("manifest JSON"),
+        )
+        .expect("write incompatible manifest");
         let error = service
             .index(
                 &models,
@@ -3966,11 +3917,18 @@ mod tests {
                 IndexOptions {
                     root: options.root.clone(),
                     rebuild: true,
+                    embedding: Some(EmbeddingModelSpec {
+                        reference: "local/all-minilm-l6-v2".into(),
+                        device: Device::Auto,
+                        cache_dir: None,
+                        endpoint: None,
+                        revision: None,
+                    }),
                     ..IndexOptions::default()
                 },
             )
             .await
-            .expect("v2 rebuild inherits saved configuration without overrides");
+            .expect("rebuild with the requested model and fresh workspace settings");
         let rebuilt = super::read_workspace_manifest(
             layout.storage_dir().parent().expect("source root"),
             &layout,
@@ -3979,19 +3937,24 @@ mod tests {
         .expect("manifest");
         assert_eq!(rebuilt.index_version(), super::CURRENT_INDEX_VERSION);
         assert_eq!(rebuilt.source_root(), manifest.source_root());
-        assert_eq!(rebuilt.scan(), manifest.scan());
-        assert!(graph_indexing_enabled(&rebuilt));
+        assert_eq!(rebuilt.scan(), &crate::domain::ScanRules::default());
+        assert_eq!(rebuilt.model_cache_dir(), None);
+        let descriptor = rebuilt.index().descriptor().expect("indexed workspace");
+        assert!(!descriptor.graph());
         assert_eq!(
-            rebuilt
-                .index()
-                .descriptor()
-                .expect("indexed workspace")
-                .embedding_configs(),
-            manifest
-                .index()
-                .descriptor()
-                .expect("indexed workspace")
-                .embedding_configs()
+            descriptor.fts(),
+            crate::config::fts_defaults().expect("defaults")
+        );
+        assert_eq!(
+            descriptor.default_embedding_model().model().reference(),
+            "local/all-minilm-l6-v2"
+        );
+        assert_eq!(
+            descriptor
+                .embedding_config("local/all-minilm-l6-v2")
+                .expect("model config")
+                .device,
+            None
         );
         assert!(rebuilt.created_epoch_ms() >= manifest.created_epoch_ms());
         assert_ne!(rebuilt.storage_generation(), manifest.storage_generation());

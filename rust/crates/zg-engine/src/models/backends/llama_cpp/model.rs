@@ -27,7 +27,7 @@ use tokio_util::sync::CancellationToken;
 use zg_llama_native::BACKENDS_DIR;
 
 use crate::domain::model::{
-    Device, EmbeddingModelInfo, EmbeddingPurpose, EmbeddingResult, ModelConfig, ModelProgress,
+    Device, EmbeddingModelInfo, EmbeddingPurpose, EmbeddingResult, ModelProgress,
 };
 use crate::models::{
     artifacts::{
@@ -169,19 +169,19 @@ struct LlamaWorkerLease {
 impl LlamaCppEmbeddingModel {
     pub(crate) fn new(
         entry: LlamaCppConfig,
-        options: ModelConfig,
+        cache_dir: Option<PathBuf>,
+        device: Option<Device>,
         compute_runtime: ModelComputeRuntime,
         resources: Arc<LlamaResources>,
     ) -> Self {
-        let model_cache_dir = options
-            .cache_dir
+        let model_cache_dir = cache_dir
             .or_else(|| env::var_os("ZVEC_GREP_MODEL_CACHE").map(PathBuf::from))
             .unwrap_or_else(|| default_model_cache(LocalModelBackend::LlamaCpp));
         Self {
             entry,
             info: EmbeddingCatalogEntry::LlamaCpp(entry).embedding_info(),
             model_cache_dir,
-            device: options.device,
+            device,
             resources,
             compute_runtime,
             client: ArtifactHttpClient::new(),

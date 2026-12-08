@@ -50,24 +50,18 @@ fn read_fts_at(path: &Path) -> Result<FtsConfig, EngineError> {
             ));
         }
     };
-    let update: FtsConfigUpdate = serde_json::from_slice(&bytes).map_err(|error| {
+    FtsConfig::from_defaults_json(&bytes).map_err(|error| {
         EngineError::invalid_argument(format!(
             "invalid FTS defaults in '{}': {error}",
             path.display()
         ))
-    })?;
-    update.apply(&FtsConfig::default())
+    })
 }
 
 /// Updates defaults for new indexes, retaining fields omitted by the caller.
 /// # Errors
 /// Returns configuration I/O or validation errors. Existing indexes are untouched.
 pub fn set_fts(update: &FtsConfigUpdate) -> Result<PathBuf, EngineError> {
-    if update.is_empty() {
-        return Err(EngineError::invalid_argument(
-            "at least one FTS option is required",
-        ));
-    }
     let path = global_config_path()?.with_file_name("fts.json");
     update_config_file(&path, || {
         let config = update.apply(&read_fts_at(&path)?)?;
@@ -528,9 +522,9 @@ pub(crate) fn resolve_http_model<Key>(
             )
         })?;
         if endpoint != crate::authorization::canonical_remote_endpoint(reference, saved_endpoint)? {
-            return Err(EngineError::invalid_argument(
-                "HTTP embedding endpoint changed; rebuild the index",
-            ));
+            return Err(EngineError::invalid_argument(format!(
+                "Changing the HTTP embedding endpoint for {reference} requires an index rebuild"
+            )));
         }
     }
     selected.endpoint = Some(endpoint);
@@ -726,6 +720,11 @@ mod tests {
             read_fts_at(&file).expect("missing defaults"),
             FtsConfig::default()
         );
+        fs::write(&file, "{}").expect("write empty defaults");
+        assert_eq!(
+            read_fts_at(&file).expect("inherit all defaults"),
+            FtsConfig::default()
+        );
         fs::write(&file, r#"{"filters":[]}"#).expect("write defaults");
         let fts = read_fts_at(&file).expect("partial defaults");
         assert_eq!(fts.tokenizer, "standard");
@@ -799,7 +798,10 @@ mod tests {
         );
         let changed = "http://localhost:9090/v1/embeddings";
         let error = resolve(changed, false).expect_err("cannot mix endpoints");
-        assert!(error.message().contains("endpoint changed; rebuild"));
+        assert_eq!(
+            error.message(),
+            "Changing the HTTP embedding endpoint for http/private requires an index rebuild"
+        );
         assert_eq!(
             resolve(changed, true)
                 .expect("explicit rebuild")

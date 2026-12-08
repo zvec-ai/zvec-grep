@@ -339,7 +339,7 @@ fn search_model_request(
     let runtime = workspace
         .index()
         .descriptor()
-        .and_then(|index| index.embedding_configs().get(&reference))
+        .and_then(|index| index.embedding_config(&reference))
         .cloned()
         .unwrap_or_default();
     let config = crate::config::read()?;
@@ -410,10 +410,10 @@ fn search_model_request(
             } else {
                 None
             },
-            cache_dir,
         },
         None,
-    ))
+    )
+    .with_cache_dir(cache_dir))
 }
 
 #[track_caller]

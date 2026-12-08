@@ -366,11 +366,11 @@ async fn disabled_workspaces_reject_old_graphs_before_read_admission() {
         1,
         IndexState::Enabled(Box::new(
             IndexDescriptor::new(
-                schema(),
-                BTreeMap::new(),
-                BTreeMap::new(),
-                false,
                 FtsConfig::default(),
+                BTreeMap::new(),
+                BTreeMap::new(),
+                schema(),
+                false,
             )
             .expect("graph-disabled descriptor"),
         )),

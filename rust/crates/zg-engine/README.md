@@ -90,7 +90,7 @@ using the server user's mappings. zvec validates the resolved analyzer.
 
 Indexes persist the three resolved fields. Queries, watcher refreshes, and
 ordinary rebuilds use the saved analysis even after defaults or mappings
-change. Historical indexes without FTS metadata use Jieba with lowercase.
+change. After an index version mismatch, a rebuild uses the current FTS defaults.
 To change an index, supply the new analysis on the rebuild request, for example
 `zg --index /path/to/docs --rebuild --fts-lang en`. Use `zg --status` to see
 the saved analysis.

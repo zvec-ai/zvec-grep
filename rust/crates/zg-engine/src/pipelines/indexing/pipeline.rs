@@ -1079,7 +1079,7 @@ async fn extract_candidate(
         .workspace
         .index()
         .descriptor()
-        .is_some_and(IndexDescriptor::graph_indexing);
+        .is_some_and(IndexDescriptor::graph);
     Ok(CandidateExtraction::Extracted {
         extracted: source.extract(options, graph)?,
         chunk_options: options,
@@ -1219,7 +1219,7 @@ fn model_for_content<'a>(
             EngineError::invalid_argument("indexing requires an enabled workspace")
         })?;
     let reference = index
-        .model_for(kind)
+        .embedding_model_for(kind)
         .ok_or_else(|| {
             EngineError::unsupported(format!(
                 "no embedding model configured for {} content",
@@ -3005,7 +3005,7 @@ mod tests {
             !plain_workspace
                 .index()
                 .descriptor()
-                .is_some_and(IndexDescriptor::graph_indexing),
+                .is_some_and(IndexDescriptor::graph),
             "graph indexing stays off until a workspace opts in"
         );
         let model = ConcurrentModel::new();
@@ -4013,6 +4013,9 @@ mod tests {
             1,
             crate::domain::IndexState::Enabled(Box::new(
                 IndexDescriptor::new(
+                    crate::domain::FtsConfig::default(),
+                    std::collections::BTreeMap::new(),
+                    std::collections::BTreeMap::new(),
                     EmbeddingModelInfo::new(
                         crate::domain::model::ModelInfo::new(
                             "local".to_owned(),
@@ -4031,10 +4034,7 @@ mod tests {
                         None,
                     )
                     .expect("valid embedding metadata"),
-                    std::collections::BTreeMap::new(),
-                    std::collections::BTreeMap::new(),
                     false,
-                    crate::domain::FtsConfig::default(),
                 )
                 .expect("index descriptor"),
             )),
@@ -4049,7 +4049,7 @@ mod tests {
             .descriptor()
             .expect("workspace index descriptor")
             .clone();
-        descriptor.set_graph_indexing(enabled);
+        descriptor.set_graph(enabled);
         Workspace::new(
             workspace.source_root(),
             workspace.layout().clone(),
@@ -4742,11 +4742,11 @@ mod tests {
             workspace = {
                 let index = crate::domain::IndexState::Enabled(Box::new(
                     IndexDescriptor::new(
-                        first.info.clone(),
-                        BTreeMap::from([(ContentKind::Image, second.info.clone())]),
-                        std::collections::BTreeMap::new(),
-                        false,
                         crate::domain::FtsConfig::default(),
+                        std::collections::BTreeMap::new(),
+                        BTreeMap::from([(ContentKind::Image, second.info.clone())]),
+                        first.info.clone(),
+                        false,
                     )
                     .expect("index descriptor"),
                 ));

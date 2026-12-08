@@ -7,11 +7,8 @@ async fn cancelled_embeddinggemma2_preparation_does_not_acquire_artifacts() {
     let cache = tempfile::tempdir().expect("isolated cache");
     let model = LlamaCppEmbeddingModel::new(
         entry(REFERENCE),
-        ModelConfig {
-            cache_dir: Some(cache.path().to_owned()),
-            device: Some(Device::Cpu),
-            ..ModelConfig::default()
-        },
+        Some(cache.path().to_owned()),
+        Some(Device::Cpu),
         ModelComputeRuntime::for_test(2),
         test_resources(2),
     );
@@ -57,11 +54,8 @@ async fn check_model(device: Device) {
     let config = entry(REFERENCE);
     let model = LlamaCppEmbeddingModel::new(
         config,
-        ModelConfig {
-            cache_dir: Some(cache),
-            device: Some(device),
-            ..ModelConfig::default()
-        },
+        Some(cache),
+        Some(device),
         ModelComputeRuntime::shared(),
         test_resources(4),
     );
