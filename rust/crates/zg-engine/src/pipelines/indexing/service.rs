@@ -59,7 +59,7 @@ use super::{
     input_budget::embedding_input_budget,
     pipeline::{
         IndexEmbeddingRuntime, IndexingContext, get_workspace_index_status, index_workspace,
-        workspace_index_status_from_files,
+        unchanged_index_result, workspace_index_status_from_files,
     },
 };
 
@@ -73,6 +73,8 @@ pub(crate) struct WorkspaceIndexService {
     fragment_count_reads: Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(test)]
     fail_fragment_count: bool,
+    #[cfg(test)]
+    writable_store_opens: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl WorkspaceIndexService {
@@ -86,6 +88,8 @@ impl WorkspaceIndexService {
             fragment_count_reads: Arc::default(),
             #[cfg(test)]
             fail_fragment_count: false,
+            #[cfg(test)]
+            writable_store_opens: Arc::default(),
         }
     }
 
@@ -105,9 +109,13 @@ impl WorkspaceIndexService {
         if options.require_existing_index && !layout.has_manifest()? {
             return Err(missing_refresh_index(&requested_root));
         }
-        let home_lock = Arc::new(
-            LockWait::new(options.signal.as_ref(), options.lock_timeout_ms)?
-                .acquire(
+        let wait = LockWait::new(options.signal.as_ref(), options.lock_timeout_ms)?;
+        let mut cached = self.writers.take_idle(&layout, &wait).await?;
+        let home_lock = if let Some(session) = &cached {
+            Arc::clone(&session.home_lock)
+        } else {
+            Arc::new(
+                wait.acquire(
                     &requested_root,
                     &layout,
                     LockMode::Exclusive,
@@ -118,7 +126,8 @@ impl WorkspaceIndexService {
                     },
                 )
                 .await?,
-        );
+            )
+        };
         // Check the on-disk version before any recovery or storage mutation.
         let manifest = inspect_workspace_manifest(&requested_root, &layout)?;
         let new_workspace = matches!(manifest, ManifestState::Missing);
@@ -147,6 +156,11 @@ impl WorkspaceIndexService {
         options.scan.normalize_ignore_paths(&requested_root)?;
         let scan = resolve_scan(existing.as_ref().map(Workspace::scan), &options)?;
         crate::file_selection::ScanPolicy::new(&requested_root, &scan)?;
+        if (options.rebuild || crate::workspace::index::needs_recovery(&layout)?)
+            && let Some(session) = cached.take()
+        {
+            session.storage.close()?;
+        }
         if options.rebuild {
             recover_build_for_rebuild(&layout)?;
         } else {
@@ -235,11 +249,48 @@ impl WorkspaceIndexService {
             scan,
             rebuilding,
         )?;
+        let extractor = crate::extraction::ExtractionService::new(models.clone(), extraction_cache);
+        if cached.as_ref().is_some_and(|session| {
+            let mut previous = session.workspace.as_ref().clone();
+            previous.record_update(workspace.updated_epoch_ms());
+            rebuilding || previous != workspace
+        }) {
+            cached.take().expect("cached session").storage.close()?;
+        }
+        if !rebuilding
+            && existing.as_ref().is_some_and(|previous| {
+                let mut unchanged = workspace.clone();
+                unchanged.record_update(previous.updated_epoch_ms());
+                previous == &unchanged
+            })
+            && let Some(indexed) = self
+                .unchanged_index(
+                    &workspace,
+                    &extractor,
+                    &options,
+                    cached.as_ref().map(|session| session.storage.as_ref()),
+                )
+                .await?
+        {
+            if let Some(reporter) = &options.on_progress {
+                reporter.report(IndexProgress {
+                    phase: IndexProgressPhase::Done,
+                    files_total: Some(0),
+                    files_indexed: Some(0),
+                    files_failed: Some(0),
+                    detail: Some(crate::api::index::progress::DETAIL_INDEXING_COMPLETE.to_owned()),
+                    embedding: None,
+                });
+            }
+            if let Some(session) = cached.take() {
+                self.writers.retain(session);
+            }
+            return Ok(indexed);
+        }
         if rebuilding {
             options.changes.clear();
             prepare_build(&workspace)?;
         }
-        let extractor = crate::extraction::ExtractionService::new(models.clone(), extraction_cache);
         let result = self
             .run_index(
                 &workspace,
@@ -248,12 +299,13 @@ impl WorkspaceIndexService {
                 extractor,
                 &options,
                 Arc::clone(&home_lock),
+                cached,
             )
             .await;
         if result.is_err() && rebuilding {
             let _ = discard_build(&workspace);
         }
-        let (indexed, completed) = result?;
+        let (indexed, completed, retained) = result?;
         let now = epoch_millis();
         if rebuilding {
             publish_build(workspace, now)?;
@@ -261,16 +313,62 @@ impl WorkspaceIndexService {
             workspace.record_update(now);
             write_workspace_manifest(workspace.layout().manifest_path(), &workspace)?;
         }
+        if let Some(session) = retained {
+            self.writers.retain(session);
+        }
         if let (Some(reporter), Some(progress)) = (&options.on_progress, completed) {
             reporter.report(progress);
         }
         Ok(indexed)
     }
 
+    async fn unchanged_index(
+        &self,
+        workspace: &Workspace,
+        extractor: &crate::extraction::ExtractionService,
+        options: &IndexOptions,
+        retained: Option<&IndexStore>,
+    ) -> Result<Option<IndexResult>, EngineError> {
+        let snapshot = if retained.is_none() {
+            Some(IndexStore::open_indexing_snapshot(
+                workspace.layout().index_dir(),
+                workspace
+                    .index()
+                    .descriptor()
+                    .is_some_and(IndexDescriptor::graph_indexing),
+            )?)
+        } else {
+            None
+        };
+        let storage = retained.or(snapshot.as_ref()).expect("index snapshot");
+        let result = async {
+            if storage.needs_indexing_maintenance()? {
+                return Ok(None);
+            }
+            unchanged_index_result(&IndexingContext {
+                workspace,
+                storage,
+                scanner: self.scanner.as_ref(),
+                extractor,
+                embedding_models: &[],
+                embedding_concurrency: options.embedding_concurrency,
+                on_progress: options.on_progress.clone(),
+                signal: options.signal.clone(),
+                changes: &options.changes,
+            })
+            .await
+        }
+        .await;
+        let close = snapshot.as_ref().map_or(Ok(()), IndexStore::close);
+        let result = result?;
+        close?;
+        Ok(result)
+    }
+
     /// Opens the pass storage, runs the pipeline, sweeps cross-file references,
     /// and publishes. The steps are order-dependent — storage closes before the
     /// manifest selects the new generation — so they stay visible in one place.
-    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
     async fn run_index(
         &self,
         workspace: &Workspace,
@@ -279,37 +377,54 @@ impl WorkspaceIndexService {
         extractor: crate::extraction::ExtractionService,
         options: &IndexOptions,
         home_lock: Arc<LockGuard>,
-    ) -> Result<(IndexResult, Option<IndexProgress>), EngineError> {
+        cached: Option<Arc<crate::pipelines::indexed_search::writer::WriterSession>>,
+    ) -> Result<
+        (
+            IndexResult,
+            Option<IndexProgress>,
+            Option<Arc<crate::pipelines::indexed_search::writer::WriterSession>>,
+        ),
+        EngineError,
+    > {
         let storage_path = if rebuilding {
             workspace.layout().staged_index_dir()
         } else {
             workspace.layout().index_dir()
         };
-        let storage = IndexStore::open(WorkspaceIndexStorageOptions::ReadWrite {
-            graph_enabled: workspace
-                .index()
-                .descriptor()
-                .is_some_and(IndexDescriptor::graph_indexing),
-            storage_path: storage_path.to_path_buf(),
-            embeddings: models.iter().map(|model| model.info().clone()).collect(),
-            fts: workspace
-                .index()
-                .descriptor()
-                .expect("indexed workspace")
-                .fts(),
-        })
-        .map_err(|mut error| {
-            if let Some(help) = error.help() {
-                let help = format!(
-                    "{help} Run this command in workspace '{}'.",
-                    workspace.source_root().display()
-                );
-                error = error.with_help(help);
-            }
-            error.with_workspace_root(workspace.source_root())
-        })?;
+        let storage = if let Some(session) = cached {
+            Arc::clone(&session.storage)
+        } else {
+            #[cfg(test)]
+            self.writable_store_opens
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Arc::new(
+                IndexStore::open(WorkspaceIndexStorageOptions::ReadWrite {
+                    graph_enabled: workspace
+                        .index()
+                        .descriptor()
+                        .is_some_and(IndexDescriptor::graph_indexing),
+                    storage_path: storage_path.to_path_buf(),
+                    embeddings: models.iter().map(|model| model.info().clone()).collect(),
+                    fts: workspace
+                        .index()
+                        .descriptor()
+                        .expect("indexed workspace")
+                        .fts(),
+                })
+                .map_err(|mut error| {
+                    if let Some(help) = error.help() {
+                        let help = format!(
+                            "{help} Run this command in workspace '{}'.",
+                            workspace.source_root().display()
+                        );
+                        error = error.with_help(help);
+                    }
+                    error.with_workspace_root(workspace.source_root())
+                })?,
+            )
+        };
         let writer = self.writers.register(
-            crate::pipelines::indexed_search::writer::WriterSession::new(
+            crate::pipelines::indexed_search::writer::WriterSession::with_storage(
                 storage,
                 models,
                 workspace.clone(),
@@ -339,7 +454,7 @@ impl WorkspaceIndexService {
         });
         let result = index_workspace(&IndexingContext {
             workspace,
-            storage: &writer.session.storage,
+            storage: writer.session.storage.as_ref(),
             scanner: self.scanner.as_ref(),
             extractor: &extractor,
             embedding_models: &embedding_models,
@@ -412,10 +527,14 @@ impl WorkspaceIndexService {
                 ..progress.clone()
             });
         }
-        // Flush writes and close storage before the active manifest can select
-        // the completed generation.
+        // Rebuilds close before rename; retained incremental stores still flush before publication.
         writer.retire().await;
-        let close_result = writer.session.storage.close();
+        let retain = result.is_ok() && !rebuilding && self.writers.cache_enabled();
+        let close_result = if retain {
+            writer.session.storage.flush_for_publication()
+        } else {
+            writer.session.storage.close()
+        };
         let indexed = result?;
         close_result?;
         if options
@@ -427,7 +546,11 @@ impl WorkspaceIndexService {
                 "indexing was cancelled before publication",
             ));
         }
-        Ok((indexed, completed))
+        Ok((
+            indexed,
+            completed,
+            retain.then(|| Arc::clone(&writer.session)),
+        ))
     }
 
     pub(in crate::pipelines) async fn workspace_needs_refresh(
@@ -437,26 +560,43 @@ impl WorkspaceIndexService {
         wait: &LockWait<'_>,
         signal: Option<CancellationToken>,
     ) -> Result<bool, EngineError> {
-        let _lock = wait
-            .acquire(source_root, layout, LockMode::Shared, "context.refresh")
-            .await?;
+        let access = crate::pipelines::read_access::acquire_read_source(
+            source_root,
+            layout,
+            wait,
+            "context.refresh",
+            Some(&self.writers),
+            |writer| Ok(writer.is_idle().then_some(())),
+        )
+        .await?;
         let Some(workspace) = read_workspace_manifest(source_root, layout)? else {
             return Ok(false);
         };
         if !workspace.index_enabled() {
             return Ok(false);
         }
-        let storage = IndexStore::open(WorkspaceIndexStorageOptions::ReadOnly {
-            graph_enabled: workspace
-                .index()
-                .descriptor()
-                .is_some_and(IndexDescriptor::graph_indexing),
-            storage_path: workspace.layout().index_dir().to_path_buf(),
-        })?;
+        let retained = match &access {
+            crate::pipelines::read_access::ReadSource::Writer { lease, .. } => {
+                Some(lease.session.storage.as_ref())
+            }
+            crate::pipelines::read_access::ReadSource::Read(_) => None,
+        };
+        let owned = if retained.is_none() {
+            Some(IndexStore::open(WorkspaceIndexStorageOptions::ReadOnly {
+                graph_enabled: workspace
+                    .index()
+                    .descriptor()
+                    .is_some_and(IndexDescriptor::graph_indexing),
+                storage_path: workspace.layout().index_dir().to_path_buf(),
+            })?)
+        } else {
+            None
+        };
+        let storage = retained.or(owned.as_ref()).expect("published storage");
         let status =
-            get_workspace_index_status(&workspace, &storage, self.scanner.as_ref(), signal, false)
+            get_workspace_index_status(&workspace, storage, self.scanner.as_ref(), signal, false)
                 .await;
-        let close = storage.close();
+        let close = owned.as_ref().map_or(Ok(()), IndexStore::close);
         let status = status?;
         close?;
         Ok(status.files_added > 0
@@ -489,6 +629,7 @@ impl WorkspaceIndexService {
         Ok(stats)
     }
 
+    #[allow(clippy::too_many_lines)]
     pub(crate) async fn info(&self, options: InfoOptions) -> Result<InfoResult, EngineError> {
         let requested_root = resolve_directory(options.root.as_deref())?;
         let Some((source_root, layout)) = find_nearest_workspace(&requested_root)? else {
@@ -498,9 +639,16 @@ impl WorkspaceIndexService {
                 WorkspaceIndexPolicy::Uninitialized,
             ));
         };
-        let _lock = LockWait::new(None, None)?
-            .acquire(&source_root, &layout, LockMode::Shared, "info")
-            .await?;
+        let wait = LockWait::new(None, None)?;
+        let access = crate::pipelines::read_access::acquire_read_source(
+            &source_root,
+            &layout,
+            &wait,
+            "info",
+            Some(&self.writers),
+            |writer| Ok(writer.is_idle().then_some(())),
+        )
+        .await?;
         let workspace = match inspect_workspace_manifest(&source_root, &layout)? {
             ManifestState::Current(workspace) => workspace,
             ManifestState::Missing => {
@@ -529,13 +677,24 @@ impl WorkspaceIndexService {
         let storage_exists = directory_exists(workspace.layout().index_dir())?;
         let indexed = metadata_indexed && storage_exists;
         let status = if options.include_status && indexed {
-            let storage = IndexStore::open(WorkspaceIndexStorageOptions::ReadOnly {
-                graph_enabled: workspace
-                    .index()
-                    .descriptor()
-                    .is_some_and(IndexDescriptor::graph_indexing),
-                storage_path: workspace.layout().index_dir().to_path_buf(),
-            })?;
+            let retained = match &access {
+                crate::pipelines::read_access::ReadSource::Writer { lease, .. } => {
+                    Some(lease.session.storage.as_ref())
+                }
+                crate::pipelines::read_access::ReadSource::Read(_) => None,
+            };
+            let owned = if retained.is_none() {
+                Some(IndexStore::open(WorkspaceIndexStorageOptions::ReadOnly {
+                    graph_enabled: workspace
+                        .index()
+                        .descriptor()
+                        .is_some_and(IndexDescriptor::graph_indexing),
+                    storage_path: workspace.layout().index_dir().to_path_buf(),
+                })?)
+            } else {
+                None
+            };
+            let storage = retained.or(owned.as_ref()).expect("published storage");
             let status = self
                 .detailed_status(&workspace, async { storage.list_files() }, None)
                 .await
@@ -555,7 +714,7 @@ impl WorkspaceIndexService {
                     }
                     Ok(status)
                 });
-            let close = storage.close();
+            let close = owned.as_ref().map_or(Ok(()), IndexStore::close);
             let status = status?;
             close?;
             Some(status)
@@ -593,9 +752,18 @@ impl WorkspaceIndexService {
         if !layout.has_index_data()? {
             return Ok(false);
         }
-        let _lock = LockWait::new(None, None)?
-            .acquire(&root, &layout, LockMode::Exclusive, "index.drop")
-            .await?;
+        let wait = LockWait::new(None, None)?;
+        let cached = self.writers.take_idle(&layout, &wait).await?;
+        let _lock = if let Some(session) = cached {
+            let lock = Arc::clone(&session.home_lock);
+            session.storage.close()?;
+            lock
+        } else {
+            Arc::new(
+                wait.acquire(&root, &layout, LockMode::Exclusive, "index.drop")
+                    .await?,
+            )
+        };
         // Corrupt metadata must not prevent explicit cleanup.
         let has_data = layout.has_index_data()?;
         if has_data {
@@ -1924,6 +2092,10 @@ mod tests {
             after.source_root(),
             moved.canonicalize().expect("moved root")
         );
+        assert_eq!(
+            serde_json::to_value(&after).expect("saved workspace")["sourceRoot"]["recordedPath"],
+            serde_json::json!(moved.canonicalize().expect("moved root"))
+        );
         models.close();
     }
 
@@ -2501,7 +2673,7 @@ mod tests {
         models.close();
     }
 
-    fn empty_index_options(root: &Path) -> IndexOptions {
+    pub(super) fn empty_index_options(root: &Path) -> IndexOptions {
         IndexOptions {
             root: Some(root.to_path_buf()),
             embedding: Some(EmbeddingModelSpec {
@@ -4003,3 +4175,9 @@ mod tests {
         models.close();
     }
 }
+
+#[cfg(test)]
+mod noop_tests;
+
+#[cfg(test)]
+mod writer_cache_tests;

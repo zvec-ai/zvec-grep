@@ -649,6 +649,104 @@ fn initializes_schema_only_in_empty_storage() {
 }
 
 #[test]
+fn initialization_barriers_retry_each_interruption_and_skip_completed_opens() {
+    use std::cell::RefCell;
+
+    for graph_enabled in [false, true] {
+        for fail_at in 0..if graph_enabled { 3 } else { 2 } {
+            let directory = tempfile::tempdir().expect("fixture directory");
+            let path = directory.path().join("index");
+            fs::create_dir(&path).expect("index directory");
+            if graph_enabled {
+                fs::create_dir(path.join("graph")).expect("graph directory");
+            }
+            let marker = path.join("initialization.complete");
+            let mut expected = Vec::new();
+            if graph_enabled {
+                expected.push(path.join("graph"));
+            }
+            expected.extend([path.clone(), directory.path().to_path_buf()]);
+            let calls = RefCell::new(Vec::new());
+            complete_initialization(&path, Some(directory.path()), graph_enabled, &|dir| {
+                let mut calls = calls.borrow_mut();
+                calls.push(dir.to_path_buf());
+                if calls.len() - 1 == fail_at {
+                    return Err(EngineError::storage_failure(
+                        "injected initialization failure",
+                    ));
+                }
+                sync_directory(dir)
+            })
+            .expect_err("interrupted initialization");
+            assert!(!marker.exists());
+            assert_eq!(*calls.borrow(), expected[..=fail_at]);
+            calls.borrow_mut().clear();
+            complete_initialization(&path, Some(directory.path()), graph_enabled, &|dir| {
+                calls.borrow_mut().push(dir.to_path_buf());
+                sync_directory(dir)
+            })
+            .expect("retry all initialization barriers");
+            assert_eq!(*calls.borrow(), expected);
+            assert_eq!(fs::read(&marker).expect("durable marker"), b"ready\n");
+            complete_initialization(&path, Some(directory.path()), graph_enabled, &|_| {
+                panic!("completed initialization must skip directory barriers")
+            })
+            .expect("clean reopen");
+        }
+    }
+}
+
+#[test]
+fn writable_reopen_repairs_absent_or_incomplete_initialization_markers() {
+    let directory = tempfile::tempdir().expect("fixture directory");
+    let path = directory.path();
+    let marker = path.join("initialization.complete");
+    open(path, false).close().expect("initialize storage");
+    assert_eq!(
+        fs::read(&marker).expect("completed initialization"),
+        b"ready\n"
+    );
+    fs::remove_file(&marker).expect("simulate interrupted or legacy initialization");
+    for incomplete in [None, Some(b"".as_slice()), Some(b"incomplete".as_slice())] {
+        if let Some(bytes) = incomplete {
+            fs::write(&marker, bytes).expect("incomplete marker");
+        }
+        open(path, false)
+            .close()
+            .expect("retry initialization of existing storage");
+        assert_eq!(fs::read(&marker).expect("repaired marker"), b"ready\n");
+    }
+}
+
+#[test]
+fn failed_initialization_marker_publication_repeats_directory_barriers() {
+    use std::cell::Cell;
+
+    let directory = tempfile::tempdir().expect("fixture directory");
+    let path = directory.path().join("index");
+    fs::create_dir(&path).expect("index directory");
+    let marker = path.join("initialization.complete");
+    complete_initialization(&path, Some(directory.path()), false, &|dir| {
+        sync_directory(dir)?;
+        if dir == directory.path() {
+            fs::create_dir(&marker).expect("block marker publication after barriers");
+        }
+        Ok(())
+    })
+    .expect_err("marker publication fails");
+    assert!(!marker.is_file());
+    fs::remove_dir(&marker).expect("clear injected failure");
+    let barriers = Cell::new(0);
+    complete_initialization(&path, Some(directory.path()), false, &|dir| {
+        barriers.set(barriers.get() + 1);
+        sync_directory(dir)
+    })
+    .expect("retry marker publication");
+    assert_eq!(barriers.get(), 2);
+    assert_eq!(fs::read(marker).expect("durable marker"), b"ready\n");
+}
+
+#[test]
 fn rejects_existing_collections_without_schema_before_opening_them() {
     for collection in ["files", "directories", "entities", "fragments_existing"] {
         let directory = tempfile::tempdir().expect("fixture directory");
@@ -1631,11 +1729,13 @@ fn finalization_preserves_replacements_and_deletions_after_reopen() {
         .replace_fixture_file(&replacement, &[entry])
         .expect("replacement");
     writer.delete_file(second.id()).expect("deletion");
-    writer.finalize_writes().expect("optimize changed indexes");
+    writer
+        .finalize_writes()
+        .expect("defer optimize for a small change");
     writer.close().expect("close writer");
 
     let reader = open(home.path(), true);
-    assert!(vector_index_completeness(&reader, "fixture/fixture-model") >= 1.0);
+    assert!(vector_index_completeness(&reader, "fixture/fixture-model") < 1.0);
     for removed in ["orchard", "vineyard"] {
         assert!(
             reader
@@ -2581,4 +2681,59 @@ fn resolver_keeps_self_receiver_pending_when_the_member_belongs_to_another_class
         .expect("queue");
     assert_eq!(page.refs.len(), 1, "the receiver call stays queued");
     assert!(resolved_edges(&storage, id).is_empty());
+}
+
+#[test]
+fn small_incremental_writes_defer_optimize_and_stay_searchable() {
+    let home = tempfile::tempdir().expect("workspace");
+    let model = "fixture/fixture-model";
+    let writer = open(home.path(), false);
+    let (file, entry) = fixture(Some(&writer), "first", "orchard", vec![1.0, 0.0, 0.0]);
+    writer
+        .replace_fixture_file(&file, &[entry])
+        .expect("first file");
+    writer.finalize_writes().expect("first build optimizes");
+    assert!(vector_index_completeness(&writer, model) >= 1.0);
+    writer.close().expect("close first build");
+
+    let writer = open(home.path(), false);
+    let (second, entry) = fixture(Some(&writer), "second", "vineyard", vec![0.0, 1.0, 0.0]);
+    writer
+        .replace_fixture_file(&second, &[entry])
+        .expect("second file");
+    writer.finalize_writes().expect("deferred optimize");
+    assert!(vector_index_completeness(&writer, model) < 1.0);
+    writer.finalize_writes().expect("no-op pass");
+    writer.close().expect("close deferred pass");
+    assert_eq!(
+        fs::read_to_string(home.path().join("optimize.pending")).expect("debt marker"),
+        "1"
+    );
+
+    let reader = open(home.path(), true);
+    assert_eq!(
+        reader.search_fts("vineyard", 10, None).expect("FTS").len(),
+        1
+    );
+    let hits = reader
+        .search_vector(model, &[0.0, 1.0, 0.0], 10, None)
+        .expect("ANN");
+    assert_eq!(hits.len(), 2);
+    assert_eq!(hits[0].file_id, second.id());
+    reader.close().expect("close reader");
+
+    let writer = open(home.path(), false);
+    writer
+        .write(|state| {
+            state.optimize_debt.files = DEFER_OPTIMIZE_FILES - 1;
+            Ok(())
+        })
+        .expect("near the file limit");
+    let (third, entry) = fixture(Some(&writer), "third", "harvest", vec![0.0, 0.0, 1.0]);
+    writer
+        .replace_fixture_file(&third, &[entry])
+        .expect("third file");
+    writer.finalize_writes().expect("due optimize");
+    assert!(vector_index_completeness(&writer, model) >= 1.0);
+    assert!(!home.path().join("optimize.pending").exists());
 }

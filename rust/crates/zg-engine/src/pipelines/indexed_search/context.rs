@@ -1,7 +1,7 @@
 use super::storage::SearchStorage;
 use crate::pipelines::freshness::file_freshness_status;
 
-use std::path::Path;
+use std::{collections::HashMap, path::Path};
 
 use crate::{
     EngineError,
@@ -10,13 +10,13 @@ use crate::{
         options::{ContextRoute, ContextRouteMode},
         result::{
             ContentRange, ContextContentRole, ContextCoverage, ContextDiagnostics,
-            ContextGroupResult, ContextItem, ContextItemKind, ContextQueryGroupMatch,
-            ContextQueryGroupRole, ContextSelectionReason, ContextSource, ContextWorkspaceIndex,
-            EmptyReason, IndexDiagnostics, IndexQueryGroupDiagnostics, IndexRouteDiagnostics,
-            MatchedBy,
+            ContextGroupResult, ContextItem, ContextItemKind, ContextItemStatus,
+            ContextQueryGroupMatch, ContextQueryGroupRole, ContextSelectionReason, ContextSource,
+            ContextWorkspaceIndex, EmptyReason, IndexDiagnostics, IndexQueryGroupDiagnostics,
+            IndexRouteDiagnostics, MatchedBy,
         },
     },
-    domain::{Content, EntityMetadata, Range, Workspace},
+    domain::{Content, EntityMetadata, FileId, Range, Workspace},
 };
 
 use super::pipeline::{
@@ -187,6 +187,8 @@ fn build_context_result(
     mut searches: Vec<SearchPlanResult>,
     group_limit: usize,
 ) -> Result<ContextResult, EngineError> {
+    // Hits from one file share a single metadata check and fallback hash read.
+    let mut freshness = HashMap::new();
     let group_items = searches
         .iter()
         .zip(groups)
@@ -194,7 +196,9 @@ fn build_context_result(
             search
                 .hits
                 .iter()
-                .map(|hit| context_item_from_hit(hit, workspace.source_root(), group))
+                .map(|hit| {
+                    context_item_from_hit(hit, workspace.source_root(), group, &mut freshness)
+                })
                 .collect::<Result<Vec<_>, _>>()
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -204,6 +208,7 @@ fn build_context_result(
         groups,
         workspace.source_root(),
         group_limit,
+        &mut freshness,
     )?;
     let timings = searches
         .iter()
@@ -290,6 +295,7 @@ fn context_item_from_hit(
     hit: &SearchHit,
     workspace_root: &Path,
     group: &NormalizedContextGroup,
+    freshness: &mut HashMap<FileId, ContextItemStatus>,
 ) -> Result<ContextItem, EngineError> {
     let target = context_item_target(hit)?;
     Ok(ContextItem {
@@ -310,7 +316,9 @@ fn context_item_from_hit(
         content_windows: Vec::new(),
         pdf_boxes: crate::api::context::result::PdfBox::from_entity(&hit.entity),
         content_role: Some(target.content_role),
-        status: file_freshness_status(workspace_root, &hit.file),
+        status: *freshness
+            .entry(hit.file.id())
+            .or_insert_with(|| file_freshness_status(workspace_root, &hit.file)),
         score: Some(hit.score),
         matched_by: hit.matched_by,
         metadata: hit.entity.metadata().cloned(),
@@ -337,6 +345,7 @@ fn merge_group_items(
     groups: &[NormalizedContextGroup],
     workspace_root: &Path,
     group_limit: usize,
+    freshness: &mut HashMap<FileId, ContextItemStatus>,
 ) -> Result<Vec<ContextItem>, EngineError> {
     let coverage_groups = groups
         .iter()
@@ -394,7 +403,12 @@ fn merge_group_items(
             {
                 continue;
             }
-            recovered.push(context_item_from_hit(hit, workspace_root, group)?);
+            recovered.push(context_item_from_hit(
+                hit,
+                workspace_root,
+                group,
+                freshness,
+            )?);
             selected_ids.insert(id);
             available -= 1;
         }
@@ -639,6 +653,9 @@ fn content_to_text(content: &Content) -> String {
 mod fragment_tests;
 
 #[cfg(test)]
+mod freshness_tests;
+
+#[cfg(test)]
 mod tests {
     use std::path::PathBuf;
 
@@ -831,9 +848,13 @@ mod tests {
             ..ContextOptions::default()
         })
         .expect("request");
-        let item =
-            super::context_item_from_hit(&hit, std::path::Path::new("."), &request.groups[0])
-                .expect("context item");
+        let item = super::context_item_from_hit(
+            &hit,
+            std::path::Path::new("."),
+            &request.groups[0],
+            &mut std::collections::HashMap::new(),
+        )
+        .expect("context item");
         assert_eq!(item.range, source_range.clone().into());
         assert_eq!(
             item.excerpt_range,

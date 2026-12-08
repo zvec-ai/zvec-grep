@@ -21,6 +21,26 @@ const STRUCTURE_HIERARCHY: &str = "hierarchy";
 const MAX_STALE_NAMES: usize = 4096;
 
 impl SqliteGraphStorage {
+    /// Interrupted resolution must still run when no source file changed.
+    pub(crate) fn has_pending_index_work(&self) -> Result<bool> {
+        let complete: bool = self.connection.query_row(
+            "SELECT count(*) = 7 FROM sqlite_schema WHERE name IN (
+                'edges_file', 'edges_source_kind', 'edges_target_kind', 'edges_pending_id',
+                'edges_name_tail', 'zg_stale_names', 'zg_file_preprocessor')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !complete {
+            return Ok(true);
+        }
+        Ok(self.connection.query_row(
+            "SELECT EXISTS (SELECT 1 FROM edges WHERE status = 'pending')
+                 OR EXISTS (SELECT 1 FROM zg_stale_names)",
+            [],
+            |row| row.get(0),
+        )?)
+    }
+
     /// Records one file write's effect on the workspace-wide sets resolution
     /// reads, inside the caller's transaction.
     ///

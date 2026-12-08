@@ -96,6 +96,35 @@ impl SqliteGraphStorage {
         Self::configure(Connection::open_with_flags(path, flags)?, mode)
     }
 
+    /// Avoid sidecar creation while the caller holds the exclusive workspace lock.
+    pub(crate) fn open_indexing_snapshot(path: &Path) -> Result<Self> {
+        // immutable ignores WAL contents, so retained journals require the writer.
+        for suffix in ["-wal", "-journal"] {
+            let mut sidecar = path.as_os_str().to_os_string();
+            sidecar.push(suffix);
+            match std::fs::metadata(Path::new(&sidecar)) {
+                Ok(metadata) if metadata.len() > 0 => {
+                    return Err(Error::InvalidInput(
+                        "graph journal requires a writable pass",
+                    ));
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        let mut uri = reqwest::Url::from_file_path(path)
+            .map_err(|()| Error::InvalidInput("graph snapshot requires an absolute file path"))?;
+        uri.query_pairs_mut().append_pair("immutable", "1");
+        Self::configure(
+            Connection::open_with_flags(
+                uri.as_str(),
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+            )?,
+            OpenMode::ReadOnly,
+        )
+    }
+
     /// Creates an isolated writable graph, primarily for tests.
     ///
     /// # Errors

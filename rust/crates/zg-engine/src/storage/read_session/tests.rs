@@ -20,6 +20,7 @@ use crate::{
 
 use super::*;
 
+mod idle_limit;
 mod wal_recovery;
 
 struct Fixture {
@@ -192,6 +193,75 @@ fn manually_reaped_cache() -> ReadSessionCache {
     // Tests that advance time or assert one reap's result must own maintenance.
     // A concurrent worker can hold the slot, making that pass skip it correctly.
     ReadSessionCache::spawn(Duration::from_secs(60), |_| {}).expect("manual cache")
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "counts workspace probes in a two-second strace window"]
+fn measure_idle_cache_probe_frequency() {
+    let fixtures = (0..4).map(|_| Fixture::new()).collect::<Vec<_>>();
+    let cache = cache();
+    for fixture in &fixtures {
+        let (home_lock, lease) = fixture.read(&cache);
+        drop(lease);
+        drop(home_lock);
+    }
+    println!("probe_window_start");
+    std::thread::sleep(Duration::from_secs(2));
+    println!("probe_window_end");
+    cache.close();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "samples native cache residency and process I/O in an isolated lab"]
+fn measure_idle_cache_residency() {
+    fn metrics() -> (u64, usize, String) {
+        let status = fs::read_to_string("/proc/self/status").expect("process status");
+        let rss = status
+            .lines()
+            .find_map(|line| line.strip_prefix("VmRSS:"))
+            .expect("RSS")
+            .split_whitespace()
+            .next()
+            .expect("RSS value")
+            .parse()
+            .expect("RSS number");
+        let fds = fs::read_dir("/proc/self/fd").expect("descriptors").count();
+        (
+            rss,
+            fds,
+            fs::read_to_string("/proc/self/io").expect("process I/O"),
+        )
+    }
+    let fixtures = (0..8).map(|_| Fixture::new()).collect::<Vec<_>>();
+    let cache = manually_reaped_cache();
+    println!("residency baseline {:?}", metrics());
+    for (index, fixture) in fixtures.iter().enumerate() {
+        let (home_lock, lease) = fixture.read(&cache);
+        assert_eq!(
+            lease
+                .storage()
+                .search_fts("orchard", 1, None)
+                .expect("search")
+                .len(),
+            1
+        );
+        drop(lease);
+        drop(home_lock);
+        cache.owner.inner.reap(Instant::now());
+        println!(
+            "residency opened={} cached={} metrics={:?}",
+            index + 1,
+            lock(&cache.owner.inner.state).entries.len(),
+            metrics()
+        );
+    }
+    std::thread::sleep(Duration::from_secs(3));
+    println!("residency settled {:?}", metrics());
+    cache.close();
+    std::thread::sleep(Duration::from_secs(3));
+    println!("residency closed {:?}", metrics());
 }
 
 fn assert_shutdown_waits_for_maintenance(shutdown: fn(ReadSessionCache), callers: usize) {
@@ -477,8 +547,8 @@ fn generation_replacement_and_shutdown_preserve_inflight_readers() {
 #[test]
 fn writes_invalidate_every_local_cache_and_next_query_sees_changes() {
     let fixture = Fixture::new();
-    let first = cache();
-    let second = cache();
+    let first = manually_reaped_cache();
+    let second = manually_reaped_cache();
     for cache in [&first, &second] {
         let (home_lock, lease) = fixture.read(cache);
         drop(lease);
@@ -503,6 +573,53 @@ fn writes_invalidate_every_local_cache_and_next_query_sees_changes() {
             1
         );
     }
+}
+
+#[test]
+fn maintenance_drains_a_remote_writer_within_one_interval() {
+    const CHILD_ROOT: &str = "ZG_TEST_READ_CACHE_WRITER_ROOT";
+    const TEST: &str =
+        "storage::read_session::tests::maintenance_drains_a_remote_writer_within_one_interval";
+    if let Some(root) = std::env::var_os(CHILD_ROOT) {
+        let layout = WorkspaceLayout::new(Path::new(&root).join(".zvec-grep")).expect("layout");
+        let _writer = acquire_workspace_lock(&layout, LockMode::Exclusive, "remote writer")
+            .expect("remote cache drains");
+        return;
+    }
+    let fixture = Fixture::new();
+    let cache = cache();
+    let (home_lock, lease) = fixture.read(&cache);
+    let session = Arc::downgrade(&lease.session);
+    drop(lease);
+    drop(home_lock);
+    let started = Instant::now();
+    let child = std::process::Command::new(std::env::current_exe().expect("test executable"))
+        .args(["--exact", TEST, "--nocapture"])
+        .env(
+            CHILD_ROOT,
+            fixture.layout.storage_dir().parent().expect("root"),
+        )
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("remote writer");
+    let (send, received) = std::sync::mpsc::channel();
+    let waiter = std::thread::spawn(move || {
+        let _ = send.send(child.wait_with_output());
+    });
+    let result = received.recv_timeout(REAP_INTERVAL + Duration::from_secs(1));
+    cache.close();
+    waiter.join().expect("writer wait");
+    let output = result
+        .expect("writer drains within interval plus scheduling allowance")
+        .expect("writer result");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(session.strong_count(), 0);
+    println!("remote writer drained after {:?}", started.elapsed());
 }
 
 #[test]
