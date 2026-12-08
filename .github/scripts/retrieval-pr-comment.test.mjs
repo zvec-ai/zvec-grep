@@ -10,6 +10,7 @@ import { summarizeIndexCounts } from "../../benchmarks/zg-retrieval/core/index-c
 import { summarizeIndexSettings } from "../../benchmarks/zg-retrieval/core/index-settings.mjs";
 import { pilotCorpusIds } from "../../benchmarks/zg-retrieval/expansion/datasets.mjs";
 import {
+  AACR_LOOKUP_CONTROLS,
   PILOT_FILE_RECALL_METRICS,
   PILOT_QA_SCORING,
   PILOT_SUITES,
@@ -45,7 +46,7 @@ const models = {
 };
 const aacrScope = {
   run_queries: PILOT_SUITES.aacr.taskCount,
-  semantic_queries: PILOT_SUITES.aacr.taskCount - 1,
+  semantic_queries: PILOT_SUITES.aacr.taskCount - AACR_LOOKUP_CONTROLS.length,
 };
 const readTrustedJson = async (path) =>
   JSON.parse(await readFile(new URL(path, import.meta.url), "utf8"));
@@ -549,18 +550,26 @@ test("schema 1 rejects schema 2 fields even when only one is present", async (t)
   assert.throws(() => validateComparison(invalid, request), /aacr_scope/);
 });
 
-test("schema 2 publishes separate Q09 scores and requires both sides in every mode", async (t) => {
+test("schema 2 publishes each lookup control and requires both sides in every mode", async (t) => {
   const x = await fixture(t);
   const updated = structuredClone(report);
   updated.schema_version = 2;
   updated.aacr_scope = { ...aacrScope };
   const controls = updated.rows.filter((row) => row.suite === "aacr");
-  for (const row of controls)
+  for (const row of controls) {
     row.lookup_control = {
       task_id: "Q09",
       baseline: { file_recall_at_10: 1, entity_recall_at_10: 1 },
       candidate: { file_recall_at_10: 0, entity_recall_at_10: null },
     };
+    row.additional_lookup_controls = [
+      {
+        task_id: "Q213",
+        baseline: { file_recall_at_10: 1, entity_recall_at_10: 1 },
+        candidate: { file_recall_at_10: 1, entity_recall_at_10: 1 },
+      },
+    ];
+  }
   await x.write("comparison/summary.json", updated);
   await publish(x);
   const { body } = x.messages()[0][1];
@@ -572,14 +581,23 @@ test("schema 2 publishes separate Q09 scores and requires both sides in every mo
   );
   for (const row of controls) {
     assert.ok(
-      body.includes(`| ${row.mode} | 100.00% | 0.00% | 100.00% | N/A |`),
+      body.includes(`| Q09 | ${row.mode} | 100.00% | 0.00% | 100.00% | N/A |`),
     );
-    for (const side of ["baseline", "candidate"]) {
-      const scores = row.lookup_control[side];
-      delete row.lookup_control[side];
-      assert.throws(() => validateComparison(updated, request));
-      row.lookup_control[side] = scores;
-    }
+    assert.ok(
+      body.includes(
+        `| Q213 | ${row.mode} | 100.00% | 100.00% | 100.00% | 100.00% |`,
+      ),
+    );
+    for (const control of [
+      row.lookup_control,
+      ...row.additional_lookup_controls,
+    ])
+      for (const side of ["baseline", "candidate"]) {
+        const scores = control[side];
+        delete control[side];
+        assert.throws(() => validateComparison(updated, request));
+        control[side] = scores;
+      }
   }
   updated.aacr_scope.semantic_queries = aacrScope.run_queries;
   assert.throws(

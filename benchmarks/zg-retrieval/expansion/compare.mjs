@@ -13,6 +13,7 @@ import { indexSettingsComparisonMarkdown } from "../reports/index-settings.mjs";
 import { QA_SCORING } from "../core/suite.mjs";
 import { buildCombined } from "./combined.mjs";
 import {
+  AACR_LOOKUP_CONTROLS,
   PILOT_FILE_RECALL_METRICS,
   PILOT_NAMES,
   PILOT_QA_SCORING,
@@ -51,19 +52,23 @@ function diagnosticFor(row, level) {
     : null;
 }
 
-export function validateQ09Scores({ file_recall_at_10, entity_recall_at_10 }) {
+export function validateLookupScores(value, taskId) {
+  const { file_recall_at_10, entity_recall_at_10 } = value ?? {};
   const score = (n) => Number.isFinite(n) && n >= 0 && n <= 1;
-  assert.ok(score(file_recall_at_10), "Invalid Q09 File Recall@10");
+  assert.ok(score(file_recall_at_10), `Invalid ${taskId} File Recall@10`);
   assert.ok(
     entity_recall_at_10 === null || score(entity_recall_at_10),
-    "Invalid Q09 Entity Recall@10",
+    `Invalid ${taskId} Entity Recall@10`,
   );
   return { file_recall_at_10, entity_recall_at_10 };
 }
 
-function q09Scores(row) {
-  const control = row.lookup_control;
-  assert.deepEqual(control?.task_ids, ["Q09"], "Missing Q09 lookup control");
+function lookupScores(row) {
+  assert.deepEqual(
+    Object.keys(row.lookup_controls ?? {}).sort(),
+    AACR_LOOKUP_CONTROLS,
+    "Wrong AACR lookup controls",
+  );
   assert.equal(
     row.completed,
     PILOT_SUITES.aacr.taskCount,
@@ -71,13 +76,10 @@ function q09Scores(row) {
   );
   assert.equal(
     row.qa_retrieval.planned_tasks,
-    row.completed - control.task_ids.length,
+    row.completed - AACR_LOOKUP_CONTROLS.length,
     "Invalid AACR semantic query count",
   );
-  return validateQ09Scores({
-    file_recall_at_10: control.metrics.file_recall_at_10,
-    entity_recall_at_10: control.qa_retrieval.diagnostic.entity.recall_at_10,
-  });
+  return row.lookup_controls;
 }
 
 function checkIdentity(value) {
@@ -211,12 +213,17 @@ export function compareCombinedResults(baseline, candidate, metadata) {
         metrics[metric] = { baseline: a, candidate: b, delta: b - a };
       }
       const row = { suite: name, mode, model: before.model, metrics };
-      if (name === "aacr")
-        row.lookup_control = {
-          task_id: "Q09",
-          baseline: q09Scores(oldRow),
-          candidate: q09Scores(newRow),
-        };
+      if (name === "aacr") {
+        const baseline = lookupScores(oldRow);
+        const candidate = lookupScores(newRow);
+        const [lookup_control, ...additional_lookup_controls] =
+          AACR_LOOKUP_CONTROLS.map((taskId) => ({
+            task_id: taskId,
+            baseline: validateLookupScores(baseline[taskId], taskId),
+            candidate: validateLookupScores(candidate[taskId], taskId),
+          }));
+        Object.assign(row, { lookup_control, additional_lookup_controls });
+      }
       if (name === "sweqa" || hasPilotQa) {
         for (const level of name === "sweqa"
           ? ["file", "entity"]
@@ -375,7 +382,7 @@ export function markdownVersionComparison(result, { traceUrl } = {}) {
         "",
         ...(suite === "aacr" && result.aacr_scope
           ? [
-              `${result.aacr_scope.run_queries} queries run per mode. The semantic means cover ${result.aacr_scope.semantic_queries} queries. Q09 is scored separately.`,
+              `${result.aacr_scope.run_queries} queries run per mode. The semantic means cover ${result.aacr_scope.semantic_queries} queries. Exact-lookup scores are reported separately.`,
               "",
             ]
           : []),
@@ -418,23 +425,26 @@ export function markdownVersionComparison(result, { traceUrl } = {}) {
       if (suite === "aacr" && result.aacr_scope) {
         lines.push(
           "",
-          "#### Q09 exact-lookup control",
+          "#### Exact-lookup controls",
           "",
-          "| Mode | Baseline File Recall@10 | Candidate File Recall@10 | Baseline Entity Recall@10 | Candidate Entity Recall@10 |",
-          "| --- | ---: | ---: | ---: | ---: |",
+          "| Query | Mode | Baseline File Recall@10 | Candidate File Recall@10 | Baseline Entity Recall@10 | Candidate Entity Recall@10 |",
+          "| --- | --- | ---: | ---: | ---: | ---: |",
         );
-        for (const {
-          mode,
-          lookup_control: { baseline, candidate },
-        } of result.rows.filter((row) => row.suite === "aacr")) {
-          const scores = [
-            baseline.file_recall_at_10,
-            candidate.file_recall_at_10,
-            baseline.entity_recall_at_10,
-            candidate.entity_recall_at_10,
-          ];
-          lines.push(`| ${mode} | ${scores.map(scoreCell).join(" | ")} |`);
-        }
+        for (const row of result.rows.filter((row) => row.suite === "aacr"))
+          for (const { task_id, baseline, candidate } of [
+            row.lookup_control,
+            ...(row.additional_lookup_controls ?? []),
+          ]) {
+            const scores = [
+              baseline.file_recall_at_10,
+              candidate.file_recall_at_10,
+              baseline.entity_recall_at_10,
+              candidate.entity_recall_at_10,
+            ];
+            lines.push(
+              `| ${task_id} | ${row.mode} | ${scores.map(scoreCell).join(" | ")} |`,
+            );
+          }
       }
     }
     lines.push(

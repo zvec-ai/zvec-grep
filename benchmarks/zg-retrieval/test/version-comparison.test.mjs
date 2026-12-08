@@ -18,6 +18,7 @@ import { summarizeIndexSettings } from "../core/index-settings.mjs";
 import { REMOTE_EMBEDDING_MODEL } from "../core/embedding.mjs";
 import {
   PILOT_FILE_RECALL_METRICS,
+  AACR_LOOKUP_CONTROLS,
   PILOT_NAMES,
   PILOT_QA_SCORING,
   PILOT_SUITES,
@@ -35,7 +36,7 @@ const aacrAudits = {
 };
 const aacrScope = {
   run_queries: PILOT_SUITES.aacr.taskCount,
-  semantic_queries: PILOT_SUITES.aacr.taskCount - 1,
+  semantic_queries: PILOT_SUITES.aacr.taskCount - AACR_LOOKUP_CONTROLS.length,
 };
 function tableRow(markdown, suite, mode, level) {
   const section = markdown.split(`### ${suite}\n`)[1]?.split("\n### ")[0];
@@ -81,12 +82,9 @@ function result(commit, value = 0.5) {
                     ...row,
                     completed: aacrScope.run_queries,
                     qa_retrieval: { planned_tasks: aacrScope.semantic_queries },
-                    lookup_control: {
-                      task_ids: ["Q09"],
-                      metrics: { file_recall_at_10: 1 },
-                      qa_retrieval: {
-                        diagnostic: { entity: { recall_at_10: 1 } },
-                      },
+                    lookup_controls: {
+                      Q09: { file_recall_at_10: 1, entity_recall_at_10: 1 },
+                      Q213: { file_recall_at_10: 1, entity_recall_at_10: 1 },
                     },
                   }
                 : row,
@@ -164,19 +162,19 @@ test("all suites and modes retain exact deltas and render compact baseline-to-ca
   );
 });
 
-test("a Q09 regression is visible independently of semantic scores", () => {
+test("a lookup regression changes only that control's scores", () => {
   const before = result(baseSha);
   const after = result(headSha);
   const old = compareCombinedResults(before, after, metadata);
-  const control = after.pilots.aacr.report.summary[0].lookup_control;
-  control.metrics.file_recall_at_10 = 0.6;
-  control.qa_retrieval.diagnostic.entity.recall_at_10 = 0;
+  const controls = after.pilots.aacr.report.summary[0].lookup_controls;
+  controls.Q213.file_recall_at_10 = 0.6;
+  controls.Q213.entity_recall_at_10 = 0;
   const comparison = compareCombinedResults(before, after, metadata);
   assert.deepEqual(comparison.aacr_scope, aacrScope);
   const expected = structuredClone(old);
   expected.rows.find(
     (row) => row.suite === "aacr" && row.mode === "hybrid",
-  ).lookup_control.candidate = {
+  ).additional_lookup_controls[0].candidate = {
     file_recall_at_10: 0.6,
     entity_recall_at_10: 0,
   };
@@ -187,12 +185,14 @@ test("a Q09 regression is visible independently of semantic scores", () => {
       `${aacrScope.run_queries} queries run per mode. The semantic means cover ${aacrScope.semantic_queries} queries`,
     ),
   );
-  assert.match(markdown, /#### Q09 exact-lookup control/);
+  assert.match(markdown, /#### Exact-lookup controls/);
   assert.ok(
-    markdown.includes("| hybrid | 100.00% | 60.00% | 100.00% | 0.00% |"),
+    markdown.includes("| Q213 | hybrid | 100.00% | 60.00% | 100.00% | 0.00% |"),
   );
   assert.ok(
-    markdown.includes("| fts | 100.00% | 100.00% | 100.00% | 100.00% |"),
+    markdown.includes(
+      "| Q09 | hybrid | 100.00% | 100.00% | 100.00% | 100.00% |",
+    ),
   );
   after.pilots.aacr.report.summary[1].qa_retrieval.planned_tasks =
     aacrScope.run_queries;
@@ -202,10 +202,10 @@ test("a Q09 regression is visible independently of semantic scores", () => {
   );
   after.pilots.aacr.report.summary[1].qa_retrieval.planned_tasks =
     aacrScope.semantic_queries;
-  control.task_ids = ["Q02"];
+  delete controls.Q213;
   assert.throws(
     () => compareCombinedResults(before, after, metadata),
-    /Missing Q09/,
+    /Wrong AACR lookup controls/,
   );
 });
 

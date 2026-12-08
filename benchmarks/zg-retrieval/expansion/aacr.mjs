@@ -6,6 +6,7 @@ import { prepareCorpus } from "../core/corpus.mjs";
 import { REMOTE_EMBEDDING_MODEL } from "../core/embedding.mjs";
 import { fileHash, objectHash, run, sha256 } from "../core/io.mjs";
 import { indexSelectionArguments } from "../engines/zg/run.mjs";
+import { AACR_LOOKUP_CONTROLS } from "./config.mjs";
 
 const SHA256 = /^[a-f0-9]{64}$/;
 const EMPTY_MODEL_MANIFEST_SHA256 = objectHash([]);
@@ -78,7 +79,7 @@ export function validateAacrLock(lock) {
     );
     assert.equal(
       task.evaluation_role ?? "semantic",
-      task.id === "Q09" ? "lookup_control" : "semantic",
+      AACR_LOOKUP_CONTROLS.includes(task.id) ? "lookup_control" : "semantic",
     );
   }
   assert.equal(lock.index_selection.content, "code");

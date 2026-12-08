@@ -27,12 +27,13 @@ same PR in the same development/test partition.
 
 ## Gold and scope
 
-Nine semantic queries feed the quality means. Q09 is reported separately as an
-exact-lookup control with one File and one Entity target. Operational counts
-include every query.
-The PR comparison lists Q09 File Recall@10 and Entity Recall@10 for baseline
-and candidate in each retrieval mode. In the comparison JSON, `aacr_scope`
-records the query counts and each AACR mode row carries its `lookup_control`.
+Eight semantic queries feed the quality means. Q09 and Q213 are reported
+individually as exact-lookup controls, each with one File and one Entity target.
+Operational counts include every query.
+The PR comparison lists File Recall@10 and Entity Recall@10 for each control,
+version and retrieval mode. In the comparison JSON, `aacr_scope` records the
+query counts. Each AACR mode row stores Q09 in `lookup_control` and Q213 in
+`additional_lookup_controls`.
 
 Gold uses the [shared authoring and matching rules](../../docs/benchmark-gold-authoring-and-matching.md):
 source byte ranges, full containment and any complete accepted evidence set.

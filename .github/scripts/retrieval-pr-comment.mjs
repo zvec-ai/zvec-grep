@@ -6,7 +6,7 @@ import { join } from "node:path";
 import {
   QA_DIAGNOSTICS,
   markdownVersionComparison,
-  validateQ09Scores,
+  validateLookupScores,
 } from "../../benchmarks/zg-retrieval/expansion/compare.mjs";
 import { QUALITY_METRICS } from "../../benchmarks/zg-retrieval/reports/ci.mjs";
 import { QA_SCORING } from "../../benchmarks/zg-retrieval/core/suite.mjs";
@@ -14,6 +14,7 @@ import { validateIndexCounts } from "../../benchmarks/zg-retrieval/core/index-co
 import { validateIndexSettings } from "../../benchmarks/zg-retrieval/core/index-settings.mjs";
 import { pilotCorpusIds } from "../../benchmarks/zg-retrieval/expansion/datasets.mjs";
 import {
+  AACR_LOOKUP_CONTROLS,
   PILOT_FILE_RECALL_METRICS,
   PILOT_NAMES,
   PILOT_QA_SCORING,
@@ -159,6 +160,15 @@ function validateDiagnostic(
     scores.metric_task_counts[metric] = count;
   }
   return { eligible_tasks: eligible, [level]: scores };
+}
+
+function validateLookupControl(control, taskId) {
+  assert.equal(control?.task_id, taskId, `Missing ${taskId} lookup control`);
+  return {
+    task_id: taskId,
+    baseline: validateLookupScores(control.baseline, taskId),
+    candidate: validateLookupScores(control.candidate, taskId),
+  };
 }
 
 export function validateComparison(
@@ -374,19 +384,23 @@ export function validateComparison(
       }
       const validated = { suite, mode, model, metrics };
       if (hasControl && suite === "aacr") {
-        assert.equal(
-          row.lookup_control?.task_id,
-          "Q09",
-          "Missing Q09 lookup control",
+        const [primary, ...additional] = AACR_LOOKUP_CONTROLS;
+        validated.lookup_control = validateLookupControl(
+          row.lookup_control,
+          primary,
         );
-        validated.lookup_control = {
-          task_id: "Q09",
-          baseline: validateQ09Scores(row.lookup_control.baseline),
-          candidate: validateQ09Scores(row.lookup_control.candidate),
-        };
+        assert.ok(
+          Array.isArray(row.additional_lookup_controls) &&
+            row.additional_lookup_controls.length === additional.length,
+          "Wrong number of additional AACR lookup controls",
+        );
+        validated.additional_lookup_controls = additional.map((taskId, index) =>
+          validateLookupControl(row.additional_lookup_controls[index], taskId),
+        );
       } else {
         assert.ok(
-          !Object.hasOwn(row, "lookup_control"),
+          !Object.hasOwn(row, "lookup_control") &&
+            !Object.hasOwn(row, "additional_lookup_controls"),
           "lookup_control requires a schema 2 AACR row",
         );
       }

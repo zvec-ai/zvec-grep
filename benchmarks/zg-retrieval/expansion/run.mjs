@@ -153,17 +153,18 @@ export function summarizePilotRows(
       ...(hasQa ? { qa_retrieval: summarizeQaRetrieval(qualityRows) } : {}),
       ...(controls.length
         ? {
-            lookup_control: {
-              task_ids: controls.map(({ task_id }) => task_id),
-              ...summarizePilotRows(
-                controls.map((row) => ({
-                  ...row,
-                  evaluation_role: "semantic",
-                })),
-                [mode],
-                controls.length,
-              )[0],
-            },
+            lookup_controls: Object.fromEntries(
+              controls.map((row) => [
+                row.task_id,
+                row.status === "success"
+                  ? {
+                      file_recall_at_10: row.quality_mean.file.recall_at_10,
+                      entity_recall_at_10:
+                        row.qa_quality_mean?.entity.recall_at_10 ?? null,
+                    }
+                  : null,
+              ]),
+            ),
           }
         : {}),
       ranking_repeatable_cases: valid.filter(
@@ -309,23 +310,21 @@ export function markdownPilotReport(report) {
       );
     }
   }
-  if (report.summary.some((row) => row.lookup_control)) {
+  if (report.summary.some((row) => row.lookup_controls)) {
     lines.push(
       "",
-      "### Exact-lookup control (excluded from semantic means)",
+      "### Exact-lookup controls",
       "",
       "| Mode | Query | File Recall@10 | Entity Recall@10 |",
       "| --- | --- | ---: | ---: |",
     );
-    for (const row of report.summary) {
-      const control = row.lookup_control;
-      if (!control) continue;
-      const percent = (value) =>
-        Number.isFinite(value) ? `${(value * 100).toFixed(2)}%` : "N/A";
-      lines.push(
-        `| zg-${row.mode} | ${control.task_ids.join(", ")} | ${percent(control.metrics.file_recall_at_10)} | ${percent(control.qa_retrieval?.diagnostic.entity.recall_at_10)} |`,
-      );
-    }
+    const percent = (value) =>
+      Number.isFinite(value) ? `${(value * 100).toFixed(2)}%` : "N/A";
+    for (const row of report.summary)
+      for (const [taskId, score] of Object.entries(row.lookup_controls ?? {}))
+        lines.push(
+          `| zg-${row.mode} | ${taskId} | ${percent(score?.file_recall_at_10)} | ${percent(score?.entity_recall_at_10)} |`,
+        );
   }
   if (report.breakdown?.length) {
     lines.push(

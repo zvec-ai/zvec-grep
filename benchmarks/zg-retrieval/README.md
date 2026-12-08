@@ -66,7 +66,7 @@ Frozen SWE-QA20 inputs are [the source lock](data/source.lock.json), [queries](d
 
 See [SWE-QA20 design](zg-retrieval-only-sweqa20-design.md), [pilot data and scoring](expansion/README.md), [QA labels](gold/qa-pairs.md) and [matching / nDCG reference](../docs/retrieval-only-qa-reference.md) for full definitions.
 
-AACR uses [10 code-review queries](expansion/AACR.md) with the shared File and Entity scorers unchanged. Nine semantic queries feed the quality means, and Q09 is reported separately as an exact-lookup control. Its labels are AI-reviewed development evidence, not human-validated or exhaustive.
+AACR uses [10 code-review queries](expansion/AACR.md) with the shared File and Entity scorers unchanged. Eight semantic queries feed the quality means. Q09 and Q213 are reported individually as exact-lookup controls. Its labels are AI-reviewed development evidence, not human-validated or exhaustive.
 
 ## Gold coverage by retrieval stage
 

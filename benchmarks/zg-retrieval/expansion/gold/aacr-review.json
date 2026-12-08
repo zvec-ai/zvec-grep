@@ -183,6 +183,7 @@
     "Q213": {
       "interpretation": "Locate the concrete mp_load_builtin_scripts implementation and its six option-controlled dispatches.",
       "conditions": [
+        "The query names the complete function and the source census found one definition. Report it as an exact-lookup control.",
         "The exact-symbol census covers tracked C and header files in the pinned PR tree. The only definition is player/scripting.c:257–266.",
         "The adjacent per-script helper explains load and shutdown behavior. The header declaration, option-update call site, and generic script loader provide related context outside this implementation target.",
         "The static implementation does not establish the runtime callback-reentrancy hypothesis."

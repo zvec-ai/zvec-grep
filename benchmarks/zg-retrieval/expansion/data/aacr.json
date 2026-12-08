@@ -613,7 +613,7 @@
       "repository": "mpv-player/mpv",
       "revision": "0729afe8d7067f0e4d69000309ec6f3e24ac3926",
       "language": "C",
-      "evaluation_role": "semantic",
+      "evaluation_role": "lookup_control",
       "positive_units": [
         {
           "unit_key": "Q213/mp-load-builtin-scripts",

@@ -39,7 +39,7 @@ runner and combined report free of repeated suite-specific constants.
   subset, not a score on DuReader's original full 8.09-million-passage corpus.
 
 - **AACR search traces** use 10 queries from seven pinned PR snapshots, with
-  nine semantic diagnostics and one separately reported exact-lookup control. See
+  eight semantic diagnostics and two separately reported exact-lookup controls. See
   [inputs, source-review scope and reproduction](AACR.md).
 
 Each suite uses its own specified embedding model. The MCP requests use the
@@ -110,11 +110,11 @@ capture or scoring rules.
 | BEIR | Original positive document qrels | Original SciFact evidence sentences where available, LLM-annotated evidence spans for NFCorpus and FiQA, and the paired ArguAna argument body |
 | DuRetrieval | Original positive passage qrels | LLM-annotated answer spans within the published passages |
 | Quarry | Unique paths of original positive units | Original function ranges on the pinned preimage, with indentation and separators outside the function excluded |
-| AACR | Reviewed semantic File targets. Q09 control separate. | Reviewed semantic Entity targets. Q09 is one separate two-span control target. |
+| AACR | Reviewed semantic File targets. Q09 and Q213 are reported separately. | Reviewed semantic Entity targets. Q09 has one two-span target; Q213 has one function target. |
 
 AACR is scored with the same File and Entity rules as the other suites. Its
-nine semantic queries feed the aggregate means. The Q09 exact-lookup control is
-excluded from the means and reported separately.
+eight semantic queries feed the aggregate means. The exact-lookup controls
+Q09 and Q213 are reported separately.
 
 ZG's [Gold manifests](gold/) are assembled, annotated, and checked with LLM
 assistance against the pinned data above. Entity scores are diagnostic, not

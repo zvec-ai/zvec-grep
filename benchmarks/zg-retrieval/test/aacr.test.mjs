@@ -247,7 +247,7 @@ test("shared verification rejects changed evidence bytes", async (t) => {
   await assert.rejects(verifyPilotGoldSources(labels, group), /Changed Gold/);
 });
 
-test("lookup control cannot lift semantic quality or alter native ranks", async () => {
+test("lookup controls cannot lift semantic quality or alter native ranks", async () => {
   const pilot = await loadPilot("aacr");
   const rows = pilot.lock.tasks.map((task) => {
     const entry = pilot.gold.tasks[task.id];
@@ -281,8 +281,11 @@ test("lookup control cannot lift semantic quality or alter native ranks", async 
     pilot.lock.tasks.length,
   )[0];
   assert.equal(result.completed, pilot.lock.tasks.length);
+  assert.equal(result.qa_retrieval.planned_tasks, 8);
   assert.equal(result.metrics.file_hit_at_10, 0);
-  assert.equal(result.lookup_control.metrics.file_hit_at_10, 1);
+  assert.deepEqual(Object.keys(result.lookup_controls), ["Q09", "Q213"]);
+  assert.equal(result.lookup_controls.Q09.file_recall_at_10, 1);
+  assert.equal(result.lookup_controls.Q213.file_recall_at_10, 1);
   assert.equal(result.measurements.latency_sample_count, 5 * rows.length);
   const entry = pilot.gold.tasks.Q09;
   const target = entry.targets[0];
@@ -378,9 +381,12 @@ test("combined reports bind the control role and Gold identity to frozen inputs"
   const check = async () =>
     (await buildCombined({ aacr: report, candidateCommit })).pilots.aacr;
   assert.equal((await check()).status, "success");
-  rows.find((row) => row.task_id === "Q09").evaluation_role = "semantic";
-  assert.match((await check()).error, /Changed query role/);
-  rows.find((row) => row.task_id === "Q09").evaluation_role = "lookup_control";
+  for (const taskId of ["Q09", "Q213"]) {
+    const row = rows.find((row) => row.task_id === taskId);
+    row.evaluation_role = "semantic";
+    assert.match((await check()).error, /Changed query role/);
+    row.evaluation_role = "lookup_control";
+  }
   report.qa_gold.sha256 = "0".repeat(64);
   assert.match((await check()).error, /Gold changed/);
 });

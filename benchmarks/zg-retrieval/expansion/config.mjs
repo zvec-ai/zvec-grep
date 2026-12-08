@@ -1,5 +1,6 @@
 export const PILOT_PROTOCOL = "retrieval-pilots-mcp-full-v1";
 export const PILOT_PREVIEW = "full";
+export const AACR_LOOKUP_CONTROLS = ["Q09", "Q213"];
 export const PILOT_QA_SCORING = Object.freeze({
   version: 2,
   entity_match: "contains",
@@ -106,7 +107,7 @@ export const PILOT_SUITES = {
       comparison: "AACR traces",
       title: "AACR search traces",
       overview: "AACR / natural code-review searches",
-      note: "Semantic diagnostics use source-reviewed AI labels. Q09 is reported separately as an exact-lookup control.",
+      note: "Semantic diagnostics use source-reviewed AI labels. Q09 and Q213 are reported separately as exact-lookup controls.",
     },
   },
 };
