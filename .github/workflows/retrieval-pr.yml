@@ -1,5 +1,5 @@
 name: Retrieval-only PR
-run-name: "Retrieval-only · ${{ github.event.pull_request.number && format('PR #{0}', github.event.pull_request.number) || 'manual comparison' }} · ${{ inputs.candidate_sha || github.event.pull_request.head.sha }}"
+run-name: "Retrieval-only · ${{ github.event.pull_request.number && format('PR #{0}', github.event.pull_request.number) || 'manual comparison' }} · PDF ${{ inputs.pdf_profile || 'small' }} · ${{ inputs.candidate_sha || github.event.pull_request.head.sha }}"
 
 on:
   pull_request:
@@ -22,11 +22,19 @@ on:
         description: Candidate repository (owner/name)
         required: true
         type: string
+      pdf_profile:
+        description: PDF query profile for both candidates (all 14 PDFs remain searchable)
+        required: true
+        default: small
+        type: choice
+        options:
+          - small
+          - full
 
 permissions: {}
 
 concurrency:
-  group: retrieval-pr-${{ github.event.pull_request.number || github.run_id }}
+  group: retrieval-pr-${{ github.event.pull_request.number || github.run_id }}-${{ inputs.pdf_profile || 'small' }}
   cancel-in-progress: true
 
 jobs:
@@ -72,4 +80,5 @@ jobs:
       baseline_repository: ${{ inputs.baseline_repository || github.event.pull_request.base.repo.full_name }}
       candidate_ref: ${{ inputs.candidate_sha || github.event.pull_request.head.sha }}
       candidate_repository: ${{ inputs.candidate_repository || github.event.pull_request.head.repo.full_name }}
+      pdf_profile: ${{ github.event_name == 'workflow_dispatch' && inputs.pdf_profile || 'small' }}
     # Model secrets are intentionally not forwarded to automatic PR runs.

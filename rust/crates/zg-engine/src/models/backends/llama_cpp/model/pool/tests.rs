@@ -4,6 +4,177 @@ use super::*;
 use std::sync::{atomic::AtomicBool, mpsc};
 
 #[test]
+fn selected_queries_keep_their_capacity_even_when_later_callers_run_first() {
+    let pool = TestPool::new(1);
+    {
+        let operation = || LlamaOperationLease::register(&pool.state, &pool.completion, 1, None);
+        let native = operation()
+            .try_lease_worker(|| Ok(idle_worker()))
+            .expect("worker admission")
+            .expect("worker admission");
+        let mut document = PendingWorker::new(operation(), EmbeddingPurpose::Document, None);
+        let mut first = PendingWorker::new(operation(), EmbeddingPurpose::Query, None);
+        let mut second = PendingWorker::new(operation(), EmbeddingPurpose::Query, None);
+        drop(native);
+        let mut newcomer = PendingWorker::new(operation(), EmbeddingPurpose::Query, None);
+        // Deliberately poll in the opposite order: only the selected oldest query
+        // may own the released slot, regardless of Tokio's task wake order.
+        for waiter in [&mut newcomer, &mut document, &mut second] {
+            assert!(
+                waiter
+                    .try_lease(|| panic!("not selected"))
+                    .expect("worker admission")
+                    .is_none()
+            );
+        }
+        for waiter in [&mut first, &mut second, &mut newcomer, &mut document] {
+            let worker = waiter
+                .try_lease(|| Ok(idle_worker()))
+                .expect("worker admission")
+                .expect("selected");
+            assert_eq!(pool.in_flight(), 1);
+            drop(worker);
+        }
+    }
+    pool.assert_released();
+}
+
+#[test]
+fn continuous_queries_eventually_release_capacity_to_a_document() {
+    let pool = TestPool::new(1);
+    {
+        let operation = || LlamaOperationLease::register(&pool.state, &pool.completion, 1, None);
+        let native = operation()
+            .try_lease_worker(|| Ok(idle_worker()))
+            .expect("worker admission")
+            .expect("worker admission");
+        let mut document = PendingWorker::new(operation(), EmbeddingPurpose::Document, None);
+        let mut query = PendingWorker::new(operation(), EmbeddingPurpose::Query, None);
+        drop(native);
+        for _ in 0..256 {
+            let lease = query
+                .try_lease(|| Ok(idle_worker()))
+                .expect("worker admission")
+                .expect("selected query");
+            query = PendingWorker::new(operation(), EmbeddingPurpose::Query, None);
+            drop(lease);
+        }
+        assert!(
+            query
+                .try_lease(|| panic!("document turn"))
+                .expect("admission")
+                .is_none()
+        );
+        let lease = document
+            .try_lease(|| Ok(idle_worker()))
+            .expect("worker admission")
+            .expect("document makes progress");
+        drop(lease);
+        drop(
+            query
+                .try_lease(|| Ok(idle_worker()))
+                .expect("admission")
+                .expect("query resumes"),
+        );
+    }
+    pool.assert_released();
+}
+
+#[test]
+fn cancelled_waiters_and_abandoned_grants_do_not_hold_capacity() {
+    let pool = TestPool::new(1);
+    {
+        let operation = || LlamaOperationLease::register(&pool.state, &pool.completion, 1, None);
+        let native = operation()
+            .try_lease_worker(|| Ok(idle_worker()))
+            .expect("worker admission")
+            .expect("worker admission");
+        let signal = CancellationToken::new();
+        let mut cancelled = PendingWorker::new(operation(), EmbeddingPurpose::Query, Some(&signal));
+        let abandoned = PendingWorker::new(operation(), EmbeddingPurpose::Query, None);
+        let mut survivor = PendingWorker::new(operation(), EmbeddingPurpose::Query, None);
+        signal.cancel();
+        drop(native);
+        assert!(
+            cancelled
+                .try_lease(|| panic!("cancelled"))
+                .expect("worker admission")
+                .is_none()
+        );
+        assert!(
+            survivor
+                .try_lease(|| panic!("earlier grant is held"))
+                .expect("worker admission")
+                .is_none()
+        );
+        drop(abandoned);
+        let lease = survivor
+            .try_lease(|| Ok(idle_worker()))
+            .expect("worker admission")
+            .expect("reassigned");
+        assert_eq!(pool.in_flight(), 1);
+        drop(lease);
+    }
+    pool.assert_released();
+}
+
+#[test]
+fn queued_operation_limits_preserve_usable_parallel_capacity() {
+    let pool = TestPool::new(2);
+    {
+        let small = LlamaOperationLease::register(&pool.state, &pool.completion, 1, None);
+        let other = LlamaOperationLease::register(&pool.state, &pool.completion, 2, None);
+        let first = small
+            .try_lease_worker(|| Ok(idle_worker()))
+            .expect("worker admission")
+            .expect("worker admission");
+        let mut blocked = PendingWorker::new(Arc::clone(&small), EmbeddingPurpose::Query, None);
+        let mut eligible = PendingWorker::new(other, EmbeddingPurpose::Document, None);
+        assert!(
+            blocked
+                .try_lease(|| panic!("operation already at limit"))
+                .expect("worker admission")
+                .is_none()
+        );
+        let second = eligible
+            .try_lease(|| Ok(idle_worker()))
+            .expect("worker admission")
+            .expect("idle capacity");
+        assert_eq!(pool.in_flight(), 2);
+        drop(first);
+        let next = blocked
+            .try_lease(|| Ok(idle_worker()))
+            .expect("worker admission")
+            .expect("own budget released");
+        assert_eq!(pool.in_flight(), 2);
+        drop((second, next));
+    }
+    pool.assert_released();
+}
+
+#[test]
+fn worker_creation_failure_returns_its_reservation_to_the_next_waiter() {
+    let pool = TestPool::new(1);
+    {
+        let operation = || LlamaOperationLease::register(&pool.state, &pool.completion, 1, None);
+        let mut failed = PendingWorker::new(operation(), EmbeddingPurpose::Query, None);
+        let mut next = PendingWorker::new(operation(), EmbeddingPurpose::Query, None);
+        assert!(
+            failed
+                .try_lease(|| Err(ModelError::internal("fixture worker failure")))
+                .is_err()
+        );
+        drop(failed);
+        let lease = next
+            .try_lease(|| Ok(idle_worker()))
+            .expect("worker admission")
+            .expect("recovery");
+        drop(lease);
+    }
+    pool.assert_released();
+}
+
+#[test]
 fn overlapping_operations_share_the_fixed_capacity_instead_of_adding_budgets() {
     let mut admission = ContextAdmission {
         capacity: 4,
@@ -103,6 +274,7 @@ fn idle_worker() -> Arc<LlamaContextWorker> {
 fn small_requests_keep_fixed_capacity_and_retire_only_failed_workers() {
     let mut state = LlamaContextPoolState {
         workers: (0..4).map(|_| idle_worker()).collect(),
+        pending: PriorityQueue::default(),
         admission: ContextAdmission {
             capacity: 4,
             ..ContextAdmission::default()
@@ -205,6 +377,7 @@ fn each_input_sizes_its_own_context_on_every_backend() {
                 context_size,
                 budget,
                 concurrency: 4,
+                purpose: EmbeddingPurpose::Document,
             };
             let profiles = [32, context_size as usize, 64, 64]
                 .into_iter()
@@ -252,6 +425,7 @@ fn invalid_input_lengths_are_rejected_before_dispatch() {
         context_size: 256,
         budget: LlamaExecutionBudget::resolve(LlamaExecutionBackend::Cpu, 4, &test_resources(4)),
         concurrency: 4,
+        purpose: EmbeddingPurpose::Document,
     };
     for length in [0, 257] {
         let error = execution
@@ -306,6 +480,26 @@ impl TestPool {
         keepalive: Option<Arc<dyn Send + Sync>>,
         create_worker: impl FnMut() -> Result<Arc<LlamaContextWorker>, ModelError> + Send,
     ) -> Result<EmbeddingResult, ModelError> {
+        self.run_as(
+            count,
+            concurrency,
+            signal,
+            keepalive,
+            EmbeddingPurpose::Document,
+            create_worker,
+        )
+        .await
+    }
+
+    async fn run_as(
+        &self,
+        count: usize,
+        concurrency: usize,
+        signal: Option<&CancellationToken>,
+        keepalive: Option<Arc<dyn Send + Sync>>,
+        purpose: EmbeddingPurpose,
+        create_worker: impl FnMut() -> Result<Arc<LlamaContextWorker>, ModelError> + Send,
+    ) -> Result<EmbeddingResult, ModelError> {
         let backend = LlamaExecutionBackend::Cpu;
         let budget = LlamaExecutionBudget::resolve(backend, concurrency, &self.resources);
         let operation =
@@ -316,6 +510,7 @@ impl TestPool {
             context_size: 256,
             budget,
             concurrency,
+            purpose,
         };
         run_prepared(
             PreparedLlamaBatch {
@@ -378,6 +573,40 @@ fn finish(job: LlamaWorkerJob) {
     job.response.send(Ok((index, vec![1.0])));
 }
 
+#[tokio::test]
+async fn query_is_dispatched_before_the_next_document_input() {
+    let pool = TestPool::new(1);
+    let (worker, jobs) = worker_channel();
+    let mut documents = Box::pin(pool.run(3, 1, None, None, || Ok(Arc::clone(&worker))));
+    assert!(futures_util::poll!(documents.as_mut()).is_pending());
+    let first_document = received_job(&jobs);
+    let mut query = Box::pin(pool.run_as(1, 1, None, None, EmbeddingPurpose::Query, || {
+        Ok(Arc::clone(&worker))
+    }));
+    assert!(futures_util::poll!(query.as_mut()).is_pending());
+    finish(first_document);
+    // The document's continuation is polled first, exactly the previous unfair
+    // reacquisition case. The query already owns the next context reservation.
+    assert!(futures_util::poll!(documents.as_mut()).is_pending());
+    assert!(matches!(jobs.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    assert!(futures_util::poll!(query.as_mut()).is_pending());
+    finish(received_job(&jobs));
+    let std::task::Poll::Ready(result) = futures_util::poll!(query.as_mut()) else {
+        panic!("query completes before remaining documents");
+    };
+    assert_eq!(result.expect("query").vectors.len(), 1);
+    for _ in 0..2 {
+        assert!(futures_util::poll!(documents.as_mut()).is_pending());
+        finish(received_job(&jobs));
+    }
+    let std::task::Poll::Ready(result) = futures_util::poll!(documents.as_mut()) else {
+        panic!("documents complete after the query");
+    };
+    assert_eq!(result.expect("documents").vectors.len(), 3);
+    drop((documents, query));
+    pool.assert_released();
+}
+
 fn execution_fixture(pool: &TestPool) -> LlamaBatchExecution {
     LlamaBatchExecution {
         backend: LlamaExecutionBackend::Cpu,
@@ -385,6 +614,7 @@ fn execution_fixture(pool: &TestPool) -> LlamaBatchExecution {
         context_size: 256,
         budget: LlamaExecutionBudget::resolve(LlamaExecutionBackend::Cpu, 1, &pool.resources),
         concurrency: 1,
+        purpose: EmbeddingPurpose::Document,
     }
 }
 

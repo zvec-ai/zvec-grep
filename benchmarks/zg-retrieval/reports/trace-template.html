@@ -1183,6 +1183,7 @@
           `${m.note ? `<p>${esc(m.note)}</p>` : ""}<p>${url ? `<a href="${esc(url)}" target="_blank" rel="noreferrer">Open source evaluation</a> · ` : ""}Baseline <code>${esc(m.baseline?.repository)}@${esc(m.baseline?.commit ?? "N/A")}</code> · Candidate <code>${esc(m.candidate?.repository)}@${esc(m.candidate?.commit ?? "N/A")}</code></p><p>Average each question's repeated observations before summing coverage. Each question's Gold is counted once in the denominator. Per-call ranks retain the selected observation's original positions. N/A means missing or unknown; — means the route did not run. Questions without Gold annotations are not counted as zero recall.</p><p>One returned Entity may cover several Gold targets. This report traces annotated Gold, not every non-Gold candidate. Stage capture can add latency; compare normal search latency with capture disabled on both versions.</p>`;
       }
       function renderTabs() {
+        $("level-tabs").hidden = suite()?.kind === "pdf";
         $("suite-tabs").innerHTML = DATA.suites
           .map(
             (s) =>
@@ -1228,6 +1229,29 @@
       }
       function renderOverview() {
         const s = suite();
+        $("aggregate-more").closest("details").hidden = s?.kind === "pdf";
+        $("ranking-note").hidden = s?.kind === "pdf";
+        if (s?.kind === "pdf") {
+          $("overview-title").textContent = `${s.label} · Page retrieval`;
+          $("overview-note").textContent =
+            "Public CLI detail · one call per question/mode · 1,000 native entities → at most 100 distinct pages";
+          $("aggregate-table").innerHTML =
+            pdfMetricTable(
+              (mode, side) =>
+                s[side]?.summary?.find((row) => row.mode === mode)?.metrics,
+            ) +
+            SIDES.map((side) =>
+              s[side]?.error
+                ? `<p class="capture-note">${esc(SIDE_LABEL[side])}: ${esc(s[side].error)}</p>`
+                : "",
+            ).join("");
+          const population = s.baseline?.corpus ?? s.candidate?.corpus;
+          const profile = s.baseline?.profile ?? s.candidate?.profile;
+          $("count-note").textContent = population
+            ? `${profile} profile · ${population.queries} queries · ${population.positive_qrels.toLocaleString("en-US")} graded page judgments · ${population.documents} complete PDFs · ${population.pages.toLocaleString("en-US")} pages`
+            : "PDF profile unavailable";
+          return;
+        }
         $("overview-title").textContent =
           `${s?.label ?? "No suites"} · Stage overview`;
         $("overview-note").textContent =
@@ -1286,6 +1310,10 @@
         if (!t) {
           $("question").innerHTML =
             '<div class="empty">No per-question trace is available.</div>';
+          return;
+        }
+        if (suite()?.kind === "pdf") {
+          renderPdfQuestion(t, selected);
           return;
         }
         const modeReps = repetitions(selected);
@@ -1362,6 +1390,10 @@
         return "";
       }
       function renderCall(t) {
+        if (suite()?.kind === "pdf") {
+          renderPdfCall(t);
+          return;
+        }
         const v = getVariant(t);
         if (!v) {
           $("call-detail").innerHTML =
@@ -1376,6 +1408,62 @@
           : `<div class="empty">No ${state.level === "entity" ? "Entity" : "File"} Gold annotations are available for this question. This is not zero recall.</div>`;
         $("call-detail").innerHTML =
           `${v.state !== "observed" ? `<p class="capture-note">Capture ${esc(v.state ?? "unavailable")}. Unknown observations are not misses.</p>` : ""}${renderFlow(v)}<div class="target-toolbar"><h3>Gold target details <small>· ${targets.length} targets</small></h3></div>${table}<details class="rank-info"><summary>Rank interpretation</summary><p>${SIDE_LABEL[state.side]}, repetition ${state.repetition}. FTS and Vector show recall fragment ranks. RRF shows the loaded Entity candidate pool before rules. Static rules shows ranking before same-file decay. Final rank is the actual returned position.</p><p>Entered / Exited compares the RRF Top K with the actual Top K after rules (K = ${esc(DATA.meta.limit ?? "N/A")}). Miss means no target matched at that stage; Unknown means no reliable observation. Ranks retain their original positions.</p></details>`;
+      }
+      const PDF_METRICS = [
+        ["File MRR@10", "file_mrr_at_10"],
+        ["Page Recall@10", "page_recall_at_10"],
+        ["Page MRR@10", "page_mrr_at_10"],
+        ["Page nDCG@10", "page_ndcg_at_10"],
+        ["Page Recall@100", "page_recall_at_100"],
+        ["Page MRR@100", "page_recip_rank"],
+      ];
+      const pdfPercent = (value) =>
+        Number.isFinite(value) ? `${(value * 100).toFixed(2)}%` : "N/A";
+      function pdfMetricTable(getMetrics, perQuery = false) {
+        return `<table class="stage-table"><thead><tr><th>Mode</th>${PDF_METRICS.map(([label]) => `<th>${perQuery ? label.replace("MRR@", "RR@") : label}</th>`).join("")}</tr></thead><tbody>${MODES.map(
+          (mode) =>
+            `<tr><td>${MODE_LABEL[mode]}</td>${PDF_METRICS.map(([, key]) => {
+              const a = getMetrics(mode, "baseline")?.[key],
+                b = getMetrics(mode, "candidate")?.[key];
+              return `<td>${a === b ? pdfPercent(a) : `${pdfPercent(a)} → ${pdfPercent(b)}`}</td>`;
+            }).join("")}</tr>`,
+        ).join("")}</tbody></table>`;
+      }
+      function renderPdfQuestion(t, selected) {
+        const reps = repetitions(selected);
+        if (!reps.includes(state.repetition)) state.repetition = reps[0] ?? 1;
+        const metrics = (mode, side) => {
+          const calls = task(side)?.variants?.[mode];
+          const expected = suite()?.[side]?.repetitions;
+          if (
+            !Number.isSafeInteger(expected) ||
+            expected < 1 ||
+            calls?.length !== expected ||
+            calls.some((call) => !call.metrics)
+          )
+            return null;
+          return Object.fromEntries(
+            PDF_METRICS.map(([, key]) => [
+              key,
+              calls.reduce((sum, call) => sum + call.metrics[key], 0) /
+                expected,
+            ]),
+          );
+        };
+        $("question").innerHTML =
+          `<div class="question-head"><code>${esc(t.id)}</code><span class="badge neutral">graded page Gold</span></div><div class="segment version-control">${SIDES.map((side) => `<button type="button" data-side="${side}" aria-pressed="${side === state.side}">${SIDE_LABEL[side]}</button>`).join("")}</div><h3 class="query">${esc(t.query)}</h3><p class="heading-note">Original query · Native entity ranks → Matched pages, or whole-entity fallback → distinct page ranks. Internal FTS/Vector/RRF stages were not captured and are N/A.</p><div class="table-wrap">${pdfMetricTable(metrics, true)}</div><section class="trace-detail"><div class="detail-controls"><div class="segment">${MODES.map((mode) => `<button type="button" data-mode="${mode}" aria-pressed="${mode === state.mode}">${MODE_LABEL[mode]}</button>`).join("")}</div><label class="rep-control">${SIDE_LABEL[state.side]} call <select id="repetition"${reps.length ? "" : " disabled"}>${reps.length ? reps.map((n) => `<option value="${n}"${n === state.repetition ? " selected" : ""}>Repetition ${n}</option>`).join("") : "<option>No evidence</option>"}</select></label></div><div id="call-detail"></div></section>`;
+        renderPdfCall(selected);
+      }
+      function renderPdfCall(t) {
+        const v = getVariant(t);
+        if (!v) {
+          $("call-detail").innerHTML =
+            '<div class="empty">No PDF call evidence is available. Scores are N/A.</div>';
+          return;
+        }
+        const rank = (value) => (value === null ? "Miss" : number(value));
+        $("call-detail").innerHTML =
+          `<p class="capture-note">${esc(v.state)}${v.error ? ` · ${esc(v.error)}` : ""}</p><div class="table-wrap"><table class="target-table"><thead><tr><th>Gold page</th><th>Grade</th><th>Full entity pool<br>First native rank</th><th>Selected pages<br>First native rank</th><th>Page rank</th><th>Selection source</th></tr></thead><tbody>${(v.gold ?? []).map((g) => `<tr><td>${esc(g.path)} · p${esc(g.page)}<div class="target-path">ID ${esc(g.id)}</div></td><td>${esc(g.grade)}</td><td>${rank(g.native_entity_rank)}</td><td>${rank(g.selected_entity_rank)}</td><td>${rank(g.page_rank)}</td><td>${esc(g.source ?? "N/A")}</td></tr>`).join("")}</tbody></table></div><p class="heading-note">Miss means absent from this observed candidate/page run, not proof that the PDF text is absent from the index. Page order retains native order; supporting entities do not vote. Matched describes the displayed fragment, not all relevant pages. RR@100 and RR@10 use different cutoffs. The overview averages per-query RR values to report MRR.</p>${v.evidence ? `<details><summary>Raw evidence identity</summary><p><code>${esc(v.evidence.path)}</code></p><p>SHA-256 <code>${esc(v.evidence.sha256)}</code></p></details>` : ""}`;
       }
       function renderAll() {
         renderTabs();
