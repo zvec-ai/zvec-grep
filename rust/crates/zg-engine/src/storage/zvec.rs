@@ -57,7 +57,7 @@ pub(crate) fn validate_fts(fts: &crate::domain::FtsConfig) -> EngineResult<()> {
         }
     }
     initialize()?;
-    zg_zvec_fp16::validate_text_index(&fts_params(fts)?).map_err(|error| {
+    super::schema_validation::validate_text_index(&fts_params(fts)?).map_err(|error| {
         EngineError::invalid_argument(format!("invalid FTS configuration: {error}"))
     })
 }

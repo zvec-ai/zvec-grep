@@ -93,6 +93,73 @@ fn table_preserves_entities_metadata_and_ownership_across_reopen() {
 }
 
 #[test]
+fn small_writes_reuse_the_entity_tail_across_reopen_until_it_fills()
+-> Result<(), Box<dyn std::error::Error>> {
+    super::super::zvec::initialize().expect("native runtime");
+    let root = tempfile::tempdir().expect("temporary workspace");
+    // Native segment 0 is the initial writing segment. Sealing it opens segment 1.
+    let next_segment = root.path().join("entities").join("1");
+    let table = Entities::open(root.path(), false).expect("entities");
+    let last_before = entity(9_999, false);
+    for start in (1..10_000).step_by(256) {
+        let rows = (start..(start + 256).min(10_000))
+            .map(|id| entity(id, false))
+            .collect::<Vec<_>>();
+        table.write(&Entities::prepare(&rows)?)?;
+    }
+    table.optimize()?;
+    assert!(!next_segment.exists());
+    drop(table);
+
+    let reader = Entities::open(root.path(), true)?;
+    assert_eq!(
+        reader.fetch(std::slice::from_ref(last_before.id()))?.len(),
+        1
+    );
+    drop(reader);
+    let table = Entities::open(root.path(), false)?;
+    let boundary = entity(10_000, false);
+    table.write(&Entities::prepare(std::slice::from_ref(&boundary))?)?;
+    table.optimize()?;
+    assert!(next_segment.is_dir());
+    drop(table);
+    let reader = Entities::open(root.path(), true)?;
+    assert_eq!(
+        reader
+            .fetch(&[last_before.id().clone(), boundary.id().clone()])?
+            .len(),
+        2
+    );
+    Ok(())
+}
+
+#[test]
+fn a_small_entity_tail_can_still_compact_heavy_deletions() -> Result<(), Box<dyn std::error::Error>>
+{
+    super::super::zvec::initialize().expect("native runtime");
+    let root = tempfile::tempdir()?;
+    let table = Entities::open(root.path(), false)?;
+    let rows = (1..=10).map(|id| entity(id, false)).collect::<Vec<_>>();
+    table.write(&Entities::prepare(&rows)?)?;
+    table.optimize()?;
+    assert!(!root.path().join("entities/1").exists());
+    for row in &rows[..4] {
+        table.delete_file(row.file_id())?;
+    }
+    table.optimize()?;
+    assert!(root.path().join("entities/1").is_dir());
+    drop(table);
+    let reader = Entities::open(root.path(), true)?;
+    let ids = rows.iter().map(|row| row.id().clone()).collect::<Vec<_>>();
+    let retained = reader.fetch(&ids)?;
+    assert_eq!(retained.len(), 6);
+    for id in &ids[4..] {
+        assert!(retained.contains_key(id));
+    }
+    Ok(())
+}
+
+#[test]
 fn canonical_columns_reject_mismatched_identity_and_corrupt_metadata() {
     super::super::zvec::initialize().expect("native runtime");
     let entity = entity(1, true);

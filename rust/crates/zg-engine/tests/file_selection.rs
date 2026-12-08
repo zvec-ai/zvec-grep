@@ -804,6 +804,7 @@ async fn catalog_name_predicates_filter_both_native_search_routes() -> TestResul
         .map(|entry| entry.map(|entry| entry.path()))
         .collect::<Result<Vec<_>, _>>()?
         .into_iter()
+        .filter(|path| path.is_dir())
         .filter(|path| {
             path.file_name()
                 .expect("collection name")
@@ -832,7 +833,11 @@ async fn catalog_name_predicates_filter_both_native_search_routes() -> TestResul
         (
             ContextRouteMode::Vector,
             "search vector index",
-            zg_zvec_fp16::embedding_query("embedding", &vec![1.0; dimension], 64)?,
+            zvec_rust::SearchQuery::new_f16(
+                "embedding",
+                &vec![zvec_rust::f16::ONE; dimension],
+                64,
+            )?,
         ),
     ] {
         // Excluding Rust negates both its suffix and the dot-only filename exception.

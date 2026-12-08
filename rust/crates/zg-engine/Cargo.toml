@@ -73,7 +73,6 @@ zg-host-native = { path = "../zg-host-native" }
 zg-pdfium = { path = "../zg-pdfium" }
 zg-llama-native = { path = "../zg-llama-native", optional = true }
 zg-ort-native = { path = "../zg-ort-native", optional = true }
-zg-zvec-fp16 = { path = "../zg-zvec-fp16" }
 zvec-rust.workspace = true
 
 [target.'cfg(unix)'.dependencies]
@@ -85,6 +84,9 @@ ort = { workspace = true, features = ["coreml"] }
 [target.'cfg(target_os = "windows")'.dependencies]
 dunce = "1.0.5"
 ort = { workspace = true, features = ["directml"] }
+
+[build-dependencies]
+zvec-rust-build.workspace = true
 
 [dev-dependencies]
 # Count SQLite VM instructions in graph query performance regression tests.
