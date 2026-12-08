@@ -1,6 +1,5 @@
 //! Bounded input storage, parallel CPU preparation, and prioritized native work.
 use std::{
-    collections::VecDeque,
     panic::{AssertUnwindSafe, catch_unwind},
     time::Instant,
 };
@@ -8,6 +7,8 @@ use tokio::{
     sync::{Notify, OwnedSemaphorePermit, Semaphore, oneshot},
     task::JoinSet,
 };
+
+use crate::models::runtime::priority::PriorityQueue;
 
 use super::{
     Arc, CancellationToken, Content, EmbeddingOptions, EmbeddingPurpose, EmbeddingResult,
@@ -32,8 +33,9 @@ pub(super) struct InferenceQueue {
 struct QueueState {
     running: bool,
     generation: u64,
-    queries: VecDeque<Request>,
-    documents: VecDeque<Request>,
+    // Preserve ORT's strict query priority: a document request is a whole batch,
+    // so forcing periodic turns can add seconds to an already queued query.
+    pending: PriorityQueue<Request>,
 }
 
 pub(super) struct Admission {
@@ -73,10 +75,7 @@ impl Drop for DriverGuard {
         let mut state = lock_std_mutex(&self.queue.state);
         if state.generation == self.generation {
             let error = ModelError::internal("ONNX inference worker stopped").shared();
-            for request in state.queries.drain(..) {
-                request.complete(Err(error.clone()));
-            }
-            for request in state.documents.drain(..) {
+            for request in state.pending.remove_if(|_| true) {
                 request.complete(Err(error.clone()));
             }
             state.running = false;
@@ -274,38 +273,23 @@ impl Request {
 
 impl QueueState {
     fn push_back(&mut self, request: Request) {
-        if request.options.purpose == EmbeddingPurpose::Query {
-            self.queries.push_back(request);
-        } else {
-            self.documents.push_back(request);
-        }
+        self.pending.push(request.options.purpose, request);
     }
 
     fn next_eligible(&mut self, mut reserve: impl FnMut(&EmbeddingOptions) -> bool) -> Work {
-        discard_cancelled(&mut self.queries);
-        discard_cancelled(&mut self.documents);
-        // Queries take priority. Skip operations at their execution limit so
-        // other clients can use idle sessions within the shared pool capacity.
-        for queue in [&mut self.queries, &mut self.documents] {
-            if let Some(index) = queue.iter().position(|request| reserve(&request.options)) {
-                return Work::Infer(Box::new(queue.remove(index).expect("selected request")));
-            }
+        for request in self.pending.remove_if(Request::cancelled) {
+            request.complete(Err(cancelled()));
         }
-        if self.queries.is_empty() && self.documents.is_empty() {
+        if let Some(request) = self
+            .pending
+            .pop_eligible(|request| reserve(&request.options))
+        {
+            return Work::Infer(Box::new(request));
+        }
+        if self.pending.is_empty() {
             Work::Empty
         } else {
             Work::Blocked
-        }
-    }
-}
-
-fn discard_cancelled(queue: &mut VecDeque<Request>) {
-    let pending = std::mem::take(queue);
-    for request in pending {
-        if request.cancelled() {
-            request.complete(Err(cancelled()));
-        } else {
-            queue.push_back(request);
         }
     }
 }
