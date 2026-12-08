@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, fmt, marker::PhantomData};
+use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
@@ -56,9 +56,12 @@ impl<'de> Deserialize<'de> for IndexDescriptor {
         #[serde(rename_all = "camelCase", deny_unknown_fields)]
         struct Fields {
             default_embedding_model: EmbeddingModelInfo,
-            #[serde(default, deserialize_with = "deserialize_unique_map")]
+            #[serde(
+                default,
+                deserialize_with = "serde_with::rust::maps_duplicate_key_is_error::deserialize"
+            )]
             embedding_routes: BTreeMap<ContentKind, EmbeddingModelInfo>,
-            #[serde(default, deserialize_with = "deserialize_unique_map")]
+            #[serde(default, deserialize_with = "deserialize_embedding_configs")]
             embedding_configs: BTreeMap<String, ModelConfig<EncryptedApiKey>>,
             // Released v2 indexes predate the optional code graph.
             #[serde(default)]
@@ -80,54 +83,11 @@ impl<'de> Deserialize<'de> for IndexDescriptor {
     }
 }
 
-fn deserialize_unique_map<'de, D, K, V>(deserializer: D) -> Result<BTreeMap<K, V>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    K: Deserialize<'de> + Ord + fmt::Debug,
-    V: Deserialize<'de>,
-{
-    struct MapVisitor<K, V>(PhantomData<(K, V)>);
-
-    impl<'de, K, V> serde::de::Visitor<'de> for MapVisitor<K, V>
-    where
-        K: Deserialize<'de> + Ord + fmt::Debug,
-        V: Deserialize<'de>,
-    {
-        type Value = BTreeMap<K, V>;
-
-        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-            formatter.write_str("an index metadata map with unique keys")
-        }
-
-        fn visit_map<A: serde::de::MapAccess<'de>>(
-            self,
-            mut map: A,
-        ) -> Result<Self::Value, A::Error> {
-            let mut values = BTreeMap::new();
-            while let Some(key) = map.next_key::<K>()? {
-                let entry = match values.entry(key) {
-                    std::collections::btree_map::Entry::Occupied(entry) => {
-                        return Err(serde::de::Error::custom(format!(
-                            "duplicate index metadata key {:?}",
-                            entry.key(),
-                        )));
-                    }
-                    std::collections::btree_map::Entry::Vacant(entry) => entry,
-                };
-                // Serde errors can include the input value, including plaintext credentials.
-                let value = map.next_value::<V>().map_err(|_| {
-                    <A::Error as serde::de::Error>::custom(format!(
-                        "invalid index metadata for {:?}",
-                        entry.key(),
-                    ))
-                })?;
-                entry.insert(value);
-            }
-            Ok(values)
-        }
-    }
-
-    deserializer.deserialize_map(MapVisitor(PhantomData))
+fn deserialize_embedding_configs<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<String, ModelConfig<EncryptedApiKey>>, D::Error> {
+    serde_with::rust::maps_duplicate_key_is_error::deserialize(deserializer)
+        .map_err(|_| serde::de::Error::custom("invalid or duplicate embedding configuration"))
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -193,8 +153,13 @@ impl IndexDescriptor {
                         "HTTP model with auth none cannot store an API key",
                     ));
                 }
-                http.model_info(&reference)?
-                    .ensure_index_compatible(model)?;
+                let configured = http.model_info(&reference)?;
+                configured.ensure_index_compatible(model)?;
+                if configured.model().content_kinds() != model.model().content_kinds() {
+                    return Err(EngineError::invalid_argument(
+                        "HTTP model content kinds differ from the saved descriptor",
+                    ));
+                }
                 let endpoint = config.endpoint.as_deref().ok_or_else(|| {
                     EngineError::invalid_argument(
                         "HTTP model endpoint is missing from index metadata",
