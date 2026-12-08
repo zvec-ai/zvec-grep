@@ -1054,6 +1054,7 @@ mod tests {
                 Some(generation.clone()),
                 0,
                 0,
+                None,
                 index.clone(),
             )
             .expect("workspace");

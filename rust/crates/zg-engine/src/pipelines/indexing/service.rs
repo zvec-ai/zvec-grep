@@ -685,7 +685,7 @@ fn index_workspace_state(
         descriptor.default_embedding_model().clone(),
         descriptor.graph(),
     )?;
-    let workspace = Workspace::new(
+    Workspace::new(
         source_root,
         layout.clone(),
         scan,
@@ -693,9 +693,9 @@ fn index_workspace_state(
         Some(generation),
         active.map_or(now, Workspace::created_epoch_ms),
         now,
+        saved_model_cache(active, options),
         IndexState::Enabled(Box::new(descriptor)),
-    )?;
-    Ok(workspace.with_model_cache_dir(saved_model_cache(active, options)))
+    )
 }
 
 impl Default for WorkspaceIndexService {
@@ -1330,6 +1330,7 @@ mod tests {
             Some(uuid::Uuid::new_v4().to_string()),
             active.created_epoch_ms(),
             active.updated_epoch_ms(),
+            active.model_cache_dir().map(ToOwned::to_owned),
             active.index().clone(),
         )
         .expect("build target")
@@ -1583,6 +1584,7 @@ mod tests {
             Some(uuid::Uuid::new_v4().to_string()),
             1,
             1,
+            None,
             IndexState::Enabled(Box::new(descriptor)),
         )
         .expect("workspace");
@@ -1696,6 +1698,7 @@ mod tests {
             None,
             0,
             0,
+            None,
             IndexState::Uninitialized,
         )
         .expect("manifest");
@@ -2233,6 +2236,7 @@ mod tests {
             target.storage_generation().map(str::to_owned),
             target.created_epoch_ms(),
             target.updated_epoch_ms(),
+            target.model_cache_dir().map(ToOwned::to_owned),
             target.index().clone(),
         )
         .expect("workspace");
@@ -2257,6 +2261,7 @@ mod tests {
                 target.storage_generation().map(str::to_owned),
                 target.created_epoch_ms(),
                 target.updated_epoch_ms(),
+                target.model_cache_dir().map(ToOwned::to_owned),
                 crate::domain::IndexState::Enabled(Box::new(index)),
             )
             .expect("workspace")

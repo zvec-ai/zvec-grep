@@ -15,11 +15,11 @@ use crate::{
 struct ManifestFields {
     source_root: SourceRoot,
     scan: ScanRules,
-    model_cache_dir: Option<PathBuf>,
     index_version: u32,
     storage_generation: Option<String>,
     created_time: u64,
     updated_time: u64,
+    model_cache_dir: Option<PathBuf>,
     index: IndexState,
 }
 
@@ -38,8 +38,8 @@ impl ManifestFields {
             self.storage_generation,
             self.created_time,
             self.updated_time,
-            self.index,
             self.model_cache_dir,
+            self.index,
         )
     }
 }
@@ -331,6 +331,7 @@ mod tests {
             Some(uuid::Uuid::new_v4().to_string()),
             10,
             20,
+            None,
             IndexState::Enabled(Box::new(
                 IndexDescriptor::new(
                     crate::domain::FtsConfig::default(),
@@ -378,6 +379,7 @@ mod tests {
             manifest.storage_generation().map(str::to_owned),
             manifest.created_epoch_ms(),
             manifest.updated_epoch_ms(),
+            manifest.model_cache_dir().map(ToOwned::to_owned),
             IndexState::Enabled(Box::new(descriptor)),
         )
         .expect("manifest")
@@ -539,6 +541,7 @@ mod tests {
                 generation,
                 manifest.created_epoch_ms(),
                 manifest.updated_epoch_ms(),
+                manifest.model_cache_dir().map(ToOwned::to_owned),
                 manifest.index().clone(),
             )
             .expect_err("enabled workspace requires a valid generation");
@@ -753,6 +756,7 @@ mod tests {
                     },
                     manifest.created_epoch_ms(),
                     manifest.updated_epoch_ms(),
+                    manifest.model_cache_dir().map(ToOwned::to_owned),
                     index,
                 )
                 .expect("workspace")
@@ -766,6 +770,7 @@ mod tests {
                     None,
                     manifest.created_epoch_ms(),
                     manifest.updated_epoch_ms(),
+                    manifest.model_cache_dir().map(ToOwned::to_owned),
                     manifest.index().clone(),
                 )
                 .expect("workspace");
@@ -812,6 +817,7 @@ mod tests {
                 generation,
                 current.created_epoch_ms(),
                 current.updated_epoch_ms(),
+                current.model_cache_dir().map(ToOwned::to_owned),
                 index,
             )
             .expect("version validation belongs to the persistence boundary");
@@ -1078,6 +1084,7 @@ mod tests {
             manifest.storage_generation().map(str::to_owned),
             manifest.created_epoch_ms(),
             manifest.updated_epoch_ms(),
+            manifest.model_cache_dir().map(ToOwned::to_owned),
             manifest.index().clone(),
         )
         .expect("workspace");
@@ -1137,6 +1144,7 @@ mod tests {
             manifest.storage_generation().map(str::to_owned),
             manifest.created_epoch_ms(),
             manifest.updated_epoch_ms(),
+            manifest.model_cache_dir().map(ToOwned::to_owned),
             manifest.index().clone(),
         )
         .expect("workspace");
@@ -1189,12 +1197,12 @@ mod tests {
             manifest.storage_generation().map(str::to_owned),
             manifest.created_epoch_ms(),
             manifest.updated_epoch_ms(),
+            Some(directory.path().join("shared-models")),
             manifest.index().clone(),
         )
         .expect("workspace");
         write_workspace_manifest(layout.manifest_path(), &manifest).expect("write manifest");
         let mut original = serde_json::to_value(&manifest).expect("JSON");
-        original["modelCacheDir"] = serde_json::json!(directory.path().join("shared-models"));
         let key = crate::domain::model::EncryptedApiKey {
             nonce: vec![1; 24],
             ciphertext: vec![2; 32],
@@ -1378,6 +1386,7 @@ mod tests {
                 unsupported.storage_generation().map(str::to_owned),
                 unsupported.created_epoch_ms(),
                 unsupported.updated_epoch_ms(),
+                unsupported.model_cache_dir().map(ToOwned::to_owned),
                 unsupported.index().clone(),
             )
             .expect("workspace");

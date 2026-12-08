@@ -24,6 +24,7 @@ impl Fixture {
             Some(uuid::Uuid::new_v4().to_string()),
             1,
             1,
+            None,
             IndexState::Enabled(Box::new(
                 IndexDescriptor::new(
                     FtsConfig::default(),

@@ -2204,7 +2204,7 @@ fn scanned_files(
         }
         let relative_path = SourcePath::new(discovered.relative_path.clone())?;
         let id = existing.get(&relative_path).map(|file| file.id());
-        let absolute_path = workspace.source_path(&relative_path);
+        let absolute_path = workspace.source_root().join(&relative_path);
         // A saved successful index proves support, but larger files still need
         // classification when their limit depends on the format. This also
         // handles returning from an explicit size limit to the default limits.
@@ -4011,6 +4011,7 @@ mod tests {
             Some(uuid::Uuid::new_v4().to_string()),
             1,
             1,
+            None,
             crate::domain::IndexState::Enabled(Box::new(
                 IndexDescriptor::new(
                     crate::domain::FtsConfig::default(),
@@ -4058,6 +4059,7 @@ mod tests {
             workspace.storage_generation().map(str::to_owned),
             workspace.created_epoch_ms(),
             workspace.updated_epoch_ms(),
+            workspace.model_cache_dir().map(ToOwned::to_owned),
             crate::domain::IndexState::Enabled(Box::new(descriptor)),
         )
         .expect("workspace")
@@ -4075,6 +4077,7 @@ mod tests {
             workspace.storage_generation().map(str::to_owned),
             workspace.created_epoch_ms(),
             workspace.updated_epoch_ms(),
+            workspace.model_cache_dir().map(ToOwned::to_owned),
             workspace.index().clone(),
         )
         .expect("workspace")
@@ -4762,6 +4765,7 @@ mod tests {
                     },
                     workspace.created_epoch_ms(),
                     workspace.updated_epoch_ms(),
+                    workspace.model_cache_dir().map(ToOwned::to_owned),
                     index,
                 )
                 .expect("workspace")

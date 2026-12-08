@@ -63,6 +63,7 @@ impl Fixture {
             Some(uuid::Uuid::new_v4().to_string()),
             1,
             1,
+            None,
             IndexState::Enabled(Box::new(
                 IndexDescriptor::new(
                     crate::domain::FtsConfig::default(),
@@ -584,6 +585,7 @@ async fn indexed_queries_reuse_storage_but_resolve_the_current_manifest() {
             },
             manifest.created_epoch_ms(),
             manifest.updated_epoch_ms(),
+            manifest.model_cache_dir().map(ToOwned::to_owned),
             index,
         )
         .expect("workspace")
@@ -597,6 +599,7 @@ async fn indexed_queries_reuse_storage_but_resolve_the_current_manifest() {
         None,
         manifest.created_epoch_ms(),
         manifest.updated_epoch_ms(),
+        manifest.model_cache_dir().map(ToOwned::to_owned),
         manifest.index().clone(),
     )
     .expect("workspace");

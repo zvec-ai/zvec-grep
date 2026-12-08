@@ -360,6 +360,7 @@ mod tests {
             Some(Uuid::new_v4().to_string()),
             1,
             2,
+            None,
             IndexState::Enabled(Box::new(
                 IndexDescriptor::new(
                     crate::domain::FtsConfig::default(),
@@ -409,6 +410,7 @@ mod tests {
             Some(Uuid::new_v4().to_string()),
             active.created_epoch_ms(),
             active.updated_epoch_ms(),
+            active.model_cache_dir().map(ToOwned::to_owned),
             active.index().clone(),
         )
         .expect("build target")
@@ -854,6 +856,7 @@ mod tests {
             workspace.storage_generation().map(str::to_owned),
             workspace.created_epoch_ms(),
             workspace.updated_epoch_ms(),
+            workspace.model_cache_dir().map(ToOwned::to_owned),
             crate::domain::IndexState::Enabled(Box::new(index)),
         )
         .expect("workspace")

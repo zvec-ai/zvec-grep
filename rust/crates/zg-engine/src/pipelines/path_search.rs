@@ -310,6 +310,7 @@ mod tests {
             None,
             0,
             0,
+            None,
             IndexState::Uninitialized,
         )
         .expect("manifest");

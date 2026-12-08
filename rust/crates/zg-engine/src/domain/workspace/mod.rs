@@ -18,21 +18,27 @@ pub(crate) use layout::WorkspaceLayout;
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Workspace {
+    /// Directory this workspace scans for files to index.
     source_root: SourceRoot,
+    /// Where the workspace stores its index and supporting files.
     #[serde(skip)]
     layout: WorkspaceLayout,
+    /// Rules for selecting which files to index.
     scan: Arc<ScanRules>,
-    /// Shared artifact cache preference, independent of embedding selection.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    model_cache_dir: Option<PathBuf>,
     /// Compatibility version of the persisted index metadata and storage.
     index_version: u32,
     /// Identifies an index build for publication, recovery, and caching.
     storage_generation: Option<String>,
+    /// Workspace creation time in milliseconds since the Unix epoch.
     #[serde(rename = "createdTime")]
     created_epoch_ms: u64,
+    /// Last workspace update time in milliseconds since the Unix epoch.
     #[serde(rename = "updatedTime")]
     updated_epoch_ms: u64,
+    /// Preferred directory for caching model files.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model_cache_dir: Option<PathBuf>,
+    /// Index state and, when enabled, the descriptor used to build it.
     index: IndexState,
 }
 
@@ -46,6 +52,7 @@ impl Workspace {
         storage_generation: Option<String>,
         created_epoch_ms: u64,
         updated_epoch_ms: u64,
+        model_cache_dir: Option<PathBuf>,
         index: IndexState,
     ) -> EngineResult<Self> {
         let source_root = SourceRoot::new(source_root)?;
@@ -53,11 +60,11 @@ impl Workspace {
             source_root,
             layout,
             scan: Arc::new(scan),
-            model_cache_dir: None,
             index_version,
             storage_generation,
             created_epoch_ms,
             updated_epoch_ms,
+            model_cache_dir,
             index,
         };
         workspace.validate()?;
@@ -73,19 +80,19 @@ impl Workspace {
         storage_generation: Option<String>,
         created_epoch_ms: u64,
         updated_epoch_ms: u64,
-        index: IndexState,
         model_cache_dir: Option<PathBuf>,
+        index: IndexState,
     ) -> EngineResult<Self> {
         let changed = source_root.environment_changed();
         let mut workspace = Self {
             source_root,
             layout,
             scan: Arc::new(scan),
-            model_cache_dir,
             index_version,
             storage_generation,
             created_epoch_ms,
             updated_epoch_ms,
+            model_cache_dir,
             index,
         };
         workspace.validate()?;
@@ -118,7 +125,7 @@ impl Workspace {
             })?;
         } else if self.storage_generation.is_some() {
             return Err(EngineError::invalid_argument(format!(
-                "workspace {}: an unbuilt index cannot have storageGeneration",
+                "workspace {}: storageGeneration requires an enabled index",
                 self.source_root().display(),
             )));
         }
@@ -141,15 +148,6 @@ impl Workspace {
         Arc::clone(&self.scan)
     }
 
-    pub(crate) fn model_cache_dir(&self) -> Option<&Path> {
-        self.model_cache_dir.as_deref()
-    }
-
-    pub(crate) fn with_model_cache_dir(mut self, cache_dir: Option<PathBuf>) -> Self {
-        self.model_cache_dir = cache_dir;
-        self
-    }
-
     pub(crate) fn index_version(&self) -> u32 {
         self.index_version
     }
@@ -166,12 +164,12 @@ impl Workspace {
         self.updated_epoch_ms
     }
 
-    pub(crate) fn index(&self) -> &IndexState {
-        &self.index
+    pub(crate) fn model_cache_dir(&self) -> Option<&Path> {
+        self.model_cache_dir.as_deref()
     }
 
-    pub(crate) fn source_path(&self, relative: &SourcePath) -> PathBuf {
-        self.source_root().join(relative)
+    pub(crate) fn index(&self) -> &IndexState {
+        &self.index
     }
 
     pub(crate) fn index_enabled(&self) -> bool {
@@ -398,7 +396,7 @@ mod tests {
 
     use super::{ScanRules, SourceRoot, Workspace, WorkspaceLayout};
     use crate::domain::{
-        ContentKind, FileFormat, FtsConfig, IndexDescriptor, IndexState, SourcePath,
+        ContentKind, FileFormat, FtsConfig, IndexDescriptor, IndexState,
         model::{EmbeddingMetric, EmbeddingModelInfo, ModelInfo},
     };
 
@@ -436,6 +434,7 @@ mod tests {
             Some(uuid::Uuid::new_v4().to_string()),
             10,
             20,
+            None,
             IndexState::Enabled(Box::new(index)),
         )
         .expect("workspace")
@@ -453,8 +452,8 @@ mod tests {
             serde_json::from_value(saved["storageGeneration"].clone()).expect("storage generation"),
             serde_json::from_value(saved["createdTime"].clone()).expect("created time"),
             serde_json::from_value(saved["updatedTime"].clone()).expect("updated time"),
-            serde_json::from_value(saved["index"].clone()).expect("index fields"),
             serde_json::from_value(saved["modelCacheDir"].clone()).expect("model cache"),
+            serde_json::from_value(saved["index"].clone()).expect("index fields"),
         )
         .expect("workspace from manifest")
     }
@@ -503,10 +502,7 @@ mod tests {
             saved
         );
         assert_eq!(
-            fs::read_to_string(
-                restored.source_path(&SourcePath::new("main.rs").expect("source path"))
-            )
-            .expect("read moved source"),
+            fs::read_to_string(restored.source_root().join("main.rs")).expect("read moved source"),
             "fn main() {}\n"
         );
         let ignore_files = restored.scan().resolve_ignore_files(restored.source_root());

@@ -149,6 +149,7 @@ fn write_fixture(root: &Path, texts: &[&[(u32, &str)]], names: &[&str], offsets:
         Some(uuid::Uuid::new_v4().to_string()),
         1,
         1,
+        None,
         IndexState::Enabled(Box::new(
             IndexDescriptor::new(fts, BTreeMap::new(), BTreeMap::new(), schema, false)
                 .expect("descriptor"),
