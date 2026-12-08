@@ -18,6 +18,7 @@ The contract is a correct, visible target or an unresolved call when evidence is
 | Qualified name heads | Bind the nearest type or namespace before looking up its members | An absent nested target cannot retry the same head in an outer scope or alias | `csharp_qualified_paths_bind_the_nearest_head_before_the_tail` |
 | Qualified name visibility | Apply project and file-local preference to each enclosing type | A shadowed type cannot supply a nested member even when the full spelling matches | `csharp_qualified_paths_respect_file_local_head_precedence` |
 | Type/namespace conflicts | Local namespace extends imported namespaces; local type shadows imported namespace | Imported type and namespace candidates cannot bypass the local prefix choice | `csharp_type_and_namespace_heads_obey_project_precedence` |
+| Snapshot visibility | Global and aliased paths resolve after the hidden declaration is removed | A visible nested target cannot bypass an unfinished, deleting or failed parent-name candidate | `csharp_global_qualifiers_wait_for_hidden_parent_types` (resolver unit) |
 
 Additional project-reader unit cases cover normalized identity, matching versus unrelated changes, ordering, disabled metadata and unknown expressions. Integration checks reopen persisted stores. Incremental source and project changes must agree with rebuilds.
 

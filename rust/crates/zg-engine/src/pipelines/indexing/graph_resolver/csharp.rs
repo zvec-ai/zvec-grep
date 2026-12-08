@@ -1054,6 +1054,11 @@ fn type_qualifiers_are_visible(
         let Some(id) = current else { break };
         current = containing_entity(store, &id, caches)?;
         let Some(owner) = entry_by_id(snapshot, &id) else {
+            // A named record without candidates is hidden by unfinished same-name
+            // evidence. Explicit global paths must not skip that uncertainty.
+            if snapshot.entity_record(&id).is_some() {
+                return Ok(false);
+            }
             continue;
         };
         let identity = type_identity(store, snapshot, &id, caches)?;
