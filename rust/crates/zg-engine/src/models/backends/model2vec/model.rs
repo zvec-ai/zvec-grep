@@ -7,6 +7,9 @@ use std::{
 
 use async_trait::async_trait;
 use model2vec_rs::model::StaticModel;
+use model2vec_tokenizers::Tokenizer;
+
+use super::safetensors::dense_embedding_table;
 use tokio::{fs, sync::Mutex};
 use tokio_util::sync::CancellationToken;
 
@@ -143,12 +146,29 @@ impl Model2VecEmbeddingModel {
                         "Unsupported Model2Vec tensor name",
                     ));
                 }
-                let model =
+                let model = if let Some(table) =
+                    dense_embedding_table(&weights, entry.embedding_tensor, entry.dimension)?
+                {
+                    // Release the serialized matrix before constructing the tokenizer.
+                    drop(weights);
+                    let tokenizer = Tokenizer::from_bytes(tokenizer).map_err(|error| {
+                        ModelError::storage_failure("Invalid Model2Vec tokenizer").with_cause(error)
+                    })?;
+                    StaticModel::from_owned(
+                        tokenizer,
+                        table.values,
+                        table.rows,
+                        table.dimension,
+                        entry.normalize,
+                        None,
+                        None,
+                    )
+                } else {
                     StaticModel::from_bytes(tokenizer, weights, b"{}", Some(entry.normalize))
-                        .map_err(|error| {
-                            ModelError::storage_failure("Invalid Model2Vec artifacts")
-                                .with_cause(error)
-                        })?;
+                }
+                .map_err(|error| {
+                    ModelError::storage_failure("Invalid Model2Vec artifacts").with_cause(error)
+                })?;
                 if model.dim() != entry.dimension {
                     return Err(ModelError::storage_failure(
                         "Unexpected Model2Vec embedding dimension",
