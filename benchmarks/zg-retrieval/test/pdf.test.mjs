@@ -45,7 +45,8 @@ test("detail with workspace status hidden preserves the same PDF result", () => 
     parseDetail(pointDetail, pointContext),
   );
   assert.throws(
-    () => parseDetail(withoutStatus.replace("  Pages: 2,4\n", ""), pointContext),
+    () =>
+      parseDetail(withoutStatus.replace("  Pages: 2,4\n", ""), pointContext),
     /missing PDF pages/,
   );
 });
