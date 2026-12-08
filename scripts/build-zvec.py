@@ -13,7 +13,7 @@ import urllib.request
 ROOT = Path(__file__).resolve().parents[1]
 SEGMENT_PATCH = ROOT / "scripts/zg-diskann-segments.patch"
 ZVEC_COMMIT = "af852205742305ed2500ecd6c4ed9d1c1c3797cb"
-NODE_COMMIT = "51c542807815a90275a5a14066a575cf991c65d8"
+NODE_COMMIT = "64da2c3ca1f6cb1fa433e691c3f72ac9737db282"
 
 
 def run(args, **kwargs):
