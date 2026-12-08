@@ -31,6 +31,9 @@ function lines(model, cell) {
   return [
     `Embedding: ${modelName(model)} · ZG input limit: **${cell(
       (value) => value.max_input_tokens,
+      (value) => (value === null ? "unlimited" : `${number(value)} tokens`),
+    )}** · chunk target: **${cell(
+      (value) => value.chunk_target_tokens ?? value.max_input_tokens,
       (value) => `${number(value)} tokens`,
     )}**.`,
     `Fragment budget (UTF-16 units, length / overlap): normal **${cell((value) => value.normal, lengthAndOverlap)}**; dense **${cell((value) => value.dense, lengthAndOverlap)}**.`,

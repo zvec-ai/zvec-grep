@@ -420,6 +420,40 @@ test("model budgets propagate to each dataset without changing retrieval metrics
   );
   assert.match(markdown, /N\/A → 1,024 tokens/);
   assert.match(markdown, /before metadata allowance/);
+  const fullInput = {
+    ...budget,
+    max_input_tokens: null,
+    chunk_target_tokens: 1024,
+  };
+  after.sweqa.index_settings = summarizeIndexSettings([
+    { id: "a", model: after.sweqa.model, input_budget: fullInput },
+    { id: "b", model: after.sweqa.model, input_budget: null },
+  ]);
+  const mixed = compareCombinedResults(before, after, metadata);
+  assert.equal(mixed.index_settings, undefined);
+  assert.deepEqual(mixed.rows, original.rows);
+  assert.equal(mixed.index_settings_v2.sweqa.candidate.input_budget, null);
+  assert.deepEqual(
+    mixed.index_settings_v2.sweqa.candidate.corpora[0].input_budget,
+    fullInput,
+  );
+  assert.deepEqual(
+    mixed.index_settings_v2.beir,
+    comparison.index_settings.beir,
+  );
+  after.sweqa.index_settings = summarizeIndexSettings([
+    { id: "a", model: after.sweqa.model, input_budget: fullInput },
+  ]);
+  const full = compareCombinedResults(before, after, metadata);
+  assert.match(markdownVersionComparison(full), /N\/A → unlimited/);
+  assert.throws(
+    () =>
+      markdownVersionComparison({
+        ...full,
+        index_settings: comparison.index_settings,
+      }),
+    /Conflicting index settings fields/,
+  );
   after.sweqa.index_settings = summarizeIndexSettings([
     { id: "corpus", model: "local/wrong", input_budget: budget },
   ]);

@@ -1038,6 +1038,28 @@ test("the publisher validates and displays collected model budgets for all suite
   assert.match(body, /ZG input limit: \*\*N\/A → 1,024 tokens\*\*/);
   assert.match(body, /normal \*\*N\/A → 1,894 \/ 284\*\*/);
   assert.doesNotMatch(body, /everyone|forged|evil/);
+  const versioned = structuredClone(payload);
+  versioned.index_settings_v2 = versioned.index_settings;
+  assert.throws(
+    () => validateComparison(versioned, request),
+    /Conflicting index settings fields/,
+  );
+  delete versioned.index_settings;
+  versioned.index_settings_v2.sweqa.candidate = settingsFor("sweqa", {
+    ...budget,
+    max_input_tokens: null,
+    chunk_target_tokens: 1024,
+  });
+  assert.deepEqual(validateComparison(versioned, request).rows, validated.rows);
+  const current = await fixture(t);
+  await current.write("comparison/summary.json", versioned);
+  await publish(current);
+  const currentBody = current.messages()[0][1].body;
+  assert.match(currentBody, /ZG input limit: \*\*N\/A → unlimited\*\*/);
+  assert.match(currentBody, /chunk target: \*\*N\/A → 1,024 tokens\*\*/);
+  assert.doesNotMatch(currentBody, /everyone|forged|evil/);
+  versioned.index_settings_v2.sweqa.candidate.corpora.pop();
+  assert.throws(() => validateComparison(versioned, request), /coverage/);
   for (const change of [
     (entry) => {
       entry.input_budget.max_input_tokens = -1;

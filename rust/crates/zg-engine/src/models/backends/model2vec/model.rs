@@ -91,10 +91,12 @@ impl Model2VecEmbeddingModel {
                 .expect("valid model metadata"),
                 entry.dimension,
                 entry.metric,
-                Some(entry.max_input_tokens),
+                None,
                 None,
             )
-            .expect("valid embedding metadata"),
+            .expect("valid embedding metadata")
+            .with_chunk_target_tokens(Some(entry.chunk_target_tokens))
+            .expect("valid chunk target"),
             model_cache_dir,
             compute_runtime,
             dependencies,
@@ -225,7 +227,6 @@ impl EmbeddingModel for Model2VecEmbeddingModel {
                     &texts,
                     loaded.tokenizer.as_ref(),
                     &loaded.table,
-                    entry.max_input_tokens,
                     entry.normalize,
                     signal.as_ref(),
                 )
@@ -354,10 +355,8 @@ impl Model2VecDependencies for DefaultModel2VecDependencies {
         let mut tokenizer = Tokenizer::from_bytes(&tokenizer_json).map_err(|error| {
             ModelError::storage_failure("Unable to load Model2Vec tokenizer").with_cause(error)
         })?;
-        // Static embeddings have no positional context limit. The catalog budget
-        // is enforced in embed_model2vec_texts, which needs the complete token
-        // sequence to report truncation. Serialized tokenizer defaults (e.g.
-        // Potion Code's 512-token limit) must not silently shorten that sequence.
+        // Pool the complete sequence even when the tokenizer artifact specifies
+        // a context limit (e.g. 512 tokens for Potion Code).
         tokenizer.with_truncation(None).map_err(|error| {
             ModelError::storage_failure("Unable to disable Model2Vec tokenizer truncation")
                 .with_cause(error)
@@ -403,40 +402,45 @@ fn embed_model2vec_texts(
     texts: &[String],
     tokenizer: &dyn TokenizerRuntime,
     table: &StaticEmbeddingTable,
-    max_input_tokens: usize,
     normalize: bool,
     signal: Option<&CancellationToken>,
 ) -> Result<EmbeddingResult, ModelError> {
     let mut vectors = Vec::with_capacity(texts.len());
-    let mut truncated = Vec::new();
     let unknown_token_id = tokenizer.unknown_token_id();
-    for (index, text) in texts.iter().enumerate() {
+    for text in texts {
         check_cancelled(signal)?;
-        let encoded = tokenizer.encode(text)?;
-        if encoded.len() > max_input_tokens {
-            truncated.push(index);
-        }
-        let token_ids = encoded
-            .into_iter()
-            .take(max_input_tokens)
-            .filter(|token_id| Some(*token_id) != unknown_token_id)
-            .collect::<Vec<_>>();
-        vectors.push(embed_static_token_list(&token_ids, table, normalize)?);
+        let token_ids = tokenizer.encode(text)?;
+        vectors.push(embed_static_token_list(
+            &token_ids,
+            unknown_token_id,
+            table,
+            normalize,
+            signal,
+        )?);
     }
     check_cancelled(signal)?;
-    Ok(EmbeddingResult { vectors, truncated })
+    Ok(EmbeddingResult {
+        vectors,
+        truncated: Vec::new(),
+    })
 }
 
 fn embed_static_token_list(
     token_ids: &[u32],
+    unknown_token_id: Option<u32>,
     table: &StaticEmbeddingTable,
     normalize: bool,
+    signal: Option<&CancellationToken>,
 ) -> Result<Vec<f32>, ModelError> {
     let mut vector = vec![0.0_f64; table.dimension];
-    if token_ids.is_empty() {
-        return Ok(vec![0.0; table.dimension]);
-    }
-    for &token_id in token_ids {
+    let mut count = 0.0;
+    for (index, &token_id) in token_ids.iter().enumerate() {
+        if index.is_multiple_of(1024) {
+            check_cancelled(signal)?;
+        }
+        if Some(token_id) == unknown_token_id {
+            continue;
+        }
         let row = usize::try_from(token_id)
             .map_err(|_| out_of_range_token_error(token_id, table.rows))?;
         if row >= table.rows {
@@ -448,14 +452,14 @@ fn embed_static_token_list(
         for (column, value) in vector.iter_mut().enumerate() {
             *value += f64::from(table.values[start + column]);
         }
+        count += 1.0;
     }
-    let divisor = f64::from(
-        u32::try_from(token_ids.len())
-            .map_err(|_| ModelError::internal("Model2Vec token count exceeds u32"))?,
-    );
+    if count == 0.0 {
+        return Ok(vec![0.0; table.dimension]);
+    }
     let mut squared_norm = 0.0_f64;
     for value in &mut vector {
-        *value /= divisor;
+        *value /= count;
         squared_norm += *value * *value;
     }
     if normalize && squared_norm > 0.0 {

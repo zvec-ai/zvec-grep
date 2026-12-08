@@ -3,12 +3,8 @@
 //! model2vec_local_boundary_audit --lib -- --ignored --nocapture`.
 //! No download is needed: artifacts must exist and match the catalog hashes.
 //!
-//! Token counts are audit observations, not fields of `EmbeddingResult`. The
-//! public result's `truncated` indices and actual vectors are checked separately.
-//! The pinned Potion Code model card describes static embeddings without a
-//! positional limit; 1024 is this application's budget, retained from catalog
-//! change f247f7d (which deliberately replaced the earlier 8192 setting).
-//! <https://huggingface.co/minishlab/potion-code-16M-v2/blob/e9d2a44ca6a05ac6685f3b23709ea57eb7352d5b/README.md>
+//! Verify the runtime pools complete sequences across both the tokenizer's
+//! serialized limit and the indexing chunk target.
 use super::*;
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -69,25 +65,29 @@ async fn model2vec_local_boundary_audit() {
             .prepare(EmbeddingPrepareOptions::default())
             .await
             .expect("prepare local CPU model");
-        let limit = model
-            .info()
-            .max_input_tokens()
-            .expect("declared token limit");
+        assert_eq!(model.info().max_input_tokens(), None);
+        let chunk_target = entry.chunk_target_tokens;
         let mut observations = Vec::new();
         for purpose in [EmbeddingPurpose::Document, EmbeddingPurpose::Query] {
-            for target in [513, limit - 1, limit, limit + 1] {
+            for target in [
+                513,
+                chunk_target - 1,
+                chunk_target,
+                chunk_target + 1,
+                4 * chunk_target,
+            ] {
                 let (matches, observation) =
                     audit_boundary(&model, &original, (hello[0], tail[0]), purpose, target).await;
                 passed &= matches;
                 observations.push(observation);
             }
-            let suffix_changes_vector = suffix_changes_vector(&model, purpose).await;
+            let suffix_changes_vector = suffix_changes_vector(&model, purpose, chunk_target).await;
             passed &= suffix_changes_vector;
-            observations.push(json!({"purpose":format!("{purpose:?}"),"suffix_513_to_1024_changes_vector":suffix_changes_vector}));
+            observations.push(json!({"purpose":format!("{purpose:?}"),"suffix_beyond_chunk_target_changes_vector":suffix_changes_vector}));
         }
         println!(
             "MODEL2VEC_BOUNDARY_AUDIT={}",
-            json!({"model":reference,"revision":entry.revision,"limit":limit,"embedded_truncation":embedded_truncation,"serialized_tokenizer_length_for_1025":serialized_length,"artifacts":artifacts,"observations":observations})
+            json!({"model":reference,"revision":entry.revision,"chunk_target_tokens":chunk_target,"embedded_truncation":embedded_truncation,"serialized_tokenizer_length_for_1025":serialized_length,"artifacts":artifacts,"observations":observations})
         );
     }
     assert!(
@@ -132,7 +132,6 @@ async fn audit_boundary(
         .loaded
         .clone()
         .expect("loaded model");
-    let limit = model.info().max_input_tokens().expect("declared limit");
     let text = "hello ".repeat(512) + &"world ".repeat(target - 512);
     let expected_ids = [vec![tokens.0; 512], vec![tokens.1; target - 512]].concat();
     assert_eq!(
@@ -145,13 +144,14 @@ async fn audit_boundary(
     let actual_ids = loaded.tokenizer.encode(&text).expect("runtime tokenizer");
     let effective = actual_ids
         .iter()
-        .take(limit)
         .filter(|id| Some(**id) != loaded.tokenizer.unknown_token_id())
         .count();
     let expected = super::super::embed_static_token_list(
-        &expected_ids[..target.min(limit)],
+        &expected_ids,
+        None,
         &loaded.table,
         model.entry.normalize,
+        None,
     )
     .expect("reference pooling");
     let result = model
@@ -168,10 +168,9 @@ async fn audit_boundary(
         .iter()
         .zip(&expected)
         .all(|(a, b)| (a - b).abs() < 1e-7);
-    let expected_truncated = if target > limit { vec![0] } else { vec![] };
     let matches = actual_ids == expected_ids
-        && effective == target.min(limit)
-        && result.truncated == expected_truncated
+        && effective == target
+        && result.truncated.is_empty()
         && vector_matches;
     (
         matches,
@@ -179,10 +178,14 @@ async fn audit_boundary(
     )
 }
 
-async fn suffix_changes_vector(model: &Model2VecEmbeddingModel, purpose: EmbeddingPurpose) -> bool {
+async fn suffix_changes_vector(
+    model: &Model2VecEmbeddingModel,
+    purpose: EmbeddingPurpose,
+    chunk_target: usize,
+) -> bool {
     let base = model
         .embed(
-            &[vec![Content::Text("hello ".repeat(512))]],
+            &[vec![Content::Text("hello ".repeat(chunk_target))]],
             EmbeddingOptions {
                 purpose,
                 ..Default::default()
@@ -193,7 +196,7 @@ async fn suffix_changes_vector(model: &Model2VecEmbeddingModel, purpose: Embeddi
     let extended = model
         .embed(
             &[vec![Content::Text(
-                "hello ".repeat(512) + &"world ".repeat(512),
+                "hello ".repeat(chunk_target) + &"world ".repeat(512),
             )]],
             EmbeddingOptions {
                 purpose,

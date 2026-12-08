@@ -1015,6 +1015,75 @@ fn noninteractive_missing_index_requires_explicit_creation() {
 }
 
 #[test]
+fn capped_model2vec_index_requires_explicit_rebuild_and_preserves_settings() {
+    let fixture = Fixture::new();
+    fixture.success(&[
+        "--index",
+        "--mode",
+        "direct",
+        "--graph",
+        "--embedding",
+        "local/potion-code-16m-v2",
+    ]);
+    let path = fixture.root.path().join(".zvec-grep/manifest.json");
+    let read = || {
+        let bytes = fs::read(&path).expect("read workspace manifest");
+        serde_json::from_slice::<serde_json::Value>(&bytes).expect("decode workspace manifest")
+    };
+    let mut legacy = read();
+    let generation = legacy["storageGeneration"].clone();
+    let model = &mut legacy["index"]["descriptor"]["defaultEmbeddingModel"];
+    model
+        .as_object_mut()
+        .expect("embedding model descriptor")
+        .remove("chunkTargetTokens");
+    model["maxInputTokens"] = json!(1024);
+    let legacy_bytes = serde_json::to_vec(&legacy).expect("serialize legacy manifest");
+    fs::write(&path, &legacy_bytes).expect("install legacy manifest");
+
+    for args in [
+        vec!["--fts", "needle", "--refresh", "off"],
+        vec!["--vector", "needle", "--refresh", "off"],
+        vec!["--callers", "needle"],
+        vec!["--index"],
+    ] {
+        let output = fixture
+            .command(&args)
+            .args(["--mode", "direct", "--color", "never"])
+            .output()
+            .expect("check incompatible index");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{args:?}");
+        assert!(
+            stderr.contains("zg --index --rebuild"),
+            "{args:?}: {stderr}"
+        );
+        assert_eq!(
+            fs::read(&path).expect("read manifest"),
+            legacy_bytes,
+            "{args:?}"
+        );
+    }
+
+    fixture.success(&["--index", "--rebuild", "--mode", "direct"]);
+    let rebuilt = read();
+    assert_ne!(rebuilt["storageGeneration"], generation);
+    let descriptor = &rebuilt["index"]["descriptor"];
+    assert_eq!(
+        descriptor["defaultEmbeddingModel"]["model"]["name"],
+        "potion-code-16m-v2"
+    );
+    assert!(descriptor["defaultEmbeddingModel"]["maxInputTokens"].is_null());
+    assert_eq!(
+        descriptor["defaultEmbeddingModel"]["chunkTargetTokens"],
+        1024
+    );
+    assert_eq!(descriptor["graphIndexing"], true);
+    fixture.success(&["--index", "--mode", "direct"]);
+    fixture.success(&["--fts", "needle", "--mode", "direct", "--refresh", "off"]);
+}
+
+#[test]
 fn incompatible_index_errors_are_actionable_without_rebuilding_existing_data() {
     for mode in ["direct", "server"] {
         let mut fixture = Fixture::new();

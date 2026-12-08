@@ -71,6 +71,7 @@ fn entry_value(entry: EmbeddingCatalogEntry) -> Value {
             metric,
             format,
             context_size,
+            chunk_target_tokens,
             max_batch_size,
         }) => json!({
             "backend": "llama-cpp",
@@ -84,7 +85,8 @@ fn entry_value(entry: EmbeddingCatalogEntry) -> Value {
             "dimension": dimension,
             "metric": metric_name(metric),
             "format": format,
-            "contextSize": context_size,
+            // The former Qwen3 encoder limit is still the indexing target.
+            "contextSize": chunk_target_tokens.unwrap_or(context_size),
             "maxBatchSize": max_batch_size,
         }),
         EmbeddingCatalogEntry::Qwen(QwenConfig {
@@ -178,7 +180,7 @@ fn entry_value(entry: EmbeddingCatalogEntry) -> Value {
             dimension,
             metric,
             normalize,
-            max_input_tokens,
+            chunk_target_tokens,
             max_batch_size,
             default_concurrency,
             query_prefix,
@@ -199,7 +201,8 @@ fn entry_value(entry: EmbeddingCatalogEntry) -> Value {
                 "dimension": dimension,
                 "metric": metric_name(metric),
                 "normalize": normalize,
-                "maxInputTokens": max_input_tokens,
+                // The former TS encoder limit is now only a Rust indexing target.
+                "maxInputTokens": chunk_target_tokens,
                 "maxBatchSize": max_batch_size,
                 "defaultConcurrency": default_concurrency,
             });

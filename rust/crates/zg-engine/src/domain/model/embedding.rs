@@ -9,6 +9,9 @@ pub(crate) struct EmbeddingModelInfo {
     dimension: usize,
     metric: EmbeddingMetric,
     max_input_tokens: Option<usize>,
+    /// Explicit indexing target when chunk size and encoder limit are independent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    chunk_target_tokens: Option<usize>,
     max_image_bytes: Option<usize>,
 }
 
@@ -37,6 +40,7 @@ impl EmbeddingModelInfo {
             dimension,
             metric,
             max_input_tokens,
+            chunk_target_tokens: None,
             max_image_bytes,
         })
     }
@@ -55,6 +59,22 @@ impl EmbeddingModelInfo {
 
     pub(crate) fn max_input_tokens(&self) -> Option<usize> {
         self.max_input_tokens
+    }
+
+    pub(crate) fn with_chunk_target_tokens(mut self, target: Option<usize>) -> EngineResult<Self> {
+        if target == Some(0) {
+            return Err(EngineError::invalid_argument(format!(
+                "embedding model {} chunk_target_tokens must be greater than zero",
+                self.model.reference()
+            )));
+        }
+        self.chunk_target_tokens = target;
+        Ok(self)
+    }
+
+    /// Fall back to the encoder limit when no separate indexing target is configured.
+    pub(crate) fn chunk_target_tokens(&self) -> Option<usize> {
+        self.chunk_target_tokens.or(self.max_input_tokens)
     }
 
     pub(crate) fn max_image_bytes(&self) -> Option<usize> {
@@ -94,6 +114,7 @@ impl<'de> Deserialize<'de> for EmbeddingModelInfo {
             dimension: usize,
             metric: EmbeddingMetric,
             max_input_tokens: Option<usize>,
+            chunk_target_tokens: Option<usize>,
             max_image_bytes: Option<usize>,
         }
 
@@ -105,6 +126,7 @@ impl<'de> Deserialize<'de> for EmbeddingModelInfo {
             fields.max_input_tokens,
             fields.max_image_bytes,
         )
+        .and_then(|info| info.with_chunk_target_tokens(fields.chunk_target_tokens))
         .map_err(serde::de::Error::custom)
     }
 }

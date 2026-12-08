@@ -202,6 +202,18 @@ fn entry(reference: &str) -> LlamaCppConfig {
 }
 
 #[test]
+fn qwen3_keeps_its_index_chunk_target_within_the_full_encoder_window() {
+    let model = LlamaCppEmbeddingModel::new(
+        entry("local/qwen3-embedding-0.6b"),
+        ModelConfig::default(),
+        ModelComputeRuntime::for_test(1),
+        test_resources(1),
+    );
+    assert_eq!(model.info().max_input_tokens(), Some(32_768));
+    assert_eq!(model.info().chunk_target_tokens(), Some(8_192));
+}
+
+#[test]
 fn formats_embeddinggemma_and_qwen_inputs_like_main() {
     assert_eq!(
         format_text("hello", EmbeddingPurpose::Query, "embeddinggemma"),

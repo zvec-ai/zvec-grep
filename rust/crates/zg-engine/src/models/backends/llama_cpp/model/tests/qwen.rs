@@ -1,7 +1,48 @@
 use super::*;
 
+// The existing CPU/GPU inference stress tests use 8,192 tokens as their workload.
 const QWEN_CONTEXT_SIZE: u32 = 8_192;
 const QWEN_DIMENSION: usize = 1_024;
+
+#[tokio::test]
+#[ignore = "requires ZVEC_GREP_TEST_MODEL_CACHE with the pinned Qwen3 embedding GGUF; runs 8193-token CPU inference"]
+async fn cached_qwen3_prepares_inputs_at_the_official_context_boundary() {
+    let loaded = load_qwen_fixture(Device::Cpu).await;
+    let config = entry("local/qwen3-embedding-0.6b");
+    let vocab = loaded.model.vocab();
+    // Each repeated word, the distinct tail word, and the automatic EOS
+    // contribute one token in the pinned GGUF vocabulary.
+    let lengths = [8_193, 32_768, 32_769];
+    let texts = lengths.map(|length| " a".repeat(length - 2) + " tail");
+    let (prepared, context) = prepare_texts(&loaded, &texts, config, None).expect("Qwen inputs");
+    assert_eq!(context, 32_768);
+    assert_eq!(prepared.truncated, [2]);
+    assert_eq!(prepared.inputs.len(), lengths.len());
+    for ((input, text), length) in prepared.inputs.iter().zip(&texts).zip(lengths) {
+        let full = vocab.tokenize(text.as_bytes(), true, true);
+        assert_eq!(full.len(), length);
+        assert!(vocab.is_eog(*full.last().expect("Qwen EOS")));
+        if length <= 32_768 {
+            assert_eq!(input.tokens, full, "lost tokens for a {length}-token input");
+        } else {
+            assert!(input.tokens.len() <= 32_768);
+            assert_eq!(input.tokens.last(), full.last());
+        }
+    }
+    let (batch, context) =
+        prepare_texts(&loaded, &texts[..1], config, None).expect("8,193-token document");
+    let result = loaded
+        .contexts
+        .run(batch, context, 1, None, None)
+        .await
+        .expect("inference beyond the former context limit");
+    assert!(result.truncated.is_empty());
+    assert_eq!(result.vectors.len(), 1);
+    let vector = &result.vectors[0];
+    assert_eq!(vector.len(), QWEN_DIMENSION);
+    assert!(vector.iter().all(|value| value.is_finite()));
+    assert!(vector.iter().any(|value| value.abs() > 0.0));
+}
 
 #[tokio::test]
 #[ignore = "requires ZVEC_GREP_TEST_MODEL_CACHE with Qwen3 embedding; compares individual and batched vectors"]

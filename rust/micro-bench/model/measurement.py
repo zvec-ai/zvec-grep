@@ -34,9 +34,11 @@ def matrix_cases(models, devices, concurrency, lengths, batch_sizes, *, legacy=F
     cases = []
     for model in models:
         token_limit, batch_limit = model["max_input_tokens"], model["max_batch_size"]
-        if token_limit <= 0 or batch_limit <= 0:
+        if (token_limit is not None and token_limit <= 0) or batch_limit <= 0:
             raise ValueError("catalog limits must be positive")
-        model_lengths = sorted({min(n, token_limit) for n in lengths}) if legacy else lengths
+        model_lengths = lengths
+        if legacy and token_limit is not None:
+            model_lengths = sorted({min(n, token_limit) for n in lengths})
         model_batches = sorted({min(n, batch_limit) for n in batch_sizes}) if legacy else batch_sizes
         for device in devices:
             for length in model_lengths:

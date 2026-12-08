@@ -39,7 +39,18 @@ export function validateInputBudget(value) {
     };
   };
   return {
-    max_input_tokens: positiveInteger(value.max_input_tokens, "token limit"),
+    max_input_tokens:
+      value.max_input_tokens === null && value.chunk_target_tokens !== undefined
+        ? null
+        : positiveInteger(value.max_input_tokens, "token limit"),
+    ...(value.chunk_target_tokens === undefined
+      ? {}
+      : {
+          chunk_target_tokens: positiveInteger(
+            value.chunk_target_tokens,
+            "chunk target",
+          ),
+        }),
     unit: value.unit,
     rounding: value.rounding,
     overlap_percent: value.overlap_percent,

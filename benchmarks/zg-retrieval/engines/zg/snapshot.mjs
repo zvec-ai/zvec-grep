@@ -245,7 +245,9 @@ function parseStatusDiagnostics(stderr) {
     root: info.root,
     index_path: info.index_path,
     embedding: `${embedding.provider}/${embedding.model}`,
-    input_budget: validateInputBudget(embedding.input_budget ?? null),
+    input_budget: validateInputBudget(
+      embedding.input_budget_v2 ?? embedding.input_budget ?? null,
+    ),
     files_scanned: stats.files_scanned,
     files_indexed: stats.files_indexed,
     files_pending: stats.files_pending,

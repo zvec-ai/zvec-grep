@@ -23,8 +23,8 @@ use crate::{
         info::{
             InfoOptions, InfoResult,
             result::{
-                IndexCompatibility, IndexStats, InfoSource, WorkspaceIndexInfo,
-                WorkspaceIndexPolicy,
+                EmbeddingInputBudget, EmbeddingInputBudgetV2, IndexCompatibility, IndexStats,
+                InfoSource, WorkspaceIndexInfo, WorkspaceIndexPolicy,
             },
         },
     },
@@ -56,7 +56,7 @@ use crate::{
 
 use super::{
     embedding_policy,
-    input_budget::embedding_input_budget,
+    input_budget::embedding_chunk_budgets,
     pipeline::{
         IndexEmbeddingRuntime, IndexingContext, get_workspace_index_status, index_workspace,
         workspace_index_status_from_files,
@@ -1123,9 +1123,22 @@ fn workspace_index_info(
         && indexed
         && let (Some(embedding), Some(descriptor)) =
             (&mut info.embedding, workspace.index().descriptor())
+        && let Some(target) = descriptor.default_embedding_model().chunk_target_tokens()
     {
-        embedding.input_budget =
-            embedding_input_budget(descriptor.default_embedding_model().max_input_tokens());
+        let limit = descriptor.default_embedding_model().max_input_tokens();
+        let chunks = embedding_chunk_budgets(target);
+        if limit == Some(target) {
+            embedding.input_budget = Some(EmbeddingInputBudget {
+                max_input_tokens: target,
+                chunks,
+            });
+        } else {
+            embedding.input_budget_v2 = Some(EmbeddingInputBudgetV2 {
+                max_input_tokens: limit,
+                chunk_target_tokens: target,
+                chunks,
+            });
+        }
     }
     info
 }
@@ -3732,7 +3745,9 @@ mod tests {
         let service = WorkspaceIndexService::new();
         let models = ModelRuntimeManager::new();
         let mut options = empty_index_options(root);
-        options.embedding.as_mut().expect("model").cache_dir = Some(cache.clone());
+        let embedding = options.embedding.as_mut().expect("model");
+        embedding.reference = "local/bekko-256-int8".into();
+        embedding.cache_dir = Some(cache.clone());
         service.index(&models, options).await.expect("empty index");
         models.close();
         assert!(!cache.exists(), "empty indexing must not prepare a model");
@@ -3741,11 +3756,23 @@ mod tests {
 
         // A saved limit that differs from the catalog proves that diagnostics
         // describe this index rather than constructing a new model runtime.
-        for saved_limit in [Some(17), None] {
+        for (saved_limit, saved_target) in [
+            (Some(17), None),
+            (None, Some(1024)),
+            (Some(4096), Some(1024)),
+            (None, None),
+        ] {
             let mut manifest: serde_json::Value =
                 serde_json::from_slice(&original).expect("manifest JSON");
-            manifest["index"]["descriptor"]["defaultEmbeddingModel"]["maxInputTokens"] =
-                serde_json::json!(saved_limit);
+            let model = manifest["index"]["descriptor"]["defaultEmbeddingModel"]
+                .as_object_mut()
+                .expect("saved model");
+            model.insert("maxInputTokens".into(), serde_json::json!(saved_limit));
+            if let Some(target) = saved_target {
+                model.insert("chunkTargetTokens".into(), serde_json::json!(target));
+            } else {
+                model.remove("chunkTargetTokens");
+            }
             let bytes = serde_json::to_vec(&manifest).expect("updated metadata");
             std::fs::write(layout.manifest_path(), &bytes).expect("save test limit");
             for (include_status, include_counts) in
@@ -3759,25 +3786,30 @@ mod tests {
                     })
                     .await
                     .expect("read-only inspection");
-                let budget = info
+                let embedding = info
                     .workspace_index
                     .expect("workspace")
                     .embedding
-                    .expect("embedding")
-                    .input_budget;
-                assert_eq!(
-                    budget,
-                    if include_status && include_counts {
-                        super::embedding_input_budget(saved_limit)
-                    } else {
-                        None
+                    .expect("embedding");
+                let budget = match (embedding.input_budget, embedding.input_budget_v2) {
+                    (Some(b), None) => Some((Some(b.max_input_tokens), None, b.chunks)),
+                    (None, Some(b)) => {
+                        Some((b.max_input_tokens, Some(b.chunk_target_tokens), b.chunks))
                     }
-                );
-                if let Some(budget) = budget {
-                    assert_eq!(budget.max_input_tokens, 17);
-                    assert_eq!(budget.normal.max_length, 31);
-                    assert_eq!(budget.normal.overlap, 4);
-                }
+                    (None, None) => None,
+                    (Some(_), Some(_)) => panic!("expected one input budget format"),
+                };
+                let expected = saved_target
+                    .or(saved_limit)
+                    .filter(|_| include_status && include_counts)
+                    .map(|target| {
+                        (
+                            saved_limit,
+                            saved_target,
+                            super::embedding_chunk_budgets(target),
+                        )
+                    });
+                assert_eq!(budget, expected);
                 assert_eq!(
                     std::fs::read(layout.manifest_path()).expect("manifest"),
                     bytes
@@ -3796,14 +3828,14 @@ mod tests {
             .await
             .expect("missing index inspection");
         assert!(!missing.indexed);
+        let embedding = missing
+            .workspace_index
+            .expect("workspace")
+            .embedding
+            .expect("model");
         assert_eq!(
-            missing
-                .workspace_index
-                .expect("workspace")
-                .embedding
-                .expect("model")
-                .input_budget,
-            None
+            (embedding.input_budget, embedding.input_budget_v2),
+            (None, None)
         );
     }
 

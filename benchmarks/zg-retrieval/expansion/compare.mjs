@@ -125,6 +125,7 @@ export function compareCombinedResults(baseline, candidate, metadata) {
   const pilotQaGold = {};
   const indexCounts = {};
   const indexSettings = {};
+  let settingsField = "index_settings";
   for (const name of ["sweqa", ...PILOT_NAMES]) {
     const before = name === "sweqa" ? baseline.sweqa : baseline.pilots[name];
     const after = name === "sweqa" ? candidate.sweqa : candidate.pilots[name];
@@ -166,13 +167,18 @@ export function compareCombinedResults(baseline, candidate, metadata) {
       const value = (name === "sweqa" ? suite : suite.report).index_settings;
       if (value === undefined) return null;
       const checked = validateIndexSettings(value);
-      for (const corpus of checked.corpora)
+      for (const corpus of checked.corpora) {
+        // Older PR publishers skip unknown optional fields. Keep quality scores
+        // publishable when any corpus uses the separate chunk target.
+        if (corpus.input_budget?.chunk_target_tokens !== undefined)
+          settingsField = "index_settings_v2";
         if (corpus.model !== null)
           assert.equal(
             corpus.model,
             suite.model,
             `${name}: indexed model differs from the suite`,
           );
+      }
       return checked;
     };
     indexSettings[name] = {
@@ -310,7 +316,7 @@ export function compareCombinedResults(baseline, candidate, metadata) {
     harness_commit: baseline.harness_commit,
     ...(hasPdf ? { pdf_identity: pdfIdentity } : {}),
     index_counts: indexCounts,
-    index_settings: indexSettings,
+    [settingsField]: indexSettings,
     rows,
     errors: [],
   };
@@ -396,7 +402,18 @@ function indexCountComparison(pair) {
   return `Indexed corpus: **${cell("entities")} Entities · ${cell("fragments")} Fragments**.`;
 }
 
+export function comparisonSettingsField(report) {
+  if (report.index_settings_v2 === undefined) return "index_settings";
+  assert.equal(
+    report.index_settings,
+    undefined,
+    "Conflicting index settings fields",
+  );
+  return "index_settings_v2";
+}
+
 export function markdownVersionComparison(result, { traceUrl } = {}) {
+  const indexSettings = result[comparisonSettingsField(result)];
   const server = result.server_url ?? "https://github.com";
   const version = (side) => {
     const value = result[side];
@@ -481,7 +498,7 @@ export function markdownVersionComparison(result, { traceUrl } = {}) {
         indexCountComparison(result.index_counts?.[suite]),
         "",
         indexSettingsComparisonMarkdown(
-          result.index_settings?.[suite],
+          indexSettings?.[suite],
           result.rows.find((row) => row.suite === suite)?.model,
         ),
         "",

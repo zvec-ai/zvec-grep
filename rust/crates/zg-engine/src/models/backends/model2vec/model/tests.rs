@@ -188,13 +188,11 @@ async fn concurrent_embeddings_share_one_lazy_loaded_runtime() {
 }
 
 #[tokio::test]
-async fn reports_truncation_and_validates_inputs_like_typescript() {
+async fn validates_empty_inputs() {
     let root = TempDir::new().expect("temporary directory should be created");
-    let dependencies = Arc::new(FixtureDependencies::new(FixtureTokenizerMode::Truncated));
-    let mut entry = fixture_entry();
-    entry.max_input_tokens = 2;
+    let dependencies = Arc::new(FixtureDependencies::new(FixtureTokenizerMode::Oracle));
     let model = Model2VecEmbeddingModel::with_dependencies(
-        entry,
+        fixture_entry(),
         ModelConfig {
             cache_dir: Some(root.path().to_path_buf()),
             ..ModelConfig::default()
@@ -202,18 +200,6 @@ async fn reports_truncation_and_validates_inputs_like_typescript() {
         dependencies,
         crate::models::runtime::ModelComputeRuntime::shared(),
     );
-    let result = model
-        .embed(
-            &[vec![Content::Text("too many tokens".to_owned())]],
-            EmbeddingOptions::default(),
-        )
-        .await
-        .expect("long fixture should be truncated");
-    assert_eq!(result.truncated, [0]);
-    assert!((result.vectors[0][0] - std::f32::consts::FRAC_1_SQRT_2).abs() < 1.0e-7);
-    assert!((result.vectors[0][1] - std::f32::consts::FRAC_1_SQRT_2).abs() < 1.0e-7);
-    assert!(result.vectors[0][2].abs() <= f32::EPSILON);
-
     let empty = model
         .embed(&[], EmbeddingOptions::default())
         .await
@@ -395,7 +381,7 @@ fn fixture_entry() -> Model2VecConfig {
         dimension: 3,
         metric: EmbeddingMetric::Cosine,
         normalize: true,
-        max_input_tokens: 512,
+        chunk_target_tokens: 512,
         max_batch_size: 32,
         default_concurrency: 2,
         query_prefix: Some("query: "),
@@ -407,7 +393,6 @@ fn fixture_entry() -> Model2VecConfig {
 enum FixtureTokenizerMode {
     Oracle,
     OutOfRange,
-    Truncated,
 }
 
 struct FixtureTokenizer {
@@ -431,7 +416,6 @@ impl TokenizerRuntime for FixtureTokenizer {
         }
         self.active.fetch_sub(1, Ordering::AcqRel);
         Ok(match self.mode {
-            FixtureTokenizerMode::Truncated => vec![0, 1, 2],
             FixtureTokenizerMode::OutOfRange => vec![3],
             FixtureTokenizerMode::Oracle if text.contains("unknown-only") => vec![99],
             FixtureTokenizerMode::Oracle if text.contains("both") => vec![0, 1],

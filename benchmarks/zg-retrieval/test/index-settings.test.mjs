@@ -112,11 +112,20 @@ test("one explicit debug status call records budgets and detects settings drift"
   t.after(() => rm(output, { recursive: true, force: true }));
   const snapshots = [];
   let calls = 0;
-  for (const [index, inputBudget] of [
-    undefined,
-    budget,
-    { ...budget, overlap_percent: 10 },
-  ].entries()) {
+  const changed = { ...budget, overlap_percent: 10 };
+  const uncapped = {
+    ...budget,
+    max_input_tokens: null,
+    chunk_target_tokens: 1024,
+  };
+  const cases = [
+    [{}, null],
+    [{ input_budget: budget }, budget],
+    [{ input_budget: changed }, changed],
+    [{ input_budget: budget, input_budget_v2: uncapped }, uncapped],
+    [{ input_budget_v2: uncapped }, uncapped],
+  ];
+  for (const [index, [fields, expected]] of cases.entries()) {
     const directory = join(output, String(index));
     snapshots.push(
       await snapshotIndex({
@@ -150,7 +159,7 @@ test("one explicit debug status call records budgets and detects settings drift"
                   embedding: {
                     provider: "local",
                     model: "test-model",
-                    input_budget: inputBudget,
+                    ...fields,
                   },
                 },
                 status: {
@@ -175,16 +184,20 @@ test("one explicit debug status call records budgets and detects settings drift"
     const status = JSON.parse(
       await readFile(join(directory, "status.json"), "utf8"),
     );
-    assert.deepEqual(status.input_budget, inputBudget ?? null);
+    assert.deepEqual(status.input_budget, expected);
     assert.deepEqual(snapshots[index].index_settings, {
       model: "local/test-model",
-      input_budget: inputBudget ?? null,
+      input_budget: expected,
     });
     assert.equal(snapshots[index].schema_version, 3);
   }
-  assert.equal(calls, 3);
+  assert.equal(calls, cases.length);
+  assert.equal(
+    snapshots[3].logical_content_sha256,
+    snapshots[4].logical_content_sha256,
+  );
   assert.equal(
     new Set(snapshots.map((snapshot) => snapshot.logical_content_sha256)).size,
-    3,
+    4,
   );
 });

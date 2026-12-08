@@ -250,6 +250,7 @@ const CATALOG: [EmbeddingCatalogEntry; 17] = [
         metric: EmbeddingMetric::Cosine,
         format: "embeddinggemma",
         context_size: 2_048,
+        chunk_target_tokens: None,
         max_batch_size: 16,
     }),
     EmbeddingCatalogEntry::LlamaCpp(LlamaCppConfig {
@@ -273,6 +274,7 @@ const CATALOG: [EmbeddingCatalogEntry; 17] = [
         metric: EmbeddingMetric::Cosine,
         format: "embeddinggemma",
         context_size: 8_192,
+        chunk_target_tokens: None,
         max_batch_size: 16,
     }),
     EmbeddingCatalogEntry::LlamaCpp(LlamaCppConfig {
@@ -295,7 +297,9 @@ const CATALOG: [EmbeddingCatalogEntry; 17] = [
         dimension: 1_024,
         metric: EmbeddingMetric::Cosine,
         format: "qwen3",
-        context_size: 8_192,
+        // https://huggingface.co/Qwen/Qwen3-Embedding-0.6B/blob/main/config.json
+        context_size: 32_768,
+        chunk_target_tokens: Some(8_192),
         max_batch_size: 8,
     }),
     EmbeddingCatalogEntry::Qwen(QwenConfig {
@@ -425,7 +429,7 @@ const CATALOG: [EmbeddingCatalogEntry; 17] = [
         dimension: 512,
         metric: EmbeddingMetric::Cosine,
         normalize: true,
-        max_input_tokens: 1_024,
+        chunk_target_tokens: 1_024,
         max_batch_size: 256,
         default_concurrency: 2,
         query_prefix: None,
@@ -454,7 +458,7 @@ const CATALOG: [EmbeddingCatalogEntry; 17] = [
         dimension: 256,
         metric: EmbeddingMetric::Cosine,
         normalize: true,
-        max_input_tokens: 1_024,
+        chunk_target_tokens: 1_024,
         max_batch_size: 256,
         default_concurrency: 2,
         query_prefix: None,
@@ -483,7 +487,7 @@ const CATALOG: [EmbeddingCatalogEntry; 17] = [
         dimension: 256,
         metric: EmbeddingMetric::Cosine,
         normalize: true,
-        max_input_tokens: 1_024,
+        chunk_target_tokens: 1_024,
         max_batch_size: 256,
         default_concurrency: 2,
         query_prefix: None,
@@ -678,7 +682,7 @@ mod tests {
             .model2vec_config()
             .expect("default entry must be Model2Vec");
         assert_eq!(config.revision, "e9d2a44ca6a05ac6685f3b23709ea57eb7352d5b");
-        assert_eq!(config.max_input_tokens, 1_024);
+        assert_eq!(config.chunk_target_tokens, 1_024);
         assert_eq!(config.default_concurrency, 2);
 
         let minilm = get_embedding_model_catalog_entry("local/all-minilm-l6-v2")
