@@ -101,7 +101,7 @@ pub fn configure_remote_model(root: &Path, address: SocketAddr) -> std::io::Resu
         "index": {
             "state": "enabled",
             "descriptor": {
-                "fts": { "tokenizer": "standard", "filters": ["lowercase"], "extraParams": {} },
+                "fts": { "tokenizer": "jieba", "filters": ["lowercase"], "extraParams": {} },
                 "embeddingConfigs": {
                     "qwen/text-embedding-v4": {
                         "endpoint": format!("http://{address}/embeddings")
