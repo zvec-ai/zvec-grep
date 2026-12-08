@@ -594,9 +594,9 @@ test("keeps unknown symbol types finite, including inherited property names", ()
 });
 
 test("keeps multi-query cache keys free of collisions", () => {
-  // The cache key joins sorted queries on NUL, which the tokeniser can never
-  // emit. A plain concatenation would let ["bar","foo"] and "barfoo" share an
-  // entry, so one request's token plan would leak into another's ranking.
+  // Single- and multi-query keys use distinct prefixes and JSON-serialized
+  // query arrays so raw NUL bytes or plain concatenations cannot collide and
+  // poison TokenPlan.normalizedQueries across requests.
   const metadata = () =>
     codeMetadata({ symbolName: "bar", scope: "foo", signature: null });
   const routes = (queries) =>
@@ -644,6 +644,36 @@ test("keeps multi-query cache keys free of collisions", () => {
       metadata: metadata(),
       recall: routes(["foobar", "baz"]),
     }),
+  );
+
+  // A raw NUL in a single query must not collide with a sorted multi-route set
+  // whose elements happen to join to the same NUL-separated string.
+  const mdHeading = {
+    kind: "markdown",
+    heading: "limiting rate",
+    level: 2,
+    scope: null,
+  };
+  const singleNul = rankingMultiplier({
+    metadata: mdHeading,
+    recall: routes(["limiting\u0000rate"]),
+  });
+  const multiSplit = rankingMultiplier({
+    metadata: mdHeading,
+    recall: routes(["rate", "limiting"]),
+  });
+  assert.equal(singleNul, 1.65);
+  assert.ok(
+    Math.abs(multiSplit - (1 + 0.22 + 0.22 * 0.65)) < 1e-12,
+    `multi-route ["rate","limiting"] should get token boost 1.363, got ${multiSplit}`,
+  );
+  // Reverse order must also remain unpoisoned.
+  assert.equal(
+    rankingMultiplier({
+      metadata: mdHeading,
+      recall: routes(["limiting\u0000rate"]),
+    }),
+    singleNul,
   );
 });
 
@@ -1021,6 +1051,60 @@ test("weights Markdown headings and breadcrumb scopes symmetrically without exce
     `20 scope hits (${manyScopes}) must stay below one heading hit (${headingToken})`,
   );
   assert.ok(exact <= MAX_RANKING_MULTIPLIER);
+
+  // CamelCase and snake_case Markdown headings match natural spaced queries
+  // without allowing unrelated substring matches (e.g. "rate" in "Generate").
+  const camelHeading = {
+    kind: "markdown",
+    heading: "RateLimiter",
+    level: 2,
+    scope: "HTTPServer",
+  };
+  const camelMatch = rankingMultiplier({
+    metadata: camelHeading,
+    recall: recall("rate limiter"),
+  });
+  assert.ok(
+    Math.abs(camelMatch - (1 + 0.22 + 0.22 * 0.65)) < 1e-12,
+    `CamelCase heading should match spaced tokens (${camelMatch})`,
+  );
+  const camelScopeMatch = rankingMultiplier({
+    metadata: camelHeading,
+    recall: recall("http server"),
+  });
+  assert.ok(
+    camelScopeMatch > 1.1 && camelScopeMatch < 1.22,
+    `CamelCase markdown scope should earn bounded scope boost (${camelScopeMatch})`,
+  );
+  assert.equal(
+    rankingMultiplier({
+      metadata: {
+        kind: "markdown",
+        heading: "Generate Output",
+        level: 2,
+        scope: null,
+      },
+      recall: recall("rate"),
+    }),
+    1.0,
+    '"rate" must not falsely match "Generate"',
+  );
+});
+
+test("supports $-prefixed JS/TS identifiers for exact symbol matching", () => {
+  const dollarStore = codeMetadata({
+    symbolName: "$store",
+    scope: null,
+    signature: "export function $store()",
+  });
+  const exact = rankingMultiplier({
+    metadata: dollarStore,
+    recall: recall("$store"),
+  });
+  assert.ok(
+    Math.abs(exact - 1.65 * 1.12) < 1e-12,
+    `exact "$store" lookup should receive exact boost * type weight (${exact})`,
+  );
 });
 
 test("keeps test files neutral on non-test queries unless named exactly", () => {
@@ -1075,11 +1159,14 @@ test("keeps test files neutral on non-test queries unless named exactly", () => 
     );
   }
 
-  // CamelCase JVM/.NET test filenames are still recognized as tests.
+  // CamelCase JVM/.NET/C++/PHP and RSpec test filenames are also recognized.
   for (const camelTestPath of [
     "src/GitTest.java",
     "src/TestGit.java",
     "src/GitTests.cs",
+    "src/MyClassTest.cc",
+    "src/FooTest.php",
+    "models/git_spec.rb",
   ]) {
     assert.equal(
       rankingMultiplier({
@@ -1092,23 +1179,80 @@ test("keeps test files neutral on non-test queries unless named exactly", () => 
     );
   }
 
-  // Explicit exact lookup of a test symbol still gets exact-name boost (without type inflation).
-  const exactTest = rankingMultiplier({
-    metadata: testMeta,
-    recall: recall("test_revision_mode_scm_excluded_files"),
+  // Exact lookup of a non-test-named helper inside a test file still gets
+  // exact-name boost (1.65) without type-prior inflation.
+  const helperMeta = codeMetadata({
+    symbolName: "build_fake_export_client",
+    scope: "ExportHelpers",
+    signature: "def build_fake_export_client():",
+  });
+  const exactHelper = rankingMultiplier({
+    metadata: helperMeta,
+    recall: recall("build_fake_export_client"),
     filePath: "tests/test_export.py",
   });
-  assert.equal(exactTest, 1.65);
+  assert.equal(exactHelper, 1.65);
 
-  // Explicit test intent in the query restores full boosting on test files.
-  const explicitTestIntent = rankingMultiplier({
-    metadata: testMeta,
-    recall: recall("pytest excluded files"),
-    filePath: "tests/test_export.py",
+  // Explicit test intent—including standalone words, snake_case, and
+  // camelCase test prefixes/suffixes—restores full boosting on test files.
+  const camelTestMeta = codeMetadata({
+    symbolName: "testHandleExpiredToken",
+    scope: "AuthTest",
+    signature: "function testHandleExpiredToken()",
   });
+  for (const [meta, intentQuery] of [
+    [testMeta, "pytest excluded files"],
+    [testMeta, "test_revision_mode_scm_excluded_files"],
+    [testMeta, "test_revision_mode"],
+    [camelTestMeta, "testHandleExpired"],
+    [camelTestMeta, "AuthTest expired"],
+  ]) {
+    const score = rankingMultiplier({
+      metadata: meta,
+      recall: recall(intentQuery),
+      filePath: "tests/test_export.py",
+    });
+    assert.ok(
+      score > 1.3,
+      `explicit test query "${intentQuery}" should boost test file (${score})`,
+    );
+  }
+
+  // Non-test identifiers containing "spec" or "test" substrings must not
+  // falsely trigger test intent.
+  for (const nonTestQuery of [
+    "format_spec excluded files",
+    "ModuleSpec excluded files",
+    "latest excluded files",
+    "contest excluded files",
+  ]) {
+    assert.equal(
+      rankingMultiplier({
+        metadata: testMeta,
+        recall: recall(nonTestQuery),
+        filePath: "tests/test_export.py",
+      }),
+      1.0,
+      `"${nonTestQuery}" must not trigger test intent`,
+    );
+  }
+
+  // Runtime null or oversized filePath degrades cleanly without throwing.
   assert.ok(
-    explicitTestIntent > 1.3,
-    `explicit test query should boost test file (${explicitTestIntent})`,
+    rankingMultiplier({
+      metadata: implMeta,
+      recall: query,
+      filePath: null,
+    }) > 1.3,
+  );
+  const longTestPath = `${"a/".repeat(2500)}tests/test_export.py`;
+  assert.equal(
+    rankingMultiplier({
+      metadata: testMeta,
+      recall: query,
+      filePath: longTestPath,
+    }),
+    1.0,
   );
 });
 

@@ -125,8 +125,11 @@ const MIN_SUBSTRING_TOKEN_LENGTH = 3;
  */
 const MAX_SUBSTRING_TOKENS = 32;
 
-/** Identifier-ish runs, matching how query text is tokenised. */
-const IDENTIFIER_PATTERN = /[A-Za-z_][A-Za-z0-9_]*/g;
+/** Identifier-ish runs, matching how code extraction and queries tokenise. */
+const IDENTIFIER_PATTERN = /[A-Za-z_$][A-Za-z0-9_$]*/g;
+
+/** Splits CamelCase and snake_case words for Markdown heading/scope indexing. */
+const CAMEL_SPLIT_PATTERN = /[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z0-9]+|[A-Z]+/g;
 
 /**
  * Words that carry no locating intent on their own in a code or docs search.
@@ -154,7 +157,7 @@ const STOP_WORDS: ReadonlySet<string> = new Set([
  * (`def f(self, ...)`, `func (c *T) F(ctx) error`, `export async function ...`).
  *
  * Filtered only for signature-only matches so a query containing "error" or
- * "context" still boosts symbols named `handleError` or scoped to `Context`,
+ * "string" still boosts symbols named `handleError` or scoped to `StringPool`,
  * without giving a blanket signature + type-prior boost to every function in a
  * Go, Python, or TypeScript repository.
  */
@@ -219,18 +222,38 @@ const NEUTRAL_WEIGHT = 1;
  * remain at neutral weight (1.0) unless the query names the exact symbol.
  */
 const TEST_FILE_PATH_PATTERN =
-  /(^|\/)(tests?|__tests__|testing|spec|specs)\/|(_test\.go$|\.test\.[a-z0-9]+$|\.spec\.[a-z0-9]+$|(^|\/)test_[^/]+\.py$|_test\.py$|_test\.(cc|cpp|cxx|rs|rb|php)$)/i;
+  /(^|\/)(tests?|__tests__|testing|spec|specs)\/|(_test\.go$|\.test\.[a-z0-9]+$|\.spec\.[a-z0-9]+$|(^|\/)test_[^/]+\.py$|_test\.py$|_spec\.rb$|_test\.(cc|cpp|cxx|rs|rb|php)$)/i;
 
 /**
- * Case-sensitive CamelCase test filename patterns for JVM / .NET / Swift so
- * production classes like `Contest.java` or `Latest.kt` are not misclassified.
+ * Case-sensitive CamelCase test filename patterns for JVM / .NET / Swift / C++ /
+ * PHP so production classes like `Contest.java` or `Latest.kt` are not
+ * misclassified.
  */
 const CAMELCASE_TEST_FILE_PATTERN =
-  /((^|\/)Test[A-Z][^/]*|Tests?)\.(java|kt|cs|swift)$/;
+  /((^|\/)Test[A-Z][^/]*|Tests?)\.(java|kt|cs|swift)$|Tests?\.(cc|cpp|cxx|php)$/;
 
-/** Query cues indicating the caller is intentionally looking for tests. */
-const TEST_INTENT_PATTERN =
+/**
+ * Query cues indicating the caller is intentionally looking for tests,
+ * covering standalone words, `snake_case` (`test_foo`, `mock_client`), and
+ * `camelCase` (`testFoo`, `AuthTest`) while avoiding false positives such as
+ * `contest`, `latest`, `ModuleSpec`, or `format_spec`.
+ */
+const TEST_INTENT_WORD_PATTERN =
   /\b(test|tests|testing|unittest|pytest|jest|vitest|spec|specs|mock|mocks|fixture|fixtures|assert|assertion)\b/i;
+
+const TEST_INTENT_SNAKE_PATTERN =
+  /(?:^|[^A-Za-z0-9])(test|tests|testing|unittest|pytest|jest|vitest|mock|mocks|fixture|fixtures|assert|assertion)(?:$|[^A-Za-z0-9])/i;
+
+const TEST_INTENT_CAMEL_PATTERN =
+  /(?:^|[^A-Za-z0-9])(?:test|Test|mock|Mock|fixture|Fixture|assert|Assert)[A-Z]|[a-z0-9](?:Test|Tests|Mock|Mocks|Fixture|Fixtures)(?:$|[^a-z])/;
+
+function hasExplicitTestIntent(query: string): boolean {
+  return (
+    TEST_INTENT_WORD_PATTERN.test(query) ||
+    TEST_INTENT_SNAKE_PATTERN.test(query) ||
+    TEST_INTENT_CAMEL_PATTERN.test(query)
+  );
+}
 
 /**
  * The largest value rankingMultiplier can return across both code and Markdown
@@ -302,7 +325,7 @@ export function refreshRankingWeightsEnabled(): boolean {
 export type CandidateScoreInput = {
   metadata?: EntityMetadata;
   recall: readonly SearchRecallTrace[];
-  filePath?: string;
+  filePath?: string | null;
 };
 
 /**
@@ -379,7 +402,7 @@ export function rankingMultiplier(
   // Keep them neutral unless the query signals test intent, while still
   // honouring an exact symbol-name lookup without extra type-prior inflation.
   if (
-    candidate.filePath !== undefined &&
+    candidate.filePath != null &&
     !plan.hasTestIntent &&
     isTestFilePath(candidate.filePath)
   ) {
@@ -446,20 +469,11 @@ function queryTokens(
 
   queries.sort();
 
-  // NUL is the separator because the tokeniser can never emit it: identifiers
-  // are [A-Za-z_][A-Za-z0-9_]*, so no token contains it. Two different query
-  // sets therefore cannot collide on a key unless they tokenise identically,
-  // which makes sharing a cache entry harmless. A plain concatenation would
-  // collide ("barfoo" vs ["bar","foo"]) and leak one query's plan into another.
-  return tokenPlanForQueries(
-    queries.join(QUERY_KEY_SEPARATOR),
-    queries,
-    context,
-  );
+  // Prefix single vs multi-query keys and serialize multi-query arrays with
+  // JSON.stringify so raw control characters (including NUL) in a single query
+  // can never collide with a multi-route query set and poison normalizedQueries.
+  return tokenPlanForQueries(`n:${JSON.stringify(queries)}`, queries, context);
 }
-
-/** See the collision argument in queryTokens(). */
-const QUERY_KEY_SEPARATOR = "\u0000";
 
 /**
  * The query terms a candidate is scored against, precomputed once per query.
@@ -493,7 +507,8 @@ const MAX_CACHED_QUERY_LENGTH = 4096;
 /**
  * Cap on single-slot ephemeral caching for oversized queries (e.g. a pasted
  * stack trace) when callers invoke rankingMultiplier() in a tight loop without
- * passing a per-search RankingContext. Bounds retained memory to <= 64 KiB.
+ * passing a per-search RankingContext. Bounds the retained key to <= 65,536
+ * UTF-16 code units; never populated when a per-search RankingContext is given.
  */
 const MAX_EPHEMERAL_QUERY_LENGTH = 65536;
 
@@ -501,7 +516,7 @@ let lastOversizedKey: string | undefined;
 let lastOversizedPlan: TokenPlan | undefined;
 
 function tokenPlanForQuery(query: string, context?: RankingContext): TokenPlan {
-  return lookupOrBuildTokenPlan(query, [query], context);
+  return lookupOrBuildTokenPlan(`1:${query}`, [query], context);
 }
 
 function tokenPlanForQueries(
@@ -523,14 +538,18 @@ function lookupOrBuildTokenPlan(
   }
 
   if (key.length > MAX_CACHED_QUERY_LENGTH) {
-    if (key === lastOversizedKey && lastOversizedPlan !== undefined) {
-      context?.plans.set(key, lastOversizedPlan);
+    if (
+      context === undefined &&
+      key === lastOversizedKey &&
+      lastOversizedPlan !== undefined
+    ) {
       return lastOversizedPlan;
     }
 
     const plan = buildTokenPlan(queries);
-    context?.plans.set(key, plan);
-    if (key.length <= MAX_EPHEMERAL_QUERY_LENGTH) {
+    if (context !== undefined) {
+      context.plans.set(key, plan);
+    } else if (key.length <= MAX_EPHEMERAL_QUERY_LENGTH) {
       lastOversizedKey = key;
       lastOversizedPlan = plan;
     }
@@ -563,7 +582,7 @@ function buildTokenPlan(queries: readonly string[]): TokenPlan {
       all.add(token);
     }
 
-    if (!hasTestIntent && TEST_INTENT_PATTERN.test(query)) {
+    if (!hasTestIntent && hasExplicitTestIntent(query)) {
       hasTestIntent = true;
     }
 
@@ -575,6 +594,10 @@ function buildTokenPlan(queries: readonly string[]): TokenPlan {
         normalizedQueries.push(normalized);
       }
     }
+  }
+
+  if (all.size === 0 && normalizedQueries.length === 0 && !hasTestIntent) {
+    return EMPTY_PLAN;
   }
 
   const substring: string[] = [];
@@ -662,9 +685,19 @@ function lowered(value: string | null | undefined): string | undefined {
 const testPathCache = new Map<string, boolean>();
 const TEST_PATH_CACHE_LIMIT = 4096;
 
-function isTestFilePath(filePath: string): boolean {
-  if (filePath.length === 0) {
+function isTestFilePath(filePath: string | null | undefined): boolean {
+  if (typeof filePath !== "string" || filePath.length === 0) {
     return false;
+  }
+
+  if (filePath.length > MAX_CACHED_QUERY_LENGTH) {
+    const normalized = filePath.includes("\\")
+      ? filePath.replaceAll("\\", "/")
+      : filePath;
+    return (
+      TEST_FILE_PATH_PATTERN.test(normalized) ||
+      CAMELCASE_TEST_FILE_PATTERN.test(normalized)
+    );
   }
 
   const cached = testPathCache.get(filePath);
@@ -697,21 +730,33 @@ function normalizePhrase(value: string): string {
 const wordSetCache = new Map<string, ReadonlySet<string>>();
 const WORD_SET_CACHE_LIMIT = 4096;
 
-function wordSet(loweredText: string): ReadonlySet<string> {
-  if (loweredText.length > MAX_CACHED_QUERY_LENGTH) {
-    return new Set(loweredText.match(IDENTIFIER_PATTERN) ?? []);
+function extractMarkdownWords(rawText: string): ReadonlySet<string> {
+  const words = new Set<string>();
+  for (const match of rawText.matchAll(IDENTIFIER_PATTERN)) {
+    const token = match[0];
+    words.add(token.toLowerCase());
+    for (const part of token.matchAll(CAMEL_SPLIT_PATTERN)) {
+      words.add(part[0].toLowerCase());
+    }
+  }
+  return words;
+}
+
+function wordSet(rawText: string): ReadonlySet<string> {
+  if (rawText.length > MAX_CACHED_QUERY_LENGTH) {
+    return extractMarkdownWords(rawText);
   }
 
-  const cached = wordSetCache.get(loweredText);
+  const cached = wordSetCache.get(rawText);
   if (cached !== undefined) {
     return cached;
   }
 
-  const words = new Set(loweredText.match(IDENTIFIER_PATTERN) ?? []);
+  const words = extractMarkdownWords(rawText);
   if (wordSetCache.size >= WORD_SET_CACHE_LIMIT) {
     wordSetCache.clear();
   }
-  wordSetCache.set(loweredText, words);
+  wordSetCache.set(rawText, words);
 
   return words;
 }
@@ -724,11 +769,17 @@ function markdownPositionBoost(
   metadata: MarkdownEntityMetadata,
   plan: TokenPlan,
 ): number {
-  const heading = lowered(metadata.heading);
-  const scope = lowered(metadata.scope);
+  const rawHeading =
+    typeof metadata.heading === "string" && metadata.heading.length > 0
+      ? metadata.heading
+      : undefined;
+  const rawScope =
+    typeof metadata.scope === "string" && metadata.scope.length > 0
+      ? metadata.scope
+      : undefined;
 
-  if (heading !== undefined && plan.normalizedQueries.length > 0) {
-    const normalizedHeading = normalizePhrase(heading);
+  if (rawHeading !== undefined && plan.normalizedQueries.length > 0) {
+    const normalizedHeading = normalizePhrase(rawHeading);
     if (normalizedHeading.length > 0) {
       const multiWord = normalizedHeading.includes(" ");
       for (const query of plan.normalizedQueries) {
@@ -742,8 +793,9 @@ function markdownPositionBoost(
     }
   }
 
-  const headingWords = heading === undefined ? undefined : wordSet(heading);
-  const scopeWords = scope === undefined ? undefined : wordSet(scope);
+  const headingWords =
+    rawHeading === undefined ? undefined : wordSet(rawHeading);
+  const scopeWords = rawScope === undefined ? undefined : wordSet(rawScope);
 
   let strongestCategory = MATCH_NONE;
   let strongest = 0;

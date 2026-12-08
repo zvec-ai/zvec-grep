@@ -1255,7 +1255,7 @@ function fuseCandidates(
  * The score a candidate must be able to reach to be worth weighting, or 0 when
  * every candidate should be scored.
  *
- * For standard small visibleLimits (e.g. 7-10), maintains a min-heap / insertion
+ * For standard small visibleLimits (e.g. 7-10), maintains a descending insertion
  * window in O(N * limit) without allocating or sorting the entire candidate array.
  */
 function weightingCutoff(
