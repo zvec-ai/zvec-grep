@@ -23,7 +23,7 @@ use zg_engine::{
         context::{ContextOptions, ContextResult, options::RefreshPolicy},
         index::{
             FtsConfigUpdate, IndexOptions, IndexResult,
-            options::{ScanRulesUpdate, WorkspaceChange as IndexChange},
+            options::{ScanRules, ScanRulesUpdate, WorkspaceChange as IndexChange},
         },
         info::{InfoOptions, InfoResult, result::IndexStatusSnapshot},
         relationships::{Direction, RelationshipOptions, RelationshipResult},
@@ -428,19 +428,59 @@ impl WorkspaceRuntimeManager {
     }
 
     /// Returns whether refresh work was scheduled or is already in flight.
-    async fn refresh_index(
+    async fn refresh_index_for_scan(
         &self,
         mut options: IndexOptions,
         wait: bool,
+        scan: Option<Arc<ScanRules>>,
     ) -> Result<bool, EngineError> {
         let root = canonical_root(options.root.as_deref())
             .map_err(WorkspaceRuntimeError::into_engine_error)?;
-        let runtime = self.runtime(root.clone(), &options)?;
-        let reporter = options.on_progress.take();
+        let runtime = self.runtime(root, &options)?;
+        if let Some(scan) = scan {
+            runtime.observe_scan_for_refresh(scan);
+        }
         if !wait {
             // A submitted background job outlives the request that created it.
             options.signal = None;
+            options.on_progress = None;
+            let mut state = lock(&runtime.freshness);
+            if state.background_scan_repair {
+                return Ok(true);
+            }
+            if state.pending_scan.is_some() && state.watch.is_some() {
+                state.background_scan_repair = true;
+                drop(state);
+                let manager = self.clone();
+                tokio::spawn(async move {
+                    loop {
+                        let result = manager
+                            .refresh_runtime(&runtime, options.clone(), true)
+                            .await;
+                        let mut state = lock(&runtime.freshness);
+                        if let Err(error) = result {
+                            warn!(%error, root = %runtime.canonical_root.display(), "background watcher repair failed");
+                        } else if state.pending_scan.is_some() {
+                            continue;
+                        }
+                        state.background_scan_repair = false;
+                        break;
+                    }
+                });
+                return Ok(true);
+            }
         }
+        Box::pin(self.refresh_runtime(&runtime, options, wait)).await
+    }
+
+    async fn refresh_runtime(
+        &self,
+        runtime: &RuntimeActivity,
+        mut options: IndexOptions,
+        wait: bool,
+    ) -> Result<bool, EngineError> {
+        let root = &runtime.canonical_root;
+        let reporter = options.on_progress.take();
         let mut scheduled = false;
         loop {
             let refresh = if wait {
@@ -452,17 +492,17 @@ impl WorkspaceRuntimeManager {
                 refresh
             };
             if !wait
-                && let Some(job) = self.job_for_root(&root)
+                && let Some(job) = self.job_for_root(root)
                 && matches!(job.state, JobState::Queued | JobState::Running)
             {
                 return Ok(true);
             }
-            self.ensure_watching(Arc::clone(&runtime))
+            self.ensure_watching(Arc::clone(runtime))
                 .await
                 .map_err(WorkspaceRuntimeError::into_engine_error)?;
-            self.flush_watcher(&runtime).await?;
+            self.flush_watcher(runtime).await?;
             if !wait
-                && let Some(job) = self.job_for_root(&root)
+                && let Some(job) = self.job_for_root(root)
                 && matches!(job.state, JobState::Queued | JobState::Running)
             {
                 return Ok(true);
@@ -470,7 +510,7 @@ impl WorkspaceRuntimeManager {
             // Apply proofs ourselves as well: completion callbacks can be scheduled
             // after scheduler waiters, and must not cause a duplicate reconciliation.
             if !runtime.settle_completed_jobs(&self.inner.scheduler)
-                || self.inner.scheduler.has_active_root(&root)
+                || self.inner.scheduler.has_active_root(root)
             {
                 if !wait {
                     return Ok(true);
@@ -480,7 +520,7 @@ impl WorkspaceRuntimeManager {
                 drop(refresh);
                 self.inner
                     .scheduler
-                    .wait_for_root_idle_with_progress(&root, reporter.clone())
+                    .wait_for_root_idle_with_progress(root, reporter.clone())
                     .await;
                 runtime
                     .settle_jobs(&self.inner.scheduler, reporter.clone())
@@ -796,7 +836,11 @@ impl WorkspaceRuntimeManager {
             reply.background_refresh = Some(if policy == RefreshPolicy::Off {
                 "off".to_owned()
             } else {
-                match self.refresh_index(options, false).await {
+                let scan = reply
+                    .workspace_index
+                    .as_ref()
+                    .and_then(|index| index.scan.clone());
+                match self.refresh_index_for_scan(options, false, scan).await {
                     Ok(true) => "scheduled".to_owned(),
                     Ok(false) => "idle".to_owned(),
                     Err(error) => {
@@ -843,7 +887,8 @@ impl WorkspaceRuntimeManager {
             let activity = self.runtime(info.root.clone(), &options)?;
             let mut options = options;
             options.root = Some(info.root);
-            self.refresh_index(options, true).await?;
+            let scan = info.workspace_index.map(|index| Arc::new(index.scan));
+            self.refresh_index_for_scan(options, true, scan).await?;
             Ok(Some(activity))
         })
         .await?;
@@ -948,9 +993,11 @@ impl WorkspaceRuntimeManager {
             *lock(&runtime.pending_watcher_configuration) = Some(completed);
         }
         let pending = lock(&runtime.pending_watcher_configuration).clone();
+        let pending_scan = lock(&runtime.freshness).pending_scan.clone();
         let configured_job = pending.as_ref().map(|(id, _)| *id);
         if let Some(handle) = watcher.as_ref()
             && !handle.task.is_finished()
+            && pending_scan.is_none()
             && (configured_job.is_none() || handle.configured_job == configured_job)
         {
             lock(&runtime.pending_watcher_configuration).take();
@@ -989,7 +1036,17 @@ impl WorkspaceRuntimeManager {
             *lock(&runtime.index_template) = template;
             lock(&runtime.pending_watcher_configuration).take();
         }
-        lock(&runtime.freshness).watch = Some(watch);
+        {
+            let mut state = lock(&runtime.freshness);
+            // A later refresh can observe another direct write while registration is in flight.
+            if state.pending_scan.as_ref().map(Arc::as_ptr)
+                == pending_scan.as_ref().map(Arc::as_ptr)
+                || state.pending_scan.as_deref() == Some(&watch.scan)
+            {
+                state.pending_scan = None;
+            }
+            state.watch = Some(watch);
+        }
         runtime.watcher_active.store(true, Ordering::Release);
         let weak_inner = Arc::downgrade(&self.inner);
         let weak_runtime = Arc::downgrade(&runtime);
@@ -1484,6 +1541,16 @@ mod tests {
     use crate::job_scheduler::{IndexExecutor, SchedulerConfig};
 
     use super::WorkspaceRuntimeManager;
+
+    impl WorkspaceRuntimeManager {
+        async fn refresh_index(
+            &self,
+            options: IndexOptions,
+            wait: bool,
+        ) -> Result<bool, EngineError> {
+            self.refresh_index_for_scan(options, wait, None).await
+        }
+    }
 
     #[test]
     fn watch_template_does_not_replay_model_configuration() {

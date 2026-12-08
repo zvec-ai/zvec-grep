@@ -26,7 +26,7 @@ reason = "only a resident process can safely own a background refresh"
 id = "indexed-query-change-observation"
 operation = "query"
 direct = "indexed CLI queries skip the extra workspace scan by default. --check-workspace scans the whole workspace against the index used for the query."
-server = "indexed CLI queries hide workspace status by default. With --check-workspace, fresh requires a healthy index and a reconciled watcher with matching scan rules and uninterrupted registration for the queried root."
+server = "indexed CLI queries hide workspace status by default. With --check-workspace, fresh requires a healthy index and a reconciled watcher with matching scan rules and uninterrupted registration for the queried root. A wait or background refresh replaces a watcher with outdated scan rules and reconciles the workspace under the saved rules."
 reason = "auto uses the daemon when online and direct otherwise. Only the daemon owns a watcher. With --refresh off, a check can report fresh during the debounce window before the daemon processes a delivered event."
 
 [[difference]]
