@@ -53,6 +53,8 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run lint
+      - name: Prepare trusted PDF source records for publisher tests
+        uses: ./.github/actions/retrieval-pdf-sources
       - name: Test Benchmark comment commands and result replies
         run: node --test .github/scripts/bench-comment.test.mjs .github/scripts/retrieval-pr-comment.test.mjs
       - run: npm run format:check

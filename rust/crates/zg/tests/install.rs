@@ -1,6 +1,6 @@
 use std::{fs, net::TcpListener, path::Path, process::Command};
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use tempfile::TempDir;
 
 fn zg() -> Command {
@@ -24,6 +24,286 @@ fn run_ok(command: &mut Command) -> String {
 
 fn json(path: &Path) -> Value {
     serde_json::from_str(&fs::read_to_string(path).expect("read JSON")).expect("valid JSON")
+}
+
+#[test]
+fn antigravity_install_switches_transport_and_preserves_user_settings() {
+    let temporary = TempDir::new().expect("tempdir");
+    let home = temporary.path();
+    let config = home.join(".gemini/config/mcp_config.json");
+    let guidance = home.join(".gemini/AGENTS.md");
+    fs::create_dir_all(config.parent().expect("config parent")).expect("config dir");
+    let original = json!({"mcpServers":{"other":{"command":"other"}}});
+    fs::write(&config, original.to_string()).expect("config");
+    fs::write(&guidance, "# My rules\n").expect("guidance");
+    let command = |action, target| {
+        let mut command = zg();
+        command
+            .args([action, "--target", target, "--yes"])
+            .env("HOME", home)
+            .env("USERPROFILE", home)
+            .env("ZVEC_GREP_HOME", home.join("runtime"))
+            .env("ZVEC_GREP_SERVER_URL", "http://127.0.0.1:9912/mcp");
+        command
+    };
+    for target in ["antigravity", "11"] {
+        run_ok(command("--install", target).args(["--mcp-toolset", "full"]));
+        assert_eq!(
+            json(&config)["mcpServers"]["zvec_grep"],
+            json!({"command":"zg", "args":["--server","--stdio","--mcp-toolset","full"], "timeoutSeconds":600, "x-zvec-grep-managed":true})
+        );
+    }
+    let rules = fs::read_to_string(&guidance).expect("installed guidance");
+    assert_eq!(rules.matches("ZVEC_GREP_AGY_START").count(), 1);
+    assert!(rules.contains("call_mcp_tool"));
+    let mut custom = json(&config);
+    custom["mcpServers"]["zvec_grep"]["disabled"] = json!(true);
+    fs::write(&config, custom.to_string()).expect("custom settings");
+    run_ok(command("--install", "agy").args([
+        "--mcp-transport",
+        "http",
+        "--mcp-tool-timeout",
+        "61",
+    ]));
+    assert_eq!(
+        json(&config)["mcpServers"]["zvec_grep"],
+        json!({"serverUrl":"http://127.0.0.1:9912/mcp","timeoutSeconds":61,"disabled":true,"x-zvec-grep-managed":true})
+    );
+    let mut customized = json(&config);
+    customized["mcpServers"]["zvec_grep"]["headers"] = json!({"Authorization":"test credential"});
+    fs::write(&config, customized.to_string()).expect("custom header");
+    let mut http = command("--install", "agy");
+    http.args(["--mcp-transport", "http", "--mcp-tool-timeout", "61"]);
+    run_ok(&mut http);
+    assert_eq!(json(&config), customized);
+    run_ok(http.env("ZVEC_GREP_SERVER_URL", "http://127.0.0.1:9913/mcp"));
+    let switched = json(&config);
+    assert_eq!(
+        switched["mcpServers"]["zvec_grep"]["serverUrl"],
+        "http://127.0.0.1:9913/mcp"
+    );
+    assert!(switched["mcpServers"]["zvec_grep"].get("headers").is_none());
+    for _ in 0..2 {
+        run_ok(command("--uninstall", "antigravity").env_remove("ZVEC_GREP_SERVER_URL"));
+        assert_eq!(json(&config), original);
+        assert_eq!(
+            fs::read_to_string(&guidance).expect("rules").trim(),
+            "# My rules"
+        );
+    }
+    let foreign = json!({"mcpServers":{"zvec_grep":{"serverUrl":"http://127.0.0.1:9912/mcp","disabled":true,"headers":{"X-Test":"user"}}}});
+    fs::write(&config, foreign.to_string()).expect("foreign server");
+    let result = command("--install", "antigravity")
+        .output()
+        .expect("run zg");
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("--force"));
+    run_ok(&mut command("--uninstall", "antigravity"));
+    assert_eq!(json(&config), foreign);
+    run_ok(command("--install", "antigravity").arg("--force"));
+    assert_eq!(json(&config)["mcpServers"]["zvec_grep"]["command"], "zg");
+}
+
+#[test]
+fn antigravity_edits_commented_config_in_place() {
+    let temporary = TempDir::new().expect("tempdir");
+    let home = temporary.path();
+    let config = home.join(".gemini/config/mcp_config.json");
+    fs::create_dir_all(config.parent().expect("parent")).expect("config dir");
+    let other = r#""other": {"command": "other", /* user settings */},"#;
+    let header = "\u{feff}{\n  // my servers\n";
+    fs::write(
+        &config,
+        format!("{header}  \"mcpServers\": {{\n    {other}\n  }},\n}}\n"),
+    )
+    .expect("config");
+    let command = |action| {
+        let mut command = zg();
+        command
+            .args([action, "--target", "agy", "--yes"])
+            .env("HOME", home)
+            .env("USERPROFILE", home);
+        command
+    };
+    run_ok(&mut command("--install"));
+    let installed = fs::read_to_string(&config).expect("installed");
+    assert!(installed.starts_with(header) && installed.contains(other));
+    let annotated = installed.replace("\"timeoutSeconds\"", "/* my timeout */ \"timeoutSeconds\"");
+    assert_ne!(annotated, installed);
+    fs::write(&config, annotated).expect("annotated config");
+    let mut update = command("--install");
+    update.args(["--mcp-tool-timeout", "61"]);
+    run_ok(&mut update);
+    let updated = fs::read_to_string(&config).expect("updated");
+    assert!(updated.contains("/* my timeout */ \"timeoutSeconds\": 61"));
+    run_ok(&mut update);
+    assert_eq!(fs::read_to_string(&config).expect("reinstalled"), updated);
+    run_ok(&mut command("--uninstall"));
+    let remaining = fs::read_to_string(&config).expect("uninstalled");
+    assert!(remaining.starts_with(header) && remaining.contains(other));
+    assert!(!remaining.contains("\"zvec_grep\""));
+    run_ok(&mut command("--uninstall"));
+    assert_eq!(
+        fs::read_to_string(&config).expect("uninstalled again"),
+        remaining
+    );
+}
+
+#[test]
+fn antigravity_rejects_ambiguous_config_edits_without_changing_either_file() {
+    let temporary = TempDir::new().expect("tempdir");
+    let home = temporary.path();
+    let config = home.join(".gemini/config/mcp_config.json");
+    fs::create_dir_all(config.parent().expect("parent")).expect("config dir");
+    let rules = home.join(".gemini/AGENTS.md");
+    let guidance = "<!-- ZVEC_GREP_AGY_START -->\nold instructions\n<!-- ZVEC_GREP_AGY_END -->\n";
+    fs::write(&rules, guidance).expect("guidance");
+    for (action, source, key) in [
+        (
+            "--install",
+            r#"{"mcpServers":{"zvec_grep":{"x-zvec-grep-managed":true,"serverUrl":"http://localhost:8881/mcp","headers":{},"headers":{"Authorization":"old token"}}}}"#,
+            "headers",
+        ),
+        (
+            "--uninstall",
+            r#"{"mcpServers":{"other":{},"zvec_grep":{"command":"handwritten"},"zvec_grep":{"x-zvec-grep-managed":true}}}"#,
+            "zvec_grep",
+        ),
+        (
+            "--uninstall",
+            r#"{"mcpServers":{"zvec_grep":{"x-zvec-grep-managed":true},"zvec_grep":{"command":"handwritten"}}}"#,
+            "zvec_grep",
+        ),
+        (
+            "--uninstall",
+            r#"{"mcpServers":{"other":{}},"mcpServers":{"zvec_grep":{"x-zvec-grep-managed":true}}}"#,
+            "mcpServers",
+        ),
+    ] {
+        fs::write(&config, source).expect("config");
+        let mut command = zg();
+        command
+            .args([action, "--target", "agy", "--yes"])
+            .env("HOME", home)
+            .env("USERPROFILE", home);
+        if action == "--install" {
+            command
+                .args(["--mcp-transport", "http"])
+                .env("ZVEC_GREP_SERVER_URL", "http://localhost:8882/mcp");
+        }
+        let output = command.output().expect("run");
+        assert!(!output.status.success());
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .contains(&format!("duplicate property \"{key}\""))
+        );
+        assert_eq!(
+            fs::read_to_string(&config).expect("config after error"),
+            source
+        );
+        assert_eq!(
+            fs::read_to_string(&rules).expect("rules after error"),
+            guidance
+        );
+    }
+}
+
+#[test]
+fn antigravity_detects_each_ide_launcher_before_config_exists() {
+    for name in ["agy-ide", "antigravity-ide"] {
+        let temporary = TempDir::new().expect("tempdir");
+        let home = temporary.path();
+        let bin = home.join("bin");
+        fs::create_dir(&bin).expect("bin");
+        let launcher = bin.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+        fs::write(&launcher, "").expect("launcher");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).expect("permissions");
+        }
+        let config = home.join(".gemini/config/mcp_config.json");
+        assert!(!config.exists());
+        run_ok(
+            zg().args(["--install", "--yes"])
+                .env("HOME", home)
+                .env("USERPROFILE", home)
+                .env("PATH", &bin)
+                .env("PATHEXT", ".EXE")
+                .env("QODER_IDE_EXECUTABLE", bin.join("qoder-ide"))
+                .env("GROK_HOME", home.join(".grok"))
+                .env("PI_CODING_AGENT_DIR", home.join(".pi"))
+                .env("VSCODE_USER_DIR", home.join("vscode"))
+                .env("ZVEC_GREP_HOME", home.join("runtime")),
+        );
+        assert_eq!(
+            json(&config)["mcpServers"]["zvec_grep"]["command"],
+            "zg",
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn antigravity_uninstall_preserves_unmarked_rules_and_rolls_back_on_config_failure() {
+    let temporary = TempDir::new().expect("tempdir");
+    let home = temporary.path();
+    let config = home.join(".gemini/config/mcp_config.json");
+    let rules = home.join(".gemini/AGENTS.md");
+    fs::create_dir_all(config.parent().expect("parent")).expect("config dir");
+    let user_rules = b"\xef\xbb\xbfMy rules  \r\n\r\n<!-- ZVEC_GREP_START -->\r\nOther client instructions\r\n<!-- ZVEC_GREP_END -->\r\n";
+    fs::write(&rules, user_rules).expect("user rules");
+    let mut uninstall = zg();
+    uninstall
+        .args(["--uninstall", "--target", "agy", "--yes"])
+        .env("HOME", home)
+        .env("USERPROFILE", home);
+    run_ok(&mut uninstall);
+    assert_eq!(fs::read(&rules).expect("unmarked rules"), user_rules);
+    run_ok(
+        zg().args(["--install", "--target", "agy", "--yes"])
+            .env("HOME", home)
+            .env("USERPROFILE", home),
+    );
+    let before = fs::read(&rules).expect("managed rules");
+    assert!(before.ends_with(b"Other client instructions\r\n<!-- ZVEC_GREP_END -->\r\n"));
+    let installed = fs::read(&config).expect("managed config");
+    fs::write(&config, "{invalid").expect("broken config");
+    assert!(!uninstall.output().expect("run zg").status.success());
+    assert_eq!(fs::read(&rules).expect("restored rules"), before);
+    assert_eq!(
+        fs::read_to_string(&config).expect("original config"),
+        "{invalid"
+    );
+    fs::write(&config, installed).expect("repair config");
+    run_ok(&mut uninstall);
+    assert_eq!(fs::read(&rules).expect("uninstalled rules"), user_rules);
+}
+
+#[test]
+fn antigravity_rejects_http_token_env_before_modifying_any_target() {
+    let temporary = TempDir::new().expect("tempdir");
+    let home = temporary.path();
+    let output = zg()
+        .args([
+            "--install",
+            "--target",
+            "cursor,agy",
+            "--yes",
+            "--mcp-transport",
+            "http",
+            "--mcp-token-env",
+            "TEST_TOKEN",
+        ])
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .env("CURSOR_CONFIG_DIR", home.join(".cursor"))
+        .output()
+        .expect("run zg");
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("does not support --mcp-token-env"));
+    assert!(!home.join(".cursor/mcp.json").exists());
+    assert!(!home.join(".gemini/config/mcp_config.json").exists());
 }
 
 #[test]

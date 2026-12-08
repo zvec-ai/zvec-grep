@@ -1132,6 +1132,8 @@ fn search_uses_workspace_runtime(toolset: &str) -> Result<(), Box<dyn Error>> {
     let source = workspace.path().join("source.txt");
     std::fs::write(&source, "orchard documentation")?;
     // Build before starting the daemon so only search can activate its runtime.
+    let rules = home.path().join("scan.ignore");
+    std::fs::write(&rules, "")?;
     let indexed = Command::new(&binary)
         .current_dir(workspace.path())
         .env("ZVEC_GREP_HOME", home.path())
@@ -1145,6 +1147,8 @@ fn search_uses_workspace_runtime(toolset: &str) -> Result<(), Box<dyn Error>> {
             "qwen/text-embedding-v4",
             "--endpoint",
             &endpoint,
+            "--ignore-file",
+            path_text(&rules)?,
         ])
         .output()?;
     assert_command_success(&indexed);
@@ -1214,7 +1218,11 @@ fn search_uses_workspace_runtime(toolset: &str) -> Result<(), Box<dyn Error>> {
         assert!(!missing.path().join(".zvec-grep").exists());
     }
     std::fs::write(&source, "vineyard documentation")?;
+    // An eventual MCP read must still return the indexed hit when scan-only rules are invalid.
+    std::fs::write(&rules, [0xff])?;
     let response = search(workspace.path(), "orchard", "eventual", false)?;
+    assert!(response.contains("freshness: possibly_stale"), "{response}");
+    std::fs::write(&rules, "")?;
     assert!(response.contains("source.txt"), "{response}");
     assert!(response.contains("orchard documentation"), "{response}");
     assert!(response.contains("status: possibly_stale"), "{response}");
@@ -1273,6 +1281,56 @@ fn search_uses_workspace_runtime(toolset: &str) -> Result<(), Box<dyn Error>> {
         "failed refresh reported success: {response}"
     );
     assert!(!response.contains("freshness: fresh"), "{response}");
+    assert_command_success(&guard.stop()?);
+    Ok(())
+}
+
+#[test]
+fn stdio_bridge_forwards_daemon_error_and_serves_next_request() -> Result<(), Box<dyn Error>> {
+    let _permit = server_test_permit();
+    let binary = PathBuf::from(env!("CARGO_BIN_EXE_zg"));
+    let home = TempDir::new()?;
+    let (mut guard, _) = start_server(&binary, &home, "full", None, |_| {})?;
+    let mut bridge = StdioBridge::spawn(&binary, home.path(), &guard.listen)?;
+    let version = "2026-07-28";
+    let init = bridge.request(&json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": version, "capabilities": {},
+            "clientInfo": { "name": "stdio-error-test", "version": "1" }
+        }
+    }))?;
+    assert_eq!(init["result"]["protocolVersion"], version);
+    bridge.notify(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))?;
+
+    let error = bridge.request(&json!({
+        "jsonrpc": "2.0", "id": "invalid", "method": "tools/list", "params": {}
+    }))?;
+    assert_eq!(error["error"]["code"], -32602);
+    let message = error["error"]["message"]
+        .as_str()
+        .ok_or("missing error message")?;
+    assert!(
+        message.contains("io.modelcontextprotocol/protocolVersion"),
+        "{error}"
+    );
+    assert!(
+        message.contains("io.modelcontextprotocol/clientCapabilities"),
+        "{error}"
+    );
+
+    let list = bridge.request(&json!({
+        "jsonrpc": "2.0", "id": "valid", "method": "tools/list", "params": { "_meta": {
+            "io.modelcontextprotocol/protocolVersion": version,
+            "io.modelcontextprotocol/clientCapabilities": {}
+        }}
+    }))?;
+    assert!(
+        list["result"]["tools"]
+            .as_array()
+            .is_some_and(|tools| !tools.is_empty()),
+        "{list}"
+    );
+    bridge.close()?;
     assert_command_success(&guard.stop()?);
     Ok(())
 }
@@ -1719,6 +1777,29 @@ fn assert_status_coverage(output: &str, expected: &str) {
     assert!(coverage.ends_with(expected), "{output}");
 }
 
+fn assert_incomplete_index(
+    run: &impl Fn(&[&str]) -> std::io::Result<Output>,
+    mode: &str,
+) -> Result<(), Box<dyn Error>> {
+    let status = status_after_index(run, mode)?;
+    assert_eq!(status.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&status.stdout);
+    assert_status_coverage(&stdout, "50%  1 / 2 files (failed files)");
+    if mode == "server" {
+        let checked = run(&[
+            "--fts",
+            "absentword",
+            "--refresh",
+            "off",
+            "--check-workspace",
+        ])?;
+        assert_command_success(&checked);
+        assert_eq!(checked.stdout, b"No matches.\n");
+        assert_eq!(checked.stderr, b"status: possibly_stale\n");
+    }
+    Ok(())
+}
+
 fn index_failures_match_readiness_and_recover(mode: &str) -> Result<(), Box<dyn Error>> {
     let binary = PathBuf::from(env!("CARGO_BIN_EXE_zg"));
     let home = TempDir::new()?;
@@ -1786,10 +1867,7 @@ fn index_failures_match_readiness_and_recover(mode: &str) -> Result<(), Box<dyn 
             stdout.contains(&format!("failed\t{failed_path}:")),
             "{stdout}"
         );
-        let status = status_after_index(&run, mode)?;
-        assert_eq!(status.status.code(), Some(1));
-        let stdout = String::from_utf8_lossy(&status.stdout);
-        assert_status_coverage(&stdout, "50%  1 / 2 files (failed files)");
+        assert_incomplete_index(&run, mode)?;
         std::fs::write(&broken, "Recovered readable nebula documentation.\n")?;
         embedding.fail.store(false, Ordering::Release);
         let recovered = run(&index_args)?;

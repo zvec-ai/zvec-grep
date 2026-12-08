@@ -11,7 +11,7 @@ import subprocess
 from evidence import missing_round_evidence, save
 from report import generate
 from run import ROOT, environment, inventory, run
-from measurement import case_identity, case_path, experiment_config, fingerprint
+from measurement import case_identity, case_path, experiment_config, fingerprint, unsupported_reason
 
 
 def bind_manifest(output, configuration):
@@ -33,10 +33,10 @@ def bind_manifest(output, configuration):
 def unsupported_case(output, case, metadata, identity):
     """Skip only a catalog-proven capability mismatch, never an observed fallback."""
     path = case_path(output,case)/"case-status.json"
-    unsupported = metadata["backend"] == "model2vec" and case["device"] != "cpu"
+    reason = unsupported_reason(case, metadata)
     if path.exists():
         record = json.loads(path.read_text())
-        if (not unsupported or record.get("status") != "unsupported"
+        if (not reason or record.get("reason") != reason or record.get("status") != "unsupported"
                 or record.get("case_key") != case
                 or record.get("experiment_fingerprint") != identity
                 or record.get("case_fingerprint") != case_identity(identity,case,None)):
@@ -44,12 +44,12 @@ def unsupported_case(output, case, metadata, identity):
         if any(path.parent.glob("r*/result.json")):
             raise RuntimeError(f"Capability skip conflicts with measured rounds: {path.parent}")
         return True
-    if not unsupported:
+    if reason is None:
         return False
     if any(path.parent.glob("r*/result.json")):
         raise RuntimeError(f"Cannot replace measured rounds with a capability skip: {path.parent}")
     path.parent.mkdir(parents=True,exist_ok=True)
-    save(path,dict(schema_version=5,status="unsupported",reason="model2vec supports CPU execution only",
+    save(path,dict(schema_version=6,status="unsupported",reason=reason,
                    case_key=case,experiment_fingerprint=identity,
                    case_fingerprint=case_identity(identity,case,None),
                    requested_device=case["device"]))
@@ -65,7 +65,7 @@ def prepare(args, models, env, info):
         command = list(info["command"])
         command[1] = "models::tests::model_micro_bench::support::prepare_artifacts"
         case_env = dict(env, ZG_MODEL_BENCH_MODEL=model["model"], ZG_MODEL_BENCH_CACHE=str(args.cache.resolve()),
-                        ZG_MODEL_BENCH_DEVICE="cpu", ZG_MODEL_BENCH_CONCURRENCY="1")
+                        ZG_MODEL_BENCH_DEVICE="cpu")
         print(f"Preparing {model['model']}", flush=True)
         try:
             with (target/f"{tag}.stdout.log").open("w") as out, (target/f"{tag}.stderr.log").open("w") as err:
@@ -88,32 +88,24 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--models", nargs="+", help="Default: all local catalog models")
     parser.add_argument("--devices", nargs="+", choices=["cpu", "metal", "cuda"], default=["cpu", "metal"])
-    parser.add_argument("--embedding-concurrency", nargs="+", default=["default", "1", "2", "4", "8"])
     parser.add_argument("--lengths", nargs="+", type=int, default=[32,256,1024],
-                        help="Input length L in whitespace-separated words; capped to catalog limit, then deduplicated")
+                        help="Input length L in whitespace-separated words")
     parser.add_argument("--batch-sizes", nargs="+", type=int, default=[1,4,16],
-                        help="Inputs per batch; capped to each model limit, then deduplicated")
+                        help="Inputs per request; sizes above the model limit are recorded as unsupported")
     parser.add_argument("--prepare-only", action="store_true")
     parser.add_argument("--smoke", action="store_true")
     parser.add_argument("--timeout", type=int, default=1800)
-    parser.add_argument("--clients", type=int, help="Fixed client count independent of runtime admission")
-    parser.add_argument("--server-concurrency", type=int,
-                        help="Use resident model pools with this server capacity; omitted: direct mode")
-    parser.add_argument("--ort-thread-budget", type=int,
-                        help="Global ORT intra-op threads; omitted: production automatic default")
+    parser.add_argument("--clients", type=int, nargs="+", default=[1, 2, 4, 8],
+                        help="K independent callers sharing one resident model (default: 1 2 4 8)")
     parser.add_argument("--rounds", type=int, default=1, help="Independent rounds per case (default: 1)")
     parser.add_argument("--seed", type=int, default=1729)
     parser.add_argument("--cooldown", type=float, default=2, help="Idle seconds between measured processes")
     args = parser.parse_args()
     if args.rounds < 1 or args.cooldown < 0:
         parser.error("rounds must be positive and cooldown nonnegative")
-    if any(value is not None and value < 1 for value in (args.server_concurrency, args.ort_thread_budget, args.clients)):
-        parser.error("server concurrency, thread budget and clients must be positive")
-    if len(set(args.devices)) != len(args.devices) or len(set(args.embedding_concurrency)) != len(args.embedding_concurrency):
-        parser.error("devices and concurrency values must not contain duplicates")
-    if any(v != "default" and (not v.isdecimal() or int(v) <= 0) for v in args.embedding_concurrency):
-        parser.error("embedding concurrency must be default or a positive integer")
-    for name,values in (("lengths",args.lengths),("batch sizes",args.batch_sizes)):
+    if len(set(args.devices)) != len(args.devices):
+        parser.error("devices must not contain duplicates")
+    for name,values in (("lengths",args.lengths),("batch sizes",args.batch_sizes),("clients",args.clients)):
         if any(v < 1 for v in values) or len(set(values)) != len(values):
             parser.error(f"{name} must be distinct positive integers")
     env, info = environment(args.build_json.resolve())
@@ -144,7 +136,7 @@ def main():
             case = copy.copy(args)
             case.model, case.device, case.metadata = entry["model"], entry["device"], metadata[entry["model"]]
             case.input_tokens,case.batch_size = entry["input_tokens"],entry["batch_size"]
-            budget = entry["budget"]
+            case.clients = entry["clients"]
             case.round_index = round_index
             case.experiment_fingerprint = identity
             case.case_fingerprint = case_identity(identity,entry,round_index)
@@ -160,9 +152,9 @@ def main():
                 continue
             time.sleep(args.cooldown)
             print(json.dumps(dict(round=round_index, rounds=args.rounds, model=case.model,
-                                  device=case.device,concurrency=budget,input_tokens=case.input_tokens,
+                                  device=case.device,clients=case.clients,input_tokens=case.input_tokens,
                                   batch_size=case.batch_size)), flush=True)
-            outcomes.append(run(case, budget, env, info))
+            outcomes.append(run(case, env, info))
             generate(args.output)
     generate(args.output)
     raise SystemExit(0 if all(outcomes) else 1)

@@ -7,14 +7,14 @@ import os
 from execution import validate_execution
 
 PHASES = ("embedding",)
-POLICY = dict(schema_version=5, cpu_window_seconds=1.0, maximum_sample_gap_seconds=0.25,
+POLICY = dict(schema_version=6, cpu_window_seconds=1.0, maximum_sample_gap_seconds=0.25,
               background_threshold_cores=1.0, background_warning_fraction=0.1,
               minimum_batches=100, minimum_warmup_worker_waves=3,
               minimum_p95_samples=100, minimum_p99_samples=1000,
               isolation="fresh process and runtime manager per round",
               input_format="fixed Document template; nominal input size, no tokenizer or output correctness checks",
               input_length_semantics="nominal",
-              concurrency="production runtime execution budget and admission workers; batch size independent",
+              concurrency="K independent closed-loop callers sharing one resident model",
               execution_diagnostics="optional backend-neutral snapshots; measured counter deltas; runtime peaks include warmup",
               corpus_schedule="deterministic inputs with L whitespace-separated words; closed-loop shared work queue")
 
@@ -27,8 +27,8 @@ def profile(smoke):
                 minimum_batches=3 if smoke else POLICY["minimum_batches"])
 
 
-def matrix_cases(models, devices, budgets, lengths, batch_sizes):
-    """Resolve configured input scales and batch sizes from catalog limits."""
+def matrix_cases(models, devices, concurrency, lengths, batch_sizes, *, legacy=False):
+    """Keep requested v6 shapes exact. Archived v5 matrices used catalog-clamped tiers."""
     if not lengths or not batch_sizes or any(n <= 0 for n in [*lengths,*batch_sizes]):
         raise ValueError("nominal input lengths and batch sizes must be positive")
     cases = []
@@ -36,17 +36,32 @@ def matrix_cases(models, devices, budgets, lengths, batch_sizes):
         token_limit, batch_limit = model["max_input_tokens"], model["max_batch_size"]
         if token_limit <= 0 or batch_limit <= 0:
             raise ValueError("catalog limits must be positive")
+        model_lengths = sorted({min(n, token_limit) for n in lengths}) if legacy else lengths
+        model_batches = sorted({min(n, batch_limit) for n in batch_sizes}) if legacy else batch_sizes
         for device in devices:
-            for length in sorted({min(n,token_limit) for n in lengths}):
-                for batch in sorted({min(n,batch_limit) for n in batch_sizes}):
-                    for budget in budgets:
-                        cases.append(dict(model=model["model"],device=device,budget=str(budget),
-                                          input_tokens=length,batch_size=batch))
+            for length in model_lengths:
+                for batch in model_batches:
+                    for value in concurrency:
+                        case = dict(model=model["model"], device=device, input_tokens=length, batch_size=batch)
+                        if legacy:
+                            case["budget"] = str(value)
+                        else:
+                            case["clients"] = value
+                        cases.append(case)
     return cases
 
 
+def unsupported_reason(case, model):
+    if model["backend"] == "model2vec" and case["device"] != "cpu":
+        return "model2vec supports CPU execution only"
+    if "clients" in case and case["batch_size"] > model["max_batch_size"]:
+        return f"requested batch exceeds catalog maximum {model['max_batch_size']}"
+    return None
+
+
 def case_path(root, case, round_index=None):
-    path = root/case["model"].split("/",1)[1]/case["device"]/f'l{case["input_tokens"]}'/f'b{case["batch_size"]}'/f'c{case["budget"]}'
+    workload = f'k{case["clients"]}' if "clients" in case else f'c{case["budget"]}'
+    path = root/case["model"].split("/",1)[1]/case["device"]/f'l{case["input_tokens"]}'/f'b{case["batch_size"]}'/workload
     return path/f"r{round_index:02d}" if round_index is not None else path
 
 
@@ -60,13 +75,10 @@ def fingerprint(value):
 
 def experiment_config(args, info, models):
     return dict(policy=POLICY, profile=profile(args.smoke), rounds=args.rounds, seed=args.seed,
-                benchmark_controls=dict(clients=getattr(args,"clients",None),
-                                        server_concurrency=getattr(args,"server_concurrency",None),
-                                        ort_thread_budget=getattr(args,"ort_thread_budget",None)),
                 cooldown_seconds=args.cooldown, timeout_seconds=args.timeout,
-                budgets=args.embedding_concurrency, devices=args.devices, models=models,
+                clients=args.clients, devices=args.devices, models=models,
                 lengths=args.lengths, batch_sizes=args.batch_sizes,
-                cases=matrix_cases(models,args.devices,args.embedding_concurrency,args.lengths,args.batch_sizes),
+                cases=matrix_cases(models,args.devices,args.clients,args.lengths,args.batch_sizes),
                 cache=str(args.cache.resolve()),
                 provenance={key: info[key] for key in ("binary_sha256", "source_sha256", "cargo_lock_sha256",
                     "features", "build_profile", "rustc", "build_environment", "ort", "machine")},
@@ -74,7 +86,8 @@ def experiment_config(args, info, models):
                     ("OMP_NUM_THREADS", "OMP_THREAD_LIMIT", "OMP_DYNAMIC", "OMP_WAIT_POLICY", "KMP_BLOCKTIME",
                      "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "VECLIB_MAXIMUM_THREADS",
                      "RAYON_NUM_THREADS", "TOKENIZERS_PARALLELISM", "CUDA_VISIBLE_DEVICES",
-                     "ZVEC_GREP_LLAMA_THREADS_PER_CONTEXT")})
+                     "ZVEC_GREP_LLAMA_THREADS_PER_CONTEXT", "ZVEC_GREP_LLAMA_CONTEXT_PARALLELISM",
+                     "ZVEC_GREP_EMBEDDING_CONCURRENCY", "ZVEC_GREP_ORT_THREAD_BUDGET")})
 
 
 def resource_summary(samples, logical_cpus):
@@ -148,7 +161,7 @@ def validate_accounting(result, requests, input_tokens, batch_size):
     if result is None:
         return ["missing benchmark result"]
     errors = []
-    if (result.get("schema_version") != 5 or result.get("input_tokens") != input_tokens
+    if (result.get("schema_version") not in (5, 6) or result.get("input_tokens") != input_tokens
             or result.get("batch_size") != batch_size):
         errors.append("recorded case configuration does not match requested case")
     summary = result.get("embedding", {})
@@ -158,6 +171,18 @@ def validate_accounting(result, requests, input_tokens, batch_size):
     rows = requests.get("embedding", [])
     if set(requests) != {"embedding"} or not rows:
         return errors+["missing embedding rows or unexpected phases"]
+    if result.get("schema_version") == 6:
+        k = result.get("clients")
+        last_finish = {}
+        for row in sorted(rows, key=lambda r:r["issued_ns"]):
+            client = row.get("client")
+            if type(k) is not int or type(client) is not int or not 0 <= client < k:
+                errors.append("embedding: request has invalid client ID")
+                break
+            if row["issued_ns"] < last_finish.get(client, 0):
+                errors.append("embedding: overlapping requests from one client")
+                break
+            last_finish[client] = row["finished_ns"]
     statuses = [r.get("status") for r in rows]
     if any(s not in ("completed", "timeout", "error") for s in statuses):
         errors.append("embedding: unknown status")

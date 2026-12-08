@@ -18,7 +18,7 @@ use tokio_util::sync::CancellationToken;
 use super::{IndexStore, StoreState, graph_disabled, graph_error};
 use crate::{
     EngineError, EngineResult,
-    domain::FileId,
+    domain::{FileFormat, FileId, formats_for_path},
     storage::{
         graph::{
             DeclaredBinding, EntityRecord, ImportReference, NameIndexEntry, PendingRefPage,
@@ -72,7 +72,18 @@ impl ResolutionSnapshot {
     /// every platform. Hidden files have no path: their specifiers must not
     /// anchor imports.
     pub(crate) fn file_path(&self, file_id: u32) -> Option<&str> {
-        self.paths.indexed_by_id.get(&file_id).map(String::as_str)
+        self.paths
+            .indexed_by_id
+            .get(&file_id)
+            .map(|file| file.path.as_str())
+    }
+
+    /// All formats the indexed file's name can represent (including shared headers).
+    pub(crate) fn file_formats(&self, file_id: u32) -> Option<&[FileFormat]> {
+        self.paths
+            .indexed_by_id
+            .get(&file_id)
+            .map(|file| file.formats.as_slice())
     }
 
     /// The Indexed file owning `relative_path`, or `None` when absent or hidden.
@@ -159,11 +170,18 @@ struct PathIndex {
     /// IDs of files that finished indexing.
     indexed: HashSet<u32>,
     /// Path of every Indexed file, by ID.
-    indexed_by_id: HashMap<u32, String>,
+    indexed_by_id: HashMap<u32, IndexedPath>,
     /// ID of every Indexed file, by path.
     indexed_by_path: HashMap<String, u32>,
     /// Path of every file snapshot, including unfinished ones.
     known: HashSet<String>,
+}
+
+struct IndexedPath {
+    path: String,
+    /// File formats of each candidate's file, read once per file instead of
+    /// re-parsing the path for every reference that names the same symbol.
+    formats: Vec<FileFormat>,
 }
 
 impl PathIndex {
@@ -178,7 +196,13 @@ impl PathIndex {
             if file.index_status().is_indexed() {
                 let id = file.id().get();
                 index.indexed.insert(id);
-                index.indexed_by_id.insert(id, path.clone());
+                index.indexed_by_id.insert(
+                    id,
+                    IndexedPath {
+                        path: path.clone(),
+                        formats: formats_for_path(std::path::Path::new(&path)),
+                    },
+                );
                 index.indexed_by_path.insert(path.clone(), id);
             }
             index.known.insert(path);

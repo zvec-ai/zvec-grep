@@ -2788,6 +2788,7 @@ mod tests {
                 vec![Path::new("main.rs")]
             );
             let status = result.indexing.expect("stale index status");
+            assert_eq!(result.freshness.as_deref(), Some("possibly_stale"));
             assert_eq!(
                 (status.state.as_str(), status.completed, status.total),
                 ("idle", Some(1), Some(2))

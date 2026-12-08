@@ -12,8 +12,8 @@ from unittest.mock import patch
 import report
 import suite
 from evidence import publish_round, save
-from execution import COUNTERS, validate_controls
-from measurement import case_identity, case_path, checked_accounting, fingerprint, resource_summary, validate_accounting
+from execution import COUNTERS, validate_clients, validate_controls
+from measurement import case_identity, case_path, checked_accounting, fingerprint, matrix_cases, resource_summary, unsupported_reason, validate_accounting
 from run import clock
 from verify import check_table, verify
 
@@ -74,6 +74,19 @@ class AccountingTests(unittest.TestCase):
 
     def validate(self):
         return validate_accounting(self.result,self.rows,32,4)
+
+    def test_client_ids_allow_overlap_between_independent_callers_only(self):
+        self.result.update(schema_version=6, clients=2)
+        for row in self.rows["embedding"]:
+            row["client"] = row["id"] % 2
+        self.assertEqual(self.validate(), [])
+        first, second = self.rows["embedding"][:2]
+        first["finished_ns"] += 1
+        self.assertEqual(self.validate(), [])
+        second["client"] = first["client"]
+        self.assertIn("embedding: overlapping requests from one client", self.validate())
+        second["client"] = 2
+        self.assertIn("embedding: request has invalid client ID", self.validate())
 
     def test_rates_count_returned_vectors_without_validating_model_output(self):
         self.assertEqual(self.validate(),[])
@@ -199,6 +212,40 @@ class AccountingTests(unittest.TestCase):
 
 
 class WorkflowTests(unittest.TestCase):
+    def test_workload_keeps_requested_words_batches_and_clients(self):
+        model = dict(model="local/test",backend="transformers",max_input_tokens=32,max_batch_size=4)
+        cases = matrix_cases([model], ["cpu"], [1,8], [64], [1,16])
+        self.assertEqual([(c["input_tokens"],c["batch_size"],c["clients"]) for c in cases],
+                         [(64,1,1),(64,1,8),(64,16,1),(64,16,8)])
+        self.assertIsNone(unsupported_reason(cases[0], model))
+        self.assertIn("catalog maximum 4", unsupported_reason(cases[2], model))
+
+    def test_independent_workload_report_shows_counts_percentiles_and_quality(self):
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            case = dict(model="local/test",device="cpu",clients=8,input_tokens=32,batch_size=1)
+            folder = case_path(root,case,1)
+            self.assertEqual(folder.parent.name,"k8")
+            folder.mkdir(parents=True)
+            bench = dict(schema_version=6,clients=8,active_leases=8,cached_runtimes=1,runtime_mode="server",
+                         embedding=dict(issued=10,completed=10,errors=0,timeout=0,minimum_sample_met=False,
+                                        vectors_per_second=5,call_latency=dict(p50_ms=20,p95_ms=None)))
+            self.assertEqual(validate_clients(bench,8),[])
+            self.assertTrue(validate_clients(dict(bench,active_leases=1),8))
+            save(folder/"result.json",dict(schema_version=6,protocol_pass=True,benchmark=bench,
+                 experiment_fingerprint="x",case_fingerprint=case_identity("x",case,1),
+                 phase_quality=dict(embedding=dict(background=dict(warning=True),sampling_valid=True))))
+            row, aggregate = report.summarize_case(root,case,1,"x")
+            self.assertIn("K=8",row[0])
+            self.assertEqual(row[1:4],["20.000","N/A","5.00"])
+            self.assertEqual(row[-3:-1],[10,0])
+            for message in ("样本目标未达","后台负载告警"):
+                self.assertIn(message,row[-1])
+            report.render_html(root,"# Test",[row],[aggregate],report.HEADERS)
+            self.assertIn("<td>"+row[-1]+"</td>",(root/"REPORT.html").read_text())
+
+
     def test_report_preserves_gpu_memory_and_displays_actual_cpu_fallback(self):
         for device,provider,memory in (("metal","cpu",None),("cuda","cuda",512*1024**2),("cpu","cpu",None)):
             with self.subTest(device=device),tempfile.TemporaryDirectory() as tmp:
@@ -219,11 +266,12 @@ class WorkflowTests(unittest.TestCase):
                 self.assertIn(f"actual={provider}",row[0])
                 self.assertIn("Ceff=1 · K=2 · Q=2 · sessions=1 · global intra-op=2 · native B=4",row[0])
                 self.assertEqual(aggregate["execution"][0]["inference_ns"],20)
-                table = [dict(zip(report.HEADERS,row))]
+                table = [dict(zip(report.V5_HEADERS,row))]
                 self.assertEqual(check_table([case],1,{fingerprint(case):[record]},set(),table,[aggregate]),[])
-                report.render_html(root,"# Test\n\nMachine",[row],[aggregate])
+                report.render_html(root,"# Test\n\nMachine",[row],[aggregate],report.V5_HEADERS)
                 rendered = (root/"REPORT.html").read_text()
                 self.assertEqual("CPU fallback" in rendered,device == "metal")
+                self.assertIn('class="case-shape">采样异常 1 轮', rendered)
                 aggregate["execution"][0]["session_count"] = 999
                 self.assertTrue(check_table([case],1,{fingerprint(case):[record]},set(),table,[aggregate]))
 
@@ -240,18 +288,18 @@ class WorkflowTests(unittest.TestCase):
                         vectors_per_second=10,nominal_tokens_per_second=320,call_latency=dict(p50_ms=1.25))))
                 save(folder/"result.json",record)
                 row,aggregate = report.summarize_case(root,case,1,"experiment")
-                table = [dict(zip(report.HEADERS,row))]
+                table = [dict(zip(report.V5_HEADERS,row))]
                 def check(visible,metrics):
                     return check_table([case],1,{fingerprint(case):[record]},set(),visible,metrics)
                 self.assertEqual(check(table,[aggregate]),[])
                 wrong_case = copy.deepcopy(table)
-                wrong_case[0][report.HEADERS[0]] = "another model"
+                wrong_case[0][report.V5_HEADERS[0]] = "another model"
                 self.assertTrue(check(wrong_case,[aggregate]))
                 wrong_metrics = copy.deepcopy(aggregate)
                 wrong_table = copy.deepcopy(table)
                 wrong_metrics["metrics"]["vectors_s"]["median"] = 999
                 wrong_metrics["table_row"][2] = "999.00"
-                wrong_table[0][report.HEADERS[2]] = "999.00"
+                wrong_table[0][report.V5_HEADERS[2]] = "999.00"
                 self.assertTrue(check(wrong_table,[wrong_metrics]))
 
     def test_failed_evidence_write_does_not_publish_result(self):
@@ -269,40 +317,31 @@ class WorkflowTests(unittest.TestCase):
             self.assertFalse((folder / "result.json").exists())
 
     def test_resume_preserves_failed_rounds_and_rejects_configuration_changes(self):
-        self._check_resume_configuration(None)
-
-    def test_server_resume_preserves_failed_rounds_and_rejects_configuration_changes(self):
-        self._check_resume_configuration(4)
-
-    def _check_resume_configuration(self, server_concurrency):
         info = dict(binary_sha256="binary",source_sha256={"source":"hash"},cargo_lock_sha256="lock",
                     features=[],build_profile={},rustc="rustc",build_environment={},ort={},machine={})
         models = [dict(model="local/test",backend="model2vec",max_input_tokens=32,max_batch_size=1)]
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             base = ["suite","--build-json",str(root/"build"),"--cache",str(root/"cache"),
-                    "--output",str(root/"results"),"--devices","cpu","--embedding-concurrency","1",
+                    "--output",str(root/"results"),"--devices","cpu","--clients","8",
                     "--lengths","32","--batch-sizes","1","--cooldown","0"]
-            if server_concurrency is not None:
-                base += ["--server-concurrency",str(server_concurrency)]
-            def fake_run(args,budget,env,info):
+            def fake_run(args,env,info):
                 self.assertEqual(args.rounds,1)
-                case = dict(model=args.model,device=args.device,budget=budget,
+                case = dict(model=args.model,device=args.device,clients=args.clients,
                             input_tokens=args.input_tokens,batch_size=args.batch_size)
                 dest = case_path(args.output,case,args.round_index)
                 dest.mkdir(parents=True)
                 for name in ("stdout.log", "stderr.log", "requests.jsonl", "background-scans.jsonl", "gpu.jsonl"):
                     (dest / name).touch()
                 save(dest / "gpu-phases.json", [])
-                record = dict(schema_version=5, protocol_pass=False, exit_code=1, provenance=info,
-                              configuration=dict(**case, embedding_concurrency=budget, profile="smoke", fixed_batch=True,
-                                                 clients=args.clients, server_concurrency=args.server_concurrency, ort_thread_budget=args.ort_thread_budget),
+                record = dict(schema_version=6, protocol_pass=False, exit_code=1, provenance=info,
+                              configuration=dict(**case, profile="smoke", fixed_batch=True),
                               experiment_fingerprint=args.experiment_fingerprint, case_fingerprint=args.case_fingerprint)
                 publish_round(dest, record, [], [], {})
                 return False
             with patch.object(suite,"environment",return_value=({},info)),patch.object(suite,"inventory",return_value=models),patch.object(suite,"run",side_effect=fake_run) as run,patch("builtins.print"):
-                for contexts in ("1", "8"):
-                    with patch.dict(os.environ,{"ZVEC_GREP_LLAMA_CONTEXT_PARALLELISM":contexts}),patch.object(sys,"argv",base+["--smoke"]),self.assertRaises(SystemExit) as caught:
+                for _ in range(2):
+                    with patch.object(sys,"argv",base+["--smoke"]),self.assertRaises(SystemExit) as caught:
                         suite.main()
                     self.assertEqual(caught.exception.code,1)
                 self.assertEqual(run.call_count,1)
@@ -318,14 +357,14 @@ class WorkflowTests(unittest.TestCase):
 
                 changed_length = list(base)
                 changed_length[changed_length.index("--lengths")+1] = "16"
-                for command in (base,changed_length+["--smoke"],base+["--smoke","--ort-thread-budget","2"],
-                                base+["--smoke","--server-concurrency","2"]):
+                for command in (base,changed_length+["--smoke"],base+["--smoke","--clients","1"]):
                     with patch.object(sys,"argv",command),self.assertRaisesRegex(RuntimeError,"configuration changed"):
                         suite.main()
-                name = "ZVEC_GREP_LLAMA_THREADS_PER_CONTEXT"
-                changed = "2" if os.environ.get(name) != "2" else "1"
-                with patch.dict(os.environ,{name:changed}),patch.object(sys,"argv",base+["--smoke"]),self.assertRaisesRegex(RuntimeError,"configuration changed"):
-                    suite.main()
+                for name in ("ZVEC_GREP_LLAMA_THREADS_PER_CONTEXT", "ZVEC_GREP_LLAMA_CONTEXT_PARALLELISM",
+                             "ZVEC_GREP_ORT_THREAD_BUDGET", "ZVEC_GREP_EMBEDDING_CONCURRENCY"):
+                    changed = "2" if os.environ.get(name) != "2" else "1"
+                    with patch.dict(os.environ,{name:changed}),patch.object(sys,"argv",base+["--smoke"]),self.assertRaisesRegex(RuntimeError,"configuration changed"):
+                        suite.main()
                 info["source_sha256"]["source"] = "changed"
                 with patch.object(sys,"argv",base+["--smoke"]),self.assertRaisesRegex(RuntimeError,"configuration changed"):
                     suite.main()
@@ -344,7 +383,7 @@ class WorkflowTests(unittest.TestCase):
                     case_fingerprint=case_identity("experiment",case,index),protocol_pass=rate is not None,
                     hard_timeout=rate is None,benchmark=benchmark))
             row,aggregate = report.summarize_case(root,case,3,"experiment")
-            self.assertEqual(row[1:],["-"]*(len(report.HEADERS)-1))
+            self.assertEqual(row[1:],["-"]*(len(report.V5_HEADERS)-1))
             self.assertEqual(aggregate["metrics"]["vectors_s"],dict(n=2,median=15,minimum=10,maximum=20))
             self.assertEqual(aggregate["completed_rounds"],3)
             self.assertEqual(aggregate["failed_rounds"],1)

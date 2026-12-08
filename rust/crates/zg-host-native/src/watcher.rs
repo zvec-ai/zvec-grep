@@ -154,13 +154,15 @@ impl WorkspaceWatcherFactoryPort for NativeWatcherFactory {
         let (batch_sender, batch_receiver) = mpsc::channel(config.batch_capacity);
         let close = CancellationToken::new();
         let (flush_sender, flush_receiver) = mpsc::channel(1);
+        let registration = Registration::new(registration_error);
+        let registration_intact = Arc::clone(&registration.intact);
         let task = tokio::spawn(watch_loop(WatchLoop {
             flush_receiver,
             root,
             root_is_file: metadata.is_file(),
             config,
             watcher,
-            registration_error,
+            registration,
             raw_sender,
             raw_receiver,
             overflowed,
@@ -169,6 +171,7 @@ impl WorkspaceWatcherFactoryPort for NativeWatcherFactory {
             close: close.clone(),
         }));
         Ok(Arc::new(NativeWatchSession {
+            registration_intact,
             receiver: Mutex::new(batch_receiver),
             flush_sender,
             close,
@@ -179,6 +182,7 @@ impl WorkspaceWatcherFactoryPort for NativeWatcherFactory {
 
 #[derive(Debug)]
 struct NativeWatchSession {
+    registration_intact: Arc<AtomicBool>,
     flush_sender: mpsc::Sender<FlushRequest>,
     receiver: Mutex<mpsc::Receiver<WorkspaceChangeBatch>>,
     close: CancellationToken,
@@ -220,6 +224,10 @@ impl NativeWatchSession {
 
 #[async_trait]
 impl WorkspaceWatchSessionPort for NativeWatchSession {
+    fn registration_intact(&self) -> bool {
+        self.registration_intact.load(Ordering::Acquire)
+    }
+
     async fn flush(&self) -> Result<(), HostError> {
         self.flush_changes(true).await
     }
@@ -264,13 +272,39 @@ impl WorkspaceWatchSessionPort for NativeWatchSession {
     }
 }
 
+struct Registration {
+    error: Option<String>,
+    // Recovery can clear the current error. A gap still invalidates this session's proof.
+    intact: Arc<AtomicBool>,
+}
+
+impl Registration {
+    fn new(error: Option<String>) -> Self {
+        Self {
+            intact: Arc::new(AtomicBool::new(error.is_none())),
+            error,
+        }
+    }
+
+    fn failed(&mut self, error: &impl std::fmt::Display) {
+        self.intact.store(false, Ordering::Release);
+        self.error = Some(error.to_string());
+    }
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        self.intact.store(false, Ordering::Release);
+    }
+}
+
 struct WatchLoop {
     flush_receiver: mpsc::Receiver<FlushRequest>,
     root: RootSpec,
     root_is_file: bool,
     config: NativeWatcherConfig,
     watcher: Option<NativeWatcher>,
-    registration_error: Option<String>,
+    registration: Registration,
     raw_sender: mpsc::Sender<notify::Result<Event>>,
     raw_receiver: mpsc::Receiver<notify::Result<Event>>,
     overflowed: Arc<AtomicBool>,
@@ -330,7 +364,7 @@ async fn watch_loop(mut state: WatchLoop) {
                     Ok(()) => {}
                     Err(error) => {
                         warn!(%error, "could not refresh watcher registrations at reader barrier");
-                        state.registration_error = Some(error.to_string());
+                        state.registration.failed(&error);
                         consecutive_errors = consecutive_errors.saturating_add(1);
                         stable_deadline = None;
                         retry_deadline = Some(Instant::now() + retry_delay(consecutive_errors));
@@ -345,7 +379,8 @@ async fn watch_loop(mut state: WatchLoop) {
             max_wait_deadline = None;
             if let Some(acknowledge) = pending_flush.take() {
                 let result = state
-                    .registration_error
+                    .registration
+                    .error
                     .as_ref()
                     .map_or(Ok(()), |error| Err(watcher_error(error)));
                 let _ = acknowledge.send(result);
@@ -433,7 +468,7 @@ async fn watch_loop(mut state: WatchLoop) {
                 match recovered {
                     Ok(watcher) => {
                         state.watcher = Some(watcher);
-                        state.registration_error = None;
+                        state.registration.error = None;
                         retry_deadline = None;
                         stable_deadline = Some(Instant::now() + Duration::from_secs(1));
                         // Reconcile changes missed between backend failure and recovery.
@@ -442,7 +477,7 @@ async fn watch_loop(mut state: WatchLoop) {
                     }
                     Err(error) => {
                         warn!(%error, "failed to recover native watcher");
-                        state.registration_error = Some(error.to_string());
+                        state.registration.failed(&error);
                         consecutive_errors = consecutive_errors.saturating_add(1);
                         retry_deadline = Some(Instant::now() + retry_delay(consecutive_errors));
                     }
@@ -490,7 +525,7 @@ async fn watch_loop(mut state: WatchLoop) {
                             }
                             Ok((watcher, Err(error))) => {
                                 warn!(%error, "native watcher event policy failed");
-                                state.registration_error = Some(error.to_string());
+                                state.registration.failed(&error);
                                 state.watcher = watcher;
                                 consecutive_errors = consecutive_errors.saturating_add(1);
                                 stable_deadline = None;
@@ -502,7 +537,7 @@ async fn watch_loop(mut state: WatchLoop) {
                             }
                             Err(error) => {
                                 warn!(%error, "native watcher event worker failed");
-                                state.registration_error = Some(error.to_string());
+                                state.registration.failed(&error);
                                 state.watcher.take();
                                 consecutive_errors = consecutive_errors.saturating_add(1);
                                 stable_deadline = None;
@@ -519,7 +554,7 @@ async fn watch_loop(mut state: WatchLoop) {
                     }
                     Err(error) => {
                         warn!(%error, "native watcher backend failed");
-                        state.registration_error = Some(error.to_string());
+                        state.registration.failed(&error);
                         state.watcher.take();
                         consecutive_errors = consecutive_errors.saturating_add(1);
                         stable_deadline = None;
@@ -542,7 +577,7 @@ async fn watch_loop(mut state: WatchLoop) {
                 Ok(()) => {}
                 Err(error) => {
                     warn!(%error, "could not reconcile watcher registrations");
-                    state.registration_error = Some(error.to_string());
+                    state.registration.failed(&error);
                     consecutive_errors = consecutive_errors.saturating_add(1);
                     stable_deadline = None;
                     retry_deadline = Some(Instant::now() + retry_delay(consecutive_errors));
@@ -579,7 +614,7 @@ async fn refresh_watcher(state: &mut WatchLoop) -> Result<(), HostError> {
     .map_err(watcher_error)?;
     state.watcher = Some(watcher);
     if result.is_ok() {
-        state.registration_error = None;
+        state.registration.error = None;
     }
     result
 }
