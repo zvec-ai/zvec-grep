@@ -25,32 +25,68 @@ pub(super) fn references(root: &Path, project: &str) -> BTreeSet<String> {
                 .name()
                 .eq_ignore_ascii_case("ProjectReference")
     }) {
-        // Updates, removals and item defaults require evaluation, so they cannot establish
-        // an unconditional reference using this deliberately static reader.
-        if item.attribute("Remove").is_some()
-            || item.attribute("Update").is_some()
-            || item
-                .parent()
-                .is_some_and(|parent| parent.has_tag_name("ItemDefinitionGroup"))
+        // Item defaults require evaluation before all items, irrespective of
+        // their source order. This static reader does not establish visibility
+        // in a project that supplies its own reference defaults.
+        if item
+            .parent()
+            .is_some_and(|parent| parent.has_tag_name("ItemDefinitionGroup"))
         {
             return BTreeSet::new();
-        }
-        // Exclusions can remove this item after Include expansion. Without
-        // evaluating their paths and expressions, no reference is confirmed.
-        if item
-            .attribute("Exclude")
-            .is_some_and(|value| !value.trim().is_empty())
-        {
-            continue;
         }
         if !item.parent().is_some_and(|group| {
             group.has_tag_name("ItemGroup")
                 && group
                     .parent()
                     .is_some_and(|parent| parent.has_tag_name("Project"))
-        }) || item
+        }) {
+            continue;
+        }
+        let conditions: Vec<_> = item
             .ancestors()
-            .any(|node| node.attribute("Condition").is_some())
+            .filter_map(|node| node.attribute("Condition"))
+            .collect();
+        if conditions
+            .iter()
+            .any(|condition| condition.trim().eq_ignore_ascii_case("false"))
+        {
+            continue;
+        }
+        let conditional = conditions
+            .iter()
+            .any(|condition| !condition.trim().eq_ignore_ascii_case("true"));
+        if let Some(specifier) = item
+            .attribute("Remove")
+            .or_else(|| item.attribute("Update"))
+        {
+            // A literal mutation affects only its named items. An unknown
+            // expression could match any current reference, but a later
+            // unconditional Include can establish visibility again.
+            for target in specifier.split(';') {
+                if target.contains(['$', '@', '%', '*', '?']) {
+                    references.clear();
+                    continue;
+                }
+                if let Some(target) = target_key(&root, directory, target)
+                    && (item.attribute("Remove").is_some()
+                        || !metadata_allows(item, "ReferenceOutputAssembly", |value| {
+                            value.eq_ignore_ascii_case("true")
+                        })
+                        || !metadata_allows(item, "Aliases", |value| {
+                            value.split(',').any(|alias| alias.trim() == "global")
+                        }))
+                {
+                    references.remove(&target);
+                }
+            }
+            continue;
+        }
+        // Exclusions can remove this item after Include expansion. Without
+        // evaluating their paths and expressions, no reference is confirmed.
+        if conditional
+            || item
+                .attribute("Exclude")
+                .is_some_and(|value| !value.trim().is_empty())
         {
             continue;
         }
@@ -69,20 +105,29 @@ pub(super) fn references(root: &Path, project: &str) -> BTreeSet<String> {
         if include.contains(['$', '@', '%', '*', '?', ';']) {
             continue;
         }
-        let Ok(target) = directory.join(include.replace('\\', "/")).canonicalize() else {
-            continue;
-        };
-        if target.is_file()
-            && target
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("csproj"))
-            && let Ok(relative) = target.strip_prefix(&root)
-            && let Some(relative) = relative.to_str()
-        {
-            references.insert(relative.to_owned());
+        if let Some(target) = target_key(&root, directory, include) {
+            references.insert(target);
         }
     }
     references
+}
+
+/// Project identities use the same slash-separated representation as indexed paths.
+pub(super) fn key(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+fn target_key(root: &Path, directory: &Path, include: &str) -> Option<String> {
+    let target = directory
+        .join(include.trim().replace('\\', "/"))
+        .canonicalize()
+        .ok()?;
+    (target.is_file()
+        && target
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("csproj")))
+    .then(|| target.strip_prefix(root).ok().map(key))
+    .flatten()
 }
 
 fn metadata_allows(
@@ -108,6 +153,66 @@ mod tests {
     use std::{fs, path::Path};
 
     #[test]
+    fn literal_mutations_preserve_other_references_and_item_order() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let root = workspace.path();
+        for project in ["App", "A", "B"] {
+            fs::create_dir_all(root.join("src").join(project)).expect("directory");
+            fs::write(
+                root.join("src")
+                    .join(project)
+                    .join(format!("{project}.csproj")),
+                "<Project/>",
+            )
+            .expect("project");
+        }
+        let project = "src/App/App.csproj";
+        let base = r#"<ProjectReference Include="../A/./A.csproj"/><ProjectReference Include="..\B\B.csproj"/>"#;
+        for (mutation, expected) in [
+            (
+                r#"<ProjectReference Remove="../Missing/Missing.csproj"/>"#,
+                vec!["src/A/A.csproj", "src/B/B.csproj"],
+            ),
+            (
+                r#"<ProjectReference Update="../Missing/Missing.csproj" Private="false"/>"#,
+                vec!["src/A/A.csproj", "src/B/B.csproj"],
+            ),
+            (
+                r#"<ProjectReference Update="../A/A.csproj" Private="false"/>"#,
+                vec!["src/A/A.csproj", "src/B/B.csproj"],
+            ),
+            (
+                r#"<ProjectReference Remove="../A/A.csproj"/>"#,
+                vec!["src/B/B.csproj"],
+            ),
+            (
+                r#"<ProjectReference Update="../A/A.csproj"><ReferenceOutputAssembly>false</ReferenceOutputAssembly></ProjectReference>"#,
+                vec!["src/B/B.csproj"],
+            ),
+            (
+                r#"<ProjectReference Update="../A/A.csproj" ReferenceOutputAssembly="false" Condition="false"/>"#,
+                vec!["src/A/A.csproj", "src/B/B.csproj"],
+            ),
+            (
+                r#"<ProjectReference Remove="../A/A.csproj"/><ProjectReference Include="../A/A.csproj"/>"#,
+                vec!["src/A/A.csproj", "src/B/B.csproj"],
+            ),
+            (r#"<ProjectReference Remove="$(Unknown)"/>"#, vec![]),
+        ] {
+            fs::write(
+                root.join(project),
+                format!("<Project><ItemGroup>{base}{mutation}</ItemGroup></Project>"),
+            )
+            .expect("app project");
+            assert_eq!(
+                references(root, project),
+                expected.into_iter().map(str::to_owned).collect(),
+                "{mutation}"
+            );
+        }
+    }
+
+    #[test]
     fn only_unconditional_compilation_references_are_visible() {
         let workspace = tempfile::tempdir().expect("workspace");
         let root = workspace.path();
@@ -115,10 +220,7 @@ mod tests {
         fs::create_dir(root.join("Lib")).expect("library directory");
         fs::write(root.join("Lib/Lib.csproj"), "<Project />").expect("library project");
         let project = Path::new("App").join("App.csproj");
-        let expected = Path::new("Lib")
-            .join("Lib.csproj")
-            .to_string_lossy()
-            .into_owned();
+        let expected = "Lib/Lib.csproj";
         for (item, visible) in [
             (r#"<ProjectReference Include="..\Lib\Lib.csproj" />"#, true),
             (r#"<projectreference Include="../Lib/Lib.csproj" />"#, true),
@@ -173,7 +275,7 @@ mod tests {
             )
             .expect("app project");
             let actual = references(root, project.to_str().expect("project path"));
-            assert_eq!(actual.contains(&expected), visible, "{item}");
+            assert_eq!(actual.contains(expected), visible, "{item}");
         }
         for source in [
             r#"<Project><ItemDefinitionGroup><ProjectReference><ReferenceOutputAssembly>false</ReferenceOutputAssembly></ProjectReference></ItemDefinitionGroup><ItemGroup><ProjectReference Include="../Lib/Lib.csproj" /></ItemGroup></Project>"#,

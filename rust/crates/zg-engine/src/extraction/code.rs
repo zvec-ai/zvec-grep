@@ -151,6 +151,15 @@ fn extract_code(
             code_format,
         ));
     }
+    if code_format == FileFormat::CSharp {
+        add_csharp_entry(
+            tree.root_node(),
+            adapter,
+            bytes,
+            &mut entities,
+            &mut graph_context,
+        );
+    }
     walk_code_node(
         tree.root_node(),
         adapter,
@@ -322,6 +331,8 @@ fn fallback_output(
 #[derive(Debug)]
 struct CodeEntity<'tree> {
     node: Node<'tree>,
+    /// Last syntax node covered by a synthetic entry; ordinary entities use themselves.
+    end_node: Node<'tree>,
     language: crate::domain::Language,
     name: Option<String>,
     symbol_type: Option<SymbolType>,
@@ -336,6 +347,7 @@ struct CodeEntity<'tree> {
     /// Pure declaration without a body (C/C++ prototypes); definitions
     /// shadow them in name-based binding.
     is_declaration: bool,
+    is_conditional: bool,
     /// The Java `package` this source declares, empty for the default package;
     /// `None` for every other language.
     package: Option<String>,
@@ -482,6 +494,11 @@ fn walk_entity_node<'tree>(
                 if entity.kind() == "local_function_statement"
                     && let Some(block) = entity.parent()
                 {
+                    let block = if block.kind() == "global_statement" {
+                        block.parent().unwrap_or(block)
+                    } else {
+                        block
+                    };
                     let start = block.start_position();
                     let end = block.end_position();
                     graph_context.register_item_extent(
@@ -518,8 +535,36 @@ fn walk_entity_node<'tree>(
                     .collect()
             })
             .unwrap_or_default();
+        let is_conditional =
+            format == FileFormat::CSharp && super::csharp::activity(entity, source).is_none();
+        if is_conditional {
+            graph_context.conditional_entities.insert(entity_index);
+            // A conditionally declared local function still blocks an outer
+            // callable of the same name, including forward calls in its block.
+            if entity.kind() == "local_function_statement"
+                && let (Some(owner), Some(name), Some(block)) = (
+                    graph_context.current_scope_index(),
+                    name.as_deref(),
+                    std::iter::successors(entity.parent(), Node::parent)
+                        .find(|node| matches!(node.kind(), "block" | "compilation_unit")),
+                )
+            {
+                graph_context.add_scoped_binding(
+                    owner,
+                    name,
+                    "?",
+                    (
+                        block.start_position().row + 1,
+                        block.start_position().column,
+                    ),
+                    (block.end_position().row + 1, block.end_position().column),
+                );
+                graph_context.mark_last_type_binding();
+            }
+        }
         out.push(CodeEntity {
             node: entity,
+            end_node: entity,
             language: adapter.language(),
             name,
             symbol_type,
@@ -530,6 +575,7 @@ fn walk_entity_node<'tree>(
             is_exported: adapter.is_exported(entity, !breadcrumb.is_empty()),
             format,
             is_declaration: adapter.is_declaration(entity, source),
+            is_conditional,
             package: java_package(entity, source, format),
             has_internal_linkage: collecting && adapter.has_internal_linkage(entity, source),
             declares_type: collecting && declares_type(entity),
@@ -681,6 +727,70 @@ fn walk_body_types<'tree>(
     }
 }
 
+/// Top-level statements share an executable owner without making their local
+/// declarations visible to type members elsewhere in the compilation unit.
+fn csharp_top_level_statement(node: Node<'_>) -> bool {
+    (node.kind().ends_with("statement") || node.kind() == "block")
+        && std::iter::successors(node.parent(), Node::parent).all(|parent| {
+            matches!(
+                parent.kind(),
+                "compilation_unit" | "preproc_if" | "preproc_else" | "preproc_elif"
+            )
+        })
+}
+
+fn add_csharp_entry<'tree>(
+    root: Node<'tree>,
+    adapter: &LanguageAdapter,
+    source: &[u8],
+    out: &mut Vec<CodeEntity<'tree>>,
+    context: &mut WalkContext,
+) {
+    let mut pending = vec![root];
+    let mut statements = Vec::new();
+    while let Some(node) = pending.pop() {
+        for child in named_children(node) {
+            if super::csharp::activity(child, source) == Some(false) {
+                continue;
+            }
+            if csharp_top_level_statement(child) {
+                statements.push(child);
+            } else if matches!(child.kind(), "preproc_if" | "preproc_else" | "preproc_elif") {
+                pending.push(child);
+            }
+        }
+    }
+    statements.sort_by_key(Node::start_byte);
+    let (Some(&first), Some(&last)) = (statements.first(), statements.last()) else {
+        return;
+    };
+    let owner = context.next_entity_index();
+    context.csharp_entry = Some(owner);
+    context.register_function_scope(owner);
+    out.push(CodeEntity {
+        node: first,
+        end_node: last,
+        language: adapter.language(),
+        name: Some("<top-level>".to_owned()),
+        symbol_type: Some(SymbolType::Function),
+        breadcrumb: Vec::new(),
+        signature: None,
+        documentation: None,
+        arity: Some(0),
+        is_exported: false,
+        format: FileFormat::CSharp,
+        is_declaration: false,
+        is_conditional: false,
+        package: None,
+        has_internal_linkage: true,
+        declares_type: false,
+        alias_of: None,
+        object_members: Vec::new(),
+        overwritten_by: None,
+        exported_as: Vec::new(),
+    });
+}
+
 /// Outcome of walking a top-level C# node for `file_scoped_namespace_declaration`
 /// propagation across conditional compilation blocks (`#if`).
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -692,49 +802,6 @@ enum CSharpFileNamespace {
         owner: Option<usize>,
     },
     Ambiguous,
-}
-
-fn eval_csharp_preproc_condition(node: Node<'_>, source: &[u8]) -> Option<bool> {
-    match node.kind() {
-        "boolean_literal" => match node.utf8_text(source).ok()?.trim() {
-            "true" => Some(true),
-            "false" => Some(false),
-            _ => None,
-        },
-        "parenthesized_expression" => eval_csharp_preproc_condition(node.named_child(0)?, source),
-        "unary_expression" => {
-            let op = node
-                .child_by_field_name("operator")?
-                .utf8_text(source)
-                .ok()?;
-            let arg = eval_csharp_preproc_condition(node.child_by_field_name("argument")?, source)?;
-            (op == "!").then_some(!arg)
-        }
-        "binary_expression" => {
-            let op = node
-                .child_by_field_name("operator")?
-                .utf8_text(source)
-                .ok()?;
-            let left = eval_csharp_preproc_condition(node.child_by_field_name("left")?, source);
-            let right = eval_csharp_preproc_condition(node.child_by_field_name("right")?, source);
-            match op {
-                "&&" => match (left, right) {
-                    (Some(false), _) | (_, Some(false)) => Some(false),
-                    (Some(true), Some(true)) => Some(true),
-                    _ => None,
-                },
-                "||" => match (left, right) {
-                    (Some(true), _) | (_, Some(true)) => Some(true),
-                    (Some(false), Some(false)) => Some(false),
-                    _ => None,
-                },
-                "==" => Some(left? == right?),
-                "!=" => Some(left? != right?),
-                _ => None,
-            }
-        }
-        _ => None,
-    }
 }
 
 fn merge_csharp_file_namespace_branches(
@@ -801,11 +868,29 @@ fn walk_code_node_inner<'tree>(
         .flatten();
 
     for child in named_children(node) {
+        if format == FileFormat::CSharp && super::csharp::activity(child, source) == Some(false) {
+            continue;
+        }
         if condition_id == Some(child.id()) || alternative == Some(child) {
             continue;
         }
         let is_scope = adapter.is_scope(child);
         let is_entity = adapter.is_entity(child);
+        let entry = graph_context
+            .csharp_entry
+            .filter(|_| csharp_top_level_statement(child));
+        let saved_breadcrumb = entry.map(|owner| {
+            graph_context.push_scope(owner);
+            std::mem::replace(
+                &mut breadcrumb,
+                std::borrow::Cow::Owned(vec!["<top-level>".to_owned()]),
+            )
+        });
+        if let Some(owner) = entry.filter(|_| !is_entity) {
+            let boundary = |nested: Node<'_>| adapter.is_entity(nested) || adapter.is_scope(nested);
+            scan_call_edges(child, owner, source, format, graph_context, Some(&boundary));
+            scan_binding_declarations(child, owner, source, format, graph_context, Some(&boundary));
+        }
         let entity_start = out.len();
 
         let scope_entity_index = is_entity.then(|| {
@@ -908,6 +993,10 @@ fn walk_code_node_inner<'tree>(
                 owner: scope_entity_index,
             };
         }
+        if let Some(saved) = saved_breadcrumb {
+            graph_context.pop_scope();
+            breadcrumb = saved;
+        }
     }
     for _ in 0..file_namespace_scopes {
         graph_context.pop_scope();
@@ -926,7 +1015,7 @@ fn walk_code_node_inner<'tree>(
         });
         match node
             .child_by_field_name("condition")
-            .and_then(|cond| eval_csharp_preproc_condition(cond, source))
+            .and_then(|cond| super::csharp::condition(cond, source))
         {
             Some(true) => file_namespace,
             Some(false) => alternative_ns,
@@ -949,11 +1038,11 @@ fn append_entity(
         chunk_options_for_metadata(max_chars, overlap_chars, Some(&metadata));
     let range = TextRange::from_coordinates(
         entity.node.start_byte(),
-        entity.node.end_byte(),
+        entity.end_node.end_byte(),
         entity.node.start_position().row + 1,
-        entity.node.end_position().row + 1,
+        entity.end_node.end_position().row + 1,
         entity.node.start_position().column,
-        entity.node.end_position().column,
+        entity.end_node.end_position().column,
     )
     .expect("parser coordinates refer to source text");
     let content = crate::utils::slice_text(
@@ -1002,7 +1091,7 @@ fn append_code_gaps(
     }
     let mut covered = Vec::with_capacity(entities.len() * 2);
     for entity in entities {
-        covered.push((entity.node.start_byte(), entity.node.end_byte()));
+        covered.push((entity.node.start_byte(), entity.end_node.end_byte()));
         // Comments stored as documentation count as covered. Split elements
         // inherit theirs from the statement, so walk back from there, as
         // `extract_doc` does, leaving comments between elements searchable.
@@ -1129,6 +1218,7 @@ fn code_entity_metadata(entity: &CodeEntity<'_>) -> EntityMetadata {
         arity: entity.arity,
         is_exported: entity.is_exported,
         is_declaration: entity.is_declaration,
+        is_conditional: entity.is_conditional,
         package: entity.package.clone(),
         has_internal_linkage: entity.has_internal_linkage,
         declares_type: entity.declares_type,
@@ -1885,10 +1975,9 @@ public partial class Worker : IWorker {
                 package: None,
                 has_internal_linkage: false,
                 declares_type: false,
-                alias_of: None,
-                object_members: Vec::new(),
                 overwritten_by: None,
                 exported_as: Vec::new(),
+                ..CodeMetadata::default()
             }))
         );
         assert!(matches!(
@@ -1911,10 +2000,9 @@ public partial class Worker : IWorker {
                 package: None,
                 has_internal_linkage: false,
                 declares_type: false,
-                alias_of: None,
-                object_members: Vec::new(),
                 overwritten_by: None,
                 exported_as: Vec::new(),
+                ..CodeMetadata::default()
             }))
         );
         assert!(matches!(
@@ -2116,6 +2204,7 @@ public partial class Worker : IWorker {
                     arity: (kind == SymbolType::Function).then_some(1),
                     is_exported: false,
                     is_declaration: false,
+                    is_conditional: false,
                     package: None,
                     has_internal_linkage: false,
                     // A PHP class, interface or enum introduces the type's
@@ -2339,6 +2428,7 @@ public partial class Worker : IWorker {
                 arity: None,
                 is_exported: false,
                 is_declaration: false,
+                is_conditional: false,
                 package: None,
                 has_internal_linkage: false,
                 declares_type: false,
@@ -2384,6 +2474,7 @@ public partial class Worker : IWorker {
                 arity: Some(0),
                 is_exported: false,
                 is_declaration: false,
+                is_conditional: false,
                 package: None,
                 has_internal_linkage: false,
                 declares_type: false,
@@ -2424,6 +2515,7 @@ public partial class Worker : IWorker {
                 arity: Some(1),
                 is_exported: false,
                 is_declaration: false,
+                is_conditional: false,
                 package: None,
                 has_internal_linkage: false,
                 declares_type: false,

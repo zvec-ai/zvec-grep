@@ -256,6 +256,10 @@ pub(crate) struct RustScopeTables {
 /// Mutable state carried through a single AST walk.
 #[derive(Debug)]
 pub(crate) struct WalkContext {
+    /// Shared executable owner for C# top-level statements; absent in other languages.
+    pub(crate) csharp_entry: Option<usize>,
+    /// Conditional declarations retain their names without proving graph targets.
+    pub(crate) conditional_entities: HashSet<usize>,
     resolved_edges: Vec<WalkEdge>,
     name_edges: Vec<NameEdge>,
     scope_stack: Vec<usize>,
@@ -318,6 +322,8 @@ impl WalkContext {
 
     fn with_collection(collecting: bool) -> Self {
         Self {
+            csharp_entry: None,
+            conditional_entities: HashSet::new(),
             resolved_edges: Vec::new(),
             name_edges: Vec::new(),
             scope_stack: Vec::new(),

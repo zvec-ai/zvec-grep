@@ -539,6 +539,9 @@ fn visit_for_calls(
     context: &mut WalkContext,
     boundary: Option<&dyn Fn(Node<'_>) -> bool>,
 ) {
+    if format == FileFormat::CSharp && super::super::csharp::activity(node, source) != Some(true) {
+        return;
+    }
     // A call node still descends below: `outer(inner())` and `factory().run()`
     // reach their inner calls only through its subtree, and the declaration
     // walk never comes back for them.
@@ -811,6 +814,19 @@ pub(crate) fn scan_binding_declarations(
         return;
     }
     if format == FileFormat::CSharp {
+        if named_children(entity_node)
+            .into_iter()
+            .any(|child| child.kind() == "modifier" && node_text(child, source) == "static")
+        {
+            context.add_declare_binding(
+                owner_index,
+                "$static_member",
+                "?",
+                entity_node.start_position().row + 1,
+                entity_node.start_position().column,
+                None,
+            );
+        }
         let member_type = match entity_node.kind() {
             "property_declaration" => entity_node.child_by_field_name("type"),
             "variable_declarator" => entity_node
@@ -872,6 +888,38 @@ fn python_inner_definition(node: Node<'_>) -> Option<Node<'_>> {
     }
 }
 
+fn csharp_binding_activity(
+    node: Node<'_>,
+    owner_index: usize,
+    source: &[u8],
+    format: FileFormat,
+    context: &mut WalkContext,
+) -> Option<bool> {
+    let activity = if format == FileFormat::CSharp {
+        super::super::csharp::activity(node, source)
+    } else {
+        Some(true)
+    };
+    if activity == Some(false) {
+        return activity;
+    }
+    if format == FileFormat::CSharp
+        && matches!(
+            node.kind(),
+            "parenthesized_variable_designation" | "tuple_pattern"
+        )
+    {
+        let mut cursor = node.walk();
+        for name in node.children_by_field_name("name", &mut cursor) {
+            if let Some(name) = csharp_normalize_identifier(node_text(name, source)) {
+                context.register_shadowed_name(owner_index, &name);
+                collect_binding(node, owner_index, &name, "?", format, context);
+            }
+        }
+    }
+    activity
+}
+
 fn visit_for_bindings(
     node: Node<'_>,
     owner_index: usize,
@@ -880,7 +928,20 @@ fn visit_for_bindings(
     context: &mut WalkContext,
     boundary: Option<&dyn Fn(Node<'_>) -> bool>,
 ) {
-    let binding = declaration_binding_of(node, source, format, context);
+    let activity = csharp_binding_activity(node, owner_index, source, format, context);
+    if activity == Some(false) {
+        return;
+    }
+    let binding = declaration_binding_of(node, source, format, context).map(|(name, bound)| {
+        (
+            name,
+            if activity.is_none() {
+                "?".to_owned()
+            } else {
+                bound
+            },
+        )
+    });
     let alias = alias_target_of(node, source, format);
     let mut shadowed = Vec::new();
     shadowing_names_of(node, source, format, &mut shadowed);
@@ -2244,6 +2305,7 @@ fn csharp_local_scope(mut node: Node<'_>) -> Option<Node<'_>> {
                 | "switch_section"
                 | "switch_expression_arm"
                 | "for_statement"
+                | "while_statement"
                 | "using_statement"
                 | "lambda_expression"
                 | "anonymous_method_expression"
@@ -2393,7 +2455,12 @@ fn csharp_binding_of(node: Node<'_>, source: &[u8]) -> Option<(String, String)> 
                 .unwrap_or_else(|| "?".to_owned());
             Some((csharp_normalize_identifier(node_text(name, source))?, ty))
         }
-        "catch_declaration" | "declaration_expression" | "declaration_pattern" => {
+        "catch_declaration"
+        | "declaration_expression"
+        | "declaration_pattern"
+        | "recursive_pattern"
+        | "var_pattern"
+        | "list_pattern" => {
             let name = node
                 .child_by_field_name("name")
                 .filter(|child| child.kind() == "identifier")?;
@@ -2421,7 +2488,13 @@ fn shadowing_names_in_csharp(node: Node<'_>, source: &[u8], names: &mut Vec<Stri
         return;
     }
     match node.kind() {
-        "parameter" | "catch_declaration" | "declaration_expression" | "declaration_pattern" => {
+        "parameter"
+        | "catch_declaration"
+        | "declaration_expression"
+        | "declaration_pattern"
+        | "recursive_pattern"
+        | "var_pattern"
+        | "list_pattern" => {
             push_csharp_shadowing_name(node.child_by_field_name("name"), source, names);
         }
         "variable_declarator" if is_csharp_local_declarator(node) => {
@@ -4228,7 +4301,12 @@ fn csharp_using_alias_specifier(node: Node<'_>, source: &[u8], scope: &[String])
     let target_node = named_children(node)
         .into_iter()
         .find(|child| child.id() != name_node.id() && !child.kind().ends_with("comment"))?;
-    let target = csharp_type_name(target_node, source).unwrap_or_else(|| "?".to_owned());
+    // An alias in a configuration-dependent branch still hides the name, but
+    // cannot establish a target without that configuration.
+    let target = (super::super::csharp::activity(node, source) == Some(true))
+        .then(|| csharp_type_name(target_node, source))
+        .flatten()
+        .unwrap_or_else(|| "?".to_owned());
     if scope.is_empty() {
         Some(format!("{alias}={target}"))
     } else {

@@ -1,0 +1,27 @@
+# C# semantic regression coverage
+
+The contract is a correct, visible target or an unresolved call when evidence is insufficient. Uncertainty must not select a shadowed name or discard unrelated proven references.
+
+| Area | Positive cases | Isolation / uncertainty | Test |
+| --- | --- | --- | --- |
+| Entry scope | Forward top-level calls, nested statements, sibling local functions | Class members cannot use entry locals; own class member wins | `csharp_top_level_calls_have_an_isolated_owner` |
+| Entry captures and members | Captured explicitly typed locals, partial Program static methods | Sibling blocks and other files cannot share entry locals | `csharp_entry_locals_and_program_members_keep_distinct_scopes` |
+| Branch selection | True/false/elif, boolean expressions, calls inside active bodies | Inactive aliases and calls cannot answer | `csharp_conditional_aliases_and_calls_use_only_active_branches` |
+| Unknown branches | Unrelated namespace retains its own alias | Conflicting unknown aliases remain unresolved | `csharp_unknown_conditional_aliases_do_not_guess_or_escape_namespace` |
+| Unknown declarations | Keep symbols searchable | Conditional types, methods and forward local functions cannot supply certain targets | `csharp_unknown_declarations_cannot_supply_certain_targets` |
+| Patterns | Property/positional/guard patterns, switch arms/sections and while loops | Unknown recursive/list/var/destructuring patterns block field fallback; explicit this uses field; closed scopes do not leak | `csharp_patterns_shadow_fields_with_known_or_unknown_types` |
+| Project identity | Deep relative references, Windows separators, native output paths | Unrelated Update/Remove preserve valid references | `csharp_deep_project_references_ignore_unrelated_item_mutations` |
+
+Additional project-reader unit cases cover normalized identity, matching versus unrelated changes, ordering, disabled metadata and unknown expressions. Integration checks reopen persisted stores. Incremental source and project changes must agree with rebuilds.
+
+No full MSBuild evaluation, compiler type inference, ordinary namespace-import or inheritance resolution is promised. Unknown pattern types still declare names; unknown configuration must not become evidence of visibility. Invalid references to top-level locals and calls on unknown pattern types are deliberate negative fixtures, not compilable programs.
+
+| Incremental contract | Changes | Test |
+| --- | --- | --- |
+| Source refresh equals rebuild | Conditional aliases true → false → unknown, with top-level local calls | `csharp_semantic_refresh_matches_rebuild` |
+| Unchanged caller refresh equals rebuild | Target declarations true → false → unknown → true, caller file unchanged | `csharp_conditional_target_refresh_requeues_unchanged_callers` |
+| Project refresh equals rebuild | Add/disable project references without editing callers | `csharp_project_reference_changes_requeue_unchanged_callers` |
+
+Grammar inventory for local patterns: `declaration_pattern` and explicit `recursive_pattern` provide their written type; `var_pattern`, untyped `recursive_pattern`, `list_pattern`, `parenthesized_variable_designation` and `tuple_pattern` provide name occupancy without inferred types. Nested patterns are visited independently. Discards and property labels do not declare local variables.
+
+Conditional evaluation recognizes boolean literals, parentheses, negation, conjunction, disjunction and equality. Build symbols (including source-defined symbols not evaluated by this index) are unknown. Branch activity is shared by entity, call and binding traversal; conditional declarations retain an explicit persisted uncertainty flag.

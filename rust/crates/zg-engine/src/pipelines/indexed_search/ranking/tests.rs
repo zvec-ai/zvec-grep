@@ -25,6 +25,7 @@ fn code(kind: SymbolType, name: &str, scope: Option<&str>) -> CodeMetadata {
         arity: None,
         is_exported: false,
         is_declaration: false,
+        is_conditional: false,
         package: None,
         has_internal_linkage: false,
         declares_type: false,

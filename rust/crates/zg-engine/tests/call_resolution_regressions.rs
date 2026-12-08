@@ -1,4 +1,6 @@
 //! Regression checks for call targets across scopes, assignments and imports.
+#[path = "csharp_semantics/mod.rs"]
+mod csharp_semantics;
 #[allow(dead_code)]
 mod support;
 

@@ -245,7 +245,8 @@ pub(super) fn resolve_constructor(
             .filter(|hit| hit.symbol_type == Some(SymbolType::Class) && hit.arity.is_some()),
     );
     if !constructors.is_empty() {
-        let constructor = select_callable(stored.reference.arity, None, constructors);
+        let constructor = select_callable(stored.reference.arity, None, constructors)
+            .filter(|hit| !snapshot.is_conditional(&hit.entity_id));
         return Ok(Some(match constructor {
             Some(hit) => Outcome::Resolved {
                 resolution: member_resolution(stored, hit),
@@ -321,13 +322,15 @@ pub(super) fn resolve_call(
             }
         }
     };
-    Ok(match resolved {
-        Some(resolution) => Outcome::Resolved {
-            resolution,
-            rule: Rule::Receiver,
+    Ok(
+        match resolved.filter(|resolution| !snapshot.is_conditional(&resolution.target_id)) {
+            Some(resolution) => Outcome::Resolved {
+                resolution,
+                rule: Rule::Receiver,
+            },
+            None => Outcome::Deferred,
         },
-        None => Outcome::Deferred,
-    })
+    )
 }
 
 fn receiver_starts_with_generic_type(receiver: &str) -> bool {
@@ -383,6 +386,9 @@ fn resolve_value_member_call(
     hits: &[&NameIndexEntry],
     caches: &mut RuleCaches,
 ) -> crate::EngineResult<Option<Resolution>> {
+    if snapshot.is_conditional(&member.entity_id) {
+        return Ok(None);
+    }
     let bindings = match caches.declared_bindings.entry(member.entity_id.clone()) {
         Entry::Occupied(entry) => entry.into_mut(),
         Entry::Vacant(entry) => entry.insert(store.declared_bindings(&member.entity_id)?),
@@ -454,7 +460,31 @@ fn resolve_enclosing(
     explicit_this: bool,
     caches: &mut RuleCaches,
 ) -> crate::EngineResult<Option<Resolution>> {
-    let type_ids = enclosing_type_ids(store, snapshot, &stored.reference.owner_id, caches)?;
+    let mut type_ids = enclosing_type_ids(store, snapshot, &stored.reference.owner_id, caches)?;
+    let entry_scope = type_ids.is_empty()
+        && !explicit_this
+        && enclosing_function_ids(store, snapshot, stored, caches)?
+            .iter()
+            .any(|id| {
+                snapshot
+                    .entity_record(id)
+                    .is_some_and(|record| record.name == "<top-level>")
+            });
+    if entry_scope {
+        // The generated entry belongs to the global partial Program type.
+        // Only explicit static members can be used without an instance here.
+        if let Some(program) =
+            resolve_type_candidates(store, snapshot, stored, "global::Program", caches)?
+        {
+            type_ids.extend(
+                program
+                    .candidates
+                    .into_iter()
+                    .filter(|hit| hit.is_partial)
+                    .map(|hit| hit.entity_id.clone()),
+            );
+        }
+    }
     let scopes: Vec<String> = if explicit_this {
         type_ids.into_iter().take(1).collect()
     } else {
@@ -468,6 +498,18 @@ fn resolve_enclosing(
             same_type_entity_ids(store, snapshot, stored, enclosing_entry, caches)?;
         let mut found = Vec::new();
         for &hit in hits {
+            if entry_scope {
+                let bindings = match caches.declared_bindings.entry(hit.entity_id.clone()) {
+                    Entry::Occupied(entry) => entry.into_mut(),
+                    Entry::Vacant(entry) => entry.insert(store.declared_bindings(&hit.entity_id)?),
+                };
+                if !bindings
+                    .iter()
+                    .any(|binding| binding.name == "$static_member")
+                {
+                    continue;
+                }
+            }
             if hit.is_constructor {
                 continue;
             }
@@ -938,6 +980,13 @@ fn resolve_type_candidates<'s>(
         .any(|hit| hit.has_internal_linkage && hit.file_id == stored.file_id)
     {
         candidates.retain(|hit| hit.has_internal_linkage && hit.file_id == stored.file_id);
+    }
+
+    if candidates
+        .iter()
+        .any(|candidate| snapshot.is_conditional(&candidate.entity_id))
+    {
+        return Ok(None);
     }
 
     // 4. Verify every surviving candidate denotes the same canonical type and
@@ -1474,7 +1523,7 @@ fn directory_csproj(directory: &Path, rel_dir: &str) -> Option<CSharpProject> {
         0 => None,
         1 => {
             let name = csproj_files.pop()?;
-            let rel = Path::new(rel_dir).join(name).to_string_lossy().into_owned();
+            let rel = projects::key(&Path::new(rel_dir).join(name));
             Some(CSharpProject::Single(rel))
         }
         _ => Some(CSharpProject::Ambiguous(rel_dir.to_owned())),
@@ -1534,6 +1583,20 @@ fn project_is_visible(
 #[cfg(test)]
 mod tests {
     use super::project_ownership_changed;
+
+    #[test]
+    fn csharp_project_identity_uses_index_path_separators() {
+        let root = tempfile::tempdir().expect("project directory");
+        std::fs::write(root.path().join("Lib.csproj"), "<Project />").expect("project");
+        for directory in ["src/Lib", "src\\Lib"] {
+            assert_eq!(
+                super::directory_csproj(root.path(), directory),
+                Some(super::CSharpProject::Single(
+                    "src/Lib/Lib.csproj".to_owned()
+                ))
+            );
+        }
+    }
 
     #[test]
     fn csharp_layout_only_invalidates_changed_existing_owners() {

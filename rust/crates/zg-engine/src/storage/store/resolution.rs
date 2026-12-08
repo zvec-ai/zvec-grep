@@ -46,11 +46,16 @@ pub(crate) struct ResolutionSnapshot {
     /// Owning file of every entity, metadata-bearing or not: writeback
     /// visibility must answer for any endpoint, not only named symbols.
     owners: HashMap<String, u32>,
+    conditional_entities: HashSet<String>,
     paths: PathIndex,
     imports: HashMap<u32, Vec<u32>>,
 }
 
 impl ResolutionSnapshot {
+    pub(crate) fn is_conditional(&self, entity_id: &str) -> bool {
+        self.conditional_entities.contains(entity_id)
+    }
+
     /// Name-index hits for `name`, or `None` while any same-named entity's
     /// file is not currently Indexed. A hidden definition could change
     /// uniqueness, so the resolver defers instead of resolving. Bodyless
@@ -226,6 +231,7 @@ struct SymbolIndex {
     names: HashMap<String, Vec<NameIndexEntry>>,
     records: HashMap<String, EntityRecord>,
     owners: HashMap<String, u32>,
+    conditional_entities: HashSet<String>,
 }
 
 impl SymbolIndex {
@@ -239,6 +245,9 @@ impl SymbolIndex {
             let Some(metadata) = metadata else {
                 continue;
             };
+            if metadata.is_conditional {
+                index.conditional_entities.insert(entity_id.clone());
+            }
             let Some(name) = metadata.symbol_name else {
                 continue;
             };
@@ -1073,6 +1082,7 @@ impl IndexStore {
                 hidden_names,
                 records: symbols.records,
                 owners: symbols.owners,
+                conditional_entities: symbols.conditional_entities,
                 paths,
                 imports,
             })

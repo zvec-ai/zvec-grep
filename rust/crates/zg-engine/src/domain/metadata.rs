@@ -75,6 +75,10 @@ pub struct CodeMetadata {
     /// the only known location and stays bindable.
     #[serde(default)]
     pub is_declaration: bool,
+    /// The declaration depends on a C# compilation condition not known to the index.
+    /// It remains searchable and participates in shadowing, but is not a proven call target.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_conditional: bool,
     /// The `package` a Java source declares, empty for the default package.
     /// `None` for languages without the declaration and for indexes written
     /// before the field existed. Import binding needs it because a Java

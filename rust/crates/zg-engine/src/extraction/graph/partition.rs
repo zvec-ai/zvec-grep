@@ -174,6 +174,7 @@ pub(crate) fn partition_walk(
     head_fragment_indices: Vec<usize>,
 ) -> PartitionedGraph {
     let WalkContext {
+        conditional_entities,
         resolved_edges,
         name_edges,
         symbols,
@@ -231,6 +232,12 @@ pub(crate) fn partition_walk(
                 enclosing: &enclosing,
             },
         );
+        let resolved_target = match resolved_target {
+            InFileTarget::Bound(target) if conditional_entities.contains(&target) => {
+                InFileTarget::Pending
+            }
+            other => other,
+        };
         match resolved_target {
             InFileTarget::Bound(target_index) => partitioned.resolved.push(ResolvedNameEdge {
                 ref_kind: edge.ref_kind,
