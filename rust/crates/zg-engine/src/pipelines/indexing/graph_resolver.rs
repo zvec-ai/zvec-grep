@@ -2423,6 +2423,11 @@ fn declarations_in<'a>(
     scope: &ClassScope,
     language: &str,
 ) -> Vec<&'a NameIndexEntry> {
+    // A candidate spelling the scope exactly needs no normalization, which is
+    // the common case, so the scope's own head is only computed once a
+    // candidate disagrees and the template arguments have to be stripped from
+    // both sides before they can be compared.
+    let mut scope_head: Option<String> = None;
     hits.iter()
         .filter(|hit| {
             let Some((declaring, _)) = hit.qualified_name.rsplit_once("::") else {
@@ -2431,8 +2436,11 @@ fn declarations_in<'a>(
             // A class template's name is one name however its arguments are
             // spelled: `omt_node<omtdata_t, true>::get_marked` is a member of
             // `omt_node`, the scope the bound type names.
-            if type_head(declaring) != type_head(&scope.name) {
-                return false;
+            if declaring != scope.name {
+                let scope_head = scope_head.get_or_insert_with(|| type_head(&scope.name));
+                if type_head(declaring) != **scope_head {
+                    return false;
+                }
             }
             match (
                 scope.declared_in,
@@ -4105,6 +4113,12 @@ fn member_of_type(
 /// The qualified head a spelled type names, with the template arguments
 /// dropped: `std::deque<Slice>::const_iterator` heads `std::deque::const_iterator`.
 fn type_head(text: &str) -> String {
+    let trimmed = text.trim();
+    // A spelling without angle brackets or a nested path is its own head, so
+    // the ordinary class name skips the segment walk and its allocations.
+    if !trimmed.contains('<') && !trimmed.contains('>') && !trimmed.contains("::") {
+        return trimmed.to_owned();
+    }
     type_segments(text)
         .into_iter()
         .map(|(name, _)| name)
