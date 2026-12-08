@@ -27,15 +27,14 @@ use tokio_util::sync::CancellationToken;
 use zg_llama_native::BACKENDS_DIR;
 
 use crate::domain::model::{
-    Device, EmbeddingModelInfo, EmbeddingPurpose, EmbeddingResult, ModelConfig, ModelInfo,
-    ModelProgress,
+    Device, EmbeddingModelInfo, EmbeddingPurpose, EmbeddingResult, ModelConfig, ModelProgress,
 };
 use crate::models::{
     artifacts::{
         ArtifactHttpClient, ArtifactSource, LocalModelBackend, ModelDownloadProgressReporter,
         ResolveArtifacts, default_model_cache, resolve_model_artifacts,
     },
-    catalog::LlamaCppConfig,
+    catalog::{EmbeddingCatalogEntry, LlamaCppConfig},
     runtime::ModelComputeRuntime,
     spi::{
         EmbeddingConcurrencyDefaults, EmbeddingModel, EmbeddingOptions, EmbeddingPrepareOptions,
@@ -180,23 +179,7 @@ impl LlamaCppEmbeddingModel {
             .unwrap_or_else(|| default_model_cache(LocalModelBackend::LlamaCpp));
         Self {
             entry,
-            info: EmbeddingModelInfo::new(
-                ModelInfo::new(
-                    entry.provider.to_owned(),
-                    entry.model.to_owned(),
-                    [
-                        crate::domain::ContentKind::Text,
-                        crate::domain::ContentKind::Code,
-                    ],
-                    entry.max_batch_size,
-                )
-                .expect("valid model metadata"),
-                entry.dimension,
-                entry.metric,
-                Some(entry.context_size),
-                None,
-            )
-            .expect("valid embedding metadata"),
+            info: EmbeddingCatalogEntry::LlamaCpp(entry).embedding_info(),
             model_cache_dir,
             device: options.device,
             resources,

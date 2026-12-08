@@ -108,6 +108,7 @@ mod tests {
                 None,
             )
             .expect("catalog backend should construct without loading model assets");
+            assert_eq!(model.info(), &entry.embedding_info());
             assert_eq!(model.info().model().reference(), entry.reference());
             assert_eq!(model.info().dimension(), entry.dimension());
         }

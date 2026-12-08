@@ -641,6 +641,48 @@ pub fn get_embedding_model_catalog_entry(reference: &str) -> Option<EmbeddingCat
 #[cfg(test)]
 mod tests {
     use super::{EmbeddingCatalogEntry, get_embedding_model_catalog_entry, list_embedding_models};
+    use crate::domain::ContentKind;
+
+    #[test]
+    fn catalog_metadata_preserves_content_kinds_and_limits() {
+        for (reference, batch_size, tokens, images, image_bytes) in [
+            ("local/embeddinggemma-2", 16, 8_192, false, None),
+            (
+                "qwen/qwen3.7-text-embedding-flash",
+                20,
+                128_000,
+                false,
+                None,
+            ),
+            (
+                "qwen/qwen3-vl-embedding",
+                20,
+                32_000,
+                true,
+                Some(10 * 1_024 * 1_024),
+            ),
+        ] {
+            let info = get_embedding_model_catalog_entry(reference)
+                .expect("catalog entry")
+                .embedding_info();
+            assert!(
+                info.model().supports_content(ContentKind::Text),
+                "{reference}"
+            );
+            assert!(
+                info.model().supports_content(ContentKind::Code),
+                "{reference}"
+            );
+            assert_eq!(
+                info.model().supports_content(ContentKind::Image),
+                images,
+                "{reference}"
+            );
+            assert_eq!(info.model().max_batch_size(), batch_size, "{reference}");
+            assert_eq!(info.max_input_tokens(), Some(tokens), "{reference}");
+            assert_eq!(info.max_image_bytes(), image_bytes, "{reference}");
+        }
+    }
 
     #[test]
     fn catalog_matches_typescript_order_and_model2vec_pins() {
