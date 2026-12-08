@@ -37,9 +37,14 @@ pub(crate) fn find_nearest_workspace(
             }
             if layout.has_index_data()? {
                 return Err(EngineError::storage_failure(format!(
-                    "workspace '{}' contains index data without a manifest or build record; rebuild the index with `zg --index --rebuild`",
+                    "workspace '{}' contains index data without a manifest or build record",
                     root.display(),
-                )));
+                ))
+                .with_help(format!(
+                    "From '{}', run `zg --index --rebuild`.",
+                    root.display()
+                ))
+                .with_workspace_root(&root));
             }
         }
         if !root.pop() {
@@ -161,7 +166,16 @@ mod tests {
         );
         fs::remove_file(child.manifest_path()).expect("remove child marker");
         fs::create_dir(child.index_dir()).expect("orphaned index");
-        assert!(find_nearest_workspace(&nested).is_err());
+        let error = find_nearest_workspace(&nested).expect_err("orphaned child index");
+        let child_root = root.join("child");
+        assert_eq!(
+            error.help().expect("rebuild guidance"),
+            format!(
+                "From '{}', run `zg --index --rebuild`.",
+                child_root.display()
+            )
+        );
+        assert_eq!(error.into_report().workspace_root, Some(child_root));
     }
 
     #[tokio::test]

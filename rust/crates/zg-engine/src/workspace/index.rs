@@ -11,7 +11,7 @@ use crate::{
     domain::{Workspace, WorkspaceLayout},
     storage::IndexStore,
     utils::{
-        atomic_write, directory_exists, ensure_directory, reject_symlink, sha256_hex,
+        atomic_write, directory_exists, ensure_directory, file_exists, reject_symlink, sha256_hex,
         sync_directory,
     },
 };
@@ -103,6 +103,13 @@ fn recover_build_with(
 
 /// Start a new attempt only after recovering the previous one.
 pub(crate) fn prepare_build(target: &Workspace) -> Result<(), EngineError> {
+    prepare_build_with(target, sync_directory)
+}
+
+fn prepare_build_with(
+    target: &Workspace,
+    sync: impl Fn(&Path) -> Result<(), EngineError>,
+) -> Result<(), EngineError> {
     let generation = target.storage_generation().ok_or_else(|| {
         EngineError::invalid_argument(format!(
             "workspace {}: preparing an index build requires an enabled index",
@@ -127,11 +134,15 @@ pub(crate) fn prepare_build(target: &Workspace) -> Result<(), EngineError> {
         had_index: directory_exists(target.layout().index_dir())?,
         publishing: false,
     };
+    if record.previous_manifest.is_none() {
+        // The workspace lock may already have created .zvec-grep during this first build.
+        sync(target.source_root())?;
+    }
     ensure_directory(target.layout().temp_dir())?;
     write_record(target.layout(), &record)?;
-    sync_directory(target.layout().storage_dir())?;
+    sync(target.layout().storage_dir())?;
     if let Err(error) = ensure_directory(target.layout().staged_index_dir())
-        .and_then(|()| sync_directory(target.layout().temp_dir()))
+        .and_then(|()| sync(target.layout().temp_dir()))
     {
         let _ = discard_build(target);
         return Err(error);
@@ -294,7 +305,9 @@ fn write_record(layout: &WorkspaceLayout, record: &BuildRecord) -> Result<(), En
 }
 
 fn read_optional(path: &Path) -> Result<Option<Vec<u8>>, EngineError> {
-    reject_symlink(path)?;
+    if !file_exists(path)? {
+        return Ok(None);
+    }
     match fs::read(path) {
         Ok(bytes) => Ok(Some(bytes)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -424,6 +437,23 @@ mod tests {
     }
 
     #[test]
+    fn first_build_requires_a_durable_workspace_directory() {
+        let directory = tempdir().expect("workspace");
+        let build = manifest(directory.path());
+        fs::create_dir_all(build.layout().locks_dir()).expect("lock directory");
+        let error = prepare_build_with(&build, |path| {
+            if path == build.source_root() {
+                return Err(EngineError::storage_failure("source root sync failed"));
+            }
+            sync_directory(path)
+        })
+        .expect_err("first build must sync the parent of .zvec-grep");
+        assert_eq!(error.message(), "source root sync failed");
+        assert!(!build.layout().build_record_path().exists());
+        prepare_build(&build).expect("retry with a successful directory sync");
+    }
+
+    #[test]
     fn interrupted_builds_are_discarded_before_a_fresh_attempt() {
         let directory = tempdir().expect("workspace");
         let active = manifest(directory.path());
@@ -508,7 +538,7 @@ mod tests {
                 active.layout().index_dir(),
             )
             .expect("install");
-            let _reader = LockWait::new(None, None)
+            let _reader = LockWait::new(None, Some(0))
                 .expect("wait")
                 .acquire(
                     active.source_root(),
@@ -517,7 +547,7 @@ mod tests {
                     "test.read",
                 )
                 .await
-                .expect("recovered read");
+                .expect("uncontended recovery admits the reader without waiting");
             assert_eq!(active.layout().index_dir().join("old").exists(), had_index);
             assert!(!active.layout().index_dir().join("new").exists());
             assert!(!active.layout().has_build_record().expect("build record"));
@@ -934,6 +964,17 @@ mod tests {
                 .expect("decrypt"),
             Some("replacement-key".into())
         );
+    }
+
+    #[test]
+    fn recovery_requires_a_regular_build_record() {
+        let directory = tempdir().expect("workspace");
+        let layout = WorkspaceLayout::new(directory.path().join(".zvec-grep")).expect("layout");
+        fs::create_dir_all(layout.build_record_path()).expect("directory at build record path");
+
+        let error = needs_recovery(&layout).expect_err("file required");
+        assert_eq!(error.code(), EngineError::INVALID_ARGUMENT);
+        assert!(error.message().contains("expected a regular file"));
     }
 
     #[test]

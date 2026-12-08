@@ -181,25 +181,28 @@ pub(crate) fn try_acquire_workspace_read(
     operation: &str,
 ) -> Result<Option<LockGuard>, EngineError> {
     check_workspace_parent(layout.storage_dir(), operation)?;
-    let intent = open_lock_file(layout.write_intent_lock_path(), operation)?;
-    if !try_lock_handle(&intent, LockMode::Exclusive)? {
-        return Ok(None);
-    }
-    let file = open_lock_file(layout.workspace_lock_path(), operation)?;
-    if !try_lock_handle(&file, LockMode::Shared)? {
-        return Ok(None);
-    }
-    if index::needs_recovery(layout)? {
+    loop {
+        let intent = open_lock_file(layout.write_intent_lock_path(), operation)?;
+        if !try_lock_handle(&intent, LockMode::Exclusive)? {
+            return Ok(None);
+        }
+        let file = open_lock_file(layout.workspace_lock_path(), operation)?;
+        if !try_lock_handle(&file, LockMode::Shared)? {
+            return Ok(None);
+        }
+        if !index::needs_recovery(layout)? {
+            return Ok(Some(LockGuard {
+                _read_cache: None,
+                _file: file,
+                _intent: None,
+            }));
+        }
         drop(file);
         drop(intent);
-        try_recover_publication(source_root, layout, operation)?;
-        return Ok(None);
+        if !try_recover_publication(source_root, layout, operation)? {
+            return Ok(None);
+        }
     }
-    Ok(Some(LockGuard {
-        _read_cache: None,
-        _file: file,
-        _intent: None,
-    }))
 }
 
 /// Probe without creating paths that may have been removed with the workspace.
@@ -224,22 +227,23 @@ fn try_recover_publication(
     source_root: &Path,
     layout: &WorkspaceLayout,
     operation: &str,
-) -> Result<(), EngineError> {
+) -> Result<bool, EngineError> {
     let intent = open_lock_file(layout.write_intent_lock_path(), operation)?;
     if !try_lock_handle(&intent, LockMode::Shared)? {
-        return Ok(());
+        return Ok(false);
     }
     let file = open_lock_file(layout.workspace_lock_path(), operation)?;
     if !try_lock_handle(&file, LockMode::Exclusive)? {
-        return Ok(());
+        return Ok(false);
     }
     crate::storage::read_session::release_for_write(layout.storage_dir());
     let residency = open_lock_file(layout.read_cache_lock_path(), operation)?;
     if !try_lock_handle(&residency, LockMode::Exclusive)? {
-        return Ok(());
+        return Ok(false);
     }
     crate::workspace::manifest::read_workspace_manifest(source_root, layout)?;
-    index::recover_build(layout)
+    index::recover_build(layout)?;
+    Ok(true)
 }
 
 fn try_lock_handle(file: &File, mode: LockMode) -> Result<bool, EngineError> {

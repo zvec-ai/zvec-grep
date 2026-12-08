@@ -37,7 +37,7 @@ use crate::{
         resolve_index_concurrency,
     },
     storage::{IndexStore, types::WorkspaceIndexStorageOptions},
-    utils::{directory_exists, resolve_directory},
+    utils::{directory_exists, file_exists, resolve_directory},
     workspace::{
         CURRENT_INDEX_VERSION,
         credentials::{decrypt_api_key, delete_credentials_key, encrypt_api_key},
@@ -151,6 +151,11 @@ impl WorkspaceIndexService {
             recover_build_for_rebuild(&layout)?;
         } else {
             recover_build(&layout)?;
+            if existing.is_none() {
+                // Rollback can restore an older index directory without a manifest.
+                // Confirm this is still a first build before replacing any storage.
+                read_workspace_manifest(&requested_root, &layout)?;
+            }
         }
         // One workspace setting drives extraction, assembly, and storage. A
         // flipped switch is a configuration change like a different embedding
@@ -590,7 +595,7 @@ impl WorkspaceIndexService {
     pub(crate) async fn drop_index(&self, options: &InfoOptions) -> Result<bool, EngineError> {
         let root = resolve_directory(options.root.as_deref())?;
         let layout = WorkspaceLayout::new(root.join(".zvec-grep"))?;
-        if !layout.has_index_data()? {
+        if !layout.has_index_data()? && !file_exists(layout.credentials_key_path())? {
             return Ok(false);
         }
         let _lock = LockWait::new(None, None)?
@@ -601,9 +606,9 @@ impl WorkspaceIndexService {
         if has_data {
             drop_index_storage(&layout)?;
             delete_workspace_manifest(&layout)?;
-            delete_credentials_key(&layout)?;
         }
-        Ok(has_data)
+        let removed_key = delete_credentials_key(&layout)?;
+        Ok(has_data || removed_key)
     }
 }
 
@@ -1956,6 +1961,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn retrying_drop_removes_a_leftover_credentials_key() {
+        let root = tempdir().expect("workspace");
+        let layout = WorkspaceLayout::new(root.path().join(".zvec-grep")).expect("layout");
+        std::fs::create_dir(layout.storage_dir()).expect("workspace storage");
+        std::fs::write(layout.credentials_key_path(), [0; 32]).expect("leftover key");
+        std::fs::write(layout.authorization_path(), b"consent").expect("consent record");
+        let service = WorkspaceIndexService::new();
+        let options = InfoOptions {
+            root: Some(root.path().to_owned()),
+            ..Default::default()
+        };
+        assert!(service.drop_index(&options).await.expect("finish drop"));
+        assert!(!layout.credentials_key_path().exists());
+        assert_eq!(
+            std::fs::read(layout.authorization_path()).expect("consent"),
+            b"consent"
+        );
+        assert!(!service.drop_index(&options).await.expect("repeat drop"));
+    }
+
+    #[tokio::test]
     async fn dropping_orphaned_index_storage_does_not_require_a_manifest() {
         let directory = tempdir().expect("workspace");
         let layout = WorkspaceLayout::new(directory.path().join(".zvec-grep")).expect("layout");
@@ -3134,6 +3160,45 @@ mod tests {
             .index(&models, empty_index_options(&replacement))
             .await
             .expect("another root can be indexed");
+        models.close();
+    }
+
+    #[tokio::test]
+    async fn retry_without_a_manifest_preserves_a_preexisting_index() {
+        let service = WorkspaceIndexService::new();
+        let models = ModelRuntimeManager::new();
+        for had_index in [false, true] {
+            let directory = tempdir().expect("workspace");
+            let root = directory.path();
+            let options = empty_index_options(root);
+            service
+                .index(&models, options.clone())
+                .await
+                .expect("fixture index");
+            let layout = WorkspaceLayout::new(root.join(".zvec-grep")).expect("layout");
+            let active = super::read_workspace_manifest(root, &layout)
+                .expect("read manifest")
+                .expect("active index");
+            std::fs::remove_file(layout.manifest_path()).expect("remove manifest");
+            let marker = layout.index_dir().join("original");
+            if had_index {
+                std::fs::write(&marker, b"old index").expect("mark orphaned index");
+            } else {
+                super::IndexStore::delete(layout.index_dir()).expect("simulate first build");
+            }
+            super::prepare_build(&build_target(&active)).expect("start interrupted build");
+
+            let retry = service.index(&models, options).await;
+            if had_index {
+                let error = retry.expect_err("replacing the orphaned index requires --rebuild");
+                assert_eq!(error.code(), crate::EngineError::INDEX_INCOMPATIBLE);
+                assert!(marker.exists());
+                assert!(!layout.has_manifest().expect("manifest"));
+            } else {
+                retry.expect("retry interrupted first build");
+                assert!(layout.has_manifest().expect("manifest"));
+            }
+        }
         models.close();
     }
 

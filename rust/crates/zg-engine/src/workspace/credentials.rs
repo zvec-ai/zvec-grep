@@ -71,12 +71,15 @@ fn load_credentials_key(
     })
 }
 
-pub(crate) fn delete_credentials_key(layout: &WorkspaceLayout) -> EngineResult<()> {
+pub(crate) fn delete_credentials_key(layout: &WorkspaceLayout) -> EngineResult<bool> {
     let key_path = layout.credentials_key_path();
     reject_symlink(key_path)?;
     match fs::remove_file(key_path) {
-        Ok(()) => sync_directory(layout.storage_dir()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Ok(()) => {
+            sync_directory(layout.storage_dir())?;
+            Ok(true)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(EngineError::from_io("remove credentials key", &error)),
     }
 }

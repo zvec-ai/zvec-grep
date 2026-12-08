@@ -204,7 +204,9 @@ fn read_index_version(bytes: &[u8]) -> Result<u32, String> {
 
 fn read_manifest_bytes(layout: &WorkspaceLayout) -> Result<Option<Vec<u8>>, EngineError> {
     let path = layout.manifest_path();
-    reject_symlink(path)?;
+    if !layout.has_manifest()? {
+        return Ok(None);
+    }
     match fs::read(path) {
         Ok(bytes) => Ok(Some(bytes)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -1519,6 +1521,18 @@ mod tests {
         let missing = WorkspaceLayout::new(directory.path().join("missing").join(".zvec-grep"))
             .expect("layout");
         assert!(delete_workspace_manifest(&missing).is_ok());
+    }
+
+    #[test]
+    fn reads_require_a_regular_manifest_file() {
+        let directory = tempdir().expect("workspace");
+        let layout = WorkspaceLayout::new(directory.path().join(".zvec-grep")).expect("layout");
+        fs::create_dir_all(layout.manifest_path()).expect("directory at manifest path");
+
+        let error =
+            inspect_workspace_manifest(directory.path(), &layout).expect_err("file required");
+        assert_eq!(error.code(), EngineError::INVALID_ARGUMENT);
+        assert!(error.message().contains("expected a regular file"));
     }
 
     #[cfg(unix)]
