@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  createRankingContext,
   rankingMultiplier,
   refreshRankingWeightsEnabled,
   MAX_RANKING_MULTIPLIER,
@@ -33,12 +34,19 @@ function recall(query, overrides = {}) {
   ];
 }
 
-test("returns a neutral multiplier without code metadata", () => {
+test("returns a neutral multiplier without structural metadata", () => {
   assert.equal(rankingMultiplier({ recall: recall("loadUserProfile") }), 1);
   assert.equal(
     rankingMultiplier({
-      metadata: { kind: "markdown", heading: "Usage", level: 2, scope: null },
+      metadata: { kind: "markdown", heading: null, level: null, scope: null },
       recall: recall("usage"),
+    }),
+    1,
+  );
+  assert.equal(
+    rankingMultiplier({
+      metadata: { kind: "markdown", heading: "Usage", level: 2, scope: null },
+      recall: recall("completely unrelated topic"),
     }),
     1,
   );
@@ -197,12 +205,13 @@ test("still honours an exact match on a short symbol name", () => {
     recall: recall("id"),
   });
 
-  assert.ok(multiplier > 1.2, `${multiplier} should exceed the type weight`);
+  assert.ok(multiplier > 1.5, `${multiplier} should exceed the type weight`);
 });
 
-test("keeps the total adjustment within a narrow band", () => {
-  // A query repeating many matching tokens must not compound without bound.
-  const multiplier = rankingMultiplier({
+test("keeps the total adjustment within MAX_RANKING_MULTIPLIER even with many distinct matching tokens", () => {
+  // Repeating the same token OR combining many distinct matching tokens must
+  // never exceed MAX_RANKING_MULTIPLIER.
+  const repeated = rankingMultiplier({
     metadata: codeMetadata({
       symbolName: "load",
       scope: "load",
@@ -210,10 +219,28 @@ test("keeps the total adjustment within a narrow band", () => {
     }),
     recall: recall("load load load load load load load load"),
   });
+  const saturated = rankingMultiplier({
+    metadata: codeMetadata({
+      symbolName: "alpha_beta_gamma_delta",
+      scope: "epsilon_zeta",
+      signature: "func alpha_beta_gamma_delta(eta int, theta int, iota int)",
+    }),
+    recall: recall(
+      "alpha_beta_gamma_delta alpha beta gamma delta epsilon zeta eta theta",
+    ),
+  });
 
   assert.ok(
-    multiplier <= (1 + 0.6 * 1.5) * 1.2,
-    `${multiplier} should stay bounded`,
+    repeated <= MAX_RANKING_MULTIPLIER,
+    `repeated ${repeated} exceeded ${MAX_RANKING_MULTIPLIER}`,
+  );
+  assert.ok(
+    saturated <= MAX_RANKING_MULTIPLIER,
+    `saturated ${saturated} exceeded ${MAX_RANKING_MULTIPLIER}`,
+  );
+  assert.ok(
+    saturated > repeated,
+    `distinct evidence (${saturated}) should exceed repeated single token (${repeated})`,
   );
 });
 
@@ -382,7 +409,7 @@ test("keeps verbs that double as symbol names out of the stop list", () => {
       recall: recall(verb),
     });
 
-    assert.ok(exact > 1.2, `exact match on "${verb}" scored ${exact}`);
+    assert.ok(exact > 1.5, `exact match on "${verb}" scored ${exact}`);
     assert.ok(partial > 1.2, `substring match on "${verb}" scored ${partial}`);
   }
 });
@@ -891,18 +918,16 @@ test("pruning by the bound never changes the visible window", () => {
   }
 });
 
-test("leaves every non-code corpus untouched", () => {
-  // Markdown, plain text, PDFs and images must keep stock RRF ordering: the
-  // weights only encode code structure, so applying them elsewhere would
-  // reorder results on no evidence at all.
-  const nonCode = [
-    { kind: "markdown", heading: "Rate Limiting", level: 2, scope: null },
+test("leaves untyped and non-structural corpora untouched", () => {
+  // Plain text, PDFs, images, and headingless/unmatched markdown must keep
+  // stock RRF ordering.
+  const nonStructural = [
     { kind: "markdown", heading: null, level: null, scope: null },
     undefined,
     null,
   ];
 
-  for (const metadata of nonCode) {
+  for (const metadata of nonStructural) {
     for (const query of [
       "rate limiting",
       "how do I configure the rate limit",
@@ -914,6 +939,242 @@ test("leaves every non-code corpus untouched", () => {
       );
     }
   }
+});
+
+test("weights Markdown headings and breadcrumb scopes symmetrically without exceeding bounds", () => {
+  const meta = {
+    kind: "markdown",
+    heading: "Rate Limiting",
+    level: 2,
+    scope: "Architecture::Gateway",
+  };
+
+  const exact = rankingMultiplier({
+    metadata: meta,
+    recall: recall("rate limiting"),
+  });
+  const phraseInQuery = rankingMultiplier({
+    metadata: meta,
+    recall: recall("how does rate limiting work"),
+  });
+  const headingToken = rankingMultiplier({
+    metadata: meta,
+    recall: recall("limiting throughput"),
+  });
+  const scopeToken = rankingMultiplier({
+    metadata: meta,
+    recall: recall("gateway config"),
+  });
+  const unrelated = rankingMultiplier({
+    metadata: meta,
+    recall: recall("database migration"),
+  });
+
+  assert.equal(exact, 1.65);
+  assert.equal(phraseInQuery, exact);
+  assert.ok(
+    exact > headingToken,
+    `exact heading (${exact}) should beat single heading token (${headingToken})`,
+  );
+  assert.ok(
+    headingToken > scopeToken,
+    `heading token (${headingToken}) should beat scope token (${scopeToken})`,
+  );
+  assert.ok(scopeToken > 1, `scope token (${scopeToken}) should exceed 1`);
+  assert.equal(unrelated, 1);
+
+  // Single-word heading inside a longer prose query should earn only a heading
+  // token boost, not an exact-heading boost.
+  const singleWordHeading = {
+    kind: "markdown",
+    heading: "Usage",
+    level: 2,
+    scope: null,
+  };
+  const exactSingle = rankingMultiplier({
+    metadata: singleWordHeading,
+    recall: recall("usage"),
+  });
+  const incidentalSingle = rankingMultiplier({
+    metadata: singleWordHeading,
+    recall: recall("how to track memory usage"),
+  });
+  assert.equal(exactSingle, 1.65);
+  assert.ok(
+    incidentalSingle < exactSingle && incidentalSingle > 1,
+    `single-word heading in longer query (${incidentalSingle}) should get token boost below exact (${exactSingle})`,
+  );
+
+  // Many markdown scope hits must stay strictly below one heading token hit.
+  const tokens = Array.from({ length: 20 }, (_, i) => `sec${i}`);
+  const manyScopes = rankingMultiplier({
+    metadata: {
+      kind: "markdown",
+      heading: "Other",
+      level: 2,
+      scope: tokens.join("::"),
+    },
+    recall: recall(tokens.join(" ")),
+  });
+  assert.ok(
+    manyScopes < headingToken,
+    `20 scope hits (${manyScopes}) must stay below one heading hit (${headingToken})`,
+  );
+  assert.ok(exact <= MAX_RANKING_MULTIPLIER);
+});
+
+test("keeps test files neutral on non-test queries unless named exactly", () => {
+  const testMeta = codeMetadata({
+    symbolName: "test_revision_mode_scm_excluded_files",
+    scope: "TestExport",
+    signature: "def test_revision_mode_scm_excluded_files(client):",
+  });
+  const implMeta = codeMetadata({
+    symbolName: "is_excluded",
+    scope: "Git",
+    signature: "def is_excluded(self, path):",
+  });
+  const query = recall("core scm excluded files");
+
+  for (const testPath of [
+    "tests/test_export.py",
+    "test/functional/export_test.py",
+    "src/search.test.ts",
+    "src/__tests__/search.spec.js",
+    "pkg/router_test.go",
+    "tests\\win\\test_export.py",
+  ]) {
+    assert.equal(
+      rankingMultiplier({
+        metadata: testMeta,
+        recall: query,
+        filePath: testPath,
+      }),
+      1.0,
+      `${testPath} should stay neutral on non-test query`,
+    );
+  }
+
+  // Production implementation still earns full boost on the same query,
+  // including non-test filenames that merely end with "test" in lowercase or
+  // contain "_test_" mid-name.
+  for (const prodPath of [
+    "conan/tools/scm/git.py",
+    "src/Contest.java",
+    "src/Latest.kt",
+    "src/my_test_helper.py",
+  ]) {
+    const implScore = rankingMultiplier({
+      metadata: implMeta,
+      recall: query,
+      filePath: prodPath,
+    });
+    assert.ok(
+      implScore > 1.3,
+      `production file ${prodPath} should be boosted (${implScore})`,
+    );
+  }
+
+  // CamelCase JVM/.NET test filenames are still recognized as tests.
+  for (const camelTestPath of [
+    "src/GitTest.java",
+    "src/TestGit.java",
+    "src/GitTests.cs",
+  ]) {
+    assert.equal(
+      rankingMultiplier({
+        metadata: testMeta,
+        recall: query,
+        filePath: camelTestPath,
+      }),
+      1.0,
+      `${camelTestPath} should stay neutral on non-test query`,
+    );
+  }
+
+  // Explicit exact lookup of a test symbol still gets exact-name boost (without type inflation).
+  const exactTest = rankingMultiplier({
+    metadata: testMeta,
+    recall: recall("test_revision_mode_scm_excluded_files"),
+    filePath: "tests/test_export.py",
+  });
+  assert.equal(exactTest, 1.65);
+
+  // Explicit test intent in the query restores full boosting on test files.
+  const explicitTestIntent = rankingMultiplier({
+    metadata: testMeta,
+    recall: recall("pytest excluded files"),
+    filePath: "tests/test_export.py",
+  });
+  assert.ok(
+    explicitTestIntent > 1.3,
+    `explicit test query should boost test file (${explicitTestIntent})`,
+  );
+});
+
+test("does not boost signature-only matches on language boilerplate keywords", () => {
+  const goMethod = codeMetadata({
+    symbolName: "ParseConfig",
+    scope: "Loader",
+    signature:
+      "func (l *Loader) ParseConfig(ctx context.Context, raw string) error",
+  });
+
+  for (const kw of [
+    "func",
+    "ctx",
+    "string",
+    "error",
+    "return",
+    "async",
+    "self",
+    "def",
+  ]) {
+    assert.equal(
+      rankingMultiplier({
+        metadata: goMethod,
+        recall: recall(kw),
+      }),
+      1.0,
+      `boilerplate keyword "${kw}" should not earn a signature-only boost`,
+    );
+  }
+
+  // Yet "error" still boosts a symbol whose name or scope actually contains it.
+  const errHandler = codeMetadata({
+    symbolName: "handleError",
+    scope: null,
+    signature: null,
+  });
+  assert.ok(
+    rankingMultiplier({ metadata: errHandler, recall: recall("error") }) > 1.2,
+    '"error" should still boost symbolName matches',
+  );
+});
+
+test("reuses per-search RankingContext for very large queries (>64KiB)", () => {
+  const metadata = codeMetadata({
+    symbolName: "handler",
+    scope: null,
+    signature: "func handler(tok1 int, tok2 int) error",
+  });
+  // > 65536 bytes so it bypasses both global and ephemeral caches.
+  const massive = Array.from({ length: 10000 }, (_, i) => `tok${i}`).join(" ");
+  assert.ok(massive.length > 65536);
+
+  const ctx = createRankingContext();
+  const started = process.hrtime.bigint();
+  let first;
+  for (let i = 0; i < 200; i++) {
+    const val = rankingMultiplier({ metadata, recall: recall(massive) }, ctx);
+    if (i === 0) first = val;
+    else assert.equal(val, first);
+  }
+  const elapsedMs = Number(process.hrtime.bigint() - started) / 1e6;
+  assert.ok(
+    elapsedMs < 150,
+    `200 candidates with per-search context on >64KiB query took ${elapsedMs.toFixed(1)}ms`,
+  );
 });
 
 test("degrades to neutral on metadata it does not understand", () => {
@@ -1000,7 +1261,12 @@ test("does not unanchor code entities over markdown docs without structural matc
   // relevant docs purely by type prior alone.
   const query = "how to configure database connections";
   const docCandidate = {
-    metadata: { kind: "markdown", heading: "Configuration Guide", level: 1, scope: null },
+    metadata: {
+      kind: "markdown",
+      heading: "Database Connections",
+      level: 1,
+      scope: null,
+    },
     recall: recall(query, { rank: 1 }),
   };
   const codeCandidate13 = {
@@ -1016,7 +1282,13 @@ test("does not unanchor code entities over markdown docs without structural matc
   const docMultiplier = rankingMultiplier(docCandidate);
   const codeMultiplier13 = rankingMultiplier(codeCandidate13);
 
-  assert.equal(docMultiplier, 1.0, "markdown doc receives neutral multiplier 1.0");
-  assert.equal(codeMultiplier13, 1.0, "unrelated function without structural match stays neutral 1.0");
+  assert.ok(
+    docMultiplier > 1.5,
+    `matching markdown heading should receive heading boost (${docMultiplier})`,
+  );
+  assert.equal(
+    codeMultiplier13,
+    1.0,
+    "unrelated function without structural match stays neutral 1.0",
+  );
 });
-

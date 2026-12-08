@@ -37,6 +37,7 @@ import {
   type FileTypePatterns,
 } from "../../utils/file-selection.js";
 import {
+  createRankingContext,
   rankingMultiplier,
   rankingWeightsEnabled,
   MAX_RANKING_MULTIPLIER,
@@ -1188,8 +1189,11 @@ function fuseCandidates(
     }
   }
 
-  // Preserve pre-weighting stock RRF score and rank only when trace diagnostic is enabled
-  if (recordTrace) {
+  const weightsEnabled = rankingWeightsEnabled();
+
+  // Preserve pre-weighting stock RRF score and rank only when trace diagnostic
+  // is enabled and weighting can actually alter scores/ranks.
+  if (recordTrace && weightsEnabled) {
     const unweightedOrder = [...pending].sort((left, right) => {
       if (right.score !== left.score) {
         return right.score - left.score;
@@ -1207,10 +1211,11 @@ function fuseCandidates(
   // even at the maximum multiplier keeps its unweighted score: it is ranked
   // among the tail either way, and skipping it avoids the metadata work.
   //
-  // With weighting off there is nothing to bound, so skip the cutoff sort and
-  // the weighting pass entirely and fall straight through to stock RRF order.
-  if (rankingWeightsEnabled()) {
+  // With weighting off there is nothing to bound, so skip the cutoff selection
+  // and the weighting pass entirely and fall straight through to stock RRF order.
+  if (weightsEnabled) {
     const cutoff = weightingCutoff(pending, visibleLimit);
+    const rankingContext = createRankingContext();
 
     for (const candidate of pending) {
       if (
@@ -1220,10 +1225,14 @@ function fuseCandidates(
         continue;
       }
 
-      candidate.score *= rankingMultiplier({
-        metadata: candidate.entity.metadata,
-        recall: candidate.recall,
-      });
+      candidate.score *= rankingMultiplier(
+        {
+          metadata: candidate.entity.metadata,
+          recall: candidate.recall,
+          filePath: candidate.file.relativePath,
+        },
+        rankingContext,
+      );
     }
   }
 
@@ -1254,23 +1263,32 @@ function weightingCutoff(
   visibleLimit: number | undefined,
 ): number {
   const n = candidates.length;
-  if (visibleLimit === undefined || n <= visibleLimit) {
+  if (
+    visibleLimit === undefined ||
+    !Number.isFinite(visibleLimit) ||
+    visibleLimit <= 0
+  ) {
+    return 0;
+  }
+
+  const limit = Math.floor(visibleLimit);
+  if (limit <= 0 || n <= limit) {
     return 0;
   }
 
   // Fallback to full sort for unusually large visible limits
-  if (visibleLimit > 32) {
+  if (limit > 32) {
     const scores = candidates.map((candidate) => candidate.score);
     scores.sort((left, right) => right - left);
-    return scores[visibleLimit - 1] ?? 0;
+    return scores[limit - 1] ?? 0;
   }
 
-  const top = new Float64Array(visibleLimit);
-  for (let i = 0; i < visibleLimit; i++) {
+  const top = new Float64Array(limit);
+  for (let i = 0; i < limit; i++) {
     top[i] = candidates[i]!.score;
   }
-  for (let i = 0; i < visibleLimit - 1; i++) {
-    for (let j = i + 1; j < visibleLimit; j++) {
+  for (let i = 0; i < limit - 1; i++) {
+    for (let j = i + 1; j < limit; j++) {
       if (top[j]! > top[i]!) {
         const tmp = top[i]!;
         top[i] = top[j]!;
@@ -1279,18 +1297,18 @@ function weightingCutoff(
     }
   }
 
-  let minTop = top[visibleLimit - 1]!;
+  let minTop = top[limit - 1]!;
 
-  for (let i = visibleLimit; i < n; i++) {
+  for (let i = limit; i < n; i++) {
     const s = candidates[i]!.score;
     if (s > minTop) {
-      let idx = visibleLimit - 1;
+      let idx = limit - 1;
       while (idx > 0 && top[idx - 1]! < s) {
         top[idx] = top[idx - 1]!;
         idx--;
       }
       top[idx] = s;
-      minTop = top[visibleLimit - 1]!;
+      minTop = top[limit - 1]!;
     }
   }
 

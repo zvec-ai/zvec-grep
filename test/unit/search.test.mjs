@@ -5,6 +5,7 @@ import {
   diagnoseFileSearch,
   searchWorkspaceIndex,
 } from "../../dist/engine/pipeline/search/index.js";
+import { refreshRankingWeightsEnabled } from "../../dist/engine/pipeline/search/scoring.js";
 import { FakeEmbeddingModel } from "../helpers/fake-embedding.mjs";
 
 function file(id, relativePath, lastModifiedTime = 100) {
@@ -286,42 +287,90 @@ test("skips scoring candidates that cannot reach the visible window", async () =
   );
 });
 
-test("tracking an entity still reports a weighted score for it", async () => {
-  const { context } = createFixture();
+test("tracking a deep-tail entity bypasses pruning and reports its weighted score", async () => {
+  // Build a 200-entity fixture so the tracked entity sits deep in the prunable
+  // tail (rank 199), proving trackEntityId truly disables pruning rather than
+  // succeeding only because all 3 candidates were within reach of the cutoff.
+  const TAIL = 200;
+  const files = [];
+  const entities = [];
 
-  // Tracking must bypass pruning: the tracked entity can sit outside the
-  // window, and reporting an unweighted score for it would be misleading.
+  for (let index = 0; index < TAIL; index++) {
+    const id = `entity-${String(index).padStart(3, "0")}`;
+    files.push(file(`file-${index}`, `src/f${index}.ts`, 100));
+    entities.push(entity(id, `file-${index}`, `Symbol${index}`));
+  }
+
+  const targetId = `entity-${String(TAIL - 1).padStart(3, "0")}`;
+  const targetSymbol = `Symbol${TAIL - 1}`;
+  const fileOf = (item) =>
+    files.find((candidate) => candidate.id === item.fileId);
+  const ranked = (path) =>
+    entities.map((item, index) => ({
+      fragment: fragment(item),
+      file: fileOf(item),
+      path,
+      score: 1 - index * 0.001,
+    }));
+
+  const storage = {
+    getFileById: (id) => files.find((item) => item.id === id) ?? null,
+    getFileByPath: (path) =>
+      files.find((item) => item.absolutePath === path) ?? null,
+    listFiles: () => files,
+    listEntitiesByFile: () => [],
+    getEntity: (id) => {
+      const found = entities.find((item) => item.id === id);
+      if (!found) return null;
+      return { entity: found, file: fileOf(found), vector: [1, 0] };
+    },
+    upsertFile: () => {},
+    markFileFailed: () => {},
+    deleteFile: () => {},
+    searchFts: (_query, limit) => ranked("fts").slice(0, limit),
+    searchVector: (_vector, limit) => ranked("vector").slice(0, limit),
+    optimize: () => {},
+    close: () => {},
+  };
+
+  const context = {
+    workspaceIndex: {
+      id: "workspace-index-1",
+      name: "docs",
+      path: "/tmp/index",
+      rootPaths: [{ absolutePath: "/repo", recursive: true }],
+      createdTime: 1,
+      updatedTime: 1,
+    },
+    storage,
+    embeddingModel: new FakeEmbeddingModel(),
+  };
+
+  const routes = [
+    { mode: "fts", query: targetSymbol },
+    { mode: "vector", query: targetSymbol },
+  ];
+
   const tracked = await searchWorkspaceIndex(
-    {
-      routes: [
-        { mode: "fts", query: "Symbol" },
-        { mode: "vector", query: "Symbol" },
-      ],
-      limit: 1,
-      trackEntityId: "entity-c",
-    },
+    { routes, limit: 1, trackEntityId: targetId },
     context,
   );
-  const full = await searchWorkspaceIndex(
-    {
-      routes: [
-        { mode: "fts", query: "Symbol" },
-        { mode: "vector", query: "Symbol" },
-      ],
-      limit: 99,
-    },
-    context,
-  );
+  const full = await searchWorkspaceIndex({ routes, limit: TAIL }, context);
 
-  const fromFull = full.hits.find((hit) => hit.entity.id === "entity-c");
+  const fromFull = full.hits.find((hit) => hit.entity.id === targetId);
   assert.ok(tracked.trackedHit, "tracked hit should be present");
   assert.equal(tracked.trackedHit.score, fromFull.score);
+  assert.ok(
+    tracked.trackedHit.trace?.ranking &&
+      tracked.trackedHit.trace.ranking.score >
+        tracked.trackedHit.trace.fusion.score,
+    "deep-tail tracked hit must receive its exact weighted score",
+  );
 });
 
 test("populates distinct fusion and ranking traces when ranking reweights hits", async () => {
   const { context } = createFixture();
 
-  // Search with trace enabled
   const result = await searchWorkspaceIndex(
     {
       routes: [
@@ -336,18 +385,285 @@ test("populates distinct fusion and ranking traces when ranking reweights hits",
 
   assert.ok(result.hits.length > 0, "hits should be returned");
   const hitWithTrace = result.hits[0];
+  assert.equal(hitWithTrace.entity.id, "entity-a");
   assert.ok(hitWithTrace.trace, "trace should be present on hit");
   assert.ok(hitWithTrace.trace.fusion, "fusion trace should be present");
-  assert.ok(hitWithTrace.trace.final, "final trace should be present");
+  assert.ok(
+    hitWithTrace.trace.ranking,
+    "ranking trace must be populated when multiplier alters score",
+  );
+  assert.ok(
+    hitWithTrace.trace.ranking.score > hitWithTrace.trace.fusion.score,
+    `ranking score (${hitWithTrace.trace.ranking.score}) should strictly exceed fusion score (${hitWithTrace.trace.fusion.score})`,
+  );
 
-  // Since AlphaSymbol matches exact symbol name, it receives ranking weight > 1.
-  // The fusion trace records pre-weighting RRF score and ranking trace records post-weighting.
-  if (hitWithTrace.trace.ranking) {
-    assert.ok(
-      hitWithTrace.trace.ranking.score >= hitWithTrace.trace.fusion.score,
-      `ranking score (${hitWithTrace.trace.ranking.score}) should reflect multiplier over fusion score (${hitWithTrace.trace.fusion.score})`,
+  // When ranking weights are disabled, trace omits the ranking stage.
+  const previous = process.env.ZVEC_GREP_RANKING_WEIGHTS;
+  try {
+    process.env.ZVEC_GREP_RANKING_WEIGHTS = "0";
+    refreshRankingWeightsEnabled();
+    const stock = await searchWorkspaceIndex(
+      {
+        routes: [
+          { mode: "fts", query: "AlphaSymbol" },
+          { mode: "vector", query: "AlphaSymbol" },
+        ],
+        limit: 3,
+        trace: true,
+      },
+      context,
     );
+    assert.equal(stock.hits[0].trace?.ranking, undefined);
+    assert.equal(stock.hits[0].trace?.fusion?.score, stock.hits[0].score);
+  } finally {
+    if (previous === undefined) {
+      delete process.env.ZVEC_GREP_RANKING_WEIGHTS;
+    } else {
+      process.env.ZVEC_GREP_RANKING_WEIGHTS = previous;
+    }
+    refreshRankingWeightsEnabled();
   }
+});
+
+test("weightingCutoff handles unsorted candidates, large limits (>32), and edge-case limits safely", async () => {
+  const TAIL = 120;
+  const files = [];
+  const entities = [];
+
+  for (let index = 0; index < TAIL; index++) {
+    const id = `entity-${String(index).padStart(3, "0")}`;
+    files.push(file(`file-${index}`, `src/m${index}.ts`, 100));
+    entities.push(entity(id, `file-${index}`, `Symbol${index}`));
+  }
+
+  const fileOf = (item) =>
+    files.find((candidate) => candidate.id === item.fileId);
+
+  // Rotate vector relative to fts so the first 5 candidates are NOT descending
+  // AND later candidates exceed minTop — exercising both weightingCutoff's
+  // initial sort swaps and its insertion loop (`if (s > minTop)`).
+  const ftsOrder = [...entities];
+  const vecOrder = [
+    entities[4],
+    entities[110],
+    entities[80],
+    entities[3],
+    ...entities
+      .filter(
+        (e) =>
+          e !== entities[4] &&
+          e !== entities[110] &&
+          e !== entities[80] &&
+          e !== entities[3],
+      )
+      .reverse(),
+  ];
+
+  const storage = {
+    getFileById: (id) => files.find((item) => item.id === id) ?? null,
+    getFileByPath: (path) =>
+      files.find((item) => item.absolutePath === path) ?? null,
+    listFiles: () => files,
+    listEntitiesByFile: () => [],
+    getEntity: (id) => {
+      const found = entities.find((item) => item.id === id);
+      if (!found) return null;
+      return { entity: found, file: fileOf(found), vector: [1, 0] };
+    },
+    upsertFile: () => {},
+    markFileFailed: () => {},
+    deleteFile: () => {},
+    searchFts: (_query, limit) =>
+      ftsOrder.slice(0, limit).map((item, i) => ({
+        fragment: fragment(item),
+        file: fileOf(item),
+        path: "fts",
+        score: 1 - i * 0.001,
+      })),
+    searchVector: (_vector, limit) =>
+      vecOrder.slice(0, limit).map((item, i) => ({
+        fragment: fragment(item),
+        file: fileOf(item),
+        path: "vector",
+        score: 1 - i * 0.001,
+      })),
+    optimize: () => {},
+    close: () => {},
+  };
+
+  const context = {
+    workspaceIndex: {
+      id: "workspace-index-1",
+      name: "docs",
+      path: "/tmp/index",
+      rootPaths: [{ absolutePath: "/repo", recursive: true }],
+      createdTime: 1,
+      updatedTime: 1,
+    },
+    storage,
+    embeddingModel: new FakeEmbeddingModel(),
+  };
+
+  const routes = [
+    { mode: "fts", query: "Symbol110" },
+    { mode: "vector", query: "Symbol110" },
+  ];
+
+  // Small window (<= 32) with unsorted RRF scores must match full unpruned order.
+  const smallPruned = await searchWorkspaceIndex({ routes, limit: 5 }, context);
+  const smallFull = await searchWorkspaceIndex(
+    { routes, limit: 5, trace: true },
+    context,
+  );
+  assert.deepEqual(
+    smallPruned.hits.map((h) => h.entity.id),
+    smallFull.hits.map((h) => h.entity.id),
+  );
+
+  // Large window (> 32 fallback sort) must also match full unpruned order.
+  const largePruned = await searchWorkspaceIndex(
+    { routes, limit: 40 },
+    context,
+  );
+  const largeFull = await searchWorkspaceIndex(
+    { routes, limit: 40, trace: true },
+    context,
+  );
+  assert.deepEqual(
+    largePruned.hits.map((h) => h.entity.id),
+    largeFull.hits.map((h) => h.entity.id),
+  );
+
+  // Edge-case limits (0, negative, fractional, NaN) must not throw RangeError/TypeError.
+  for (const edgeLimit of [0, -1, 2.5, Number.NaN]) {
+    const res = await searchWorkspaceIndex(
+      { routes, limit: edgeLimit },
+      context,
+    );
+    assert.ok(Array.isArray(res.hits));
+  }
+});
+
+test("mixed code, markdown, and test files rank fairly through searchWorkspaceIndex", async () => {
+  const files = [
+    {
+      ...file("f-doc", "docs/rate-limiting.md", 100),
+      kind: "markdown",
+      format: "markdown",
+    },
+    file("f-impl", "src/limiter.ts", 100),
+    file("f-test", "tests/limiter.test.ts", 100),
+  ];
+  const docEntity = {
+    id: "e-doc",
+    fileId: "f-doc",
+    range: {
+      kind: "text",
+      startLine: 1,
+      endLine: 5,
+      startOffset: 0,
+      endOffset: 50,
+    },
+    content: { kind: "text", text: "## Rate Limiting\nToken bucket details." },
+    metadata: {
+      kind: "markdown",
+      heading: "Rate Limiting",
+      level: 2,
+      scope: "Architecture",
+    },
+  };
+  const implEntity = entity("e-impl", "f-impl", "rateLimiter");
+  const testEntity = entity(
+    "e-test",
+    "f-test",
+    "test_rate_limiting_token_bucket_burst",
+  );
+  const entities = [docEntity, testEntity, implEntity];
+  const fileOf = (item) => files.find((f) => f.id === item.fileId);
+
+  const storage = {
+    getFileById: (id) => files.find((f) => f.id === id) ?? null,
+    getFileByPath: (p) => files.find((f) => f.absolutePath === p) ?? null,
+    listFiles: () => files,
+    listEntitiesByFile: () => [],
+    getEntity: (id) => {
+      const found = entities.find((e) => e.id === id);
+      return found
+        ? { entity: found, file: fileOf(found), vector: [1, 0] }
+        : null;
+    },
+    upsertFile: () => {},
+    markFileFailed: () => {},
+    deleteFile: () => {},
+    searchFts: (_q, limit) =>
+      entities.slice(0, limit).map((item, i) => ({
+        fragment: fragment(item),
+        file: fileOf(item),
+        path: "fts",
+        score: 1 - i * 0.05,
+      })),
+    searchVector: (_v, limit) =>
+      entities.slice(0, limit).map((item, i) => ({
+        fragment: fragment(item),
+        file: fileOf(item),
+        path: "vector",
+        score: 1 - i * 0.05,
+      })),
+    optimize: () => {},
+    close: () => {},
+  };
+
+  const context = {
+    workspaceIndex: {
+      id: "workspace-index-mixed",
+      name: "mixed",
+      path: "/tmp/index",
+      rootPaths: [{ absolutePath: "/repo", recursive: true }],
+      createdTime: 1,
+      updatedTime: 1,
+    },
+    storage,
+    embeddingModel: new FakeEmbeddingModel(),
+  };
+
+  // Doc query matching the Markdown heading must keep the doc at #1 over code/test hits.
+  const docRes = await searchWorkspaceIndex(
+    {
+      routes: [
+        { mode: "fts", query: "rate limiting" },
+        { mode: "vector", query: "rate limiting" },
+      ],
+      limit: 3,
+    },
+    context,
+  );
+  assert.equal(docRes.hits[0].entity.id, "e-doc");
+
+  // Non-test implementation query must rank src/limiter.ts ahead of tests/limiter.test.ts.
+  const implRes = await searchWorkspaceIndex(
+    {
+      routes: [
+        { mode: "fts", query: "rateLimiter token bucket" },
+        { mode: "vector", query: "rateLimiter token bucket" },
+      ],
+      limit: 3,
+    },
+    context,
+  );
+  assert.equal(implRes.hits[0].entity.id, "e-impl");
+
+  // Explicit test query allows the test file to be boosted to #1.
+  const testRes = await searchWorkspaceIndex(
+    {
+      routes: [
+        { mode: "fts", query: "test rate limiting token bucket burst" },
+        { mode: "vector", query: "test rate limiting token bucket burst" },
+      ],
+      limit: 3,
+    },
+    context,
+  );
+  assert.equal(testRes.hits[0].entity.id, "e-test");
 });
 
 test("search plan rejects malformed routes, filters, time ranges, and missing models", async () => {
