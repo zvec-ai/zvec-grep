@@ -32,6 +32,7 @@ End-user tutorials live on [zvec.org](https://zvec.org/en/docs/zvec-grep/).
 | [Standalone installers](../standalone/README.md) | Install, upgrade, uninstall and recovery |
 | [Benchmarks](../benchmarks/README.md) | Retrieval evaluation protocols and recorded results |
 | [Model micro-benchmark](../micro-bench/model/README.md) | Reproducible model performance measurement |
+| [PDF extraction quality](../micro-bench/pdf-quality/README.md) | Manual comparison of Rust PDF extraction using fixed corpora and official scores |
 
 ## Scope and maintenance
 

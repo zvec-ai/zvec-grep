@@ -1,0 +1,1621 @@
+{
+  "schema_version": 1,
+  "suite": "opendataloader",
+  "repository": "https://github.com/firecrawl/opendataloader-bench.git",
+  "commit": "340f25d70f5b2dbc4bc1cc6b154769f74b1fc745",
+  "selection": "All 200 PDFs and their checked-in Markdown references at the pinned commit; same corpus as the 2026-11-13 local PoC.",
+  "scorer_license": "Apache-2.0",
+  "dataset_source": "https://huggingface.co/datasets/upstage/dp-bench",
+  "dataset_license": "MIT (upstream DP-Bench dataset card)",
+  "scoring_sha256": {
+    "src/evaluator.py": "2f25d6075dc58c6ecc78b20e800cc3e369529543300340d92638440ef020ef5f",
+    "src/evaluator_reading_order.py": "9417db70bb475216d1b702e1e85f6e0af1ed113357aa8131f61fd2bcb3d21334",
+    "src/evaluator_table.py": "ace546919aef56d2c911daa8f42229b572d6e49c337a0a82497aa30ebb4df082",
+    "src/evaluator_heading_level.py": "839dd188a6f90eea30fd7e2f541e2431d51eb65a46500c9b1d08d619f2e1c173",
+    "src/converter_markdown_table.py": "48879a0a5033e26a0f59a34ebcaf29dc322f4947e019955767f38adfdf0b63c1"
+  },
+  "documents": 200,
+  "pages": 200,
+  "samples": [
+    {
+      "id": "01030000000001",
+      "pdf": "pdfs/01030000000001.pdf",
+      "pdf_sha256": "cd34bf0452e0bc9b7f26515c7426f9a197480478f52f464e67a0a5912221da69",
+      "ground_truth": "ground-truth/markdown/01030000000001.md",
+      "ground_truth_sha256": "9e72da44c4159cbfc20e37357cb73e89805cdf1bb6e2343ab00d46e958422f35",
+      "pages": 1
+    },
+    {
+      "id": "01030000000002",
+      "pdf": "pdfs/01030000000002.pdf",
+      "pdf_sha256": "5d089e42c7c614828adb0ec78abd0c87d078aa01b79789d79aecea6411ff53e8",
+      "ground_truth": "ground-truth/markdown/01030000000002.md",
+      "ground_truth_sha256": "2172c4d7c14a8d38d5b6be7675c15cb4bc0e0657cdebc95b7753297716d35402",
+      "pages": 1
+    },
+    {
+      "id": "01030000000003",
+      "pdf": "pdfs/01030000000003.pdf",
+      "pdf_sha256": "f23d48a7427bb9747681758df25281d6da6606363d6891058af006389747ee68",
+      "ground_truth": "ground-truth/markdown/01030000000003.md",
+      "ground_truth_sha256": "502daeec9543a420e6605f684c7221c5e250f5127946f190ae99452ca8f82e06",
+      "pages": 1
+    },
+    {
+      "id": "01030000000004",
+      "pdf": "pdfs/01030000000004.pdf",
+      "pdf_sha256": "0c00e243f924c0b33ccb0aede1a67b433927a1519cb33bfd704e23f6724dd560",
+      "ground_truth": "ground-truth/markdown/01030000000004.md",
+      "ground_truth_sha256": "0484029e0c9e66eea174a213594748cccf3bfeb0c900ef9107f67f4db18d49ff",
+      "pages": 1
+    },
+    {
+      "id": "01030000000005",
+      "pdf": "pdfs/01030000000005.pdf",
+      "pdf_sha256": "daa5167329cda28a8a3841b6d5b8a37ee30273285f174af98ce5c0e5c76c0976",
+      "ground_truth": "ground-truth/markdown/01030000000005.md",
+      "ground_truth_sha256": "a8ceae59dde6bacd42a71b311d4ce6b8d5613f5fc37569931a85b8d4f9164284",
+      "pages": 1
+    },
+    {
+      "id": "01030000000006",
+      "pdf": "pdfs/01030000000006.pdf",
+      "pdf_sha256": "9713894c940f2ad16f015d857757b003e4ecaaa1602afa72799c08526806f533",
+      "ground_truth": "ground-truth/markdown/01030000000006.md",
+      "ground_truth_sha256": "58156a2140dfa9310cd4030a000858f9314f80e2c878a14599e20c8416b5918b",
+      "pages": 1
+    },
+    {
+      "id": "01030000000007",
+      "pdf": "pdfs/01030000000007.pdf",
+      "pdf_sha256": "2fd524178510079b3618bd62ef2f0db3ff4e5f967afe578924c336d74e031f70",
+      "ground_truth": "ground-truth/markdown/01030000000007.md",
+      "ground_truth_sha256": "c3e24856057963eaa13468b90a5fe34b1c98538e1bc235d90600105d99588430",
+      "pages": 1
+    },
+    {
+      "id": "01030000000008",
+      "pdf": "pdfs/01030000000008.pdf",
+      "pdf_sha256": "906d54a21ef3c7bfac03f4bb613b0c79ef32fdf81b362450c79e98a96f88708a",
+      "ground_truth": "ground-truth/markdown/01030000000008.md",
+      "ground_truth_sha256": "bf3fbed65d87585f2b4d95381676f00d6ee4d471a3e7830eb048d46170eb0793",
+      "pages": 1
+    },
+    {
+      "id": "01030000000009",
+      "pdf": "pdfs/01030000000009.pdf",
+      "pdf_sha256": "9e22636736c43765307cbc5e876b0a18e340b52c909fc36043cefb38a7a11638",
+      "ground_truth": "ground-truth/markdown/01030000000009.md",
+      "ground_truth_sha256": "4bdf5e2995daccab8db1bca1da099751790caaaed54540b39a78634ddc68c925",
+      "pages": 1
+    },
+    {
+      "id": "01030000000010",
+      "pdf": "pdfs/01030000000010.pdf",
+      "pdf_sha256": "4d4bf58bf1563cdfb71b2e1272e95c33d01625a9627694fafdf0c69b50816ea5",
+      "ground_truth": "ground-truth/markdown/01030000000010.md",
+      "ground_truth_sha256": "b01befb4d0ac4ad3f8f6d11f9fd6fce4c43ec058a4159f498e103ff5090f64cd",
+      "pages": 1
+    },
+    {
+      "id": "01030000000011",
+      "pdf": "pdfs/01030000000011.pdf",
+      "pdf_sha256": "f3e3d62292122d9be48e262e7d8e1f9363bab000e26437ffb6f2f94afc3c2294",
+      "ground_truth": "ground-truth/markdown/01030000000011.md",
+      "ground_truth_sha256": "7edee42e869e5cf0a3de27430c099f0591014f619f11e780b578934853e9ea87",
+      "pages": 1
+    },
+    {
+      "id": "01030000000012",
+      "pdf": "pdfs/01030000000012.pdf",
+      "pdf_sha256": "d2773d8fcd2f2b18b6bd0b2952ba8dd56702e1f738a4f8a7b1e0e03c9cad9dba",
+      "ground_truth": "ground-truth/markdown/01030000000012.md",
+      "ground_truth_sha256": "2a1cd85f815f0db1b11d298eec863a430b6926b10c576a4160afff3e351a2e77",
+      "pages": 1
+    },
+    {
+      "id": "01030000000013",
+      "pdf": "pdfs/01030000000013.pdf",
+      "pdf_sha256": "a266dd4ddaff135dc5b1ce3d960d4b29cfc96bee5f30f3fb879a0b730c57e6f7",
+      "ground_truth": "ground-truth/markdown/01030000000013.md",
+      "ground_truth_sha256": "2e1a6ae609105cbff2d726e8dd94b1c25c9fbf62a2052cc97ea1d5c6e038b155",
+      "pages": 1
+    },
+    {
+      "id": "01030000000014",
+      "pdf": "pdfs/01030000000014.pdf",
+      "pdf_sha256": "10817297774a93c1838650c06b79f518db43af558496041e256bd8c259057f79",
+      "ground_truth": "ground-truth/markdown/01030000000014.md",
+      "ground_truth_sha256": "fa6655c9f241b3b649f8b115fba949e5fc03215c57129d625d150b52e71b9070",
+      "pages": 1
+    },
+    {
+      "id": "01030000000015",
+      "pdf": "pdfs/01030000000015.pdf",
+      "pdf_sha256": "93bc667fb64454b9df1688b9873ed8fbf3f548d58c81ec0ca3d9cc50e79fb667",
+      "ground_truth": "ground-truth/markdown/01030000000015.md",
+      "ground_truth_sha256": "b003be28f2f028538eb41ea08ff9e9782ff2e925c7dd8734477ccd21af884591",
+      "pages": 1
+    },
+    {
+      "id": "01030000000016",
+      "pdf": "pdfs/01030000000016.pdf",
+      "pdf_sha256": "0592b0a1dff0c0b4a48b4504c035336bc9b30831fa2ac2ca8ef8b43a9b5df271",
+      "ground_truth": "ground-truth/markdown/01030000000016.md",
+      "ground_truth_sha256": "162f8640ec0bf7afd1525d927098d0f7c00004512d37851dd5ee7a8b60e6b204",
+      "pages": 1
+    },
+    {
+      "id": "01030000000017",
+      "pdf": "pdfs/01030000000017.pdf",
+      "pdf_sha256": "0bd9bf7f193c5670d79bea2d81c123c7dc3094467ec9616245f81a148b063c77",
+      "ground_truth": "ground-truth/markdown/01030000000017.md",
+      "ground_truth_sha256": "b73211b3032ea902774dbc509756f71f643d894187859ea72f9587af3176fc0b",
+      "pages": 1
+    },
+    {
+      "id": "01030000000018",
+      "pdf": "pdfs/01030000000018.pdf",
+      "pdf_sha256": "321a42833cde040a5e4525c5f84ca2e7df18ee57649c9b47a0e5472e1357abb6",
+      "ground_truth": "ground-truth/markdown/01030000000018.md",
+      "ground_truth_sha256": "aaff569bba16ee507ca43d8ab4a8a5e1a01c6b1395709ec7dccc032dbb230d78",
+      "pages": 1
+    },
+    {
+      "id": "01030000000019",
+      "pdf": "pdfs/01030000000019.pdf",
+      "pdf_sha256": "43725982fe76bf6e308a001ad81cab4781e803e1d8574e9896be7cfdf2fa8732",
+      "ground_truth": "ground-truth/markdown/01030000000019.md",
+      "ground_truth_sha256": "0689e8cd75abd85feebda6643391d3378c29b4b15b0456b1559b63bdd3e2d1fd",
+      "pages": 1
+    },
+    {
+      "id": "01030000000020",
+      "pdf": "pdfs/01030000000020.pdf",
+      "pdf_sha256": "4b2666400d10ffed958b17ba6fc8b72a0526f1f346d130198afc2ba142537502",
+      "ground_truth": "ground-truth/markdown/01030000000020.md",
+      "ground_truth_sha256": "071c4c434137f774272d2394044d26b70e098c7dc09a9beb8f6baa6fed2b1905",
+      "pages": 1
+    },
+    {
+      "id": "01030000000021",
+      "pdf": "pdfs/01030000000021.pdf",
+      "pdf_sha256": "8cfcbba6c953185e59b1edf5dfab0d36df31ef74a32548308deca21a8a96e615",
+      "ground_truth": "ground-truth/markdown/01030000000021.md",
+      "ground_truth_sha256": "60c1cb3f24a80528ecdd7e8d873e32eaee6ea2b9872a6956a79c4bc970671e94",
+      "pages": 1
+    },
+    {
+      "id": "01030000000022",
+      "pdf": "pdfs/01030000000022.pdf",
+      "pdf_sha256": "348bff737da27234885d263b9983064513fc33b1ff2ce858171e58f88c954c1a",
+      "ground_truth": "ground-truth/markdown/01030000000022.md",
+      "ground_truth_sha256": "ab8d3eb95011c3401530887bfc4d109f8af2cd17bab5a1e53aaec71849b2a330",
+      "pages": 1
+    },
+    {
+      "id": "01030000000023",
+      "pdf": "pdfs/01030000000023.pdf",
+      "pdf_sha256": "2bc220dfeed673f84b74c53248a4c4ef8ee5c01d1591188c2b770519de94e82d",
+      "ground_truth": "ground-truth/markdown/01030000000023.md",
+      "ground_truth_sha256": "492cc02f93c7e5acf433dd4cd151a77be3b21168736696a1ec1b7be4179c038b",
+      "pages": 1
+    },
+    {
+      "id": "01030000000024",
+      "pdf": "pdfs/01030000000024.pdf",
+      "pdf_sha256": "da3f562f120acab3005c9735a195e3c57322c6b1439f22c72d7951eaa2544985",
+      "ground_truth": "ground-truth/markdown/01030000000024.md",
+      "ground_truth_sha256": "f1b321c92291c1e95f609d713c6051344aecf56c6d560649f9e4d630656055d4",
+      "pages": 1
+    },
+    {
+      "id": "01030000000025",
+      "pdf": "pdfs/01030000000025.pdf",
+      "pdf_sha256": "c00f679ff2c9acbd9ae3904fd350d0f24bea93fb90f44128c7c29a00483b6611",
+      "ground_truth": "ground-truth/markdown/01030000000025.md",
+      "ground_truth_sha256": "e34153bc6ba86e07d5a9347ad7c48d80649cf5e83682bafe34bca023ea2831fd",
+      "pages": 1
+    },
+    {
+      "id": "01030000000026",
+      "pdf": "pdfs/01030000000026.pdf",
+      "pdf_sha256": "9720f5990852942d3d2e0c84e6dfb1db5c528f3811b1fce9d320e8fe55219b78",
+      "ground_truth": "ground-truth/markdown/01030000000026.md",
+      "ground_truth_sha256": "41eb283f2ce906ac0bd2a57bab7578f3990170653fd964f39607c9f945a5864f",
+      "pages": 1
+    },
+    {
+      "id": "01030000000027",
+      "pdf": "pdfs/01030000000027.pdf",
+      "pdf_sha256": "93ce1e59ab01c6352a98eca26b4a356b1e46e923cd60ea7145a458a3fbb5fd41",
+      "ground_truth": "ground-truth/markdown/01030000000027.md",
+      "ground_truth_sha256": "f3f6bb2477737ffa825b1801972c13369dea61cc7e8529202f297bf5978ab901",
+      "pages": 1
+    },
+    {
+      "id": "01030000000028",
+      "pdf": "pdfs/01030000000028.pdf",
+      "pdf_sha256": "ace262c34d2a1ad90acd6fce0e75610f64e96a8c35e03cd11505efd130953264",
+      "ground_truth": "ground-truth/markdown/01030000000028.md",
+      "ground_truth_sha256": "3cafa1d1d5ea0996d626feee20c64d0e7dd38a3d41ef6df984a166e64f41680a",
+      "pages": 1
+    },
+    {
+      "id": "01030000000029",
+      "pdf": "pdfs/01030000000029.pdf",
+      "pdf_sha256": "b2cd33ed246c6dca7d94b8937a8abbc44eb870a5007e5c07fcfbd2845e9b1d07",
+      "ground_truth": "ground-truth/markdown/01030000000029.md",
+      "ground_truth_sha256": "8b874cd380993b831e448b5f9e65ec5d70865c8c1db99189265a8a329fefe37c",
+      "pages": 1
+    },
+    {
+      "id": "01030000000030",
+      "pdf": "pdfs/01030000000030.pdf",
+      "pdf_sha256": "9c897807c023cf6c34295d03cccb262ed0cbef83bef63d4908ab6d3775b15597",
+      "ground_truth": "ground-truth/markdown/01030000000030.md",
+      "ground_truth_sha256": "ae1a3cbd4ebdbe8c120a0d5c1d98ad40f714f80d647122c983882c6fe16fa3df",
+      "pages": 1
+    },
+    {
+      "id": "01030000000031",
+      "pdf": "pdfs/01030000000031.pdf",
+      "pdf_sha256": "a5b975710668800f4d4712155bc597a028f0ffbfe162efef92ded23cb2c23b9f",
+      "ground_truth": "ground-truth/markdown/01030000000031.md",
+      "ground_truth_sha256": "5637f1614ddf348a9d5dfdce8d48fbed0152b021666477b974979c6b47593b02",
+      "pages": 1
+    },
+    {
+      "id": "01030000000032",
+      "pdf": "pdfs/01030000000032.pdf",
+      "pdf_sha256": "65be3f78649d4ee59fa39b9d2b94a44570e52ddbf31cb7213f92853bc23ceb16",
+      "ground_truth": "ground-truth/markdown/01030000000032.md",
+      "ground_truth_sha256": "b0959a9cb76a83a731e8156aa7ea1c3be47b18e4303c3a953f58708c1234034e",
+      "pages": 1
+    },
+    {
+      "id": "01030000000033",
+      "pdf": "pdfs/01030000000033.pdf",
+      "pdf_sha256": "f81cbaef6c20bdadec11a3e9622d381850f6f7d3ab059e3949a9a6a877fd144e",
+      "ground_truth": "ground-truth/markdown/01030000000033.md",
+      "ground_truth_sha256": "5ae6cf003a18519ea243e01cf47b2b317be810937281425d0fec59536cd5d164",
+      "pages": 1
+    },
+    {
+      "id": "01030000000034",
+      "pdf": "pdfs/01030000000034.pdf",
+      "pdf_sha256": "e1a31e05b65ada20646a1136bdc3293f68e3641893a48674c791bc2b8fadffa9",
+      "ground_truth": "ground-truth/markdown/01030000000034.md",
+      "ground_truth_sha256": "1685c3fb0b9b3994d03738ad4fb34e229231de588b41c4bcf1fa529aa8f82c5a",
+      "pages": 1
+    },
+    {
+      "id": "01030000000035",
+      "pdf": "pdfs/01030000000035.pdf",
+      "pdf_sha256": "5cba8e49a880e4f6d1c1fba64f03b3d638fe26cfc00d77fddeb450334c8e0667",
+      "ground_truth": "ground-truth/markdown/01030000000035.md",
+      "ground_truth_sha256": "718e1f52a69e0fbb3e722bbf7f5e1b1e3b9d7ee4d0066a801d462d9b168527da",
+      "pages": 1
+    },
+    {
+      "id": "01030000000036",
+      "pdf": "pdfs/01030000000036.pdf",
+      "pdf_sha256": "020d140f50e8e8332a8b2099bc306d83ecf46b851e3ee6cc03e456ccd05411bd",
+      "ground_truth": "ground-truth/markdown/01030000000036.md",
+      "ground_truth_sha256": "895baa725b95ddf09196bc96302bca138d95567116e3cc8da6fc4f21f97e5708",
+      "pages": 1
+    },
+    {
+      "id": "01030000000037",
+      "pdf": "pdfs/01030000000037.pdf",
+      "pdf_sha256": "14e279e87615e3e3bb697729ecd97a2c5f3cd1195d9b1a2733ebfde630fea23d",
+      "ground_truth": "ground-truth/markdown/01030000000037.md",
+      "ground_truth_sha256": "bffd49a301f0a5cdef17199dde3d8e13b3c1f32f345366b607853507566e9071",
+      "pages": 1
+    },
+    {
+      "id": "01030000000038",
+      "pdf": "pdfs/01030000000038.pdf",
+      "pdf_sha256": "22f4e5d348c45a3399f3c8a0e48756dd82a96ed9f5723a2a39183b554667d19a",
+      "ground_truth": "ground-truth/markdown/01030000000038.md",
+      "ground_truth_sha256": "81208ca58794074e7dc5d561a9e2d127fec74dbfad247d0df1b92e0c80000426",
+      "pages": 1
+    },
+    {
+      "id": "01030000000039",
+      "pdf": "pdfs/01030000000039.pdf",
+      "pdf_sha256": "1a5c949c602fb587c39618443a00915582b2d20a32f959e5d3f4f3fc99ab9db5",
+      "ground_truth": "ground-truth/markdown/01030000000039.md",
+      "ground_truth_sha256": "bc699490cfaf66ed78dd73ba13f2c1da9f8cc087d5f198e3166e7bdd36a36db4",
+      "pages": 1
+    },
+    {
+      "id": "01030000000040",
+      "pdf": "pdfs/01030000000040.pdf",
+      "pdf_sha256": "771caa3e8ec1bce887caac49940cab3c5b06a8a42ce120daa1999c30204aab33",
+      "ground_truth": "ground-truth/markdown/01030000000040.md",
+      "ground_truth_sha256": "0ba862b8febedfb887f3cc732f318b8b30269363a61fa0180e1cf66724eaff2e",
+      "pages": 1
+    },
+    {
+      "id": "01030000000041",
+      "pdf": "pdfs/01030000000041.pdf",
+      "pdf_sha256": "e786231794e24874e66321d9a2ce9d80050a73cd0e02fa358c88a1e87a183735",
+      "ground_truth": "ground-truth/markdown/01030000000041.md",
+      "ground_truth_sha256": "4231331615cb5857b4cbfef572e67e20bb1dc5d674a9fd3247232bfe98f6035a",
+      "pages": 1
+    },
+    {
+      "id": "01030000000042",
+      "pdf": "pdfs/01030000000042.pdf",
+      "pdf_sha256": "a14ebf0077dbbb76dd91f3d7d0b66b66b4ab62260846cc75fb466b85a4a762b4",
+      "ground_truth": "ground-truth/markdown/01030000000042.md",
+      "ground_truth_sha256": "7830b5522aa730547681201e6704791024482db8809ed6f511d7768ce26a3bfe",
+      "pages": 1
+    },
+    {
+      "id": "01030000000043",
+      "pdf": "pdfs/01030000000043.pdf",
+      "pdf_sha256": "99199a6ab7aff04e417c953ce0b87f56b1d9fc6a91d891b2c74720778ac3a95a",
+      "ground_truth": "ground-truth/markdown/01030000000043.md",
+      "ground_truth_sha256": "f6ffd9dc2a061e2a1c8f967fb5b7d6c702c78d2f0981b0415132954b28fe9164",
+      "pages": 1
+    },
+    {
+      "id": "01030000000044",
+      "pdf": "pdfs/01030000000044.pdf",
+      "pdf_sha256": "29dfa90e45920fd79e68e82f0f171119fc1b4d494aac703edf21c3ea74dd6fca",
+      "ground_truth": "ground-truth/markdown/01030000000044.md",
+      "ground_truth_sha256": "bb17464eb34fc07132a48994fe4cb80a2b101c6623bedcc06b1cc07fbdff1624",
+      "pages": 1
+    },
+    {
+      "id": "01030000000045",
+      "pdf": "pdfs/01030000000045.pdf",
+      "pdf_sha256": "00f0adaaa8358a28b4b4e83bc97dcd83a01f7283605b140c2be8e8d47bba8b6b",
+      "ground_truth": "ground-truth/markdown/01030000000045.md",
+      "ground_truth_sha256": "df3b1420df18ec8dffd8182412ebee12e4757d6422492e7ee39b3b7ae82575b7",
+      "pages": 1
+    },
+    {
+      "id": "01030000000046",
+      "pdf": "pdfs/01030000000046.pdf",
+      "pdf_sha256": "d276ca9a5ecb8d6d11359f515e50c8f78395548de4e3e2c49e38f5500ee40ebe",
+      "ground_truth": "ground-truth/markdown/01030000000046.md",
+      "ground_truth_sha256": "9f4cb3343663f0fcfed65188b9392498f3da38d327eaac6375aacd27525c52ec",
+      "pages": 1
+    },
+    {
+      "id": "01030000000047",
+      "pdf": "pdfs/01030000000047.pdf",
+      "pdf_sha256": "934fbf534914863f6431eef38f5bf66fa91afd439ddf20fb1af0cf3225159ac1",
+      "ground_truth": "ground-truth/markdown/01030000000047.md",
+      "ground_truth_sha256": "9d8bf24b3cfe9bb24338528501cbd7404d11d49c7350b1999b0455c9feca398e",
+      "pages": 1
+    },
+    {
+      "id": "01030000000048",
+      "pdf": "pdfs/01030000000048.pdf",
+      "pdf_sha256": "31e7fbfc5b038d471b2fc82b248c4807152284bc35d6d5bd036c0aaa42504f17",
+      "ground_truth": "ground-truth/markdown/01030000000048.md",
+      "ground_truth_sha256": "99c4803e233245a0ebd0612d3fcf6b6980392396c3bc9a8bd8644c2d4695556f",
+      "pages": 1
+    },
+    {
+      "id": "01030000000049",
+      "pdf": "pdfs/01030000000049.pdf",
+      "pdf_sha256": "c33c2993fe1e5c2945bb894f1a8e54c756753c344bd66f11024715e6375f07d1",
+      "ground_truth": "ground-truth/markdown/01030000000049.md",
+      "ground_truth_sha256": "db62c4750216708024071c354746c5ba38385566ce2fc508e033089d9cf81b55",
+      "pages": 1
+    },
+    {
+      "id": "01030000000050",
+      "pdf": "pdfs/01030000000050.pdf",
+      "pdf_sha256": "97d60e0c292030da220648b4ce7e8971adbe29731b7077d9c3c8d7c6dd778e42",
+      "ground_truth": "ground-truth/markdown/01030000000050.md",
+      "ground_truth_sha256": "dbc17bf78385485e44fee5b480b99c4e05ffbce6117091179653ed27703eee1b",
+      "pages": 1
+    },
+    {
+      "id": "01030000000051",
+      "pdf": "pdfs/01030000000051.pdf",
+      "pdf_sha256": "4682941b1a9a3ec96599d8188b673e8c6d1c4f2a555b5dc0d739c6c706815553",
+      "ground_truth": "ground-truth/markdown/01030000000051.md",
+      "ground_truth_sha256": "134e4263416088911156e30e7768308fba8ba896b8cf702806267fffd82e5003",
+      "pages": 1
+    },
+    {
+      "id": "01030000000052",
+      "pdf": "pdfs/01030000000052.pdf",
+      "pdf_sha256": "f4dea73d2b75fbc7d590e2085b14e9bee7e766da73e14f723a2580fb0f36c707",
+      "ground_truth": "ground-truth/markdown/01030000000052.md",
+      "ground_truth_sha256": "561d39fc5e41670b65076c709788c2e72cc378fd60317b9c24e7f6514cb0f4a8",
+      "pages": 1
+    },
+    {
+      "id": "01030000000053",
+      "pdf": "pdfs/01030000000053.pdf",
+      "pdf_sha256": "0ce1ded16152ad18c45203c1dcba0287235b888266fbcd112396fdf7cd094fab",
+      "ground_truth": "ground-truth/markdown/01030000000053.md",
+      "ground_truth_sha256": "e8630394d51d680789a0fa7815ef0976640a0e4a7c1da1096f15148a9017ac8b",
+      "pages": 1
+    },
+    {
+      "id": "01030000000054",
+      "pdf": "pdfs/01030000000054.pdf",
+      "pdf_sha256": "d09e9a559e05904e7a73e547f179ed617b016a94065e045b9f46bbe0e2ae8528",
+      "ground_truth": "ground-truth/markdown/01030000000054.md",
+      "ground_truth_sha256": "409b8903b9e5ee88b9cc2d908f7e77f2213ca190f4d3e809ca0e929b8558608b",
+      "pages": 1
+    },
+    {
+      "id": "01030000000055",
+      "pdf": "pdfs/01030000000055.pdf",
+      "pdf_sha256": "275419814c80169ba0ca779343d8cf778903225b34dd40d0d63ef119b9892f78",
+      "ground_truth": "ground-truth/markdown/01030000000055.md",
+      "ground_truth_sha256": "648792df2c9cee92846de0711d822048b4e7b1d65dbc8ba0848b2e606cbe59fd",
+      "pages": 1
+    },
+    {
+      "id": "01030000000056",
+      "pdf": "pdfs/01030000000056.pdf",
+      "pdf_sha256": "5699486e354a93df094404bae0cd17381bfab180f9ab2b5c9f55428c07a106c5",
+      "ground_truth": "ground-truth/markdown/01030000000056.md",
+      "ground_truth_sha256": "a147c7c85cfc61626ff27af6bb0385736235b9408b1af5396e39f1f059e7f99c",
+      "pages": 1
+    },
+    {
+      "id": "01030000000057",
+      "pdf": "pdfs/01030000000057.pdf",
+      "pdf_sha256": "4c8f779a89fd348e058a875f9182d6b3070199531adaa187bc3a602b5f746df3",
+      "ground_truth": "ground-truth/markdown/01030000000057.md",
+      "ground_truth_sha256": "dbc2859a4ec91564e238d2bb6f87be28406b9bedb1e9f9cbf86b92d4b2e98441",
+      "pages": 1
+    },
+    {
+      "id": "01030000000058",
+      "pdf": "pdfs/01030000000058.pdf",
+      "pdf_sha256": "f0ab823f66709631e6226a937a8d68b52bde1e7ff6ef28086563c0646867c769",
+      "ground_truth": "ground-truth/markdown/01030000000058.md",
+      "ground_truth_sha256": "a0cd205078574af6331bae8a72f248a34923ad2a025973b754ee89a228746212",
+      "pages": 1
+    },
+    {
+      "id": "01030000000059",
+      "pdf": "pdfs/01030000000059.pdf",
+      "pdf_sha256": "0687b8e7d87922833102a8e792d999184f73fd8ccbc147bba73ab036a28ca776",
+      "ground_truth": "ground-truth/markdown/01030000000059.md",
+      "ground_truth_sha256": "a32f04949edc982a49941da394375f17eca7d9ea9fb1033a812ade277f0578c5",
+      "pages": 1
+    },
+    {
+      "id": "01030000000060",
+      "pdf": "pdfs/01030000000060.pdf",
+      "pdf_sha256": "5179e446711cbe5535f394ec85fb83d4f25c56b7d180d0c3ce97878843afe59e",
+      "ground_truth": "ground-truth/markdown/01030000000060.md",
+      "ground_truth_sha256": "5ec2e0b480fbff00f125e463841bda7df067587d0af323613413bbfdfb615397",
+      "pages": 1
+    },
+    {
+      "id": "01030000000061",
+      "pdf": "pdfs/01030000000061.pdf",
+      "pdf_sha256": "20c3068a37794e1e2db40c6227d57172ad308c8a81815c4c08970219586ef4ee",
+      "ground_truth": "ground-truth/markdown/01030000000061.md",
+      "ground_truth_sha256": "509599b315675a922ba8456b22c73a1fda79003b89397b9f2d6b581aaacfa38a",
+      "pages": 1
+    },
+    {
+      "id": "01030000000062",
+      "pdf": "pdfs/01030000000062.pdf",
+      "pdf_sha256": "e6023c1836d06942e984ed27b47b9de1677a107476544793a17058699a123435",
+      "ground_truth": "ground-truth/markdown/01030000000062.md",
+      "ground_truth_sha256": "40171106ce344341887a860725a4bfe9d7201a1c37301f64153c705b50d70d57",
+      "pages": 1
+    },
+    {
+      "id": "01030000000063",
+      "pdf": "pdfs/01030000000063.pdf",
+      "pdf_sha256": "9aae5aa80d0ada0a9a0c1306993e96dcbdbec4cdf48766f56955cf8d3d8c46a4",
+      "ground_truth": "ground-truth/markdown/01030000000063.md",
+      "ground_truth_sha256": "fef2f0d24228ff43ad5185752c6787149e2d5501ad99efc22f8f8d1e5519df9f",
+      "pages": 1
+    },
+    {
+      "id": "01030000000064",
+      "pdf": "pdfs/01030000000064.pdf",
+      "pdf_sha256": "bdf0e09acee7a07f7e60c6055128967b36b44564842983ad3b0f273f1c1c5914",
+      "ground_truth": "ground-truth/markdown/01030000000064.md",
+      "ground_truth_sha256": "423b6113898ed4177a259efe1c9770b255c0c57ad662181fc8bb127a77e99d4e",
+      "pages": 1
+    },
+    {
+      "id": "01030000000065",
+      "pdf": "pdfs/01030000000065.pdf",
+      "pdf_sha256": "edafb0db61c16517e87d60ab4d1216bbabb43bcb39779d21707ab4b8ccf1e81c",
+      "ground_truth": "ground-truth/markdown/01030000000065.md",
+      "ground_truth_sha256": "e095b9dea954048a9e7d63146bc4c83ed6a0a1b8e09ea323d692e2dc35e71b89",
+      "pages": 1
+    },
+    {
+      "id": "01030000000066",
+      "pdf": "pdfs/01030000000066.pdf",
+      "pdf_sha256": "c9c49f563c6f47d9c28f9caf13455ef61345a0c9be4bba251d064958f546c6f5",
+      "ground_truth": "ground-truth/markdown/01030000000066.md",
+      "ground_truth_sha256": "b9bd2156100bc9add6430ee792ca329eb119c09318437a8888fb816a43c9ba8b",
+      "pages": 1
+    },
+    {
+      "id": "01030000000067",
+      "pdf": "pdfs/01030000000067.pdf",
+      "pdf_sha256": "30628cf0d5ec4d1d9dd94853d0711fdf496cbaa199fcab19f6fd4a4ddd34965d",
+      "ground_truth": "ground-truth/markdown/01030000000067.md",
+      "ground_truth_sha256": "dc56a6e05539b2288579124587c1458d83441bd6d2bf7e9ed8e5ce13926e5f49",
+      "pages": 1
+    },
+    {
+      "id": "01030000000068",
+      "pdf": "pdfs/01030000000068.pdf",
+      "pdf_sha256": "32398c8e13acf26f1de76c730eaf6f57742037357a0eb25338b1fd7a5b816bf1",
+      "ground_truth": "ground-truth/markdown/01030000000068.md",
+      "ground_truth_sha256": "39b6d9a3fb994e1b899ae4d772a094ed61e7975b8a3c0bf9bf19b4dd37a7ce6f",
+      "pages": 1
+    },
+    {
+      "id": "01030000000069",
+      "pdf": "pdfs/01030000000069.pdf",
+      "pdf_sha256": "42a416ed4de970abf9cc8ed74dbc543df8d7cc6ed24547189c0e8c77e5fed1d5",
+      "ground_truth": "ground-truth/markdown/01030000000069.md",
+      "ground_truth_sha256": "cc97fd6e12dd1d4bb77b80100af4183e221dfc61954bf594deb0e0a940625046",
+      "pages": 1
+    },
+    {
+      "id": "01030000000070",
+      "pdf": "pdfs/01030000000070.pdf",
+      "pdf_sha256": "9899a637992e35363176c7b7aca0633879da307327f5c434122856c639a6e9f1",
+      "ground_truth": "ground-truth/markdown/01030000000070.md",
+      "ground_truth_sha256": "a337a078c84cc0a14a61b715ff1c9891afe8c32b8dad8df730b38388cf701486",
+      "pages": 1
+    },
+    {
+      "id": "01030000000071",
+      "pdf": "pdfs/01030000000071.pdf",
+      "pdf_sha256": "8a87099365535d996d3167c933ff78e2890f96e70d4a8e2291d0c420fe7093ba",
+      "ground_truth": "ground-truth/markdown/01030000000071.md",
+      "ground_truth_sha256": "5093939b933efbfdc02bbd3029b86f90349f68031b6b2a3f7e5105492f2a47fd",
+      "pages": 1
+    },
+    {
+      "id": "01030000000072",
+      "pdf": "pdfs/01030000000072.pdf",
+      "pdf_sha256": "ce6853fb0ca94a72685ef90aa5ece8a180f95cd4a11386b2cf5fb8f29c35fe09",
+      "ground_truth": "ground-truth/markdown/01030000000072.md",
+      "ground_truth_sha256": "ae5afcfcf0c15e4950762f2fa3ab7f9153ddac8439e56048e0591a7dd220ca90",
+      "pages": 1
+    },
+    {
+      "id": "01030000000073",
+      "pdf": "pdfs/01030000000073.pdf",
+      "pdf_sha256": "f99de206dc21ba8ea57548b1c0c007eb736da5f26c925dc99a4027806297bd8f",
+      "ground_truth": "ground-truth/markdown/01030000000073.md",
+      "ground_truth_sha256": "86efaeda42146d4b2389381d490c828041b48b6fc41af6482920ea97b101909e",
+      "pages": 1
+    },
+    {
+      "id": "01030000000074",
+      "pdf": "pdfs/01030000000074.pdf",
+      "pdf_sha256": "f974132511fc3655d9602cf317b6ae2ed040787671bb21e387322961b5ac30f1",
+      "ground_truth": "ground-truth/markdown/01030000000074.md",
+      "ground_truth_sha256": "da910589efeabbf511bb85e20a323dc0e31ea5504ff07ec0a6d0753179f4ea79",
+      "pages": 1
+    },
+    {
+      "id": "01030000000075",
+      "pdf": "pdfs/01030000000075.pdf",
+      "pdf_sha256": "a24a2d4ed5bc5e9aa585d4d29ea5b66737ea96bcaa84756d1b183e7c0ad77e91",
+      "ground_truth": "ground-truth/markdown/01030000000075.md",
+      "ground_truth_sha256": "cb9b345395f4e056e141a670c308d6d9ebea8642f47e6c0b93ec3b477d3a34f4",
+      "pages": 1
+    },
+    {
+      "id": "01030000000076",
+      "pdf": "pdfs/01030000000076.pdf",
+      "pdf_sha256": "6d5a00597cdd1d363b56eb0fdc9f239a462b44fcb0be53a93d62f0d6e35d428f",
+      "ground_truth": "ground-truth/markdown/01030000000076.md",
+      "ground_truth_sha256": "e4e3727c37435835d84cc1fe7326ae3c1aa729dc1d728c3b524bc7aa161210a3",
+      "pages": 1
+    },
+    {
+      "id": "01030000000077",
+      "pdf": "pdfs/01030000000077.pdf",
+      "pdf_sha256": "a012af9597cad209a43dc6a6a4543994e857a56fac9fdd3eed92a5e1b93f79b2",
+      "ground_truth": "ground-truth/markdown/01030000000077.md",
+      "ground_truth_sha256": "dd6e52b6562a4f8758cc5bf8de10de8c4775fc6753e55230e3d8cf0bfcdfa625",
+      "pages": 1
+    },
+    {
+      "id": "01030000000078",
+      "pdf": "pdfs/01030000000078.pdf",
+      "pdf_sha256": "c4416f86c1db7fee5dccc1a10e85b1aade1cd77803f4ee626a090e8bc26aa9a9",
+      "ground_truth": "ground-truth/markdown/01030000000078.md",
+      "ground_truth_sha256": "26c57b06e3fcb9cbc80944522ff98e52b341915d6ab5dd138cc6c96cb8328f34",
+      "pages": 1
+    },
+    {
+      "id": "01030000000079",
+      "pdf": "pdfs/01030000000079.pdf",
+      "pdf_sha256": "63111d8ed6b32c2b3473840ace01896244527d3dc306d81410a3cc7d87a45226",
+      "ground_truth": "ground-truth/markdown/01030000000079.md",
+      "ground_truth_sha256": "8aae1f48be4c0740b1d73ba13c27875bc93deab29f120ffb63687d1991b66113",
+      "pages": 1
+    },
+    {
+      "id": "01030000000080",
+      "pdf": "pdfs/01030000000080.pdf",
+      "pdf_sha256": "c2b60a018b0503378c804fbf3f75b8ff956d30b3fcecdc30c37781b7dbe0c1c4",
+      "ground_truth": "ground-truth/markdown/01030000000080.md",
+      "ground_truth_sha256": "b2fc30e10eab98e97318832f022c52377e2fd01e93c3c877552b050d61c72c5c",
+      "pages": 1
+    },
+    {
+      "id": "01030000000081",
+      "pdf": "pdfs/01030000000081.pdf",
+      "pdf_sha256": "24ab9416df440de9d792a4034e177eb71933a6eed72d4cf1ead17d22a787702f",
+      "ground_truth": "ground-truth/markdown/01030000000081.md",
+      "ground_truth_sha256": "08b3b9af1d3222cebba3f409dab9f7085fab0f2861fe8b4fa311e9a2bc9cafc3",
+      "pages": 1
+    },
+    {
+      "id": "01030000000082",
+      "pdf": "pdfs/01030000000082.pdf",
+      "pdf_sha256": "0ec2813813e8e7496d97aa4fa15dd414aa66cae2d6f62db818d30d9856ff0439",
+      "ground_truth": "ground-truth/markdown/01030000000082.md",
+      "ground_truth_sha256": "4ba7bc1d44b44a7267347dc7aca2d67a61fbeeab16836dc063b1157187e446a0",
+      "pages": 1
+    },
+    {
+      "id": "01030000000083",
+      "pdf": "pdfs/01030000000083.pdf",
+      "pdf_sha256": "970804c04c81dd9cc3ba80f0063b9551d290e83934c4e2c258e376845b3d180f",
+      "ground_truth": "ground-truth/markdown/01030000000083.md",
+      "ground_truth_sha256": "2f955c8f910aa8e13c2e4d6e80d754bd69e59a5ec5517544f0493fc201542dfe",
+      "pages": 1
+    },
+    {
+      "id": "01030000000084",
+      "pdf": "pdfs/01030000000084.pdf",
+      "pdf_sha256": "39a0d95abd6dc977dfc7986b57fbbd9a8331af6b5b603e023f41dfcbc67003c7",
+      "ground_truth": "ground-truth/markdown/01030000000084.md",
+      "ground_truth_sha256": "7050c4a25e19166a6ec1dddee12dc4c32e17d0c4ffd0b99bf692944a6ec4dbe8",
+      "pages": 1
+    },
+    {
+      "id": "01030000000085",
+      "pdf": "pdfs/01030000000085.pdf",
+      "pdf_sha256": "df678b583abe6afa6971fac9efa23189bd235105d697ae1b2b12d25e3b9fb8b4",
+      "ground_truth": "ground-truth/markdown/01030000000085.md",
+      "ground_truth_sha256": "37882ce7c49969748ee29fa224f97a5b180eb902d4b7dad4e07754e2f59b466e",
+      "pages": 1
+    },
+    {
+      "id": "01030000000086",
+      "pdf": "pdfs/01030000000086.pdf",
+      "pdf_sha256": "4f6d9c52848acf2346013388db8ef25c40e6e2fd1232c49f2abfa7a21f65c82c",
+      "ground_truth": "ground-truth/markdown/01030000000086.md",
+      "ground_truth_sha256": "c2ed45fd960595b7f8574f5353245acd95cab831bf920b4d28c084f1682108ff",
+      "pages": 1
+    },
+    {
+      "id": "01030000000087",
+      "pdf": "pdfs/01030000000087.pdf",
+      "pdf_sha256": "c1381b5a2db9ca221ea4d47f1e037d837679114eb70cafb1b7bb1d681d355d75",
+      "ground_truth": "ground-truth/markdown/01030000000087.md",
+      "ground_truth_sha256": "05e7a21fd47493b72d7f9ce253f26be263e16583d18fa3affea0594a5dd29187",
+      "pages": 1
+    },
+    {
+      "id": "01030000000088",
+      "pdf": "pdfs/01030000000088.pdf",
+      "pdf_sha256": "1039bce8b948fac48b0b9a42f8266700a104aca355c3681a544d65e6b136b8d5",
+      "ground_truth": "ground-truth/markdown/01030000000088.md",
+      "ground_truth_sha256": "2b3a68679bc8462160d7d42ff417daac1f849fefeb0fe82a629258fd14f6a08d",
+      "pages": 1
+    },
+    {
+      "id": "01030000000089",
+      "pdf": "pdfs/01030000000089.pdf",
+      "pdf_sha256": "1cf54980192667fd7a6977b301a175e98be02b11651bbf78b6cae338858db2aa",
+      "ground_truth": "ground-truth/markdown/01030000000089.md",
+      "ground_truth_sha256": "403651d0ea14ecd9f303818fdadacad3c89a5fea06a97acae3c89885ce89e644",
+      "pages": 1
+    },
+    {
+      "id": "01030000000090",
+      "pdf": "pdfs/01030000000090.pdf",
+      "pdf_sha256": "d1437ae1c6bedfa2bbf72e4d04dee3a01896dd045024438ee7c4e775e0ab6e9c",
+      "ground_truth": "ground-truth/markdown/01030000000090.md",
+      "ground_truth_sha256": "0e8da28d4f2402c1b7b54fef244552b043c33ec9063ec093fd2aa81835ed0ffc",
+      "pages": 1
+    },
+    {
+      "id": "01030000000091",
+      "pdf": "pdfs/01030000000091.pdf",
+      "pdf_sha256": "475c037beeba4ba75b3e749b51f3781a67e8e8f9db6a31772f7bf2ed2bd05d00",
+      "ground_truth": "ground-truth/markdown/01030000000091.md",
+      "ground_truth_sha256": "15f080f5e09d7ce18511ee4cfcd6f958a53334eff719286cbdafdd5c9884ea05",
+      "pages": 1
+    },
+    {
+      "id": "01030000000092",
+      "pdf": "pdfs/01030000000092.pdf",
+      "pdf_sha256": "0cf2e856478f66d96690a306b55ff40c01ab24cb26d048fe248eac8e3d66e65c",
+      "ground_truth": "ground-truth/markdown/01030000000092.md",
+      "ground_truth_sha256": "3233ae6f2d26c266983d1ed9ddf450dcaa792eebfd4afcffca970d4da38baf4a",
+      "pages": 1
+    },
+    {
+      "id": "01030000000093",
+      "pdf": "pdfs/01030000000093.pdf",
+      "pdf_sha256": "9877e33f447b370ad098531c25e340b9e786d1e84f4ac7365bab9c6746b57247",
+      "ground_truth": "ground-truth/markdown/01030000000093.md",
+      "ground_truth_sha256": "2ec9d30b474e320ee7f417c6773d588a76bdda29572668fc468d57706d163e5c",
+      "pages": 1
+    },
+    {
+      "id": "01030000000094",
+      "pdf": "pdfs/01030000000094.pdf",
+      "pdf_sha256": "a546d4f7375892bde50a7ceb4e665e565000286a1c007c51105a3ca3fba87bf4",
+      "ground_truth": "ground-truth/markdown/01030000000094.md",
+      "ground_truth_sha256": "635db08f7cd9ece0784421265fa99be54b03a7f86c09ce6e80fe4d43db31df14",
+      "pages": 1
+    },
+    {
+      "id": "01030000000095",
+      "pdf": "pdfs/01030000000095.pdf",
+      "pdf_sha256": "c04c230b8dfa00d0fabbe9730c078c840ccaa27f5f270d5899f35405784a535d",
+      "ground_truth": "ground-truth/markdown/01030000000095.md",
+      "ground_truth_sha256": "7b01499228f3fe2f271c4066acf7e8c5cf6b9e3f168b2ffda76248d9aa038c8f",
+      "pages": 1
+    },
+    {
+      "id": "01030000000096",
+      "pdf": "pdfs/01030000000096.pdf",
+      "pdf_sha256": "b966d5aee5a17b377107ade67238d7215faef6303ac980080fd68534ab3ce5ae",
+      "ground_truth": "ground-truth/markdown/01030000000096.md",
+      "ground_truth_sha256": "1673438b3169e3a3680846f43545214bdde7372d571d0260bd0aa9c68a9b0516",
+      "pages": 1
+    },
+    {
+      "id": "01030000000097",
+      "pdf": "pdfs/01030000000097.pdf",
+      "pdf_sha256": "6182c54724e702a8ed0936580d2096ab8b372a599589e731c66bd40ba5c252c0",
+      "ground_truth": "ground-truth/markdown/01030000000097.md",
+      "ground_truth_sha256": "fe3c2130b6c43106522f461bc9bc39f8c3a42193f516d089ebd660d885008484",
+      "pages": 1
+    },
+    {
+      "id": "01030000000098",
+      "pdf": "pdfs/01030000000098.pdf",
+      "pdf_sha256": "c98bfca166e04c05a1aa04e801e44dfc9282b1b112d230785873d1fb6930d4a4",
+      "ground_truth": "ground-truth/markdown/01030000000098.md",
+      "ground_truth_sha256": "595ce8f598c87ff76c7cc375875f97f8a1b4f33042391340773257a8589598d3",
+      "pages": 1
+    },
+    {
+      "id": "01030000000099",
+      "pdf": "pdfs/01030000000099.pdf",
+      "pdf_sha256": "a59c54dbc6c578c176e9c6627245740637da434d62a4460d865528ac3a2eecd4",
+      "ground_truth": "ground-truth/markdown/01030000000099.md",
+      "ground_truth_sha256": "791a5203947fc0a852da96dd52232bfec57de8ebaaf7f87f5b2338268f822f4f",
+      "pages": 1
+    },
+    {
+      "id": "01030000000100",
+      "pdf": "pdfs/01030000000100.pdf",
+      "pdf_sha256": "7675bb9557d6e1e663237098f37aaecb61ab411b71034c2d397487ed0deb2ecd",
+      "ground_truth": "ground-truth/markdown/01030000000100.md",
+      "ground_truth_sha256": "bdf4a5dec5ccd9fed36a29d5bccb3a9a09663b1b2a945d8658f170f86940ecb0",
+      "pages": 1
+    },
+    {
+      "id": "01030000000101",
+      "pdf": "pdfs/01030000000101.pdf",
+      "pdf_sha256": "c75d25277c58e07bf91528ae08deccc80715b6f7f13b5ed571cf226463b364e8",
+      "ground_truth": "ground-truth/markdown/01030000000101.md",
+      "ground_truth_sha256": "6ec492cb8b6e8dbab42c186b1e4297eff058cd815b520211d6fd9eaaa8e67b36",
+      "pages": 1
+    },
+    {
+      "id": "01030000000102",
+      "pdf": "pdfs/01030000000102.pdf",
+      "pdf_sha256": "872d56afecf02a9a4ff4ec021e4347ead2b7f227e9299ff85fee4e3c4993788e",
+      "ground_truth": "ground-truth/markdown/01030000000102.md",
+      "ground_truth_sha256": "02e8ca92c6515e2483837e5c5a9bdd19d881e4622df5a23f5afee4c41a80b226",
+      "pages": 1
+    },
+    {
+      "id": "01030000000103",
+      "pdf": "pdfs/01030000000103.pdf",
+      "pdf_sha256": "2cd17a32ee330a239e19c915738df0c27e8ec3635a60a7e16e2a0cf3868d4af3",
+      "ground_truth": "ground-truth/markdown/01030000000103.md",
+      "ground_truth_sha256": "22a336627e67383e6d35e5babd90db644c9eca249f6b0eb6951aa54214da8e3e",
+      "pages": 1
+    },
+    {
+      "id": "01030000000104",
+      "pdf": "pdfs/01030000000104.pdf",
+      "pdf_sha256": "f01f786e76db9a4e8e321342660e2a539d4b060e123b42a58ec84df128455d59",
+      "ground_truth": "ground-truth/markdown/01030000000104.md",
+      "ground_truth_sha256": "be3a4fb1a052394f345b9b5b13e8f9344353d8932696cdbf1ac58162429a6a5a",
+      "pages": 1
+    },
+    {
+      "id": "01030000000105",
+      "pdf": "pdfs/01030000000105.pdf",
+      "pdf_sha256": "c8f35048844313b77c8c6d6a059b9f91a3b5e34f30e7a774a0f2d8fca82101eb",
+      "ground_truth": "ground-truth/markdown/01030000000105.md",
+      "ground_truth_sha256": "ccc0bdd250271eaf897ba41f2b04a12221be95335f5b12cfc8a0721b0929e0e7",
+      "pages": 1
+    },
+    {
+      "id": "01030000000106",
+      "pdf": "pdfs/01030000000106.pdf",
+      "pdf_sha256": "1f051b82d968ba073f99a2f78e15e82072c9986127614e36eb8c1fa1ccb0d261",
+      "ground_truth": "ground-truth/markdown/01030000000106.md",
+      "ground_truth_sha256": "61f987bd6dc3f96ebdf56cdcbf153d17b3ca49ce971bd6e184d37734f15395fb",
+      "pages": 1
+    },
+    {
+      "id": "01030000000107",
+      "pdf": "pdfs/01030000000107.pdf",
+      "pdf_sha256": "4b667a2eb374a8566044a6c90f5641fb0aa4a7f2127350296f2a038b59c00208",
+      "ground_truth": "ground-truth/markdown/01030000000107.md",
+      "ground_truth_sha256": "80fc4e731587c7ab1ac6d48b1040e779d796605b21cd177bd5d4354bf5845f0e",
+      "pages": 1
+    },
+    {
+      "id": "01030000000108",
+      "pdf": "pdfs/01030000000108.pdf",
+      "pdf_sha256": "3e5b086e7392fbe139a3c42dbcf1442d95c4d0d97a5671e15cbeee2191e59747",
+      "ground_truth": "ground-truth/markdown/01030000000108.md",
+      "ground_truth_sha256": "33d3e76f9248cce857b6d6e82f305438fc186eccdc2820dc3153800f0e249bdc",
+      "pages": 1
+    },
+    {
+      "id": "01030000000109",
+      "pdf": "pdfs/01030000000109.pdf",
+      "pdf_sha256": "462529434b77fc469f72c781c14663f8a787e4785af189268f5aeac71e823aba",
+      "ground_truth": "ground-truth/markdown/01030000000109.md",
+      "ground_truth_sha256": "c911690ef942852386ce51a83e0fecb3fe40a993ad86cb0f1bfabda1b2307c37",
+      "pages": 1
+    },
+    {
+      "id": "01030000000110",
+      "pdf": "pdfs/01030000000110.pdf",
+      "pdf_sha256": "cd160a4e2296bd7c23f19c26af5bb6ed772f766ee1eacfe9998703c38146b494",
+      "ground_truth": "ground-truth/markdown/01030000000110.md",
+      "ground_truth_sha256": "62dfa08f50beada44c71c1f1e2c9bea0e883e9c0ca4c09dd5e7b3f9f77d1d6a1",
+      "pages": 1
+    },
+    {
+      "id": "01030000000111",
+      "pdf": "pdfs/01030000000111.pdf",
+      "pdf_sha256": "fad8cdcee7f7884bddedf0ee485bf259f815315699f35ef82b2afca5fb28f68a",
+      "ground_truth": "ground-truth/markdown/01030000000111.md",
+      "ground_truth_sha256": "0a3b1ed0681f01f434848d55030dd0242d84ca2ef1f2be7a852a632de8c7952b",
+      "pages": 1
+    },
+    {
+      "id": "01030000000112",
+      "pdf": "pdfs/01030000000112.pdf",
+      "pdf_sha256": "7abbca82ea23276bbd534ca90a667ede80429690d2f06ae0e83459f75c42670f",
+      "ground_truth": "ground-truth/markdown/01030000000112.md",
+      "ground_truth_sha256": "bfa19e86b3da1fcc1f16fa72c9bf206e9f21727104e5419a04a20ab82bcd42b0",
+      "pages": 1
+    },
+    {
+      "id": "01030000000113",
+      "pdf": "pdfs/01030000000113.pdf",
+      "pdf_sha256": "f17954b5fdd9abdb6b4ec921c26ef9949f8c3f34b35b4efae11d57f49efa8283",
+      "ground_truth": "ground-truth/markdown/01030000000113.md",
+      "ground_truth_sha256": "dacab04cba31c2e7ded16c80333aef5ae69627fd3418241524030f191f98dc73",
+      "pages": 1
+    },
+    {
+      "id": "01030000000114",
+      "pdf": "pdfs/01030000000114.pdf",
+      "pdf_sha256": "be866d1b599b669a33acbc07b07847d6c72011cf4d221b20d889ad5a90ab30f5",
+      "ground_truth": "ground-truth/markdown/01030000000114.md",
+      "ground_truth_sha256": "bf53fee6c725716d830784cb2cb7c6e5a5b3882cac4f5137187174b6c6d377d1",
+      "pages": 1
+    },
+    {
+      "id": "01030000000115",
+      "pdf": "pdfs/01030000000115.pdf",
+      "pdf_sha256": "12e9c991f3d907593bacefdcf9a46c2cb57b7fb599e7840f438df04e416aab9d",
+      "ground_truth": "ground-truth/markdown/01030000000115.md",
+      "ground_truth_sha256": "875291a3134ace77b747f64398bd2e7a2d21de3804e8f5e3854cd48547a84472",
+      "pages": 1
+    },
+    {
+      "id": "01030000000116",
+      "pdf": "pdfs/01030000000116.pdf",
+      "pdf_sha256": "a5528f4dd6f5ba0d52e6bf97a0aae99ede782fe97f4a0b4f96029e5ed7fe18b5",
+      "ground_truth": "ground-truth/markdown/01030000000116.md",
+      "ground_truth_sha256": "3f04a657ea9938cc2eea533ba9d212783ca799cb74f129d1e79ae5a8185634ed",
+      "pages": 1
+    },
+    {
+      "id": "01030000000117",
+      "pdf": "pdfs/01030000000117.pdf",
+      "pdf_sha256": "10f75857bb705a5441260399c3fca1080262cc0c271270825caf141cf7b31770",
+      "ground_truth": "ground-truth/markdown/01030000000117.md",
+      "ground_truth_sha256": "25536927d5bf6991ce4d5c9eddbe3f9a8f24af0d10fac1ac5badac7c899ecdab",
+      "pages": 1
+    },
+    {
+      "id": "01030000000118",
+      "pdf": "pdfs/01030000000118.pdf",
+      "pdf_sha256": "39aec6caead187513fa9e2a26a3bbb54ba0a3a4ae8e879642ca1584330b0c285",
+      "ground_truth": "ground-truth/markdown/01030000000118.md",
+      "ground_truth_sha256": "116affdb996cc3554aaaa7a8497e50968de69d5246e3e6b631fa68c109004837",
+      "pages": 1
+    },
+    {
+      "id": "01030000000119",
+      "pdf": "pdfs/01030000000119.pdf",
+      "pdf_sha256": "b9e5879b4dcd812e854cc06c6c3cb4f54231af28c919be63e27bef4c639551c9",
+      "ground_truth": "ground-truth/markdown/01030000000119.md",
+      "ground_truth_sha256": "fed17059d894d98b001d36764ee2019cca135c08b5d7b97439cc4120f30d8626",
+      "pages": 1
+    },
+    {
+      "id": "01030000000120",
+      "pdf": "pdfs/01030000000120.pdf",
+      "pdf_sha256": "6916893bac49ba4fefa0a83eaf039b73c4adf00ed81ef97d4aad8f1a5cb90994",
+      "ground_truth": "ground-truth/markdown/01030000000120.md",
+      "ground_truth_sha256": "ba57c810d817090ad724d279f4478aa319cbf45a79f82daf6c326119522d2ded",
+      "pages": 1
+    },
+    {
+      "id": "01030000000121",
+      "pdf": "pdfs/01030000000121.pdf",
+      "pdf_sha256": "f151ca1888000160dc6ce2e46c3438bc13f9a034200b1ec5d81b03c77606eed6",
+      "ground_truth": "ground-truth/markdown/01030000000121.md",
+      "ground_truth_sha256": "0491e87fbc19066e4ac3604b6b258d438ee156903e5fbcfb53c8b95d501b0d06",
+      "pages": 1
+    },
+    {
+      "id": "01030000000122",
+      "pdf": "pdfs/01030000000122.pdf",
+      "pdf_sha256": "770c9434a3530bfb67ef32510b63e1da347dfd6c51e5db9e0b13e90c8b287895",
+      "ground_truth": "ground-truth/markdown/01030000000122.md",
+      "ground_truth_sha256": "0d84b745b5fe77bbe590d80f042d5df444b8823b970d000d167d1ccc54bdc059",
+      "pages": 1
+    },
+    {
+      "id": "01030000000123",
+      "pdf": "pdfs/01030000000123.pdf",
+      "pdf_sha256": "12b156f795da26f2c74fb91e0c828427582d595d8bdf1d9acc695cf01e11bf10",
+      "ground_truth": "ground-truth/markdown/01030000000123.md",
+      "ground_truth_sha256": "f8574b6ef0e5a6b0675267adaca5fb0426d9481536c963b22f2bffc420936456",
+      "pages": 1
+    },
+    {
+      "id": "01030000000124",
+      "pdf": "pdfs/01030000000124.pdf",
+      "pdf_sha256": "bcb3dafc35b5e7476fd1b9cd6eccf5eeef936cd5b13ad846a4943f1e7797f4e9",
+      "ground_truth": "ground-truth/markdown/01030000000124.md",
+      "ground_truth_sha256": "903d80adcf5959fb692704f1e502a9d47dae9041ab957c7110f4f056e72d06a5",
+      "pages": 1
+    },
+    {
+      "id": "01030000000125",
+      "pdf": "pdfs/01030000000125.pdf",
+      "pdf_sha256": "2183cb0d11b4e22a1fd54f2e79e9d91b280e63c24da91c4164d52a89732dd1b0",
+      "ground_truth": "ground-truth/markdown/01030000000125.md",
+      "ground_truth_sha256": "9a1d445f3b877bce8bfb6726946d77677122a284d48992ee60f080c0d470d3f2",
+      "pages": 1
+    },
+    {
+      "id": "01030000000126",
+      "pdf": "pdfs/01030000000126.pdf",
+      "pdf_sha256": "e2b604a3fb1541b82b6af8caca05682dff0c7735e0a3a4fa7c6a68246fb60e57",
+      "ground_truth": "ground-truth/markdown/01030000000126.md",
+      "ground_truth_sha256": "2059f7097add32577775826e04dd6dd7654382d66aa951e065c6d2efbd224de2",
+      "pages": 1
+    },
+    {
+      "id": "01030000000127",
+      "pdf": "pdfs/01030000000127.pdf",
+      "pdf_sha256": "603d71e12f52d9801a9d82995babf69681d923f493b8d49abfbab8662a88b376",
+      "ground_truth": "ground-truth/markdown/01030000000127.md",
+      "ground_truth_sha256": "fc4509f046da5d6618f310275ee03b797b0c0276e08c60ece9d04d3576f985cf",
+      "pages": 1
+    },
+    {
+      "id": "01030000000128",
+      "pdf": "pdfs/01030000000128.pdf",
+      "pdf_sha256": "a0edae1fa147c7bb78ebc493743a68ba4372b5ead31f2a2b146c35119462379e",
+      "ground_truth": "ground-truth/markdown/01030000000128.md",
+      "ground_truth_sha256": "bf0da308a73f5f122a0956ca3a57c261e9b1c9992d0fc538d16a07877eb1462f",
+      "pages": 1
+    },
+    {
+      "id": "01030000000129",
+      "pdf": "pdfs/01030000000129.pdf",
+      "pdf_sha256": "54f70eba37eddc8a529fcb090d690185698ea98d3bd6a9a55ebace7ffb0042e8",
+      "ground_truth": "ground-truth/markdown/01030000000129.md",
+      "ground_truth_sha256": "1891223259961f5fb4507727ceab411224797d3bb83253b51ffc390be123a57a",
+      "pages": 1
+    },
+    {
+      "id": "01030000000130",
+      "pdf": "pdfs/01030000000130.pdf",
+      "pdf_sha256": "95f808815969717e4ef6390b2b789a8ea552a000a2b936c3c9371f695a71bd9e",
+      "ground_truth": "ground-truth/markdown/01030000000130.md",
+      "ground_truth_sha256": "c59d3eb823db5c7a3b8ebf72bfdb1f6d56d8b90216dff937f76a97619295578d",
+      "pages": 1
+    },
+    {
+      "id": "01030000000131",
+      "pdf": "pdfs/01030000000131.pdf",
+      "pdf_sha256": "32b723d3d51157dd3e96717aff7efc3d13c5c6c942668b1fbce46bcbe8d94354",
+      "ground_truth": "ground-truth/markdown/01030000000131.md",
+      "ground_truth_sha256": "bcd03ace886f7fc1583ad74962df11eb916b252eb53383b10a9636c2b9f8650d",
+      "pages": 1
+    },
+    {
+      "id": "01030000000132",
+      "pdf": "pdfs/01030000000132.pdf",
+      "pdf_sha256": "eded7804127acce26e4b9e7138aa8c95d0d8886280a21148efb0ae9519941ede",
+      "ground_truth": "ground-truth/markdown/01030000000132.md",
+      "ground_truth_sha256": "332b7ee0e443042c49db17f99f69d969eed7974c21301138bf2291029ef091d4",
+      "pages": 1
+    },
+    {
+      "id": "01030000000133",
+      "pdf": "pdfs/01030000000133.pdf",
+      "pdf_sha256": "733825a2a8367b6d61ceccd19b6781c3520730c0fff34ab4c2e8411f625f34be",
+      "ground_truth": "ground-truth/markdown/01030000000133.md",
+      "ground_truth_sha256": "26c23df56855a830f5bb9232f9fcfca3a77428ed8daa8ae1b9ce135389f702a0",
+      "pages": 1
+    },
+    {
+      "id": "01030000000134",
+      "pdf": "pdfs/01030000000134.pdf",
+      "pdf_sha256": "4a6baa0f883743ec25b853bae06a49d230ec010c973501945d46a16f9bb75aa9",
+      "ground_truth": "ground-truth/markdown/01030000000134.md",
+      "ground_truth_sha256": "ba770a654083c05aa1181296d2f9c19c58a6f523833e9ff3878fe06968ed8699",
+      "pages": 1
+    },
+    {
+      "id": "01030000000135",
+      "pdf": "pdfs/01030000000135.pdf",
+      "pdf_sha256": "ed941b5cde32cfc778c225dcfa90c334d9995d70c46e7f508635073a3227784b",
+      "ground_truth": "ground-truth/markdown/01030000000135.md",
+      "ground_truth_sha256": "c7033214dae841f799b5a75cdc4900bfd63b5e26875f9d1ca3c8e7625a6756c8",
+      "pages": 1
+    },
+    {
+      "id": "01030000000136",
+      "pdf": "pdfs/01030000000136.pdf",
+      "pdf_sha256": "ee0a6175753e8cfc2f35fcbb1c5f7666f56969fb8111e326757835f062c65bb0",
+      "ground_truth": "ground-truth/markdown/01030000000136.md",
+      "ground_truth_sha256": "ddcb509d12a6d08ad3d7664f85413e7f570a42d9ccf1f0235385b93592ea1250",
+      "pages": 1
+    },
+    {
+      "id": "01030000000137",
+      "pdf": "pdfs/01030000000137.pdf",
+      "pdf_sha256": "a7f0764fac3ab64711acc91fa88e2632f3e0d27b6d57ab58ee3b709b0889adba",
+      "ground_truth": "ground-truth/markdown/01030000000137.md",
+      "ground_truth_sha256": "a0917eaf66cfe414edb41f4a40a2d6fb723085d41108efa6c3dbd321742fd60f",
+      "pages": 1
+    },
+    {
+      "id": "01030000000138",
+      "pdf": "pdfs/01030000000138.pdf",
+      "pdf_sha256": "78698056c30504beba802bc806711c307553d8b8aa39a6d8ff8388aafdc3953a",
+      "ground_truth": "ground-truth/markdown/01030000000138.md",
+      "ground_truth_sha256": "6fe83062652811acd707375cda6c76d2fb9a0127fd04299280b58eb44e5d427e",
+      "pages": 1
+    },
+    {
+      "id": "01030000000139",
+      "pdf": "pdfs/01030000000139.pdf",
+      "pdf_sha256": "747e0d37d78ca840e89dd820e032b90a350809453bdf96c7359204b4a324e933",
+      "ground_truth": "ground-truth/markdown/01030000000139.md",
+      "ground_truth_sha256": "fe42173f2b0374ff7cc067bbd998305a5727c42b0ece7f398b8a155003185be2",
+      "pages": 1
+    },
+    {
+      "id": "01030000000140",
+      "pdf": "pdfs/01030000000140.pdf",
+      "pdf_sha256": "aa00d01e639cf879439b5f4c9313f1647bba27070a833569dee0b3eeb3476731",
+      "ground_truth": "ground-truth/markdown/01030000000140.md",
+      "ground_truth_sha256": "7eae7a2550ca45e82bd28b19bbf5f1b0f86760728abc15cd658f16971882f750",
+      "pages": 1
+    },
+    {
+      "id": "01030000000141",
+      "pdf": "pdfs/01030000000141.pdf",
+      "pdf_sha256": "827d21de372a2c26237ee1db526460851ae71c1867761776583535f532432e32",
+      "ground_truth": "ground-truth/markdown/01030000000141.md",
+      "ground_truth_sha256": "9f9a03658d913d7533401714928dbc9d7ff4834a03802fae40988d173154bcf5",
+      "pages": 1
+    },
+    {
+      "id": "01030000000142",
+      "pdf": "pdfs/01030000000142.pdf",
+      "pdf_sha256": "e30779548a80ff14228753ece493dbce0b4329e426b5dbe61b19d8721fec6dee",
+      "ground_truth": "ground-truth/markdown/01030000000142.md",
+      "ground_truth_sha256": "c0e040de31adf02dacc2e62be68274c407db2b06f7494ff6e6de6b6d958cd236",
+      "pages": 1
+    },
+    {
+      "id": "01030000000143",
+      "pdf": "pdfs/01030000000143.pdf",
+      "pdf_sha256": "b4d90b6cc2d96d952b49dd227148c08018baffbfebd8d204705384f0a4a0c8a3",
+      "ground_truth": "ground-truth/markdown/01030000000143.md",
+      "ground_truth_sha256": "7ab7a73dac42decf5eaa443a3aeaf217710e42431ac265ff7236fd0418a631fd",
+      "pages": 1
+    },
+    {
+      "id": "01030000000144",
+      "pdf": "pdfs/01030000000144.pdf",
+      "pdf_sha256": "64f31210764923368012a82e8741b32b217654d91f54fc9e0a13be613d63bbc1",
+      "ground_truth": "ground-truth/markdown/01030000000144.md",
+      "ground_truth_sha256": "d04b577d544e0a95a19d25e51cdc0d3ef1af11eebb6a20f184b751eb56fa7d18",
+      "pages": 1
+    },
+    {
+      "id": "01030000000145",
+      "pdf": "pdfs/01030000000145.pdf",
+      "pdf_sha256": "764990d134c06378c3f496bfae33215c8ff57a0d306cc984e6429a6ed48257df",
+      "ground_truth": "ground-truth/markdown/01030000000145.md",
+      "ground_truth_sha256": "df069491fa5ea1d792729d3bac00468896831ebb31971e1ce962ab38fac0a935",
+      "pages": 1
+    },
+    {
+      "id": "01030000000146",
+      "pdf": "pdfs/01030000000146.pdf",
+      "pdf_sha256": "ba0e025d53c091e8d4bb87499ff69ed3428dcee325c8895ecdb40e973b4c835c",
+      "ground_truth": "ground-truth/markdown/01030000000146.md",
+      "ground_truth_sha256": "32735bfc43d735efd3a95d55e81b8773752aac65e7765e713fb422ced505803c",
+      "pages": 1
+    },
+    {
+      "id": "01030000000147",
+      "pdf": "pdfs/01030000000147.pdf",
+      "pdf_sha256": "b862cd0d6f06c06ee5ab7729ed4e8ce58e6964eb0f1ab98b3865b57a4808216f",
+      "ground_truth": "ground-truth/markdown/01030000000147.md",
+      "ground_truth_sha256": "4bebb9385e58348eb76c71e1559cda82a7b0090930f8dcb20a62725da350b713",
+      "pages": 1
+    },
+    {
+      "id": "01030000000148",
+      "pdf": "pdfs/01030000000148.pdf",
+      "pdf_sha256": "6572d153a938b50167baca0e724b25a02adb927d3c6adb9f1985484b7b1791b6",
+      "ground_truth": "ground-truth/markdown/01030000000148.md",
+      "ground_truth_sha256": "c7c027b7a7ae1a7207f04d29ef4f5eb680fa194ea3f2ad6b9c423db973f689bd",
+      "pages": 1
+    },
+    {
+      "id": "01030000000149",
+      "pdf": "pdfs/01030000000149.pdf",
+      "pdf_sha256": "750091cec2c31ca61ffaa40c282148258f40bf5db7356a7ed3f918a07c81ef0f",
+      "ground_truth": "ground-truth/markdown/01030000000149.md",
+      "ground_truth_sha256": "9620e6999a9b401a4f7ce27862e60113345ad3ae326ab1d873c6492e5edb9fc5",
+      "pages": 1
+    },
+    {
+      "id": "01030000000150",
+      "pdf": "pdfs/01030000000150.pdf",
+      "pdf_sha256": "a46e40b2b04dc83e4014fca656dae6df20af1fe7a420df306406409ea8c0db31",
+      "ground_truth": "ground-truth/markdown/01030000000150.md",
+      "ground_truth_sha256": "b95c8225302be4d9b156f1292e1ca9fee869d54236bb067dd6fce3ebf46b3cf0",
+      "pages": 1
+    },
+    {
+      "id": "01030000000151",
+      "pdf": "pdfs/01030000000151.pdf",
+      "pdf_sha256": "ab0f3ac6ce114304cc331404f20a780f57fcb060b5c96c54c69478d474997d1f",
+      "ground_truth": "ground-truth/markdown/01030000000151.md",
+      "ground_truth_sha256": "dc72e6cb91b4b8572b0e80f6eb32cb76d3c3a383afbefc1d7b1a6c98a9ea8494",
+      "pages": 1
+    },
+    {
+      "id": "01030000000152",
+      "pdf": "pdfs/01030000000152.pdf",
+      "pdf_sha256": "16bc03112342160922798dc0b3220b260ad4ebe06deafb9ab3c67df528877717",
+      "ground_truth": "ground-truth/markdown/01030000000152.md",
+      "ground_truth_sha256": "f5cd47be7a19e80932eaadf2acc87a7b72e20af1e4a5197a393d7f9735ce7091",
+      "pages": 1
+    },
+    {
+      "id": "01030000000153",
+      "pdf": "pdfs/01030000000153.pdf",
+      "pdf_sha256": "4ba951e3da05a42523676d164548037c97a09984433bd37bf71b1f2a7acfd598",
+      "ground_truth": "ground-truth/markdown/01030000000153.md",
+      "ground_truth_sha256": "ac41dc317525d4e680adda1b1d4aee49c79fc69e0e99b5e334ef0e569e0da4b4",
+      "pages": 1
+    },
+    {
+      "id": "01030000000154",
+      "pdf": "pdfs/01030000000154.pdf",
+      "pdf_sha256": "512a6e53e0a6661cb6bb77da54c354496ca75723048e2411ac5d1796a18cda8f",
+      "ground_truth": "ground-truth/markdown/01030000000154.md",
+      "ground_truth_sha256": "7a86eaf021e74bae583763f357f3f5b14a5eeb8fa71efbe01f08658dfb04352d",
+      "pages": 1
+    },
+    {
+      "id": "01030000000155",
+      "pdf": "pdfs/01030000000155.pdf",
+      "pdf_sha256": "b2c11e30c537ecc6ac4d39ea937e512500882bc479ac6e5c3b380cf1627dc189",
+      "ground_truth": "ground-truth/markdown/01030000000155.md",
+      "ground_truth_sha256": "1c550a2e163a7cda71b5352559ec9e85683aef476dca685225b8da9963805014",
+      "pages": 1
+    },
+    {
+      "id": "01030000000156",
+      "pdf": "pdfs/01030000000156.pdf",
+      "pdf_sha256": "3cc8da158da98e9b4e7b3c8ba7d1a74afc558fb6afc7ac8eadbe74afb4e7b14c",
+      "ground_truth": "ground-truth/markdown/01030000000156.md",
+      "ground_truth_sha256": "718304e4ddcbd7b3e25e78c04ed5541429994a2e0dd3f68c919883a83688b47d",
+      "pages": 1
+    },
+    {
+      "id": "01030000000157",
+      "pdf": "pdfs/01030000000157.pdf",
+      "pdf_sha256": "e5cd36c1ca7a2c476b14a19497ea75921899a21c6b510f63ef571abf0c000d5b",
+      "ground_truth": "ground-truth/markdown/01030000000157.md",
+      "ground_truth_sha256": "6c6cb364fc3160c7cca9c0d428f36b95bb25f745f3332050f4efb1461d153eb5",
+      "pages": 1
+    },
+    {
+      "id": "01030000000158",
+      "pdf": "pdfs/01030000000158.pdf",
+      "pdf_sha256": "118cb93e60d052c799e7119026c02fd68ca57362f5ac749ee58c8de8556f9393",
+      "ground_truth": "ground-truth/markdown/01030000000158.md",
+      "ground_truth_sha256": "d00839c697f1a375d1d1b5085f7e1fbaa9744353f20780e7b83a27854e7012b4",
+      "pages": 1
+    },
+    {
+      "id": "01030000000159",
+      "pdf": "pdfs/01030000000159.pdf",
+      "pdf_sha256": "0d4c4e8911eb53569e91f3c53a1deb5951ad138e767ef5edff79b490053fc82a",
+      "ground_truth": "ground-truth/markdown/01030000000159.md",
+      "ground_truth_sha256": "0e8f9c29eb423bcba520901b3bca8631f93f02058eeb93dacdfcf987944855f6",
+      "pages": 1
+    },
+    {
+      "id": "01030000000160",
+      "pdf": "pdfs/01030000000160.pdf",
+      "pdf_sha256": "d7f2535a168ba996bb0caccbcc719373580d555909bd5d46ed1748e8f3c17807",
+      "ground_truth": "ground-truth/markdown/01030000000160.md",
+      "ground_truth_sha256": "dee8481e4b1ec745e1d0db8f0e6de3f66894d59d1dd384613da479dab4806f6e",
+      "pages": 1
+    },
+    {
+      "id": "01030000000161",
+      "pdf": "pdfs/01030000000161.pdf",
+      "pdf_sha256": "66c1d3c3d52df005397d2b458d43a0c2a5c1a2ba8ab8db4ed5a20ee07d7fe090",
+      "ground_truth": "ground-truth/markdown/01030000000161.md",
+      "ground_truth_sha256": "a4b3fd7b3092f0e4ead5a7c504c081e3b0c95d0c053e3e300bbab8d84f91cc8a",
+      "pages": 1
+    },
+    {
+      "id": "01030000000162",
+      "pdf": "pdfs/01030000000162.pdf",
+      "pdf_sha256": "165dfeaf31832cc4547b6b638a033c1057ddb6384874c16c4574c6278856dd30",
+      "ground_truth": "ground-truth/markdown/01030000000162.md",
+      "ground_truth_sha256": "25416da9c29f0e9dcfaf9ce0e581827226047b159df4fe81a6337493798b76ef",
+      "pages": 1
+    },
+    {
+      "id": "01030000000163",
+      "pdf": "pdfs/01030000000163.pdf",
+      "pdf_sha256": "d6612de0987496c11003e3acc3632cc1a34f17c6b3473cafc2f736be9ba40308",
+      "ground_truth": "ground-truth/markdown/01030000000163.md",
+      "ground_truth_sha256": "f1ff5710d13307617fdc4b6e659f8ea66930742eb23eb81e7355cdb5d3b3ffa3",
+      "pages": 1
+    },
+    {
+      "id": "01030000000164",
+      "pdf": "pdfs/01030000000164.pdf",
+      "pdf_sha256": "286f10070b1be903eb23c297dee52da2d8f108a4c4db79e0f6b62eda54050067",
+      "ground_truth": "ground-truth/markdown/01030000000164.md",
+      "ground_truth_sha256": "8cf429426f62a061f0a5fc32fbae22d847c7bb63d55cec1c4f347a5102f0b5f7",
+      "pages": 1
+    },
+    {
+      "id": "01030000000165",
+      "pdf": "pdfs/01030000000165.pdf",
+      "pdf_sha256": "ed046862e68a27a7260da60f3984484577f83500dea61020d043c7af8b76731f",
+      "ground_truth": "ground-truth/markdown/01030000000165.md",
+      "ground_truth_sha256": "b7079372c89078c09dfd195b32cbebaf3513c55c38598040fd698579fc623c65",
+      "pages": 1
+    },
+    {
+      "id": "01030000000166",
+      "pdf": "pdfs/01030000000166.pdf",
+      "pdf_sha256": "2e4f2561d8624cab6140564d53aed11862cf5979572fc3d1205af105486e0b1f",
+      "ground_truth": "ground-truth/markdown/01030000000166.md",
+      "ground_truth_sha256": "e1a7263c2274941f90240b1cf1529ed74bd728c4749952224461d71a3e7261eb",
+      "pages": 1
+    },
+    {
+      "id": "01030000000167",
+      "pdf": "pdfs/01030000000167.pdf",
+      "pdf_sha256": "18fbe4800ce186f3338eade3d1800bde4e275396656df9781f0d84f4b6e22f0c",
+      "ground_truth": "ground-truth/markdown/01030000000167.md",
+      "ground_truth_sha256": "1809dbcc9632dbba9cd1a2629d0cfa552cc89d6370d065c9d6eba650302ea703",
+      "pages": 1
+    },
+    {
+      "id": "01030000000168",
+      "pdf": "pdfs/01030000000168.pdf",
+      "pdf_sha256": "d6ce9ae24c7a15aa55e9a8c232c913cb8bcc1dc2d5d7f129258f4cbf6f46719d",
+      "ground_truth": "ground-truth/markdown/01030000000168.md",
+      "ground_truth_sha256": "aca4560a4e776c7854bf05db392537246934e998051e0a2761f88bf199f4aa0a",
+      "pages": 1
+    },
+    {
+      "id": "01030000000169",
+      "pdf": "pdfs/01030000000169.pdf",
+      "pdf_sha256": "37b2674a918c0c0782194d45b011f7c9ffca19ccc245545fb5e35027e7c67a9d",
+      "ground_truth": "ground-truth/markdown/01030000000169.md",
+      "ground_truth_sha256": "3079e0f559ea1aaa5790fa8d938cbc39ff2cdf22f584f83050f83fcb9b04c0bd",
+      "pages": 1
+    },
+    {
+      "id": "01030000000170",
+      "pdf": "pdfs/01030000000170.pdf",
+      "pdf_sha256": "4d5b682effaf9580928a7073980e3916687d168238bc96b6c17222f747eacde6",
+      "ground_truth": "ground-truth/markdown/01030000000170.md",
+      "ground_truth_sha256": "119ef1e0622dd058567df5c795fefcaa74054753464fb08fd7bcfbfbd7fcaa79",
+      "pages": 1
+    },
+    {
+      "id": "01030000000171",
+      "pdf": "pdfs/01030000000171.pdf",
+      "pdf_sha256": "7a0dc2cafa8fc77f28d78c90092a4cd31670dcf0ccfe8474a2765148448f44d7",
+      "ground_truth": "ground-truth/markdown/01030000000171.md",
+      "ground_truth_sha256": "a88e712bd724acc606e235c4e931797e948a403ba9e3d9c6aec9b3c513e2777b",
+      "pages": 1
+    },
+    {
+      "id": "01030000000172",
+      "pdf": "pdfs/01030000000172.pdf",
+      "pdf_sha256": "4a23b09904c5fbb871fcf792e30b87c4b7cae0cdd0079b5ee0e3e34a353638b7",
+      "ground_truth": "ground-truth/markdown/01030000000172.md",
+      "ground_truth_sha256": "d0965d4affa9c1add9fef6b6a2220faa8dae05a9443877e13e1eb5269a2d765e",
+      "pages": 1
+    },
+    {
+      "id": "01030000000173",
+      "pdf": "pdfs/01030000000173.pdf",
+      "pdf_sha256": "85ce99d1f5e9e0661f3cda228e68c36ac7b735b3c78caef8165c906074c6e7ab",
+      "ground_truth": "ground-truth/markdown/01030000000173.md",
+      "ground_truth_sha256": "5ca41ce93881cebc9e29b0086273451a7744fdce4dfa1cf9510244c81b5da5a3",
+      "pages": 1
+    },
+    {
+      "id": "01030000000174",
+      "pdf": "pdfs/01030000000174.pdf",
+      "pdf_sha256": "caa98180e7cec3f27dfa28e4d67a66748ba4921bd3e2cc6d3cf5ceab4e765ec1",
+      "ground_truth": "ground-truth/markdown/01030000000174.md",
+      "ground_truth_sha256": "ea902bcafa027fd1761042a083bc426d0aa20e6b4d3065d2881e591531a0681d",
+      "pages": 1
+    },
+    {
+      "id": "01030000000175",
+      "pdf": "pdfs/01030000000175.pdf",
+      "pdf_sha256": "94ba5468fcb6277721947697048846dc0d0551296be3b45f5918ab857d21dcc7",
+      "ground_truth": "ground-truth/markdown/01030000000175.md",
+      "ground_truth_sha256": "02fb7422620b8fd66de8e31439173562bfb1fcee9bae15379a8277ecd6f2ce5d",
+      "pages": 1
+    },
+    {
+      "id": "01030000000176",
+      "pdf": "pdfs/01030000000176.pdf",
+      "pdf_sha256": "3b10e813590fb9c9f54883151a2dd4b4ccb407becc54fd516a82972dc261630b",
+      "ground_truth": "ground-truth/markdown/01030000000176.md",
+      "ground_truth_sha256": "f95d332c9600e35a57e9144aa0bf97c6b309918fa208d769d4f54ab2fc9409dd",
+      "pages": 1
+    },
+    {
+      "id": "01030000000177",
+      "pdf": "pdfs/01030000000177.pdf",
+      "pdf_sha256": "fbee4ae063533d20dc7339a3ffa2412d58504af06420fe15054657c87ed81a79",
+      "ground_truth": "ground-truth/markdown/01030000000177.md",
+      "ground_truth_sha256": "f89968ab2f08747294253d1aec6d2a58a93f66b9859884b7b9e72273b20d14f7",
+      "pages": 1
+    },
+    {
+      "id": "01030000000178",
+      "pdf": "pdfs/01030000000178.pdf",
+      "pdf_sha256": "62c4b0340519f5963a37534d3abeb0546766cb53bc90504f663eb7cc321a6a6d",
+      "ground_truth": "ground-truth/markdown/01030000000178.md",
+      "ground_truth_sha256": "9f8b21c293f131f7c7e6c45880cb62895774ea38b481f48b25a380b7124ced61",
+      "pages": 1
+    },
+    {
+      "id": "01030000000179",
+      "pdf": "pdfs/01030000000179.pdf",
+      "pdf_sha256": "ee9af89ec8d82b15d0fdff8908560e597e71cd4662d28472bc1a4d485d6c6712",
+      "ground_truth": "ground-truth/markdown/01030000000179.md",
+      "ground_truth_sha256": "dc940efa1d11c4b2e9ed4632fd71f130ca4db764bac0b9f454ec63bb95692e91",
+      "pages": 1
+    },
+    {
+      "id": "01030000000180",
+      "pdf": "pdfs/01030000000180.pdf",
+      "pdf_sha256": "4b5f23f97fd273cacb8de95fc1799ed4dc4d5c15e9ed86d707cdf4be53eb7c7c",
+      "ground_truth": "ground-truth/markdown/01030000000180.md",
+      "ground_truth_sha256": "de1815aeee95a3627c77048242257ce1c6ed5408db99238bfaa833b78eebf070",
+      "pages": 1
+    },
+    {
+      "id": "01030000000181",
+      "pdf": "pdfs/01030000000181.pdf",
+      "pdf_sha256": "92ba5d5f6f6e627a3e9ddc00bcdd31b9c2c047e0461fff6c8fa08894a68b72da",
+      "ground_truth": "ground-truth/markdown/01030000000181.md",
+      "ground_truth_sha256": "dcdca16854979c2dc8a69e28fa5e0ae11df34800b08b7c5dbe44f15bddabf513",
+      "pages": 1
+    },
+    {
+      "id": "01030000000182",
+      "pdf": "pdfs/01030000000182.pdf",
+      "pdf_sha256": "c31d842c665085cb1379d441ef0b65869f29537b9252956d6105e6b4cc972311",
+      "ground_truth": "ground-truth/markdown/01030000000182.md",
+      "ground_truth_sha256": "7f13454dfb6f32f1aeeaf1113d092081a2a4a74bb93d863185d2a63262ea3dcb",
+      "pages": 1
+    },
+    {
+      "id": "01030000000183",
+      "pdf": "pdfs/01030000000183.pdf",
+      "pdf_sha256": "cbb4a13ffd01d9f777fdb939451d6a21cea1b869ee50d79581451e3601df9ec8",
+      "ground_truth": "ground-truth/markdown/01030000000183.md",
+      "ground_truth_sha256": "8304bda8a72ae44c52d1529503510f1d0bf50b7edf3b83fab2285f70244517c0",
+      "pages": 1
+    },
+    {
+      "id": "01030000000184",
+      "pdf": "pdfs/01030000000184.pdf",
+      "pdf_sha256": "a7914baa31ab36088e7d4199120e23630c800e99d8f96aa5a21091d7a67ff1cf",
+      "ground_truth": "ground-truth/markdown/01030000000184.md",
+      "ground_truth_sha256": "7297437e14dddade545875536a07f6932a9864e838ef5d036c5e9be8ceab4925",
+      "pages": 1
+    },
+    {
+      "id": "01030000000185",
+      "pdf": "pdfs/01030000000185.pdf",
+      "pdf_sha256": "b639c25ab157f6f4ecbdb7cd31724bf4c8869f03134f5e606c49dd5fbee2bb54",
+      "ground_truth": "ground-truth/markdown/01030000000185.md",
+      "ground_truth_sha256": "d45b056cb541aa0ed1643ceef50953105be81ed5a529d22835377ae0bc4f63ee",
+      "pages": 1
+    },
+    {
+      "id": "01030000000186",
+      "pdf": "pdfs/01030000000186.pdf",
+      "pdf_sha256": "22d276b33b49ec941acbc323e24fa57ed07579760f472c136f226d755a0c3b13",
+      "ground_truth": "ground-truth/markdown/01030000000186.md",
+      "ground_truth_sha256": "22255630eacad821e78ce2669bfaddacdbcd8f1347027dc7b42fe94775d3df0e",
+      "pages": 1
+    },
+    {
+      "id": "01030000000187",
+      "pdf": "pdfs/01030000000187.pdf",
+      "pdf_sha256": "29d883eb26e7b9d08250b4bab1c51092d74e310e6acfa955f8fe28f1008accf5",
+      "ground_truth": "ground-truth/markdown/01030000000187.md",
+      "ground_truth_sha256": "5327cf70e1c54929df6e91c947e162c70596e30870d4dd7327ef20de536f74ff",
+      "pages": 1
+    },
+    {
+      "id": "01030000000188",
+      "pdf": "pdfs/01030000000188.pdf",
+      "pdf_sha256": "61070c2fe64a690c7c9cc97d12b76380e7a134feda3c5315f779306699a89a1b",
+      "ground_truth": "ground-truth/markdown/01030000000188.md",
+      "ground_truth_sha256": "8316aba3a6c4b921e5faa2af2e94e6f0df6bc88cb2847de44489b5de237ee7fb",
+      "pages": 1
+    },
+    {
+      "id": "01030000000189",
+      "pdf": "pdfs/01030000000189.pdf",
+      "pdf_sha256": "2f972daaa81cb3949db12a39cf6910c4f9952135f7eb3850e1f60ef7d8b5aaf9",
+      "ground_truth": "ground-truth/markdown/01030000000189.md",
+      "ground_truth_sha256": "23fa0be9067357cc12835200dc46a20dd2f15af5f8cbf6f2b7f0d4ad23ae3abd",
+      "pages": 1
+    },
+    {
+      "id": "01030000000190",
+      "pdf": "pdfs/01030000000190.pdf",
+      "pdf_sha256": "eac01901729786f15ba498716c592370d50f00658c291495086ff49a8538c5c6",
+      "ground_truth": "ground-truth/markdown/01030000000190.md",
+      "ground_truth_sha256": "0f190de6f00184f9bbb95fb17ca070a19cd7f4da4bdbb1149f9ab401c9e194db",
+      "pages": 1
+    },
+    {
+      "id": "01030000000191",
+      "pdf": "pdfs/01030000000191.pdf",
+      "pdf_sha256": "196876d21778214061c0d970de83cf37204a90e0f58c3da7e9f3c8c7e803b770",
+      "ground_truth": "ground-truth/markdown/01030000000191.md",
+      "ground_truth_sha256": "129c5f2af54868124740e5f25d641f6aa939f5365b4758992411426c77a1a283",
+      "pages": 1
+    },
+    {
+      "id": "01030000000192",
+      "pdf": "pdfs/01030000000192.pdf",
+      "pdf_sha256": "eaafa071048c2ec1309751325280ea3d354317cf67ebda400cdf4fd39503392b",
+      "ground_truth": "ground-truth/markdown/01030000000192.md",
+      "ground_truth_sha256": "eb47679ad491e2b1ba738fedfe012d1727bfcc9b08c0206088b5439523dac2c6",
+      "pages": 1
+    },
+    {
+      "id": "01030000000193",
+      "pdf": "pdfs/01030000000193.pdf",
+      "pdf_sha256": "fcaa8c3de4757ff51e604d84c983c59c421e31b9989df5b74c930e0e8720e5ae",
+      "ground_truth": "ground-truth/markdown/01030000000193.md",
+      "ground_truth_sha256": "fc87e0ad2a3150aa7535c54f5f8868593e16c9dbce295e63bf355aa806bd7085",
+      "pages": 1
+    },
+    {
+      "id": "01030000000194",
+      "pdf": "pdfs/01030000000194.pdf",
+      "pdf_sha256": "2ad0df434ac3f29ff1dfd1ce8e378a2badf1bb6b9aede5d18de2945460f55c1d",
+      "ground_truth": "ground-truth/markdown/01030000000194.md",
+      "ground_truth_sha256": "c4af3b5c7d16cd882011c9e241125e4a14ffecdba1f5dbd52d72dac1eed56ff3",
+      "pages": 1
+    },
+    {
+      "id": "01030000000195",
+      "pdf": "pdfs/01030000000195.pdf",
+      "pdf_sha256": "2b12f031b9b42e6f54b76b7d4666df76b7c8410a676d63b0ad2afdb40388d623",
+      "ground_truth": "ground-truth/markdown/01030000000195.md",
+      "ground_truth_sha256": "85abea55f25481dc2870cf55c27c25d0bb65cf6d9fdb59fbf598af6fa41a02e5",
+      "pages": 1
+    },
+    {
+      "id": "01030000000196",
+      "pdf": "pdfs/01030000000196.pdf",
+      "pdf_sha256": "1c0d070f25babee3e3b5e2a842c54258f41939a7774c0e7c6d85fb7078e1196d",
+      "ground_truth": "ground-truth/markdown/01030000000196.md",
+      "ground_truth_sha256": "4b8abc817586ca9b2bd736d3d68fd62b6e23f9260fc70ed3ee6a4b772e6f2026",
+      "pages": 1
+    },
+    {
+      "id": "01030000000197",
+      "pdf": "pdfs/01030000000197.pdf",
+      "pdf_sha256": "39f32d6a01b8e434ad2fb16ff3896931153cdf4f85bca09194b71e1514711355",
+      "ground_truth": "ground-truth/markdown/01030000000197.md",
+      "ground_truth_sha256": "284cb7186ff54224b0fc571f5623f7258829751ce5c4a03c9c7f7f7156196547",
+      "pages": 1
+    },
+    {
+      "id": "01030000000198",
+      "pdf": "pdfs/01030000000198.pdf",
+      "pdf_sha256": "8d09961d139152e2bbe65e06bd7237b707dad351bd2ebc6fcbc3123f9ecd5086",
+      "ground_truth": "ground-truth/markdown/01030000000198.md",
+      "ground_truth_sha256": "39356dae9f7ffdd88458d872a4465a69b1071c88a5275df4df7b22be33c46cd0",
+      "pages": 1
+    },
+    {
+      "id": "01030000000199",
+      "pdf": "pdfs/01030000000199.pdf",
+      "pdf_sha256": "8bfb767df3506b4bd76b31e8823f59714c7abfc2a34ab11018e66fa2d9b5ed29",
+      "ground_truth": "ground-truth/markdown/01030000000199.md",
+      "ground_truth_sha256": "83cb570f8307b3d4c8987c7d79c26a7133670e4d70914c09a08c5848b222dd75",
+      "pages": 1
+    },
+    {
+      "id": "01030000000200",
+      "pdf": "pdfs/01030000000200.pdf",
+      "pdf_sha256": "646f014ab615ac22266a43be2691010032d9fd62368737d488ffcb912cd68fd2",
+      "ground_truth": "ground-truth/markdown/01030000000200.md",
+      "ground_truth_sha256": "e2996add94f7e9426d92440425b7496c38928cf22652559adf5b3a000c6bafcc",
+      "pages": 1
+    }
+  ]
+}
