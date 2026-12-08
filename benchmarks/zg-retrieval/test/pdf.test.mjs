@@ -38,6 +38,17 @@ const pointContext = {
   root: "/tmp/corpus",
   documents: [{ path: "manual.pdf", pages: 4 }],
 };
+test("detail with workspace status hidden preserves the same PDF result", () => {
+  const withoutStatus = pointDetail.replace("  Status: fresh\n", "");
+  assert.deepEqual(
+    parseDetail(withoutStatus, pointContext),
+    parseDetail(pointDetail, pointContext),
+  );
+  assert.throws(
+    () => parseDetail(withoutStatus.replace("  Pages: 2,4\n", ""), pointContext),
+    /missing PDF pages/,
+  );
+});
 test("Matched pages stay separate from full entity pages and geometry", () => {
   const [original] = parseDetail(pointDetail, pointContext);
   assert.equal(Object.hasOwn(original, "matched_pages"), false);
@@ -315,6 +326,10 @@ test("parser rejects malformed or stale evidence instead of scoring zero", () =>
         context,
       ),
     /stale/,
+  );
+  assert.throws(
+    () => parseDetail(detail.replace("Status: fresh", "Status fresh"), context),
+    /status/i,
   );
   assert.throws(() => parseDetail("", context), /header/);
   assert.throws(
