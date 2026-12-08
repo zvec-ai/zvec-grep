@@ -41,12 +41,13 @@ pub(crate) struct WorkspaceLayout {
 
 impl WorkspaceLayout {
     #[allow(clippy::unnecessary_debug_formatting)] // Keep control characters in paths escaped.
-    pub(crate) fn new(storage_dir: PathBuf) -> EngineResult<Self> {
-        if !storage_dir.is_absolute() {
+    pub(crate) fn new(source_root: &Path) -> EngineResult<Self> {
+        if !source_root.is_absolute() {
             return Err(EngineError::invalid_argument(format!(
-                "workspace storage directory {storage_dir:?} must be an absolute path",
+                "workspace source root {source_root:?} must be an absolute path",
             )));
         }
+        let storage_dir = source_root.join(".zvec-grep");
         directory_exists(&storage_dir)?;
         let temp_dir = storage_dir.join("temp");
         let locks_dir = storage_dir.join("locks");

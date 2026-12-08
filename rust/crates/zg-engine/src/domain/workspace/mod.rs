@@ -428,7 +428,7 @@ mod tests {
         .expect("index descriptor");
         Workspace::new(
             root,
-            WorkspaceLayout::new(root.join(".zvec-grep")).expect("layout"),
+            WorkspaceLayout::new(root).expect("layout"),
             scan,
             crate::workspace::CURRENT_INDEX_VERSION,
             Some(uuid::Uuid::new_v4().to_string()),
@@ -446,7 +446,7 @@ mod tests {
         source.set_current_path(root).expect("current source path");
         Workspace::from_manifest(
             source,
-            WorkspaceLayout::new(root.join(".zvec-grep")).expect("current layout"),
+            WorkspaceLayout::new(root).expect("current layout"),
             serde_json::from_value(saved["scan"].clone()).expect("scan fields"),
             serde_json::from_value(saved["indexVersion"].clone()).expect("index version"),
             serde_json::from_value(saved["storageGeneration"].clone()).expect("storage generation"),

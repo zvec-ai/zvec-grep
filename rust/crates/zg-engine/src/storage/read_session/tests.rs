@@ -32,7 +32,7 @@ impl Fixture {
     fn new() -> Self {
         let directory = tempfile::tempdir().expect("workspace");
         let root = directory.path().canonicalize().expect("canonical root");
-        let layout = WorkspaceLayout::new(root.join(".zvec-grep")).expect("layout");
+        let layout = WorkspaceLayout::new(&root).expect("layout");
         let storage_home = layout.index_dir().to_path_buf();
         fs::create_dir_all(&storage_home).expect("generation");
         let fixture = Self {

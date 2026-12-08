@@ -66,7 +66,7 @@ pub fn index_authorizations(
     options: &crate::api::index::IndexOptions,
 ) -> Result<Vec<IndexAuthorization>, EngineError> {
     let requested_root = resolve_directory(options.root.as_deref())?;
-    let layout = WorkspaceLayout::new(requested_root.join(".zvec-grep"))?;
+    let layout = WorkspaceLayout::new(&requested_root)?;
     let existing =
         inspect_workspace_manifest(&requested_root, &layout)?.into_workspace(options.rebuild)?;
     authorizations_for_manifest(options, &requested_root, existing.as_ref())
@@ -286,7 +286,7 @@ fn root_path(root: &Path) -> Result<PathBuf, EngineError> {
     let requested = resolve_directory(Some(root))?;
     let mut root = requested.clone();
     loop {
-        let layout = WorkspaceLayout::new(root.join(".zvec-grep"))?;
+        let layout = WorkspaceLayout::new(&root)?;
         let has_grants = file_exists(layout.authorization_path())?;
         let has_lock = file_exists(layout.authorization_lock_path())?;
         if has_grants
@@ -383,7 +383,7 @@ pub fn grant(
     endpoint: Option<&str>,
 ) -> Result<String, EngineError> {
     let root = root_path(root)?;
-    let layout = WorkspaceLayout::new(root.join(".zvec-grep"))?;
+    let layout = WorkspaceLayout::new(&root)?;
     let manifest = inspect_workspace_manifest(&root, &layout)?.into_workspace(true)?;
     let config = crate::config::read()?;
     let model = model
@@ -430,7 +430,7 @@ pub fn grant(
 }
 
 fn persist_grant(grant: Grant) -> Result<(), EngineError> {
-    let layout = WorkspaceLayout::new(grant.root.join(".zvec-grep"))?;
+    let layout = WorkspaceLayout::new(&grant.root)?;
     ensure_directory(layout.storage_dir())?;
     let _lock = crate::workspace::lock::try_acquire_file_lock(
         layout.authorization_lock_path(),
@@ -446,7 +446,7 @@ fn persist_grant(grant: Grant) -> Result<(), EngineError> {
 }
 
 fn read_grants(root: &Path) -> Result<Vec<Grant>, EngineError> {
-    let layout = WorkspaceLayout::new(root.join(".zvec-grep"))?;
+    let layout = WorkspaceLayout::new(root)?;
     let path = layout.authorization_path();
     reject_symlink(path)?;
     let bytes = match fs::read(path) {
@@ -500,7 +500,7 @@ pub fn status_snapshot(root: &Path) -> Result<AuthorizationStatus, EngineError> 
         })
         .collect();
     Ok(AuthorizationStatus {
-        path: WorkspaceLayout::new(root.join(".zvec-grep"))?
+        path: WorkspaceLayout::new(&root)?
             .authorization_path()
             .to_path_buf(),
         root,
@@ -553,7 +553,7 @@ pub fn revoke(root: &Path) -> Result<String, EngineError> {
 /// Returns an error when authorization state cannot be removed or synced.
 pub fn revoke_all(root: &Path) -> Result<Option<usize>, EngineError> {
     let root = root_path(root)?;
-    let layout = WorkspaceLayout::new(root.join(".zvec-grep"))?;
+    let layout = WorkspaceLayout::new(&root)?;
     let path = layout.authorization_path();
     if !file_exists(path)? {
         return Ok(Some(0));
@@ -781,7 +781,7 @@ mod tests {
             let child = root.join(name);
             let nested = child.join("src/nested");
             fs::create_dir_all(&nested).expect("nested source");
-            let layout = WorkspaceLayout::new(child.join(".zvec-grep")).expect("child layout");
+            let layout = WorkspaceLayout::new(&child).expect("child layout");
             if orphaned_index {
                 fs::create_dir_all(layout.index_dir()).expect("orphaned index");
                 let status = status_snapshot(&nested).expect("status without manifest");
@@ -989,7 +989,7 @@ mod tests {
             return;
         };
         let root = fs::canonicalize(root).expect("canonical root");
-        let path = WorkspaceLayout::new(root.join(".zvec-grep"))
+        let path = WorkspaceLayout::new(&root)
             .expect("layout")
             .authorization_path()
             .to_path_buf();
@@ -1321,7 +1321,7 @@ mod tests {
         grant(&original, Some("qwen/text-embedding-v4"), Some(endpoint)).expect("original consent");
         let moved = directory.join("moved");
         fs::rename(original, &moved).expect("move source and storage");
-        let layout = WorkspaceLayout::new(moved.join(".zvec-grep")).expect("moved layout");
+        let layout = WorkspaceLayout::new(&moved).expect("moved layout");
         let before = fs::read(layout.authorization_path()).expect("carried consent");
 
         // Saving current source history must not approve the new location.
@@ -1358,7 +1358,7 @@ mod tests {
             workspace::{index::prepare_build, manifest::write_workspace_manifest},
         };
         let directory = tempfile::tempdir().expect("workspace");
-        let layout = WorkspaceLayout::new(directory.path().join(".zvec-grep")).expect("layout");
+        let layout = WorkspaceLayout::new(directory.path()).expect("layout");
         let active = remote_workspace(layout.clone(), "https://active.test/embeddings");
         fs::create_dir_all(active.layout().index_dir()).expect("active generation");
         write_workspace_manifest(active.layout().manifest_path(), &active).expect("write active");

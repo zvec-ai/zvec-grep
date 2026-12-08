@@ -367,7 +367,7 @@ mod tests {
         let root = fs::canonicalize(root).expect("canonical fixture root");
         Workspace::new(
             &root,
-            WorkspaceLayout::new(root.join(".zvec-grep")).expect("layout"),
+            WorkspaceLayout::new(&root).expect("layout"),
             crate::domain::ScanRules::default(),
             crate::workspace::CURRENT_INDEX_VERSION,
             Some(Uuid::new_v4().to_string()),
@@ -678,7 +678,7 @@ mod tests {
         .expect("backup");
         let moved = directory.path().join("moved");
         fs::rename(&original, &moved).expect("move workspace");
-        let layout = WorkspaceLayout::new(moved.join(".zvec-grep")).expect("layout");
+        let layout = WorkspaceLayout::new(&moved).expect("layout");
         recover_build(&layout).expect("recover relocated index");
         assert!(layout.index_dir().join("old").exists());
         assert!(!layout.temp_dir().exists());
@@ -969,7 +969,7 @@ mod tests {
     #[test]
     fn recovery_requires_a_regular_build_record() {
         let directory = tempdir().expect("workspace");
-        let layout = WorkspaceLayout::new(directory.path().join(".zvec-grep")).expect("layout");
+        let layout = WorkspaceLayout::new(directory.path()).expect("layout");
         fs::create_dir_all(layout.build_record_path()).expect("directory at build record path");
 
         let error = needs_recovery(&layout).expect_err("file required");

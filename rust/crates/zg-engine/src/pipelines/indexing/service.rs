@@ -100,7 +100,7 @@ impl WorkspaceIndexService {
     ) -> Result<IndexResult, EngineError> {
         normalize_model_paths(&mut options)?;
         let requested_root = resolve_directory(options.root.as_deref())?;
-        let layout = WorkspaceLayout::new(requested_root.join(".zvec-grep"))?;
+        let layout = WorkspaceLayout::new(&requested_root)?;
         options.root = Some(requested_root.clone());
         if options.require_existing_index && !layout.has_manifest()? {
             return Err(missing_refresh_index(&requested_root));
@@ -499,7 +499,7 @@ impl WorkspaceIndexService {
         let Some((source_root, layout)) = find_nearest_workspace(&requested_root)? else {
             return Ok(unindexed_info(
                 &requested_root,
-                &WorkspaceLayout::new(requested_root.join(".zvec-grep"))?,
+                &WorkspaceLayout::new(&requested_root)?,
                 WorkspaceIndexPolicy::Uninitialized,
             ));
         };
@@ -594,7 +594,7 @@ impl WorkspaceIndexService {
 
     pub(crate) async fn drop_index(&self, options: &InfoOptions) -> Result<bool, EngineError> {
         let root = resolve_directory(options.root.as_deref())?;
-        let layout = WorkspaceLayout::new(root.join(".zvec-grep"))?;
+        let layout = WorkspaceLayout::new(&root)?;
         if !layout.has_index_data()? && !file_exists(layout.credentials_key_path())? {
             return Ok(false);
         }
@@ -616,7 +616,7 @@ pub(crate) async fn resolve_index_embedding(
     mut options: IndexOptions,
 ) -> Result<crate::api::index::embedding::EmbeddingSelection, EngineError> {
     let root = resolve_directory(options.root.as_deref())?;
-    let layout = WorkspaceLayout::new(root.join(".zvec-grep"))?;
+    let layout = WorkspaceLayout::new(&root)?;
     let manifest = inspect_workspace_manifest(&root, &layout)?;
     let existing = index_workspace_from_manifest(&root, manifest, &options)?;
     options.scan.normalize_ignore_paths(&root)?;
@@ -1344,7 +1344,7 @@ mod tests {
     #[test]
     fn saved_credentials_are_decrypted_only_when_selected_for_execution() {
         let directory = tempdir().expect("workspace");
-        let layout = WorkspaceLayout::new(directory.path().join(".zvec-grep")).expect("layout");
+        let layout = WorkspaceLayout::new(directory.path()).expect("layout");
         std::fs::create_dir(layout.storage_dir()).expect("storage directory");
         let models = ModelRuntimeManager::new();
         let options = IndexOptions {
@@ -1467,7 +1467,7 @@ mod tests {
 
     fn assert_model_cache_persistence(model: &super::ModelRuntimeLease) {
         let directory = tempdir().expect("workspace");
-        let layout = WorkspaceLayout::new(directory.path().join(".zvec-grep")).expect("layout");
+        let layout = WorkspaceLayout::new(directory.path()).expect("layout");
         let reference = model.info().model().reference();
         let cache = directory.path().join("models");
         let replacement = directory.path().join("replacement-models");
@@ -1557,7 +1557,7 @@ mod tests {
     #[test]
     fn http_bearer_key_precedence_and_workspace_persistence_follow_qwen_policy() {
         let directory = tempdir().expect("workspace");
-        let layout = WorkspaceLayout::new(directory.path().join(".zvec-grep")).expect("layout");
+        let layout = WorkspaceLayout::new(directory.path()).expect("layout");
         std::fs::create_dir(layout.storage_dir()).expect("storage directory");
         let http: super::HttpEmbeddingConfig = serde_json::from_value(serde_json::json!({
             "model": "served-model", "dimension": 4, "maxInputTokens": 128,
@@ -1690,7 +1690,7 @@ mod tests {
         let directory = tempdir().expect("workspace");
         let manifest = Workspace::new(
             directory.path(),
-            WorkspaceLayout::new(directory.path().join(".zvec-grep")).expect("layout"),
+            WorkspaceLayout::new(directory.path()).expect("layout"),
             ScanRulesUpdate {
                 globs: Some(vec!["*.rs".into()]),
                 include_hidden: Some(true),
@@ -1760,7 +1760,7 @@ mod tests {
             let mut service = WorkspaceIndexService::new();
             service.fail_index_completion = fail;
             let models = ModelRuntimeManager::new();
-            let layout = WorkspaceLayout::new(directory.path().join(".zvec-grep")).expect("layout");
+            let layout = WorkspaceLayout::new(directory.path()).expect("layout");
             let observed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
             let captured = observed.clone();
             let finalizing = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1864,7 +1864,7 @@ mod tests {
             .expect("empty workspace index");
         let before = super::read_workspace_manifest(
             &original,
-            &WorkspaceLayout::new(original.join(".zvec-grep")).expect("layout"),
+            &WorkspaceLayout::new(&original).expect("layout"),
         )
         .expect("manifest read")
         .expect("manifest");
@@ -1898,12 +1898,10 @@ mod tests {
             )
             .await
             .expect("update moved workspace");
-        let after = super::read_workspace_manifest(
-            &moved,
-            &WorkspaceLayout::new(moved.join(".zvec-grep")).expect("layout"),
-        )
-        .expect("manifest read")
-        .expect("manifest");
+        let after =
+            super::read_workspace_manifest(&moved, &WorkspaceLayout::new(&moved).expect("layout"))
+                .expect("manifest read")
+                .expect("manifest");
         assert_eq!(after.scan(), before.scan());
         assert_eq!(
             after.source_root(),
@@ -1963,7 +1961,7 @@ mod tests {
     #[tokio::test]
     async fn retrying_drop_removes_a_leftover_credentials_key() {
         let root = tempdir().expect("workspace");
-        let layout = WorkspaceLayout::new(root.path().join(".zvec-grep")).expect("layout");
+        let layout = WorkspaceLayout::new(root.path()).expect("layout");
         std::fs::create_dir(layout.storage_dir()).expect("workspace storage");
         std::fs::write(layout.credentials_key_path(), [0; 32]).expect("leftover key");
         std::fs::write(layout.authorization_path(), b"consent").expect("consent record");
@@ -1984,7 +1982,7 @@ mod tests {
     #[tokio::test]
     async fn dropping_orphaned_index_storage_does_not_require_a_manifest() {
         let directory = tempdir().expect("workspace");
-        let layout = WorkspaceLayout::new(directory.path().join(".zvec-grep")).expect("layout");
+        let layout = WorkspaceLayout::new(directory.path()).expect("layout");
         let home = layout.storage_dir().to_path_buf();
         let storage = home.join("index");
         std::fs::create_dir_all(&storage).expect("orphaned index");
@@ -2021,7 +2019,7 @@ mod tests {
             .index(&models, options.clone())
             .await
             .expect("initial index");
-        let layout = WorkspaceLayout::new(directory.path().join(".zvec-grep")).expect("layout");
+        let layout = WorkspaceLayout::new(directory.path()).expect("layout");
         let active = super::read_workspace_manifest(
             layout.storage_dir().parent().expect("source root"),
             &layout,
@@ -2102,7 +2100,7 @@ mod tests {
             .index(&models, options.clone())
             .await
             .expect("model A");
-        let layout = WorkspaceLayout::new(directory.path().join(".zvec-grep")).expect("layout");
+        let layout = WorkspaceLayout::new(directory.path()).expect("layout");
         let active = super::read_workspace_manifest(directory.path(), &layout)
             .expect("read")
             .expect("workspace");
@@ -2155,7 +2153,7 @@ mod tests {
             .index(&models, empty_index_options(directory.path()))
             .await
             .expect("initial index");
-        let layout = WorkspaceLayout::new(directory.path().join(".zvec-grep")).expect("layout");
+        let layout = WorkspaceLayout::new(directory.path()).expect("layout");
         let manifest = super::read_workspace_manifest(directory.path(), &layout)
             .expect("read")
             .expect("manifest");
@@ -2239,7 +2237,7 @@ mod tests {
             .index(&models, options.clone())
             .await
             .expect("initial index");
-        let layout = WorkspaceLayout::new(directory.path().join(".zvec-grep")).expect("layout");
+        let layout = WorkspaceLayout::new(directory.path()).expect("layout");
         let active = super::read_workspace_manifest(
             layout.storage_dir().parent().expect("source root"),
             &layout,
@@ -2330,7 +2328,7 @@ mod tests {
             .index(&models, options.clone())
             .await
             .expect("initial index");
-        let layout = WorkspaceLayout::new(directory.path().join(".zvec-grep")).expect("layout");
+        let layout = WorkspaceLayout::new(directory.path()).expect("layout");
         let active = super::read_workspace_manifest(
             layout.storage_dir().parent().expect("source root"),
             &layout,
@@ -2375,18 +2373,11 @@ mod tests {
             .index(&models, options.clone())
             .await
             .expect("initial index");
-        let layout = WorkspaceLayout::new(
-            super::resolve_directory(Some(directory.path()))
-                .expect("root")
-                .join(".zvec-grep"),
-        )
-        .expect("layout");
-        let active = super::read_workspace_manifest(
-            layout.storage_dir().parent().expect("source root"),
-            &layout,
-        )
-        .expect("manifest")
-        .expect("active");
+        let root = super::resolve_directory(Some(directory.path())).expect("root");
+        let layout = WorkspaceLayout::new(&root).expect("layout");
+        let active = super::read_workspace_manifest(&root, &layout)
+            .expect("manifest")
+            .expect("active");
         service.fail_index_completion = true;
         let error = service
             .index(
@@ -2400,11 +2391,7 @@ mod tests {
             .expect_err("finalization fails");
         assert!(error.message().contains("finalization"));
         assert_eq!(
-            super::read_workspace_manifest(
-                layout.storage_dir().parent().expect("source root"),
-                &layout
-            )
-            .expect("manifest"),
+            super::read_workspace_manifest(&root, &layout).expect("manifest"),
             Some(active.clone())
         );
         assert!(active.layout().index_dir().exists());
@@ -2445,12 +2432,8 @@ mod tests {
             .index(&models, empty_index_options(directory.path()))
             .await
             .expect("initial index");
-        let layout = WorkspaceLayout::new(
-            super::resolve_directory(Some(directory.path()))
-                .expect("root")
-                .join(".zvec-grep"),
-        )
-        .expect("layout");
+        let root = super::resolve_directory(Some(directory.path())).expect("root");
+        let layout = WorkspaceLayout::new(&root).expect("layout");
         let signal = super::CancellationToken::new();
         signal.cancel();
         // Admission stays uncancelled so this exercises the scanner's token.
@@ -2595,7 +2578,7 @@ mod tests {
                 .await
                 .expect("initial index");
             std::fs::write(root.join("added.txt"), "new file").expect("workspace drift");
-            let layout = WorkspaceLayout::new(root.join(".zvec-grep")).expect("layout");
+            let layout = WorkspaceLayout::new(root).expect("layout");
             let storage_lock = File::options()
                 .read(true)
                 .write(true)
@@ -2708,7 +2691,7 @@ mod tests {
                 .expect("empty index");
             std::fs::write(root.join("main.rs"), "fn needle() {}\n").expect("source");
             std::fs::write(&note, "initial\n").expect("note");
-            let layout = WorkspaceLayout::new(root.join(".zvec-grep")).expect("layout");
+            let layout = WorkspaceLayout::new(root).expect("layout");
             let workspace = read_workspace_manifest(root, &layout)
                 .expect("manifest")
                 .expect("workspace");
@@ -2785,7 +2768,7 @@ mod tests {
             updating.scanner = update_scan.clone();
             querying.scanner = status_scan.clone();
 
-            let layout = WorkspaceLayout::new(root.join(".zvec-grep")).expect("layout");
+            let layout = WorkspaceLayout::new(root).expect("layout");
             let mut update_options = empty_index_options(root);
             update_options.scan.include_hidden = Some(true);
             let publish = async {
@@ -2843,7 +2826,7 @@ mod tests {
                 })
                 .await
                 .expect("index empty workspace");
-            let layout = WorkspaceLayout::new(directory.path().join(".zvec-grep")).expect("layout");
+            let layout = WorkspaceLayout::new(directory.path()).expect("layout");
             let workspace = super::read_workspace_manifest(directory.path(), &layout)
                 .expect("manifest")
                 .expect("published index");
@@ -2916,7 +2899,7 @@ mod tests {
             .index(&models, empty_index_options(directory.path()))
             .await
             .expect("initial index");
-        let layout = WorkspaceLayout::new(directory.path().join(".zvec-grep")).expect("layout");
+        let layout = WorkspaceLayout::new(directory.path()).expect("layout");
         let writer = super::LockWait::new(None, None)
             .expect("lock wait")
             .acquire(
@@ -2990,7 +2973,7 @@ mod tests {
             .index(&models, parent_options)
             .await
             .expect("parent index");
-        let parent_layout = WorkspaceLayout::new(root.join(".zvec-grep")).expect("layout");
+        let parent_layout = WorkspaceLayout::new(&root).expect("layout");
         let parent_home = parent_layout.storage_dir().to_path_buf();
         let parent_bytes =
             std::fs::read(parent_home.join("manifest.json")).expect("parent manifest");
@@ -3021,7 +3004,7 @@ mod tests {
             .index(&models, options)
             .await
             .expect("independent child index");
-        let child_layout = WorkspaceLayout::new(child.join(".zvec-grep")).expect("layout");
+        let child_layout = WorkspaceLayout::new(&child).expect("layout");
         let indexed = super::read_workspace_manifest(
             child_layout.storage_dir().parent().expect("source root"),
             &child_layout,
@@ -3175,7 +3158,7 @@ mod tests {
                 .index(&models, options.clone())
                 .await
                 .expect("fixture index");
-            let layout = WorkspaceLayout::new(root.join(".zvec-grep")).expect("layout");
+            let layout = WorkspaceLayout::new(root).expect("layout");
             let active = super::read_workspace_manifest(root, &layout)
                 .expect("read manifest")
                 .expect("active index");
@@ -3215,7 +3198,7 @@ mod tests {
             .index(&models, empty_index_options(&original))
             .await
             .expect("create workspace fixture");
-        let layout = WorkspaceLayout::new(original.join(".zvec-grep")).expect("layout");
+        let layout = WorkspaceLayout::new(&original).expect("layout");
         let home = layout.storage_dir().to_path_buf();
         let manifest = super::read_workspace_manifest(
             layout.storage_dir().parent().expect("source root"),
@@ -3234,12 +3217,10 @@ mod tests {
             .index(&models, empty_index_options(&copy))
             .await
             .expect("a copy is addressed by its own root");
-        let copied = super::read_workspace_manifest(
-            &copy,
-            &WorkspaceLayout::new(copy.join(".zvec-grep")).expect("layout"),
-        )
-        .expect("copied manifest")
-        .expect("published copy");
+        let copied =
+            super::read_workspace_manifest(&copy, &WorkspaceLayout::new(&copy).expect("layout"))
+                .expect("copied manifest")
+                .expect("published copy");
         assert_eq!(
             copied.source_root(),
             copy.canonicalize().expect("copy root")
@@ -3280,7 +3261,7 @@ mod tests {
             )
             .await
             .expect("index with normalized ignore paths");
-        let layout = WorkspaceLayout::new(root.join(".zvec-grep")).expect("layout");
+        let layout = WorkspaceLayout::new(&root).expect("layout");
         let manifest = super::read_workspace_manifest(&root, &layout)
             .expect("read manifest")
             .expect("published workspace");
@@ -3319,7 +3300,7 @@ mod tests {
             .expect("index with zero size limit");
         assert_eq!(result.files_added, 0);
         assert_eq!(result.files_failed, 0);
-        let layout = WorkspaceLayout::new(directory.path().join(".zvec-grep")).expect("layout");
+        let layout = WorkspaceLayout::new(directory.path()).expect("layout");
         let manifest = super::read_workspace_manifest(directory.path(), &layout)
             .expect("read manifest")
             .expect("published workspace");
@@ -3341,7 +3322,7 @@ mod tests {
         let directory = tempdir().expect("workspace");
         let service = WorkspaceIndexService::new();
         let models = ModelRuntimeManager::new();
-        let layout = WorkspaceLayout::new(directory.path().join(".zvec-grep")).expect("layout");
+        let layout = WorkspaceLayout::new(directory.path()).expect("layout");
         let published = |layout: &WorkspaceLayout| {
             super::read_workspace_manifest(
                 layout.storage_dir().parent().expect("source root"),
@@ -3517,7 +3498,7 @@ mod tests {
                 .await
                 .expect_err("invalid scan rules");
             assert_eq!(error.code(), crate::EngineError::INVALID_ARGUMENT);
-            let layout = WorkspaceLayout::new(directory.path().join(".zvec-grep")).expect("layout");
+            let layout = WorkspaceLayout::new(directory.path()).expect("layout");
             let home = layout.storage_dir().to_path_buf();
             assert!(!home.join("manifest.json").exists());
             assert!(!layout.has_build_record().expect("build record"));
@@ -3535,7 +3516,7 @@ mod tests {
             .index(&models, empty_index_options(directory.path()))
             .await
             .expect("initial index");
-        let layout = WorkspaceLayout::new(directory.path().join(".zvec-grep")).expect("layout");
+        let layout = WorkspaceLayout::new(directory.path()).expect("layout");
         let active = super::read_workspace_manifest(
             layout.storage_dir().parent().expect("source root"),
             &layout,
@@ -3586,7 +3567,7 @@ mod tests {
             .expect_err("model acquisition fails");
         assert_eq!(error.code(), crate::EngineError::UNSUPPORTED);
         assert_eq!(models.snapshot().cached_runtimes, 0);
-        let layout = WorkspaceLayout::new(directory.path().join(".zvec-grep")).expect("layout");
+        let layout = WorkspaceLayout::new(directory.path()).expect("layout");
         let home = layout.storage_dir().to_path_buf();
         assert!(!home.join("manifest.json").exists());
         assert!(!layout.has_build_record().expect("build record"));
@@ -3634,7 +3615,7 @@ mod tests {
             )
             .await
             .expect_err("initial build cancelled");
-        let layout = WorkspaceLayout::new(directory.path().join(".zvec-grep")).expect("layout");
+        let layout = WorkspaceLayout::new(directory.path()).expect("layout");
         let home = layout.storage_dir().to_path_buf();
         assert!(!home.join("manifest.json").exists());
         assert!(!layout.has_build_record().expect("build record"));
@@ -3696,7 +3677,7 @@ mod tests {
             .index(&models, options)
             .await
             .expect("empty index with override");
-        let layout = WorkspaceLayout::new(directory.path().join(".zvec-grep")).expect("layout");
+        let layout = WorkspaceLayout::new(directory.path()).expect("layout");
         let manifest = super::read_workspace_manifest(
             layout.storage_dir().parent().expect("source root"),
             &layout,
@@ -3751,7 +3732,7 @@ mod tests {
         service.index(&models, options).await.expect("empty index");
         models.close();
         assert!(!cache.exists(), "empty indexing must not prepare a model");
-        let layout = WorkspaceLayout::new(root.join(".zvec-grep")).expect("layout");
+        let layout = WorkspaceLayout::new(root).expect("layout");
         let original = std::fs::read(layout.manifest_path()).expect("saved manifest");
 
         // A saved limit that differs from the catalog proves that diagnostics
@@ -3872,7 +3853,7 @@ mod tests {
             .info(options.clone())
             .await
             .expect("ordinary status skips failed count");
-        let layout = WorkspaceLayout::new(root.join(".zvec-grep")).expect("layout");
+        let layout = WorkspaceLayout::new(root).expect("layout");
         let wait = super::LockWait::new(None, None).expect("lock wait");
         assert!(
             !service
@@ -3930,7 +3911,7 @@ mod tests {
         assert!(info.indexed);
         assert_eq!(info.status.expect("index status").files_stored, 0);
         assert!(info.workspace_index.is_some());
-        let layout = WorkspaceLayout::new(info.root.join(".zvec-grep")).expect("layout");
+        let layout = WorkspaceLayout::new(&info.root).expect("layout");
         let manifest = super::read_workspace_manifest(
             layout.storage_dir().parent().expect("source root"),
             &layout,

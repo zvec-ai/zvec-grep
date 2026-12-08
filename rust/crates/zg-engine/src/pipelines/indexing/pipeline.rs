@@ -4005,7 +4005,7 @@ mod tests {
     fn workspace(root: &Path) -> Workspace {
         Workspace::new(
             root,
-            crate::domain::WorkspaceLayout::new(root.join(".zvec-grep")).expect("layout"),
+            crate::domain::WorkspaceLayout::new(root).expect("layout"),
             crate::domain::ScanRules::default(),
             crate::workspace::CURRENT_INDEX_VERSION,
             Some(uuid::Uuid::new_v4().to_string()),

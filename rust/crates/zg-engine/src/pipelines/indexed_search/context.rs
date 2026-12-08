@@ -1048,7 +1048,7 @@ mod tests {
             }
             let workspace = Workspace::new(
                 root,
-                WorkspaceLayout::new(root.join(".zvec-grep")).expect("layout"),
+                WorkspaceLayout::new(root).expect("layout"),
                 crate::domain::ScanRules::default(),
                 crate::workspace::CURRENT_INDEX_VERSION,
                 Some(generation.clone()),

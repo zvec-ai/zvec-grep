@@ -390,7 +390,7 @@ mod tests {
     #[test]
     fn saved_model_configs_belong_to_the_index_without_changing_compatibility() {
         let directory = tempdir().expect("workspace");
-        let layout = WorkspaceLayout::new(directory.path().join(".zvec-grep")).expect("layout");
+        let layout = WorkspaceLayout::new(directory.path()).expect("layout");
         let workspace = fixture_manifest(&layout);
         fs::create_dir(layout.storage_dir()).expect("storage directory");
         let mut value = serde_json::to_value(&workspace).expect("manifest");
@@ -419,7 +419,7 @@ mod tests {
         let directory = tempfile::tempdir().expect("directory");
         let original = directory.path().join("original");
         fs::create_dir(&original).expect("source root");
-        let original_layout = WorkspaceLayout::new(original.join(".zvec-grep")).expect("layout");
+        let original_layout = WorkspaceLayout::new(&original).expect("layout");
         fs::create_dir(original_layout.storage_dir()).expect("storage directory");
         let stored = crate::domain::model::ModelConfig {
             api_key: Some(
@@ -439,7 +439,7 @@ mod tests {
         assert!(!json.contains("cacheDir"));
         let moved = directory.path().join("moved");
         fs::rename(&original, &moved).expect("move");
-        let moved_layout = WorkspaceLayout::new(moved.join(".zvec-grep")).expect("layout");
+        let moved_layout = WorkspaceLayout::new(&moved).expect("layout");
         assert_eq!(
             stored
                 .api_key
@@ -470,7 +470,7 @@ mod tests {
     #[test]
     fn preparing_a_replacement_does_not_rotate_the_existing_key() {
         let directory = tempfile::tempdir().expect("directory");
-        let layout = WorkspaceLayout::new(directory.path().join(".zvec-grep")).expect("layout");
+        let layout = WorkspaceLayout::new(directory.path()).expect("layout");
         fs::create_dir(layout.storage_dir()).expect("storage directory");
         let original = crate::domain::model::ModelConfig {
             api_key: Some(
@@ -532,7 +532,7 @@ mod tests {
     #[test]
     fn enabled_workspaces_require_a_valid_generation() {
         let directory = tempdir().expect("workspace");
-        let layout = WorkspaceLayout::new(directory.path().join(".zvec-grep")).expect("layout");
+        let layout = WorkspaceLayout::new(directory.path()).expect("layout");
         let manifest = fixture_manifest(&layout);
         for generation in [None, Some("invalid".to_owned())] {
             let error = Workspace::new(
@@ -591,7 +591,7 @@ mod tests {
     #[test]
     fn graph_persists_on_the_index_descriptor() {
         let directory = tempdir().expect("workspace");
-        let layout = WorkspaceLayout::new(directory.path().join(".zvec-grep")).expect("layout");
+        let layout = WorkspaceLayout::new(directory.path()).expect("layout");
         fs::create_dir(layout.storage_dir()).expect("storage directory");
         let manifest = fixture_manifest(&layout);
         assert!(
@@ -636,9 +636,7 @@ mod tests {
     #[test]
     fn manifest_requires_current_fields_without_migration_aliases() {
         let directory = tempdir().expect("workspace");
-        let manifest = fixture_manifest(
-            &WorkspaceLayout::new(directory.path().join(".zvec-grep")).expect("layout"),
-        );
+        let manifest = fixture_manifest(&WorkspaceLayout::new(directory.path()).expect("layout"));
         let value = serde_json::to_value(&manifest).expect("manifest");
         for (field, extra) in [
             ("id", serde_json::json!(uuid::Uuid::new_v4())),
@@ -684,9 +682,7 @@ mod tests {
     #[test]
     fn manifest_validates_content_routes_and_shared_model_definitions() {
         let directory = tempdir().expect("workspace");
-        let manifest = fixture_manifest(
-            &WorkspaceLayout::new(directory.path().join(".zvec-grep")).expect("layout"),
-        );
+        let manifest = fixture_manifest(&WorkspaceLayout::new(directory.path()).expect("layout"));
         fs::create_dir(manifest.layout().storage_dir()).expect("storage directory");
         let value = serde_json::to_value(&manifest).expect("manifest");
         let mut routed = value.clone();
@@ -732,9 +728,7 @@ mod tests {
     #[test]
     fn enabled_manifest_requires_a_descriptor_and_does_not_persist_runtime_status() {
         let directory = tempdir().expect("workspace");
-        let manifest = fixture_manifest(
-            &WorkspaceLayout::new(directory.path().join(".zvec-grep")).expect("layout"),
-        );
+        let manifest = fixture_manifest(&WorkspaceLayout::new(directory.path()).expect("layout"));
         fs::create_dir(manifest.layout().storage_dir()).expect("storage directory");
         let mut json = serde_json::to_value(&manifest).expect("serialize");
         json["index"]["descriptor"]["defaultEmbeddingModel"] = serde_json::Value::Null;
@@ -796,7 +790,7 @@ mod tests {
     #[test]
     fn unsupported_versions_are_never_written_for_any_state() {
         let directory = tempdir().expect("workspace");
-        let layout = WorkspaceLayout::new(directory.path().join(".zvec-grep")).expect("layout");
+        let layout = WorkspaceLayout::new(directory.path()).expect("layout");
         let current = fixture_manifest(&layout);
         write_workspace_manifest(layout.manifest_path(), &current).expect("current manifest");
         let original = fs::read(layout.manifest_path()).expect("original bytes");
@@ -841,7 +835,7 @@ mod tests {
     #[test]
     fn writes_and_reads_a_single_workspace_root() {
         let directory = tempdir().expect("temporary directory");
-        let layout = WorkspaceLayout::new(directory.path().join(".zvec-grep")).expect("layout");
+        let layout = WorkspaceLayout::new(directory.path()).expect("layout");
         let manifest = fixture_manifest(&layout);
 
         write_workspace_manifest(layout.manifest_path(), &manifest).expect("write manifest");
@@ -904,9 +898,7 @@ mod tests {
     #[test]
     fn removed_selection_fields_are_rejected_instead_of_widening_scan_scope() {
         let directory = tempdir().expect("workspace");
-        let manifest = fixture_manifest(
-            &WorkspaceLayout::new(directory.path().join(".zvec-grep")).expect("layout"),
-        );
+        let manifest = fixture_manifest(&WorkspaceLayout::new(directory.path()).expect("layout"));
         let value = serde_json::to_value(&manifest).expect("manifest JSON");
         let mut split_filter = value.clone();
         split_filter["filter"] = serde_json::json!({"globs": ["*.rs"]});
@@ -922,17 +914,14 @@ mod tests {
         let original = directory.path().join("original");
         let moved = directory.path().join("moved");
         fs::create_dir(&original).expect("original workspace");
-        let manifest =
-            fixture_manifest(&WorkspaceLayout::new(original.join(".zvec-grep")).expect("layout"));
+        let manifest = fixture_manifest(&WorkspaceLayout::new(&original).expect("layout"));
         write_workspace_manifest(manifest.layout().manifest_path(), &manifest).expect("manifest");
         let saved = fs::read(manifest.layout().manifest_path()).expect("saved bytes");
         fs::rename(&original, &moved).expect("move workspace");
-        let relocated = read_workspace_manifest(
-            &moved,
-            &WorkspaceLayout::new(moved.join(".zvec-grep")).expect("layout"),
-        )
-        .expect("read moved workspace")
-        .expect("manifest");
+        let relocated =
+            read_workspace_manifest(&moved, &WorkspaceLayout::new(&moved).expect("layout"))
+                .expect("read moved workspace")
+                .expect("manifest");
         assert_eq!(
             relocated.source_root(),
             moved.canonicalize().expect("moved root")
@@ -953,7 +942,7 @@ mod tests {
     #[test]
     fn missing_current_source_directory_returns_not_found() {
         let directory = tempdir().expect("workspace");
-        let layout = WorkspaceLayout::new(directory.path().join(".zvec-grep")).expect("layout");
+        let layout = WorkspaceLayout::new(directory.path()).expect("layout");
         let manifest = fixture_manifest(&layout);
         write_workspace_manifest(layout.manifest_path(), &manifest).expect("manifest");
 
@@ -967,7 +956,7 @@ mod tests {
         let directory = tempdir().expect("workspace");
         let other = directory.path().join("another-project");
         fs::create_dir(&other).expect("other source root");
-        let layout = WorkspaceLayout::new(directory.path().join(".zvec-grep")).expect("layout");
+        let layout = WorkspaceLayout::new(directory.path()).expect("layout");
         let manifest = fixture_manifest(&layout);
         write_workspace_manifest(layout.manifest_path(), &manifest).expect("manifest");
         for source in [
@@ -996,7 +985,7 @@ mod tests {
     #[test]
     fn obsolete_relative_source_locations_require_rebuild() {
         let directory = tempdir().expect("workspace");
-        let layout = WorkspaceLayout::new(directory.path().join(".zvec-grep")).expect("layout");
+        let layout = WorkspaceLayout::new(directory.path()).expect("layout");
         let manifest = fixture_manifest(&layout);
         write_workspace_manifest(layout.manifest_path(), &manifest).expect("manifest");
         let mut json = serde_json::to_value(&manifest).expect("JSON");
@@ -1020,7 +1009,7 @@ mod tests {
     #[test]
     fn duplicate_manifest_and_scan_fields_are_rejected() {
         let directory = tempdir().expect("workspace");
-        let layout = WorkspaceLayout::new(directory.path().join(".zvec-grep")).expect("layout");
+        let layout = WorkspaceLayout::new(directory.path()).expect("layout");
         let manifest = fixture_manifest(&layout);
         let json = serde_json::to_string(&manifest).expect("JSON");
         let source = serde_json::to_value(&manifest).expect("JSON")["sourceRoot"].to_string();
@@ -1069,8 +1058,7 @@ mod tests {
         let original = directory.path().join("original");
         fs::create_dir_all(original.join("config")).expect("source");
         fs::write(original.join("config/ignore"), "*.log\n").expect("ignore");
-        let mut manifest =
-            fixture_manifest(&WorkspaceLayout::new(original.join(".zvec-grep")).expect("layout"));
+        let mut manifest = fixture_manifest(&WorkspaceLayout::new(&original).expect("layout"));
         let mut update = crate::api::index::options::ScanRulesUpdate {
             ignore_files: Some(vec![original.join("config/ignore")]),
             ..Default::default()
@@ -1103,12 +1091,10 @@ mod tests {
         );
         let moved = directory.path().join("moved");
         fs::rename(&original, &moved).expect("move");
-        let loaded = read_workspace_manifest(
-            &moved,
-            &WorkspaceLayout::new(moved.join(".zvec-grep")).expect("layout"),
-        )
-        .expect("read")
-        .expect("manifest");
+        let loaded =
+            read_workspace_manifest(&moved, &WorkspaceLayout::new(&moved).expect("layout"))
+                .expect("read")
+                .expect("manifest");
         let ignore_files = loaded.scan().ignore_files().collect::<Vec<_>>();
         assert_eq!(ignore_files, vec![Path::new("config/ignore")]);
         assert!(loaded.source_root().join(ignore_files[0]).is_file());
@@ -1129,8 +1115,7 @@ mod tests {
         fs::create_dir(&root).expect("source");
         let external = directory.path().join("external.ignore");
         fs::write(&external, "blocked.rs\n").expect("external ignore");
-        let manifest =
-            fixture_manifest(&WorkspaceLayout::new(root.join(".zvec-grep")).expect("layout"));
+        let manifest = fixture_manifest(&WorkspaceLayout::new(&root).expect("layout"));
         let scan = crate::api::index::options::ScanRulesUpdate {
             globs: Some(Vec::new()),
             ignore_files: Some(vec![external.clone()]),
@@ -1179,7 +1164,7 @@ mod tests {
     #[test]
     fn relocation_invalidates_environment_settings_without_changing_the_index() {
         let directory = tempdir().expect("directory");
-        let layout = WorkspaceLayout::new(directory.path().join(".zvec-grep")).expect("layout");
+        let layout = WorkspaceLayout::new(directory.path()).expect("layout");
         let external = tempfile::NamedTempFile::new().expect("external ignore");
         fs::write(external.path(), "external.rs\n").expect("external rules");
         fs::write(directory.path().join("local.ignore"), "*.log\n").expect("local ignore");
@@ -1274,9 +1259,7 @@ mod tests {
     #[test]
     fn model_preferences_round_trip_without_changing_index_compatibility() {
         let directory = tempdir().expect("directory");
-        let manifest = fixture_manifest(
-            &WorkspaceLayout::new(directory.path().join(".zvec-grep")).expect("layout"),
-        );
+        let manifest = fixture_manifest(&WorkspaceLayout::new(directory.path()).expect("layout"));
         fs::create_dir(manifest.layout().storage_dir()).expect("storage directory");
         let mut json = serde_json::to_value(&manifest).expect("JSON");
         json["index"]["descriptor"]["embeddingConfigs"]["local/minilm"]["device"] =
@@ -1315,7 +1298,7 @@ mod tests {
     #[test]
     fn scan_settings_are_independent_of_index_version_and_schema() {
         let directory = tempdir().expect("workspace");
-        let layout = WorkspaceLayout::new(directory.path().join(".zvec-grep")).expect("layout");
+        let layout = WorkspaceLayout::new(directory.path()).expect("layout");
         assert_eq!(read_workspace_scan(&layout).expect("no manifest"), None);
         let manifest = fixture_manifest(&layout);
         write_workspace_manifest(layout.manifest_path(), &manifest).expect("manifest");
@@ -1348,7 +1331,7 @@ mod tests {
     #[test]
     fn scan_settings_reject_missing_malformed_and_duplicate_fields() {
         let directory = tempdir().expect("workspace");
-        let layout = WorkspaceLayout::new(directory.path().join(".zvec-grep")).expect("layout");
+        let layout = WorkspaceLayout::new(directory.path()).expect("layout");
         fs::create_dir(layout.storage_dir()).expect("storage");
         for invalid in [
             "{broken",
@@ -1368,7 +1351,7 @@ mod tests {
     #[test]
     fn rejects_other_index_versions_before_decoding_the_manifest_schema() {
         let directory = tempdir().expect("temporary directory");
-        let layout = WorkspaceLayout::new(directory.path().join(".zvec-grep")).expect("layout");
+        let layout = WorkspaceLayout::new(directory.path()).expect("layout");
         let storage_dir = layout.storage_dir().to_path_buf();
         fs::create_dir_all(&storage_dir).expect("workspace home");
         fs::write(layout.manifest_path(), r#"{"indexVersion":2}"#).expect("invalid manifest");
@@ -1430,7 +1413,7 @@ mod tests {
     #[test]
     fn explicit_rebuild_discards_settings_from_other_index_versions() {
         let directory = tempdir().expect("workspace");
-        let layout = WorkspaceLayout::new(directory.path().join(".zvec-grep")).expect("layout");
+        let layout = WorkspaceLayout::new(directory.path()).expect("layout");
         let manifest = fixture_manifest(&layout);
         write_workspace_manifest(layout.manifest_path(), &manifest).expect("manifest");
         let mut value = serde_json::to_value(&manifest).expect("JSON");
@@ -1451,7 +1434,7 @@ mod tests {
     #[test]
     fn enabled_indexes_cannot_omit_the_version_and_rebuild_can_replace_invalid_metadata() {
         let directory = tempdir().expect("workspace");
-        let layout = WorkspaceLayout::new(directory.path().join(".zvec-grep")).expect("layout");
+        let layout = WorkspaceLayout::new(directory.path()).expect("layout");
         let manifest = fixture_manifest(&layout);
         write_workspace_manifest(layout.manifest_path(), &manifest).expect("current manifest");
         let mut value = serde_json::to_value(&manifest).expect("manifest JSON");
@@ -1494,9 +1477,7 @@ mod tests {
     #[test]
     fn rejects_invalid_embedding_limits_read_from_manifest() {
         let directory = tempdir().expect("workspace");
-        let manifest = fixture_manifest(
-            &WorkspaceLayout::new(directory.path().join(".zvec-grep")).expect("layout"),
-        );
+        let manifest = fixture_manifest(&WorkspaceLayout::new(directory.path()).expect("layout"));
         for field in ["maxBatchSize", "maxInputTokens", "maxImageBytes"] {
             let mut json = serde_json::to_value(&manifest).expect("manifest JSON");
             if field == "maxBatchSize" {
@@ -1515,18 +1496,17 @@ mod tests {
     #[test]
     fn deleting_a_missing_manifest_is_idempotent() {
         let directory = tempdir().expect("temporary directory");
-        let layout = WorkspaceLayout::new(directory.path().join(".zvec-grep")).expect("layout");
+        let layout = WorkspaceLayout::new(directory.path()).expect("layout");
         fs::create_dir(layout.storage_dir()).expect("workspace directory");
         assert!(delete_workspace_manifest(&layout).is_ok());
-        let missing = WorkspaceLayout::new(directory.path().join("missing").join(".zvec-grep"))
-            .expect("layout");
+        let missing = WorkspaceLayout::new(&directory.path().join("missing")).expect("layout");
         assert!(delete_workspace_manifest(&missing).is_ok());
     }
 
     #[test]
     fn reads_require_a_regular_manifest_file() {
         let directory = tempdir().expect("workspace");
-        let layout = WorkspaceLayout::new(directory.path().join(".zvec-grep")).expect("layout");
+        let layout = WorkspaceLayout::new(directory.path()).expect("layout");
         fs::create_dir_all(layout.manifest_path()).expect("directory at manifest path");
 
         let error =
@@ -1540,7 +1520,7 @@ mod tests {
     fn manifest_operations_ignore_unrelated_storage_paths() {
         let directory = tempdir().expect("workspace");
         let external = tempdir().expect("external data");
-        let layout = WorkspaceLayout::new(directory.path().join(".zvec-grep")).expect("layout");
+        let layout = WorkspaceLayout::new(directory.path()).expect("layout");
         let storage_dir = layout.storage_dir().to_path_buf();
         fs::create_dir(&storage_dir).expect("workspace home");
         for name in ["index", "temp"] {
@@ -1567,7 +1547,7 @@ mod tests {
     #[test]
     fn manifest_operations_reject_a_symlinked_manifest() {
         let directory = tempdir().expect("workspace");
-        let layout = WorkspaceLayout::new(directory.path().join(".zvec-grep")).expect("layout");
+        let layout = WorkspaceLayout::new(directory.path()).expect("layout");
         let manifest = fixture_manifest(&layout);
         write_workspace_manifest(layout.manifest_path(), &manifest).expect("initial manifest");
         let target = directory.path().join("saved-manifest.json");
@@ -1588,7 +1568,7 @@ mod tests {
     fn staged_manifest_writes_reject_a_symlinked_temporary_directory() {
         let directory = tempdir().expect("workspace");
         let external = tempdir().expect("external data");
-        let layout = WorkspaceLayout::new(directory.path().join(".zvec-grep")).expect("layout");
+        let layout = WorkspaceLayout::new(directory.path()).expect("layout");
         fs::create_dir(layout.storage_dir()).expect("workspace storage directory");
         std::os::unix::fs::symlink(external.path(), layout.temp_dir()).expect("temporary alias");
         let external_manifest = external.path().join("manifest.json");
@@ -1608,7 +1588,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let directory = tempdir().expect("temporary directory");
-        let layout = WorkspaceLayout::new(directory.path().join(".zvec-grep")).expect("layout");
+        let layout = WorkspaceLayout::new(directory.path()).expect("layout");
         let storage_dir = layout.storage_dir().to_path_buf();
         let reference_dir = directory.path().join("reference");
         fs::create_dir(&reference_dir).expect("directory with default permissions");
@@ -1640,7 +1620,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let directory = tempdir().expect("temporary directory");
-        let layout = WorkspaceLayout::new(directory.path().join(".zvec-grep")).expect("layout");
+        let layout = WorkspaceLayout::new(directory.path()).expect("layout");
         let storage_dir = layout.storage_dir().to_path_buf();
         let mut manifest = fixture_manifest(&layout);
         write_workspace_manifest(layout.manifest_path(), &manifest).expect("initial manifest");

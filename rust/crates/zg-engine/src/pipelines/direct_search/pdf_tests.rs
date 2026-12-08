@@ -38,7 +38,7 @@ fn fixture_with_offsets(
     reason = "Persisted fixture covers source mappings and FTS projections"
 )]
 fn write_fixture(root: &Path, texts: &[&[(u32, &str)]], names: &[&str], offsets: &[usize]) {
-    let layout = WorkspaceLayout::new(root.join(".zvec-grep")).expect("layout");
+    let layout = WorkspaceLayout::new(root).expect("layout");
     let schema = EmbeddingModelInfo::new(
         ModelInfo::new("fixture", "pdf-rg", [ContentKind::Text], 32).expect("model"),
         3,
@@ -647,7 +647,7 @@ async fn pdf_rg_borrows_published_writer_and_excludes_failed_files() {
         },
     };
     let dir = fixture();
-    let layout = WorkspaceLayout::new(dir.path().join(".zvec-grep")).expect("layout");
+    let layout = WorkspaceLayout::new(dir.path()).expect("layout");
     let workspace = read_workspace_manifest(dir.path(), &layout)
         .expect("manifest")
         .expect("workspace");
@@ -962,7 +962,7 @@ async fn pdf_raw_fallback_preserves_binary_policy_filters_and_limits() {
 async fn unreadable_pdf_index_warns_and_preserves_raw_and_ordinary_matches() {
     for corrupt_manifest in [true, false] {
         let dir = fixture();
-        let layout = WorkspaceLayout::new(dir.path().join(".zvec-grep")).expect("layout");
+        let layout = WorkspaceLayout::new(dir.path()).expect("layout");
         fs::write(dir.path().join("manual.pdf"), "%PDF-1.7\nRecovery raw").expect("raw PDF");
         if corrupt_manifest {
             fs::write(layout.manifest_path(), "not json").expect("corrupt manifest");

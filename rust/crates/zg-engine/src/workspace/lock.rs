@@ -369,7 +369,7 @@ mod tests {
     async fn workspace_lock_lifecycle() {
         let directory = tempdir().expect("workspace");
         let source_root = directory.path();
-        let layout = WorkspaceLayout::new(source_root.join(".zvec-grep")).expect("layout");
+        let layout = WorkspaceLayout::new(source_root).expect("layout");
         let path = layout.workspace_lock_path();
         let first = try_acquire_workspace_read(source_root, &layout, "first query")
             .expect("probe")
@@ -492,7 +492,7 @@ mod tests {
         let file = directory.path().join("file");
         for root in [&missing, &file] {
             fs::create_dir(root).expect("initial source directory");
-            let layout = WorkspaceLayout::new(root.join(".zvec-grep")).expect("layout");
+            let layout = WorkspaceLayout::new(root).expect("layout");
             fs::remove_dir(root).expect("remove source directory after constructing layout");
             if root == &file {
                 fs::write(root, b"not a directory").expect("replace source directory with a file");
@@ -510,7 +510,7 @@ mod tests {
         #[cfg(unix)]
         {
             let external = tempdir().expect("external locks");
-            let layout = WorkspaceLayout::new(directory.path().join(".zvec-grep")).expect("layout");
+            let layout = WorkspaceLayout::new(directory.path()).expect("layout");
             fs::create_dir(layout.storage_dir()).expect("workspace storage directory");
             fs::write(external.path().join("home"), b"lock").expect("external lock");
             std::os::unix::fs::symlink(external.path(), layout.locks_dir())
@@ -537,7 +537,7 @@ mod tests {
     async fn interrupted_writer_releases_locks() {
         let directory = tempdir().expect("workspace");
         let source_root = directory.path();
-        let layout = WorkspaceLayout::new(source_root.join(".zvec-grep")).expect("layout");
+        let layout = WorkspaceLayout::new(source_root).expect("layout");
         let _reader = try_acquire_workspace_read(source_root, &layout, "query")
             .expect("probe")
             .expect("reader");
@@ -604,7 +604,7 @@ mod tests {
     async fn blocked_reads_and_cache_drain() {
         let directory = tempdir().expect("workspace");
         let source_root = directory.path();
-        let layout = WorkspaceLayout::new(source_root.join(".zvec-grep")).expect("layout");
+        let layout = WorkspaceLayout::new(source_root).expect("layout");
         let writer = LockWait::new(None, None)
             .expect("budget")
             .acquire(source_root, &layout, LockMode::Exclusive, "index")
