@@ -7,6 +7,7 @@ struct Fixture {
     flush: mpsc::Sender<FlushRequest>,
     batches: mpsc::Receiver<WorkspaceChangeBatch>,
     overflowed: Arc<AtomicBool>,
+    registration_intact: Arc<AtomicBool>,
     close: CancellationToken,
     task: JoinHandle<()>,
 }
@@ -38,6 +39,8 @@ impl Fixture {
             watcher
         });
         let close = CancellationToken::new();
+        let registration = Registration::new((!healthy).then(|| "watcher unavailable".to_owned()));
+        let registration_intact = Arc::clone(&registration.intact);
         let task = tokio::spawn(watch_loop(WatchLoop {
             flush_receiver,
             root: spec,
@@ -50,7 +53,7 @@ impl Fixture {
                 ..NativeWatcherConfig::default()
             },
             watcher,
-            registration_error: (!healthy).then(|| "watcher unavailable".to_owned()),
+            registration,
             raw_sender: raw.clone(),
             raw_receiver,
             overflowed: overflowed.clone(),
@@ -65,6 +68,7 @@ impl Fixture {
             flush,
             batches,
             overflowed,
+            registration_intact,
             close,
             task,
         }
@@ -136,6 +140,7 @@ async fn pending_flush_drains_delivered_events_without_promoting_them_to_rescan(
 #[tokio::test(start_paused = true)]
 async fn failed_initial_registration_recovers_in_the_background() {
     let mut fixture = Fixture::new(false);
+    assert!(!fixture.registration_intact.load(Ordering::Acquire));
 
     tokio::task::yield_now().await;
     tokio::time::advance(Duration::from_millis(100)).await;
@@ -153,6 +158,21 @@ async fn failed_initial_registration_recovers_in_the_background() {
     );
     fixture.flush(false).await;
     assert!(fixture.batches.try_recv().is_err());
+    assert!(!fixture.registration_intact.load(Ordering::Acquire));
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn backend_error_invalidates_coverage_before_the_next_index_check() {
+    let fixture = Fixture::new(true);
+    assert!(fixture.registration_intact.load(Ordering::Acquire));
+    fixture
+        .raw
+        .send(Err(notify::Error::generic("registration lost")))
+        .await
+        .expect("inject backend failure");
+    let _ = fixture.request_flush(false).await;
+    assert!(!fixture.registration_intact.load(Ordering::Acquire));
     fixture.close().await;
 }
 

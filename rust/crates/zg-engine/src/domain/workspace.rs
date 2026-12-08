@@ -1,4 +1,7 @@
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use serde::{Deserialize, Serialize};
 
@@ -15,7 +18,7 @@ pub(crate) struct Workspace {
     source_root: SourceRoot,
     #[serde(skip)]
     layout: WorkspaceLayout,
-    scan: ScanRules,
+    scan: Arc<ScanRules>,
     /// Shared artifact cache preference, independent of embedding selection.
     #[serde(skip_serializing_if = "Option::is_none")]
     model_cache_dir: Option<PathBuf>,
@@ -46,7 +49,7 @@ impl Workspace {
         let workspace = Self {
             source_root,
             layout,
-            scan,
+            scan: Arc::new(scan),
             model_cache_dir: None,
             index_version,
             storage_generation,
@@ -74,7 +77,7 @@ impl Workspace {
         let mut workspace = Self {
             source_root,
             layout,
-            scan,
+            scan: Arc::new(scan),
             model_cache_dir,
             index_version,
             storage_generation,
@@ -129,6 +132,10 @@ impl Workspace {
 
     pub(crate) fn scan(&self) -> &ScanRules {
         &self.scan
+    }
+
+    pub(crate) fn shared_scan(&self) -> Arc<ScanRules> {
+        Arc::clone(&self.scan)
     }
 
     pub(crate) fn model_cache_dir(&self) -> Option<&Path> {

@@ -18,7 +18,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::warn;
 use zg_daemon_protocol::DaemonContextReply;
 use zg_engine::{
-    EngineError, ErrorSite, ZvecGrep,
+    EngineError, ErrorSite, WorkspaceWatch, ZvecGrep,
     api::{
         context::{ContextOptions, ContextResult, options::RefreshPolicy},
         index::{
@@ -30,8 +30,7 @@ use zg_engine::{
     },
 };
 use zg_host_native::{
-    AllowAllPaths, HostError, HostErrorSite, RootSpec, TaskControl, WatchRequest, WorkspaceChange,
-    WorkspaceWatchSessionPort, WorkspaceWatcherFactoryPort,
+    HostError, HostErrorSite, TaskControl, WorkspaceChange, WorkspaceWatchSessionPort,
 };
 
 use crate::job_scheduler::{
@@ -56,7 +55,7 @@ pub(crate) struct WorkspaceRuntimeManager {
 struct RuntimeManagerInner {
     executor: Arc<dyn IndexExecutor>,
     scheduler: IndexJobScheduler,
-    watcher_factory: Arc<dyn WorkspaceWatcherFactoryPort>,
+    watcher_factory: Arc<dyn RuntimeWatcherFactory>,
     runtimes: Mutex<HashMap<PathBuf, Arc<WorkspaceRuntime>>>,
     shutdown: CancellationToken,
     closed: AtomicBool,
@@ -243,19 +242,26 @@ impl IndexExecutor for ZvecGrepIndexExecutor {
     }
 }
 
-struct EngineWatcherFactory {
-    engine: Arc<ZvecGrep>,
+#[async_trait::async_trait]
+pub(crate) trait RuntimeWatcherFactory: Send + Sync {
+    async fn watch_root(
+        &self,
+        root: &Path,
+        control: &TaskControl,
+    ) -> Result<WorkspaceWatch, HostError>;
 }
 
+struct EngineWatcherFactory(Arc<ZvecGrep>);
+
 #[async_trait::async_trait]
-impl WorkspaceWatcherFactoryPort for EngineWatcherFactory {
-    async fn watch(
+impl RuntimeWatcherFactory for EngineWatcherFactory {
+    async fn watch_root(
         &self,
-        request: &WatchRequest,
+        root: &Path,
         control: &TaskControl,
-    ) -> Result<Arc<dyn WorkspaceWatchSessionPort>, HostError> {
-        self.engine
-            .watch_workspace(&request.root.path, control)
+    ) -> Result<WorkspaceWatch, HostError> {
+        self.0
+            .watch_workspace_with_rules(root, control)
             .await
             .map_err(|error| HostError::storage_failure("engine-file-selection", error.to_string()))
     }
@@ -275,7 +281,7 @@ impl WorkspaceRuntimeManager {
             Arc::new(ZvecGrepIndexExecutor {
                 engine: Arc::clone(&engine),
             }),
-            Arc::new(EngineWatcherFactory { engine }),
+            Arc::new(EngineWatcherFactory(engine)),
             SchedulerConfig::default(),
             idle_ttl,
         )
@@ -284,7 +290,7 @@ impl WorkspaceRuntimeManager {
     #[cfg(test)]
     pub(crate) fn new(
         executor: Arc<dyn IndexExecutor>,
-        watcher_factory: Arc<dyn WorkspaceWatcherFactoryPort>,
+        watcher_factory: Arc<dyn RuntimeWatcherFactory>,
         scheduler_config: SchedulerConfig,
     ) -> Self {
         Self::new_with_idle_ttl(
@@ -297,7 +303,7 @@ impl WorkspaceRuntimeManager {
 
     pub(crate) fn new_with_idle_ttl(
         executor: Arc<dyn IndexExecutor>,
-        watcher_factory: Arc<dyn WorkspaceWatcherFactoryPort>,
+        watcher_factory: Arc<dyn RuntimeWatcherFactory>,
         scheduler_config: SchedulerConfig,
         idle_ttl: Option<std::time::Duration>,
     ) -> Self {
@@ -800,7 +806,7 @@ impl WorkspaceRuntimeManager {
                 }
             });
             let result_activity = self.existing_activity(Some(&reply.root))?;
-            let after = SearchFreshness::capture(result_activity.as_ref());
+            let after = SearchFreshness::after_read(result_activity.as_ref(), &reply);
             return Ok(self.finalize_search_reply(reply, before, after));
         }
         let requested_root = canonical_root(request.root.as_deref())
@@ -845,7 +851,7 @@ impl WorkspaceRuntimeManager {
         // still in flight belong to a later refresh, not a second disk scan.
         let before = SearchFreshness::capture(refresh_activity.as_ref());
         let mut reply = engine.context_after_refresh(request).await?;
-        let after = SearchFreshness::capture(refresh_activity.as_ref());
+        let after = SearchFreshness::after_read(refresh_activity.as_ref(), &reply);
         reply.background_refresh = Some("idle".to_owned());
         Ok(self.finalize_search_reply(reply, before, after))
     }
@@ -952,18 +958,17 @@ impl WorkspaceRuntimeManager {
         }
         runtime.require_reconciliation();
         let cancellation = self.inner.shutdown.child_token();
-        let session = self
+        let watch = self
             .inner
             .watcher_factory
-            .watch(
-                &WatchRequest {
-                    // The native factory resolves saved engine policy; test factories
-                    // can still use this request solely as a root identifier.
-                    root: RootSpec::new(runtime.canonical_root.clone(), Arc::new(AllowAllPaths)),
-                },
+            .watch_root(
+                // The native factory resolves saved engine policy; test factories
+                // can still use this request solely as a root identifier.
+                &runtime.canonical_root,
                 &TaskControl::new(cancellation.clone()),
             )
             .await?;
+        let session = Arc::clone(&watch.session);
         if runtime.is_retired() || self.inner.closed.load(Ordering::Acquire) {
             cancellation.cancel();
             session.close().await?;
@@ -984,6 +989,7 @@ impl WorkspaceRuntimeManager {
             *lock(&runtime.index_template) = template;
             lock(&runtime.pending_watcher_configuration).take();
         }
+        lock(&runtime.freshness).watch = Some(watch);
         runtime.watcher_active.store(true, Ordering::Release);
         let weak_inner = Arc::downgrade(&self.inner);
         let weak_runtime = Arc::downgrade(&runtime);
@@ -1333,6 +1339,7 @@ async fn watch_loop(
     if let Some(runtime) = weak_runtime.upgrade() {
         runtime.require_reconciliation();
         runtime.watcher_active.store(false, Ordering::Release);
+        lock(&runtime.freshness).watch = None;
     }
 }
 
@@ -1451,7 +1458,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 mod tests {
     use std::time::Duration;
     use std::{
-        path::PathBuf,
+        path::{Path, PathBuf},
         sync::{
             Arc, Mutex,
             atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -1463,12 +1470,15 @@ mod tests {
     use tokio::sync::mpsc;
     use zg_engine::{
         EngineError,
-        api::index::{IndexOptions, IndexResult, options::WorkspaceChange as IndexChange},
+        api::index::{
+            IndexOptions, IndexResult,
+            options::{ScanRules, WorkspaceChange as IndexChange},
+        },
         api::info::InfoOptions,
     };
     use zg_host_native::{
-        HostError, TaskControl, WatchRequest, WorkspaceChange, WorkspaceChangeBatch,
-        WorkspaceWatchSessionPort, WorkspaceWatcherFactoryPort,
+        AllowAllPaths, HostError, RootSpec, TaskControl, WatchRequest, WorkspaceChange,
+        WorkspaceChangeBatch, WorkspaceWatchSessionPort, WorkspaceWatcherFactoryPort,
     };
 
     use crate::job_scheduler::{IndexExecutor, SchedulerConfig};
@@ -1553,6 +1563,24 @@ mod tests {
         closes: Arc<AtomicUsize>,
     }
 
+    #[async_trait]
+    impl<T: WorkspaceWatcherFactoryPort> super::RuntimeWatcherFactory for T {
+        async fn watch_root(
+            &self,
+            root: &Path,
+            control: &TaskControl,
+        ) -> Result<super::WorkspaceWatch, HostError> {
+            let request = WatchRequest {
+                root: RootSpec::new(root.to_owned(), Arc::new(AllowAllPaths)),
+            };
+            let session = self.watch(&request, control).await?;
+            Ok(super::WorkspaceWatch {
+                session,
+                scan: ScanRules::default(),
+            })
+        }
+    }
+
     struct ManualWatchSession {
         receiver: Arc<tokio::sync::Mutex<mpsc::Receiver<WorkspaceChangeBatch>>>,
         closes: Arc<AtomicUsize>,
@@ -1578,6 +1606,10 @@ mod tests {
 
     #[async_trait]
     impl WorkspaceWatchSessionPort for ManualWatchSession {
+        fn registration_intact(&self) -> bool {
+            true
+        }
+
         async fn next_changes(
             &self,
             control: &TaskControl,

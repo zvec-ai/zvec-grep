@@ -1401,6 +1401,7 @@ async fn public_wait_reuses_reconciliation_without_engine_rescan() {
 
 struct BufferedWatcher {
     session: ManualWatchSession,
+    registration_failed: AtomicBool,
     sender: mpsc::Sender<WorkspaceChangeBatch>,
     pending: AtomicBool,
     flushed: mpsc::UnboundedSender<()>,
@@ -1408,6 +1409,10 @@ struct BufferedWatcher {
 
 #[async_trait]
 impl WorkspaceWatchSessionPort for BufferedWatcher {
+    fn registration_intact(&self) -> bool {
+        !self.registration_failed.load(Ordering::Acquire)
+    }
+
     async fn next_changes(&self, control: &TaskControl) -> Result<WorkspaceChangeBatch, HostError> {
         self.session.next_changes(control).await
     }
@@ -1447,6 +1452,7 @@ fn buffered_watcher() -> (Arc<BufferedWatcher>, mpsc::UnboundedReceiver<()>) {
     let (sender, receiver) = mpsc::channel(8);
     let (flushed, barriers) = mpsc::unbounded_channel();
     let watcher = Arc::new(BufferedWatcher {
+        registration_failed: AtomicBool::new(false),
         session: ManualWatchSession {
             receiver: Arc::new(tokio::sync::Mutex::new(receiver)),
             closes: Arc::new(AtomicUsize::new(0)),
@@ -1456,6 +1462,40 @@ fn buffered_watcher() -> (Arc<BufferedWatcher>, mpsc::UnboundedReceiver<()>) {
         flushed,
     });
     (watcher, barriers)
+}
+
+#[tokio::test]
+async fn checked_search_requires_uninterrupted_watcher_registration() {
+    let workspace = tempdir().expect("workspace");
+    let root = workspace.path().canonicalize().expect("root");
+    let engine = empty_search_engine(&root).await;
+    let (watcher, _barriers) = buffered_watcher();
+    let manager = WorkspaceRuntimeManager::new(
+        Arc::new(RecordingExecutor::default()),
+        Arc::new(BufferedWatcherFactory(watcher.clone())),
+        SchedulerConfig::default(),
+    );
+    let warm = manager
+        .search_with_watcher(&engine, lexical_search(&root, RefreshPolicy::Wait))
+        .await
+        .expect("reconciled watcher");
+    assert_eq!(warm.checked_workspace_status(), "fresh");
+    watcher.registration_failed.store(true, Ordering::Release);
+    deliver(&manager, &watcher.sender, &root, WorkspaceChange::Rescan).await;
+    std::fs::write(root.join("unobserved.txt"), "needle").expect("unobserved addition");
+    let checked = manager
+        .search_with_watcher(&engine, lexical_search(&root, RefreshPolicy::Off))
+        .await
+        .expect("checked CLI search");
+    assert!(checked.result.items.is_empty());
+    assert_eq!(checked.checked_workspace_status(), "possibly_stale");
+    let mcp = manager
+        .search(&engine, lexical_search(&root, RefreshPolicy::Off))
+        .await
+        .expect("MCP search");
+    assert_eq!(mcp.freshness.as_deref(), Some("fresh"));
+    manager.shutdown_all().await.expect("shutdown");
+    engine.close();
 }
 
 #[tokio::test]

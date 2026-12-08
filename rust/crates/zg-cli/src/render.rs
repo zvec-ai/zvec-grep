@@ -541,6 +541,7 @@ Result options:
                                     In direct mode, background warns and falls back to off
   --check-workspace                 Report workspace freshness on stderr (default: off)
                                     Direct scans the workspace. Server uses watcher coverage and index health.
+                                    With --refresh off, recent changes may still be buffered by the watcher.
                                     Auto uses the daemon when online and scans directly when offline.
   --mode <direct|server|auto>       Select indexed query transport (default: auto)
 

@@ -961,6 +961,41 @@ fn workspace_checks_follow_the_selected_transport() {
 }
 
 #[test]
+fn online_workspace_check_detects_scan_rules_changed_by_direct_indexing() {
+    let mut fixture = Fixture::new();
+    let hidden = fixture.root.path().join(".hidden");
+    fs::create_dir(&hidden).expect("existing hidden directory");
+    fixture.success(&[
+        "--index",
+        "--mode",
+        "direct",
+        "--embedding",
+        "local/potion-code-16m-v2",
+    ]);
+    fixture.start_server();
+    let check = |mode, refresh| {
+        [
+            "--mode",
+            mode,
+            "--fts",
+            "needle",
+            "--refresh",
+            refresh,
+            "--check-workspace",
+        ]
+    };
+    let warm = fixture.success(&check("server", "wait"));
+    assert_eq!(warm.stderr, b"status: fresh\n");
+    fixture.success(&["--index", "--mode", "direct", "--hidden"]);
+    fs::write(hidden.join("new.txt"), "needle").expect("file outside watcher policy");
+    for mode in ["server", "auto"] {
+        let result = fixture.success(&check(mode, "off"));
+        assert_eq!(result.stdout, b"No matches.\n");
+        assert_eq!(result.stderr, b"status: possibly_stale\n");
+    }
+}
+
+#[test]
 fn noninteractive_missing_index_requires_explicit_creation() {
     let fixture = Fixture::new();
     // Missing workspaces never download or execute a model without confirmation.

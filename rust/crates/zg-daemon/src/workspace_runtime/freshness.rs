@@ -5,13 +5,17 @@ use std::{collections::HashMap, path::Path, sync::atomic::Ordering};
 use futures::FutureExt;
 use uuid::Uuid;
 
-use super::{IndexOptions, RuntimeActivity, ScanRulesUpdate, WorkspaceRuntime, lock};
+use super::{
+    ContextResult, IndexOptions, RuntimeActivity, ScanRulesUpdate, WorkspaceRuntime,
+    WorkspaceWatch, lock,
+};
 use crate::job_scheduler::{
     IndexJobCompletion, IndexJobScheduler, JobReason, JobState, SchedulerError,
     SubmitIndexJobResult,
 };
 
 pub(super) struct Freshness {
+    pub(super) watch: Option<WorkspaceWatch>,
     required_epoch: u64,
     reconciled_epoch: u64,
     jobs: HashMap<Uuid, Proof>,
@@ -38,6 +42,25 @@ pub(super) struct SearchFreshness<'a> {
 }
 
 impl<'a> SearchFreshness<'a> {
+    pub(super) fn after_read(activity: Option<&'a RuntimeActivity>, reply: &ContextResult) -> Self {
+        let Some(runtime) = activity else {
+            return Self::default();
+        };
+        let state = lock(&runtime.freshness);
+        let mut after = runtime.search_freshness_snapshot(&state);
+        if !state
+            .watch
+            .as_ref()
+            .zip(reply.workspace_index.as_ref())
+            .is_some_and(|(watch, index)| {
+                watch.session.registration_intact() && index.scan.as_deref() == Some(&watch.scan)
+            })
+        {
+            after.reconciliation = None;
+        }
+        after
+    }
+
     pub(super) fn capture(activity: Option<&'a RuntimeActivity>) -> Self {
         activity
             .map(|runtime| runtime.search_freshness())
@@ -80,6 +103,7 @@ impl Freshness {
 impl Default for Freshness {
     fn default() -> Self {
         Self {
+            watch: None,
             required_epoch: 1,
             reconciled_epoch: 0,
             jobs: HashMap::new(),
@@ -96,13 +120,16 @@ impl WorkspaceRuntime {
     }
 
     pub(super) fn search_freshness(&self) -> SearchFreshness<'_> {
-        let state = lock(&self.freshness);
+        self.search_freshness_snapshot(&lock(&self.freshness))
+    }
+
+    fn search_freshness_snapshot(&self, state: &Freshness) -> SearchFreshness<'_> {
         SearchFreshness {
             change_version: state.change_version,
             pending_changes: state.unsubmitted_change.is_some()
                 || state.unreconciled_change.is_some()
                 || state.jobs.values().any(|proof| proof.has_changes),
-            reconciliation: self.reconciled_epoch(&state).map(|epoch| (self, epoch)),
+            reconciliation: self.reconciled_epoch(state).map(|epoch| (self, epoch)),
         }
     }
 
