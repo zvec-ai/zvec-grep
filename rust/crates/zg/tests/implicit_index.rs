@@ -703,8 +703,8 @@ async fn indexed_cli_queries_do_not_wait_for_incremental_writer() {
                     return Err(format!("--mode {mode} --refresh {refresh} did not return anchor.txt: {stdout}"));
                 }
                 let stderr = String::from_utf8_lossy(&output.stderr);
-                if !stderr.contains("status: possibly_stale\nresults: served_from_current_index\nbackground_refresh: running") {
-                    return Err(format!("--mode {mode} --refresh {refresh} omitted the running index status: {stderr}"));
+                if stderr.contains("status:") || stderr.contains("background_refresh:") {
+                    return Err(format!("unchecked --mode {mode} --refresh {refresh} reported workspace status: {stderr}"));
                 }
             }
         }
@@ -779,49 +779,220 @@ fn metal_startup_reexec_depends_on_the_query_and_environment() {
     assert_eq!(image_loads(&cancelled), 2);
 }
 
-#[test]
-fn direct_search_warns_about_unmatched_index_drift_on_stderr() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn direct_queries_skip_workspace_discovery_unless_checked() {
+    let embedding = GatedEmbedding::start().await;
     let fixture = Fixture::new();
+    let rules = fixture.user.path().join("scan.ignore");
+    fs::write(&rules, "").expect("valid ignore file");
+    fs::write(fixture.root.path().join("anchor.txt"), "orchard trees").expect("indexed source");
+    fixture.success(&[
+        "--index",
+        "--mode",
+        "direct",
+        "--embedding",
+        "qwen/text-embedding-v4",
+        "--endpoint",
+        &embedding.endpoint,
+        "--allow-remote",
+        "--api-key",
+        "local-test-key",
+        "--ignore-file",
+        rules.to_str().expect("ignore file path"),
+    ]);
+    let query = |route, text| {
+        fixture.command(&[
+            "--mode",
+            "direct",
+            route,
+            text,
+            "--allow-remote",
+            "--api-key",
+            "local-test-key",
+        ])
+    };
+    let checked = |text, refresh| {
+        let mut command = query("--fts", text);
+        command.args(["--refresh", refresh, "--check-workspace"]);
+        command
+    };
+    let clean = success(
+        checked("kumquat", "off")
+            .env("RUST_LOG", "zg_engine::storage::store=debug")
+            .output()
+            .expect("run direct query"),
+    );
+    let stderr = String::from_utf8_lossy(&clean.stderr);
+    assert!(
+        stderr.lines().any(|line| line == "status: fresh"),
+        "{stderr}"
+    );
+    assert_eq!(
+        stderr.matches("opened index storage").count(),
+        1,
+        "{stderr}"
+    );
+    // Only workspace discovery reads the saved ignore file.
+    fs::write(&rules, [0xff]).expect("invalidate scan rules");
+    for route in ["--fts", "--vector", "--hybrid"] {
+        let hit = success(query(route, "orchard").output().expect("unchecked query"));
+        assert!(
+            String::from_utf8_lossy(&hit.stdout).contains("anchor.txt"),
+            "{hit:?}"
+        );
+        assert!(hit.stderr.is_empty(), "{hit:?}");
+    }
+    let failed = checked("kumquat", "off").output().expect("checked query");
+    assert!(!failed.status.success());
+    assert!(
+        String::from_utf8_lossy(&failed.stderr).contains("scan.ignore"),
+        "{failed:?}"
+    );
+
+    fs::write(&rules, "").expect("restore scan rules");
+    fs::write(fixture.root.path().join("unmatched.txt"), "vineyard grapes")
+        .expect("unindexed source");
+    let stale = success(checked("kumquat", "off").output().expect("checked query"));
+    assert_eq!(stale.stdout, b"No matches.\n");
+    assert_eq!(
+        String::from_utf8_lossy(&stale.stderr),
+        "status: possibly_stale\nresults: served_from_current_index\nbackground_refresh: idle (1/2)\n"
+    );
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        let tty = success(terminal::run(checked("kumquat", "off"), &[]));
+        assert_eq!(
+            String::from_utf8_lossy(&tty.stderr)
+                .replace("\r\n", "\n")
+                .as_bytes(),
+            stale.stderr
+        );
+    }
+    let refreshed = success(
+        checked("vineyard", "wait")
+            .output()
+            .expect("refreshed query"),
+    );
+    assert!(
+        String::from_utf8_lossy(&refreshed.stdout).contains("unmatched.txt"),
+        "{refreshed:?}"
+    );
+    assert_eq!(refreshed.stderr, b"status: fresh\n");
+}
+
+#[test]
+fn workspace_checks_follow_the_selected_transport() {
+    let mut fixture = Fixture::new();
+    let rules = fixture.user.path().join("scan.ignore");
+    fs::write(&rules, "").expect("valid scan rules");
     fixture.success(&[
         "--index",
         "--mode",
         "direct",
         "--embedding",
         "local/potion-code-16m-v2",
-        "--color",
-        "never",
+        "--ignore-file",
+        rules.to_str().expect("ignore file path"),
     ]);
-    let clean = success(
-        fixture
-            .command(&["--mode", "direct", "--fts", "needle", "--color", "never"])
-            .env("RUST_LOG", "zg_engine::storage::store=debug")
-            .output()
-            .expect("run direct query"),
+    fs::write(&rules, [0xff]).expect("invalidate scan rules");
+    let args = |mode| ["--mode", mode, "--fts", "needle", "--refresh", "off"];
+    let offline = fixture
+        .command(&args("auto"))
+        .arg("--check-workspace")
+        .output()
+        .expect("auto without daemon");
+    assert!(!offline.status.success());
+    assert!(
+        String::from_utf8_lossy(&offline.stderr).contains("scan.ignore"),
+        "{offline:?}"
     );
-    let stderr = String::from_utf8_lossy(&clean.stderr);
-    assert!(!stderr.contains("status:"));
-    assert_eq!(
-        stderr.matches("opened index storage").count(),
-        1,
-        "{stderr}"
-    );
-    fs::write(
-        fixture.root.path().join("unmatched.txt"),
-        "unrelated contents",
-    )
-    .expect("unindexed source");
-    let stale = fixture.success(&[
+    let server = fixture
+        .command(&args("server"))
+        .output()
+        .expect("offline server");
+    let checked = fixture
+        .command(&args("server"))
+        .arg("--check-workspace")
+        .output()
+        .expect("offline server check");
+    assert!(!server.status.success());
+    assert_eq!(checked.status, server.status);
+    assert_eq!(checked.stderr, server.stderr);
+
+    let added = fixture.root.path().join("added.txt");
+    fs::write(&added, "needle").expect("add a searchable file before the daemon starts");
+    fixture.start_server();
+    for mode in ["server", "auto"] {
+        let unchecked = fixture.success(&args(mode));
+        assert_eq!(unchecked.stdout, b"No matches.\n");
+        assert!(unchecked.stderr.is_empty(), "{unchecked:?}");
+        let checked = success(
+            fixture
+                .command(&args(mode))
+                .arg("--check-workspace")
+                .output()
+                .expect("online check"),
+        );
+        assert_eq!(checked.stdout, unchecked.stdout);
+        assert_eq!(checked.stderr, b"status: possibly_stale\n");
+    }
+    fs::write(&rules, "").expect("restore scan rules");
+    fs::remove_file(added).expect("restore the empty workspace");
+    let reconciled = fixture.success(&[
         "--mode",
-        "direct",
+        "server",
         "--fts",
         "needle",
         "--refresh",
-        "off",
-        "--color",
-        "never",
+        "wait",
+        "--check-workspace",
     ]);
-    assert_eq!(String::from_utf8_lossy(&stale.stdout), "No matches.\n");
-    assert!(String::from_utf8_lossy(&stale.stderr).contains("status: possibly_stale\nresults: served_from_current_index\nbackground_refresh: idle (0/1)\n"), "{}", String::from_utf8_lossy(&stale.stderr));
+    assert_eq!(reconciled.stdout, b"No matches.\n");
+    assert_eq!(reconciled.stderr, b"status: fresh\n");
+    let checked = success(
+        fixture
+            .command(&args("auto"))
+            .arg("--check-workspace")
+            .output()
+            .expect("online check after reconciliation"),
+    );
+    assert_eq!(checked.stdout, reconciled.stdout);
+    assert_eq!(checked.stderr, reconciled.stderr);
+}
+
+#[test]
+fn online_workspace_check_detects_scan_rules_changed_by_direct_indexing() {
+    let mut fixture = Fixture::new();
+    let hidden = fixture.root.path().join(".hidden");
+    fs::create_dir(&hidden).expect("existing hidden directory");
+    fixture.success(&[
+        "--index",
+        "--mode",
+        "direct",
+        "--embedding",
+        "local/potion-code-16m-v2",
+    ]);
+    fixture.start_server();
+    let check = |mode, refresh| {
+        [
+            "--mode",
+            mode,
+            "--fts",
+            "needle",
+            "--refresh",
+            refresh,
+            "--check-workspace",
+        ]
+    };
+    let warm = fixture.success(&check("server", "wait"));
+    assert_eq!(warm.stderr, b"status: fresh\n");
+    fixture.success(&["--index", "--mode", "direct", "--hidden"]);
+    fs::write(hidden.join("new.txt"), "needle").expect("file outside watcher policy");
+    for mode in ["server", "auto"] {
+        let result = fixture.success(&check(mode, "off"));
+        assert_eq!(result.stdout, b"No matches.\n");
+        assert_eq!(result.stderr, b"status: possibly_stale\n");
+    }
 }
 
 #[test]

@@ -179,6 +179,8 @@ async fn with_index_status(
     });
     let mut result = result?;
     result.indexing = ContextIndexingStatus::from_inspection(&stats?, writer_active);
+    let stale = result.indexing.is_some() || result.has_stale_items();
+    result.freshness = Some(if stale { "possibly_stale" } else { "fresh" }.to_owned());
     Ok(result)
 }
 

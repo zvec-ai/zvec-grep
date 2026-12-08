@@ -1,17 +1,21 @@
 //! Reconciliation proofs belong to the revision and recovery epoch a job observed.
 
-use std::{collections::HashMap, sync::atomic::Ordering};
+use std::{collections::HashMap, path::Path, sync::atomic::Ordering};
 
 use futures::FutureExt;
 use uuid::Uuid;
 
-use super::{IndexOptions, ScanRulesUpdate, WorkspaceRuntime, lock};
+use super::{
+    ContextResult, IndexOptions, RuntimeActivity, ScanRulesUpdate, WorkspaceRuntime,
+    WorkspaceWatch, lock,
+};
 use crate::job_scheduler::{
     IndexJobCompletion, IndexJobScheduler, JobReason, JobState, SchedulerError,
     SubmitIndexJobResult,
 };
 
 pub(super) struct Freshness {
+    pub(super) watch: Option<WorkspaceWatch>,
     required_epoch: u64,
     reconciled_epoch: u64,
     jobs: HashMap<Uuid, Proof>,
@@ -31,12 +35,49 @@ struct Proof {
 
 /// A read remembers evidence even if an update finishes before the response is formatted.
 #[derive(Clone, Copy, Default)]
-pub(super) struct SearchFreshness {
+pub(super) struct SearchFreshness<'a> {
     change_version: u64,
     pending_changes: bool,
+    reconciliation: Option<(&'a WorkspaceRuntime, u64)>,
 }
 
-impl SearchFreshness {
+impl<'a> SearchFreshness<'a> {
+    pub(super) fn after_read(activity: Option<&'a RuntimeActivity>, reply: &ContextResult) -> Self {
+        let Some(runtime) = activity else {
+            return Self::default();
+        };
+        let state = lock(&runtime.freshness);
+        let mut after = runtime.search_freshness_snapshot(&state);
+        if !state
+            .watch
+            .as_ref()
+            .zip(reply.workspace_index.as_ref())
+            .is_some_and(|(watch, index)| {
+                watch.session.registration_intact() && index.scan.as_deref() == Some(&watch.scan)
+            })
+        {
+            after.reconciliation = None;
+        }
+        after
+    }
+
+    pub(super) fn capture(activity: Option<&'a RuntimeActivity>) -> Self {
+        activity
+            .map(|runtime| runtime.search_freshness())
+            .unwrap_or_default()
+    }
+
+    pub(super) fn watcher_reconciled_since(self, before: Self, root: &Path) -> bool {
+        match (before.reconciliation, self.reconciliation) {
+            (Some((previous, start_epoch)), Some((current, end_epoch))) => {
+                std::ptr::eq(previous, current)
+                    && current.canonical_root == root
+                    && start_epoch == end_epoch
+            }
+            _ => false,
+        }
+    }
+
     pub(super) fn changed_since(self, before: Self) -> bool {
         before.pending_changes
             || self.pending_changes
@@ -62,6 +103,7 @@ impl Freshness {
 impl Default for Freshness {
     fn default() -> Self {
         Self {
+            watch: None,
             required_epoch: 1,
             reconciled_epoch: 0,
             jobs: HashMap::new(),
@@ -77,13 +119,17 @@ impl WorkspaceRuntime {
         lock(&self.freshness).observe_change(revision);
     }
 
-    pub(super) fn search_freshness(&self) -> SearchFreshness {
-        let state = lock(&self.freshness);
+    pub(super) fn search_freshness(&self) -> SearchFreshness<'_> {
+        self.search_freshness_snapshot(&lock(&self.freshness))
+    }
+
+    fn search_freshness_snapshot(&self, state: &Freshness) -> SearchFreshness<'_> {
         SearchFreshness {
             change_version: state.change_version,
             pending_changes: state.unsubmitted_change.is_some()
                 || state.unreconciled_change.is_some()
                 || state.jobs.values().any(|proof| proof.has_changes),
+            reconciliation: self.reconciled_epoch(state).map(|epoch| (self, epoch)),
         }
     }
 
@@ -122,12 +168,16 @@ impl WorkspaceRuntime {
     }
 
     pub(super) fn is_reconciled(&self) -> bool {
-        let state = lock(&self.freshness);
-        self.watcher_active.load(Ordering::Acquire)
+        self.reconciled_epoch(&lock(&self.freshness)).is_some()
+    }
+
+    fn reconciled_epoch(&self, state: &Freshness) -> Option<u64> {
+        (self.watcher_active.load(Ordering::Acquire)
             && state.jobs.is_empty()
             && state.reconciled_epoch == state.required_epoch
             && self.indexed_revision.load(Ordering::Acquire)
-                == self.dirty_revision.load(Ordering::Acquire)
+                == self.dirty_revision.load(Ordering::Acquire))
+        .then_some(state.reconciled_epoch)
     }
 
     pub(super) fn submit_tracked(
