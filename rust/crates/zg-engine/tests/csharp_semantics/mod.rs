@@ -254,3 +254,153 @@ async fn csharp_conditional_target_refresh_requeues_unchanged_callers() {
         check_indexed_queries(&root, true, "conditional target rebuild", &queries).await;
     }
 }
+
+#[tokio::test]
+async fn csharp_unmodeled_imports_and_bases_do_not_select_outer_decoys() {
+    check_case(Case {
+        name: "csharp_unmodeled_imports_and_bases_do_not_select_outer_decoys",
+        files: vec![SourceFile { path: "Fallbacks.cs", source: r"namespace Production { public class Worker { public static void Run(){} } }
+namespace Outer {
+    public class Worker { public static void Run(){} }
+    namespace Inner {
+        using Production;
+        class Caller { void Call(){ Worker.Run(); } void Explicit(){ global::Outer.Worker.Run(); } }
+    }
+    namespace Local {
+        using Production;
+        class Worker { public static void Run(){} }
+        class Caller { void Call(){ Worker.Run(); } }
+    }
+}
+class Base {
+    protected void Run(){}
+    protected Receiver w;
+    protected class Nested { public static void Run(){} }
+}
+class Receiver { public void Run(){} }
+class Container {
+    static void Run(){}
+    static Receiver w;
+    class Nested { public static void Run(){} }
+    class Inner : Base {
+        void Call(){ Run(); w.Run(); Nested.Run(); }
+        void Own(){ OwnMethod(); }
+        void OwnMethod(){}
+    }
+}
+" }],
+        queries: vec![
+            Query {operation:"callees",symbol:"Outer::Inner::Caller::Call",expected:json!([{"name":"Outer::Inner::Caller::Call","edges":[]}]),..Query::default()},
+            Query {operation:"callees",symbol:"Outer::Inner::Caller::Explicit",expected:json!([{"name":"Outer::Inner::Caller::Explicit","edges":[{"symbol":{"name":"Outer::Worker::Run"}}]}]),..Query::default()},
+            Query {operation:"callees",symbol:"Outer::Local::Caller::Call",expected:json!([{"name":"Outer::Local::Caller::Call","edges":[{"symbol":{"name":"Outer::Local::Worker::Run"}}]}]),..Query::default()},
+            Query {operation:"callees",symbol:"Container::Inner::Call",expected:json!([{"name":"Container::Inner::Call","edges":[]}]),..Query::default()},
+            Query {operation:"callees",symbol:"Container::Inner::Own",expected:json!([{"name":"Container::Inner::Own","edges":[{"symbol":{"name":"Container::Inner::OwnMethod"}}]}]),..Query::default()},
+        ],
+    }).await;
+}
+
+#[tokio::test]
+async fn csharp_unknown_namespace_does_not_impersonate_global_file_local_types() {
+    check_case(Case {
+        name: "csharp_unknown_namespace_does_not_impersonate_global_file_local_types",
+        files: vec![
+            SourceFile {path:"Global.cs",source:"class Worker { public static void Run(){} }"},
+            SourceFile {path:"Conditional.cs",source:"#if FEATURE\nnamespace A;\n#else\nnamespace B;\n#endif\nclass Worker { public static void Run(){} }\nclass Caller { void Call(){ global::Worker.Run(); } }\n"},
+        ],
+        queries:vec![Query{operation:"callers",symbol:"Worker::Run",file:Some("Global.cs"),expected:json!([{"name":"Worker::Run","edges":[{"symbol":{"filePath":"Conditional.cs"}}]}])}],
+    }).await;
+}
+
+#[tokio::test]
+async fn csharp_query_variables_block_fields_only_in_their_query_segment() {
+    check_case(Case {
+        name:"csharp_query_variables_block_fields_only_in_their_query_segment",
+        files:vec![SourceFile{path:"Queries.cs",source:r"using System.Linq;
+class Worker { public int Run()=>1; }
+class Other { public int Run()=>2; public Worker[] Source()=>null; }
+class Caller {
+    Other w;
+    object From()=>from w in w.Source() select w.Run();
+    object Let(Worker[] items)=>from item in items let w=item select w.Run();
+    object Join(Worker[] items)=>from item in items join w in items on w.Run() equals w.Run() select w.Run();
+    object Group(Worker[] items)=>from w in items group w by w.Run() into grouped select w.Run();
+    object Into(Worker[] items)=>from item in items select item into w select w.Run();
+    object JoinInto(Worker[] items)=>from item in items join w in items on item.Run() equals w.Run() into groupItems select w.Run();
+    void Outside(Worker[] items){ var q=from w in items select w.Run(); w.Run(); }
+}
+"}],
+        queries:vec![
+            Query{operation:"callees",symbol:"Caller::From",expected:json!([{"name":"Caller::From","edges":[{"symbol":{"name":"Other::Source"}}]}]),..Query::default()},
+            Query{operation:"callees",symbol:"Caller::Let",expected:json!([{"name":"Caller::Let","edges":[]}]),..Query::default()},
+            Query{operation:"callees",symbol:"Caller::Join",expected:json!([{"name":"Caller::Join","edges":[{"symbol":{"name":"Other::Run"}}]}]),..Query::default()},
+            Query{operation:"callees",symbol:"Caller::Group",expected:json!([{"name":"Caller::Group","edges":[{"symbol":{"name":"Other::Run"}}]}]),..Query::default()},
+            Query{operation:"callees",symbol:"Caller::Into",expected:json!([{"name":"Caller::Into","edges":[]}]),..Query::default()},
+            Query{operation:"callees",symbol:"Caller::JoinInto",expected:json!([{"name":"Caller::JoinInto","edges":[{"symbol":{"name":"Other::Run"}}]}]),..Query::default()},
+            Query{operation:"callees",symbol:"Caller::Outside",expected:json!([{"name":"Caller::Outside","edges":[{"symbol":{"name":"Other::Run"}}]}]),..Query::default()},
+        ],
+    }).await;
+}
+
+#[tokio::test]
+async fn csharp_lookup_barriers_preserve_nearer_and_explicit_names() {
+    check_case(Case {
+        name:"csharp_lookup_barriers_preserve_nearer_and_explicit_names",
+        files:vec![SourceFile{path:"Scopes.cs",source:r"using Nested = global::Decoy;
+class Decoy { public static void Run(){} }
+class Imports { public class Worker { public static void Run(){} } }
+class Base { protected class Nested { public static void Run(){} } }
+namespace Outer {
+    class Worker { public static void Run(){} }
+    namespace Inner {
+        using static global::Imports;
+        class Imported { void Call(){ Worker.Run(); } }
+    }
+    namespace Inner { class Sibling { void Call(){ Worker.Run(); } } }
+    namespace Disabled {
+#if false
+        using static global::Imports;
+#endif
+        class Caller { void Call(){ Worker.Run(); } }
+    }
+}
+partial class Derived {
+    void Call(){ Nested.Run(); }
+    void Explicit(){ global::Decoy.Run(); }
+    class Own { public static void Run(){} }
+    void OwnCall(){ Own.Run(); }
+}
+"},SourceFile{path:"BaseList.cs",source:"partial class Derived : Base {}"}],
+        queries:vec![
+            Query{operation:"callees",symbol:"Outer::Inner::Imported::Call",expected:json!([{"name":"Outer::Inner::Imported::Call","edges":[]}]),..Query::default()},
+            Query{operation:"callees",symbol:"Outer::Inner::Sibling::Call",expected:json!([{"name":"Outer::Inner::Sibling::Call","edges":[{"symbol":{"name":"Outer::Worker::Run"}}]}]),..Query::default()},
+            Query{operation:"callees",symbol:"Outer::Disabled::Caller::Call",expected:json!([{"name":"Outer::Disabled::Caller::Call","edges":[{"symbol":{"name":"Outer::Worker::Run"}}]}]),..Query::default()},
+            Query{operation:"callees",symbol:"Derived::Call",expected:json!([{"name":"Derived::Call","edges":[]}]),..Query::default()},
+            Query{operation:"callees",symbol:"Derived::Explicit",expected:json!([{"name":"Derived::Explicit","edges":[{"symbol":{"name":"Decoy::Run"}}]}]),..Query::default()},
+            Query{operation:"callees",symbol:"Derived::OwnCall",expected:json!([{"name":"Derived::OwnCall","edges":[{"symbol":{"name":"Derived::Own::Run"}}]}]),..Query::default()},
+        ],
+    }).await;
+}
+
+#[tokio::test]
+async fn csharp_query_explicit_types_and_join_keys_keep_their_scopes() {
+    check_case(Case {
+        name:"csharp_query_explicit_types_and_join_keys_keep_their_scopes",
+        files:vec![SourceFile{path:"TypedQueries.cs",source:r"using System.Linq;
+class Worker { public int Run()=>1; }
+class Other { public int Run()=>2; public Worker[] Source()=>null; }
+class Caller {
+    Other w;
+    object Typed(Worker[] items)=>from Worker w in items select w.Run();
+    object Join(Worker[] items)=>from item in items join Worker w in items on w.Run() equals w.Run() select w.Run();
+    object Outer(Worker[] items)=>from Worker w in items join v in w.Source() on w.Run() equals w.Run() select w.Run();
+    object Nested(Worker[] items)=>from Worker item in items select (from w in items select w.Run());
+}
+"}],
+        queries:vec![
+            Query{operation:"callees",symbol:"Caller::Typed",expected:json!([{"name":"Caller::Typed","edges":[{"symbol":{"name":"Worker::Run"}}]}]),..Query::default()},
+            Query{operation:"callees",symbol:"Caller::Join",expected:json!([{"name":"Caller::Join","edges":[{"symbol":{"name":"Other::Run"}},{"symbol":{"name":"Worker::Run"}},{"symbol":{"name":"Worker::Run"}}]}]),..Query::default()},
+            Query{operation:"callees",symbol:"Caller::Outer",expected:json!([{"name":"Caller::Outer","edges":[{"symbol":{"name":"Other::Source"}},{"symbol":{"name":"Worker::Run"}},{"symbol":{"name":"Other::Run"}},{"symbol":{"name":"Worker::Run"}}]}]),..Query::default()},
+            Query{operation:"callees",symbol:"Caller::Nested",expected:json!([{"name":"Caller::Nested","edges":[]}]),..Query::default()},
+        ],
+    }).await;
+}

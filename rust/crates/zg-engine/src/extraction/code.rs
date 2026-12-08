@@ -535,8 +535,9 @@ fn walk_entity_node<'tree>(
                     .collect()
             })
             .unwrap_or_default();
-        let is_conditional =
-            format == FileFormat::CSharp && super::csharp::activity(entity, source).is_none();
+        let is_conditional = format == FileFormat::CSharp
+            && (super::csharp::activity(entity, source).is_none()
+                || breadcrumb.iter().any(|scope| scope == "<conditional>"));
         if is_conditional {
             graph_context.conditional_entities.insert(entity_index);
             // A conditionally declared local function still blocks an outer
@@ -857,7 +858,6 @@ fn walk_code_node_inner<'tree>(
     let mut breadcrumb = std::borrow::Cow::Borrowed(parent_breadcrumb);
     let mut file_namespace_scopes = 0;
     let mut file_namespace = CSharpFileNamespace::None;
-    let mut uncertain_namespace = false;
     let is_csharp_preproc_branch =
         format == FileFormat::CSharp && matches!(node.kind(), "preproc_if" | "preproc_elif");
     let condition_id = is_csharp_preproc_branch
@@ -891,8 +891,6 @@ fn walk_code_node_inner<'tree>(
             scan_call_edges(child, owner, source, format, graph_context, Some(&boundary));
             scan_binding_declarations(child, owner, source, format, graph_context, Some(&boundary));
         }
-        let entity_start = out.len();
-
         let scope_entity_index = is_entity.then(|| {
             walk_entity_node(
                 child,
@@ -964,18 +962,13 @@ fn walk_code_node_inner<'tree>(
                         file_namespace = CSharpFileNamespace::Definite { name, owner };
                     }
                     CSharpFileNamespace::Ambiguous => {
-                        uncertain_namespace = true;
+                        // An unknown namespace is not a file-local global type.
+                        // Keep subsequent declarations searchable under an opaque
+                        // identity that cannot match a written global qualifier.
+                        breadcrumb.to_mut().push("<conditional>".to_owned());
                         file_namespace = CSharpFileNamespace::Ambiguous;
                     }
                 }
-            }
-        }
-        // When an indeterminate `#if` branch declared a file-scoped namespace,
-        // subsequent top-level declarations cannot safely claim the global
-        // namespace for cross-file resolution.
-        if uncertain_namespace && graph_context.is_collecting() {
-            for entity in &mut out[entity_start..] {
-                entity.has_internal_linkage = true;
             }
         }
         // A file-scoped namespace owns subsequent siblings, not a body node.

@@ -9,12 +9,17 @@ The contract is a correct, visible target or an unresolved call when evidence is
 | Branch selection | True/false/elif, boolean expressions, calls inside active bodies | Inactive aliases and calls cannot answer | `csharp_conditional_aliases_and_calls_use_only_active_branches` |
 | Unknown branches | Unrelated namespace retains its own alias | Conflicting unknown aliases remain unresolved | `csharp_unknown_conditional_aliases_do_not_guess_or_escape_namespace` |
 | Unknown declarations | Keep symbols searchable | Conditional types, methods and forward local functions cannot supply certain targets | `csharp_unknown_declarations_cannot_supply_certain_targets` |
+| Unknown namespace identity | Explicit global references retain the global target | Configuration-dependent namespaces cannot impersonate file-local global types | `csharp_unknown_namespace_does_not_impersonate_global_file_local_types` |
 | Patterns | Property/positional/guard patterns, switch arms/sections and while loops | Unknown recursive/list/var/destructuring patterns block field fallback; explicit this uses field; closed scopes do not leak | `csharp_patterns_shadow_fields_with_known_or_unknown_types` |
 | Project identity | Deep relative references, Windows separators, native output paths | Unrelated Update/Remove preserve valid references | `csharp_deep_project_references_ignore_unrelated_item_mutations` |
+| Lookup precedence | Own declarations and explicit qualifiers remain usable | Unmodeled ordinary/static imports and base types block outer-scope decoys; inactive directives and sibling namespace blocks remain independent | `csharp_unmodeled_imports_and_bases_do_not_select_outer_decoys`, `csharp_lookup_barriers_preserve_nearer_and_explicit_names` |
+| Query scopes | Explicit range-variable types, field access outside variable scope | Inferred from/let/join/into variables block field fallback; join sources and keys, continuations and nested queries keep separate scopes | `csharp_query_variables_block_fields_only_in_their_query_segment`, `csharp_query_explicit_types_and_join_keys_keep_their_scopes` |
 
 Additional project-reader unit cases cover normalized identity, matching versus unrelated changes, ordering, disabled metadata and unknown expressions. Integration checks reopen persisted stores. Incremental source and project changes must agree with rebuilds.
 
 No full MSBuild evaluation, compiler type inference, ordinary namespace-import or inheritance resolution is promised. Unknown pattern types still declare names; unknown configuration must not become evidence of visibility. Invalid references to top-level locals and calls on unknown pattern types are deliberate negative fixtures, not compilable programs.
+
+Unmodeled imports and base lists are explicit lookup barriers rather than permission to select an enclosing namesake. Query scopes follow the [C# query translation rules](https://learn.microsoft.com/en-us/dotnet/csharp/language-reference/language-specification/expressions#12233-query-expression-translation): join keys have separate range variables, and a continuation ends the previous query body.
 
 | Incremental contract | Changes | Test |
 | --- | --- | --- |

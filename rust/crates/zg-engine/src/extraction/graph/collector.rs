@@ -816,6 +816,20 @@ pub(crate) fn scan_binding_declarations(
     if format == FileFormat::CSharp {
         if named_children(entity_node)
             .into_iter()
+            .any(|child| child.kind() == "base_list")
+        {
+            // Unmodeled inherited members still precede enclosing-scope names.
+            context.add_declare_binding(
+                owner_index,
+                "$base_types",
+                "?",
+                entity_node.start_position().row + 1,
+                entity_node.start_position().column,
+                None,
+            );
+        }
+        if named_children(entity_node)
+            .into_iter()
             .any(|child| child.kind() == "modifier" && node_text(child, source) == "static")
         {
             context.add_declare_binding(
@@ -903,6 +917,9 @@ fn csharp_binding_activity(
     if activity == Some(false) {
         return activity;
     }
+    if format == FileFormat::CSharp && node.kind() == "query_expression" {
+        collect_csharp_query_bindings(node, owner_index, source, context);
+    }
     if format == FileFormat::CSharp
         && matches!(
             node.kind(),
@@ -918,6 +935,100 @@ fn csharp_binding_activity(
         }
     }
     activity
+}
+
+/// Query translation gives each clause a lambda scope. A join source sees no
+/// range variables, its left key sees earlier variables, and its right key
+/// sees only the joined variable. A continuation starts a new query body.
+fn collect_csharp_query_bindings(
+    query: Node<'_>,
+    owner: usize,
+    source: &[u8],
+    context: &mut WalkContext,
+) {
+    let mut active = Vec::new();
+    for clause in named_children(query) {
+        let name = || {
+            clause.child_by_field_name("name").or_else(|| {
+                named_children(clause).into_iter().find(|child| {
+                    child.kind() == "identifier"
+                        && Some(*child) != clause.child_by_field_name("type")
+                })
+            })
+        };
+        let binding = |name: Node<'_>| {
+            csharp_normalize_identifier(node_text(name, source)).map(|name| {
+                let ty = clause
+                    .child_by_field_name("type")
+                    .and_then(|ty| csharp_type_name(ty, source))
+                    .unwrap_or_else(|| "?".to_owned());
+                (name, ty)
+            })
+        };
+        if clause.kind() == "join_clause" {
+            let after = |token| {
+                let mut cursor = clause.walk();
+                clause
+                    .children(&mut cursor)
+                    .find(|child| child.kind() == token)
+                    .and_then(|child| child.next_named_sibling())
+            };
+            if let Some(left_key) = after("on") {
+                add_csharp_query_scope(left_key, owner, &active, context);
+            }
+            let joined: Vec<_> = name().and_then(binding).into_iter().collect();
+            if let Some(right_key) = after("equals") {
+                add_csharp_query_scope(right_key, owner, &joined, context);
+            }
+            if let Some(into) = named_children(clause)
+                .into_iter()
+                .find(|child| child.kind() == "join_into_clause")
+            {
+                if let Some(name) = named_children(into)
+                    .into_iter()
+                    .find(|child| child.kind() == "identifier")
+                    .and_then(|name| csharp_normalize_identifier(node_text(name, source)))
+                {
+                    active.push((name, "?".to_owned()));
+                }
+            } else {
+                active.extend(joined);
+            }
+        } else {
+            add_csharp_query_scope(clause, owner, &active, context);
+            match clause.kind() {
+                "from_clause" | "let_clause" => active.extend(name().and_then(binding)),
+                "select_clause" | "group_clause" => active.clear(),
+                "identifier" => {
+                    if let Some(name) = csharp_normalize_identifier(node_text(clause, source)) {
+                        active.push((name, "?".to_owned()));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn add_csharp_query_scope(
+    clause: Node<'_>,
+    owner: usize,
+    bindings: &[(String, String)],
+    context: &mut WalkContext,
+) {
+    let start = clause.start_position();
+    let end = clause.end_position();
+    for (name, ty) in bindings {
+        context.register_shadowed_name(owner, name);
+        context.add_scoped_binding(
+            owner,
+            name,
+            ty,
+            (start.row + 1, start.column),
+            (end.row + 1, end.column),
+        );
+        context.mark_last_type_binding();
+    }
 }
 
 fn visit_for_bindings(
@@ -4295,12 +4406,16 @@ pub(crate) fn collect_import_edge(
 /// Encodes a C# `using Alias = Target;` directive as `[scope[#block]|]Alias=Target` so
 /// the resolver can both follow the alias when `Target` is indexed and refuse
 /// to fall back to an unrelated same-named decoy type when `Target` is absent.
+/// Ordinary and static imports use `*` as an opaque name-lookup barrier.
 fn csharp_using_alias_specifier(node: Node<'_>, source: &[u8], scope: &[String]) -> Option<String> {
-    let name_node = node.child_by_field_name("name")?;
-    let alias = csharp_normalize_identifier(node_text(name_node, source))?;
+    let name_node = node.child_by_field_name("name");
+    let alias = name_node.map_or_else(
+        || Some("*".to_owned()),
+        |name| csharp_normalize_identifier(node_text(name, source)),
+    )?;
     let target_node = named_children(node)
         .into_iter()
-        .find(|child| child.id() != name_node.id() && !child.kind().ends_with("comment"))?;
+        .find(|child| Some(*child) != name_node && !child.kind().ends_with("comment"))?;
     // An alias in a configuration-dependent branch still hides the name, but
     // cannot establish a target without that configuration.
     let target = (super::super::csharp::activity(node, source) == Some(true))

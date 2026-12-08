@@ -43,7 +43,7 @@ impl CSharpProject {
     }
 }
 
-/// Parsed file- or namespace-scoped `using Alias = Target;` directive.
+/// Parsed file- or namespace-scoped import; `*` denotes an unmodeled import.
 #[derive(Clone, Debug)]
 struct UsingAlias {
     scope: Option<String>,
@@ -439,6 +439,9 @@ fn value_members<'s>(
                 if !found.is_empty() {
                     return Ok(found);
                 }
+                if types_have_bases(store, &owners, caches)? {
+                    return Ok(Vec::new());
+                }
             }
         }
     }
@@ -524,6 +527,9 @@ fn resolve_enclosing(
         }
         if !found.is_empty() {
             return Ok(select_member(stored, found));
+        }
+        if types_have_bases(store, &matching_type_ids, caches)? {
+            return Ok(None);
         }
     }
     Ok(None)
@@ -942,12 +948,11 @@ fn resolve_type_candidates<'s>(
     // 2. Narrow visible projects by lexical scope before preferring local
     //    definitions. An unrelated local namespace cannot hide a referenced type.
     if !exact_global {
-        let owner_identity = type_identity(store, snapshot, &stored.reference.owner_id, caches)?;
         candidates = narrow_type_hits(
             store,
             snapshot,
             lookup_scopes,
-            &owner_identity,
+            stored,
             &parsed.segments,
             &candidates,
             caches,
@@ -1065,9 +1070,6 @@ fn exists_strictly_inside_scope(
     let Some((tail_name, tail_arity)) = parsed.tail() else {
         return Ok(false);
     };
-    let Some(raw) = compatible_candidates(snapshot, tail_name, &stored.language) else {
-        return Ok(false);
-    };
     let head_path = parsed.canonical_names();
     let inner_scopes: Vec<&str> = owner_scopes
         .iter()
@@ -1077,6 +1079,14 @@ fn exists_strictly_inside_scope(
     if inner_scopes.is_empty() {
         return Ok(false);
     }
+    for scope in &inner_scopes {
+        if scope_has_unmodeled_lookup(store, snapshot, stored, scope, caches)? {
+            return Ok(true);
+        }
+    }
+    let Some(raw) = compatible_candidates(snapshot, tail_name, &stored.language) else {
+        return Ok(false);
+    };
     let owner_identity = type_identity(store, snapshot, &stored.reference.owner_id, caches)?;
     for hit in raw {
         if !is_type_candidate(hit)
@@ -1246,11 +1256,12 @@ fn narrow_type_hits<'s>(
     store: &IndexStore,
     snapshot: &ResolutionSnapshot,
     owner_scopes: &[String],
-    owner_identity: &[(String, u32)],
+    stored: &StoredPendingRef,
     segments: &[(String, u32)],
     hits: &[&'s NameIndexEntry],
     caches: &mut RuleCaches,
 ) -> crate::EngineResult<Vec<&'s NameIndexEntry>> {
+    let owner_identity = type_identity(store, snapshot, &stored.reference.owner_id, caches)?;
     for scope in owner_scopes
         .iter()
         .map(String::as_str)
@@ -1272,8 +1283,62 @@ fn narrow_type_hits<'s>(
         if !narrowed.is_empty() {
             return Ok(narrowed);
         }
+        if scope_has_unmodeled_lookup(store, snapshot, stored, scope, caches)? {
+            return Ok(Vec::new());
+        }
     }
     Ok(Vec::new())
+}
+
+fn types_have_bases(
+    store: &IndexStore,
+    owners: &HashSet<String>,
+    caches: &mut RuleCaches,
+) -> crate::EngineResult<bool> {
+    for owner in owners {
+        let bindings = match caches.declared_bindings.entry(owner.clone()) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => entry.insert(store.declared_bindings(owner)?),
+        };
+        if bindings.iter().any(|binding| binding.name == "$base_types") {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Imported or inherited names precede outer scopes even when their actual
+/// targets are not modeled. Refuse that fallback after checking own declarations.
+fn scope_has_unmodeled_lookup(
+    store: &IndexStore,
+    snapshot: &ResolutionSnapshot,
+    stored: &StoredPendingRef,
+    scope: &str,
+    caches: &mut RuleCaches,
+) -> crate::EngineResult<bool> {
+    let site = (stored.reference.line, stored.reference.column);
+    if file_using_aliases(store, stored.file_id, caches)?
+        .iter()
+        .any(|import| {
+            import.alias == "*"
+                && import.scope.as_deref().unwrap_or("") == scope
+                && import
+                    .block
+                    .as_ref()
+                    .is_none_or(|block| block.contains(&site))
+        })
+    {
+        return Ok(true);
+    }
+    for owner in enclosing_type_ids(store, snapshot, &stored.reference.owner_id, caches)? {
+        if let Some(entry) = entry_by_id(snapshot, &owner)
+            && canonical_path(&entry.qualified_name) == scope
+        {
+            let owners = same_type_entity_ids(store, snapshot, stored, entry, caches)?;
+            return types_have_bases(store, &owners, caches);
+        }
+    }
+    Ok(false)
 }
 
 /// Selects a single C# callable candidate using explicit generic type-argument
