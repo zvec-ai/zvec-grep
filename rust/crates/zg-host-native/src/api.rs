@@ -258,6 +258,11 @@ pub trait WorkspaceWatcherFactoryPort: Send + Sync {
 /// Native queue overflow and watcher recovery are normalized into one Rescan.
 #[async_trait]
 pub trait WorkspaceWatchSessionPort: Send + Sync {
+    /// Whether native registration has continuously covered this session since startup.
+    fn registration_intact(&self) -> bool {
+        false
+    }
+
     /// Publishes pending changes before returning. Backends may request a full rescan.
     async fn flush(&self) -> Result<(), HostError> {
         Ok(())

@@ -168,10 +168,7 @@ impl StreamableHttpClient for LoopbackHttpClient {
         ) {
             return Ok(StreamableHttpPostResponse::Accepted);
         }
-        if !response.status().is_success() {
-            return Err(unexpected_response(response).await);
-        }
-
+        let status = response.status();
         let content_type = response.headers().get(CONTENT_TYPE).cloned();
         let content_length = response
             .headers()
@@ -179,7 +176,8 @@ impl StreamableHttpClient for LoopbackHttpClient {
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.parse::<u64>().ok());
         let response_session = session_header(&response);
-        if content_length == Some(0)
+        if status.is_success()
+            && content_length == Some(0)
             && matches!(
                 message,
                 ClientJsonRpcMessage::Notification(_)
@@ -191,10 +189,6 @@ impl StreamableHttpClient for LoopbackHttpClient {
         }
 
         match content_type.as_ref().and_then(header_text) {
-            Some(value) if value.starts_with(EVENT_STREAM) => Ok(StreamableHttpPostResponse::Sse(
-                sse_stream(response),
-                response_session,
-            )),
             Some(value) if value.starts_with(JSON) => {
                 let bytes = response
                     .into_body()
@@ -202,10 +196,21 @@ impl StreamableHttpClient for LoopbackHttpClient {
                     .await
                     .map_err(LoopbackHttpError::from)?
                     .to_bytes();
-                let message = serde_json::from_slice::<ServerJsonRpcMessage>(&bytes)
-                    .map_err(LoopbackHttpError::from)?;
-                Ok(StreamableHttpPostResponse::Json(message, response_session))
+                let message = serde_json::from_slice(&bytes);
+                // A rejected MCP request can still have a JSON-RPC reply for the stdio client.
+                if !status.is_success() && !matches!(message, Ok(ServerJsonRpcMessage::Error(_))) {
+                    return Err(unexpected_status(status, &String::from_utf8_lossy(&bytes)));
+                }
+                Ok(StreamableHttpPostResponse::Json(
+                    message.map_err(LoopbackHttpError::from)?,
+                    response_session,
+                ))
             }
+            _ if !status.is_success() => Err(unexpected_response(response).await),
+            Some(value) if value.starts_with(EVENT_STREAM) => Ok(StreamableHttpPostResponse::Sse(
+                sse_stream(response),
+                response_session,
+            )),
             _ => Err(StreamableHttpError::UnexpectedContentType(
                 content_type.and_then(|value| header_text(&value).map(str::to_owned)),
             )),
@@ -389,6 +394,10 @@ async fn unexpected_response(
         |_| "<failed to read response body>".to_owned(),
         |body| String::from_utf8_lossy(&body.to_bytes()).into_owned(),
     );
+    unexpected_status(status, &body)
+}
+
+fn unexpected_status(status: StatusCode, body: &str) -> StreamableHttpError<LoopbackHttpError> {
     StreamableHttpError::UnexpectedServerResponse(Cow::Owned(format!("HTTP {status}: {body}")))
 }
 

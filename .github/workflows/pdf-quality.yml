@@ -1,0 +1,138 @@
+name: PDF extraction quality
+
+run-name: PDF extraction quality · candidate ${{ inputs.candidate_ref || github.sha }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      candidate_ref:
+        description: Reviewed candidate branch, tag or commit (empty uses the selected workflow commit)
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pdf-quality-${{ github.ref }}-${{ inputs.candidate_ref || github.sha }}
+  cancel-in-progress: false
+
+env:
+  BASELINE_SHA: d7184bed79b54c2024a8c105ded04d643c508ae1
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUST_BACKTRACE: "1"
+
+jobs:
+  quality:
+    name: READoc and opendataloader-bench
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - name: Check out the selected evaluation harness
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Check out the frozen main baseline
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ env.BASELINE_SHA }}
+          path: source-baseline
+          persist-credentials: false
+      - name: Check out the candidate
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.candidate_ref || github.sha }}
+          path: source-candidate
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.14.2"
+          cache: pip
+          cache-dependency-path: rust/micro-bench/pdf-quality/requirements.lock.txt
+      - name: Install pinned scoring dependencies
+        run: python -m pip install -r rust/micro-bench/pdf-quality/requirements.lock.txt
+      - name: Check evaluation failure handling
+        run: python -m unittest discover -s rust/micro-bench/pdf-quality -p 'test_*.py'
+      - name: Install each source's pinned Rust toolchain
+        run: |
+          (cd source-baseline/rust && rustup show active-toolchain)
+          (cd source-candidate/rust && rustup show active-toolchain)
+      - name: Cache Rust dependencies and native SDKs
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+        with:
+          prefix-key: pdf-quality-v1
+          workspaces: |
+            source-baseline/rust -> target
+            source-candidate/rust -> target
+          cache-directories: |
+            ~/.cargo/llama-cpp-sources/
+            ~/.cargo/llama-cpp-runtimes/
+            ~/.cache/pdfium-rs/
+      - name: Cache pinned evaluation inputs and scorers
+        uses: actions/cache@v5
+        with:
+          path: ${{ runner.temp }}/pdf-quality-cache
+          key: pdf-quality-data-v1-${{ hashFiles('rust/micro-bench/pdf-quality/*manifest*.json', 'rust/micro-bench/pdf-quality/*lock*.json', 'rust/micro-bench/pdf-quality/requirements.lock.txt', 'rust/micro-bench/pdf-quality/readoc.py', 'rust/micro-bench/pdf-quality/opendataloader.py') }}
+      - name: Cache the verified layout model
+        uses: actions/cache@v5
+        with:
+          path: ${{ runner.temp }}/pdf-quality-models
+          key: pdf-quality-models-v1-${{ hashFiles('source-baseline/rust/crates/zg-engine/src/models/catalog/**', 'source-candidate/rust/crates/zg-engine/src/models/catalog/**') }}
+      - name: Prepare, build and compare PDF extraction quality
+        id: benchmark
+        continue-on-error: true
+        run: |
+          python rust/micro-bench/pdf-quality/benchmark.py \
+            --baseline source-baseline --candidate source-candidate \
+            --cache-dir "$RUNNER_TEMP/pdf-quality-cache" \
+            --model-cache "$RUNNER_TEMP/pdf-quality-models" \
+            --output-dir "$RUNNER_TEMP/pdf-quality-results" --skip-setup
+      - name: Upload scores, predictions, differences and logs
+        id: artifact
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: pdf-quality-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/pdf-quality-results/
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Publish the comparison summary
+        if: ${{ always() }}
+        env:
+          ARTIFACT_URL: ${{ steps.artifact.outputs.artifact-url }}
+        run: |
+          python - <<'PY'
+          import os
+          from pathlib import Path
+          import re
+
+          report = Path(os.environ["RUNNER_TEMP"]) / "pdf-quality-results/comparison/report.md"
+          url = os.environ["ARTIFACT_URL"]
+          sections = []
+          if url:
+              sections.append(f"[Download scores, predictions, differences and logs]({url})")
+              sections.append("Open `comparison/report.md` in the downloaded artifact to follow its difference links.")
+          else:
+              sections.append("No downloadable artifact is available; inspect the upload step and evaluation logs.")
+          if report.is_file():
+              # Artifact-relative links work after download, not on the Actions page.
+              # Change only the summary copy; retain the downloadable report verbatim.
+              content = re.sub(r"\[([^\]\n]+)\]\((diffs/[^)\n]+)\)",
+                               r"\1 (`comparison/\2`)", report.read_text(encoding="utf-8"))
+              sections.append(content)
+          else:
+              sections.append("No comparison report was produced; inspect pipeline.json and the stage logs.")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              summary.write("\n\n".join(sections) + "\n")
+          PY
+      - name: Fail on incomplete extraction or evaluation
+        if: ${{ always() }}
+        env:
+          BENCHMARK: ${{ steps.benchmark.outcome }}
+        run: |
+          python - <<'PY'
+          import os
+          if os.environ["BENCHMARK"] != "success":
+              raise SystemExit(f"Incomplete evaluation; inspect the uploaded evidence: {os.environ['BENCHMARK']}")
+          PY

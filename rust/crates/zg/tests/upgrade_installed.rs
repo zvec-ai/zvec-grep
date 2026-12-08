@@ -150,6 +150,42 @@ fn assert_running_executable(command: &str) {
 }
 
 #[test]
+fn commented_antigravity_config_does_not_block_other_upgrades() {
+    let fixture = Fixture::new();
+    let source = "\u{feff}{\n // my other server\n \"mcpServers\": {\"other\": {\"command\":\"other\",},},\n}\n";
+    let path = fixture.write(".gemini/config/mcp_config.json", source);
+    let other = fixture.write(
+        ".cursor/mcp.json",
+        r#"{"mcpServers":{"zvec_grep":{"command":"zg","args":["server","--stdio"]}}}"#,
+    );
+    assert!(success(&fixture.run(false)).contains("Upgraded: 1"));
+    assert_eq!(
+        read_json(&other)["mcpServers"]["zvec_grep"]["args"][0],
+        "--server"
+    );
+    assert_eq!(fs::read_to_string(&path).expect("untouched config"), source);
+    assert!(backups(&path).is_empty());
+}
+
+#[test]
+fn antigravity_upgrade_preserves_comments_bom_and_trailing_commas() {
+    let fixture = Fixture::new();
+    let source = "\u{feff}{\n // servers\n \"mcpServers\": {\"zvec_grep\": {\"command\":\"zg\",\"args\":[ /* action */ \"server\", \"--stdio\",],},},\n}\n";
+    let path = fixture.write(".gemini/config/mcp_config.json", source);
+    assert!(success(&fixture.run(true)).contains("Would upgrade: 1"));
+    assert_eq!(fs::read_to_string(&path).expect("preview"), source);
+    assert!(backups(&path).is_empty());
+    success(&fixture.run(false));
+    let expected = source.replace("\"server\"", "\"--server\"");
+    assert_eq!(fs::read_to_string(&path).expect("upgrade"), expected);
+    success(&fixture.run(false));
+    assert_eq!(fs::read_to_string(&path).expect("second run"), expected);
+    let saved = backups(&path);
+    assert_eq!(saved.len(), 1);
+    assert_eq!(fs::read_to_string(&saved[0]).expect("backup"), source);
+}
+
+#[test]
 fn empty_upgrade_creates_no_configuration_or_daemon() {
     let fixture = Fixture::new();
     assert!(success(&fixture.run(false)).contains("No existing integrations found"));
@@ -339,6 +375,7 @@ fn covers_json_locations_and_preserves_http_entries_byte_for_byte() {
         (".copilot/mcp-config.json", "mcpServers"),
         ("vscode/User/mcp.json", "servers"),
         (".pi/agent/mcp.json", "mcpServers"),
+        (".gemini/config/mcp_config.json", "mcpServers"),
     ] {
         fixture.write(
             name,
@@ -348,9 +385,13 @@ fn covers_json_locations_and_preserves_http_entries_byte_for_byte() {
     }
     let http = "{\"mcpServers\": {\"zvec_grep\": {\"httpUrl\": \"https://custom.example/mcp\", \"headers\": {\"Authorization\": \"${TOKEN}\"}, \"enabled\": false}}}\n";
     let path = fixture.write(".qoder/mcp.json", http);
-    assert!(success(&fixture.run(false)).contains("Upgraded: 6, compatible: 1"));
+    assert!(success(&fixture.run(false)).contains("Upgraded: 7, compatible: 1"));
     assert_eq!(fs::read_to_string(&path).expect("http"), http);
     assert!(backups(&path).is_empty());
+    let http = http.replace("httpUrl", "serverUrl");
+    let path = fixture.write(".gemini/config/mcp_config.json", &http);
+    assert!(success(&fixture.run(false)).contains("Upgraded: 0, compatible: 8"));
+    assert_eq!(fs::read_to_string(&path).expect("http"), http);
     assert!(!fixture.path(".claude/settings.json").exists());
     assert!(!fixture.path(".copilot/instructions").exists());
 }
@@ -749,6 +790,27 @@ fn migrates_the_managed_npm_bin_path_even_after_it_has_become_a_native_binary() 
         updated["mcpServers"]["zvec_grep"]["args"],
         json!(["--server", "--stdio"])
     );
+}
+
+#[test]
+fn explicit_launcher_rejects_shadowed_arguments_before_writing() {
+    let fixture = Fixture::new();
+    let source = r#"{"mcpServers":{"zvec_grep":{"command":"zg","args":["custom"],"args":["--server","--stdio"]}}}"#;
+    let path = fixture.write(".gemini/config/mcp_config.json", source);
+    let output = fixture
+        .command()
+        .args([
+            "--install",
+            "--upgrade-installed",
+            "--launcher",
+            env!("CARGO_BIN_EXE_zg"),
+        ])
+        .output()
+        .expect("upgrade");
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("duplicate property \"args\""));
+    assert_eq!(fs::read_to_string(&path).expect("unchanged"), source);
+    assert!(backups(&path).is_empty());
 }
 
 #[test]

@@ -18,15 +18,17 @@ pub enum IntegrationLaunch {
     Unknown,
 }
 
+pub(super) fn has_http_url(server: &Value) -> bool {
+    ["url", "httpUrl", "serverUrl"]
+        .iter()
+        .any(|key| server.get(key).is_some_and(Value::is_string))
+}
+
 pub(super) fn record(server: &Value, launch: &Launch, output: &mut Vec<IntegrationLaunch>) {
     if matches!(launch, Launch::Ignore) {
         return;
     }
-    if server
-        .get("url")
-        .or_else(|| server.get("httpUrl"))
-        .is_some()
-    {
+    if has_http_url(server) {
         output.push(IntegrationLaunch::Http);
         return;
     }
@@ -128,13 +130,22 @@ mod tests {
             &mut launches,
         );
         record(
+            &json!({"serverUrl":"http://127.0.0.1:9123/mcp"}),
+            &Launch::Compatible,
+            &mut launches,
+        );
+        record(
             &json!({"command":"zg", "args":["--server", "--stdio", "--unknown"]}),
             &Launch::Compatible,
             &mut launches,
         );
         assert!(matches!(
             launches.as_slice(),
-            [IntegrationLaunch::Http, IntegrationLaunch::Unknown]
+            [
+                IntegrationLaunch::Http,
+                IntegrationLaunch::Http,
+                IntegrationLaunch::Unknown
+            ]
         ));
     }
 }

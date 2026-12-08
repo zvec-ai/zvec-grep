@@ -6,6 +6,16 @@ COUNTERS = ("prepared_batches", "native_runs", "native_rows", "padded_tokens",
 PEAKS = ("max_native_batch_rows", "max_padded_tokens", "native_inflight_peak")
 
 
+def validate_clients(benchmark, clients):
+    if benchmark is None:
+        return []
+    if (benchmark.get("schema_version") != 6 or benchmark.get("runtime_mode") != "server"
+            or benchmark.get("clients") != clients or benchmark.get("active_leases") != clients
+            or benchmark.get("cached_runtimes") != 1):
+        return ["expected K independent operation leases sharing one resident model"]
+    return []
+
+
 def validate_controls(benchmark, clients, server_concurrency=None, ort_thread_budget=None):
     if not benchmark:
         return []
@@ -53,9 +63,19 @@ def validate_execution(benchmark):
     if (execution.get("counter_scope") != "measured_embedding_phase"
             or execution.get("peak_scope") != "runtime_including_warmup"):
         errors.append("execution: missing counter or peak scope")
-    for name in ("effective_execution_concurrency", "admission_concurrency", "index_inflight_batches"):
+    for name in ("effective_execution_concurrency", "admission_concurrency"):
         if type(benchmark.get(name)) is not int or benchmark[name] < 1:
             errors.append(f"execution: invalid {name}")
+    if benchmark.get("fixed_batch") and measured["max_native_batch_rows"] > benchmark["batch_size"]:
+        errors.append("execution: fixed-batch profile merged request batches")
+    if benchmark.get("schema_version") == 6:
+        if measured["session_initializations"] or measured["pool_fallbacks"]:
+            errors.append("execution: session pool was reloaded during measurement")
+        if measured["global_intra_threads"] != benchmark.get("ort_thread_budget"):
+            errors.append("execution: global thread configuration differs from benchmark provenance")
+        return errors
+    if type(benchmark.get("index_inflight_batches")) is not int or benchmark["index_inflight_batches"] < 1:
+        errors.append("execution: invalid index_inflight_batches")
     if benchmark.get("client_mode") == "fixed":
         if type(benchmark.get("clients")) is not int or benchmark["clients"] < 1 or benchmark["clients"] != benchmark.get("index_inflight_batches"):
             errors.append("execution: invalid fixed client count")
@@ -74,8 +94,6 @@ def validate_execution(benchmark):
             errors.append("execution: global thread configuration differs from benchmark provenance")
         if measured["session_initializations"] or measured["pool_fallbacks"]:
             errors.append("execution: session pool was reloaded during measurement")
-    if benchmark.get("fixed_batch") and measured["max_native_batch_rows"] > benchmark["batch_size"]:
-        errors.append("execution: fixed-batch profile merged request batches")
     return errors
 
 
@@ -87,10 +105,11 @@ def execution_records(records):
         if execution is None:
             continue
         measured = execution["measured"]
+        caller_key = "clients" if benchmark.get("schema_version") == 6 else "index_inflight_batches"
         result.append(dict(measured,
             effective_execution_concurrency=benchmark.get("effective_execution_concurrency"),
             admission_concurrency=benchmark.get("admission_concurrency"),
-            index_inflight_batches=benchmark.get("index_inflight_batches"),
+            **{caller_key:benchmark.get(caller_key)},
             native_batch_rows_mean=(measured["native_rows"] / measured["native_runs"]
                                     if measured["native_runs"] else None),
             counter_scope=execution["counter_scope"], peak_scope=execution["peak_scope"]))
@@ -103,7 +122,8 @@ def execution_label(records):
     def values(name):
         return "/".join(sorted({f"{r[name]:g}" if isinstance(r.get(name), (int, float))
                                else str(r.get(name) or "N/A") for r in records}))
+    caller_key = "clients" if "clients" in records[0] else "index_inflight_batches"
     return (f'actual={values("actual_provider")} · Ceff={values("effective_execution_concurrency")} '
-            f'· K={values("index_inflight_batches")} · Q={values("admission_concurrency")} · sessions={values("session_count")} '
+            f'· K={values(caller_key)} · Q={values("admission_concurrency")} · sessions={values("session_count")} '
             f'· global intra-op={values("global_intra_threads")} '
             f'· native B={values("native_batch_rows_mean")}')

@@ -57,6 +57,7 @@ fn phase(name: &str, origin: Instant) {
 #[derive(Clone, serde::Serialize)]
 struct Row {
     id: usize,
+    client: usize,
     scheduled_ns: u64,
     issued_ns: u64,
     finished_ns: u64,

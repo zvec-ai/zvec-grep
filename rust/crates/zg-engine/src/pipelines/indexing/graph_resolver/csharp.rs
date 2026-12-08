@@ -12,7 +12,7 @@ use std::path::Path;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
-use super::{Outcome, Rule, RuleCaches, filter_compatible_hits, importing_dir, member_resolution};
+use super::{Outcome, Rule, RuleCaches, compatible_candidates, importing_dir, member_resolution};
 use crate::domain::{FileFormat, GraphEdgeKind, SymbolType, formats_for_path};
 use crate::storage::graph::{NameIndexEntry, Resolution, StoredPendingRef};
 use crate::storage::{IndexStore, ResolutionSnapshot};
@@ -200,10 +200,9 @@ pub(super) fn resolve_constructor(
     let Some(tail) = resolved_type.canonical_scope.rsplit("::").next() else {
         return Ok(Some(Outcome::Deferred));
     };
-    let Some(raw) = snapshot.lookup_candidates(tail) else {
+    let Some(compatible) = compatible_candidates(snapshot, tail, &stored.language) else {
         return Ok(Some(Outcome::Deferred));
     };
-    let compatible = filter_compatible_hits(snapshot, stored, raw, &mut caches.candidate_formats);
     let mut constructors = Vec::new();
     for hit in compatible {
         if !hit.is_constructor {
@@ -823,7 +822,7 @@ fn resolve_type_candidates<'s>(
     let Some((tail_name, tail_arity)) = parsed.tail() else {
         return Ok(None);
     };
-    let Some(raw) = snapshot.lookup_candidates(tail_name) else {
+    let Some(raw) = compatible_candidates(snapshot, tail_name, &stored.language) else {
         return Ok(None);
     };
     let head_path = parsed.canonical_names();
@@ -833,7 +832,7 @@ fn resolve_type_candidates<'s>(
     // 1. Language gate + type filter + internal-linkage filter + generic arity
     //    + path spelling filter.
     let mut candidates = Vec::new();
-    for hit in filter_compatible_hits(snapshot, stored, raw, &mut caches.candidate_formats) {
+    for hit in raw {
         if !is_type_candidate(hit) {
             continue;
         }
@@ -985,7 +984,7 @@ fn exists_strictly_inside_scope(
     let Some((tail_name, tail_arity)) = parsed.tail() else {
         return Ok(false);
     };
-    let Some(raw) = snapshot.lookup_candidates(tail_name) else {
+    let Some(raw) = compatible_candidates(snapshot, tail_name, &stored.language) else {
         return Ok(false);
     };
     let head_path = parsed.canonical_names();
@@ -999,7 +998,7 @@ fn exists_strictly_inside_scope(
     }
     let caller_project = project_for_file(snapshot, stored.file_id, caches);
     let owner_identity = type_identity(store, snapshot, &stored.reference.owner_id, caches)?;
-    for hit in filter_compatible_hits(snapshot, stored, raw, &mut caches.candidate_formats) {
+    for hit in raw {
         if !is_type_candidate(hit)
             || (hit.has_internal_linkage && hit.file_id != stored.file_id)
             || hit
@@ -1331,12 +1330,12 @@ fn same_type_entity_ids(
     let Some(tail) = canonical.rsplit("::").next() else {
         return Ok(ids);
     };
-    let Some(raw) = snapshot.lookup_candidates(tail) else {
+    let Some(raw) = compatible_candidates(snapshot, tail, &stored.language) else {
         return Ok(ids);
     };
     let caller_project = project_for_file(snapshot, enclosing_entry.file_id, caches);
     let identity = type_identity(store, snapshot, &enclosing_entry.entity_id, caches)?;
-    for candidate in filter_compatible_hits(snapshot, stored, raw, &mut caches.candidate_formats) {
+    for candidate in raw {
         if candidate.is_partial
             && type_identity(store, snapshot, &candidate.entity_id, caches)? == identity
             && (candidate.file_id == enclosing_entry.file_id

@@ -3,7 +3,7 @@
 mod support;
 
 use serde_json::{Value, json};
-use std::fs;
+use std::{fs, path::Path};
 use support::{EmbeddingServer, configure_remote_model, index_options};
 use zg_engine::{ZvecGrep, api::relationships::RelationshipOptions};
 
@@ -161,21 +161,25 @@ async fn check_case(case: Case) {
         fs::create_dir_all(path.parent().expect("source parent")).expect("source directory");
         fs::write(path, file.source).expect("write source");
     }
+    check_indexed_queries(&root, true, case.name, &case.queries).await;
+}
+
+async fn check_indexed_queries(root: &Path, rebuild: bool, case: &str, queries: &[Query]) {
     let engine = ZvecGrep::new();
-    let mut options = index_options(&root);
+    let mut options = index_options(root);
     options.graph_indexing = Some(true);
-    options.rebuild = true;
+    options.rebuild = rebuild;
     let indexed = engine.index(options).await;
     engine.close();
     let indexed = indexed.expect("index sources");
-    assert_eq!(indexed.files_failed, 0, "{}: {indexed:?}", case.name);
+    assert_eq!(indexed.files_failed, 0, "{case}: {indexed:?}");
 
     // Query a reopened store so the assertions cover persisted relationships.
     let engine = ZvecGrep::new();
     let mut errors = Vec::new();
-    for query in case.queries {
+    for query in queries {
         let options = RelationshipOptions {
-            root: Some(root.clone()),
+            root: Some(root.to_path_buf()),
             symbol: query.symbol.into(),
             limit: Some(50),
             globs: query.file.into_iter().map(Into::into).collect(),
@@ -197,7 +201,231 @@ async fn check_case(case: Case) {
         }
     }
     engine.close();
-    assert!(errors.is_empty(), "{}: {}", case.name, errors.join("\n"));
+    assert!(errors.is_empty(), "{case}: {}", errors.join("\n"));
+}
+
+#[tokio::test]
+async fn unrelated_language_types_preserve_inherited_and_typed_calls() {
+    let directory = tempfile::tempdir().expect("source workspace");
+    let root = directory.path().canonicalize().expect("canonical root");
+    let server = EmbeddingServer::start().expect("local embedding server");
+    configure_remote_model(&root, server.address).expect("embedding configuration");
+    fs::write(
+        root.join("example.py"),
+        "class PyBase:
+    def work(self): pass
+class Child(PyBase):
+    def emit(self): self.work()
+class Client:
+    def send(self): pass
+class Unrelated:
+    def work(self): pass
+    def send(self): pass
+def forward(client: Client): client.send()
+def ambiguous(x: Shared): x.send()
+",
+    )
+    .expect("write Python callers");
+    for module in ["one.py", "two.py"] {
+        fs::write(
+            root.join(module),
+            "class Shared:\n    def send(self): pass\n",
+        )
+        .expect("write same-language namesakes");
+    }
+    fs::write(
+        root.join("Example.java"),
+        "class Base { void notifyLater() {} }
+class JavaChild extends Base { void emit() { super.notifyLater(); } }
+class Unrelated { void notifyLater() {} }
+",
+    )
+    .expect("write Java caller");
+    let callees = |file, symbol, target| Query {
+        operation: "callees",
+        symbol,
+        file: Some(file),
+        expected: json!([{"name": symbol, "filePath": file, "edges": [
+            {"symbol": {"name": target, "filePath": file}}
+        ]}]),
+    };
+    let mut queries = vec![
+        callees("example.py", "Child::emit", "PyBase::work"),
+        callees("example.py", "forward", "Client::send"),
+        Query {
+            operation: "callees",
+            symbol: "ambiguous",
+            file: Some("example.py"),
+            expected: json!([{"name": "ambiguous", "edges": []}]),
+        },
+        callees("Example.java", "JavaChild::emit", "Base::notifyLater"),
+    ];
+    check_indexed_queries(&root, true, "before addition", &queries).await;
+
+    let cpp = root.join("example.cpp");
+    fs::write(
+        &cpp,
+        "struct CppBase { void work() {} };
+struct Child : CppBase { void emit() { this->work(); } };
+struct Unrelated { void work() {} };
+namespace decoy { struct Client {}; }
+struct JavaChild {};
+struct Base {};
+struct Shared {};
+",
+    )
+    .expect("add C++ namesakes");
+    queries.push(callees("example.cpp", "Child::emit", "CppBase::work"));
+    check_indexed_queries(&root, false, "incremental addition", &queries).await;
+    check_indexed_queries(&root, true, "mixed-language rebuild", &queries).await;
+    fs::remove_file(cpp).expect("remove C++ namesakes");
+    queries.pop();
+    check_indexed_queries(&root, false, "incremental removal", &queries).await;
+}
+
+#[tokio::test]
+async fn cpp_namespaces_and_using_members_ignore_python_classes() {
+    let directory = tempfile::tempdir().expect("workspace");
+    let root = directory.path().canonicalize().expect("canonical root");
+    let server = EmbeddingServer::start().expect("embedding server");
+    configure_remote_model(&root, server.address).expect("embedding configuration");
+    for (path, source) in [
+        ("api.h", "namespace service { void ping(); }\n"),
+        (
+            "api.cpp",
+            "#include \"api.h\"\nnamespace service { void ping() {} }\n",
+        ),
+        (
+            "caller.cpp",
+            "#include \"api.h\"\nnamespace service { void invoke() { ping(); } }\ntemplate<class T> struct Caller : Base<T> { using Base<T>::Run; void Call() { Run(); } };\n",
+        ),
+    ] {
+        fs::write(root.join(path), source).expect("write C++ sources");
+    }
+    let queries = [
+        Query {
+            operation: "callees",
+            symbol: "service::invoke",
+            expected: json!([{"edges":[{"symbol":{"name":"service::ping","filePath":"api.cpp"}}]}]),
+            ..Query::default()
+        },
+        Query {
+            operation: "callees",
+            symbol: "Caller::Call",
+            expected: json!([{"edges":[]}]),
+            ..Query::default()
+        },
+    ];
+    check_indexed_queries(&root, true, "C++ only", &queries).await;
+    let names = root.join("names.py");
+    fs::write(
+        &names,
+        "class service: pass\nclass Base:\n    def Run(self): pass\n",
+    )
+    .expect("write namesakes");
+    check_indexed_queries(&root, false, "Python classes added", &queries).await;
+    check_indexed_queries(&root, true, "mixed rebuild", &queries).await;
+    fs::remove_file(names).expect("remove namesakes");
+    check_indexed_queries(&root, false, "Python classes removed", &queries).await;
+}
+
+#[tokio::test]
+async fn go_receiver_types_ignore_other_languages_in_package() {
+    check_case(Case {
+        name: "Go receiver types",
+        files: vec![
+            SourceFile {
+                path: "go.mod",
+                source: "module example.com/project\n\ngo 1.23\n",
+            },
+            SourceFile {
+                path: "api/client.go",
+                source: "package api\n\
+                         type Client struct{}\nfunc (c Client) Run() {}\n\
+                         type Other struct{}\nfunc (o Other) Run() {}\n\
+                         func local(c Client) { c.Run() }\n",
+            },
+            SourceFile {
+                path: "other/client.go",
+                source: "package other\ntype Client struct{}\nfunc (c Client) Run() {}\n",
+            },
+            SourceFile {
+                path: "api/names.py",
+                source: "class Client: pass\n",
+            },
+            SourceFile {
+                path: "app.go",
+                source: "package app\nimport \"example.com/project/api\"\n\
+                         func imported(c api.Client) { c.Run() }\n",
+            },
+        ],
+        queries: ["local", "imported"]
+            .map(|symbol| Query {
+                operation: "callees",
+                symbol,
+                expected: json!([{"edges":[{"symbol":{
+                    "name": "Client::Run", "filePath": Path::new("api").join("client.go")
+                }}]}]),
+                ..Query::default()
+            })
+            .into(),
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn template_base_lookup_preserves_compatible_headers_and_ambiguity() {
+    check_case(Case {
+        name: "template base lookup",
+        files: vec![
+            SourceFile {
+                path: "include/base.h",
+                source: "template<class T> struct Base { void work() {} };",
+            },
+            SourceFile {
+                path: "child.cpp",
+                source: r#"#include "include/base.h"
+#include "one.hpp"
+#include "two.hpp"
+using namespace one;
+using namespace two;
+template<class T> struct Middle : Base<T> {};
+struct Child : Middle<int> { void emit() { this->work(); } };
+struct Other { void work() {} };
+struct Uncertain : Missing<int> { void emit() { this->work(); } };
+"#,
+            },
+            SourceFile {
+                path: "one.hpp",
+                source: "namespace one { template<class T> struct Missing { void work() {} }; }",
+            },
+            SourceFile {
+                path: "two.hpp",
+                source: "namespace two { template<class T> struct Missing { void work() {} }; }",
+            },
+            SourceFile {
+                path: "names.py",
+                source: "class Base: pass\nclass Middle: pass\n",
+            },
+        ],
+        queries: vec![
+            Query {
+                operation: "callees",
+                symbol: "Child::emit",
+                expected: json!([{"name":"Child::emit", "edges":[{"symbol":{
+                    "name":"Base::work", "filePath":Path::new("include").join("base.h")
+                }}]}]),
+                ..Query::default()
+            },
+            Query {
+                operation: "callees",
+                symbol: "Uncertain::emit",
+                expected: json!([{"name":"Uncertain::emit", "edges":[]}]),
+                ..Query::default()
+            },
+        ],
+    })
+    .await;
 }
 
 // Compare the declared fields without imposing result order. Consume each

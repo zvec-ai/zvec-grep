@@ -46,7 +46,7 @@ pub enum IndexStreamEvent {
 #[serde(rename_all = "snake_case", tag = "kind", content = "reply")]
 pub enum DaemonReply {
     IndexSetup(zg_engine::api::index::setup::IndexSetup),
-    Context(Box<ContextResult>),
+    Context(Box<DaemonContextReply>),
     Callers(RelationshipResult),
     Callees(RelationshipResult),
     Index(Box<IndexResult>),
@@ -55,6 +55,29 @@ pub enum DaemonReply {
     GrantIndexAuthorization,
     DropIndex(bool),
     Info(Box<InfoResult>),
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct DaemonContextReply {
+    #[serde(flatten)]
+    pub result: ContextResult,
+    /// The queried index had continuous, reconciled watcher coverage during the read.
+    #[serde(default)]
+    pub watcher_reconciled: bool,
+}
+
+impl DaemonContextReply {
+    #[must_use]
+    pub fn checked_workspace_status(&self) -> &'static str {
+        if self.watcher_reconciled
+            && self.result.freshness.as_deref() == Some("fresh")
+            && self.result.indexing.is_none()
+        {
+            "fresh"
+        } else {
+            "possibly_stale"
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -303,6 +326,34 @@ mod tests {
         assert_eq!(decoded, command);
         encoded["request"]["name"] = serde_json::json!("obsolete");
         assert!(serde_json::from_value::<DaemonCommand>(encoded).is_err());
+    }
+
+    #[test]
+    fn checked_workspace_requires_watcher_coverage_and_healthy_indexing() {
+        let mut wire = serde_json::json!({
+            "query": "needle", "root": "/workspace", "source": "index",
+            "coverage": "ranked_sample", "items": [], "group_results": [],
+            "diagnostics": { "timings": [] }, "freshness": "fresh"
+        });
+        let status = |wire: &serde_json::Value| {
+            serde_json::from_value::<super::DaemonContextReply>(wire.clone())
+                .expect("context reply")
+                .checked_workspace_status()
+        };
+        assert_eq!(
+            status(&wire),
+            "possibly_stale",
+            "older daemon without watcher evidence"
+        );
+        wire["watcher_reconciled"] = true.into();
+        assert_eq!(status(&wire), "fresh");
+        wire["indexing"] = serde_json::json!({"state": "failed"});
+        assert_eq!(status(&wire), "possibly_stale");
+        wire["indexing"] = serde_json::Value::Null;
+        wire["freshness"] = "possibly_stale".into();
+        assert_eq!(status(&wire), "possibly_stale");
+        serde_json::from_value::<super::ContextResult>(wire)
+            .expect("older client can decode the extended reply");
     }
 
     #[test]

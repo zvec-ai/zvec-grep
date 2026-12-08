@@ -16,8 +16,8 @@ mod tests;
 use super::{
     AliasBinding, ClassScope, Entry, HashSet, IndexStore, NameIndexEntry, Outcome, Resolution,
     ResolutionSnapshot, Rule, RuleCaches, StoredPendingRef, SymbolType, alias_target_file,
-    bind_hierarchy_member, collect_base_scopes, declares_in, filter_compatible_hits, importing_dir,
-    is_type_scope, member_resolution, shadows_import, visible_scopes,
+    bind_hierarchy_member, collect_base_scopes, declares_in, importing_dir, is_type_scope,
+    member_resolution, shadows_import, visible_scopes,
 };
 
 #[derive(Clone)]
@@ -246,43 +246,35 @@ fn type_definition(
         else {
             return Ok(None);
         };
-        let candidates: Vec<_> = filter_compatible_hits(
-            snapshot,
-            stored,
-            snapshot.lookup_candidates(short).unwrap_or_default(),
-            &mut caches.candidate_formats,
-        )
-        .into_iter()
-        .filter(|hit| {
-            hit.symbol_type
-                .is_some_and(|kind| is_type_scope(kind) || kind == SymbolType::Alias)
-                && snapshot
-                    .file_path(hit.file_id)
-                    .is_some_and(|path| importing_dir(path) == directory)
-        })
-        .collect();
+        let candidates: Vec<_> = super::compatible_candidates(snapshot, short, &stored.language)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|hit| {
+                hit.symbol_type
+                    .is_some_and(|kind| is_type_scope(kind) || kind == SymbolType::Alias)
+                    && snapshot
+                        .file_path(hit.file_id)
+                        .is_some_and(|path| importing_dir(path) == directory)
+            })
+            .collect();
         return Ok(match candidates.as_slice() {
             [hit] => Some((*hit).clone()),
             _ => None,
         });
     }
     name = name.trim();
-    let candidates: Vec<_> = filter_compatible_hits(
-        snapshot,
-        stored,
-        snapshot.lookup_candidates(name).unwrap_or_default(),
-        &mut caches.candidate_formats,
-    )
-    .into_iter()
-    .filter(|hit| {
-        hit.symbol_type
-            .is_some_and(|kind| is_type_scope(kind) || kind == SymbolType::Alias)
-            && snapshot
-                .file_path(hit.file_id)
-                .zip(snapshot.file_path(binding.file_id))
-                .is_some_and(|(left, right)| importing_dir(left) == importing_dir(right))
-    })
-    .collect();
+    let candidates: Vec<_> = super::compatible_candidates(snapshot, name, &stored.language)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|hit| {
+            hit.symbol_type
+                .is_some_and(|kind| is_type_scope(kind) || kind == SymbolType::Alias)
+                && snapshot
+                    .file_path(hit.file_id)
+                    .zip(snapshot.file_path(binding.file_id))
+                    .is_some_and(|(left, right)| importing_dir(left) == importing_dir(right))
+        })
+        .collect();
     Ok(match candidates.as_slice() {
         [hit] => Some((*hit).clone()),
         _ => None,
@@ -300,10 +292,9 @@ fn java_type_definition(
 ) -> crate::EngineResult<Option<NameIndexEntry>> {
     let name = binding.ty.replace('.', "::");
     let short = name.rsplit("::").next().unwrap_or(&name);
-    let candidates: Vec<_> = snapshot
-        .lookup_candidates(short)
+    let candidates: Vec<_> = super::compatible_candidates(snapshot, short, &stored.language)
         .unwrap_or_default()
-        .iter()
+        .into_iter()
         .filter(|hit| hit.symbol_type.is_some_and(is_type_scope))
         .collect();
     let local: Vec<_> = candidates
@@ -931,10 +922,14 @@ fn resolve_member(
     if stored.language == "go" {
         return Ok(None);
     }
-    let root = ClassScope::at(snapshot, owner.qualified_name.clone(), Some(owner.file_id));
+    let root = ClassScope::at(
+        snapshot,
+        owner.qualified_name.clone(),
+        Some(owner.file_id),
+        &stored.language,
+    );
     let mut scopes = vec![root.clone()];
-    let branched =
-        collect_base_scopes(store, snapshot, &root, &mut scopes, &mut HashSet::new(), 8)?;
+    let branched = collect_base_scopes(store, snapshot, &root, &mut scopes, &stored.language, 8)?;
     let hierarchy_hits: Vec<_> = hits
         .iter()
         .filter(|hit| {
@@ -1138,10 +1133,9 @@ fn go_symbol_at(
     let Some(directory) = go_import_directory(store, snapshot, caches, file, package)? else {
         return Ok(None);
     };
-    let candidates: Vec<_> = snapshot
-        .lookup_candidates(short)
+    let candidates: Vec<_> = super::compatible_candidates(snapshot, short, "go")
         .unwrap_or_default()
-        .iter()
+        .into_iter()
         .filter(|hit| {
             snapshot
                 .file_path(hit.file_id)

@@ -757,7 +757,10 @@ fn llama_context_params(architecture: &str, profile: LlamaContextProfile) -> Lla
         .with_n_threads_batch(profile.threads)
         .with_embeddings(true);
     // Each context processes one complete input at a time.
-    if matches!(architecture, "gemma-embedding" | "qwen3") {
+    if matches!(
+        architecture,
+        "gemma-embedding" | "gemma-embedding2" | "qwen3"
+    ) {
         params.with_kv_unified(true)
     } else {
         params
@@ -765,7 +768,7 @@ fn llama_context_params(architecture: &str, profile: LlamaContextProfile) -> Lla
 }
 
 fn llama_micro_batch_capacity(architecture: &str, batch_capacity: u32) -> u32 {
-    if architecture == "gemma-embedding" {
+    if matches!(architecture, "gemma-embedding" | "gemma-embedding2") {
         // The non-causal encoder must process the whole input in one physical
         // batch. Splitting at 256 tokens triggers a native assertion.
         batch_capacity.max(1)
