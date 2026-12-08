@@ -285,6 +285,13 @@ struct RuleCaches {
     javascript_imports: HashMap<u32, Arc<[bindings::JavascriptImport]>>,
     /// Per-sweep C# project, containment, and `using` alias caches.
     csharp: csharp::CSharpCaches,
+    /// One class scope's placement. The name index and the path snapshot stay
+    /// fixed while a sweep runs, so every reference naming the same scope in
+    /// the same file reads the same answer; the receiver rules ask the question
+    /// for every call and this memo prices the candidate scan once per scope.
+    /// The reference format joins the key because the same spelling is filtered
+    /// against different candidate languages per caller.
+    class_scopes: HashMap<(String, Option<u32>, Option<FileFormat>), ClassPlacement>,
 }
 
 impl RuleCaches {
@@ -299,6 +306,35 @@ impl RuleCaches {
             Entry::Occupied(entry) => Arc::clone(entry.get()),
             Entry::Vacant(entry) => Arc::clone(entry.insert(store.import_references(file)?.into())),
         })
+    }
+
+    /// The class scope a name means where it is written in `file_hint`, read
+    /// once per sweep.
+    ///
+    /// A member call and the class owning it are declared in one file, so the
+    /// enclosing class and every receiver type recur across a file's calls;
+    /// the candidate scan that places the name is memoized by the scope and
+    /// the hint instead of repeating for each reference.
+    fn class_scope(
+        &mut self,
+        snapshot: &ResolutionSnapshot,
+        name: String,
+        file_hint: Option<u32>,
+        language: &str,
+    ) -> ClassScope {
+        let key = (name.clone(), file_hint, FileFormat::parse(language));
+        let placement = if let Some(known) = self.class_scopes.get(&key) {
+            known.clone()
+        } else {
+            let placement = class_placement(snapshot, &name, file_hint, language);
+            self.class_scopes.insert(key, placement.clone());
+            placement
+        };
+        ClassScope {
+            name,
+            declared_in: placement.declared_in,
+            entity: placement.entity,
+        }
     }
 }
 
@@ -2365,21 +2401,6 @@ struct ClassScope {
 }
 
 impl ClassScope {
-    /// The scope a class name means at a point that names `file_hint` as the
-    /// file it is written in.
-    fn at(
-        snapshot: &ResolutionSnapshot,
-        name: String,
-        file_hint: Option<u32>,
-        language: &str,
-    ) -> Self {
-        Self {
-            declared_in: class_declaration_file(snapshot, &name, file_hint, language),
-            entity: class_entity_id(snapshot, &name, language),
-            name,
-        }
-    }
-
     /// Whether both scopes address the same class. A declaring file decides
     /// whenever both are known; the name alone is the fallback for scopes the
     /// index cannot place.
@@ -2457,6 +2478,34 @@ fn bind_nearest_member(
         }
     }
     None
+}
+
+/// What one scope says about the member a call names.
+///
+/// The three answers are the ones `bind_nearest_member` acts on, split apart so
+/// a lazy walk can tell "this level is silent, look deeper" from "this level
+/// decides, and its answer is ambiguous".
+enum MemberLookup {
+    /// The scope declares the member exactly once.
+    Bound(Resolution),
+    /// The scope declares several: overloads this rule cannot separate, so the
+    /// call stays pending rather than reaching an ancestor.
+    Ambiguous,
+    /// The scope declares no member by that name.
+    Absent,
+}
+
+fn member_in_scope(
+    snapshot: &ResolutionSnapshot,
+    stored: &StoredPendingRef,
+    hits: &[&NameIndexEntry],
+    scope: &ClassScope,
+) -> MemberLookup {
+    match declarations_in(snapshot, hits, scope, &stored.language).as_slice() {
+        [] => MemberLookup::Absent,
+        [hit] => MemberLookup::Bound(member_resolution(stored, hit)),
+        _ => MemberLookup::Ambiguous,
+    }
 }
 
 /// Binds a member call across the hierarchy `caller` heads, reading `scopes`
@@ -2576,30 +2625,72 @@ fn resolve_receiver_class(
     }
     // The call site is written inside this class, so its own file is the
     // evidence that tells the class apart from a namesake in another module.
-    let root = ClassScope::at(snapshot, enclosing, Some(stored.file_id), &stored.language);
-    let mut scopes = if superclass {
-        Vec::new()
-    } else {
-        vec![root.clone()]
-    };
-    let branched = collect_base_scopes(
-        store,
-        snapshot,
-        &root,
-        &mut scopes,
-        &stored.language,
-        // `super` addresses the direct bases only; a self receiver walks the
-        // whole chain a fixed number of hops out.
-        if superclass { 1 } else { 8 },
-    )?;
-    Ok(bind_hierarchy_member(
-        snapshot,
-        stored,
-        hits,
-        (!superclass).then_some(&root),
-        &scopes,
-        branched,
-    ))
+    let root = caches.class_scope(snapshot, enclosing, Some(stored.file_id), &stored.language);
+    // `super` addresses the direct bases only; a self receiver walks the whole
+    // chain a fixed number of hops out.
+    let remaining = if superclass { 1 } else { 8 };
+    if stored.language == "python" {
+        // A Python hierarchy that branches reads whole: which bases declare the
+        // member, not just the nearest one, decides the answer.
+        let mut scopes = if superclass {
+            Vec::new()
+        } else {
+            vec![root.clone()]
+        };
+        let branched = collect_base_scopes(
+            store,
+            snapshot,
+            caches,
+            &root,
+            &mut scopes,
+            &stored.language,
+            remaining,
+        )?;
+        return Ok(bind_hierarchy_member(
+            snapshot,
+            stored,
+            hits,
+            (!superclass).then_some(&root),
+            &scopes,
+            branched,
+        ));
+    }
+    // Every other language reads the same walk nearest first and stops at the
+    // first scope declaring the member, so expanding the whole chain before
+    // asking only pays for bases the answer never reaches. Expand a level,
+    // ask, and expand again only when the level answered nothing.
+    if !superclass {
+        match member_in_scope(snapshot, stored, hits, &root) {
+            MemberLookup::Bound(resolution) => return Ok(Some(resolution)),
+            MemberLookup::Ambiguous => return Ok(None),
+            MemberLookup::Absent => {}
+        }
+    }
+    let mut visited = HashSet::new();
+    visited.insert(root.entity.clone().unwrap_or_else(|| root.name.clone()));
+    let mut frontier = vec![root];
+    for _ in 0..remaining {
+        let (next, _) = expand_base_level(
+            store,
+            snapshot,
+            caches,
+            &frontier,
+            &mut visited,
+            &stored.language,
+        )?;
+        if next.is_empty() {
+            return Ok(None);
+        }
+        for scope in &next {
+            match member_in_scope(snapshot, stored, hits, scope) {
+                MemberLookup::Bound(resolution) => return Ok(Some(resolution)),
+                MemberLookup::Ambiguous => return Ok(None),
+                MemberLookup::Absent => {}
+            }
+        }
+        frontier = next;
+    }
+    Ok(None)
 }
 
 /// Whether a bare call is shadowed by an in-scope parameter or local variable
@@ -2716,7 +2807,15 @@ fn resolve_receiver_typed(
         ));
     };
     let mut scopes = vec![root.clone()];
-    let branched = collect_base_scopes(store, snapshot, &root, &mut scopes, &stored.language, 8)?;
+    let branched = collect_base_scopes(
+        store,
+        snapshot,
+        caches,
+        &root,
+        &mut scopes,
+        &stored.language,
+        8,
+    )?;
     Ok(bind_hierarchy_member(
         snapshot,
         stored,
@@ -2754,7 +2853,7 @@ fn resolve_using_member(
     else {
         return Ok(None);
     };
-    for scope in owner_class_scopes(store, snapshot, stored)? {
+    for scope in owner_class_scopes(store, snapshot, stored, caches)? {
         let Some(entity) = scope.entity.as_deref() else {
             continue;
         };
@@ -3396,6 +3495,7 @@ fn owner_class_scopes(
     store: &IndexStore,
     snapshot: &ResolutionSnapshot,
     stored: &StoredPendingRef,
+    caches: &mut RuleCaches,
 ) -> crate::EngineResult<Vec<ClassScope>> {
     let mut scopes = Vec::new();
     let Some(owner) = snapshot.entity_record(&stored.reference.owner_id) else {
@@ -3418,7 +3518,15 @@ fn owner_class_scopes(
             name: enclosing.to_owned(),
         };
         scopes.push(root.clone());
-        collect_base_scopes(store, snapshot, &root, &mut scopes, &stored.language, 8)?;
+        collect_base_scopes(
+            store,
+            snapshot,
+            caches,
+            &root,
+            &mut scopes,
+            &stored.language,
+            8,
+        )?;
     }
     Ok(scopes)
 }
@@ -3438,7 +3546,7 @@ fn member_type_of(
     receiver: &str,
     caches: &mut RuleCaches,
 ) -> crate::EngineResult<Option<String>> {
-    for scope in owner_class_scopes(store, snapshot, stored)? {
+    for scope in owner_class_scopes(store, snapshot, stored, caches)? {
         let Some(entity) = scope.entity.as_deref() else {
             continue;
         };
@@ -3475,11 +3583,12 @@ fn class_scope_hits<'a>(
     stored: &StoredPendingRef,
     head: &str,
     hits: &[&'a NameIndexEntry],
+    caches: &mut RuleCaches,
 ) -> crate::EngineResult<Option<Vec<&'a NameIndexEntry>>> {
     if !matches!(stored.language.as_str(), "c" | "cpp") {
         return Ok(None);
     }
-    for scope in owner_class_scopes(store, snapshot, stored)? {
+    for scope in owner_class_scopes(store, snapshot, stored, caches)? {
         let nested = format!("{}::{head}", scope.name);
         let found: Vec<&NameIndexEntry> = hits
             .iter()
@@ -3660,7 +3769,7 @@ fn type_root_scope_in(
             // A class the call is written in answers the name before the
             // namespaces around it do; the enclosing-scope reading applies
             // only when neither the class nor its bases declares it.
-            let hits = match class_scope_hits(store, snapshot, stored, &head, &hits)? {
+            let hits = match class_scope_hits(store, snapshot, stored, &head, &hits, caches)? {
                 Some(nested) => nested,
                 None => enclosing_scope_hits(snapshot, stored, hits),
             };
@@ -3708,7 +3817,7 @@ fn type_root_scope_in(
                 .next()
                 .filter(|first| files.all(|file| file == *first))
         };
-        return Ok(Some(ClassScope::at(
+        return Ok(Some(caches.class_scope(
             snapshot,
             type_scope,
             single_file,
@@ -3965,7 +4074,15 @@ fn member_of_type(
         return Ok(None);
     };
     let mut scopes = vec![root.clone()];
-    collect_base_scopes(store, snapshot, &root, &mut scopes, &stored.language, 8)?;
+    collect_base_scopes(
+        store,
+        snapshot,
+        caches,
+        &root,
+        &mut scopes,
+        &stored.language,
+        8,
+    )?;
     for scope in &scopes {
         let Some(entity) = scope.entity.as_deref() else {
             continue;
@@ -4255,69 +4372,94 @@ fn imported_binding_target<'a>(
 fn collect_base_scopes(
     store: &IndexStore,
     snapshot: &ResolutionSnapshot,
+    caches: &mut RuleCaches,
     root: &ClassScope,
     scopes: &mut Vec<ClassScope>,
     language: &str,
     remaining: usize,
 ) -> crate::EngineResult<bool> {
-    // A base is reached through its own entity, so every scope this walk adds
-    // starts from that exact entity; only the root may fall back to the name.
     let mut frontier = vec![root.clone()];
     let mut visited = HashSet::new();
     visited.insert(root.entity.clone().unwrap_or_else(|| root.name.clone()));
     let mut branched = false;
     for _ in 0..remaining {
-        let mut bases = Vec::new();
-        for scope in &frontier {
-            let class_id = scope
-                .entity
-                .clone()
-                .or_else(|| class_entity_id(snapshot, &scope.name, language));
-            let Some(class_id) = class_id else {
-                continue;
-            };
-            let (resolved, pending) = store.inheritance_bases(&class_id)?;
-            // Clauses, not resolved bases: a base the index cannot place still
-            // occupies a position in the order the language searches.
-            branched |= resolved.len() + pending.len() > 1;
-            let mut declared = resolved;
-            for name in pending {
-                // A base spelled as an application (`Impl<T...>`) is looked up
-                // by the class name: the arguments say which specialization,
-                // not which class.
-                let lookup = type_head(&name);
-                // Hidden candidates must not turn an ambiguous base name into
-                // a seemingly unique ancestor.
-                let candidates = prefer_definitions(
-                    compatible_candidates(snapshot, &lookup, language).unwrap_or_default(),
-                );
-                if let [hit] = candidates.as_slice() {
-                    declared.push(hit.entity_id.clone());
-                }
-            }
-            bases.extend(declared);
-        }
-        let mut next = Vec::new();
-        for base_id in bases {
-            let Some(base) = snapshot.entity_record(&base_id) else {
-                continue;
-            };
-            let scope = ClassScope {
-                entity: Some(base_id),
-                ..ClassScope::at(snapshot, base.qualified_name.clone(), None, language)
-            };
-            let key = scope.entity.clone().unwrap_or_else(|| scope.name.clone());
-            if visited.insert(key) {
-                scopes.push(scope.clone());
-                next.push(scope);
-            }
-        }
+        let (next, level_branched) =
+            expand_base_level(store, snapshot, caches, &frontier, &mut visited, language)?;
+        branched |= level_branched;
         if next.is_empty() {
             break;
         }
+        scopes.extend(next.iter().cloned());
         frontier = next;
     }
     Ok(branched)
+}
+
+/// Appends the next level of bases reached from `frontier`, nearest first.
+///
+/// A base is reached through its own entity, so every scope this walk adds
+/// starts from that exact entity; only the root may fall back to the name.
+///
+/// Returns the scopes this level added and whether any class on it declares
+/// several bases — the condition under which distance stops being the
+/// language's own lookup order.
+///
+/// # Errors
+/// Propagates graph storage failures.
+fn expand_base_level(
+    store: &IndexStore,
+    snapshot: &ResolutionSnapshot,
+    caches: &mut RuleCaches,
+    frontier: &[ClassScope],
+    visited: &mut HashSet<String>,
+    language: &str,
+) -> crate::EngineResult<(Vec<ClassScope>, bool)> {
+    let mut bases = Vec::new();
+    let mut branched = false;
+    for scope in frontier {
+        let class_id = scope
+            .entity
+            .clone()
+            .or_else(|| class_entity_id(snapshot, &scope.name, language));
+        let Some(class_id) = class_id else {
+            continue;
+        };
+        let (resolved, pending) = store.inheritance_bases(&class_id)?;
+        // Clauses, not resolved bases: a base the index cannot place still
+        // occupies a position in the order the language searches.
+        branched |= resolved.len() + pending.len() > 1;
+        let mut declared = resolved;
+        for name in pending {
+            // A base spelled as an application (`Impl<T...>`) is looked up
+            // by the class name: the arguments say which specialization,
+            // not which class.
+            let lookup = type_head(&name);
+            // Hidden candidates must not turn an ambiguous base name into
+            // a seemingly unique ancestor.
+            let candidates = prefer_definitions(
+                compatible_candidates(snapshot, &lookup, language).unwrap_or_default(),
+            );
+            if let [hit] = candidates.as_slice() {
+                declared.push(hit.entity_id.clone());
+            }
+        }
+        bases.extend(declared);
+    }
+    let mut next = Vec::new();
+    for base_id in bases {
+        let Some(base) = snapshot.entity_record(&base_id) else {
+            continue;
+        };
+        let scope = ClassScope {
+            entity: Some(base_id),
+            ..caches.class_scope(snapshot, base.qualified_name.clone(), None, language)
+        };
+        let key = scope.entity.clone().unwrap_or_else(|| scope.name.clone());
+        if visited.insert(key) {
+            next.push(scope);
+        }
+    }
+    Ok((next, branched))
 }
 
 /// The entity whose qualified name spells `class_scope`, addressed through
@@ -4338,12 +4480,41 @@ fn class_entity_in(
     file_hint: Option<u32>,
     language: &str,
 ) -> Option<String> {
+    entity_of(
+        spelled_candidates(snapshot, class_scope, language)?,
+        file_hint,
+    )
+}
+
+/// `class_entity_in` for a scope no single file hints at.
+fn class_entity_id(
+    snapshot: &ResolutionSnapshot,
+    class_scope: &str,
+    language: &str,
+) -> Option<String> {
+    class_entity_in(snapshot, class_scope, None, language)
+}
+
+/// The candidates whose qualified name spells `class_scope` exactly, addressed
+/// through its last `::` segment and filtered to the reference's language.
+fn spelled_candidates<'a>(
+    snapshot: &'a ResolutionSnapshot,
+    class_scope: &str,
+    language: &str,
+) -> Option<Vec<&'a NameIndexEntry>> {
     let tail = class_scope.rsplit("::").next()?;
-    let hits = compatible_candidates(snapshot, tail, language)?;
-    let spelled: Vec<&NameIndexEntry> = hits
-        .into_iter()
-        .filter(|hit| hit.qualified_name == class_scope)
-        .collect();
+    Some(
+        compatible_candidates(snapshot, tail, language)?
+            .into_iter()
+            .filter(|hit| hit.qualified_name == class_scope)
+            .collect(),
+    )
+}
+
+/// The entity the candidates `spelled` narrow to, preferring a type
+/// declaration over a scope carrying the name over and a definition over a
+/// prototype. A hint file outranks the workspace whenever it spells the name.
+fn entity_of(spelled: Vec<&NameIndexEntry>, file_hint: Option<u32>) -> Option<String> {
     let declared: Vec<&NameIndexEntry> = spelled
         .iter()
         .copied()
@@ -4360,20 +4531,66 @@ fn class_entity_in(
         .filter(|hit| file_hint == Some(hit.file_id))
         .collect();
     let matched = if in_file.is_empty() { matched } else { in_file };
-    let matched = prefer_definitions(matched);
-    if let [hit] = matched.as_slice() {
-        return Some(hit.entity_id.clone());
+    match prefer_definitions(matched).as_slice() {
+        [hit] => Some(hit.entity_id.clone()),
+        _ => None,
     }
-    None
 }
 
-/// `class_entity_in` for a scope no single file hints at.
-fn class_entity_id(
+/// The file declaring the class the candidates spell, for a reference written
+/// in `file_hint`.
+///
+/// Only the declarations that introduce the name locate the class. A scope
+/// that carries the name over from the type it belongs to (Rust's `impl
+/// Target`) sits wherever its implementation is written, which says nothing
+/// about where the class is declared; a name no entity declares as a type
+/// falls back to every entity spelling it.
+fn declared_in_of(spelled: &[&NameIndexEntry], file_hint: Option<u32>) -> Option<u32> {
+    let types: Vec<u32> = spelled
+        .iter()
+        .filter(|hit| hit.declares_type)
+        .map(|hit| hit.file_id)
+        .collect();
+    let declaring: HashSet<u32> = if types.is_empty() {
+        spelled.iter().map(|hit| hit.file_id).collect()
+    } else {
+        types.into_iter().collect()
+    };
+    match file_hint.filter(|hint| declaring.contains(hint)) {
+        Some(hint) => Some(hint),
+        None if declaring.len() == 1 => declaring.into_iter().next(),
+        None => None,
+    }
+}
+
+/// What the name index says about one class scope: the file whose declaration
+/// the scope means and the entity an inheritance walk starts from.
+#[derive(Clone, Default)]
+struct ClassPlacement {
+    declared_in: Option<u32>,
+    entity: Option<String>,
+}
+
+/// Places a class scope from one scan of its candidates.
+///
+/// Both answers a `ClassScope` needs come from the same candidate list, so
+/// reading them together halves the scans the hierarchy rules repeat for every
+/// receiver. The entity is placed workspace-wide, the way every scope but a
+/// walked base reads it: the declaring file the hint yields already says which
+/// namesake the scope means.
+fn class_placement(
     snapshot: &ResolutionSnapshot,
     class_scope: &str,
+    file_hint: Option<u32>,
     language: &str,
-) -> Option<String> {
-    class_entity_in(snapshot, class_scope, None, language)
+) -> ClassPlacement {
+    let Some(spelled) = spelled_candidates(snapshot, class_scope, language) else {
+        return ClassPlacement::default();
+    };
+    ClassPlacement {
+        declared_in: declared_in_of(&spelled, file_hint),
+        entity: entity_of(spelled, None),
+    }
 }
 
 /// The file that declares the class `class_scope` for a reference written in
@@ -4393,36 +4610,10 @@ fn class_declaration_file(
     file_hint: Option<u32>,
     language: &str,
 ) -> Option<u32> {
-    let tail = class_scope.rsplit("::").next()?;
-    let hits = compatible_candidates(snapshot, tail, language)?;
-    let spelled: Vec<&NameIndexEntry> = hits
-        .into_iter()
-        .filter(|hit| hit.qualified_name == class_scope)
-        .collect();
-    // Only the declarations that introduce the name locate the class. A scope
-    // that carries the name over from the type it belongs to (Rust's `impl
-    // Target`) sits wherever its implementation is written, which says nothing
-    // about where the class is declared; a name no entity declares as a type
-    // falls back to every entity spelling it.
-    let declaring: HashSet<u32> = {
-        let types: Vec<u32> = spelled
-            .iter()
-            .filter(|hit| hit.declares_type)
-            .map(|hit| hit.file_id)
-            .collect();
-        if types.is_empty() {
-            spelled.iter().map(|hit| hit.file_id).collect()
-        } else {
-            types.into_iter().collect()
-        }
-    };
-    if let Some(hint) = file_hint.filter(|hint| declaring.contains(hint)) {
-        return Some(hint);
-    }
-    if declaring.len() == 1 {
-        return declaring.into_iter().next();
-    }
-    None
+    declared_in_of(
+        &spelled_candidates(snapshot, class_scope, language)?,
+        file_hint,
+    )
 }
 
 /// Binds a qualified call (`Class::method()`) to the entity whose
