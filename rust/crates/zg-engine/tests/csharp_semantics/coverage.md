@@ -17,6 +17,7 @@ The contract is a correct, visible target or an unresolved call when evidence is
 | Query expression locals | Initial-source out variables remain visible; explicitly typed pattern/out variables resolve inside their clause | Implicit lambda locals cannot leak into a later clause or outside the query | `csharp_query_expression_locals_stay_in_their_implicit_lambda` |
 | Qualified name heads | Bind the nearest type or namespace before looking up its members | An absent nested target cannot retry the same head in an outer scope or alias | `csharp_qualified_paths_bind_the_nearest_head_before_the_tail` |
 | Qualified name visibility | Apply project and file-local preference to each enclosing type | A shadowed type cannot supply a nested member even when the full spelling matches | `csharp_qualified_paths_respect_file_local_head_precedence` |
+| Type/namespace conflicts | Local namespace extends imported namespaces; local type shadows imported namespace | Imported type and namespace candidates cannot bypass the local prefix choice | `csharp_type_and_namespace_heads_obey_project_precedence` |
 
 Additional project-reader unit cases cover normalized identity, matching versus unrelated changes, ordering, disabled metadata and unknown expressions. Integration checks reopen persisted stores. Incremental source and project changes must agree with rebuilds.
 
@@ -26,12 +27,15 @@ No full MSBuild evaluation, compiler type inference, ordinary namespace-import o
 
 Unmodeled imports and base lists are explicit lookup barriers rather than permission to select an enclosing namesake. Query scopes follow the [C# query translation rules](https://learn.microsoft.com/en-us/dotnet/csharp/language-reference/language-specification/expressions#12233-query-expression-translation): join keys have separate range variables, and a continuation ends the previous query body.
 
+Type/namespace prefix selection follows the local-declaration precedence described by [CS0435, CS0436 and CS0437](https://learn.microsoft.com/en-us/dotnet/csharp/language-reference/compiler-messages/using-directive-errors#namespace-and-type-naming-conflicts).
+
 | Incremental contract | Changes | Test |
 | --- | --- | --- |
 | Source refresh equals rebuild | Conditional aliases true → false → unknown, with top-level local calls | `csharp_semantic_refresh_matches_rebuild` |
 | Unchanged caller refresh equals rebuild | Target declarations true → false → unknown → true, caller file unchanged | `csharp_conditional_target_refresh_requeues_unchanged_callers` |
 | Project refresh equals rebuild | Add/disable project references without editing callers | `csharp_project_reference_changes_requeue_unchanged_callers` |
 | Partial inheritance refresh equals rebuild | Add/remove a base list in another partial declaration, caller file unchanged | `csharp_partial_base_changes_requeue_unchanged_callers` |
+| Namespace refresh equals rebuild | Add/remove a dotted namespace in another file that shadows an outer alias | `csharp_dotted_namespace_changes_requeue_unchanged_alias_callers` |
 
 Grammar inventory for local patterns: `declaration_pattern` and explicit `recursive_pattern` provide their written type; `var_pattern`, untyped `recursive_pattern`, `list_pattern`, `parenthesized_variable_designation` and `tuple_pattern` provide name occupancy without inferred types. Nested patterns are visited independently. Discards and property labels do not declare local variables.
 

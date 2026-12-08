@@ -1040,8 +1040,8 @@ fn prefer_type_candidates<'s>(
     candidates
 }
 
-/// Every type qualifier has its own visibility choice. A file-local or
-/// same-project Q without Worker cannot expose a different Q's nested Worker.
+/// Each prefix selects a type or namespace before its members are considered.
+/// Local declarations win over imported declarations of either kind.
 fn type_qualifiers_are_visible(
     store: &IndexStore,
     snapshot: &ResolutionSnapshot,
@@ -1049,45 +1049,85 @@ fn type_qualifiers_are_visible(
     hit: &NameIndexEntry,
     caches: &mut RuleCaches,
 ) -> crate::EngineResult<bool> {
-    let mut current = hit.entity_id.clone();
+    let mut current = Some(hit.entity_id.clone());
     for _ in 0..32 {
-        let Some(parent) = containing_entity(store, &current, caches)? else {
-            break;
-        };
-        current = parent;
-        let Some(owner) = entry_by_id(snapshot, &current).filter(|owner| is_type_candidate(owner))
-        else {
+        let Some(id) = current else { break };
+        current = containing_entity(store, &id, caches)?;
+        let Some(owner) = entry_by_id(snapshot, &id) else {
             continue;
         };
-        let Some(record) = snapshot.entity_record(&current) else {
-            continue;
-        };
-        let Some(hits) = compatible_candidates(snapshot, &record.name, &stored.language) else {
-            return Ok(false);
-        };
-        let identity = type_identity(store, snapshot, &current, caches)?;
-        let mut candidates = Vec::new();
-        for candidate in hits {
-            if is_type_candidate(candidate)
-                && (!candidate.has_internal_linkage || candidate.file_id == stored.file_id)
-                && project_is_visible(snapshot, stored.file_id, candidate.file_id, caches)
-                && type_identity(store, snapshot, &candidate.entity_id, caches)? == identity
-            {
-                candidates.push(candidate);
+        let identity = type_identity(store, snapshot, &id, caches)?;
+        if is_type_candidate(owner) {
+            if !qualifier_matches(store, snapshot, stored, &identity, Some(&id), caches)? {
+                return Ok(false);
             }
-        }
-        let candidates = prefer_type_candidates(snapshot, stored, candidates, caches);
-        if !candidates
-            .iter()
-            .any(|candidate| candidate.entity_id == owner.entity_id)
-            || candidates
-                .iter()
-                .any(|candidate| snapshot.is_conditional(&candidate.entity_id))
-        {
-            return Ok(false);
+        } else if owner.symbol_type == Some(SymbolType::Module) {
+            // Dotted namespaces may have a single Contains edge for many prefixes.
+            for end in 1..=identity.len() {
+                if !qualifier_matches(store, snapshot, stored, &identity[..end], None, caches)? {
+                    return Ok(false);
+                }
+            }
         }
     }
     Ok(true)
+}
+
+fn qualifier_matches(
+    store: &IndexStore,
+    snapshot: &ResolutionSnapshot,
+    stored: &StoredPendingRef,
+    identity: &[(String, u32)],
+    type_id: Option<&str>,
+    caches: &mut RuleCaches,
+) -> crate::EngineResult<bool> {
+    let Some((name, _)) = identity.last() else {
+        return Ok(false);
+    };
+    let Some(hits) = compatible_candidates(snapshot, name, &stored.language) else {
+        return Ok(false);
+    };
+    let mut types = Vec::new();
+    for candidate in hits {
+        if is_type_candidate(candidate)
+            && (!candidate.has_internal_linkage || candidate.file_id == stored.file_id)
+            && project_is_visible(snapshot, stored.file_id, candidate.file_id, caches)
+            && type_identity(store, snapshot, &candidate.entity_id, caches)? == identity
+        {
+            types.push(candidate);
+        }
+    }
+    let mut namespaces = visible_namespace_files(snapshot, stored, identity, caches);
+    let caller_project = project_for_file(snapshot, stored.file_id, caches);
+    let has_local_type = types.iter().any(|candidate| {
+        same_project_preference(
+            &caller_project,
+            &project_for_file(snapshot, candidate.file_id, caches),
+        )
+    });
+    let has_local_namespace = namespaces.iter().any(|&file| {
+        same_project_preference(&caller_project, &project_for_file(snapshot, file, caches))
+    });
+    if types
+        .iter()
+        .any(|candidate| candidate.has_internal_linkage && candidate.file_id == stored.file_id)
+        || (has_local_type && !has_local_namespace)
+    {
+        namespaces.clear();
+    } else if has_local_namespace && !has_local_type {
+        types.clear();
+    }
+    let types = prefer_type_candidates(snapshot, stored, types, caches);
+    Ok(match type_id {
+        Some(id) => {
+            namespaces.is_empty()
+                && types.iter().any(|candidate| candidate.entity_id == id)
+                && !types
+                    .iter()
+                    .any(|candidate| snapshot.is_conditional(&candidate.entity_id))
+        }
+        None => types.is_empty() && !namespaces.is_empty(),
+    })
 }
 
 fn type_parameter_scope(
@@ -1355,8 +1395,17 @@ fn scope_declares_head(
             return Ok(true);
         }
     }
+    Ok(!visible_namespace_files(snapshot, stored, expected, caches).is_empty())
+}
+
+fn visible_namespace_files(
+    snapshot: &ResolutionSnapshot,
+    stored: &StoredPendingRef,
+    expected: &[(String, u32)],
+    caches: &mut RuleCaches,
+) -> Vec<u32> {
     if expected.iter().any(|(_, arity)| *arity != 0) {
-        return Ok(false);
+        return Vec::new();
     }
     // A dotted namespace declaration also declares its intermediate prefixes.
     let namespaces = caches.csharp.namespace_prefixes.get_or_insert_with(|| {
@@ -1387,9 +1436,10 @@ fn scope_declares_head(
         .collect::<Vec<_>>()
         .join("::");
     let files = namespaces.get(&path).cloned().unwrap_or_default();
-    Ok(files
+    files
         .into_iter()
-        .any(|file| project_is_visible(snapshot, stored.file_id, file, caches)))
+        .filter(|&file| project_is_visible(snapshot, stored.file_id, file, caches))
+        .collect()
 }
 
 fn types_have_bases(

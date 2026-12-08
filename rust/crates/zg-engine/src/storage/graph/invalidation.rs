@@ -245,6 +245,13 @@ pub(super) fn replace_csharp_dependencies(
     for node in &graph.nodes {
         let Some(name) = &node.name else { continue };
         insert.execute(params![file_id, name, true])?;
+        if node.kind == crate::domain::SymbolType::Module {
+            // `namespace N.Q` occupies both name segments; callers can depend
+            // on either prefix without spelling the full declaration name.
+            for segment in name.split('.').filter(|segment| !segment.is_empty()) {
+                insert.execute(params![file_id, segment, true])?;
+            }
+        }
         if node.kind == crate::domain::SymbolType::Value {
             insert.execute(params![file_id, name, 2])?;
         }

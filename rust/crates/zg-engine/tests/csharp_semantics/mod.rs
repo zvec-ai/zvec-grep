@@ -524,3 +524,55 @@ async fn csharp_qualified_paths_respect_file_local_head_precedence() {
         queries:vec![Query{operation:"callees",symbol:"Caller::Call",expected:json!([{"name":"Caller::Call","edges":[]}]),..Query::default()}],
     }).await;
 }
+
+#[tokio::test]
+async fn csharp_type_and_namespace_heads_obey_project_precedence() {
+    check_case(Case {
+        name:"csharp_type_and_namespace_heads_obey_project_precedence",
+        files:vec![
+            SourceFile{path:"App/App.csproj",source:r#"<Project><ItemGroup><ProjectReference Include="../Lib/Lib.csproj"/><ProjectReference Include="../Types/Types.csproj"/></ItemGroup></Project>"#},
+            SourceFile{path:"Lib/Lib.csproj",source:"<Project/>"},
+            SourceFile{path:"Types/Types.csproj",source:"<Project/>"},
+            SourceFile{path:"App/App.cs",source:"class Base { public class Worker { public static void Run(){} } } class F : Base {} namespace G { class Marker {} } class Caller { void Type(){ F.Worker.Run(); } void Namespace(){ G.Worker.Run(); } }"},
+            SourceFile{path:"Lib/Lib.cs",source:"namespace F { public class Worker { public static void Run(){} } } namespace G { public class Worker { public static void Run(){} } }"},
+            SourceFile{path:"Types/Types.cs",source:"class G { public class Worker { public static void Run(){} } }"},
+        ],
+        queries:vec![
+            Query{operation:"callees",symbol:"Caller::Type",expected:json!([{"name":"Caller::Type","edges":[]}]),..Query::default()},
+            Query{operation:"callees",symbol:"Caller::Namespace",expected:json!([{"name":"Caller::Namespace","edges":[{"symbol":{"name":"G::Worker::Run","filePath":Path::new("Lib").join("Lib.cs")}}]}]),..Query::default()},
+        ],
+    }).await;
+}
+
+#[tokio::test]
+async fn csharp_dotted_namespace_changes_requeue_unchanged_alias_callers() {
+    let directory = tempfile::tempdir().expect("workspace");
+    let root = directory.path().canonicalize().expect("root");
+    let server = EmbeddingServer::start().expect("server");
+    configure_remote_model(&root, server.address).expect("configuration");
+    fs::write(root.join("Caller.cs"), "using Q = global::Targets; namespace N { class Caller { void Call(){ Q.Worker.Run(); } } } namespace Targets { class Worker { public static void Run(){} } }").expect("caller");
+    for (index, has_namespace) in [false, true, false].into_iter().enumerate() {
+        fs::write(
+            root.join("Existing.cs"),
+            if has_namespace {
+                "namespace N.Q { class Other {} }"
+            } else {
+                "class Unrelated {}"
+            },
+        )
+        .expect("namespace declaration");
+        let edges = if has_namespace {
+            json!([])
+        } else {
+            json!([{"symbol":{"name":"Targets::Worker::Run"}}])
+        };
+        let queries = [Query {
+            operation: "callees",
+            symbol: "N::Caller::Call",
+            expected: json!([{"name":"N::Caller::Call","edges":edges}]),
+            ..Query::default()
+        }];
+        check_indexed_queries(&root, index == 0, "dotted namespace refresh", &queries).await;
+        check_indexed_queries(&root, true, "dotted namespace rebuild", &queries).await;
+    }
+}
