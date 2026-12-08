@@ -5727,7 +5727,6 @@ dependencies = [
  "zg-llama-native",
  "zg-ort-native",
  "zg-pdfium",
- "zg-zvec-fp16",
  "zvec-rust",
  "zvec-rust-build",
 ]
@@ -5817,16 +5816,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "zg-zvec-fp16"
-version = "0.3.1"
-dependencies = [
- "half",
- "tempfile",
- "zvec-rust",
- "zvec-rust-build",
-]
-
-[[package]]
 name = "zlib-rs"
 version = "0.6.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5879,21 +5868,22 @@ dependencies = [
 
 [[package]]
 name = "zvec-rust"
-version = "0.8.1"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2c784dd95b03b840c9607c9716191d81f709ffc0645eaadee4e0a442b910ee74"
+checksum = "557dc9686745e81b527daac55b4a47b6e16b66964c09817f2a813adca268981e"
 dependencies = [
+ "half",
  "zvec-rust-sys",
 ]
 
 [[package]]
 name = "zvec-rust-build"
-version = "0.8.1"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f3a43ee0256377c10d2f2be9cdfbed413f14ced72b68b45faebcec205bd603a8"
+checksum = "6ec7a07b256cf4db5807b851e8b393c0657761ffddb346d92910cda138a1b6ae"
 
 [[package]]
 name = "zvec-rust-sys"
-version = "0.8.1"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "48ce89deadf702d2402c84960cd400faf56c62fca5212ef2d2cbceef026c37ee"
+checksum = "13253cd784b4da19e7d5dbfe7acc54d5f2a25951e1026470de5f0e22f34cb11f"

@@ -7,6 +7,7 @@ pub(crate) mod graph;
 mod path;
 pub(crate) mod read_session;
 mod record;
+mod schema_validation;
 mod store;
 pub(crate) mod types;
 mod zvec;

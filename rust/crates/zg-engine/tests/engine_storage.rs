@@ -2131,10 +2131,7 @@ fn assert_vector_indexes_complete(index_path: &Path) -> TestResult {
         )?;
         let stats = collection.stats()?;
         assert!(stats.doc_count > 0);
-        let field =
-            zg_zvec_fp16::vector_field_info(&collection, "embedding")?.expect("embedding field");
-        assert_eq!(field.index_type, zvec_rust::IndexType::Hnsw);
-        assert_eq!(field.data_type, zvec_rust::DataType::VectorFp16);
+        assert!(collection.schema()?.has_index("embedding"));
         assert!(
             stats.indexes.iter().any(|index| index.name == "embedding"
                 && (index.completeness - 1.0).abs() < f32::EPSILON)

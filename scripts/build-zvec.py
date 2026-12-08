@@ -12,7 +12,7 @@ import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
 SEGMENT_PATCH = ROOT / "scripts/zg-diskann-segments.patch"
-ZVEC_COMMIT = "d03415558b25aef07dea9e9b0d9c10bf9174f062"
+ZVEC_COMMIT = "af852205742305ed2500ecd6c4ed9d1c1c3797cb"
 NODE_COMMIT = "51c542807815a90275a5a14066a575cf991c65d8"
 
 
@@ -112,7 +112,7 @@ def main():
         verify_native(destination, arch)
         return
     src, node_src, build = (p.resolve() for p in (args.source, args.node_source, args.build_dir))
-    source(src, "https://github.com/richyreachy/zvec.git", ZVEC_COMMIT)
+    source(src, "https://github.com/alibaba/zvec.git", ZVEC_COMMIT)
     run(["git", "-C", src, "submodule", "update", "--init", "--recursive", "--depth", "1"])
     source(node_src, "https://github.com/zvec-ai/zvec-node.git", NODE_COMMIT)
     node_api = Path(output(["node", "-p", "require.resolve('node-addon-api/package.json')"], cwd=ROOT)).parent

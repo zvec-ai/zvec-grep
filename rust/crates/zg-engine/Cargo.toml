@@ -73,7 +73,6 @@ zg-host-native = { path = "../zg-host-native" }
 zg-pdfium = { path = "../zg-pdfium" }
 zg-llama-native = { path = "../zg-llama-native", optional = true }
 zg-ort-native = { path = "../zg-ort-native", optional = true }
-zg-zvec-fp16 = { path = "../zg-zvec-fp16" }
 zvec-rust.workspace = true
 
 [target.'cfg(unix)'.dependencies]

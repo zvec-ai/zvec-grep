@@ -829,13 +829,19 @@ fn verify_fp16_index(engine: VectorEngine, index_type: IndexType) {
         .fetch(&[entries[1].fragment_id.as_str()])
         .expect("fetch fragment");
     assert_eq!(stored.len(), 1);
-    assert!(stored[0].has_field("embedding"));
-    let vector = zg_zvec_fp16::decode_embedding(&stored[0], "embedding")
-        .expect("decode FP16")
-        .expect("stored embedding");
-    assert_eq!(vector.len(), 3);
-    assert!((vector[0] - 0.1).abs() < 0.0001);
-    let field = zg_zvec_fp16::vector_field_info(collection, "embedding")
+    let decoded = stored[0]
+        .get_vector_f16("embedding")
+        .expect("decode embedding")
+        .expect("stored vector");
+    assert_eq!(decoded.len(), entries[1].vector.len());
+    for (decoded, original) in decoded.iter().zip(&entries[1].vector) {
+        assert_eq!(decoded.to_bits(), f16::from_f32(*original).to_bits());
+    }
+    assert_ne!(
+        decoded[0].to_f32().to_bits(),
+        entries[1].vector[0].to_bits()
+    );
+    let field = super::super::schema_validation::vector_field_info(collection, c"embedding")
         .expect("inspect schema")
         .expect("embedding field");
     assert_eq!(field.index_type, index_type);
@@ -888,7 +894,7 @@ fn append_segment_fixture(
                     direction
                 }
             };
-            zg_zvec_fp16::add_embedding(&mut doc, "embedding", &vector)?;
+            doc.add_vector_f16("embedding", &encode_embedding(&vector))?;
             docs.push(doc);
         }
         store.write(&BTreeMap::from([("fixture/fixture".to_owned(), docs)]))?;
@@ -1108,4 +1114,62 @@ fn exact_symbol_lookup_collects_all_models_and_deduplicates_large_fragment_sets(
             .expect("case-sensitive lookup")
             .is_empty()
     );
+}
+
+#[test]
+fn native_diskann_single_vector_reopens_with_pq_and_all_metrics() {
+    super::super::zvec::initialize().expect("initialize zvec");
+    for (metric, expected_score) in [
+        (MetricType::Cosine, 0.0),
+        (MetricType::Ip, 2.0),
+        (MetricType::L2, 1.0),
+    ] {
+        let directory = tempfile::tempdir().expect("collection directory");
+        let path = directory.path().join("vectors");
+        let schema = CollectionSchema::builder("vectors")
+            .add_vector_field(
+                "embedding",
+                DataType::VectorFp16,
+                2,
+                IndexParams::diskann(metric, 32, 100, 2).expect("DiskANN params"),
+            )
+            .build()
+            .expect("schema");
+        let collection = Collection::create_and_open(path.to_str().expect("path"), &schema, None)
+            .expect("create");
+        let mut doc = Doc::new().expect("document");
+        doc.set_pk("only");
+        doc.add_vector_f16("embedding", &encode_embedding(&[2.0, 0.0]))
+            .expect("FP16");
+        let result = collection.insert(&[&doc]).expect("insert");
+        assert_eq!(result.error_count, 0);
+        collection.optimize().expect("build DiskANN and PQ");
+        drop(collection);
+        let mut options = zvec_rust::CollectionOptions::new().expect("options");
+        options.set_read_only(true).expect("read only");
+        let collection =
+            Collection::open(path.to_str().expect("path"), Some(&options)).expect("reopen");
+        let field = super::super::schema_validation::vector_field_info(&collection, c"embedding")
+            .expect("schema")
+            .expect("field");
+        assert_eq!(field.data_type, DataType::VectorFp16);
+        assert_eq!(field.index_type, IndexType::Diskann);
+        assert_eq!(field.dimension, 2);
+        assert_eq!(field.metric, metric);
+        assert!(
+            super::super::schema_validation::vector_field_info(&collection, c"missing")
+                .expect("absent field")
+                .is_none()
+        );
+        let mut query = embedding_query(&[1.0, 0.0], 10).expect("query");
+        query
+            .set_diskann_params(DiskannQueryParams::new(300))
+            .expect("query params");
+        let hits = collection
+            .query(&query)
+            .expect("query reopened single-node index");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].get_pk(), Some("only"));
+        assert!((hits[0].get_score() - expected_score).abs() < 0.001);
+    }
 }

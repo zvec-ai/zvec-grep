@@ -824,7 +824,6 @@ async fn catalog_name_predicates_filter_both_native_search_routes() -> TestResul
     )?;
     let mut fts = zvec_rust::Fts::new()?;
     fts.set_match_string("orchard")?;
-    let vector_query = zg_zvec_fp16::embedding_query("embedding", &vec![1.0; dimension], 64)?;
     for (mode, operation, mut native_query) in [
         (
             ContextRouteMode::Fts,
@@ -834,7 +833,11 @@ async fn catalog_name_predicates_filter_both_native_search_routes() -> TestResul
         (
             ContextRouteMode::Vector,
             "search vector index",
-            vector_query,
+            zvec_rust::SearchQuery::new_f16(
+                "embedding",
+                &vec![zvec_rust::f16::ONE; dimension],
+                64,
+            )?,
         ),
     ] {
         // Excluding Rust negates both its suffix and the dot-only filename exception.

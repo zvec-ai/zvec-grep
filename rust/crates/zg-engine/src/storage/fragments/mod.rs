@@ -8,7 +8,7 @@ use std::{
 
 use zvec_rust::{
     Collection, CollectionSchema, DataType, DiskannQueryParams, Doc, FieldSchema, Fts, IndexParams,
-    IndexType, MetricType, SearchQuery,
+    IndexType, MetricType, SearchQuery, f16,
 };
 
 use super::{
@@ -63,7 +63,7 @@ impl Fragments {
                 read_only,
             )?;
             let field = native(
-                zg_zvec_fp16::vector_field_info(&collection, "embedding"),
+                super::schema_validation::vector_field_info(&collection, c"embedding"),
                 "inspect vector schema",
             )?;
             if !field.is_some_and(|field| {
@@ -130,8 +130,8 @@ impl Fragments {
                 "encode searchable text",
             )?;
             native(
-                zg_zvec_fp16::add_embedding(&mut doc, "embedding", &entry.vector),
-                "encode FP16 embedding",
+                doc.add_vector_f16("embedding", &encode_embedding(&entry.vector)),
+                "encode embedding vector",
             )?;
             projections
                 .entry(entry.model.clone())
@@ -314,10 +314,7 @@ impl Fragments {
             return Ok(Vec::new());
         }
         let top_k = top_k(limit)?;
-        let mut request = native(
-            zg_zvec_fp16::embedding_query("embedding", vector, top_k),
-            "create FP16 vector query",
-        )?;
+        let mut request = native(embedding_query(vector, top_k), "create vector query")?;
         if self.vector_engine == VectorEngine::Diskann {
             native(
                 request.set_diskann_params(DiskannQueryParams::new(top_k.max(1000))),
@@ -709,6 +706,21 @@ pub(super) fn empty_filter(filter: Option<&StorageSearchFilter>) -> bool {
             || filter.symbol_names.as_ref().is_some_and(Vec::is_empty)
             || filter.symbol_types.as_ref().is_some_and(Vec::is_empty)
     })
+}
+
+// The engine uses f32 embeddings. Stored and query vectors use IEEE binary16.
+fn encode_embedding(vector: &[f32]) -> Vec<f16> {
+    vector.iter().copied().map(f16::from_f32).collect()
+}
+
+fn embedding_query(vector: &[f32], topk: i32) -> zvec_rust::Result<SearchQuery> {
+    if vector.is_empty() {
+        return Err(zvec_rust::Error {
+            code: zvec_rust::ErrorCode::InvalidArgument,
+            message: "embedding query vector is empty".into(),
+        });
+    }
+    SearchQuery::new_f16("embedding", &encode_embedding(vector), topk)
 }
 
 fn top_k(limit: usize) -> EngineResult<i32> {
