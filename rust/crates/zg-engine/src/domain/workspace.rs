@@ -12,6 +12,9 @@ use crate::{
 
 use super::{FileFormat, GlobRule, IndexState, SourcePath};
 
+mod index_layout;
+pub(crate) use index_layout::IndexLayout;
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Workspace {

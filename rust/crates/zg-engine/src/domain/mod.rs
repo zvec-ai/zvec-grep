@@ -78,6 +78,7 @@ pub(crate) use source::{PdfBlock, PdfRange, PdfSourceMap, PdfSourcePart};
 pub(crate) use source::{formats_for_path, reference_compatible_with};
 
 // Workspaces.
+pub(crate) use workspace::IndexLayout;
 pub use workspace::ScanRules;
 pub(crate) use workspace::SourceRoot;
 pub(crate) use workspace::Workspace;

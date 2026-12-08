@@ -1006,7 +1006,7 @@ fn deletion_rejects_an_external_storage_lock_and_succeeds_after_release() {
     let record = home.join("record");
     fs::write(&record, b"preserve while locked").expect("stored record");
 
-    let reader = acquire_storage_lock(&home, true).expect("external reader lock");
+    let reader = acquire_storage_lock(IndexLayout::new(&home), true).expect("external reader lock");
     let error = IndexStore::delete(&home).expect_err("active reader prevents deletion");
     assert_eq!(error.code(), EngineError::RESOURCE_BUSY);
     assert_eq!(
