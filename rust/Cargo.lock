@@ -2531,9 +2531,9 @@ dependencies = [
 
 [[package]]
 name = "model2vec-rs"
-version = "0.5.1"
+version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "38960779ee134c9011df6201b4da7e8223aecff2b76b2cf47f40abaee933027d"
+checksum = "4b81c32b401fe4fa3cb0df1fdd0b1462c7fcef98c1583389666818b5bf52d0e4"
 dependencies = [
  "anyhow",
  "half",
