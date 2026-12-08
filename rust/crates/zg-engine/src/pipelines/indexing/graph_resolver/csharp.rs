@@ -60,6 +60,7 @@ pub(super) struct CSharpCaches {
     using_aliases: HashMap<u32, Vec<UsingAlias>>,
     type_identities: HashMap<String, Vec<(String, u32)>>,
     project_references: HashMap<String, BTreeSet<String>>,
+    namespace_prefixes: Option<HashMap<String, HashSet<u32>>>,
 }
 
 /// Canonical C# namespace/type path: collapses dotted namespace segments
@@ -936,7 +937,9 @@ fn resolve_type_candidates<'s>(
         if !matches_enclosing_type_arities(store, snapshot, hit, &parsed.segments, caches)? {
             continue;
         }
-        if !project_is_visible(snapshot, stored.file_id, hit.file_id, caches) {
+        if !project_is_visible(snapshot, stored.file_id, hit.file_id, caches)
+            || !type_qualifiers_are_visible(store, snapshot, stored, hit, caches)?
+        {
             continue;
         }
         candidates.push(hit);
@@ -959,32 +962,10 @@ fn resolve_type_candidates<'s>(
         )?;
     }
 
-    // 3. Prefer the caller's own project among candidates visible in that scope.
-    if candidates.len() >= 2 {
-        let caller_project = project_for_file(snapshot, stored.file_id, caches);
-        let in_project: Vec<&NameIndexEntry> = candidates
-            .iter()
-            .copied()
-            .filter(|hit| {
-                same_project_preference(
-                    &caller_project,
-                    &project_for_file(snapshot, hit.file_id, caches),
-                )
-            })
-            .collect();
-        if !in_project.is_empty() {
-            candidates = in_project;
-        }
-    }
-
+    // 3. Prefer the caller's own project and file-local declarations in that scope.
+    candidates = prefer_type_candidates(snapshot, stored, candidates, caches);
     if candidates.is_empty() {
         return Ok(None);
-    }
-    if candidates
-        .iter()
-        .any(|hit| hit.has_internal_linkage && hit.file_id == stored.file_id)
-    {
-        candidates.retain(|hit| hit.has_internal_linkage && hit.file_id == stored.file_id);
     }
 
     if candidates
@@ -1027,6 +1008,88 @@ fn resolve_type_candidates<'s>(
     }))
 }
 
+fn prefer_type_candidates<'s>(
+    snapshot: &ResolutionSnapshot,
+    stored: &StoredPendingRef,
+    mut candidates: Vec<&'s NameIndexEntry>,
+    caches: &mut RuleCaches,
+) -> Vec<&'s NameIndexEntry> {
+    if candidates.len() >= 2 {
+        let caller_project = project_for_file(snapshot, stored.file_id, caches);
+        let in_project: Vec<&NameIndexEntry> = candidates
+            .iter()
+            .copied()
+            .filter(|hit| {
+                same_project_preference(
+                    &caller_project,
+                    &project_for_file(snapshot, hit.file_id, caches),
+                )
+            })
+            .collect();
+        if !in_project.is_empty() {
+            candidates = in_project;
+        }
+    }
+
+    if candidates
+        .iter()
+        .any(|hit| hit.has_internal_linkage && hit.file_id == stored.file_id)
+    {
+        candidates.retain(|hit| hit.has_internal_linkage && hit.file_id == stored.file_id);
+    }
+    candidates
+}
+
+/// Every type qualifier has its own visibility choice. A file-local or
+/// same-project Q without Worker cannot expose a different Q's nested Worker.
+fn type_qualifiers_are_visible(
+    store: &IndexStore,
+    snapshot: &ResolutionSnapshot,
+    stored: &StoredPendingRef,
+    hit: &NameIndexEntry,
+    caches: &mut RuleCaches,
+) -> crate::EngineResult<bool> {
+    let mut current = hit.entity_id.clone();
+    for _ in 0..32 {
+        let Some(parent) = containing_entity(store, &current, caches)? else {
+            break;
+        };
+        current = parent;
+        let Some(owner) = entry_by_id(snapshot, &current).filter(|owner| is_type_candidate(owner))
+        else {
+            continue;
+        };
+        let Some(record) = snapshot.entity_record(&current) else {
+            continue;
+        };
+        let Some(hits) = compatible_candidates(snapshot, &record.name, &stored.language) else {
+            return Ok(false);
+        };
+        let identity = type_identity(store, snapshot, &current, caches)?;
+        let mut candidates = Vec::new();
+        for candidate in hits {
+            if is_type_candidate(candidate)
+                && (!candidate.has_internal_linkage || candidate.file_id == stored.file_id)
+                && project_is_visible(snapshot, stored.file_id, candidate.file_id, caches)
+                && type_identity(store, snapshot, &candidate.entity_id, caches)? == identity
+            {
+                candidates.push(candidate);
+            }
+        }
+        let candidates = prefer_type_candidates(snapshot, stored, candidates, caches);
+        if !candidates
+            .iter()
+            .any(|candidate| candidate.entity_id == owner.entity_id)
+            || candidates
+                .iter()
+                .any(|candidate| snapshot.is_conditional(&candidate.entity_id))
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 fn type_parameter_scope(
     store: &IndexStore,
     snapshot: &ResolutionSnapshot,
@@ -1055,9 +1118,9 @@ fn type_parameter_scope(
     Ok(None)
 }
 
-/// Checks whether a candidate type matching `parsed` exists in an enclosing
-/// scope strictly inside `alias_scope` (nested types or inner namespaces take
-/// precedence over an outer `using` alias).
+/// Checks whether the first segment is occupied strictly inside `alias_scope`.
+/// A nearer type, namespace, import or base list takes precedence over an outer
+/// alias even when the remainder of the qualified path cannot be resolved.
 fn exists_strictly_inside_scope(
     store: &IndexStore,
     snapshot: &ResolutionSnapshot,
@@ -1067,48 +1130,21 @@ fn exists_strictly_inside_scope(
     alias_scope: Option<&str>,
     caches: &mut RuleCaches,
 ) -> crate::EngineResult<bool> {
-    let Some((tail_name, tail_arity)) = parsed.tail() else {
-        return Ok(false);
-    };
-    let head_path = parsed.canonical_names();
-    let inner_scopes: Vec<&str> = owner_scopes
-        .iter()
-        .map(String::as_str)
-        .take_while(|scope| Some(*scope) != alias_scope)
-        .collect();
-    if inner_scopes.is_empty() {
-        return Ok(false);
-    }
-    for scope in &inner_scopes {
-        if scope_has_unmodeled_lookup(store, snapshot, stored, scope, caches)? {
-            return Ok(true);
-        }
-    }
-    let Some(raw) = compatible_candidates(snapshot, tail_name, &stored.language) else {
+    let Some(head) = parsed.segments.first() else {
         return Ok(false);
     };
     let owner_identity = type_identity(store, snapshot, &stored.reference.owner_id, caches)?;
-    for hit in raw {
-        if !is_type_candidate(hit)
-            || (hit.has_internal_linkage && hit.file_id != stored.file_id)
-            || hit
-                .csharp_generic_arity
-                .is_some_and(|arity| arity != tail_arity)
+    for scope in owner_scopes
+        .iter()
+        .map(String::as_str)
+        .take_while(|scope| Some(*scope) != alias_scope)
+    {
+        let mut expected = owner_identity[..scope.split("::").count()].to_vec();
+        expected.push(head.clone());
+        if scope_declares_head(store, snapshot, stored, &expected, caches)?
+            || scope_has_unmodeled_lookup(store, snapshot, stored, scope, caches)?
         {
-            continue;
-        }
-        if !project_is_visible(snapshot, stored.file_id, hit.file_id, caches) {
-            continue;
-        }
-        let canonical = canonical_path(&hit.qualified_name);
-        for scope in &inner_scopes {
-            if canonical == format!("{scope}::{head_path}") {
-                let mut expected = owner_identity[..scope.split("::").count()].to_vec();
-                expected.extend_from_slice(&parsed.segments);
-                if type_identity(store, snapshot, &hit.entity_id, caches)? == expected {
-                    return Ok(true);
-                }
-            }
+            return Ok(true);
         }
     }
     Ok(false)
@@ -1283,11 +1319,77 @@ fn narrow_type_hits<'s>(
         if !narrowed.is_empty() {
             return Ok(narrowed);
         }
+        // Bind the first segment before looking for the rest. A nearer Q
+        // without Worker still prevents retrying Q.Worker in an outer scope.
+        if segments.len() > 1
+            && scope_declares_head(store, snapshot, stored, &expected[..=prefix_len], caches)?
+        {
+            return Ok(Vec::new());
+        }
         if scope_has_unmodeled_lookup(store, snapshot, stored, scope, caches)? {
             return Ok(Vec::new());
         }
     }
     Ok(Vec::new())
+}
+
+fn scope_declares_head(
+    store: &IndexStore,
+    snapshot: &ResolutionSnapshot,
+    stored: &StoredPendingRef,
+    expected: &[(String, u32)],
+    caches: &mut RuleCaches,
+) -> crate::EngineResult<bool> {
+    let Some((head, _)) = expected.last() else {
+        return Ok(false);
+    };
+    let Some(hits) = compatible_candidates(snapshot, head, &stored.language) else {
+        return Ok(true);
+    };
+    for hit in hits {
+        if is_type_candidate(hit)
+            && (!hit.has_internal_linkage || hit.file_id == stored.file_id)
+            && project_is_visible(snapshot, stored.file_id, hit.file_id, caches)
+            && type_identity(store, snapshot, &hit.entity_id, caches)? == expected
+        {
+            return Ok(true);
+        }
+    }
+    if expected.iter().any(|(_, arity)| *arity != 0) {
+        return Ok(false);
+    }
+    // A dotted namespace declaration also declares its intermediate prefixes.
+    let namespaces = caches.csharp.namespace_prefixes.get_or_insert_with(|| {
+        let mut namespaces: HashMap<String, HashSet<u32>> = HashMap::new();
+        for hit in snapshot.namespace_candidates().filter(|hit| {
+            snapshot
+                .file_formats(hit.file_id)
+                .is_some_and(|formats| formats.contains(&FileFormat::CSharp))
+        }) {
+            let canonical = canonical_path(&hit.qualified_name);
+            let mut prefix = canonical.as_ref();
+            loop {
+                namespaces
+                    .entry(prefix.to_owned())
+                    .or_default()
+                    .insert(hit.file_id);
+                let Some((parent, _)) = prefix.rsplit_once("::") else {
+                    break;
+                };
+                prefix = parent;
+            }
+        }
+        namespaces
+    });
+    let path = expected
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .collect::<Vec<_>>()
+        .join("::");
+    let files = namespaces.get(&path).cloned().unwrap_or_default();
+    Ok(files
+        .into_iter()
+        .any(|file| project_is_visible(snapshot, stored.file_id, file, caches)))
 }
 
 fn types_have_bases(
@@ -1330,8 +1432,12 @@ fn scope_has_unmodeled_lookup(
     {
         return Ok(true);
     }
-    for owner in enclosing_type_ids(store, snapshot, &stored.reference.owner_id, caches)? {
+    let mut owners = enclosing_type_ids(store, snapshot, &stored.reference.owner_id, caches)?;
+    // A primary-constructor parameter resolves its type at the type owner itself.
+    owners.push(stored.reference.owner_id.clone());
+    for owner in owners {
         if let Some(entry) = entry_by_id(snapshot, &owner)
+            && entry.declares_type
             && canonical_path(&entry.qualified_name) == scope
         {
             let owners = same_type_entity_ids(store, snapshot, stored, entry, caches)?;

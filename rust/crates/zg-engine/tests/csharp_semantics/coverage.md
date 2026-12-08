@@ -14,8 +14,13 @@ The contract is a correct, visible target or an unresolved call when evidence is
 | Project identity | Deep relative references, Windows separators, native output paths | Unrelated Update/Remove preserve valid references | `csharp_deep_project_references_ignore_unrelated_item_mutations` |
 | Lookup precedence | Own declarations and explicit qualifiers remain usable | Unmodeled ordinary/static imports and base types block outer-scope decoys; inactive directives and sibling namespace blocks remain independent | `csharp_unmodeled_imports_and_bases_do_not_select_outer_decoys`, `csharp_lookup_barriers_preserve_nearer_and_explicit_names` |
 | Query scopes | Explicit range-variable types, field access outside variable scope | Inferred from/let/join/into variables block field fallback; join sources and keys, continuations and nested queries keep separate scopes | `csharp_query_variables_block_fields_only_in_their_query_segment`, `csharp_query_explicit_types_and_join_keys_keep_their_scopes` |
+| Query expression locals | Initial-source out variables remain visible; explicitly typed pattern/out variables resolve inside their clause | Implicit lambda locals cannot leak into a later clause or outside the query | `csharp_query_expression_locals_stay_in_their_implicit_lambda` |
+| Qualified name heads | Bind the nearest type or namespace before looking up its members | An absent nested target cannot retry the same head in an outer scope or alias | `csharp_qualified_paths_bind_the_nearest_head_before_the_tail` |
+| Qualified name visibility | Apply project and file-local preference to each enclosing type | A shadowed type cannot supply a nested member even when the full spelling matches | `csharp_qualified_paths_respect_file_local_head_precedence` |
 
 Additional project-reader unit cases cover normalized identity, matching versus unrelated changes, ordering, disabled metadata and unknown expressions. Integration checks reopen persisted stores. Incremental source and project changes must agree with rebuilds.
+
+After a rebuild, the regression harness runs an unchanged incremental pass and asserts that no files were added or modified. This consumes rebuild-time invalidation evidence before the next mutation, so a stale name from setup cannot hide a missing dependency.
 
 No full MSBuild evaluation, compiler type inference, ordinary namespace-import or inheritance resolution is promised. Unknown pattern types still declare names; unknown configuration must not become evidence of visibility. Invalid references to top-level locals and calls on unknown pattern types are deliberate negative fixtures, not compilable programs.
 
@@ -26,6 +31,7 @@ Unmodeled imports and base lists are explicit lookup barriers rather than permis
 | Source refresh equals rebuild | Conditional aliases true → false → unknown, with top-level local calls | `csharp_semantic_refresh_matches_rebuild` |
 | Unchanged caller refresh equals rebuild | Target declarations true → false → unknown → true, caller file unchanged | `csharp_conditional_target_refresh_requeues_unchanged_callers` |
 | Project refresh equals rebuild | Add/disable project references without editing callers | `csharp_project_reference_changes_requeue_unchanged_callers` |
+| Partial inheritance refresh equals rebuild | Add/remove a base list in another partial declaration, caller file unchanged | `csharp_partial_base_changes_requeue_unchanged_callers` |
 
 Grammar inventory for local patterns: `declaration_pattern` and explicit `recursive_pattern` provide their written type; `var_pattern`, untyped `recursive_pattern`, `list_pattern`, `parenthesized_variable_designation` and `tuple_pattern` provide name occupancy without inferred types. Nested patterns are visited independently. Discards and property labels do not declare local variables.
 

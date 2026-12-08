@@ -176,6 +176,19 @@ async fn check_indexed_queries(root: &Path, rebuild: bool, case: &str, queries: 
     let indexed = indexed.expect("index sources");
     assert_eq!(indexed.files_failed, 0, "{case}: {indexed:?}");
 
+    if rebuild {
+        // Rebuilds retain stale-name evidence. Consume it without edits so a
+        // later single-file mutation cannot pass through unrelated invalidation.
+        let engine = ZvecGrep::new();
+        let mut options = index_options(root);
+        options.graph_indexing = Some(true);
+        let refreshed = engine.index(options).await.expect("settle rebuilt index");
+        engine.close();
+        assert_eq!(refreshed.files_failed, 0, "{case}: {refreshed:?}");
+        assert_eq!(refreshed.files_added, 0, "{case}: {refreshed:?}");
+        assert_eq!(refreshed.files_modified, 0, "{case}: {refreshed:?}");
+    }
+
     // Query a reopened store so the assertions cover persisted relationships.
     let engine = ZvecGrep::new();
     let mut errors = Vec::new();

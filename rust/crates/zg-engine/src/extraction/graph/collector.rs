@@ -2409,6 +2409,31 @@ fn csharp_lambda_scope(mut node: Node<'_>) -> Option<Node<'_>> {
 
 fn csharp_local_scope(mut node: Node<'_>) -> Option<Node<'_>> {
     while let Some(parent) = node.parent() {
+        // Query clauses translate to separate lambdas, including separate join
+        // keys and group/order expressions. Initial and join sources are evaluated
+        // outside those lambdas and retain their containing statement scope.
+        match parent.kind() {
+            "where_clause" | "let_clause" | "select_clause" => return Some(parent),
+            "group_clause" | "order_by_clause" => return Some(node),
+            "join_clause"
+                if std::iter::successors(node.prev_sibling(), Node::prev_sibling)
+                    .find(|sibling| !sibling.kind().ends_with("comment"))
+                    .is_some_and(|sibling| matches!(sibling.kind(), "on" | "equals")) =>
+            {
+                return Some(node);
+            }
+            "from_clause"
+                if parent.parent().is_some_and(|query| {
+                    named_children(query)
+                        .into_iter()
+                        .find(|clause| clause.kind() == "from_clause")
+                        != Some(parent)
+                }) =>
+            {
+                return Some(parent);
+            }
+            _ => {}
+        }
         node = parent;
         if matches!(
             node.kind(),

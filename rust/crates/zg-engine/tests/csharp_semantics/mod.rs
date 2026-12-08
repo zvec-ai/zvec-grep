@@ -346,9 +346,11 @@ async fn csharp_lookup_barriers_preserve_nearer_and_explicit_names() {
     check_case(Case {
         name:"csharp_lookup_barriers_preserve_nearer_and_explicit_names",
         files:vec![SourceFile{path:"Scopes.cs",source:r"using Nested = global::Decoy;
+using Inherited = global::DecoyReceiver;
+class DecoyReceiver { public void Run(){} }
 class Decoy { public static void Run(){} }
 class Imports { public class Worker { public static void Run(){} } }
-class Base { protected class Nested { public static void Run(){} } }
+class Base { protected class Nested { public static void Run(){} } protected class Inherited { public void Run(){} } }
 namespace Outer {
     class Worker { public static void Run(){} }
     namespace Inner {
@@ -363,7 +365,8 @@ namespace Outer {
         class Caller { void Call(){ Worker.Run(); } }
     }
 }
-partial class Derived {
+partial class Derived(Inherited n) {
+    void FromParameter(){ n.Run(); }
     void Call(){ Nested.Run(); }
     void Explicit(){ global::Decoy.Run(); }
     class Own { public static void Run(){} }
@@ -374,6 +377,7 @@ partial class Derived {
             Query{operation:"callees",symbol:"Outer::Inner::Imported::Call",expected:json!([{"name":"Outer::Inner::Imported::Call","edges":[]}]),..Query::default()},
             Query{operation:"callees",symbol:"Outer::Inner::Sibling::Call",expected:json!([{"name":"Outer::Inner::Sibling::Call","edges":[{"symbol":{"name":"Outer::Worker::Run"}}]}]),..Query::default()},
             Query{operation:"callees",symbol:"Outer::Disabled::Caller::Call",expected:json!([{"name":"Outer::Disabled::Caller::Call","edges":[{"symbol":{"name":"Outer::Worker::Run"}}]}]),..Query::default()},
+            Query{operation:"callees",symbol:"Derived::FromParameter",expected:json!([{"name":"Derived::FromParameter","edges":[]}]),..Query::default()},
             Query{operation:"callees",symbol:"Derived::Call",expected:json!([{"name":"Derived::Call","edges":[]}]),..Query::default()},
             Query{operation:"callees",symbol:"Derived::Explicit",expected:json!([{"name":"Derived::Explicit","edges":[{"symbol":{"name":"Decoy::Run"}}]}]),..Query::default()},
             Query{operation:"callees",symbol:"Derived::OwnCall",expected:json!([{"name":"Derived::OwnCall","edges":[{"symbol":{"name":"Derived::Own::Run"}}]}]),..Query::default()},
@@ -402,5 +406,121 @@ class Caller {
             Query{operation:"callees",symbol:"Caller::Outer",expected:json!([{"name":"Caller::Outer","edges":[{"symbol":{"name":"Other::Source"}},{"symbol":{"name":"Worker::Run"}},{"symbol":{"name":"Other::Run"}},{"symbol":{"name":"Worker::Run"}}]}]),..Query::default()},
             Query{operation:"callees",symbol:"Caller::Nested",expected:json!([{"name":"Caller::Nested","edges":[]}]),..Query::default()},
         ],
+    }).await;
+}
+
+#[tokio::test]
+async fn csharp_partial_base_changes_requeue_unchanged_callers() {
+    let directory = tempfile::tempdir().expect("workspace");
+    let root = directory.path().canonicalize().expect("root");
+    let server = EmbeddingServer::start().expect("server");
+    configure_remote_model(&root, server.address).expect("configuration");
+    fs::write(
+        root.join("Caller.cs"),
+        "partial class Outer { static void Run(){} partial class Inner { void Call(){ Run(); } } }",
+    )
+    .expect("caller");
+    fs::write(
+        root.join("Base.cs"),
+        "class Base { protected void Run(){} }",
+    )
+    .expect("base");
+    for (index, has_base) in [false, true, false].into_iter().enumerate() {
+        let bases = if has_base { " : Base" } else { "" };
+        fs::write(
+            root.join("Parts.cs"),
+            format!("partial class Outer {{ partial class Inner{bases} {{}} }}"),
+        )
+        .expect("partial declaration");
+        let edges = if has_base {
+            json!([])
+        } else {
+            json!([{"symbol":{"name":"Outer::Run"}}])
+        };
+        let queries = [Query {
+            operation: "callees",
+            symbol: "Outer::Inner::Call",
+            expected: json!([{"name":"Outer::Inner::Call","edges":edges}]),
+            ..Query::default()
+        }];
+        check_indexed_queries(&root, index == 0, "partial base refresh", &queries).await;
+        check_indexed_queries(&root, true, "partial base rebuild", &queries).await;
+    }
+}
+
+#[tokio::test]
+async fn csharp_query_expression_locals_stay_in_their_implicit_lambda() {
+    check_case(Case {
+        name:"csharp_query_expression_locals_stay_in_their_implicit_lambda",
+        files:vec![SourceFile{path:"QueryLocals.cs",source:r"using System.Linq;
+class Worker { public int Run()=>1; }
+class Other { public int Run()=>2; }
+class Caller {
+    Other w;
+    bool Get(out Worker w) { w=null; return true; }
+    object[] Source(out Worker w) { w=null; return null; }
+    void Pattern(object[] items) { var q=from o in items where o is Worker w && w.Run()>0 select w.Run(); w.Run(); }
+    void Out(object[] items) { var q=from o in items let ok=Get(out var w) && w.Run()>0 select w.Run(); w.Run(); }
+    void Select(object[] items) { var q=from o in items select Get(out Worker w) && w.Run()>0; w.Run(); }
+    void Initial() { var q=from o in Source(out Worker w) select w.Run(); w.Run(); }
+}
+"}],
+        queries:vec![
+            Query{operation:"callees",symbol:"Caller::Pattern",expected:json!([{"name":"Caller::Pattern","edges":[{"symbol":{"name":"Worker::Run"}},{"symbol":{"name":"Other::Run"}},{"symbol":{"name":"Other::Run"}}]}]),..Query::default()},
+            Query{operation:"callees",symbol:"Caller::Out",expected:json!([{"name":"Caller::Out","edges":[{"symbol":{"name":"Caller::Get"}},{"symbol":{"name":"Other::Run"}},{"symbol":{"name":"Other::Run"}}]}]),..Query::default()},
+            Query{operation:"callees",symbol:"Caller::Select",expected:json!([{"name":"Caller::Select","edges":[{"symbol":{"name":"Caller::Get"}},{"symbol":{"name":"Worker::Run"}},{"symbol":{"name":"Other::Run"}}]}]),..Query::default()},
+            Query{operation:"callees",symbol:"Caller::Initial",expected:json!([{"name":"Caller::Initial","edges":[{"symbol":{"name":"Caller::Source"}},{"symbol":{"name":"Worker::Run"}},{"symbol":{"name":"Worker::Run"}}]}]),..Query::default()},
+        ],
+    }).await;
+}
+
+#[tokio::test]
+async fn csharp_qualified_paths_bind_the_nearest_head_before_the_tail() {
+    check_case(Case {
+        name: "csharp_qualified_paths_bind_the_nearest_head_before_the_tail",
+        files: vec![SourceFile {
+            path: "Qualified.cs",
+            source: r"using Q = global::Outer.Q;
+class Base { public class Worker { public static void Run(){} } }
+class Outer {
+    public class Q { public class Worker { public static void Run(){} } }
+    class Inner {
+        public class Q : Base {}
+        void Call(){ Q.Worker.Run(); }
+    }
+}
+namespace N {
+    namespace Q { class Other {} }
+    class Caller { void Call(){ Q.Worker.Run(); } }
+}
+",
+        }],
+        queries: vec![
+            Query {
+                operation: "callees",
+                symbol: "Outer::Inner::Call",
+                expected: json!([{"name":"Outer::Inner::Call","edges":[]}]),
+                ..Query::default()
+            },
+            Query {
+                operation: "callees",
+                symbol: "N::Caller::Call",
+                expected: json!([{"name":"N::Caller::Call","edges":[]}]),
+                ..Query::default()
+            },
+        ],
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn csharp_qualified_paths_respect_file_local_head_precedence() {
+    check_case(Case {
+        name:"csharp_qualified_paths_respect_file_local_head_precedence",
+        files:vec![
+            SourceFile{path:"Local.cs",source:"file class F : Base {} class Caller { void Call(){ F.Worker.Run(); } }"},
+            SourceFile{path:"Other.cs",source:"class F { public class Worker { public static void Run(){} } } class Base { public class Worker { public static void Run(){} } }"},
+        ],
+        queries:vec![Query{operation:"callees",symbol:"Caller::Call",expected:json!([{"name":"Caller::Call","edges":[]}]),..Query::default()}],
     }).await;
 }

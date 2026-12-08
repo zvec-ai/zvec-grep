@@ -68,6 +68,15 @@ impl ResolutionSnapshot {
         (!self.hidden_names.contains(name)).then_some(candidates.as_slice())
     }
 
+    /// Possible namespace declarations, including hidden candidates: namespace
+    /// prefixes can block outer lookup but cannot by themselves prove a target.
+    pub(crate) fn namespace_candidates(&self) -> impl Iterator<Item = &NameIndexEntry> {
+        self.names
+            .values()
+            .flatten()
+            .filter(|entry| entry.symbol_type == Some(SymbolType::Module))
+    }
+
     /// The name-index record of one entity, when it has a symbol name.
     pub(crate) fn entity_record(&self, entity_id: &str) -> Option<&EntityRecord> {
         self.records.get(entity_id)

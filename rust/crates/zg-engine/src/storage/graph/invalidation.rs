@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use rusqlite::{Transaction, TransactionBehavior, params};
 use serde_json::Value;
@@ -201,8 +201,8 @@ impl SqliteGraphStorage {
 }
 
 /// Requeues resolved/failed C# member calls and aliased constructions whose
-/// receiver's declared type (or `using` alias target) matches a stale symbol
-/// name. Without this, adding a nearer type of the same name that does *not*
+/// receiver's declared type, enclosing scope or `using` alias target matches a
+/// stale symbol name. Without this, adding a nearer type of the same name that does *not*
 /// declare the called method leaves the older edge pointing at the shadowed
 /// outer type because neither `name_tail` nor `receiver_name` spells the type.
 fn requeue_csharp_declared_type_dependents(tx: &Transaction<'_>) -> Result<usize> {
@@ -250,8 +250,22 @@ pub(super) fn replace_csharp_dependencies(
         }
     }
     tx.execute(record_types, params![STALE_STRUCTURE, file_id])?;
+    let owners: HashMap<_, _> = graph
+        .nodes
+        .iter()
+        .map(|node| (node.id.as_str(), node.qualified_name.as_str()))
+        .collect();
     let mut names = HashSet::new();
     for reference in &graph.pending_refs {
+        // Partial declarations can change inherited/name lookup without touching
+        // the call or its old target. Record the lexical owners as dependencies.
+        if reference.ref_kind == GraphEdgeKind::Calls
+            && let Some((scope, _)) = owners
+                .get(reference.owner_id.as_str())
+                .and_then(|owner| owner.rsplit_once("::"))
+        {
+            names.extend(scope.split([':', '.']).filter(|name| !name.is_empty()));
+        }
         let path = match reference.ref_kind {
             GraphEdgeKind::Declares => reference.metadata.get("type").and_then(Value::as_str),
             GraphEdgeKind::Imports => reference.ref_name.split_once('=').map(|(_, target)| target),
