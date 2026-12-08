@@ -60,6 +60,10 @@ and [native build prerequisites](../../../rust/docs/development/building.md).
 From the repository root, with a built native tarball:
 
 ```sh
+python3.12 -m venv .cache/pdf-hr-venv
+.cache/pdf-hr-venv/bin/python -m pip install -r benchmarks/zg-retrieval/pdf/hr/requirements.txt
+.cache/pdf-hr-venv/bin/python benchmarks/zg-retrieval/pdf/hr/prepare.py \
+  --sources-only --cache .cache/pdf-hr-downloads
 node --test benchmarks/zg-retrieval/test/*.test.mjs \
   .github/scripts/retrieval-pr-comment.test.mjs
 

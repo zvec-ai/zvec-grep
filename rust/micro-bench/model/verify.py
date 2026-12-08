@@ -6,16 +6,17 @@ import math
 from pathlib import Path
 import statistics
 
-from measurement import checked_accounting, case_identity, case_path, fingerprint, matrix_cases
+from measurement import checked_accounting, case_identity, case_path, fingerprint, matrix_cases, unsupported_reason
 from evidence import missing_round_evidence, save
-from report import HEADERS, display
-from execution import execution_label, validate_controls
+from report import HEADERS, V5_HEADERS, display
+from execution import execution_label, validate_controls, validate_clients
 
 
 def check_table(cases, rounds, records_by_case, skipped_cases, table, metrics):
     """Recompute displayed values from rounds independently of report aggregation."""
     errors = []
-    if len(table) != len(cases) or any(list(row) != HEADERS for row in table):
+    headers = HEADERS if cases and "clients" in cases[0] else V5_HEADERS
+    if len(table) != len(cases) or any(list(row) != headers for row in table):
         return ["table columns or rows do not match planned matrix"]
     by_case = {fingerprint(m.get("case_key")):m for m in metrics}
     if len(metrics) != len(cases) or set(by_case) != {fingerprint(c) for c in cases}:
@@ -48,8 +49,9 @@ def check_table(cases, rounds, records_by_case, skipped_cases, table, metrics):
                   for name in ("completed","errors","timeout")}
         complete = bool(records) and all(value(r,("benchmark","embedding",name)) is not None
             for r in records for name in ("issued","completed","errors","timeout"))
+        concurrency = f'K={case["clients"]}' if "clients" in case else f'C={case["budget"]}'
         label = (f'{case["model"].removeprefix("local/")} · L={case["input_tokens"]} '
-                 f'· B={case["batch_size"]} · C={case["budget"]} · {case["device"].upper()}')
+                 f'· B={case["batch_size"]} · {concurrency} · {case["device"].upper()}')
         execution = []
         for record in successful:
             benchmark = record.get("benchmark") or {}
@@ -57,7 +59,8 @@ def check_table(cases, rounds, records_by_case, skipped_cases, table, metrics):
             if observed is None:
                 continue
             entry = dict(observed["measured"])
-            for name in ("effective_execution_concurrency", "admission_concurrency", "index_inflight_batches"):
+            for name in ("effective_execution_concurrency", "admission_concurrency",
+                         "clients" if "clients" in case else "index_inflight_batches"):
                 entry[name] = benchmark.get(name)
             entry["native_batch_rows_mean"] = entry["native_rows"]/entry["native_runs"] if entry["native_runs"] else None
             entry["counter_scope"],entry["peak_scope"] = observed["counter_scope"],observed["peak_scope"]
@@ -69,10 +72,25 @@ def check_table(cases, rounds, records_by_case, skipped_cases, table, metrics):
             display(expected_metrics["vram_peak_mib"]),
             " / ".join(display(expected_metrics[n]) for n in ("cpu_mean","cpu_peak_1s")),
             " / ".join(display(expected_metrics[n]) for n in ("gpu_mean","gpu_peak"))]
+        if "clients" in case:
+            expected_row.insert(2, display(expected_metrics["batch_p95"],3,False))
         if (key in skipped_cases or len(records) != rounds or len(successful) != len(records)
                 or any(r.get("hard_timeout") for r in records) or counts["errors"] or counts["timeout"] or not complete):
-            expected_row[1:] = ["-"]*(len(HEADERS)-1)
+            expected_row[1:] = ["-"]*(len(expected_row)-1)
         aggregate = by_case[key]
+        if "clients" in case:
+            warnings = [
+                (sum(value(r,("benchmark","embedding","minimum_sample_met")) is False for r in records),
+                 "sample_target_missed_rounds", "样本目标未达"),
+                (sum(value(r,("phase_quality","embedding","background","warning")) is True for r in records),
+                 "background_warning_rounds", "后台负载告警"),
+            ]
+            for count, field, message in warnings:
+                if aggregate.get(field) != count or (count and f"{message} {count} 轮" not in aggregate["quality_notes"]):
+                    errors.append(f"{label}: quality warning disagrees with raw rounds: {field}")
+            expected_row.extend([counts["completed"] if complete else "N/A",
+                                 counts["errors"] + counts["timeout"] if complete else "N/A",
+                                 "，".join(aggregate["quality_notes"]) or "—"])
         if aggregate.get("execution", []) != execution:
             errors.append(f"{label}: aggregate execution diagnostics disagree with raw rounds")
         if aggregate.get("metrics") != expected_metrics:
@@ -88,9 +106,11 @@ def verify(root, require_complete=True):
     manifest = json.loads((root/"manifest.json").read_text())
     config = manifest["configuration"]
     errors, observed, request_count, skipped = [], [], 0, 0
-    if config["policy"]["schema_version"] != 5:
-        raise ValueError("This verifier requires a v5 performance dataset")
-    cases = matrix_cases(config["models"],config["devices"],config["budgets"],config["lengths"],config["batch_sizes"])
+    version = config["policy"]["schema_version"]
+    if version not in (5, 6):
+        raise ValueError("Expected a v5 or v6 performance dataset")
+    cases = matrix_cases(config["models"],config["devices"],config["clients" if version == 6 else "budgets"],
+                         config["lengths"],config["batch_sizes"],legacy=version == 5)
     records_by_case = {fingerprint(case):[] for case in cases}
     skipped_cases = set()
     metadata = {model["model"]:model for model in config["models"]}
@@ -101,7 +121,8 @@ def verify(root, require_complete=True):
         status_file = folder/"case-status.json"
         if status_file.exists():
             status = json.loads(status_file.read_text())
-            if metadata[case["model"]].get("backend") != "model2vec" or case["device"] == "cpu":
+            reason = unsupported_reason(case, metadata[case["model"]])
+            if reason is None or (version == 6 and status.get("reason") != reason):
                 errors.append(f"{folder.relative_to(root)}: unsupported claim contradicts catalog capability")
             if (status.get("status") != "unsupported" or status.get("case_key") != case
                     or status.get("experiment_fingerprint") != manifest["fingerprint"]
@@ -126,11 +147,12 @@ def verify(root, require_complete=True):
             observed.append(record)
             records_by_case[fingerprint(case)].append(record)
             expected = case_identity(manifest["fingerprint"],case,round_index)
-            if (record.get("schema_version") != 5 or record.get("case_fingerprint") != expected
+            if (record.get("schema_version") != version or record.get("case_fingerprint") != expected
                     or record.get("experiment_fingerprint") != manifest["fingerprint"]):
                 errors.append(f"{key}: wrong case identity")
             actual = record.get("configuration",{})
-            if any(actual.get(k) != case[k] for k in ("model","device","input_tokens","batch_size")) or str(actual.get("embedding_concurrency")) != case["budget"]:
+            same_load = actual.get("clients") == case["clients"] if version == 6 else str(actual.get("embedding_concurrency")) == case["budget"]
+            if not same_load or any(actual.get(k) != case[k] for k in ("model","device","input_tokens","batch_size")):
                 errors.append(f"{key}: wrong recorded shape or concurrency")
             if actual.get("fixed_batch",False) != config["profile"].get("fixed_batch",False):
                 errors.append(f"{key}: wrong recorded batching policy")
@@ -138,7 +160,9 @@ def verify(root, require_complete=True):
                 if record.get("provenance",{}).get(name) != config["provenance"][name]:
                     errors.append(f"{key}: provenance mismatch: {name}")
             benchmark = record.get("benchmark")
-            if "benchmark_controls" in config:
+            if version == 6:
+                errors.extend(f"{key}: {error}" for error in validate_clients(benchmark, case["clients"]))
+            elif "benchmark_controls" in config:
                 controls = config["benchmark_controls"]
                 if any(actual.get(name) != value for name, value in controls.items()):
                     errors.append(f"{key}: wrong recorded benchmark controls")

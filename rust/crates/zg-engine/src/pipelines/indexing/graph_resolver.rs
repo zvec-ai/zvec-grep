@@ -33,8 +33,7 @@ use tokio_util::sync::CancellationToken;
 use super::pipeline::throw_if_cancelled;
 use super::preprocessor::MacroTimeline;
 use crate::domain::{
-    EdgeProvenance, FileFormat, GraphEdgeKind, SymbolType, formats_for_path,
-    reference_compatible_with,
+    EdgeProvenance, FileFormat, GraphEdgeKind, SymbolType, reference_compatible_with,
 };
 use crate::extraction::{PYTHON_NONE_TYPE, PYTHON_UNBOUND_TYPE};
 use crate::storage::graph::{
@@ -248,9 +247,6 @@ struct RuleCaches {
     tsconfigs: HashMap<String, Result<Option<Arc<module_config::TsConfig>>, ()>>,
     go_modules: HashMap<String, Option<String>>,
     importing_paths: HashMap<u32, Option<String>>,
-    /// File formats of each candidate's file, read once per file instead of
-    /// re-parsing the path for every reference that names the same symbol.
-    candidate_formats: HashMap<u32, Option<Vec<FileFormat>>>,
     importing_files: HashMap<u32, Vec<u32>>,
     module_paths: HashMap<(String, String), bool>,
     /// Missing-module checks against this sweep's fixed path snapshot. Relative
@@ -269,8 +265,8 @@ struct RuleCaches {
     declared_bindings: HashMap<String, Vec<DeclaredBinding>>,
     /// Whether one qualified scope names a type, the evidence that tells a
     /// method from a free function when a bare call spells its name. Keyed by
-    /// scope, read once per sweep.
-    owner_is_type: HashMap<String, bool>,
+    /// language and scope, read once per sweep.
+    owner_is_type: HashMap<Option<FileFormat>, HashMap<String, bool>>,
     /// Files one file's include/import chain reaches, transitively. A TU-local
     /// declaration in an included file is still inside the includer's
     /// translation unit, so the closure answers reachability for the whole
@@ -474,16 +470,24 @@ fn name_hits<'s>(
     stored: &StoredPendingRef,
     caches: &mut RuleCaches,
 ) -> crate::EngineResult<Option<Vec<&'s NameIndexEntry>>> {
-    let Some(raw) = snapshot.lookup_candidates(&stored.name_tail) else {
-        return Ok(None);
-    };
     // The language gate runs first: preference for definitions is only
     // meaningful among candidates that can host this reference.
-    let compatible = filter_compatible_hits(snapshot, stored, raw, &mut caches.candidate_formats);
+    let Some(compatible) = compatible_candidates(snapshot, &stored.name_tail, &stored.language)
+    else {
+        return Ok(None);
+    };
     // Reachability and callability are facts about the candidates, so they
     // narrow the set before any rule reads it.
     let reachable = linkage_reachable(store, snapshot, stored, compatible, caches)?;
-    let callable = callable_targets(snapshot, stored, reachable, &mut caches.owner_is_type);
+    let callable = callable_targets(
+        snapshot,
+        stored,
+        reachable,
+        caches
+            .owner_is_type
+            .entry(FileFormat::parse(&stored.language))
+            .or_default(),
+    );
     // A name a nearer scope also declares binds to that declaration: the
     // enclosing namespace is searched before the workspace.
     let visible = enclosing_scope_hits(snapshot, stored, callable);
@@ -703,30 +707,23 @@ fn record_import_scope(
 /// sets — then reasons over same-language evidence only. The gate never
 /// discards on missing information: unknown reference languages, missing
 /// candidate paths, and unregistered extensions all keep their entries.
-/// [`prefer_definitions`] runs right after it, so a definition only ever
-/// supersedes a declaration of the reference's own language.
-fn filter_compatible_hits<'s>(
+/// Callers apply [`prefer_definitions`] to the compatible candidates so a
+/// definition can only supersede a declaration the reference could address.
+fn compatible_candidates<'s>(
     snapshot: &'s ResolutionSnapshot,
-    stored: &StoredPendingRef,
-    hits: &'s [NameIndexEntry],
-    candidate_formats: &mut HashMap<u32, Option<Vec<FileFormat>>>,
-) -> Vec<&'s NameIndexEntry> {
-    let reference = FileFormat::parse(&stored.language);
-    let mut filtered = Vec::with_capacity(hits.len());
-    for hit in hits {
-        let formats = match candidate_formats.entry(hit.file_id) {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => entry.insert(
-                snapshot
-                    .file_path(hit.file_id)
-                    .map(|path| formats_for_path(Path::new(path))),
-            ),
-        };
-        if language_compatible_formats(reference, formats.as_deref()) {
-            filtered.push(hit);
-        }
-    }
-    filtered
+    name: &str,
+    language: &str,
+) -> Option<Vec<&'s NameIndexEntry>> {
+    let reference = FileFormat::parse(language);
+    Some(
+        snapshot
+            .lookup_candidates(name)?
+            .iter()
+            .filter(|hit| {
+                language_compatible_formats(reference, snapshot.file_formats(hit.file_id))
+            })
+            .collect(),
+    )
 }
 
 /// Drops candidates the reference's own translation unit cannot name.
@@ -963,7 +960,9 @@ fn callable_targets<'s>(
     let bare = stored.reference.receiver_name.is_none() && stored.language != "java";
     hits.into_iter()
         .filter(|hit| is_callable_symbol(hit))
-        .filter(|hit| !bare || !bare_call_borrows_a_member(snapshot, hit, owner_is_type))
+        .filter(|hit| {
+            !bare || !bare_call_borrows_a_member(snapshot, hit, &stored.language, owner_is_type)
+        })
         .collect()
 }
 
@@ -1028,6 +1027,7 @@ fn is_callable_symbol(hit: &NameIndexEntry) -> bool {
 fn bare_call_borrows_a_member(
     snapshot: &ResolutionSnapshot,
     hit: &NameIndexEntry,
+    language: &str,
     owner_is_type: &mut HashMap<String, bool>,
 ) -> bool {
     let Some((scope, _)) = hit.qualified_name.rsplit_once("::") else {
@@ -1039,7 +1039,7 @@ fn bare_call_borrows_a_member(
     if let Some(is_type) = owner_is_type.get(scope) {
         return *is_type;
     }
-    let is_type = scope_declares_a_type(snapshot, scope);
+    let is_type = scope_declares_a_type(snapshot, scope, language);
     owner_is_type.insert(scope.to_owned(), is_type);
     is_type
 }
@@ -1050,11 +1050,11 @@ fn bare_call_borrows_a_member(
 /// keeps the candidate only when it spells the whole scope: a nested type is
 /// addressed by its full `ns::Class` breadcrumb, and the bare tail would
 /// otherwise match an unrelated top-level type of the same name.
-fn scope_declares_a_type(snapshot: &ResolutionSnapshot, scope: &str) -> bool {
+fn scope_declares_a_type(snapshot: &ResolutionSnapshot, scope: &str, language: &str) -> bool {
     let Some(tail) = scope.rsplit("::").next() else {
         return false;
     };
-    snapshot.lookup_candidates(tail).is_some_and(|hits| {
+    compatible_candidates(snapshot, tail, language).is_some_and(|hits| {
         hits.iter().any(|hit| {
             hit.qualified_name == scope
                 && matches!(
@@ -2359,10 +2359,15 @@ struct ClassScope {
 impl ClassScope {
     /// The scope a class name means at a point that names `file_hint` as the
     /// file it is written in.
-    fn at(snapshot: &ResolutionSnapshot, name: String, file_hint: Option<u32>) -> Self {
+    fn at(
+        snapshot: &ResolutionSnapshot,
+        name: String,
+        file_hint: Option<u32>,
+        language: &str,
+    ) -> Self {
         Self {
-            declared_in: class_declaration_file(snapshot, &name, file_hint),
-            entity: class_entity_id(snapshot, &name),
+            declared_in: class_declaration_file(snapshot, &name, file_hint, language),
+            entity: class_entity_id(snapshot, &name, language),
             name,
         }
     }
@@ -2387,6 +2392,7 @@ fn declarations_in<'a>(
     snapshot: &ResolutionSnapshot,
     hits: &[&'a NameIndexEntry],
     scope: &ClassScope,
+    language: &str,
 ) -> Vec<&'a NameIndexEntry> {
     hits.iter()
         .filter(|hit| {
@@ -2401,7 +2407,7 @@ fn declarations_in<'a>(
             }
             match (
                 scope.declared_in,
-                class_declaration_file(snapshot, declaring, Some(hit.file_id)),
+                class_declaration_file(snapshot, declaring, Some(hit.file_id), language),
             ) {
                 (Some(expected), Some(actual)) => actual == expected,
                 _ => true,
@@ -2435,7 +2441,7 @@ fn bind_nearest_member(
     scopes: &[ClassScope],
 ) -> Option<Resolution> {
     for scope in scopes {
-        let found = declarations_in(snapshot, hits, scope);
+        let found = declarations_in(snapshot, hits, scope, &stored.language);
         match found.as_slice() {
             [] => {}
             [hit] => return Some(member_resolution(stored, hit)),
@@ -2484,7 +2490,7 @@ fn bind_sole_declaration(
     scopes: &[ClassScope],
 ) -> Option<Resolution> {
     if let Some(caller) = caller {
-        match declarations_in(snapshot, hits, caller).as_slice() {
+        match declarations_in(snapshot, hits, caller, &stored.language).as_slice() {
             [] => {}
             [hit] => return Some(member_resolution(stored, hit)),
             _ => return None,
@@ -2495,7 +2501,7 @@ fn bind_sole_declaration(
         if caller.is_some_and(|caller| caller.same_as(scope)) {
             continue;
         }
-        match declarations_in(snapshot, hits, scope).as_slice() {
+        match declarations_in(snapshot, hits, scope, &stored.language).as_slice() {
             [] => {}
             [hit] => {
                 if declaration.is_some() {
@@ -2562,7 +2568,7 @@ fn resolve_receiver_class(
     }
     // The call site is written inside this class, so its own file is the
     // evidence that tells the class apart from a namesake in another module.
-    let root = ClassScope::at(snapshot, enclosing, Some(stored.file_id));
+    let root = ClassScope::at(snapshot, enclosing, Some(stored.file_id), &stored.language);
     let mut scopes = if superclass {
         Vec::new()
     } else {
@@ -2573,7 +2579,7 @@ fn resolve_receiver_class(
         snapshot,
         &root,
         &mut scopes,
-        &mut HashSet::new(),
+        &stored.language,
         // `super` addresses the direct bases only; a self receiver walks the
         // whole chain a fixed number of hops out.
         if superclass { 1 } else { 8 },
@@ -2667,8 +2673,7 @@ fn resolve_receiver_typed(
         ));
     };
     let mut scopes = vec![root.clone()];
-    let branched =
-        collect_base_scopes(store, snapshot, &root, &mut scopes, &mut HashSet::new(), 8)?;
+    let branched = collect_base_scopes(store, snapshot, &root, &mut scopes, &stored.language, 8)?;
     Ok(bind_hierarchy_member(
         snapshot,
         stored,
@@ -2702,7 +2707,8 @@ fn resolve_using_member(
     {
         return Ok(None);
     }
-    let Some(candidates) = snapshot.lookup_candidates(&stored.name_tail) else {
+    let Some(candidates) = compatible_candidates(snapshot, &stored.name_tail, &stored.language)
+    else {
         return Ok(None);
     };
     for scope in owner_class_scopes(store, snapshot, stored)? {
@@ -2722,7 +2728,7 @@ fn resolve_using_member(
                 && binding.bound_type.rsplit("::").next() == Some(binding.name.as_str())
         }) {
             let target = type_head(&binding.bound_type);
-            for hit in candidates {
+            for &hit in &candidates {
                 let spells_target = hit.qualified_name == target
                     || hit.qualified_name.ends_with(&format!("::{target}"));
                 if spells_target
@@ -2766,8 +2772,7 @@ fn resolve_undeclared_type_member(
     // The index answers `Some([])` for a name nothing declares; `None` is a
     // snapshot that still hides some of it, which is not evidence of absence.
     if tail.is_empty()
-        || snapshot
-            .lookup_candidates(tail)
+        || compatible_candidates(snapshot, tail, &stored.language)
             .is_some_and(|known| !known.is_empty())
     {
         return None;
@@ -2889,7 +2894,9 @@ fn receiver_path_type(
     if is_self_receiver(&stored.language, receiver) {
         return Ok(snapshot
             .entity_record(&stored.reference.owner_id)
-            .and_then(|owner| enclosing_class_scope(snapshot, &owner.qualified_name)));
+            .and_then(|owner| {
+                enclosing_class_scope(snapshot, &owner.qualified_name, &stored.language)
+            }));
     }
     let Some((base, member)) = receiver.rsplit_once('.') else {
         return Ok(None);
@@ -3052,19 +3059,23 @@ fn declared_receiver_type(
 /// `def helper()` inside `Runner::run` captures is `Runner`'s instance, so the
 /// search steps over the function scopes instead of answering with the
 /// function's own name.
-fn enclosing_class_scope(snapshot: &ResolutionSnapshot, qualified_name: &str) -> Option<String> {
+fn enclosing_class_scope(
+    snapshot: &ResolutionSnapshot,
+    qualified_name: &str,
+    language: &str,
+) -> Option<String> {
     enclosing_scopes(qualified_name)
         .into_iter()
-        .find(|scope| declares_a_type(snapshot, scope))
+        .find(|scope| declares_a_type(snapshot, scope, language))
         .map(str::to_owned)
 }
 
 /// Whether one scope spelled exactly `scope` declares a type. A method spells
 /// a scope of its own (`Runner::run`), and only the declaration tells the two
 /// apart.
-fn declares_a_type(snapshot: &ResolutionSnapshot, scope: &str) -> bool {
+fn declares_a_type(snapshot: &ResolutionSnapshot, scope: &str, language: &str) -> bool {
     let tail = scope.rsplit("::").next().unwrap_or(scope);
-    snapshot.lookup_candidates(tail).is_some_and(|hits| {
+    compatible_candidates(snapshot, tail, language).is_some_and(|hits| {
         hits.iter()
             .any(|hit| hit.qualified_name == scope && hit.declares_type)
     })
@@ -3310,16 +3321,23 @@ fn owner_class_scopes(
         return Ok(scopes);
     };
     for enclosing in enclosing_scopes(&owner.qualified_name) {
-        let Some(entity) = class_entity_in(snapshot, enclosing, Some(stored.file_id)) else {
+        let Some(entity) =
+            class_entity_in(snapshot, enclosing, Some(stored.file_id), &stored.language)
+        else {
             continue;
         };
         let root = ClassScope {
-            declared_in: class_declaration_file(snapshot, enclosing, Some(stored.file_id)),
+            declared_in: class_declaration_file(
+                snapshot,
+                enclosing,
+                Some(stored.file_id),
+                &stored.language,
+            ),
             entity: Some(entity),
             name: enclosing.to_owned(),
         };
         scopes.push(root.clone());
-        collect_base_scopes(store, snapshot, &root, &mut scopes, &mut HashSet::new(), 8)?;
+        collect_base_scopes(store, snapshot, &root, &mut scopes, &stored.language, 8)?;
     }
     Ok(scopes)
 }
@@ -3554,10 +3572,7 @@ fn type_root_scope_in(
     // falling back to a namesake. A bare binding instead means what that name
     // means where the call is written: inside `namespace ui`, `Widget` is
     // `ui::Widget` even when another file's namespace declares a namesake.
-    let candidates = match snapshot
-        .lookup_candidates(tail)
-        .map(|hits| hits.iter().collect::<Vec<&NameIndexEntry>>())
-    {
+    let candidates = match compatible_candidates(snapshot, tail, &stored.language) {
         Some(hits) if global => Some(global_spelled_under(&hits, &head)),
         Some(hits) if head.contains("::") => Some(spelled_under(&hits, &head)),
         Some(hits) => {
@@ -3612,7 +3627,12 @@ fn type_root_scope_in(
                 .next()
                 .filter(|first| files.all(|file| file == *first))
         };
-        return Ok(Some(ClassScope::at(snapshot, type_scope, single_file)));
+        return Ok(Some(ClassScope::at(
+            snapshot,
+            type_scope,
+            single_file,
+            &stored.language,
+        )));
     }
     // `A<T>::B` where `B` is a type `A` states by name: the alias answers as
     // what it names, so the spelling is read one level in.
@@ -3864,7 +3884,7 @@ fn member_of_type(
         return Ok(None);
     };
     let mut scopes = vec![root.clone()];
-    collect_base_scopes(store, snapshot, &root, &mut scopes, &mut HashSet::new(), 8)?;
+    collect_base_scopes(store, snapshot, &root, &mut scopes, &stored.language, 8)?;
     for scope in &scopes {
         let Some(entity) = scope.entity.as_deref() else {
             continue;
@@ -3981,7 +4001,7 @@ fn resolve_object_member(
     if receiver == "super" || is_self_receiver(&stored.language, receiver) {
         return Ok(None);
     }
-    let holder = match unique_receiver(snapshot, receiver) {
+    let holder = match unique_receiver(snapshot, receiver, &stored.language) {
         Some(holder) => holder,
         // The receiver spells an `as` import: the object whose table this
         // call reads is the one that module exports, not a same-named
@@ -4071,9 +4091,9 @@ fn object_member_outcome(
 fn unique_receiver<'a>(
     snapshot: &'a ResolutionSnapshot,
     receiver: &str,
+    language: &str,
 ) -> Option<&'a NameIndexEntry> {
-    let receivers = snapshot.lookup_candidates(receiver)?;
-    let preferred = prefer_definitions(receivers.iter().collect());
+    let preferred = prefer_definitions(compatible_candidates(snapshot, receiver, language)?);
     match preferred.as_slice() {
         [holder] => Some(*holder),
         _ => None,
@@ -4156,12 +4176,13 @@ fn collect_base_scopes(
     snapshot: &ResolutionSnapshot,
     root: &ClassScope,
     scopes: &mut Vec<ClassScope>,
-    visited: &mut HashSet<String>,
+    language: &str,
     remaining: usize,
 ) -> crate::EngineResult<bool> {
     // A base is reached through its own entity, so every scope this walk adds
     // starts from that exact entity; only the root may fall back to the name.
     let mut frontier = vec![root.clone()];
+    let mut visited = HashSet::new();
     visited.insert(root.entity.clone().unwrap_or_else(|| root.name.clone()));
     let mut branched = false;
     for _ in 0..remaining {
@@ -4170,7 +4191,7 @@ fn collect_base_scopes(
             let class_id = scope
                 .entity
                 .clone()
-                .or_else(|| class_entity_id(snapshot, &scope.name));
+                .or_else(|| class_entity_id(snapshot, &scope.name, language));
             let Some(class_id) = class_id else {
                 continue;
             };
@@ -4187,11 +4208,7 @@ fn collect_base_scopes(
                 // Hidden candidates must not turn an ambiguous base name into
                 // a seemingly unique ancestor.
                 let candidates = prefer_definitions(
-                    snapshot
-                        .lookup_candidates(&lookup)
-                        .unwrap_or_default()
-                        .iter()
-                        .collect::<Vec<_>>(),
+                    compatible_candidates(snapshot, &lookup, language).unwrap_or_default(),
                 );
                 if let [hit] = candidates.as_slice() {
                     declared.push(hit.entity_id.clone());
@@ -4206,7 +4223,7 @@ fn collect_base_scopes(
             };
             let scope = ClassScope {
                 entity: Some(base_id),
-                ..ClassScope::at(snapshot, base.qualified_name.clone(), None)
+                ..ClassScope::at(snapshot, base.qualified_name.clone(), None, language)
             };
             let key = scope.entity.clone().unwrap_or_else(|| scope.name.clone());
             if visited.insert(key) {
@@ -4238,11 +4255,12 @@ fn class_entity_in(
     snapshot: &ResolutionSnapshot,
     class_scope: &str,
     file_hint: Option<u32>,
+    language: &str,
 ) -> Option<String> {
     let tail = class_scope.rsplit("::").next()?;
-    let hits = snapshot.lookup_candidates(tail)?;
+    let hits = compatible_candidates(snapshot, tail, language)?;
     let spelled: Vec<&NameIndexEntry> = hits
-        .iter()
+        .into_iter()
         .filter(|hit| hit.qualified_name == class_scope)
         .collect();
     let declared: Vec<&NameIndexEntry> = spelled
@@ -4269,8 +4287,12 @@ fn class_entity_in(
 }
 
 /// `class_entity_in` for a scope no single file hints at.
-fn class_entity_id(snapshot: &ResolutionSnapshot, class_scope: &str) -> Option<String> {
-    class_entity_in(snapshot, class_scope, None)
+fn class_entity_id(
+    snapshot: &ResolutionSnapshot,
+    class_scope: &str,
+    language: &str,
+) -> Option<String> {
+    class_entity_in(snapshot, class_scope, None, language)
 }
 
 /// The file that declares the class `class_scope` for a reference written in
@@ -4288,11 +4310,12 @@ fn class_declaration_file(
     snapshot: &ResolutionSnapshot,
     class_scope: &str,
     file_hint: Option<u32>,
+    language: &str,
 ) -> Option<u32> {
     let tail = class_scope.rsplit("::").next()?;
-    let hits = snapshot.lookup_candidates(tail)?;
+    let hits = compatible_candidates(snapshot, tail, language)?;
     let spelled: Vec<&NameIndexEntry> = hits
-        .iter()
+        .into_iter()
         .filter(|hit| hit.qualified_name == class_scope)
         .collect();
     // Only the declarations that introduce the name locate the class. A scope
@@ -4858,8 +4881,9 @@ mod overload_evidence_tests {
 
 #[cfg(test)]
 mod language_gate_tests {
-    use super::{formats_for_path, language_compatible_formats};
+    use super::language_compatible_formats;
     use crate::domain::FileFormat;
+    use crate::domain::formats_for_path;
     use std::path::Path;
 
     #[test]

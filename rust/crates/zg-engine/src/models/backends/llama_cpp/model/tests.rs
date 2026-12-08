@@ -3,6 +3,7 @@ use crate::models::catalog::{EmbeddingCatalogEntry, get_embedding_model_catalog_
 
 #[cfg(feature = "cuda")]
 mod cuda_shutdown;
+mod embeddinggemma2;
 mod qwen;
 
 pub(super) fn test_resources(contexts: usize) -> Arc<LlamaResources> {
@@ -365,12 +366,25 @@ fn gemma_context_reuses_capacity_when_the_whole_batch_fits_the_lower_tier() {
 
 #[test]
 fn embeddinggemma_micro_batch_covers_long_inputs_without_changing_qwen() {
-    for tokens in [1, 32, 255, 256, 257, 1_024, 2_048] {
-        let batch = llama_batch_capacity(tokens, 2_048).expect("batch capacity");
-        let gemma = llama_micro_batch_capacity("gemma-embedding", batch);
-        assert_eq!(gemma, batch);
-        assert!(usize::try_from(gemma).expect("micro batch") >= tokens);
-        assert_eq!(llama_micro_batch_capacity("qwen3", batch), batch.min(256));
+    for (architecture, context) in [("gemma-embedding", 2_048), ("gemma-embedding2", 8_192)] {
+        for tokens in [1, 32, 255, 256, 257, 1_024, 2_048, context as usize] {
+            let batch = llama_batch_capacity(tokens, context).expect("batch capacity");
+            let gemma = llama_micro_batch_capacity(architecture, batch);
+            assert_eq!(gemma, batch);
+            assert!(usize::try_from(gemma).expect("micro batch") >= tokens);
+            assert_eq!(llama_micro_batch_capacity("qwen3", batch), batch.min(256));
+            let params = llama_context_params(
+                architecture,
+                LlamaContextProfile {
+                    context_size: context,
+                    batch_capacity: batch,
+                    micro_batch_capacity: gemma,
+                    threads: 1,
+                },
+            );
+            assert!(params.kv_unified());
+            assert_eq!(params.n_ubatch(), batch);
+        }
     }
 }
 

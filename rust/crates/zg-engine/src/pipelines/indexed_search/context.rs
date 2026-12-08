@@ -232,6 +232,7 @@ fn build_context_result(
         workspace_index: Some(ContextWorkspaceIndex {
             root: workspace.source_root().to_path_buf(),
             path: workspace.layout().storage_dir().to_path_buf(),
+            scan: Some(workspace.shared_scan()),
         }),
         items,
         stage_traces,

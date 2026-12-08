@@ -221,10 +221,10 @@ fn verify_previews(
             let text = String::from_utf8(output.stdout)?;
             assert!(text.contains("probe.ts"), "{text}");
             if preview == Some("detail") {
+                assert!(!text.contains("Status:"), "{text}");
                 assert!(text.contains("calls: first, second"), "{text}");
                 for field in [
                     "Range:",
-                    "Status: fresh",
                     "Kind: code/function",
                     "Symbol: outlineProbe",
                     "Signature: function outlineProbe()",

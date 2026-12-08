@@ -14,7 +14,7 @@ import time
 
 import psutil
 from evidence import digest, publish_round, save
-from execution import validate_controls
+from execution import validate_clients
 from measurement import POLICY, PHASES, checked_accounting, background_summary, case_path, profile, resource_summary as summarize_resources, fingerprint
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -226,35 +226,19 @@ def environment(build_json):
     return env, info
 
 
-def run(args, budget, env, info):
-    key = dict(model=args.model,device=args.device,budget=str(budget),input_tokens=args.input_tokens,batch_size=args.batch_size)
+def run(args, env, info):
+    key = dict(model=args.model,device=args.device,clients=args.clients,input_tokens=args.input_tokens,batch_size=args.batch_size)
     destination = case_path(args.output,key,getattr(args,"round_index",1))
     if destination.exists() and any(destination.iterdir()):
         destination.rename(destination.with_name(destination.name+f".incomplete-{time.time_ns()}"))
     destination.mkdir(parents=True, exist_ok=True)
-    env = dict(env, ZG_MODEL_BENCH_CACHE=str(args.cache.resolve()), ZG_MODEL_BENCH_CONCURRENCY=str(budget),
+    env = dict(env, ZG_MODEL_BENCH_CACHE=str(args.cache.resolve()), ZG_MODEL_BENCH_CLIENTS=str(args.clients),
                ZG_MODEL_BENCH_MODEL=args.model, ZG_MODEL_BENCH_DEVICE=args.device)
-    # Default means the actual backend default, not the interactive shell's index override.
-    for key in ("ZVEC_GREP_EMBEDDING_CONCURRENCY", "ZVEC_GREP_LLAMA_CONTEXT_PARALLELISM"):
-        env.pop(key, None)
     workload = profile(args.smoke)
     env.update(ZG_MODEL_BENCH_TOKENS=str(args.input_tokens), ZG_MODEL_BENCH_BATCH_SIZE=str(args.batch_size),
                ZG_MODEL_BENCH_SECONDS=str(workload["duration_seconds"]),
                ZG_MODEL_BENCH_MAX_SECONDS=str(workload["maximum_duration_seconds"]),
                ZG_MODEL_BENCH_MIN_BATCHES=str(workload["minimum_batches"]))
-    clients = getattr(args, "clients", None)
-    server_concurrency = getattr(args, "server_concurrency", None)
-    ort_thread_budget = getattr(args, "ort_thread_budget", None)
-    env["ZG_MODEL_BENCH_RUNTIME_MODE"] = "server" if server_concurrency is not None else "direct"
-    if server_concurrency is not None:
-        env["ZVEC_GREP_EMBEDDING_CONCURRENCY"] = str(server_concurrency)
-        env["ZVEC_GREP_LLAMA_CONTEXT_PARALLELISM"] = str(server_concurrency)
-    env.pop("ZVEC_GREP_ORT_THREAD_BUDGET", None)
-    if ort_thread_budget is not None:
-        env["ZVEC_GREP_ORT_THREAD_BUDGET"] = str(ort_thread_budget)
-    env.pop("ZG_MODEL_BENCH_CLIENTS", None)
-    if clients is not None:
-        env["ZG_MODEL_BENCH_CLIENTS"] = str(clients)
     state = dict(phase="startup", result=None)
     events, samples, backgrounds, read_errors = [], [], [], []
     requests = {}
@@ -366,7 +350,7 @@ def run(args, budget, env, info):
         exclusion.append("smoke profile: insufficient duration/sample count")
     result = state["result"]
     accounting_errors = checked_accounting(result,requests,args.input_tokens,args.batch_size)
-    accounting_errors.extend(validate_controls(result, clients, server_concurrency, ort_thread_budget))
+    accounting_errors.extend(validate_clients(result, args.clients))
     if result and result.get("fixed_batch", False) is not True:
         accounting_errors.append("recorded batching policy differs from requested profile")
     passed = bool(child.returncode == 0 and not timed_out and not read_errors and not accounting_errors
@@ -400,15 +384,14 @@ def run(args, budget, env, info):
         phase_quality[name] = dict(background=background_by_phase.get(name),
             sampling_valid=len(phase_samples) >= 2 and max(phase_gaps, default=0) <= max_gap,
             cpu_peak_valid=resources.get(name, {}).get("peak_cpu_percent_one_core") is not None)
-    output = dict(schema_version=5, provenance=info,
+    output = dict(schema_version=6, provenance=info,
                   experiment_fingerprint=getattr(args, "experiment_fingerprint", None),
-                  case_fingerprint=getattr(args, "case_fingerprint", fingerprint(dict(binary=info["binary_sha256"], workload=workload, budget=budget))),
+                  case_fingerprint=getattr(args, "case_fingerprint", fingerprint(dict(binary=info["binary_sha256"], workload=workload, clients=args.clients))),
                   round_index=getattr(args, "round_index", 1), phase_quality=phase_quality,
-                  configuration=dict(embedding_concurrency=budget,
+                  configuration=dict(clients=args.clients,
                   model=args.model, device=args.device, input_length_semantics="nominal",
                   input_tokens=args.input_tokens,batch_size=args.batch_size,
                   fixed_batch=True,
-                  clients=clients, server_concurrency=server_concurrency, ort_thread_budget=ort_thread_budget,
                   profile=workload["name"], cache=str(args.cache.resolve())),
                   exit_code=child.returncode, hard_timeout=timed_out, protocol_pass=passed, reader_errors=read_errors, accounting_errors=accounting_errors,
                   eligible_for_comparison=passed and not exclusion, exclusion_reasons=exclusion,
@@ -431,7 +414,7 @@ def run(args, budget, env, info):
                                if s["phase"] in inference_phases and s["process_memory_bytes"] is not None),default=None)))
     publish_round(destination, output, events, samples, dict(
         snapshots=backgrounds, intervals=background_intervals, phases=background_by_phase))
-    print(json.dumps(dict(model=args.model, device=args.device, budget=budget, protocol_pass=passed, eligible=output["eligible_for_comparison"],
+    print(json.dumps(dict(model=args.model, device=args.device, clients=args.clients, protocol_pass=passed, eligible=output["eligible_for_comparison"],
                          exclusions=exclusion, result=str(destination/"result.json"))), flush=True)
     return passed
 

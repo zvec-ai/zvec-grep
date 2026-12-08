@@ -1,6 +1,6 @@
 name: Retrieval-only
 
-run-name: Retrieval-only · ${{ inputs.embedding }} embedding · harness ${{ github.ref_name }} · candidate ${{ inputs.candidate_ref }}
+run-name: Retrieval-only · PDF ${{ inputs.pdf_profile }} · ${{ inputs.embedding }} embedding · harness ${{ github.ref_name }} · candidate ${{ inputs.candidate_ref }}
 
 on:
   workflow_call:
@@ -20,6 +20,9 @@ on:
       gold_stages:
         default: false
         type: boolean
+      pdf_profile:
+        default: small
+        type: string
     secrets:
       QWEN_EMBEDDING_API_KEY:
         required: false
@@ -39,9 +42,17 @@ on:
           - local
           - remote
       gold_stages:
-        description: Capture Gold coverage at search stages in all five suites
+        description: Capture Gold coverage at supported search stages (PDF records unavailable)
         type: boolean
         default: false
+      pdf_profile:
+        description: PDF query profile (both retain all 14 PDFs)
+        required: true
+        default: small
+        type: choice
+        options:
+          - small
+          - full
 
 permissions:
   contents: read
@@ -50,7 +61,7 @@ env:
   RETRIEVAL_EMBEDDING: ${{ inputs.embedding }}
 
 concurrency:
-  group: retrieval-only-${{ github.ref }}-${{ inputs.candidate_ref }}-${{ inputs.embedding }}-${{ inputs.artifact_prefix || 'retrieval' }}
+  group: retrieval-only-${{ github.ref }}-${{ inputs.candidate_ref }}-${{ inputs.embedding }}-${{ inputs.pdf_profile }}-${{ inputs.artifact_prefix || 'retrieval' }}
   cancel-in-progress: true
 
 jobs:
@@ -93,8 +104,31 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
-      - name: Test the five metrics, replay protocol and upstream nDCG oracle
+          cache: pip
+          cache-dependency-path: |
+            benchmarks/zg-retrieval/pdf/hr/requirements.txt
+            benchmarks/zg-retrieval/pdf/page-score-requirements.txt
+      - name: Install the pinned PDF preparation and scoring dependencies
+        run: |
+          python -m pip install \
+            --requirement benchmarks/zg-retrieval/pdf/hr/requirements.txt \
+            --requirement benchmarks/zg-retrieval/pdf/page-score-requirements.txt
+      - name: Cache pinned upstream source records
+        uses: actions/cache@v5
+        with:
+          path: ${{ runner.temp }}/pdf-hr-source-cache
+          key: retrieval-pdf-hr-sources-v1-${{ hashFiles('benchmarks/zg-retrieval/pdf/hr/source.lock.json') }}
+      - name: Reconstruct and verify trusted PDF source records
+        run: |
+          python benchmarks/zg-retrieval/pdf/hr/prepare.py \
+            --sources-only \
+            --cache "$RUNNER_TEMP/pdf-hr-source-cache"
+      - name: Test retrieval metrics, replay protocols and upstream nDCG oracle
         run: node --test benchmarks/zg-retrieval/test/*.test.mjs
+      - name: Test PDF preparation and the real CPU scoring backend
+        run: |
+          python -m unittest discover -s benchmarks/zg-retrieval/pdf/hr -p 'test_*.py'
+          python -m unittest discover -s benchmarks/zg-retrieval/test -p 'test_pdf*.py'
 
   package-candidate:
     name: build Rust retrieval candidate
@@ -504,6 +538,106 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
+  pdf:
+    name: PDF / HR (${{ inputs.pdf_profile }})
+    env:
+      RETRIEVAL_EMBEDDING: ${{ inputs.embedding }}
+    needs: [authorize, package-candidate]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.authorize.outputs.harness-commit }}
+          persist-credentials: false
+      - uses: ./.github/actions/retrieval-authorize
+        id: access
+      - uses: actions/download-artifact@v8
+        with:
+          name: package-${{ inputs.artifact_prefix || 'retrieval' }}-candidate
+          path: ${{ runner.temp }}/package
+      - name: Verify the candidate package identity
+        run: |
+          node benchmarks/shared/rust-package-cache.mjs verify \
+            --directory "$RUNNER_TEMP/package" \
+            --commit "${{ needs.package-candidate.outputs.candidate-commit }}"
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            benchmarks/zg-retrieval/pdf/hr/requirements.txt
+            benchmarks/zg-retrieval/pdf/page-score-requirements.txt
+      - name: Install the pinned PDF preparation and scoring dependencies
+        run: |
+          python -m pip install \
+            --requirement benchmarks/zg-retrieval/pdf/hr/requirements.txt \
+            --requirement benchmarks/zg-retrieval/pdf/page-score-requirements.txt
+      - name: Cache verified source PDFs
+        uses: actions/cache@v5
+        with:
+          path: ${{ runner.temp }}/pdf-hr-cache
+          key: retrieval-pdf-hr-v1-${{ hashFiles('benchmarks/zg-retrieval/pdf/hr/source.lock.json') }}
+      - name: Cache the Bekko model and PDF preprocessing models
+        if: inputs.embedding == 'local'
+        uses: actions/cache@v5
+        with:
+          path: ${{ runner.temp }}/pdf-model-cache
+          key: retrieval-pdf-bekko-256-int8-v1-${{ runner.os }}-${{ runner.arch }}
+      - name: Prepare the complete frozen HR corpus and annotations
+        run: |
+          python benchmarks/zg-retrieval/pdf/hr/prepare.py \
+            --output "$RUNNER_TEMP/pdf-input" \
+            --cache "$RUNNER_TEMP/pdf-hr-cache" \
+            2>&1 | tee "$RUNNER_TEMP/pdf-prepare.log"
+      - name: Run the selected PDF retrieval profile
+        env:
+          RETRIEVAL_PDF_PROFILE: ${{ inputs.pdf_profile }}
+          ZVEC_GREP_API_KEY: ${{ inputs.embedding == 'remote' && secrets.QWEN_EMBEDDING_API_KEY || '' }}
+          ZVEC_GREP_ENDPOINT: ${{ inputs.embedding == 'remote' && vars.QWEN_EMBEDDING_ENDPOINT || '' }}
+        run: |
+          node benchmarks/zg-retrieval/pdf/ci-run.mjs \
+            --package "$RUNNER_TEMP/package/candidate.tgz" \
+            --input "$RUNNER_TEMP/pdf-input" \
+            --profile "$RETRIEVAL_PDF_PROFILE" \
+            --output "$RUNNER_TEMP/pdf" \
+            --model-cache "$RUNNER_TEMP/pdf-model-cache" \
+            --candidate-commit "${{ needs.package-candidate.outputs.candidate-commit }}" \
+            ${{ inputs.gold_stages && '--gold-stages' || '' }}
+      - name: Publish PDF results for this job
+        if: ${{ always() && steps.access.outcome == 'success' }}
+        run: |
+          if [ -f "$RUNNER_TEMP/pdf/report.md" ]; then
+            cat "$RUNNER_TEMP/pdf/report.md" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo '## PDF HR: no report produced' >> "$GITHUB_STEP_SUMMARY"
+            echo 'Preparation or retrieval failed; missing results are not zero scores.' >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Preserve PDF report
+        if: ${{ always() && steps.access.outcome == 'success' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ inputs.artifact_prefix || 'retrieval' }}-pdf-report
+          path: |
+            ${{ runner.temp }}/pdf/report.json
+            ${{ runner.temp }}/pdf/report.md
+            ${{ runner.temp }}/pdf/gold-stages.json
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Preserve PDF public evidence
+        if: ${{ always() && steps.access.outcome == 'success' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ inputs.artifact_prefix || 'retrieval' }}-pdf-evidence
+          path: |
+            ${{ runner.temp }}/pdf/
+            ${{ runner.temp }}/pdf-prepare.log
+            !${{ runner.temp }}/pdf/consumer/**
+            !${{ runner.temp }}/pdf/acquisition/corpus/**
+            !${{ runner.temp }}/pdf/**/runtime-home/**
+          if-no-files-found: warn
+          retention-days: 14
+
   results:
     name: Retrieval results
     env:
@@ -519,6 +653,7 @@ jobs:
         duretrieval,
         quarry,
         aacr,
+        pdf,
       ]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -529,6 +664,9 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/retrieval-authorize
         id: access
+      - name: Prepare trusted PDF source records
+        if: ${{ always() && steps.access.outcome == 'success' }}
+        uses: ./.github/actions/retrieval-pdf-sources
       - name: Download ZG report
         if: ${{ always() && steps.access.outcome == 'success' }}
         continue-on-error: true
@@ -564,6 +702,13 @@ jobs:
         with:
           name: ${{ inputs.artifact_prefix || 'retrieval' }}-aacr-report
           path: ${{ runner.temp }}/results-input/aacr
+      - name: Download PDF report
+        if: ${{ always() && steps.access.outcome == 'success' }}
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ inputs.artifact_prefix || 'retrieval' }}-pdf-report
+          path: ${{ runner.temp }}/results-input/pdf
       - name: Build the unified results page
         if: ${{ always() && steps.access.outcome == 'success' }}
         env:
@@ -578,6 +723,7 @@ jobs:
             --duretrieval "$RUNNER_TEMP/results-input/duretrieval/report.json" \
             --quarry "$RUNNER_TEMP/results-input/quarry/report.json" \
             --aacr "$RUNNER_TEMP/results-input/aacr/report.json" \
+            --pdf "$RUNNER_TEMP/results-input/pdf/report.json" \
             --output "$RUNNER_TEMP/retrieval-results"
       - name: Publish the unified results page
         if: ${{ always() && steps.access.outcome == 'success' }}
