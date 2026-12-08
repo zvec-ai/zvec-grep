@@ -2467,9 +2467,10 @@ mod tests {
     }
     #[tokio::test]
     async fn manual_updates_replace_the_watcher_once_without_replaying_configuration() {
-        use zg_engine::api::index::options::ScanRulesUpdate;
+        use zg_engine::api::index::{FtsConfigUpdate, options::ScanRulesUpdate};
         let workspace = tempdir().expect("workspace");
         let root = workspace.path().canonicalize().expect("root");
+        let fts = FtsConfigUpdate::new(Some("standard".into()), None, None).expect("FTS update");
         let executor = Arc::new(RecordingExecutor::default());
         let (sender, receiver) = mpsc::channel(4);
         let watchers = Arc::new(ManualWatcherFactory {
@@ -2513,8 +2514,7 @@ mod tests {
                         max_depth: Some(None),
                         ..ScanRulesUpdate::default()
                     },
-                    fts: serde_json::from_value(serde_json::json!({"tokenizer":"standard"}))
-                        .expect("FTS update"),
+                    fts: Some(fts.clone()),
                     graph_indexing: Some(true),
                     ..IndexOptions::default()
                 },
@@ -2541,10 +2541,7 @@ mod tests {
         {
             let calls = executor.calls.lock().expect("calls");
             assert_eq!(calls[1].embedding_concurrency, Some(8));
-            assert_eq!(
-                serde_json::to_value(&calls[1].fts).expect("FTS update"),
-                serde_json::json!({"tokenizer":"standard"})
-            );
+            assert_eq!(calls[1].fts.as_ref(), Some(&fts));
             let watched = &calls[2];
             assert!(watched.fts.is_none());
             assert_eq!(watched.embedding_concurrency, None);

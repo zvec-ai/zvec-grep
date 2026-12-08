@@ -1162,7 +1162,7 @@ mod tests {
         api::{
             context::options::FileFormat,
             index::{
-                IndexOptions, IndexResult,
+                FtsConfig, IndexOptions, IndexResult,
                 options::{ScanRulesUpdate, WorkspaceChange},
             },
         },
@@ -2809,7 +2809,7 @@ mod tests {
                 .iter()
                 .filter_map(|options| options.fts.as_ref())
                 .map(|update| update
-                    .apply(&Default::default())
+                    .apply(&FtsConfig::default())
                     .expect("analysis")
                     .tokenizer)
                 .collect::<Vec<_>>(),
