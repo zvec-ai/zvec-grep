@@ -953,12 +953,29 @@ fn diskann_promotes_full_segments_and_preserves_the_flat_tail()
     store.optimize()?;
     check(&store, CAPACITY - 1, 2 * CAPACITY - 2)?;
     append_segment_fixture(&store, 2 * CAPACITY - 1..2 * CAPACITY + 1)?;
+    // Native segments use numeric directory names. The writable tail has its own.
+    let collection_path = root.path().join(fragment_collection_name(&model()));
+    let segment_count = || -> std::io::Result<usize> {
+        let mut count = 0;
+        for entry in std::fs::read_dir(&collection_path)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir()
+                && entry.file_name().to_string_lossy().parse::<u32>().is_ok()
+            {
+                count += 1;
+            }
+        }
+        Ok(count)
+    };
+    check(&store, 2 * CAPACITY - 1, 2 * CAPACITY)?;
+    assert_eq!(segment_count()?, 3, "two full graphs and the Flat tail");
     store.optimize()?;
+    assert_eq!(segment_count()?, 2, "one compacted graph and the Flat tail");
     drop(store);
 
     let store = open(true)?;
     check(&store, 2 * CAPACITY - 1, 2 * CAPACITY)?;
-    // Each graph has a different cluster, and the single Flat row a third direction.
+    // Both clusters in the compacted graph and the distinct Flat tail remain searchable.
     for (vector, ids) in [
         ([1.0, 0.1, 0.1], 0..CAPACITY),
         ([0.1, 1.0, 0.1], CAPACITY..2 * CAPACITY),

@@ -143,8 +143,13 @@ Each nonempty result group starts with its original query and position, such as
 New workspaces use HNSW by default. To create a DiskANN index, set
 `defaults.vectorIndex` to `"diskann"` in `~/.zvec-grep/config.json`.
 Existing indexes keep their algorithm until you run `zg --index --rebuild`.
-DiskANN builds a graph for each 200,000 vector writes, including replacement
-versions. A partial segment stays writable and searchable with Flat across syncs.
+New DiskANN collections build a graph every 200,000 vector writes by default,
+counting replacement versions. Existing collections use their stored segment
+size unless overridden. Set `ZVEC_GREP_DISKANN_SEGMENT_ROWS` to change this
+threshold (for example, `300000`). Across syncs, a partial segment stays
+writable and searchable with Flat. During optimization, sealed segments can
+merge into a larger graph. `ZVEC_GREP_DISKANN_MERGE_ROWS` sets the independent
+merge limit (10,000,000 rows by default, or the write threshold if larger).
 
 <a id="benchmarks"></a>
 
