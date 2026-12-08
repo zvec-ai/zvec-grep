@@ -5,6 +5,8 @@
 //! arity disambiguation, constructor lookup, and `Contains`-based scope walks
 //! isolated from the shared language-agnostic resolver.
 
+mod projects;
+
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
@@ -57,6 +59,7 @@ pub(super) struct CSharpCaches {
     contains_parent: HashMap<String, Option<String>>,
     using_aliases: HashMap<u32, Vec<UsingAlias>>,
     type_identities: HashMap<String, Vec<(String, u32)>>,
+    project_references: HashMap<String, BTreeSet<String>>,
 }
 
 /// Canonical C# namespace/type path: collapses dotted namespace segments
@@ -100,7 +103,14 @@ pub(super) fn sync_project_layout(
     for dir in dirs {
         super::throw_if_cancelled(signal)?;
         let project = nearest_project(&dir, Some(root.as_path()), &mut caches.csharp.projects);
-        layout.insert(dir, Value::String(project.fingerprint()));
+        let references = match &project {
+            CSharpProject::Single(path) => project_references(path, caches).clone(),
+            _ => BTreeSet::new(),
+        };
+        layout.insert(
+            dir,
+            serde_json::json!({"project": project.fingerprint(), "references": references}),
+        );
     }
     super::throw_if_cancelled(signal)?;
     let previous = store.resolver_state(PROJECT_LAYOUT_KEY)?;
@@ -275,7 +285,9 @@ pub(super) fn resolve_call(
             resolve_enclosing(store, snapshot, stored, hits, receiver.is_some(), caches)?
         }
         (Some("base"), None) => None,
-        (Some(receiver), None) if receiver_starts_with_generic_type(receiver) => {
+        (Some(receiver), None)
+            if receiver_starts_with_generic_type(receiver) || receiver.contains("::") =>
+        {
             resolve_typed_member(store, snapshot, stored, receiver, hits, caches)?
         }
         (Some(receiver), None) => {
@@ -595,6 +607,7 @@ struct ResolvedType<'s> {
 #[derive(Clone, Debug)]
 struct ParsedTypePath {
     global: bool,
+    alias_qualified: bool,
     segments: Vec<(String, u32)>,
 }
 
@@ -615,7 +628,7 @@ impl ParsedTypePath {
 }
 
 /// Parses a C# type spelling from either a `Declares` bound type
-/// (``Acme::Models::Cache`1``, `::Worker`) or constructor `rawText`
+/// (``Acme.Models.Cache`1``, `::Worker`) or constructor `rawText`
 /// (`Acme.Models.Cache<int>`, `global::@Worker`).
 fn parse_type_path(raw: &str) -> Option<ParsedTypePath> {
     let mut text = raw.trim();
@@ -634,6 +647,11 @@ fn parse_type_path(raw: &str) -> Option<ParsedTypePath> {
         global = true;
         text = rest.trim_start();
     }
+    let alias_qualified = !global
+        && text
+            .split(['.', '<', '`'])
+            .next()
+            .is_some_and(|head| head.contains("::"));
     let mut segments = Vec::new();
     let mut angle_depth = 0usize;
     let mut start = 0usize;
@@ -666,7 +684,11 @@ fn parse_type_path(raw: &str) -> Option<ParsedTypePath> {
     if start < text.len() {
         segments.push(parse_type_segment(&text[start..])?);
     }
-    (!segments.is_empty()).then_some(ParsedTypePath { global, segments })
+    (!segments.is_empty()).then_some(ParsedTypePath {
+        global,
+        alias_qualified,
+        segments,
+    })
 }
 
 fn parse_type_segment(segment: &str) -> Option<(String, u32)> {
@@ -763,7 +785,9 @@ fn resolve_type_candidates<'s>(
         && let Some((head, head_arity)) = parsed.segments.first()
         && *head_arity == 0
     {
-        if let Some((owner, scope)) = type_parameter_scope(store, snapshot, stored, head, caches)?
+        if !parsed.alias_qualified
+            && let Some((owner, scope)) =
+                type_parameter_scope(store, snapshot, stored, head, caches)?
             && (owner == stored.reference.owner_id
                 || !exists_strictly_inside_scope(
                     store,
@@ -785,30 +809,35 @@ fn resolve_type_candidates<'s>(
             &parsed.segments[1..],
             (stored.reference.line, stored.reference.column),
         ) {
+            AliasMatch::None if parsed.alias_qualified => return Ok(None),
             AliasMatch::None => {}
             AliasMatch::Opaque { scope } => {
-                if !exists_strictly_inside_scope(
-                    store,
-                    snapshot,
-                    stored,
-                    &parsed,
-                    &owner_scopes,
-                    scope.as_deref(),
-                    caches,
-                )? {
+                if parsed.alias_qualified
+                    || !exists_strictly_inside_scope(
+                        store,
+                        snapshot,
+                        stored,
+                        &parsed,
+                        &owner_scopes,
+                        scope.as_deref(),
+                        caches,
+                    )?
+                {
                     return Ok(None);
                 }
             }
             AliasMatch::Expanded { scope, path } => {
-                if !exists_strictly_inside_scope(
-                    store,
-                    snapshot,
-                    stored,
-                    &parsed,
-                    &owner_scopes,
-                    scope.as_deref(),
-                    caches,
-                )? {
+                if parsed.alias_qualified
+                    || !exists_strictly_inside_scope(
+                        store,
+                        snapshot,
+                        stored,
+                        &parsed,
+                        &owner_scopes,
+                        scope.as_deref(),
+                        caches,
+                    )?
+                {
                     parsed = path;
                     lookup_scopes = scope
                         .as_ref()
@@ -859,15 +888,31 @@ fn resolve_type_candidates<'s>(
         if !matches_enclosing_type_arities(store, snapshot, hit, &parsed.segments, caches)? {
             continue;
         }
+        if !project_is_visible(snapshot, stored.file_id, hit.file_id, caches) {
+            continue;
+        }
         candidates.push(hit);
     }
     if candidates.is_empty() {
         return Ok(None);
     }
 
-    // 2. Scope to the caller's own `.csproj` project BEFORE namespace lookup so
-    //    an unreferenced sibling project never shadows a type declared in the
-    //    caller's own project (even if the sibling's namespace is nearer).
+    // 2. Narrow visible projects by lexical scope before preferring local
+    //    definitions. An unrelated local namespace cannot hide a referenced type.
+    if !exact_global {
+        let owner_identity = type_identity(store, snapshot, &stored.reference.owner_id, caches)?;
+        candidates = narrow_type_hits(
+            store,
+            snapshot,
+            lookup_scopes,
+            &owner_identity,
+            &parsed.segments,
+            &candidates,
+            caches,
+        )?;
+    }
+
+    // 3. Prefer the caller's own project among candidates visible in that scope.
     if candidates.len() >= 2 {
         let caller_project = project_for_file(snapshot, stored.file_id, caches);
         let in_project: Vec<&NameIndexEntry> = candidates
@@ -885,19 +930,6 @@ fn resolve_type_candidates<'s>(
         }
     }
 
-    // 3. Narrow by enclosing scopes (nested types, enclosing namespaces, global).
-    if !exact_global {
-        let owner_identity = type_identity(store, snapshot, &stored.reference.owner_id, caches)?;
-        candidates = narrow_type_hits(
-            store,
-            snapshot,
-            lookup_scopes,
-            &owner_identity,
-            &parsed.segments,
-            &candidates,
-            caches,
-        )?;
-    }
     if candidates.is_empty() {
         return Ok(None);
     }
@@ -996,7 +1028,6 @@ fn exists_strictly_inside_scope(
     if inner_scopes.is_empty() {
         return Ok(false);
     }
-    let caller_project = project_for_file(snapshot, stored.file_id, caches);
     let owner_identity = type_identity(store, snapshot, &stored.reference.owner_id, caches)?;
     for hit in raw {
         if !is_type_candidate(hit)
@@ -1007,10 +1038,7 @@ fn exists_strictly_inside_scope(
         {
             continue;
         }
-        if !same_project_preference(
-            &caller_project,
-            &project_for_file(snapshot, hit.file_id, caches),
-        ) {
+        if !project_is_visible(snapshot, stored.file_id, hit.file_id, caches) {
             continue;
         }
         let canonical = canonical_path(&hit.qualified_name);
@@ -1446,11 +1474,7 @@ fn directory_csproj(directory: &Path, rel_dir: &str) -> Option<CSharpProject> {
         0 => None,
         1 => {
             let name = csproj_files.pop()?;
-            let rel = if rel_dir.is_empty() {
-                name
-            } else {
-                format!("{rel_dir}/{name}")
-            };
+            let rel = Path::new(rel_dir).join(name).to_string_lossy().into_owned();
             Some(CSharpProject::Single(rel))
         }
         _ => Some(CSharpProject::Ambiguous(rel_dir.to_owned())),
@@ -1471,6 +1495,40 @@ fn same_project_for_partial(left: &CSharpProject, right: &CSharpProject) -> bool
 /// same-project types over sibling projects.
 fn same_project_preference(caller: &CSharpProject, candidate: &CSharpProject) -> bool {
     caller == candidate
+}
+
+fn project_references<'a>(project: &str, caches: &'a mut RuleCaches) -> &'a BTreeSet<String> {
+    caches
+        .csharp
+        .project_references
+        .entry(project.to_owned())
+        .or_insert_with(|| {
+            caches
+                .source_root
+                .as_deref()
+                .map_or_else(BTreeSet::new, |root| projects::references(root, project))
+        })
+}
+
+fn project_is_visible(
+    snapshot: &ResolutionSnapshot,
+    caller_file: u32,
+    candidate_file: u32,
+    caches: &mut RuleCaches,
+) -> bool {
+    if caller_file == candidate_file {
+        return true;
+    }
+    match (
+        project_for_file(snapshot, caller_file, caches),
+        project_for_file(snapshot, candidate_file, caches),
+    ) {
+        (CSharpProject::None, CSharpProject::None) => true,
+        (CSharpProject::Single(caller), CSharpProject::Single(candidate)) => {
+            caller == candidate || project_references(&caller, caches).contains(&candidate)
+        }
+        _ => false,
+    }
 }
 
 #[cfg(test)]

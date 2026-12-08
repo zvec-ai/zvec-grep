@@ -278,6 +278,12 @@ struct Shared {};
     queries.push(callees("example.cpp", "Child::emit", "CppBase::work"));
     check_indexed_queries(&root, false, "incremental addition", &queries).await;
     check_indexed_queries(&root, true, "mixed-language rebuild", &queries).await;
+    let csharp = root.join("Names.cs");
+    fs::write(&csharp, "class Child {} class Client {} class JavaChild {} class Base {} class PyBase {} class CppBase {} class Shared {}").expect("add C# namesakes");
+    check_indexed_queries(&root, false, "C# namesakes added", &queries).await;
+    check_indexed_queries(&root, true, "C# mixed-language rebuild", &queries).await;
+    fs::remove_file(csharp).expect("remove C# namesakes");
+    check_indexed_queries(&root, false, "C# namesakes removed", &queries).await;
     fs::remove_file(cpp).expect("remove C++ namesakes");
     queries.pop();
     check_indexed_queries(&root, false, "incremental removal", &queries).await;
@@ -2013,6 +2019,127 @@ async fn single_import_binds_the_name_in_the_module() {
             ..Query::default()
         }],
     })
+    .await;
+}
+
+#[tokio::test]
+async fn csharp_unreferenced_projects_do_not_supply_external_call_targets() {
+    check_case(Case {
+        name: "csharp_unreferenced_projects_do_not_supply_external_call_targets",
+        files: vec![
+            SourceFile { path: "App/App.csproj", source: "<Project />" },
+            SourceFile { path: "App/Caller.cs", source: "class Caller { void Run() { global::System.IO.File.Exists(\"test\"); } }" },
+            SourceFile { path: "Other/Other.csproj", source: "<Project />" },
+            SourceFile { path: "Other/File.cs", source: "namespace System.IO; public class File { public static bool Exists(string path) => true; }" },
+        ],
+        queries: vec![Query { operation: "callees", symbol: "Caller::Run", expected: json!([{"name": "Caller::Run", "edges": []}]), ..Query::default() }],
+    }).await;
+}
+
+#[tokio::test]
+async fn csharp_project_references_keep_visible_types_despite_unrelated_local_names() {
+    check_case(Case {
+        name: "csharp_project_references_keep_visible_types_despite_unrelated_local_names",
+        files: vec![
+            SourceFile { path: "App/App.csproj", source: "<Project><ItemGroup><ProjectReference Include=\"..\\Lib\\Lib.csproj\" /></ItemGroup></Project>" },
+            SourceFile { path: "App/Caller.cs", source: "namespace Shared; class Caller { void Run(Worker worker) { worker.Run(); } }" },
+            SourceFile { path: "App/Unrelated.cs", source: "namespace Unrelated; class Worker { public void Run() {} }" },
+            SourceFile { path: "Lib/Lib.csproj", source: "<Project />" },
+            SourceFile { path: "Lib/Worker.cs", source: "namespace Shared; public class Worker { public void Run() {} }" },
+        ],
+        queries: vec![Query { operation: "callees", symbol: "Shared::Caller::Run", expected: json!([{"name": "Shared::Caller::Run", "edges": [{"symbol": {"name": "Shared::Worker::Run", "filePath": std::path::Path::new("Lib").join("Worker.cs")}}]}]), ..Query::default() }],
+    }).await;
+}
+
+#[tokio::test]
+async fn csharp_namespace_alias_qualifiers_ignore_value_shadowing() {
+    check_case(Case {
+        name: "csharp_namespace_alias_qualifiers_ignore_value_shadowing",
+        files: vec![SourceFile { path: "Aliases.cs", source: concat!(
+            "using Alias = Lib;\n",
+            "class Worker { public static void Run() {} }\n",
+            "namespace Lib { public class Worker { public static void Run() {} } }\n",
+            "class Caller {\n",
+            "    void ViaAlias(int Alias) { Alias::Worker.Run(); }\n",
+            "    void ViaGlobal(int global) { global::Worker.Run(); }\n",
+            "    void ViaGeneric<Alias>() { Alias::Worker.Run(); }\n",
+            "    void ViaValue(int Alias) { Alias.Worker.Run(); }\n",
+            "}\n",
+        ) }],
+        queries: vec![
+            Query { operation: "callees", symbol: "Caller::ViaAlias", expected: json!([{"name": "Caller::ViaAlias", "edges": [{"symbol": {"name": "Lib::Worker::Run"}}]}]), ..Query::default() },
+            Query { operation: "callees", symbol: "Caller::ViaGlobal", expected: json!([{"name": "Caller::ViaGlobal", "edges": [{"symbol": {"name": "Worker::Run"}}]}]), ..Query::default() },
+            Query { operation: "callees", symbol: "Caller::ViaGeneric", expected: json!([{"name": "Caller::ViaGeneric", "edges": [{"symbol": {"name": "Lib::Worker::Run"}}]}]), ..Query::default() },
+            Query { operation: "callees", symbol: "Caller::ViaValue", expected: json!([{"name": "Caller::ViaValue", "edges": []}]), ..Query::default() },
+        ],
+    }).await;
+}
+
+#[tokio::test]
+async fn csharp_project_reference_changes_requeue_unchanged_callers() {
+    let directory = tempfile::tempdir().expect("workspace");
+    let root = directory.path().canonicalize().expect("canonical root");
+    let server = EmbeddingServer::start().expect("embedding server");
+    configure_remote_model(&root, server.address).expect("embedding configuration");
+    fs::create_dir(root.join("App")).expect("app directory");
+    fs::create_dir(root.join("Lib")).expect("library directory");
+    fs::write(
+        root.join("App/Caller.cs"),
+        "class Caller { void Run(Lib.Worker worker) { worker.Run(); } }",
+    )
+    .expect("caller");
+    fs::write(
+        root.join("Lib/Worker.cs"),
+        "namespace Lib; public class Worker { public void Run() {} }",
+    )
+    .expect("worker");
+    fs::write(root.join("Lib/Lib.csproj"), "<Project />").expect("library project");
+    let app_project = root.join("App/App.csproj");
+    let mut query = Query {
+        operation: "callees",
+        symbol: "Caller::Run",
+        expected: json!([{"name": "Caller::Run", "edges": []}]),
+        ..Query::default()
+    };
+    fs::write(&app_project, "<Project />").expect("app project");
+    check_indexed_queries(
+        &root,
+        true,
+        "unreferenced project",
+        std::slice::from_ref(&query),
+    )
+    .await;
+    fs::write(&app_project, r#"<Project><ItemGroup><ProjectReference Include="../Lib/Lib.csproj" /></ItemGroup></Project>"#).expect("add project reference");
+    query.expected = json!([{"name": "Caller::Run", "edges": [{"symbol": {"name": "Lib::Worker::Run", "filePath": std::path::Path::new("Lib").join("Worker.cs")}}]}]);
+    check_indexed_queries(
+        &root,
+        false,
+        "reference added incrementally",
+        std::slice::from_ref(&query),
+    )
+    .await;
+    check_indexed_queries(
+        &root,
+        true,
+        "referenced project rebuild",
+        std::slice::from_ref(&query),
+    )
+    .await;
+    fs::write(&app_project, r#"<Project><ItemGroup><ProjectReference Include="../Lib/Lib.csproj"><ReferenceOutputAssembly>false</ReferenceOutputAssembly></ProjectReference></ItemGroup></Project>"#).expect("disable assembly reference");
+    query.expected = json!([{"name": "Caller::Run", "edges": []}]);
+    check_indexed_queries(
+        &root,
+        false,
+        "reference disabled incrementally",
+        std::slice::from_ref(&query),
+    )
+    .await;
+    check_indexed_queries(
+        &root,
+        true,
+        "disabled reference rebuild",
+        std::slice::from_ref(&query),
+    )
     .await;
 }
 

@@ -2296,7 +2296,8 @@ fn csharp_type_name(node: Node<'_>, source: &[u8]) -> Option<String> {
         "qualified_name" => {
             let qualifier = csharp_type_name(node.child_by_field_name("qualifier")?, source)?;
             let name = csharp_type_name(node.child_by_field_name("name")?, source)?;
-            Some(format!("{qualifier}::{name}"))
+            // Preserve `::` exclusively for explicit alias qualification.
+            Some(format!("{qualifier}.{name}"))
         }
         "alias_qualified_name" => {
             let alias =
