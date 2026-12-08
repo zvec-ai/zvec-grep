@@ -1,5 +1,6 @@
 //! Statically confirmed, direct project references. `MSBuild` conditions,
-//! imports, property expansion and transitive references are not evaluated.
+//! imports, item defaults, property expansion and transitive references are
+//! not evaluated.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -17,14 +18,30 @@ pub(super) fn references(root: &Path, project: &str) -> BTreeSet<String> {
         return BTreeSet::new();
     };
     let mut references = BTreeSet::new();
-    for item in document
-        .descendants()
-        .filter(|node| node.has_tag_name("ProjectReference"))
-    {
-        // An update/removal requires item evaluation, so it cannot establish
+    for item in document.descendants().filter(|node| {
+        node.is_element()
+            && node
+                .tag_name()
+                .name()
+                .eq_ignore_ascii_case("ProjectReference")
+    }) {
+        // Updates, removals and item defaults require evaluation, so they cannot establish
         // an unconditional reference using this deliberately static reader.
-        if item.attribute("Remove").is_some() || item.attribute("Update").is_some() {
+        if item.attribute("Remove").is_some()
+            || item.attribute("Update").is_some()
+            || item
+                .parent()
+                .is_some_and(|parent| parent.has_tag_name("ItemDefinitionGroup"))
+        {
             return BTreeSet::new();
+        }
+        // Exclusions can remove this item after Include expansion. Without
+        // evaluating their paths and expressions, no reference is confirmed.
+        if item
+            .attribute("Exclude")
+            .is_some_and(|value| !value.trim().is_empty())
+        {
+            continue;
         }
         if !item.parent().is_some_and(|group| {
             group.has_tag_name("ItemGroup")
@@ -73,11 +90,12 @@ fn metadata_allows(
     name: &str,
     allows: impl Fn(&str) -> bool,
 ) -> bool {
-    item.attribute(name)
-        .is_none_or(|value| allows(value.trim()))
+    item.attributes()
+        .filter(|attribute| attribute.name().eq_ignore_ascii_case(name))
+        .all(|attribute| allows(attribute.value().trim()))
         && item
             .children()
-            .filter(|node| node.has_tag_name(name))
+            .filter(|node| node.is_element() && node.tag_name().name().eq_ignore_ascii_case(name))
             .all(|node| {
                 node.attribute("Condition").is_none()
                     && node.text().is_some_and(|value| allows(value.trim()))
@@ -103,12 +121,21 @@ mod tests {
             .into_owned();
         for (item, visible) in [
             (r#"<ProjectReference Include="..\Lib\Lib.csproj" />"#, true),
+            (r#"<projectreference Include="../Lib/Lib.csproj" />"#, true),
             (
                 r#"<ProjectReference Include="../Lib/Lib.csproj" Aliases="global,Named" />"#,
                 true,
             ),
             (
                 r#"<ProjectReference Include="../Lib/Lib.csproj" Condition="false" />"#,
+                false,
+            ),
+            (
+                r#"<ProjectReference Include="../Lib/Lib.csproj" Exclude="../Lib/Lib.csproj" />"#,
+                false,
+            ),
+            (
+                r#"<ProjectReference Include="../Lib/Lib.csproj" Exclude="$(ExcludedProjects)" />"#,
                 false,
             ),
             (
@@ -120,7 +147,15 @@ mod tests {
                 false,
             ),
             (
+                r#"<projectreference Include="../Lib/Lib.csproj"><referenceoutputassembly>false</referenceoutputassembly></projectreference>"#,
+                false,
+            ),
+            (
                 r#"<ProjectReference Include="../Lib/Lib.csproj" Aliases="Named" />"#,
+                false,
+            ),
+            (
+                r#"<ProjectReference Include="../Lib/Lib.csproj" aliases="Named" />"#,
                 false,
             ),
             (
@@ -141,6 +176,8 @@ mod tests {
             assert_eq!(actual.contains(&expected), visible, "{item}");
         }
         for source in [
+            r#"<Project><ItemDefinitionGroup><ProjectReference><ReferenceOutputAssembly>false</ReferenceOutputAssembly></ProjectReference></ItemDefinitionGroup><ItemGroup><ProjectReference Include="../Lib/Lib.csproj" /></ItemGroup></Project>"#,
+            r#"<Project><ItemGroup><ProjectReference Include="../Lib/Lib.csproj" /></ItemGroup><ItemDefinitionGroup><projectreference><referenceoutputassembly>false</referenceoutputassembly></projectreference></ItemDefinitionGroup></Project>"#,
             r#"<Project><ItemGroup Condition="false"><ProjectReference Include="../Lib/Lib.csproj" /></ItemGroup></Project>"#,
             r#"<Project><Target Name="Build"><ItemGroup><ProjectReference Include="../Lib/Lib.csproj" /></ItemGroup></Target></Project>"#,
             "<Project>",

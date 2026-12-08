@@ -2024,16 +2024,22 @@ async fn single_import_binds_the_name_in_the_module() {
 
 #[tokio::test]
 async fn csharp_unreferenced_projects_do_not_supply_external_call_targets() {
-    check_case(Case {
+    for project in [
+        "<Project />",
+        r#"<Project><ItemGroup><ProjectReference Include="../Other/Other.csproj" Exclude="../Other/Other.csproj" /></ItemGroup></Project>"#,
+        r#"<Project><ItemDefinitionGroup><ProjectReference><ReferenceOutputAssembly>false</ReferenceOutputAssembly></ProjectReference></ItemDefinitionGroup><ItemGroup><ProjectReference Include="../Other/Other.csproj" /></ItemGroup></Project>"#,
+    ] {
+        check_case(Case {
         name: "csharp_unreferenced_projects_do_not_supply_external_call_targets",
         files: vec![
-            SourceFile { path: "App/App.csproj", source: "<Project />" },
+            SourceFile { path: "App/App.csproj", source: project },
             SourceFile { path: "App/Caller.cs", source: "class Caller { void Run() { global::System.IO.File.Exists(\"test\"); } }" },
             SourceFile { path: "Other/Other.csproj", source: "<Project />" },
             SourceFile { path: "Other/File.cs", source: "namespace System.IO; public class File { public static bool Exists(string path) => true; }" },
         ],
         queries: vec![Query { operation: "callees", symbol: "Caller::Run", expected: json!([{"name": "Caller::Run", "edges": []}]), ..Query::default() }],
     }).await;
+    }
 }
 
 #[tokio::test]
