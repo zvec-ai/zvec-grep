@@ -24,6 +24,7 @@ __pycache__/
 .opencode/
 
 # Benchmark artifacts
+/benchmarks/zg-retrieval/pdf/hr/.generated/
 /benchmarks/browse-comp-plus/artifacts/
 /benchmarks/swe-qa-bench/runs/
 /benchmarks/coir-zg/work/

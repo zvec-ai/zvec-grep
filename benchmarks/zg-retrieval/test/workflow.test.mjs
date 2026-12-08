@@ -11,6 +11,10 @@ const prWorkflow = await readFile(
   new URL(".github/workflows/retrieval-pr.yml", repository),
   "utf8",
 );
+const publisherWorkflow = await readFile(
+  new URL(".github/workflows/retrieval-pr-comment.yml", repository),
+  "utf8",
+);
 const action = await readFile(
   new URL(".github/actions/retrieval-authorize/action.yml", repository),
   "utf8",
@@ -21,6 +25,18 @@ const comparisonWorkflow = await readFile(
 );
 const rustAction = await readFile(
   new URL(".github/actions/rust-candidate-package/action.yml", repository),
+  "utf8",
+);
+const pdfSourcesAction = await readFile(
+  new URL(".github/actions/retrieval-pdf-sources/action.yml", repository),
+  "utf8",
+);
+const ciWorkflow = await readFile(
+  new URL(".github/workflows/ci.yml", repository),
+  "utf8",
+);
+const offlineWorkflow = await readFile(
+  new URL(".github/workflows/swe-qa-offline.yml", repository),
   "utf8",
 );
 
@@ -78,7 +94,21 @@ test("Retrieval-only retains its reusable and manual candidate/embedding inputs"
     6,
   );
   assert.match(reusableGoldStages, /^ {8}type: boolean$/m);
-  assert.equal((dispatch.match(/^ {6}[a-z_]+:$/gm) ?? []).length, 3);
+  const profile = block(dispatch, "pdf_profile", 6);
+  assert.match(profile, /^ {8}type: choice$/m);
+  assert.match(profile, /^ {8}default: small$/m);
+  assert.deepEqual(
+    [...profile.matchAll(/^ {10}- (\w+)$/gm)].map((m) => m[1]),
+    ["small", "full"],
+  );
+  const reusableProfile = block(
+    block(workflow, "workflow_call", 2),
+    "pdf_profile",
+    6,
+  );
+  assert.match(reusableProfile, /^ {8}type: string$/m);
+  assert.match(reusableProfile, /^ {8}default: small$/m);
+  assert.equal((dispatch.match(/^ {6}[a-z_]+:$/gm) ?? []).length, 4);
   const files = await readdir(new URL(".github/workflows/", repository));
   assert.deepEqual(
     files.filter((file) => /^retrieval.*\.ya?ml$/.test(file)).sort(),
@@ -98,6 +128,7 @@ test("Retrieval-only retains its reusable and manual candidate/embedding inputs"
     "duretrieval",
     "quarry",
     "aacr",
+    "pdf",
     "results",
   ]);
   assert.doesNotMatch(workflow, /setup-node|node-version|NODE_VERSION/);
@@ -138,6 +169,21 @@ test("PR updates run Retrieval-only at the fork head SHA with local embedding an
     job,
     /baseline_repository: \$\{\{ inputs\.baseline_repository \|\| github\.event\.pull_request\.base\.repo\.full_name \}\}/,
   );
+  assert.match(
+    job,
+    /pdf_profile: \$\{\{ github\.event_name == 'workflow_dispatch' && inputs\.pdf_profile \|\| 'small' \}\}/,
+  );
+  const profile = block(
+    block(prWorkflow, "workflow_dispatch", 2),
+    "pdf_profile",
+    6,
+  );
+  assert.match(profile, /^ {8}default: small$/m);
+  assert.match(profile, /^ {8}type: choice$/m);
+  assert.deepEqual(
+    [...profile.matchAll(/^ {10}- (\w+)$/gm)].map((m) => m[1]),
+    ["small", "full"],
+  );
   assert.doesNotMatch(
     prWorkflow,
     /secrets:|secrets\.|inherit|: write|swe-qa-bench\.yml/,
@@ -155,8 +201,10 @@ test("automatic PR concurrency cancels older commits without cancelling manual b
     /group: retrieval-pr-\$\{\{ github\.event\.pull_request\.number \|\| github\.run_id \}\}/,
   );
   assert.match(concurrency, /cancel-in-progress: true/);
+  assert.match(concurrency, /inputs\.pdf_profile \|\| 'small'/);
   assert.doesNotMatch(concurrency, /head\.sha/);
   assert.match(block(workflow, "concurrency", 0), /group: retrieval-only-/);
+  assert.match(block(workflow, "concurrency", 0), /inputs\.pdf_profile/);
 });
 
 test("version comparison keeps artifact namespaces separate and uses local models without secrets", () => {
@@ -169,7 +217,15 @@ test("version comparison keeps artifact namespaces separate and uses local model
     assert.match(source, /embedding: local/);
     assert.ok(source.includes(`artifact_prefix: ${prefix}`));
     assert.match(source, /^ {6}gold_stages: true$/m);
+    assert.match(source, /^ {6}pdf_profile: \$\{\{ inputs\.pdf_profile \}\}$/m);
   }
+  const profile = block(
+    block(comparisonWorkflow, "workflow_call", 2),
+    "pdf_profile",
+    6,
+  );
+  assert.match(profile, /^ {8}default: small$/m);
+  assert.match(profile, /^ {8}type: string$/m);
   assert.doesNotMatch(
     comparisonWorkflow,
     /secrets:|secrets\.|: write|swe-qa-bench/,
@@ -207,7 +263,14 @@ test("local embedding is the default and remote Qwen credentials stay scoped to 
   assert.match(jobs.authorize, /if: inputs\.embedding == 'remote'/);
   assert.match(jobs.authorize, /secrets\.QWEN_EMBEDDING_API_KEY/);
   assert.match(jobs.authorize, /vars\.QWEN_EMBEDDING_ENDPOINT/);
-  for (const suite of ["sweqa", "beir", "duretrieval", "quarry", "aacr"]) {
+  for (const suite of [
+    "sweqa",
+    "beir",
+    "duretrieval",
+    "quarry",
+    "aacr",
+    "pdf",
+  ]) {
     assert.match(
       jobs[suite],
       /RETRIEVAL_EMBEDDING: \$\{\{ inputs\.embedding \}\}/,
@@ -218,7 +281,9 @@ test("local embedding is the default and remote Qwen credentials stay scoped to 
       `${suite}: local model cache`,
     );
     const run = steps(jobs[suite]).find((entry) =>
-      /node benchmarks\/zg-retrieval\/(?:expansion\/)?run\.mjs/.test(entry),
+      /node benchmarks\/zg-retrieval\/(?:(?:expansion\/)?run|pdf\/ci-run)\.mjs/.test(
+        entry,
+      ),
     );
     assert.ok(run, suite);
     assert.match(run, /secrets\.QWEN_EMBEDDING_API_KEY/);
@@ -231,7 +296,7 @@ test("local embedding is the default and remote Qwen credentials stay scoped to 
   assert.doesNotMatch(jobs["quality-contract"], /RETRIEVAL_EMBEDDING/);
 });
 
-test("the five suites run in independent jobs using one candidate package", async () => {
+test("the six suites run in independent jobs using one candidate package", async () => {
   const protocol = JSON.parse(
     await readFile(
       new URL("benchmarks/zg-retrieval/configs/protocol.json", repository),
@@ -252,7 +317,7 @@ test("the five suites run in independent jobs using one candidate package", asyn
     new Set(lock.repositories.map((repo) => repo.repository)).size,
     11,
   );
-  assert.equal(Object.keys(jobs).length, 9);
+  assert.equal(Object.keys(jobs).length, 10);
   assert.doesNotMatch(workflow, /strategy:|fromJSON\(/);
   const runner = steps(jobs.sweqa).find((entry) =>
     entry.includes("node benchmarks/zg-retrieval/run.mjs"),
@@ -262,7 +327,14 @@ test("the five suites run in independent jobs using one candidate package", asyn
     runner,
     /--(?:modes|preview)\b|RETRIEVAL_MODES|inputs\.(?!gold_stages\b)/,
   );
-  for (const suite of ["sweqa", "beir", "duretrieval", "quarry", "aacr"]) {
+  for (const suite of [
+    "sweqa",
+    "beir",
+    "duretrieval",
+    "quarry",
+    "aacr",
+    "pdf",
+  ]) {
     assert.match(jobs[suite], /inputs\.gold_stages && '--gold-stages'/);
     assert.match(jobs[suite], /gold-stages\.json/);
   }
@@ -287,6 +359,305 @@ test("the five suites run in independent jobs using one candidate package", asyn
   assert.doesNotMatch(jobs.quarry, /pip install|python -m venv|SDK parity/);
 });
 
+test("PDF prepares frozen inputs and runs the same package without exposing credentials to preparation", () => {
+  const entries = steps(jobs.pdf);
+  assert.match(jobs.pdf, /needs: \[authorize, package-candidate\]/);
+  const setup = entries.find((entry) =>
+    entry.includes("actions/setup-python@"),
+  );
+  assert.match(setup, /python-version: "3\.12"/);
+  assert.match(setup, /pdf\/hr\/requirements\.txt/);
+  assert.match(setup, /pdf\/page-score-requirements\.txt/);
+  const install = entries.find((entry) =>
+    entry.includes("python -m pip install"),
+  );
+  assert.match(
+    install,
+    /--requirement benchmarks\/zg-retrieval\/pdf\/hr\/requirements\.txt/,
+  );
+  assert.match(
+    install,
+    /--requirement benchmarks\/zg-retrieval\/pdf\/page-score-requirements\.txt/,
+  );
+  const prepare = entries.find((entry) => entry.includes("pdf/hr/prepare.py"));
+  const runner = entries.find((entry) => entry.includes("pdf/ci-run.mjs"));
+  assert.ok(entries.indexOf(prepare) < entries.indexOf(runner));
+  assert.match(prepare, /--output "\$RUNNER_TEMP\/pdf-input"/);
+  assert.match(prepare, /--cache "\$RUNNER_TEMP\/pdf-hr-cache"/);
+  assert.match(prepare, /tee "\$RUNNER_TEMP\/pdf-prepare\.log"/);
+  assert.doesNotMatch(prepare, /--profile|inputs\.pdf_profile/);
+  assert.doesNotMatch(
+    prepare,
+    /secrets\.|ZVEC_GREP_API_KEY|ZVEC_GREP_ENDPOINT/,
+  );
+  assert.match(runner, /--package "\$RUNNER_TEMP\/package\/candidate\.tgz"/);
+  assert.match(runner, /--input "\$RUNNER_TEMP\/pdf-input"/);
+  assert.match(
+    runner,
+    /RETRIEVAL_PDF_PROFILE: \$\{\{ inputs\.pdf_profile \}\}/,
+  );
+  assert.match(runner, /--profile "\$RETRIEVAL_PDF_PROFILE"/);
+  assert.match(runner, /--output "\$RUNNER_TEMP\/pdf"/);
+  assert.match(runner, /--model-cache "\$RUNNER_TEMP\/pdf-model-cache"/);
+  assert.match(
+    runner,
+    /--candidate-commit "\$\{\{ needs\.package-candidate\.outputs\.candidate-commit \}\}"/,
+  );
+  assert.doesNotMatch(
+    runner,
+    /--(?:modes|repetitions|entity-limit|page-limit|query|qrels)\b/,
+  );
+  // Local runs receive empty values even when a manual caller can access secrets.
+  assert.match(
+    runner,
+    /inputs\.embedding == 'remote' && secrets\.QWEN_EMBEDDING_API_KEY \|\| ''/,
+  );
+  assert.match(
+    runner,
+    /inputs\.embedding == 'remote' && vars\.QWEN_EMBEDDING_ENDPOINT \|\| ''/,
+  );
+  assert.equal(entries.filter((entry) => /secrets\./.test(entry)).length, 1);
+  const sourceCache = entries.find((entry) =>
+    entry.includes("path: ${{ runner.temp }}/pdf-hr-cache"),
+  );
+  assert.match(
+    sourceCache,
+    /hashFiles\('benchmarks\/zg-retrieval\/pdf\/hr\/source\.lock\.json'\)/,
+  );
+  assert.doesNotMatch(sourceCache, /pdf-input|runtime-home|model-cache/);
+  assert.match(
+    jobs["quality-contract"],
+    /unittest discover -s benchmarks\/zg-retrieval\/pdf\/hr -p 'test_\*\.py'/,
+  );
+  assert.match(
+    jobs["quality-contract"],
+    /unittest discover -s benchmarks\/zg-retrieval\/test -p 'test_pdf\*\.py'/,
+  );
+});
+
+test("trusted PDF records are hydrated before tests and reports without executing artifact code", () => {
+  assert.match(pdfSourcesAction, /using: composite/);
+  assert.match(pdfSourcesAction, /uses: actions\/setup-python@v6/);
+  assert.match(pdfSourcesAction, /python-version: "3\.12"/);
+  assert.match(
+    pdfSourcesAction,
+    /pip install --requirement benchmarks\/zg-retrieval\/pdf\/hr\/requirements\.txt/,
+  );
+  assert.match(
+    pdfSourcesAction,
+    /python benchmarks\/zg-retrieval\/pdf\/hr\/prepare\.py/,
+  );
+  assert.match(pdfSourcesAction, /--sources-only/);
+  assert.match(
+    pdfSourcesAction,
+    /--cache "\$RUNNER_TEMP\/pdf-hr-source-cache"/,
+  );
+  assert.match(
+    pdfSourcesAction,
+    /path: \$\{\{ runner\.temp \}\}\/pdf-hr-source-cache/,
+  );
+  assert.match(
+    pdfSourcesAction,
+    /key: retrieval-pdf-hr-sources-v1-\$\{\{ hashFiles\('benchmarks\/zg-retrieval\/pdf\/hr\/source\.lock\.json'\) \}\}/,
+  );
+  assert.doesNotMatch(
+    pdfSourcesAction,
+    /inputs:|secrets\.|github\.event|download-artifact|continue-on-error|\.tgz|page-run|ci-run|--output|\.generated\/\*|restore-keys/,
+  );
+
+  const quality = steps(jobs["quality-contract"]);
+  const hydrate = quality.findIndex((entry) =>
+    entry.includes("--sources-only"),
+  );
+  const install = quality.findIndex((entry) =>
+    entry.includes("python -m pip install"),
+  );
+  const tests = quality.findIndex((entry) => entry.includes("node --test"));
+  assert.ok(install >= 0 && hydrate > install && tests > hydrate);
+  assert.match(
+    quality[hydrate],
+    /--cache "\$RUNNER_TEMP\/pdf-hr-source-cache"/,
+  );
+  assert.doesNotMatch(quality[hydrate], /continue-on-error|secrets\./);
+  assert.equal(
+    quality.filter((entry) => entry.includes("actions/setup-python@")).length,
+    1,
+  );
+  assert.doesNotMatch(
+    jobs.pdf,
+    /--sources-only|actions\/retrieval-pdf-sources/,
+  );
+
+  for (const [job, consumer] of [
+    [jobs.results, "expansion/combined.mjs"],
+    [block(comparisonWorkflow, "compare", 2), "expansion/compare.mjs"],
+    [
+      block(publisherWorkflow, "comment", 2),
+      ".github/scripts/retrieval-pr-comment.mjs",
+    ],
+  ]) {
+    const entries = steps(job);
+    const prepare = entries.findIndex((entry) =>
+      entry.includes("uses: ./.github/actions/retrieval-pdf-sources"),
+    );
+    const invoke = entries.findIndex((entry) => entry.includes(consumer));
+    const download = entries.findIndex((entry) =>
+      entry.includes("actions/download-artifact@"),
+    );
+    assert.ok(
+      prepare > 0 && invoke > prepare && download > prepare,
+      `trusted hydration must precede ${consumer}`,
+    );
+    assert.doesNotMatch(
+      entries[prepare],
+      /continue-on-error|with:|github\.event|secrets\./,
+    );
+  }
+  const resultHydration = steps(jobs.results).find((entry) =>
+    entry.includes("uses: ./.github/actions/retrieval-pdf-sources"),
+  );
+  assert.match(
+    resultHydration,
+    /if:.*always\(\).*steps\.access\.outcome == 'success'/,
+  );
+  // workflow_run checks out only the default-branch harness; downloaded PR
+  // artifacts never supply Python code, source URLs, requirements or cache keys.
+  const publisher = steps(block(publisherWorkflow, "comment", 2));
+  assert.match(publisher[0], /uses: actions\/checkout@/);
+  assert.doesNotMatch(publisher[0], /\bref:|\brepository:/);
+  assert.equal(
+    publisher.filter((entry) => entry.includes("actions/checkout@")).length,
+    1,
+  );
+  for (const job of [
+    block(ciWorkflow, "quality", 2),
+    block(offlineWorkflow, "test", 2),
+  ]) {
+    const entries = steps(job);
+    const hydrate = entries.findIndex((entry) =>
+      entry.includes("uses: ./.github/actions/retrieval-pdf-sources"),
+    );
+    const tests = entries.findIndex((entry) =>
+      entry.includes(".github/scripts/retrieval-pr-comment.test.mjs"),
+    );
+    assert.ok(
+      hydrate > 0 && tests > hydrate,
+      "publisher tests require trusted PDF records",
+    );
+    assert.doesNotMatch(entries[hydrate], /continue-on-error|with:|secrets\./);
+  }
+});
+
+test("source hydration failures retain comparison and publication diagnostics without making the job pass", () => {
+  for (const [job, consumer, names] of [
+    [
+      block(comparisonWorkflow, "compare", 2),
+      "expansion/compare.mjs",
+      ["retrieval-base-results", "retrieval-head-results"],
+    ],
+    [
+      block(publisherWorkflow, "comment", 2),
+      ".github/scripts/retrieval-pr-comment.mjs",
+      ["retrieval-pr-context", "retrieval-comparison"],
+    ],
+  ]) {
+    const entries = steps(job);
+    const hydrate = entries.find((entry) =>
+      entry.includes("uses: ./.github/actions/retrieval-pdf-sources"),
+    );
+    assert.doesNotMatch(hydrate, /continue-on-error/);
+    const downloads = entries.filter((entry) =>
+      entry.includes("actions/download-artifact@"),
+    );
+    assert.equal(downloads.length, names.length);
+    for (const [index, entry] of downloads.entries()) {
+      assert.ok(entry.includes(`name: ${names[index]}`));
+      assert.match(entry, /if: always\(\) && !cancelled\(\)/);
+      assert.match(entry, /continue-on-error: true/);
+    }
+    const invoke = entries.find((entry) => entry.includes(consumer));
+    assert.match(invoke, /if: always\(\) && !cancelled\(\)/);
+    assert.doesNotMatch(invoke, /continue-on-error|\|\| true/);
+  }
+  assert.doesNotMatch(pdfSourcesAction, /continue-on-error|\|\| true/);
+  const results = steps(jobs.results);
+  const hydrate = results.find((entry) =>
+    entry.includes("uses: ./.github/actions/retrieval-pdf-sources"),
+  );
+  assert.doesNotMatch(hydrate, /continue-on-error/);
+  for (const entry of results.filter(
+    (entry) =>
+      entry.includes("actions/download-artifact@") ||
+      entry.includes("expansion/combined.mjs"),
+  )) {
+    assert.match(entry, /if:.*always\(\).*steps\.access\.outcome == 'success'/);
+  }
+  const compare = steps(block(comparisonWorkflow, "compare", 2));
+  for (const entry of compare.filter(
+    (entry) =>
+      entry.includes("$GITHUB_STEP_SUMMARY") ||
+      entry.includes("actions/upload-artifact@"),
+  )) {
+    assert.match(entry, /if: always\(\)/);
+  }
+});
+
+test("PDF failure artifacts retain evidence while excluding installed packages, indexed PDFs and runtime homes", () => {
+  const entries = steps(jobs.pdf);
+  const report = entries.find((entry) => /name:.*-pdf-report\n/.test(entry));
+  const evidence = entries.find((entry) =>
+    /name:.*-pdf-evidence\n/.test(entry),
+  );
+  for (const entry of [report, evidence]) {
+    assert.match(entry, /if:.*always\(\).*steps\.access\.outcome == 'success'/);
+    assert.match(entry, /retention-days: 14/);
+    assert.match(entry, /if-no-files-found: warn/);
+  }
+  assert.match(report, /pdf\/report\.json/);
+  assert.match(report, /pdf\/report\.md/);
+  assert.match(report, /pdf\/gold-stages\.json/);
+  assert.match(evidence, /^\s+\$\{\{ runner\.temp \}\}\/pdf\/$/m);
+  assert.match(evidence, /pdf-prepare\.log/);
+  assert.match(evidence, /!\$\{\{ runner\.temp \}\}\/pdf\/consumer\/\*\*/);
+  assert.match(
+    evidence,
+    /!\$\{\{ runner\.temp \}\}\/pdf\/acquisition\/corpus\/\*\*/,
+  );
+  assert.match(
+    evidence,
+    /!\$\{\{ runner\.temp \}\}\/pdf\/\*\*\/runtime-home\/\*\*/,
+  );
+  assert.doesNotMatch(evidence, /pdf-hr-cache|pdf-model-cache/);
+  const publisher = entries.find((entry) =>
+    entry.includes("$GITHUB_STEP_SUMMARY"),
+  );
+  assert.match(publisher, /missing results are not zero scores/);
+});
+
+test("the six-suite comparison reaches the existing trusted PR publisher without executing candidate evidence", () => {
+  assert.match(publisherWorkflow, /workflows: \[Retrieval-only PR\]/);
+  assert.match(publisherWorkflow, /^permissions: \{\}$/m);
+  const job = block(publisherWorkflow, "comment", 2);
+  const entries = steps(job);
+  assert.match(entries[0], /uses: actions\/checkout@/);
+  assert.doesNotMatch(entries[0], /\bref:|\brepository:/);
+  const downloads = entries.filter((entry) =>
+    entry.includes("actions/download-artifact@"),
+  );
+  assert.equal(downloads.length, 2);
+  assert.match(downloads[0], /name: retrieval-pr-context/);
+  assert.match(downloads[1], /name: retrieval-comparison/);
+  assert.doesNotMatch(
+    job,
+    /pdf\/ci-run|pdf\/page-run|pdf\/hr\/prepare|secrets\.|candidate\.tgz|-pdf-evidence/,
+  );
+  assert.match(job, /\.github\/scripts\/retrieval-pr-comment\.mjs/);
+  assert.match(
+    jobs.results,
+    /--pdf "\$RUNNER_TEMP\/results-input\/pdf\/report\.json"/,
+  );
+});
+
 test("the selected workflow ref is frozen once for every downstream job", () => {
   const authorizeCheckout = steps(jobs.authorize)[0];
   assert.doesNotMatch(authorizeCheckout, /^ {10}ref:/m);
@@ -302,6 +673,7 @@ test("the selected workflow ref is frozen once for every downstream job", () => 
     "duretrieval",
     "quarry",
     "aacr",
+    "pdf",
     "results",
   ])
     assert.match(
@@ -348,7 +720,14 @@ test("the selected source is built from rust/ and exact-commit package caching b
     job,
     /node-version[^\n]*\$\{\{|NODE_VERSION|node.*cache.*key/i,
   );
-  for (const suite of ["sweqa", "beir", "duretrieval", "quarry", "aacr"]) {
+  for (const suite of [
+    "sweqa",
+    "beir",
+    "duretrieval",
+    "quarry",
+    "aacr",
+    "pdf",
+  ]) {
     assert.match(jobs[suite], /Verify the candidate package identity/);
     assert.match(
       jobs[suite],
@@ -358,7 +737,7 @@ test("the selected source is built from rust/ and exact-commit package caching b
 });
 
 test("every independently rerunnable job checks benchmark access before doing work", () => {
-  assert.equal(Object.keys(jobs).length, 9);
+  assert.equal(Object.keys(jobs).length, 10);
   assert.ok(jobs.results && jobs.sweqa && jobs.authorize);
   for (const [name, job] of Object.entries(jobs)) {
     const entries = steps(job);
@@ -408,18 +787,28 @@ test("one final page combines all suite reports after successful or failed jobs"
       "duretrieval",
       "quarry",
       "aacr",
+      "pdf",
     ],
   );
   const finalSteps = steps(jobs.results);
   const downloads = finalSteps.filter((entry) =>
     entry.includes("uses: actions/download-artifact@"),
   );
-  assert.equal(downloads.length, 5);
+  assert.equal(downloads.length, 6);
   assert.match(downloads[0], /name:.*-zg-report/);
   assert.match(downloads[0], /continue-on-error: true/);
   assert.match(downloads[1], /name:.*-beir-report/);
   assert.match(downloads[2], /name:.*-duretrieval-report/);
   assert.match(downloads[3], /name:.*-quarry-report/);
+  assert.match(downloads[4], /name:.*-aacr-report/);
+  assert.match(downloads[5], /name:.*-pdf-report/);
+  for (const download of downloads) {
+    assert.match(download, /continue-on-error: true/);
+    assert.match(
+      download,
+      /if:.*always\(\).*steps\.access\.outcome == 'success'/,
+    );
+  }
   const builder = finalSteps.find((entry) =>
     entry.includes("expansion/combined.mjs"),
   );
@@ -428,7 +817,7 @@ test("one final page combines all suite reports after successful or failed jobs"
   assert.match(builder, /RETRIEVAL_JOB_RESULTS: \$\{\{ toJSON\(needs\) \}\}/);
   assert.deepEqual(
     [...builder.matchAll(/^\s+--([\w-]+)/gm)].map((match) => match[1]),
-    ["zg", "beir", "duretrieval", "quarry", "aacr", "output"],
+    ["zg", "beir", "duretrieval", "quarry", "aacr", "pdf", "output"],
   );
   assert.doesNotMatch(builder, /comparison|baseline|preview|modes/);
   const overviewArtifact = finalSteps.find(
@@ -445,16 +834,16 @@ test("one final page combines all suite reports after successful or failed jobs"
       .filter((entry) => entry.includes("$GITHUB_STEP_SUMMARY"))
       .map((entry) => ({ name, entry })),
   );
-  assert.equal(publishers.length, 6);
+  assert.equal(publishers.length, 7);
   assert.deepEqual(
     publishers.map((entry) => entry.name),
-    ["sweqa", "beir", "duretrieval", "quarry", "aacr", "results"],
+    ["sweqa", "beir", "duretrieval", "quarry", "aacr", "pdf", "results"],
   );
   for (const publisher of publishers)
     assert.match(publisher.entry, /if:.*always\(\)/);
   assert.match(publishers[0].entry, /summary\.md/);
-  assert.match(publishers[5].entry, /summary\.md/);
-  assert.match(publishers[5].entry, /missing results are not zero scores/);
+  assert.match(publishers[6].entry, /summary\.md/);
+  assert.match(publishers[6].entry, /missing results are not zero scores/);
 });
 
 const scriptStart = action.indexOf("        script: |\n");

@@ -6,6 +6,13 @@ import { spawnSync } from "node:child_process";
 import test from "node:test";
 import { publish, validateComparison } from "./retrieval-pr-comment.mjs";
 import { QA_SCORING } from "../../benchmarks/zg-retrieval/core/suite.mjs";
+import {
+  PDF_METRICS,
+  PDF_MODEL,
+  pdfComparisonIdentity,
+} from "../../benchmarks/zg-retrieval/reports/pdf.mjs";
+import { pdfReport } from "../../benchmarks/zg-retrieval/test/fixtures/pdf-suite.mjs";
+import { copyHarnessWithoutPdfSources } from "../../benchmarks/zg-retrieval/test/fixtures/pdf-source-isolation.mjs";
 import { summarizeIndexCounts } from "../../benchmarks/zg-retrieval/core/index-counts.mjs";
 import { summarizeIndexSettings } from "../../benchmarks/zg-retrieval/core/index-settings.mjs";
 import { pilotCorpusIds } from "../../benchmarks/zg-retrieval/expansion/datasets.mjs";
@@ -33,10 +40,31 @@ const request = {
     ref: "feature",
   },
 };
-const workflow = await readFile(
+const currentWorkflow = await readFile(
   new URL("../workflows/retrieval-only.yml", import.meta.url),
   "utf8",
 );
+// Historical five-suite harness remains publishable after the current workflow
+// adds PDF. The publisher determines required suites from this pinned YAML.
+const workflow = `jobs:
+  sweqa: {}
+  beir: {}
+  duretrieval: {}
+  quarry: {}
+  aacr:
+    name: AACR / search traces
+  results:
+    needs: [
+      authorize,
+      quality-contract,
+      package-candidate,
+      sweqa,
+      beir,
+      duretrieval,
+      quarry,
+      aacr,
+    ]
+`;
 const models = {
   sweqa: "local/potion-code-16m-v2",
   ...Object.fromEntries(
@@ -128,6 +156,164 @@ const report = {
   ),
 };
 addPilotQa(report, "aacr", 6);
+
+function sixSuiteReport(profile = "small") {
+  const value = structuredClone(report);
+  value.schema_version = 3;
+  value.aacr_scope = { run_queries: 7, semantic_queries: 6 };
+  for (const row of value.rows.filter((row) => row.suite === "aacr"))
+    row.lookup_control = {
+      task_id: "Q09",
+      baseline: { file_recall_at_10: 1, entity_recall_at_10: 1 },
+      candidate: { file_recall_at_10: 1, entity_recall_at_10: 1 },
+    };
+  value.pdf_identity = pdfComparisonIdentity(pdfReport(undefined, 1, profile));
+  for (const mode of ["hybrid", "fts", "vector"])
+    value.rows.push({
+      suite: "pdf",
+      mode,
+      model: PDF_MODEL,
+      metrics: Object.fromEntries(
+        PDF_METRICS.map((key) => [
+          key,
+          { baseline: 0.25, candidate: 0.5, delta: 0.25 },
+        ]),
+      ),
+    });
+  return value;
+}
+
+test("a successful run with missing trusted PDF sources publishes failure instead of Complete", async (t) => {
+  const report = sixSuiteReport();
+  assert.equal(
+    validateComparison(report, request, { includesPdf: true }).status,
+    "success",
+  );
+  const directory = await copyHarnessWithoutPdfSources(t);
+  await writeFile(
+    join(directory, "input.json"),
+    JSON.stringify({
+      run: { id: 123, run_attempt: 1, conclusion: "success" },
+      request,
+      report,
+      serverUrl: "https://github.com",
+      repository: "Cuiyus/zvec-grep",
+      comparisonVersion: { includesPdf: true },
+    }),
+  );
+  const child = spawnSync(
+    process.execPath,
+    [
+      "--input-type=module",
+      "-e",
+      `
+    import assert from "node:assert/strict";
+    import { readFile } from "node:fs/promises";
+    import { commentBody, validateComparison } from "./.github/scripts/retrieval-pr-comment.mjs";
+    const input = JSON.parse(await readFile("input.json", "utf8"));
+    assert.throws(() => validateComparison(input.report, input.request, input.comparisonVersion), /HR sources are not prepared/);
+    const body = commentBody(input);
+    assert.ok(body.includes("Failed / incomplete"));
+    assert.ok(body.includes("Missing or invalid results are not zero scores"));
+    assert.doesNotMatch(body, /✅ Complete/);
+  `,
+    ],
+    {
+      cwd: directory,
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        ZG_PDF_HR_SOURCE_DIR: join(directory, "missing-sources"),
+      },
+    },
+  );
+  assert.equal(child.status, 0, child.stderr);
+});
+
+test("current pinned workflow requires all eighteen rows and validates PDF identity and metrics", async (t) => {
+  const x = await fixture(t);
+  x.workflow = currentWorkflow;
+  const value = sixSuiteReport();
+  const checked = validateComparison(value, request, { includesPdf: true });
+  assert.equal(checked.rows.length, 18);
+  assert.equal(checked.pdf_identity.protocol, "vidore-v3-hr-retrieval-only-v3");
+  assert.equal(checked.pdf_identity.profile, "small");
+  assert.equal(checked.pdf_identity.corpus.queries, 50);
+  assert.equal(checked.pdf_identity.repetitions, 1);
+  assert.deepEqual(Object.keys(checked.rows[15].metrics), PDF_METRICS);
+  await x.write("comparison/summary.json", value);
+  await publish(x);
+  assert.match(x.messages()[0][1].body, /✅ Complete/);
+  assert.match(x.messages()[0][1].body, /ViDoRe v3 HR · PDF/);
+  assert.match(x.messages()[0][1].body, /Page nDCG@10/);
+  assert.match(
+    x.messages()[0][1].body,
+    /PDF uses one call per question and mode/,
+  );
+  assert.match(x.messages()[0][1].body, /150 calls; three page-scoring runs/);
+  assert.match(x.messages()[0][1].body, /small/);
+  assert.match(x.messages()[0][1].body, /Repeat stability is N\/A/);
+  for (const mutate of [
+    (r) => {
+      r.rows.pop();
+    },
+    (r) => {
+      delete r.pdf_identity;
+    },
+    (r) => {
+      delete r.pdf_identity.profile;
+    },
+    (r) => {
+      r.pdf_identity.profile = "unfrozen";
+    },
+    (r) => {
+      r.pdf_identity.inputs.selection_sha256 = "0".repeat(64);
+    },
+    (r) => {
+      r.pdf_identity.inputs.qrels_sha256 = "0".repeat(64);
+    },
+    (r) => {
+      r.pdf_identity.scoring.scorer_sha256 = "0".repeat(64);
+    },
+    (r) => {
+      r.pdf_identity.repetitions = 5;
+    },
+    (r) => {
+      r.pdf_identity.page_protocol.repetitions = 5;
+    },
+    (r) => {
+      r.pdf_identity.protocol = "vidore-v3-hr-retrieval-only-v1";
+    },
+    (r) => {
+      r.pdf_identity.protocol = "vidore-v3-hr-retrieval-only-v2";
+    },
+    (r) => {
+      r.pdf_identity.model_identity = { kind: "provider-alias" };
+    },
+    (r) => {
+      r.rows[15].metrics.page_recip_rank.delta = 0;
+    },
+    (r) => {
+      r.rows[15].metrics.page_recall_at_100.baseline = null;
+    },
+  ]) {
+    const invalid = structuredClone(value);
+    mutate(invalid);
+    assert.throws(() =>
+      validateComparison(invalid, request, { includesPdf: true }),
+    );
+  }
+  assert.throws(
+    () =>
+      validateComparison(sixSuiteReport("full"), request, {
+        includesPdf: true,
+      }),
+    /Automatic PR comments require the frozen small PDF profile/,
+  );
+  await x.write("comparison/summary.json", report);
+  await publish(x);
+  assert.match(x.messages()[1][1].body, /Failed \/ incomplete/);
+});
 
 async function fixture(t) {
   const directory = await mkdtemp(join(tmpdir(), "retrieval-pr-comment-"));
