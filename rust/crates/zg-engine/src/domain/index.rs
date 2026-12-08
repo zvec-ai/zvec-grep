@@ -56,12 +56,9 @@ impl<'de> Deserialize<'de> for IndexDescriptor {
         #[serde(rename_all = "camelCase", deny_unknown_fields)]
         struct Fields {
             default_embedding_model: EmbeddingModelInfo,
-            #[serde(
-                default,
-                deserialize_with = "serde_with::rust::maps_duplicate_key_is_error::deserialize"
-            )]
+            #[serde(default, deserialize_with = "deserialize_embedding_map")]
             embedding_routes: BTreeMap<ContentKind, EmbeddingModelInfo>,
-            #[serde(default, deserialize_with = "deserialize_embedding_configs")]
+            #[serde(default, deserialize_with = "deserialize_embedding_map")]
             embedding_configs: BTreeMap<String, ModelConfig<EncryptedApiKey>>,
             // Released v2 indexes predate the optional code graph.
             #[serde(default)]
@@ -83,11 +80,15 @@ impl<'de> Deserialize<'de> for IndexDescriptor {
     }
 }
 
-fn deserialize_embedding_configs<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<BTreeMap<String, ModelConfig<EncryptedApiKey>>, D::Error> {
+fn deserialize_embedding_map<'de, D, K, V>(deserializer: D) -> Result<BTreeMap<K, V>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    K: Deserialize<'de> + Ord,
+    V: Deserialize<'de>,
+{
+    // Invalid manifest values can include credentials. Keep them out of diagnostics.
     serde_with::rust::maps_duplicate_key_is_error::deserialize(deserializer)
-        .map_err(|_| serde::de::Error::custom("invalid or duplicate embedding configuration"))
+        .map_err(|_| serde::de::Error::custom("invalid or duplicate embedding map entry"))
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -448,11 +449,19 @@ mod tests {
         for value in [duplicate_route, duplicate_config] {
             assert!(serde_json::from_str::<IndexDescriptor>(&value).is_err());
         }
-        let plaintext = json.replace(
-            "\"embeddingConfigs\":{}",
-            r#""embeddingConfigs":{"local/test":{"apiKey":"private-token"}}"#,
-        );
-        let error = serde_json::from_str::<IndexDescriptor>(&plaintext).expect_err("plaintext key");
-        assert!(!error.to_string().contains("private-token"));
+        for malformed in [
+            json.replace(
+                r#""embeddingRoutes":{}"#,
+                r#""embeddingRoutes":{"text":"private-token"}"#,
+            ),
+            json.replace(
+                r#""embeddingConfigs":{}"#,
+                r#""embeddingConfigs":{"local/test":{"apiKey":"private-token"}}"#,
+            ),
+        ] {
+            let error = serde_json::from_str::<IndexDescriptor>(&malformed)
+                .expect_err("invalid model binding");
+            assert!(!error.to_string().contains("private-token"));
+        }
     }
 }
