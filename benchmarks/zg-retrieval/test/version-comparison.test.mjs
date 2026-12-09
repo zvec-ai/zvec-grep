@@ -16,6 +16,8 @@ import { QA_ENTITY_METRICS } from "../reports/zg.mjs";
 import { QA_SCORING } from "../core/suite.mjs";
 import { summarizeIndexSettings } from "../core/index-settings.mjs";
 import { REMOTE_EMBEDDING_MODEL } from "../core/embedding.mjs";
+import { pdfReport } from "./fixtures/pdf-suite.mjs";
+import { PDF_METRICS } from "../reports/pdf.mjs";
 import {
   PILOT_FILE_RECALL_METRICS,
   PILOT_NAMES,
@@ -96,6 +98,84 @@ function result(commit, value = 0.5) {
     ),
   };
 }
+
+test("PDF is the sixth suite with its own validated metrics and matching frozen identities", () => {
+  const before = result(baseSha),
+    after = result(headSha);
+  before.schema_version = after.schema_version = 2;
+  before.pdf = { status: "success", report: pdfReport(baseSha, 5) };
+  after.pdf = { status: "success", report: pdfReport(headSha, 1) };
+  const comparison = compareCombinedResults(before, after, metadata);
+  assert.equal(comparison.schema_version, 3);
+  assert.equal(comparison.rows.length, 18);
+  const pdf = comparison.rows.find((row) => row.suite === "pdf");
+  assert.deepEqual(Object.keys(pdf.metrics), PDF_METRICS);
+  assert.ok(Math.abs(pdf.metrics.page_mrr_at_10.delta - 0.8) < 1e-12);
+  assert.equal(comparison.pdf_identity.repetitions, 1);
+  assert.equal(comparison.pdf_identity.profile, "full");
+  const markdown = markdownVersionComparison(comparison);
+  assert.match(markdown, /### ViDoRe v3 HR · PDF/);
+  assert.match(markdown, /Page Recall@100 \| Page MRR@100/);
+  assert.match(markdown, /20\.00% → 100\.00%/);
+  assert.match(markdown, /PDF.*one call per question and mode/);
+  for (const mutate of [
+    (r) => {
+      delete r.pdf;
+    },
+    (r) => {
+      r.pdf.report.inputs.queries_sha256 = "0".repeat(64);
+    },
+    (r) => {
+      r.pdf.report.model_identity.sha256 = "0".repeat(64);
+    },
+    (r) => {
+      r.pdf.report.page_protocol.ordering = "other";
+    },
+    (r) => {
+      r.pdf.report.repetitions = 5;
+      r.pdf.report.page_protocol.repetitions = 5;
+    },
+    (r) => {
+      r.pdf.report.rows[0].calls[0].metrics.page_mrr_at_10 = 0;
+    },
+  ]) {
+    const changed = structuredClone(after);
+    mutate(changed);
+    assert.throws(
+      () => compareCombinedResults(before, changed, metadata),
+      /PDF/,
+    );
+  }
+});
+
+test("PDF comparisons accept the fixed small profile and reject mixed small/full populations", () => {
+  const before = result(baseSha),
+    after = result(headSha);
+  before.schema_version = after.schema_version = 2;
+  before.pdf = { status: "success", report: pdfReport(baseSha, 5, "small") };
+  after.pdf = { status: "success", report: pdfReport(headSha, 1, "small") };
+  const comparison = compareCombinedResults(before, after, metadata);
+  assert.equal(comparison.pdf_identity.profile, "small");
+  assert.equal(comparison.pdf_identity.corpus.queries, 50);
+  assert.equal(comparison.rows.length, 18);
+  const markdown = markdownVersionComparison(comparison);
+  assert.match(markdown, /small profile · 50 original English queries/);
+  assert.match(markdown, /150 calls; three page-scoring runs/);
+  assert.doesNotMatch(markdown, /318 original English queries|954 calls/);
+  after.pdf.report = pdfReport(headSha, 1, "full");
+  assert.throws(
+    () => compareCombinedResults(before, after, metadata),
+    /PDF profile, inputs/,
+  );
+  assert.throws(
+    () =>
+      compareCombinedResults(after, before, {
+        baseline: metadata.candidate,
+        candidate: metadata.baseline,
+      }),
+    /PDF profile, inputs/,
+  );
+});
 
 test("all suites and modes retain exact deltas and render compact baseline-to-candidate percentages", () => {
   const before = result(baseSha, 0.75),
@@ -620,7 +700,7 @@ test("combined artifacts retain per-call trace sidecars and tolerate older artif
     summary: { version: 2 },
     calls: [{ task_id: "original", repetition: 5 }],
   };
-  for (const name of ["zg", ...PILOT_NAMES]) {
+  for (const name of ["zg", ...PILOT_NAMES, "pdf"]) {
     const source = join(directory, name);
     await mkdir(source);
     await writeFile(join(source, "report.json"), "null\n");

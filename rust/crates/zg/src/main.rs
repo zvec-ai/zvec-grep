@@ -396,7 +396,10 @@ fn execute_config(args: zg_cli::ConfigArgs) -> Result<(), Box<dyn Error>> {
         ConfigAction::Fts {
             action: FtsAction::Set(args),
         } => {
-            let path = zg_engine::config::set_fts(&args.into_update()?)?;
+            let update = args.into_update()?.ok_or_else(|| {
+                zg_engine::EngineError::invalid_argument("at least one FTS option is required")
+            })?;
+            let path = zg_engine::config::set_fts(&update)?;
             ("FTS", "defaults for new indexes".to_owned(), path)
         }
         ConfigAction::Fts {
@@ -735,28 +738,31 @@ async fn execute_context(
     if server {
         let home = zg_daemon::resolve_home(home.map(Path::to_owned))?;
         let reply = zg_daemon::execute_command(&home, DaemonCommand::Context(request)).await?;
-        let DaemonReply::Context(result) = reply else {
+        let DaemonReply::Context(reply) = reply else {
             return Err(protocol_mismatch("context"));
         };
+        let result = &reply.result;
         zg_cli::write_context_with_options(
             zg_cli::stdout(),
-            &result,
+            result,
             output,
             zg_cli::stdout_supports_ansi(),
         )?;
-        zg_cli::write_context_status_with_options(
-            io::stderr().lock(),
-            &result,
-            output,
-            zg_cli::stderr_supports_ansi(),
-        )?;
+        if output.workspace_status == zg_cli::WorkspaceStatus::Check {
+            // The daemon reports watcher and hit evidence. Cached scan counts may predate this read.
+            writeln!(
+                io::stderr().lock(),
+                "status: {}",
+                reply.checked_workspace_status()
+            )?;
+        }
         if output.debug {
             eprintln!(
                 "Diagnostics: {}",
                 serde_json::to_string(&result.diagnostics)?
             );
         }
-        let _ = write_stage_traces(&result);
+        let _ = write_stage_traces(result);
         return Ok(());
     }
     execute_direct_context(request, output).await
@@ -1113,8 +1119,7 @@ async fn execute_direct_context(
     // A short-lived direct process cannot retain a background refresh job.
     zg_cli::finalize_refresh(&mut request, false);
     let engine = ZvecGrep::new();
-    request.inspect_index_status = !request.rg
-        && request.refresh == Some(zg_engine::api::context::options::RefreshPolicy::Off);
+    request.inspect_index_status = output.workspace_status == zg_cli::WorkspaceStatus::Check;
     let result = engine.context(request).await?;
     engine.close();
     let mut stdout = io::BufWriter::new(zg_cli::stdout());

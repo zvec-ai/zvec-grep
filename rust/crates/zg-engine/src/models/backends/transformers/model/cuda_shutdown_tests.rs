@@ -181,11 +181,8 @@ async fn exercise_sessions(expected_provider: TransformersExecutionProvider) {
     for generation in 0..2 {
         let model = TransformersEmbeddingModel::new(
             entry,
-            ModelConfig {
-                cache_dir: Some(cache.clone()),
-                device: Some(Device::Cuda),
-                ..ModelConfig::default()
-            },
+            Some(cache.clone()),
+            Some(Device::Cuda),
             crate::models::runtime::ModelComputeRuntime::shared(),
             2,
         );

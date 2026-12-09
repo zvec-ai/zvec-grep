@@ -47,6 +47,18 @@ pub(crate) struct NameIndexEntry {
     /// Java constructor signature, distinct from a method named after its class.
     /// Derived for the in-memory snapshot; no extra persisted field.
     pub is_constructor: bool,
+    /// C# `partial` type declaration, distinct from unrelated same-named types
+    /// in other files. Derived for the in-memory snapshot; no extra persisted
+    /// field.
+    pub is_partial: bool,
+    pub is_csharp_struct: bool,
+    /// C# generic type-parameter count (`class C` → `Some(0)`, `class C<T>` →
+    /// `Some(1)`, `void Parse<T>()` → `Some(1)`). Derived for the in-memory
+    /// snapshot; `None` for other languages.
+    pub csharp_generic_arity: Option<u32>,
+    /// Required parameter count and whether a trailing C# `params` accepts
+    /// additional arguments. Absent for fixed-arity declarations.
+    pub csharp_variable_arity: Option<(u32, bool)>,
     /// The parameter list the declared signature states, whitespace and
     /// pointer/reference spacing normalized; `None` when the signature carries
     /// no parameter list. An equal count can describe a different C++ overload,

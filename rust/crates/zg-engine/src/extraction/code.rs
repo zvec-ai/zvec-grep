@@ -151,6 +151,15 @@ fn extract_code(
             code_format,
         ));
     }
+    if code_format == FileFormat::CSharp {
+        add_csharp_entry(
+            tree.root_node(),
+            adapter,
+            bytes,
+            &mut entities,
+            &mut graph_context,
+        );
+    }
     walk_code_node(
         tree.root_node(),
         adapter,
@@ -265,6 +274,7 @@ fn grammar(format: FileFormat, jsx: bool) -> Option<Language> {
     Some(match format {
         FileFormat::C => tree_sitter_c::LANGUAGE.into(),
         FileFormat::Cpp => tree_sitter_cpp::LANGUAGE.into(),
+        FileFormat::CSharp => tree_sitter_c_sharp::LANGUAGE.into(),
         FileFormat::Go => tree_sitter_go::LANGUAGE.into(),
         FileFormat::Java => tree_sitter_java::LANGUAGE.into(),
         FileFormat::JavaScript => tree_sitter_javascript::LANGUAGE.into(),
@@ -321,6 +331,8 @@ fn fallback_output(
 #[derive(Debug)]
 struct CodeEntity<'tree> {
     node: Node<'tree>,
+    /// Last syntax node covered by a synthetic entry; ordinary entities use themselves.
+    end_node: Node<'tree>,
     language: crate::domain::Language,
     name: Option<String>,
     symbol_type: Option<SymbolType>,
@@ -335,6 +347,7 @@ struct CodeEntity<'tree> {
     /// Pure declaration without a body (C/C++ prototypes); definitions
     /// shadow them in name-based binding.
     is_declaration: bool,
+    is_conditional: bool,
     /// The Java `package` this source declares, empty for the default package;
     /// `None` for every other language.
     package: Option<String>,
@@ -416,7 +429,7 @@ fn walk_entity_node<'tree>(
         // must not bind to a bodyless prototype when a definition exists
         // anywhere in the workspace, and the resolver's name index applies that
         // preference globally.
-        if !adapter.is_declaration(entity) {
+        if !adapter.is_declaration(entity, source) {
             graph_context.register_symbol(name.as_deref(), entity_index);
             graph_context.register_scoped_symbol(name.as_deref(), entity_index);
             // A module puts the items it declares in bare scope for every body
@@ -443,6 +456,49 @@ fn walk_entity_node<'tree>(
                 // `{ fn save() {} } save()` written after that block reaches
                 // the enclosing spelling, not the one the closed block declared.
                 if let Some(block) = entity.parent() {
+                    let start = block.start_position();
+                    let end = block.end_position();
+                    graph_context.register_item_extent(
+                        entity_index,
+                        (start.row + 1, start.column),
+                        (end.row + 1, end.column),
+                    );
+                }
+            } else if format == FileFormat::CSharp {
+                if matches!(
+                    symbol_type,
+                    Some(
+                        SymbolType::Class
+                            | SymbolType::Interface
+                            | SymbolType::Enum
+                            | SymbolType::Alias
+                            | SymbolType::Module
+                    )
+                ) {
+                    graph_context.register_type_namespace_item(entity_index);
+                }
+                if matches!(
+                    entity.kind(),
+                    "method_declaration"
+                        | "constructor_declaration"
+                        | "local_function_statement"
+                        | "property_declaration"
+                        | "indexer_declaration"
+                        | "operator_declaration"
+                        | "conversion_operator_declaration"
+                        | "destructor_declaration"
+                        | "event_declaration"
+                ) {
+                    graph_context.register_function_scope(entity_index);
+                }
+                if entity.kind() == "local_function_statement"
+                    && let Some(block) = entity.parent()
+                {
+                    let block = if block.kind() == "global_statement" {
+                        block.parent().unwrap_or(block)
+                    } else {
+                        block
+                    };
                     let start = block.start_position();
                     let end = block.end_position();
                     graph_context.register_item_extent(
@@ -479,8 +535,37 @@ fn walk_entity_node<'tree>(
                     .collect()
             })
             .unwrap_or_default();
+        let is_conditional = format == FileFormat::CSharp
+            && (super::csharp::activity(entity, source).is_none()
+                || breadcrumb.iter().any(|scope| scope == "<conditional>"));
+        if is_conditional {
+            graph_context.conditional_entities.insert(entity_index);
+            // A conditionally declared local function still blocks an outer
+            // callable of the same name, including forward calls in its block.
+            if entity.kind() == "local_function_statement"
+                && let (Some(owner), Some(name), Some(block)) = (
+                    graph_context.current_scope_index(),
+                    name.as_deref(),
+                    std::iter::successors(entity.parent(), Node::parent)
+                        .find(|node| matches!(node.kind(), "block" | "compilation_unit")),
+                )
+            {
+                graph_context.add_scoped_binding(
+                    owner,
+                    name,
+                    "?",
+                    (
+                        block.start_position().row + 1,
+                        block.start_position().column,
+                    ),
+                    (block.end_position().row + 1, block.end_position().column),
+                );
+                graph_context.mark_last_type_binding();
+            }
+        }
         out.push(CodeEntity {
             node: entity,
+            end_node: entity,
             language: adapter.language(),
             name,
             symbol_type,
@@ -490,7 +575,8 @@ fn walk_entity_node<'tree>(
             arity: adapter.extract_arity(entity, source),
             is_exported: adapter.is_exported(entity, !breadcrumb.is_empty()),
             format,
-            is_declaration: adapter.is_declaration(entity),
+            is_declaration: adapter.is_declaration(entity, source),
+            is_conditional,
             package: java_package(entity, source, format),
             has_internal_linkage: collecting && adapter.has_internal_linkage(entity, source),
             declares_type: collecting && declares_type(entity),
@@ -525,7 +611,14 @@ fn walk_entity_node<'tree>(
         } else {
             None
         };
-        scan_call_edges(entity.node, entity_index, source, graph_context, boundary);
+        scan_call_edges(
+            entity.node,
+            entity_index,
+            source,
+            format,
+            graph_context,
+            boundary,
+        );
         scan_binding_declarations(
             entity.node,
             entity_index,
@@ -635,6 +728,100 @@ fn walk_body_types<'tree>(
     }
 }
 
+/// Top-level statements share an executable owner without making their local
+/// declarations visible to type members elsewhere in the compilation unit.
+fn csharp_top_level_statement(node: Node<'_>) -> bool {
+    (node.kind().ends_with("statement") || node.kind() == "block")
+        && std::iter::successors(node.parent(), Node::parent).all(|parent| {
+            matches!(
+                parent.kind(),
+                "compilation_unit" | "preproc_if" | "preproc_else" | "preproc_elif"
+            )
+        })
+}
+
+fn add_csharp_entry<'tree>(
+    root: Node<'tree>,
+    adapter: &LanguageAdapter,
+    source: &[u8],
+    out: &mut Vec<CodeEntity<'tree>>,
+    context: &mut WalkContext,
+) {
+    let mut pending = vec![root];
+    let mut statements = Vec::new();
+    while let Some(node) = pending.pop() {
+        for child in named_children(node) {
+            if super::csharp::activity(child, source) == Some(false) {
+                continue;
+            }
+            if csharp_top_level_statement(child) {
+                statements.push(child);
+            } else if matches!(child.kind(), "preproc_if" | "preproc_else" | "preproc_elif") {
+                pending.push(child);
+            }
+        }
+    }
+    statements.sort_by_key(Node::start_byte);
+    let (Some(&first), Some(&last)) = (statements.first(), statements.last()) else {
+        return;
+    };
+    let owner = context.next_entity_index();
+    context.csharp_entry = Some(owner);
+    context.register_function_scope(owner);
+    out.push(CodeEntity {
+        node: first,
+        end_node: last,
+        language: adapter.language(),
+        name: Some("<top-level>".to_owned()),
+        symbol_type: Some(SymbolType::Function),
+        breadcrumb: Vec::new(),
+        signature: None,
+        documentation: None,
+        arity: Some(0),
+        is_exported: false,
+        format: FileFormat::CSharp,
+        is_declaration: false,
+        is_conditional: false,
+        package: None,
+        has_internal_linkage: true,
+        declares_type: false,
+        alias_of: None,
+        object_members: Vec::new(),
+        overwritten_by: None,
+        exported_as: Vec::new(),
+    });
+}
+
+/// Outcome of walking a top-level C# node for `file_scoped_namespace_declaration`
+/// propagation across conditional compilation blocks (`#if`).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+enum CSharpFileNamespace {
+    #[default]
+    None,
+    Definite {
+        name: String,
+        owner: Option<usize>,
+    },
+    Ambiguous,
+}
+
+fn merge_csharp_file_namespace_branches(
+    then_ns: CSharpFileNamespace,
+    else_ns: CSharpFileNamespace,
+) -> CSharpFileNamespace {
+    match (then_ns, else_ns) {
+        (CSharpFileNamespace::None, CSharpFileNamespace::None) => CSharpFileNamespace::None,
+        (
+            CSharpFileNamespace::Definite { name: left, .. },
+            CSharpFileNamespace::Definite { name: right, .. },
+        ) if left == right => CSharpFileNamespace::Definite {
+            name: left,
+            owner: None,
+        },
+        _ => CSharpFileNamespace::Ambiguous,
+    }
+}
+
 fn walk_code_node<'tree>(
     node: Node<'tree>,
     adapter: &LanguageAdapter,
@@ -644,16 +831,72 @@ fn walk_code_node<'tree>(
     graph_context: &mut WalkContext,
     format: FileFormat,
 ) {
+    let _ = walk_code_node_inner(
+        node,
+        adapter,
+        source,
+        breadcrumb,
+        out,
+        graph_context,
+        format,
+    );
+}
+
+// Mirrors the entity walk: one pass owns scope entry, file-scoped namespace
+// propagation and conditional-compilation branches.
+#[allow(clippy::too_many_lines)]
+fn walk_code_node_inner<'tree>(
+    node: Node<'tree>,
+    adapter: &LanguageAdapter,
+    source: &[u8],
+    breadcrumb: &[String],
+    out: &mut Vec<CodeEntity<'tree>>,
+    graph_context: &mut WalkContext,
+    format: FileFormat,
+) -> CSharpFileNamespace {
+    let parent_breadcrumb = breadcrumb;
+    let mut breadcrumb = std::borrow::Cow::Borrowed(parent_breadcrumb);
+    let mut file_namespace_scopes = 0;
+    let mut file_namespace = CSharpFileNamespace::None;
+    let is_csharp_preproc_branch =
+        format == FileFormat::CSharp && matches!(node.kind(), "preproc_if" | "preproc_elif");
+    let condition_id = is_csharp_preproc_branch
+        .then(|| node.child_by_field_name("condition").map(|cond| cond.id()))
+        .flatten();
+    let alternative = is_csharp_preproc_branch
+        .then(|| node.child_by_field_name("alternative"))
+        .flatten();
+
     for child in named_children(node) {
+        if format == FileFormat::CSharp && super::csharp::activity(child, source) == Some(false) {
+            continue;
+        }
+        if condition_id == Some(child.id()) || alternative == Some(child) {
+            continue;
+        }
         let is_scope = adapter.is_scope(child);
         let is_entity = adapter.is_entity(child);
-
+        let entry = graph_context
+            .csharp_entry
+            .filter(|_| csharp_top_level_statement(child));
+        let saved_breadcrumb = entry.map(|owner| {
+            graph_context.push_scope(owner);
+            std::mem::replace(
+                &mut breadcrumb,
+                std::borrow::Cow::Owned(vec!["<top-level>".to_owned()]),
+            )
+        });
+        if let Some(owner) = entry.filter(|_| !is_entity) {
+            let boundary = |nested: Node<'_>| adapter.is_entity(nested) || adapter.is_scope(nested);
+            scan_call_edges(child, owner, source, format, graph_context, Some(&boundary));
+            scan_binding_declarations(child, owner, source, format, graph_context, Some(&boundary));
+        }
         let scope_entity_index = is_entity.then(|| {
             walk_entity_node(
                 child,
                 adapter,
                 source,
-                breadcrumb,
+                &breadcrumb,
                 out,
                 graph_context,
                 format,
@@ -696,18 +939,83 @@ fn walk_code_node<'tree>(
             }
         } else if !is_entity {
             if is_import_node(child, format) {
-                collect_import_edge(child, source, format, graph_context);
+                collect_import_edge(child, source, format, &breadcrumb, graph_context);
             }
-            walk_code_node(
+            let nested_ns = walk_code_node_inner(
                 child,
                 adapter,
                 source,
-                breadcrumb,
+                &breadcrumb,
                 out,
                 graph_context,
                 format,
             );
+            if format == FileFormat::CSharp {
+                match nested_ns {
+                    CSharpFileNamespace::None => {}
+                    CSharpFileNamespace::Definite { name, owner } => {
+                        breadcrumb.to_mut().push(name.clone());
+                        if let Some(owner) = owner {
+                            graph_context.push_scope(owner);
+                            file_namespace_scopes += 1;
+                        }
+                        file_namespace = CSharpFileNamespace::Definite { name, owner };
+                    }
+                    CSharpFileNamespace::Ambiguous => {
+                        // An unknown namespace is not a file-local global type.
+                        // Keep subsequent declarations searchable under an opaque
+                        // identity that cannot match a written global qualifier.
+                        breadcrumb.to_mut().push("<conditional>".to_owned());
+                        file_namespace = CSharpFileNamespace::Ambiguous;
+                    }
+                }
+            }
         }
+        // A file-scoped namespace owns subsequent siblings, not a body node.
+        if format == FileFormat::CSharp
+            && child.kind() == "file_scoped_namespace_declaration"
+            && let Some(name) = adapter.extract_name(child, source)
+        {
+            breadcrumb.to_mut().push(name.clone());
+            if let Some(owner) = scope_entity_index {
+                graph_context.push_scope(owner);
+                file_namespace_scopes += 1;
+            }
+            file_namespace = CSharpFileNamespace::Definite {
+                name,
+                owner: scope_entity_index,
+            };
+        }
+        if let Some(saved) = saved_breadcrumb {
+            graph_context.pop_scope();
+            breadcrumb = saved;
+        }
+    }
+    for _ in 0..file_namespace_scopes {
+        graph_context.pop_scope();
+    }
+    if is_csharp_preproc_branch {
+        let alternative_ns = alternative.map_or(CSharpFileNamespace::None, |branch| {
+            walk_code_node_inner(
+                branch,
+                adapter,
+                source,
+                parent_breadcrumb,
+                out,
+                graph_context,
+                format,
+            )
+        });
+        match node
+            .child_by_field_name("condition")
+            .and_then(|cond| super::csharp::condition(cond, source))
+        {
+            Some(true) => file_namespace,
+            Some(false) => alternative_ns,
+            None => merge_csharp_file_namespace_branches(file_namespace, alternative_ns),
+        }
+    } else {
+        file_namespace
     }
 }
 
@@ -723,11 +1031,11 @@ fn append_entity(
         chunk_options_for_metadata(max_chars, overlap_chars, Some(&metadata));
     let range = TextRange::from_coordinates(
         entity.node.start_byte(),
-        entity.node.end_byte(),
+        entity.end_node.end_byte(),
         entity.node.start_position().row + 1,
-        entity.node.end_position().row + 1,
+        entity.end_node.end_position().row + 1,
         entity.node.start_position().column,
-        entity.node.end_position().column,
+        entity.end_node.end_position().column,
     )
     .expect("parser coordinates refer to source text");
     let content = crate::utils::slice_text(
@@ -747,7 +1055,7 @@ fn append_entity(
     });
 }
 
-// PHP retains all code outside declarations. JS/TS also needs the bodies of
+// PHP and C# retain all code outside declarations. JS/TS also needs the bodies of
 // callbacks with no symbol owner: excluding their local variables must not
 // remove their contents from retrieval. C/C++ keeps the text no entity bounded
 // — a file whose only entity owns a call still has to answer for the constants,
@@ -766,6 +1074,7 @@ fn append_code_gaps(
             format,
             FileFormat::C
                 | FileFormat::Cpp
+                | FileFormat::CSharp
                 | FileFormat::JavaScript
                 | FileFormat::Php
                 | FileFormat::TypeScript
@@ -775,7 +1084,7 @@ fn append_code_gaps(
     }
     let mut covered = Vec::with_capacity(entities.len() * 2);
     for entity in entities {
-        covered.push((entity.node.start_byte(), entity.node.end_byte()));
+        covered.push((entity.node.start_byte(), entity.end_node.end_byte()));
         // Comments stored as documentation count as covered. Split elements
         // inherit theirs from the statement, so walk back from there, as
         // `extract_doc` does, leaving comments between elements searchable.
@@ -810,7 +1119,7 @@ fn append_code_gaps(
 
     // A JS/TS gap is a statement of a body no entity owns; only callbacks
     // carry contents worth searching, and indexing the rest would duplicate
-    // the statements between declarations. C/C++ and PHP gaps are the whole
+    // the statements between declarations. C/C++, C# and PHP gaps are the whole
     // uncovered text, so they are taken as they are.
     if matches!(format, FileFormat::JavaScript | FileFormat::TypeScript) {
         let mut callbacks = Vec::new();
@@ -902,6 +1211,7 @@ fn code_entity_metadata(entity: &CodeEntity<'_>) -> EntityMetadata {
         arity: entity.arity,
         is_exported: entity.is_exported,
         is_declaration: entity.is_declaration,
+        is_conditional: entity.is_conditional,
         package: entity.package.clone(),
         has_internal_linkage: entity.has_internal_linkage,
         declares_type: entity.declares_type,
@@ -1205,6 +1515,361 @@ mod tests {
         metadata.signature.as_deref().expect("signature expected")
     }
 
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one fixture verifies C# declaration metadata together"
+    )]
+    fn csharp_extracts_declarations_with_scopes_signatures_and_docs() {
+        let source = test_source(
+            FileFormat::CSharp,
+            "src/模型.cs",
+            r#"
+namespace Acme.Models;
+public interface IWorker { void Run(); }
+public delegate int Transform(int value);
+public record Person(string Name);
+public readonly record struct Point(int X, int Y);
+public struct Counter { public int Value; }
+public enum State { Ready, Done }
+/// <summary>A worker.</summary>
+[Obsolete("legacy")]
+public partial class Worker : IWorker {
+    /// <summary>Limits.</summary>
+    public const int Min = 1, Max = 10;
+    public event Action Started, Stopped;
+    public event Action Changed { add { Register(value); } remove { Unregister(value); } }
+    public string Name { get; init; } = "测试";
+    public int Count => Compute();
+    public int this[int index] => index;
+    public Worker(int count) { Init(count); }
+    ~Worker() { Cleanup(); }
+    public static Worker operator +(Worker a, Worker b) => a;
+    public static implicit operator int(Worker value) => value.Count;
+    void IWorker.Run() { Tick(); }
+    /// <summary>Runs work.</summary>
+    [Obsolete("old")]
+    public async Task<T> RunAsync<T>(T value) where T : class {
+        int Local(int n) => n + 1;
+        var ignored = Local(1);
+        return await Send(value);
+    }
+}
+"#,
+        );
+        let mut parser = super::Parser::new();
+        parser
+            .set_language(&super::grammar(FileFormat::CSharp, false).expect("grammar"))
+            .expect("compatible grammar");
+        let tree = parser.parse(&source.text, None).expect("C# parses");
+        assert!(
+            !tree.root_node().has_error(),
+            "{}",
+            tree.root_node().to_sexp()
+        );
+        let fragments = extract(&source, ChunkOptions::default()).expect("C# extraction");
+        for (name, kind) in [
+            ("Acme.Models", SymbolType::Module),
+            ("IWorker", SymbolType::Interface),
+            ("Transform", SymbolType::Alias),
+            ("Person", SymbolType::Class),
+            ("Point", SymbolType::Class),
+            ("Counter", SymbolType::Class),
+            ("State", SymbolType::Enum),
+            ("Ready", SymbolType::Value),
+            ("Worker", SymbolType::Class),
+            ("Min", SymbolType::Value),
+            ("Max", SymbolType::Value),
+            ("Started", SymbolType::Value),
+            ("Stopped", SymbolType::Value),
+            ("Changed", SymbolType::Value),
+            ("Name", SymbolType::Value),
+            ("Count", SymbolType::Value),
+            ("this[]", SymbolType::Value),
+            ("~Worker", SymbolType::Function),
+            ("operator +", SymbolType::Function),
+            ("operator int", SymbolType::Function),
+            ("IWorker.Run", SymbolType::Function),
+            ("RunAsync", SymbolType::Function),
+            ("Local", SymbolType::Function),
+        ] {
+            let entity = named(&fragments, name);
+            let Some(EntityMetadata::Code(metadata)) = test_metadata(entity) else {
+                panic!("metadata")
+            };
+            assert_eq!(metadata.language, Some(CodeLanguage::CSharp), "{name}");
+            assert_eq!(metadata.symbol_type, Some(kind), "{name}");
+            if name == "Transform" {
+                assert_eq!(metadata.arity, Some(1));
+            }
+            assert_source_backed(&source, entity);
+        }
+        for (name, expected) in [
+            ("Max", "public const int Max = 10"),
+            ("Stopped", "public event Action Stopped"),
+            ("Changed", "public event Action Changed"),
+            ("Name", "public string Name"),
+            ("Count", "public int Count"),
+            ("this[]", "public int this[int index]"),
+            (
+                "RunAsync",
+                "public async Task<T> RunAsync<T>(T value) where T : class",
+            ),
+        ] {
+            assert_eq!(signature(&fragments, name), expected);
+        }
+        for (name, scope, doc) in [
+            ("Worker", "Acme.Models", "<summary>A worker.</summary>"),
+            ("Max", "Acme.Models::Worker", "<summary>Limits.</summary>"),
+            (
+                "RunAsync",
+                "Acme.Models::Worker",
+                "<summary>Runs work.</summary>",
+            ),
+        ] {
+            let Some(EntityMetadata::Code(metadata)) = test_metadata(named(&fragments, name))
+            else {
+                panic!("metadata")
+            };
+            assert_eq!(metadata.scope.as_deref(), Some(scope));
+            assert_eq!(metadata.documentation.as_deref(), Some(doc));
+        }
+        let Some(EntityMetadata::Code(local)) = test_metadata(named(&fragments, "Local")) else {
+            panic!("metadata")
+        };
+        assert_eq!(
+            local.scope.as_deref(),
+            Some("Acme.Models::Worker::RunAsync")
+        );
+        assert_eq!(local.arity, Some(1));
+        assert!(!fragments.iter().any(|entity| matches!(test_metadata(entity),
+            Some(EntityMetadata::Code(metadata)) if metadata.symbol_name.as_deref() == Some("ignored"))));
+        let json = serde_json::to_string(&CodeLanguage::CSharp).expect("serialize language");
+        assert_eq!(json, "\"csharp\"");
+        assert_eq!(
+            serde_json::from_str::<CodeLanguage>(&json).expect("deserialize language"),
+            CodeLanguage::CSharp
+        );
+        assert_eq!(CodeLanguage::CSharp.as_str(), "csharp");
+    }
+
+    #[test]
+    fn csharp_preserves_nested_namespaces_and_script_statements() {
+        for path in ["src/Program.cs", "scripts/run.csx"] {
+            let formats = FileFormat::from_file_name(
+                std::path::Path::new(path).file_name().expect("file name"),
+            );
+            assert!(formats.contains(&FileFormat::CSharp));
+            let source = test_source(
+                FileFormat::CSharp,
+                path,
+                "using System;\nConsole.WriteLine(\"before\");\nint Twice(int n) => n * 2;\nConsole.WriteLine(Twice(2));\nnamespace A { namespace B { class C { public void Run() {} } } }",
+            );
+            let fragments = extract(&source, ChunkOptions::default()).expect("script extraction");
+            for fragment in &fragments {
+                assert_source_backed(&source, fragment);
+            }
+            for statement in [
+                "using System;",
+                "Console.WriteLine(\"before\");",
+                "Console.WriteLine(Twice(2));",
+            ] {
+                assert!(
+                    fragments
+                        .iter()
+                        .any(|fragment| matches!(test_content(fragment), Content::Code(text) if text.contains(statement))),
+                    "{statement}"
+                );
+            }
+            let Some(EntityMetadata::Code(method)) = test_metadata(named(&fragments, "Run")) else {
+                panic!("metadata")
+            };
+            assert_eq!(method.scope.as_deref(), Some("A::B::C"));
+        }
+        let source = test_source(
+            FileFormat::CSharp,
+            "only.csx",
+            "Console.WriteLine(\"only\");",
+        );
+        let fragments = extract(&source, ChunkOptions::default()).expect("fallback");
+        assert_eq!(test_content(&fragments[0]), Content::Code(source.text));
+    }
+
+    #[test]
+    fn csharp_counts_parameters_and_preserves_chunk_ranges() {
+        let source = test_source(
+            FileFormat::CSharp,
+            "src/Worker.cs",
+            concat!(
+                "namespace App {\r\n",
+                "public class Worker {\r\n",
+                "public Worker(int count) {}\r\n",
+                "public void Run(int first, /* explanation */ params string[] rest) {\r\n",
+                "  Console.WriteLine(\"你好世界\");\r\n",
+                "  Console.WriteLine(\"more searchable content for small chunks\");\r\n",
+                "}\r\n",
+                "public void Empty() {}\r\n",
+                "}\r\n}"
+            ),
+        );
+        let options = ChunkOptions {
+            max_chunk_chars: Some(64),
+            chunk_overlap_chars: Some(8),
+        };
+        let plain = super::extract_for_indexing(&source, options, false).expect("without graph");
+        let graph = super::extract_for_indexing(&source, options, true).expect("with graph");
+        assert!(plain.graph.is_none());
+        assert!(graph.graph.is_some());
+        assert_eq!(plain.fragments.len(), graph.fragments.len());
+        for (left, right) in plain.fragments.iter().zip(&graph.fragments) {
+            assert_source_backed(&source, left);
+            assert_eq!(left.content, right.content);
+            assert_eq!(left.source_range, right.source_range);
+            assert_eq!(left.fragments, right.fragments);
+            assert_eq!(
+                graph_facts_cleared(test_metadata(left)),
+                graph_facts_cleared(test_metadata(right)),
+                "retrieval metadata"
+            );
+        }
+        for (name, arity) in [("Run", 2), ("Empty", 0)] {
+            let Some(EntityMetadata::Code(metadata)) = test_metadata(named(&plain.fragments, name))
+            else {
+                panic!("metadata")
+            };
+            assert_eq!(metadata.arity, Some(arity));
+        }
+        assert!(plain.fragments.iter().any(|entity| matches!(test_metadata(entity),
+            Some(EntityMetadata::Code(metadata)) if metadata.symbol_name.as_deref() == Some("Worker")
+                && metadata.symbol_type == Some(SymbolType::Function) && metadata.arity == Some(1))));
+        assert!(named(&plain.fragments, "Run").fragments.len() > 1);
+    }
+
+    #[test]
+    fn csharp_calls_belong_to_their_members() {
+        use crate::domain::GraphEdgeKind;
+        let source = "namespace App; class Worker { int first = Seed(), second = Other(); public int Value => Compute(); public void Run() { Log.Write(); Tick(); void Local() { Nested(); } } }";
+        let mut parser = super::Parser::new();
+        parser
+            .set_language(&super::grammar(FileFormat::CSharp, false).expect("grammar"))
+            .expect("grammar loads");
+        let tree = parser.parse(source, None).expect("parses");
+        let mut entities = Vec::new();
+        let mut context = super::WalkContext::new();
+        super::walk_code_node(
+            tree.root_node(),
+            super::resolve_adapter(FileFormat::CSharp).expect("adapter"),
+            source.as_bytes(),
+            &[],
+            &mut entities,
+            &mut context,
+            FileFormat::CSharp,
+        );
+        let calls: Vec<_> = context
+            .name_edges()
+            .iter()
+            .filter(|edge| edge.ref_kind == GraphEdgeKind::Calls)
+            .map(|edge| {
+                (
+                    entities[edge.owner_index].name.as_deref().expect("owner"),
+                    edge.ref_name.as_str(),
+                    edge.receiver_name.as_deref(),
+                )
+            })
+            .collect();
+        assert!(context.resolved_edges().iter().any(|edge| {
+            entities[edge.source_index].name.as_deref() == Some("App")
+                && entities[edge.target_index].name.as_deref() == Some("Worker")
+        }));
+        assert_eq!(
+            calls,
+            vec![
+                ("first", "Seed", None),
+                ("second", "Other", None),
+                ("Value", "Compute", None),
+                ("Run", "Write", Some("Log")),
+                ("Run", "Tick", None),
+                ("Local", "Nested", None)
+            ]
+        );
+    }
+
+    #[test]
+    fn csharp_collects_explicit_generic_and_null_conditional_calls() {
+        use crate::domain::GraphEdgeKind;
+        let source = concat!(
+            "namespace App;\n",
+            "class Worker {\n",
+            "  public void Run(Worker? worker, string value) {\n",
+            "    Parse<int>(value);\n",
+            "    worker.Parse<int>(value);\n",
+            "    worker?.Flush();\n",
+            "    worker?.Inner?.Flush();\n",
+            "    worker?.Parse<int>(value);\n",
+            "    this?.Tick();\n",
+            "    worker!.Reset();\n",
+            "    GetWorker()?.Stop();\n",
+            "    _ = new Box<int>();\n",
+            "    worker?[0]();\n",
+            "  }\n",
+            "}\n",
+        );
+        let mut parser = super::Parser::new();
+        parser
+            .set_language(&super::grammar(FileFormat::CSharp, false).expect("grammar"))
+            .expect("grammar loads");
+        let tree = parser.parse(source, None).expect("parses");
+        let mut entities = Vec::new();
+        let mut context = super::WalkContext::new();
+        super::walk_code_node(
+            tree.root_node(),
+            super::resolve_adapter(FileFormat::CSharp).expect("adapter"),
+            source.as_bytes(),
+            &[],
+            &mut entities,
+            &mut context,
+            FileFormat::CSharp,
+        );
+        let calls: Vec<_> = context
+            .name_edges()
+            .iter()
+            .filter(|edge| edge.ref_kind == GraphEdgeKind::Calls)
+            .map(|edge| {
+                (
+                    entities[edge.owner_index].name.as_deref().expect("owner"),
+                    edge.ref_name.as_str(),
+                    edge.receiver_name.as_deref(),
+                    edge.raw_text.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            calls,
+            vec![
+                ("Run", "Parse", None, Some("Parse<int>")),
+                ("Run", "Parse", Some("worker"), Some("worker.Parse<int>")),
+                ("Run", "Flush", Some("worker"), Some("worker?.Flush")),
+                (
+                    "Run",
+                    "Flush",
+                    Some("worker.Inner"),
+                    Some("worker?.Inner?.Flush")
+                ),
+                ("Run", "Parse", Some("worker"), Some("worker?.Parse<int>")),
+                ("Run", "Tick", Some("this"), Some("this?.Tick")),
+                ("Run", "Reset", Some("worker"), Some("worker!.Reset")),
+                (
+                    "Run",
+                    "Stop",
+                    Some("GetWorker()"),
+                    Some("GetWorker()?.Stop")
+                ),
+                ("Run", "GetWorker", None, Some("GetWorker")),
+                ("Run", "Box", None, Some("Box<int>")),
+            ]
+        );
+    }
+
     fn assert_source_backed(source: &super::TextSource, entity: &super::ExtractedEntity) {
         let Content::Code(content) = &entity.content else {
             panic!("text entity expected");
@@ -1303,10 +1968,9 @@ mod tests {
                 package: None,
                 has_internal_linkage: false,
                 declares_type: false,
-                alias_of: None,
-                object_members: Vec::new(),
                 overwritten_by: None,
                 exported_as: Vec::new(),
+                ..CodeMetadata::default()
             }))
         );
         assert!(matches!(
@@ -1329,10 +1993,9 @@ mod tests {
                 package: None,
                 has_internal_linkage: false,
                 declares_type: false,
-                alias_of: None,
-                object_members: Vec::new(),
                 overwritten_by: None,
                 exported_as: Vec::new(),
+                ..CodeMetadata::default()
             }))
         );
         assert!(matches!(
@@ -1534,6 +2197,7 @@ mod tests {
                     arity: (kind == SymbolType::Function).then_some(1),
                     is_exported: false,
                     is_declaration: false,
+                    is_conditional: false,
                     package: None,
                     has_internal_linkage: false,
                     // A PHP class, interface or enum introduces the type's
@@ -1757,6 +2421,7 @@ mod tests {
                 arity: None,
                 is_exported: false,
                 is_declaration: false,
+                is_conditional: false,
                 package: None,
                 has_internal_linkage: false,
                 declares_type: false,
@@ -1802,6 +2467,7 @@ mod tests {
                 arity: Some(0),
                 is_exported: false,
                 is_declaration: false,
+                is_conditional: false,
                 package: None,
                 has_internal_linkage: false,
                 declares_type: false,
@@ -1842,6 +2508,7 @@ mod tests {
                 arity: Some(1),
                 is_exported: false,
                 is_declaration: false,
+                is_conditional: false,
                 package: None,
                 has_internal_linkage: false,
                 declares_type: false,

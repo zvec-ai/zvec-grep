@@ -27,15 +27,14 @@ use tokio_util::sync::CancellationToken;
 use zg_llama_native::BACKENDS_DIR;
 
 use crate::domain::model::{
-    Device, EmbeddingModelInfo, EmbeddingPurpose, EmbeddingResult, ModelConfig, ModelInfo,
-    ModelProgress,
+    Device, EmbeddingModelInfo, EmbeddingPurpose, EmbeddingResult, ModelProgress,
 };
 use crate::models::{
     artifacts::{
         ArtifactHttpClient, ArtifactSource, LocalModelBackend, ModelDownloadProgressReporter,
         ResolveArtifacts, default_model_cache, resolve_model_artifacts,
     },
-    catalog::LlamaCppConfig,
+    catalog::{EmbeddingCatalogEntry, LlamaCppConfig},
     runtime::ModelComputeRuntime,
     spi::{
         EmbeddingConcurrencyDefaults, EmbeddingModel, EmbeddingOptions, EmbeddingPrepareOptions,
@@ -170,35 +169,19 @@ struct LlamaWorkerLease {
 impl LlamaCppEmbeddingModel {
     pub(crate) fn new(
         entry: LlamaCppConfig,
-        options: ModelConfig,
+        cache_dir: Option<PathBuf>,
+        device: Option<Device>,
         compute_runtime: ModelComputeRuntime,
         resources: Arc<LlamaResources>,
     ) -> Self {
-        let model_cache_dir = options
-            .cache_dir
+        let model_cache_dir = cache_dir
             .or_else(|| env::var_os("ZVEC_GREP_MODEL_CACHE").map(PathBuf::from))
             .unwrap_or_else(|| default_model_cache(LocalModelBackend::LlamaCpp));
         Self {
             entry,
-            info: EmbeddingModelInfo::new(
-                ModelInfo::new(
-                    entry.provider.to_owned(),
-                    entry.model.to_owned(),
-                    [
-                        crate::domain::ContentKind::Text,
-                        crate::domain::ContentKind::Code,
-                    ],
-                    entry.max_batch_size,
-                )
-                .expect("valid model metadata"),
-                entry.dimension,
-                entry.metric,
-                Some(entry.context_size),
-                None,
-            )
-            .expect("valid embedding metadata"),
+            info: EmbeddingCatalogEntry::LlamaCpp(entry).embedding_info(),
             model_cache_dir,
-            device: options.device,
+            device,
             resources,
             compute_runtime,
             client: ArtifactHttpClient::new(),
@@ -603,14 +586,7 @@ impl LlamaCppEmbeddingModel {
             .await??;
         loaded
             .contexts
-            .run_with_lease(
-                prepared,
-                context_size,
-                options.execution_concurrency,
-                options.execution_scope.clone(),
-                options.signal.as_ref(),
-                options.execution_lease.clone(),
-            )
+            .run_with_lease(prepared, context_size, options)
             .await
     }
 }
@@ -757,7 +733,10 @@ fn llama_context_params(architecture: &str, profile: LlamaContextProfile) -> Lla
         .with_n_threads_batch(profile.threads)
         .with_embeddings(true);
     // Each context processes one complete input at a time.
-    if matches!(architecture, "gemma-embedding" | "qwen3") {
+    if matches!(
+        architecture,
+        "gemma-embedding" | "gemma-embedding2" | "qwen3"
+    ) {
         params.with_kv_unified(true)
     } else {
         params
@@ -765,7 +744,7 @@ fn llama_context_params(architecture: &str, profile: LlamaContextProfile) -> Lla
 }
 
 fn llama_micro_batch_capacity(architecture: &str, batch_capacity: u32) -> u32 {
-    if architecture == "gemma-embedding" {
+    if matches!(architecture, "gemma-embedding" | "gemma-embedding2") {
         // The non-causal encoder must process the whole input in one physical
         // batch. Splitting at 256 tokens triggers a native assertion.
         batch_capacity.max(1)

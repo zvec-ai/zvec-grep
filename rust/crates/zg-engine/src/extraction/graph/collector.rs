@@ -144,6 +144,201 @@ fn callee_of(node: Node<'_>, source: &[u8]) -> Option<(String, Option<String>, S
     Some((ref_name, Some(receiver_name), callee))
 }
 
+/// Reads a C# `invocation_expression` callee whose spelling contains syntax the
+/// plain identifier gate rejects: explicit generic arguments
+/// (`Parse<int>(value)`, `worker.Parse<int>(value)`) and null-conditional
+/// member access (`worker?.Flush()`, `worker?.Inner?.Flush()`).
+///
+/// The method name is read straight from the syntax tree and any receiver is
+/// preserved — normalized when it is itself an identifier/member chain, or kept
+/// as collapsed source text otherwise so a receiver call never degrades into a
+/// bare call.
+fn csharp_invocation_callee(node: Node<'_>, source: &[u8]) -> Option<(String, Option<String>)> {
+    if node.kind() != "invocation_expression" {
+        return None;
+    }
+    let function = unwrap_csharp_callee(node.child_by_field_name("function")?, source)?;
+    match function.kind() {
+        "identifier" | "generic_name" => Some((csharp_simple_name(function, source)?, None)),
+        "member_access_expression" => {
+            let receiver = function.child_by_field_name("expression")?;
+            let member = function.child_by_field_name("name")?;
+            Some((
+                csharp_simple_name(member, source)?,
+                Some(csharp_receiver_name(receiver, source)?),
+            ))
+        }
+        "conditional_access_expression" => {
+            let receiver = function.child_by_field_name("condition")?;
+            let binding = named_children(function)
+                .into_iter()
+                .find(|child| child.kind() == "member_binding_expression")?;
+            let member = binding.child_by_field_name("name")?;
+            Some((
+                csharp_simple_name(member, source)?,
+                Some(csharp_receiver_name(receiver, source)?),
+            ))
+        }
+        "qualified_name" => {
+            let receiver = function.child_by_field_name("qualifier")?;
+            let member = function.child_by_field_name("name")?;
+            Some((
+                csharp_simple_name(member, source)?,
+                Some(csharp_receiver_name(receiver, source)?),
+            ))
+        }
+        "alias_qualified_name" => {
+            let receiver = function.child_by_field_name("alias")?;
+            let member = function.child_by_field_name("name")?;
+            Some((
+                csharp_simple_name(member, source)?,
+                Some(csharp_receiver_name(receiver, source)?),
+            ))
+        }
+        _ => None,
+    }
+}
+
+fn unwrap_csharp_callee<'tree>(mut node: Node<'tree>, source: &[u8]) -> Option<Node<'tree>> {
+    loop {
+        match node.kind() {
+            "parenthesized_expression" => node = node.named_child(0)?,
+            "postfix_unary_expression" if node_text(node, source).trim_end().ends_with('!') => {
+                node = node.named_child(0)?;
+            }
+            _ => return Some(node),
+        }
+    }
+}
+
+fn csharp_normalize_identifier(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    let normalized = trimmed.strip_prefix('@').unwrap_or(trimmed);
+    (!normalized.is_empty()).then(|| normalized.to_owned())
+}
+
+fn csharp_type_arg_count(generic_name: Node<'_>) -> Option<usize> {
+    let args = named_children(generic_name)
+        .into_iter()
+        .find(|child| child.kind() == "type_argument_list")?;
+    let types = named_children(args)
+        .into_iter()
+        .filter(|child| !child.kind().ends_with("comment"))
+        .count();
+    if types > 0 {
+        return Some(types);
+    }
+    let mut cursor = args.walk();
+    let commas = args
+        .children(&mut cursor)
+        .filter(|child| child.kind() == ",")
+        .count();
+    (commas > 0).then_some(commas + 1)
+}
+
+fn csharp_simple_name(node: Node<'_>, source: &[u8]) -> Option<String> {
+    let identifier = match node.kind() {
+        "identifier" => node,
+        "generic_name" => named_children(node)
+            .into_iter()
+            .find(|child| child.kind() == "identifier")?,
+        _ => return None,
+    };
+    csharp_normalize_identifier(node_text(identifier, source))
+}
+
+fn csharp_callee_path(node: Node<'_>, source: &[u8]) -> Option<String> {
+    let node = unwrap_csharp_callee(node, source)?;
+    match node.kind() {
+        "identifier" if matches!(node_text(node, source), "@this" | "@base") => {
+            Some(node_text(node, source).to_owned())
+        }
+        "identifier" => csharp_normalize_identifier(node_text(node, source)),
+        "this" | "base" | "predefined_type" => {
+            let text = node_text(node, source).trim();
+            (!text.is_empty()).then(|| text.to_owned())
+        }
+        "generic_name" => Some(collapse_whitespace(node_text(node, source))),
+        "member_access_expression" => {
+            let receiver = csharp_callee_path(node.child_by_field_name("expression")?, source)?;
+            let member = csharp_callee_path(node.child_by_field_name("name")?, source)?;
+            Some(format!("{receiver}.{member}"))
+        }
+        "conditional_access_expression" => {
+            let receiver = csharp_callee_path(node.child_by_field_name("condition")?, source)?;
+            let binding = named_children(node)
+                .into_iter()
+                .find(|child| child.kind() == "member_binding_expression")?;
+            let member = csharp_simple_name(binding.child_by_field_name("name")?, source)?;
+            Some(format!("{receiver}.{member}"))
+        }
+        "qualified_name" => {
+            let receiver = csharp_callee_path(node.child_by_field_name("qualifier")?, source)?;
+            let member = csharp_callee_path(node.child_by_field_name("name")?, source)?;
+            Some(format!("{receiver}.{member}"))
+        }
+        "alias_qualified_name" => {
+            let receiver = csharp_callee_path(node.child_by_field_name("alias")?, source)?;
+            let member = csharp_callee_path(node.child_by_field_name("name")?, source)?;
+            Some(format!("{receiver}::{member}"))
+        }
+        _ => None,
+    }
+}
+
+fn csharp_receiver_name(node: Node<'_>, source: &[u8]) -> Option<String> {
+    let node = unwrap_csharp_callee(node, source)?;
+    if node.kind() == "object_creation_expression" {
+        // Preserve the explicit type independently of constructor arguments
+        // and initializers. The marker bypasses value-name shadowing during
+        // resolution; raw call text still retains the original expression.
+        let ty = csharp_type_name(node.child_by_field_name("type")?, source)?;
+        let receiver = format!("[[new:{ty}]]");
+        return (receiver.chars().count() <= MAX_CALLEE_TEXT_CHARS).then_some(receiver);
+    }
+    if node.kind() == "identifier" && matches!(node_text(node, source), "@this" | "@base") {
+        return Some(node_text(node, source).to_owned());
+    }
+    if let Some(path) = csharp_callee_path(node, source)
+        && path.chars().count() <= MAX_CALLEE_TEXT_CHARS
+    {
+        return Some(path);
+    }
+    let spelled = collapse_whitespace(node_text(node, source));
+    (!spelled.is_empty()).then(|| spelled.chars().take(MAX_CALLEE_TEXT_CHARS).collect())
+}
+
+/// Reads a C# `object_creation_expression` (`new Item()`, `new Box<int>()`,
+/// `new Acme.Models.Item()`, `new global::Item()`, `new @class()`, `new 保存()`).
+fn csharp_constructor_callee(
+    node: Node<'_>,
+    source: &[u8],
+) -> Option<(String, Option<String>, String)> {
+    if node.kind() != "object_creation_expression" {
+        return None;
+    }
+    let ty = node.child_by_field_name("type")?;
+    let raw = collapse_whitespace(node_text(ty, source));
+    if raw.is_empty() {
+        return None;
+    }
+    let (name, receiver) = match ty.kind() {
+        "identifier" | "generic_name" => (csharp_simple_name(ty, source)?, None),
+        "qualified_name" => {
+            let qualifier = csharp_callee_path(ty.child_by_field_name("qualifier")?, source)?;
+            let name = csharp_simple_name(ty.child_by_field_name("name")?, source)?;
+            (name, Some(qualifier))
+        }
+        "alias_qualified_name" => {
+            let alias = csharp_callee_path(ty.child_by_field_name("alias")?, source)?;
+            let name = csharp_simple_name(ty.child_by_field_name("name")?, source)?;
+            (name, Some(alias))
+        }
+        _ => return None,
+    };
+    Some((name, receiver, raw))
+}
+
 /// Reads a C++ member call written through an expression the identifier gate
 /// rejects: `statuses[0].ok()` and `(*it).second.Flush()` name a member of
 /// something the receiver path reaches.
@@ -323,26 +518,64 @@ pub(crate) fn scan_call_edges(
     entity_node: Node<'_>,
     owner_index: usize,
     source: &[u8],
+    format: FileFormat,
     context: &mut WalkContext,
     boundary: Option<&dyn Fn(Node<'_>) -> bool>,
 ) {
     if !context.is_collecting() {
         return;
     }
-    visit_for_calls(entity_node, owner_index, source, context, boundary);
+    visit_for_calls(entity_node, owner_index, source, format, context, boundary);
 }
 
+// One dispatch over every language's call shape; each branch is a short
+// collector call, so the length is the number of shapes.
+#[allow(clippy::too_many_lines)]
 fn visit_for_calls(
     node: Node<'_>,
     owner_index: usize,
     source: &[u8],
+    format: FileFormat,
     context: &mut WalkContext,
     boundary: Option<&dyn Fn(Node<'_>) -> bool>,
 ) {
+    if format == FileFormat::CSharp && super::super::csharp::activity(node, source) != Some(true) {
+        return;
+    }
     // A call node still descends below: `outer(inner())` and `factory().run()`
     // reach their inner calls only through its subtree, and the declaration
     // walk never comes back for them.
-    if let Some((target, ty)) = java_constructor_target(node, source) {
+    if format == FileFormat::CSharp && node.kind() == "invocation_expression" {
+        if let Some((ref_name, receiver_name)) = csharp_invocation_callee(node, source)
+            && let Some(callee) = callee_text_of(node, source)
+        {
+            context.add_call_edge(
+                owner_index,
+                &ref_name,
+                receiver_name.as_deref(),
+                Some(callee.as_str()),
+                call_arity_of(node),
+                node.start_position().row + 1,
+                node.start_position().column,
+            );
+        }
+    } else if format == FileFormat::CSharp && node.kind() == "object_creation_expression" {
+        if let Some((ref_name, receiver_name, raw)) = csharp_constructor_callee(node, source) {
+            let position = node
+                .child_by_field_name("type")
+                .map_or_else(|| node.start_position(), |spelled| spelled.start_position());
+            context.add_construction_edge(
+                owner_index,
+                &ref_name,
+                receiver_name.as_deref(),
+                Some(raw.as_str()),
+                Some(call_arity_of(node).unwrap_or(0)),
+                position.row + 1,
+                position.column,
+                Constructs::New,
+            );
+        }
+    } else if let Some((target, ty)) = java_constructor_target(node, source) {
         let name = ty.rsplit('.').next().unwrap_or(&ty);
         let raw = if node.kind() == "object_creation_expression" {
             format!("new {}", node_text(target, source))
@@ -431,7 +664,7 @@ fn visit_for_calls(
         if is_call_scan_barrier(child) || boundary.is_some_and(|owns| owns(child)) {
             continue;
         }
-        visit_for_calls(child, owner_index, source, context, boundary);
+        visit_for_calls(child, owner_index, source, format, context, boundary);
     }
 }
 
@@ -526,6 +759,15 @@ fn java_constructor_target<'tree>(
 }
 
 fn structured_callee(node: Node<'_>, source: &[u8]) -> Option<String> {
+    if node.kind() == "object_creation_expression"
+        && let Some(ty) = node.child_by_field_name("type")
+        && matches!(
+            ty.kind(),
+            "generic_name" | "qualified_name" | "alias_qualified_name"
+        )
+    {
+        return csharp_callee_path(ty, source);
+    }
     let target = node.child_by_field_name("function")?;
     member_expression(target, source)
 }
@@ -571,6 +813,57 @@ pub(crate) fn scan_binding_declarations(
     if !context.is_collecting() {
         return;
     }
+    if format == FileFormat::CSharp {
+        if named_children(entity_node)
+            .into_iter()
+            .any(|child| child.kind() == "base_list")
+        {
+            // Unmodeled inherited members still precede enclosing-scope names.
+            context.add_declare_binding(
+                owner_index,
+                "$base_types",
+                "?",
+                entity_node.start_position().row + 1,
+                entity_node.start_position().column,
+                None,
+            );
+        }
+        if named_children(entity_node)
+            .into_iter()
+            .any(|child| child.kind() == "modifier" && node_text(child, source) == "static")
+        {
+            context.add_declare_binding(
+                owner_index,
+                "$static_member",
+                "?",
+                entity_node.start_position().row + 1,
+                entity_node.start_position().column,
+                None,
+            );
+        }
+        let member_type = match entity_node.kind() {
+            "property_declaration" => entity_node.child_by_field_name("type"),
+            "variable_declarator" => entity_node
+                .parent()
+                .filter(|decl| {
+                    decl.parent()
+                        .is_some_and(|owner| owner.kind() == "field_declaration")
+                })
+                .and_then(|decl| decl.child_by_field_name("type")),
+            _ => None,
+        };
+        if let Some(bound) = member_type.and_then(|ty| csharp_type_name(ty, source)) {
+            add_binding_in_scope(
+                entity_node,
+                None,
+                owner_index,
+                "$member_type",
+                &bound,
+                context,
+            );
+            context.mark_last_type_binding();
+        }
+    }
     if matches!(
         format,
         FileFormat::TypeScript | FileFormat::JavaScript | FileFormat::Go | FileFormat::Cpp
@@ -609,6 +902,135 @@ fn python_inner_definition(node: Node<'_>) -> Option<Node<'_>> {
     }
 }
 
+fn csharp_binding_activity(
+    node: Node<'_>,
+    owner_index: usize,
+    source: &[u8],
+    format: FileFormat,
+    context: &mut WalkContext,
+) -> Option<bool> {
+    let activity = if format == FileFormat::CSharp {
+        super::super::csharp::activity(node, source)
+    } else {
+        Some(true)
+    };
+    if activity == Some(false) {
+        return activity;
+    }
+    if format == FileFormat::CSharp && node.kind() == "query_expression" {
+        collect_csharp_query_bindings(node, owner_index, source, context);
+    }
+    if format == FileFormat::CSharp
+        && matches!(
+            node.kind(),
+            "parenthesized_variable_designation" | "tuple_pattern"
+        )
+    {
+        let mut cursor = node.walk();
+        for name in node.children_by_field_name("name", &mut cursor) {
+            if let Some(name) = csharp_normalize_identifier(node_text(name, source)) {
+                context.register_shadowed_name(owner_index, &name);
+                collect_binding(node, owner_index, &name, "?", format, context);
+            }
+        }
+    }
+    activity
+}
+
+/// Query translation gives each clause a lambda scope. A join source sees no
+/// range variables, its left key sees earlier variables, and its right key
+/// sees only the joined variable. A continuation starts a new query body.
+fn collect_csharp_query_bindings(
+    query: Node<'_>,
+    owner: usize,
+    source: &[u8],
+    context: &mut WalkContext,
+) {
+    let mut active = Vec::new();
+    for clause in named_children(query) {
+        let name = || {
+            clause.child_by_field_name("name").or_else(|| {
+                named_children(clause).into_iter().find(|child| {
+                    child.kind() == "identifier"
+                        && Some(*child) != clause.child_by_field_name("type")
+                })
+            })
+        };
+        let binding = |name: Node<'_>| {
+            csharp_normalize_identifier(node_text(name, source)).map(|name| {
+                let ty = clause
+                    .child_by_field_name("type")
+                    .and_then(|ty| csharp_type_name(ty, source))
+                    .unwrap_or_else(|| "?".to_owned());
+                (name, ty)
+            })
+        };
+        if clause.kind() == "join_clause" {
+            let after = |token| {
+                let mut cursor = clause.walk();
+                clause
+                    .children(&mut cursor)
+                    .find(|child| child.kind() == token)
+                    .and_then(|child| child.next_named_sibling())
+            };
+            if let Some(left_key) = after("on") {
+                add_csharp_query_scope(left_key, owner, &active, context);
+            }
+            let joined: Vec<_> = name().and_then(binding).into_iter().collect();
+            if let Some(right_key) = after("equals") {
+                add_csharp_query_scope(right_key, owner, &joined, context);
+            }
+            if let Some(into) = named_children(clause)
+                .into_iter()
+                .find(|child| child.kind() == "join_into_clause")
+            {
+                if let Some(name) = named_children(into)
+                    .into_iter()
+                    .find(|child| child.kind() == "identifier")
+                    .and_then(|name| csharp_normalize_identifier(node_text(name, source)))
+                {
+                    active.push((name, "?".to_owned()));
+                }
+            } else {
+                active.extend(joined);
+            }
+        } else {
+            add_csharp_query_scope(clause, owner, &active, context);
+            match clause.kind() {
+                "from_clause" | "let_clause" => active.extend(name().and_then(binding)),
+                "select_clause" | "group_clause" => active.clear(),
+                "identifier" => {
+                    if let Some(name) = csharp_normalize_identifier(node_text(clause, source)) {
+                        active.push((name, "?".to_owned()));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn add_csharp_query_scope(
+    clause: Node<'_>,
+    owner: usize,
+    bindings: &[(String, String)],
+    context: &mut WalkContext,
+) {
+    let start = clause.start_position();
+    let end = clause.end_position();
+    for (name, ty) in bindings {
+        context.register_shadowed_name(owner, name);
+        context.add_scoped_binding(
+            owner,
+            name,
+            ty,
+            (start.row + 1, start.column),
+            (end.row + 1, end.column),
+        );
+        context.mark_last_type_binding();
+    }
+}
+
 fn visit_for_bindings(
     node: Node<'_>,
     owner_index: usize,
@@ -617,7 +1039,20 @@ fn visit_for_bindings(
     context: &mut WalkContext,
     boundary: Option<&dyn Fn(Node<'_>) -> bool>,
 ) {
-    let binding = declaration_binding_of(node, source, format, context);
+    let activity = csharp_binding_activity(node, owner_index, source, format, context);
+    if activity == Some(false) {
+        return;
+    }
+    let binding = declaration_binding_of(node, source, format, context).map(|(name, bound)| {
+        (
+            name,
+            if activity.is_none() {
+                "?".to_owned()
+            } else {
+                bound
+            },
+        )
+    });
     let alias = alias_target_of(node, source, format);
     let mut shadowed = Vec::new();
     shadowing_names_of(node, source, format, &mut shadowed);
@@ -674,6 +1109,7 @@ fn visit_for_bindings(
                 | FileFormat::Java
                 | FileFormat::Go
                 | FileFormat::Cpp
+                | FileFormat::CSharp
         ) {
             if format == FileFormat::TypeScript
                 && node.kind() == "required_parameter"
@@ -704,7 +1140,9 @@ fn visit_for_bindings(
             let until = binding_scope_end(node);
             context.add_declare_binding(owner_index, &name, &bound_type, line, column, until);
         }
-        return;
+        if format != FileFormat::CSharp {
+            return;
+        }
     }
     if collect_python_assignment(node, owner_index, source, format, context, line, column) {
         return;
@@ -1396,6 +1834,35 @@ fn collect_binding(
         }
         return;
     }
+    if format == FileFormat::CSharp {
+        match node.kind() {
+            "foreach_statement" | "accessor_declaration" => {
+                // Iteration variables and implicit accessor parameters belong only to their body.
+                if let Some(body) = node.child_by_field_name("body") {
+                    add_binding_in_scope(body, Some(body), owner_index, name, ty, context);
+                    context.mark_last_type_binding();
+                }
+            }
+            "parameter" | "implicit_parameter" => {
+                let scope = csharp_lambda_scope(node);
+                add_binding_in_scope(node, scope, owner_index, name, ty, context);
+                context.mark_last_type_binding();
+            }
+            "catch_declaration" => {
+                let scope = node
+                    .parent()
+                    .filter(|parent| parent.kind() == "catch_clause");
+                add_binding_in_scope(node, scope, owner_index, name, ty, context);
+                context.mark_last_type_binding();
+            }
+            _ => {
+                let scope = csharp_local_scope(node);
+                add_binding_in_scope(node, scope, owner_index, name, ty, context);
+                context.mark_last_type_binding();
+            }
+        }
+        return;
+    }
     if format == FileFormat::Java {
         if node.kind() == "enhanced_for_statement" {
             // The loop variable is not in scope in the iterable expression.
@@ -1752,6 +2219,7 @@ fn declaration_binding_of(
 ) -> Option<(String, String)> {
     match format {
         FileFormat::Java => java_binding_of(node, source, context),
+        FileFormat::CSharp => csharp_binding_of(node, source),
         FileFormat::Python => python_binding_of(node, source, context),
         FileFormat::Rust => rust_binding_of(node, source, context),
         FileFormat::Go => go_binding_of(node, source, context),
@@ -1782,6 +2250,7 @@ fn shadowing_names_of(node: Node<'_>, source: &[u8], format: FileFormat, names: 
         FileFormat::Go => shadowing_names_in_go(node, source, names),
         FileFormat::Rust => shadowing_names_in_rust(node, source, names),
         FileFormat::Java => shadowing_names_in_java(node, source, names),
+        FileFormat::CSharp => shadowing_names_in_csharp(node, source, names),
         FileFormat::C | FileFormat::Cpp => shadowing_names_in_c_family(node, source, names),
         _ => {}
     }
@@ -1903,6 +2372,272 @@ fn shadowing_names_in_java(node: Node<'_>, source: &[u8], names: &mut Vec<String
                     push_shadowing_name(child.child_by_field_name("name"), source, names);
                 }
             }
+        }
+        _ => {}
+    }
+}
+
+fn csharp_lambda_scope(mut node: Node<'_>) -> Option<Node<'_>> {
+    while let Some(parent) = node.parent() {
+        node = parent;
+        if matches!(
+            node.kind(),
+            "lambda_expression" | "anonymous_method_expression"
+        ) {
+            return Some(node);
+        }
+        if matches!(
+            node.kind(),
+            "method_declaration"
+                | "constructor_declaration"
+                | "local_function_statement"
+                | "operator_declaration"
+                | "conversion_operator_declaration"
+                | "indexer_declaration"
+                | "property_declaration"
+                | "event_declaration"
+                | "class_declaration"
+                | "struct_declaration"
+                | "record_declaration"
+                | "interface_declaration"
+        ) {
+            return None;
+        }
+    }
+    None
+}
+
+fn csharp_local_scope(mut node: Node<'_>) -> Option<Node<'_>> {
+    while let Some(parent) = node.parent() {
+        // Query clauses translate to separate lambdas, including separate join
+        // keys and group/order expressions. Initial and join sources are evaluated
+        // outside those lambdas and retain their containing statement scope.
+        match parent.kind() {
+            "where_clause" | "let_clause" | "select_clause" => return Some(parent),
+            "group_clause" | "order_by_clause" => return Some(node),
+            "join_clause"
+                if std::iter::successors(node.prev_sibling(), Node::prev_sibling)
+                    .find(|sibling| !sibling.kind().ends_with("comment"))
+                    .is_some_and(|sibling| matches!(sibling.kind(), "on" | "equals")) =>
+            {
+                return Some(node);
+            }
+            "from_clause"
+                if parent.parent().is_some_and(|query| {
+                    named_children(query)
+                        .into_iter()
+                        .find(|clause| clause.kind() == "from_clause")
+                        != Some(parent)
+                }) =>
+            {
+                return Some(parent);
+            }
+            _ => {}
+        }
+        node = parent;
+        if matches!(
+            node.kind(),
+            "block"
+                | "switch_section"
+                | "switch_expression_arm"
+                | "for_statement"
+                | "while_statement"
+                | "using_statement"
+                | "lambda_expression"
+                | "anonymous_method_expression"
+        ) {
+            return Some(node);
+        }
+        if matches!(
+            node.kind(),
+            "method_declaration"
+                | "constructor_declaration"
+                | "local_function_statement"
+                | "operator_declaration"
+                | "conversion_operator_declaration"
+                | "indexer_declaration"
+                | "property_declaration"
+                | "event_declaration"
+                | "compilation_unit"
+        ) {
+            return None;
+        }
+    }
+    None
+}
+
+fn is_csharp_local_declarator(node: Node<'_>) -> bool {
+    node.parent()
+        .filter(|parent| parent.kind() == "variable_declaration")
+        .and_then(|parent| parent.parent())
+        .is_some_and(|statement| {
+            matches!(
+                statement.kind(),
+                "local_declaration_statement" | "using_statement" | "for_statement"
+            )
+        })
+}
+
+fn csharp_type_name(node: Node<'_>, source: &[u8]) -> Option<String> {
+    match node.kind() {
+        "nullable_type" | "scoped_type" | "ref_type" => {
+            csharp_type_name(node.child_by_field_name("type")?, source)
+        }
+        "identifier" => csharp_normalize_identifier(node_text(node, source)),
+        "generic_name" => {
+            let name = csharp_simple_name(node, source)?;
+            match csharp_type_arg_count(node) {
+                Some(arity) => Some(format!("{name}`{arity}")),
+                None => Some(name),
+            }
+        }
+        "qualified_name" => {
+            let qualifier = csharp_type_name(node.child_by_field_name("qualifier")?, source)?;
+            let name = csharp_type_name(node.child_by_field_name("name")?, source)?;
+            // Preserve `::` exclusively for explicit alias qualification.
+            Some(format!("{qualifier}.{name}"))
+        }
+        "alias_qualified_name" => {
+            let alias =
+                csharp_normalize_identifier(node_text(node.child_by_field_name("alias")?, source))?;
+            let name = csharp_type_name(node.child_by_field_name("name")?, source)?;
+            if alias == "global" {
+                Some(format!("::{name}"))
+            } else {
+                Some(format!("{alias}::{name}"))
+            }
+        }
+        _ => None,
+    }
+}
+
+fn csharp_creation_type(node: Node<'_>, source: &[u8]) -> Option<String> {
+    let mut expr = named_children(node)
+        .into_iter()
+        .find(|child| child.kind() != "identifier" && child.kind() != "bracketed_argument_list")?;
+    while expr.kind() == "parenthesized_expression" {
+        expr = expr.named_child(0)?;
+    }
+    if expr.kind() != "object_creation_expression" {
+        return None;
+    }
+    csharp_type_name(expr.child_by_field_name("type")?, source)
+}
+
+fn csharp_binding_of(node: Node<'_>, source: &[u8]) -> Option<(String, String)> {
+    match node.kind() {
+        "type_parameter" => {
+            let name =
+                csharp_normalize_identifier(node_text(node.child_by_field_name("name")?, source))?;
+            // Keep type-parameter shadowing separate from value bindings.
+            Some((format!("$type_parameter:{name}"), "?".to_owned()))
+        }
+        "accessor_declaration"
+            if matches!(
+                node.child_by_field_name("name")?.kind(),
+                "set" | "init" | "add" | "remove"
+            ) =>
+        {
+            let member = std::iter::successors(node.parent(), Node::parent).find(|parent| {
+                matches!(
+                    parent.kind(),
+                    "property_declaration" | "indexer_declaration" | "event_declaration"
+                )
+            })?;
+            let bound = member
+                .child_by_field_name("type")
+                .and_then(|ty| csharp_type_name(ty, source));
+            Some(("value".to_owned(), bound.unwrap_or_else(|| "?".to_owned())))
+        }
+        "parameter" => {
+            let name = node
+                .child_by_field_name("name")
+                .filter(|child| child.kind() == "identifier")?;
+            let ty = node
+                .child_by_field_name("type")
+                .and_then(|ty| csharp_type_name(ty, source))
+                .unwrap_or_else(|| "?".to_owned());
+            Some((csharp_normalize_identifier(node_text(name, source))?, ty))
+        }
+        "implicit_parameter" => Some((
+            csharp_normalize_identifier(node_text(node, source))?,
+            "?".to_owned(),
+        )),
+        "variable_declarator" if is_csharp_local_declarator(node) => {
+            let name = node
+                .child_by_field_name("name")
+                .filter(|child| child.kind() == "identifier")?;
+            let ty = node
+                .parent()
+                .and_then(|parent| parent.child_by_field_name("type"))
+                .and_then(|ty| {
+                    if ty.kind() == "implicit_type" {
+                        csharp_creation_type(node, source)
+                    } else {
+                        csharp_type_name(ty, source)
+                    }
+                })
+                .unwrap_or_else(|| "?".to_owned());
+            Some((csharp_normalize_identifier(node_text(name, source))?, ty))
+        }
+        "foreach_statement" => {
+            let name = node
+                .child_by_field_name("left")
+                .filter(|child| child.kind() == "identifier")?;
+            let ty = node
+                .child_by_field_name("type")
+                .filter(|ty| ty.kind() != "implicit_type")
+                .and_then(|ty| csharp_type_name(ty, source))
+                .unwrap_or_else(|| "?".to_owned());
+            Some((csharp_normalize_identifier(node_text(name, source))?, ty))
+        }
+        "catch_declaration"
+        | "declaration_expression"
+        | "declaration_pattern"
+        | "recursive_pattern"
+        | "var_pattern"
+        | "list_pattern" => {
+            let name = node
+                .child_by_field_name("name")
+                .filter(|child| child.kind() == "identifier")?;
+            let ty = node
+                .child_by_field_name("type")
+                .filter(|ty| ty.kind() != "implicit_type")
+                .and_then(|ty| csharp_type_name(ty, source))
+                .unwrap_or_else(|| "?".to_owned());
+            Some((csharp_normalize_identifier(node_text(name, source))?, ty))
+        }
+        _ => None,
+    }
+}
+
+fn push_csharp_shadowing_name(candidate: Option<Node<'_>>, source: &[u8], names: &mut Vec<String>) {
+    if let Some(node) = candidate.filter(|node| node.kind() == "identifier")
+        && let Some(name) = csharp_normalize_identifier(node_text(node, source))
+    {
+        names.push(name);
+    }
+}
+
+fn shadowing_names_in_csharp(node: Node<'_>, source: &[u8], names: &mut Vec<String>) {
+    if csharp_lambda_scope(node).is_some() {
+        return;
+    }
+    match node.kind() {
+        "parameter"
+        | "catch_declaration"
+        | "declaration_expression"
+        | "declaration_pattern"
+        | "recursive_pattern"
+        | "var_pattern"
+        | "list_pattern" => {
+            push_csharp_shadowing_name(node.child_by_field_name("name"), source, names);
+        }
+        "variable_declarator" if is_csharp_local_declarator(node) => {
+            push_csharp_shadowing_name(node.child_by_field_name("name"), source, names);
+        }
+        "foreach_statement" => {
+            push_csharp_shadowing_name(node.child_by_field_name("left"), source, names);
         }
         _ => {}
     }
@@ -3661,6 +4396,7 @@ pub(crate) fn collect_import_edge(
     node: Node<'_>,
     source: &[u8],
     format: FileFormat,
+    scope: &[String],
     context: &mut WalkContext,
 ) {
     if !context.is_collecting() {
@@ -3668,6 +4404,17 @@ pub(crate) fn collect_import_edge(
     }
     if format == FileFormat::Go && node.kind() == "import_declaration" {
         // Visit each import_spec so grouped imports retain their own alias.
+        return;
+    }
+    if format == FileFormat::CSharp && node.kind() == "using_directive" {
+        if let Some(specifier) = csharp_using_alias_specifier(node, source, scope) {
+            context.add_import_edge(
+                &specifier,
+                Some(node_text(node, source)),
+                node.start_position().row + 1,
+                node.start_position().column,
+            );
+        }
         return;
     }
     let Some(path) = module_path_of(node, source, format) else {
@@ -3679,6 +4426,46 @@ pub(crate) fn collect_import_edge(
         node.start_position().row + 1,
         node.start_position().column,
     );
+}
+
+/// Encodes a C# `using Alias = Target;` directive as `[scope[#block]|]Alias=Target` so
+/// the resolver can both follow the alias when `Target` is indexed and refuse
+/// to fall back to an unrelated same-named decoy type when `Target` is absent.
+/// Ordinary and static imports use `*` as an opaque name-lookup barrier.
+fn csharp_using_alias_specifier(node: Node<'_>, source: &[u8], scope: &[String]) -> Option<String> {
+    let name_node = node.child_by_field_name("name");
+    let alias = name_node.map_or_else(
+        || Some("*".to_owned()),
+        |name| csharp_normalize_identifier(node_text(name, source)),
+    )?;
+    let target_node = named_children(node)
+        .into_iter()
+        .find(|child| Some(*child) != name_node && !child.kind().ends_with("comment"))?;
+    // An alias in a configuration-dependent branch still hides the name, but
+    // cannot establish a target without that configuration.
+    let target = (super::super::csharp::activity(node, source) == Some(true))
+        .then(|| csharp_type_name(target_node, source))
+        .flatten()
+        .unwrap_or_else(|| "?".to_owned());
+    if scope.is_empty() {
+        Some(format!("{alias}={target}"))
+    } else {
+        let mut namespace = scope.join("::").replace('.', "::");
+        if let Some(block) = std::iter::successors(node.parent(), Node::parent)
+            .find(|ancestor| ancestor.kind() == "namespace_declaration")
+        {
+            let start = block.start_position();
+            let end = block.end_position();
+            namespace = format!(
+                "{namespace}#{}:{},{}:{}",
+                start.row + 1,
+                start.column,
+                end.row + 1,
+                end.column
+            );
+        }
+        Some(format!("{namespace}|{alias}={target}"))
+    }
 }
 
 /// Buffers `extends`/`implements` references for a class-like entity node,

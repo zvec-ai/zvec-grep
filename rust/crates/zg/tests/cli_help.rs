@@ -83,6 +83,7 @@ fn search_help_describes_preview_modes_and_stable_defaults() {
     assert!(help.starts_with("Usage:\n  zg <query> [options]\n"));
     assert!(!help.contains("--compact"));
     assert!(help.contains("none|short|full|detail"));
+    assert!(help.contains("--check-workspace"));
     assert!(help.contains("zg --rg --files [discovery-options] [path...]"));
     assert!(help.contains("-0/--null"));
     assert!(help.contains("default: short"));
@@ -127,17 +128,11 @@ fn index_help_distinguishes_explicit_indexing_from_automatic_search_indexing() {
         "{help}"
     );
     assert!(
-        help.contains("Rebuilds reuse readable stored settings"),
+        help.contains("Rebuilding a compatible index keeps saved"),
         "{help}"
     );
     assert!(
-        help.contains(
-            "including v2 embedding, scan and graph configuration; explicit options override"
-        ),
-        "{help}"
-    );
-    assert!(
-        help.contains("If settings cannot be read, supply them again"),
+        help.contains("zg --index --rebuild with the options you want. It uses new-index defaults"),
         "{help}"
     );
     assert!(

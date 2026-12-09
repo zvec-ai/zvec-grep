@@ -15,6 +15,12 @@ const EMBEDDINGGEMMA_ARTIFACTS: &[ArtifactConfig] = &[ArtifactConfig {
     sha256: "b5ce9d77a3fc4b3b39ccb5643c36777911cc4eb46a66962eadfa3f5f60490d63",
 }];
 
+const EMBEDDINGGEMMA2_ARTIFACTS: &[ArtifactConfig] = &[ArtifactConfig {
+    path: "embeddinggemma-2-Q8_0.gguf",
+    size: 309_855_456,
+    sha256: "2188ac1deca4b77dffefd603c2776a9d76d9d74ec01841392982ebb840b09135",
+}];
+
 const QWEN3_GGUF_ARTIFACTS: &[ArtifactConfig] = &[ArtifactConfig {
     path: "Qwen3-Embedding-0.6B-Q8_0.gguf",
     size: 639_150_592,
@@ -222,7 +228,7 @@ const NOMIC_ARTIFACTS: &[ArtifactConfig] = &[
     },
 ];
 
-const CATALOG: [EmbeddingCatalogEntry; 16] = [
+const CATALOG: [EmbeddingCatalogEntry; 17] = [
     EmbeddingCatalogEntry::LlamaCpp(LlamaCppConfig {
         reference: "local/embeddinggemma-300m",
         provider: "local",
@@ -244,6 +250,29 @@ const CATALOG: [EmbeddingCatalogEntry; 16] = [
         metric: EmbeddingMetric::Cosine,
         format: "embeddinggemma",
         context_size: 2_048,
+        max_batch_size: 16,
+    }),
+    EmbeddingCatalogEntry::LlamaCpp(LlamaCppConfig {
+        reference: "local/embeddinggemma-2",
+        provider: "local",
+        model: "embeddinggemma-2",
+        uri: "hf:ggml-org/embeddinggemma-2-GGUF/embeddinggemma-2-Q8_0.gguf#6ea3e3a309d12a4779cfda98b8c19800d2d5da71",
+        cache_file: "hf_ggml-org_embeddinggemma-2-Q8_0.gguf",
+        download: &ArtifactDownloadConfig {
+            hugging_face: ArtifactSourceConfig {
+                repo: "ggml-org/embeddinggemma-2-GGUF",
+                revision: "6ea3e3a309d12a4779cfda98b8c19800d2d5da71",
+            },
+            model_scope: Some(ArtifactSourceConfig {
+                repo: "ggml-org/embeddinggemma-2-GGUF",
+                revision: "ccfaaf482db54c98ba5a8ede1f02a206757a5c6c",
+            }),
+            artifacts: EMBEDDINGGEMMA2_ARTIFACTS,
+        },
+        dimension: 768,
+        metric: EmbeddingMetric::Cosine,
+        format: "embeddinggemma",
+        context_size: 8_192,
         max_batch_size: 16,
     }),
     EmbeddingCatalogEntry::LlamaCpp(LlamaCppConfig {
@@ -612,6 +641,48 @@ pub fn get_embedding_model_catalog_entry(reference: &str) -> Option<EmbeddingCat
 #[cfg(test)]
 mod tests {
     use super::{EmbeddingCatalogEntry, get_embedding_model_catalog_entry, list_embedding_models};
+    use crate::domain::ContentKind;
+
+    #[test]
+    fn catalog_metadata_preserves_content_kinds_and_limits() {
+        for (reference, batch_size, tokens, images, image_bytes) in [
+            ("local/embeddinggemma-2", 16, 8_192, false, None),
+            (
+                "qwen/qwen3.7-text-embedding-flash",
+                20,
+                128_000,
+                false,
+                None,
+            ),
+            (
+                "qwen/qwen3-vl-embedding",
+                20,
+                32_000,
+                true,
+                Some(10 * 1_024 * 1_024),
+            ),
+        ] {
+            let info = get_embedding_model_catalog_entry(reference)
+                .expect("catalog entry")
+                .embedding_info();
+            assert!(
+                info.model().supports_content(ContentKind::Text),
+                "{reference}"
+            );
+            assert!(
+                info.model().supports_content(ContentKind::Code),
+                "{reference}"
+            );
+            assert_eq!(
+                info.model().supports_content(ContentKind::Image),
+                images,
+                "{reference}"
+            );
+            assert_eq!(info.model().max_batch_size(), batch_size, "{reference}");
+            assert_eq!(info.max_input_tokens(), Some(tokens), "{reference}");
+            assert_eq!(info.max_image_bytes(), image_bytes, "{reference}");
+        }
+    }
 
     #[test]
     fn catalog_matches_typescript_order_and_model2vec_pins() {
@@ -623,6 +694,7 @@ mod tests {
             references,
             [
                 "local/embeddinggemma-300m",
+                "local/embeddinggemma-2",
                 "local/qwen3-embedding-0.6b",
                 "qwen/text-embedding-v4",
                 "qwen/qwen3.7-text-embedding",
@@ -660,5 +732,37 @@ mod tests {
             .expect("Qwen3.7 flash embedding entry must exist");
         assert_eq!(flash.backend(), "qwen");
         assert_eq!(flash.dimension(), 1_024);
+    }
+
+    #[test]
+    fn embeddinggemma2_uses_pinned_text_weights_and_supported_context() {
+        let entry = get_embedding_model_catalog_entry("local/embeddinggemma-2")
+            .expect("EmbeddingGemma 2 must be selectable");
+        let config = entry.llama_cpp_config().expect("GGUF backend");
+        assert_eq!(config.dimension, 768);
+        assert_eq!(config.context_size, 8_192);
+        assert_eq!(config.max_batch_size, 16);
+        assert_eq!(config.format, "embeddinggemma");
+        assert_eq!(config.download.artifacts.len(), 1);
+        let artifact = &config.download.artifacts[0];
+        assert_eq!(artifact.path, "embeddinggemma-2-Q8_0.gguf");
+        assert_eq!(artifact.size, 309_855_456);
+        assert_eq!(
+            artifact.sha256,
+            "2188ac1deca4b77dffefd603c2776a9d76d9d74ec01841392982ebb840b09135"
+        );
+        assert_eq!(
+            config.download.hugging_face.revision,
+            "6ea3e3a309d12a4779cfda98b8c19800d2d5da71"
+        );
+        assert_eq!(
+            config
+                .download
+                .model_scope
+                .expect("verified mirror")
+                .revision,
+            "ccfaaf482db54c98ba5a8ede1f02a206757a5c6c"
+        );
+        assert!(config.uri.ends_with(config.download.hugging_face.revision));
     }
 }

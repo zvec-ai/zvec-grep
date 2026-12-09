@@ -163,7 +163,9 @@ pub(super) fn write_item_preview(
     highlighter: &QueryHighlighter,
     theme: StatusTheme,
 ) -> io::Result<()> {
-    if item.status == ContextItemStatus::PossiblyStale {
+    if options.workspace_status != crate::WorkspaceStatus::Hidden
+        && item.status == ContextItemStatus::PossiblyStale
+    {
         writeln!(writer, "{} possibly_stale", theme.metadata_label("status:"))?;
     }
     let outline = outline_lines(item, options.preview);
@@ -377,15 +379,20 @@ fn write_detail_items(
                         .collect::<Vec<_>>()
                         .join(",")
                 )?;
-                writeln!(writer, "  {} {status}", theme.metadata_label("Status:"))?;
+                if options.workspace_status != crate::WorkspaceStatus::Hidden {
+                    writeln!(writer, "  {} {status}", theme.metadata_label("Status:"))?;
+                }
             } else {
-                writeln!(
+                write!(
                     writer,
-                    "  {} {}  {} {status}",
+                    "  {} {}",
                     theme.metadata_label("Range:"),
-                    range_label(&item.range),
-                    theme.metadata_label("Status:")
+                    range_label(&item.range)
                 )?;
+                if options.workspace_status != crate::WorkspaceStatus::Hidden {
+                    write!(writer, "  {} {status}", theme.metadata_label("Status:"))?;
+                }
+                writeln!(writer)?;
             }
             if let Some(range) = matched_range(item) {
                 writeln!(

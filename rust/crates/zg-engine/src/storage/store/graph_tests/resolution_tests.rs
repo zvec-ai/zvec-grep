@@ -13,6 +13,7 @@ fn target_metadata(index: usize) -> CodeMetadata {
         arity: None,
         is_exported: false,
         is_declaration: false,
+        is_conditional: false,
         package: None,
         has_internal_linkage: false,
         declares_type: false,

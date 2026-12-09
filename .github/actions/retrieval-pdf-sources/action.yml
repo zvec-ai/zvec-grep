@@ -1,0 +1,24 @@
+name: Prepare trusted PDF source records
+description: Reconstruct and verify pinned HR annotations for report validation without downloading PDFs
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@v6
+      with:
+        python-version: "3.12"
+        cache: pip
+        cache-dependency-path: benchmarks/zg-retrieval/pdf/hr/requirements.txt
+    - name: Install pinned source preparation dependencies
+      shell: bash
+      run: python -m pip install --requirement benchmarks/zg-retrieval/pdf/hr/requirements.txt
+    - name: Cache pinned upstream source records
+      uses: actions/cache@v5
+      with:
+        path: ${{ runner.temp }}/pdf-hr-source-cache
+        key: retrieval-pdf-hr-sources-v1-${{ hashFiles('benchmarks/zg-retrieval/pdf/hr/source.lock.json') }}
+    - name: Reconstruct and verify trusted PDF source records
+      shell: bash
+      run: |
+        python benchmarks/zg-retrieval/pdf/hr/prepare.py \
+          --sources-only \
+          --cache "$RUNNER_TEMP/pdf-hr-source-cache"

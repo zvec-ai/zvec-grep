@@ -10,7 +10,7 @@ Retrieval-only 衡量不同产品版本的检索质量；e2e 衡量 Agent 接入
 
 | Benchmark           | 范围                                                                                                             | 本地运行说明                                                                                                        |
 | ------------------- | ---------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
-| Retrieval-only      | SWE-QA20、BEIR、DuRetrieval、Quarry、AACR traces（六题语义诊断、一题精确查找对照）；hybrid、fts、vector 三种模式 | [SWE-QA20 runner](zg-retrieval/README.md#run-swe-qa20-locally)、[扩展套件 runner](zg-retrieval/expansion/README.md) |
+| Retrieval-only      | SWE-QA20、BEIR、DuRetrieval、Quarry、AACR traces（六题语义诊断、一题精确查找对照）及 ViDoRe v3 HR（318 道英文问题）；hybrid、fts、vector 三种模式 | [SWE-QA20 runner](zg-retrieval/README.md#run-swe-qa20-locally)、[扩展套件 runner](zg-retrieval/expansion/README.md)、[完整 PDF HR](zg-retrieval/pdf/hr/README.md) |
 | SWE-QA e2e          | 20 道软件工程问答；baseline 与 zvec-grep 两组 Agent                                                              | [配置与小规模运行](swe-qa-bench/README_CN.md#本地配置)                                                              |
 | BrowseComp-Plus e2e | 固定文档库上的 100 道问答                                                                                        | [配置与运行](browse-comp-plus/README_CN.md)                                                                         |
 
@@ -30,9 +30,9 @@ Retrieval-only 衡量不同产品版本的检索质量；e2e 衡量 Agent 接入
 | 手动启动 **SWE-QA Bench**                    | 指定任务范围、模型与 Embedding runtime 的 e2e               | 单题证据与聚合报告                                                           |
 | 修改相关 benchmark 源码或工作流              | 离线回归检查                                                | CI 日志，不调用模型                                                          |
 
-PR 自动评测无需维护者角色和模型密钥；同一个 PR 的新提交会取消上一次自动评测。版本对比展示 File Hit@1/5/10、MRR@10、nDCG@10 的 **base / head / delta**，并链接到两个固定 commit。`retrieval-base-*`、`retrieval-head-*` 保留各版本证据。
+PR 自动评测无需维护者角色和模型密钥；同一个 PR 的新提交会取消上一次自动评测。版本对比展示 **base / head / delta**，并链接到两个固定 commit。Code/text 保留 File/Entity 指标；PDF 展示 File MRR@10，以及 Page Recall@10/100、MRR@10、nDCG@10 和完整返回结果的倒数排名。`retrieval-base-*`、`retrieval-head-*` 保留各版本证据。
 
-[Retrieval PR comment](../.github/workflows/retrieval-pr-comment.yml) 通过独立的 `workflow_run` 任务发布已完成的自动评测：每个 PR 创建一条英文结果评论，后续运行和重跑更新同一条，支持 fork PR。评论包含两个 commit、原运行链接，以及 15 行套件/模式的 base / head / delta；诊断分与正式分分别展示；缺失或无效结果明确显示 incomplete。已取消的运行、base/head 已过期的结果会跳过。手动 comparison 不发布这条自动评论；`@zg-bench` 继续使用各次请求自己的评论。
+[Retrieval PR comment](../.github/workflows/retrieval-pr-comment.yml) 通过独立的 `workflow_run` 任务发布已完成的自动评测：每个 PR 创建一条英文结果评论，后续运行和重跑更新同一条，支持 fork PR。评论包含两个 commit、原运行链接，以及 18 行套件/模式的 base / head / delta；诊断分与正式分分别展示；缺失或无效结果明确显示 incomplete。已取消的运行、base/head 已过期的结果会跳过。手动 comparison 不发布这条自动评论；`@zg-bench` 继续使用各次请求自己的评论。
 
 新增或改名 suite 的 PR 在合入前，自动评论会显示 **Failed / incomplete**：发布器用默认分支代码校验指标表。评测运行和 `retrieval-comparison` artifact 不受影响；`@zg-bench` 会以单独评论发布对比。
 
@@ -63,9 +63,16 @@ Retrieval 使用同一份固定 harness、输入和本地模型配置比较两�
 从仓库根目录执行离线检查，再按需进行调用模型的实验：
 
 ```sh
+python3.12 -m venv .cache/pdf-hr-venv
+.cache/pdf-hr-venv/bin/python -m pip install -r benchmarks/zg-retrieval/pdf/hr/requirements.txt
+.cache/pdf-hr-venv/bin/python benchmarks/zg-retrieval/pdf/hr/prepare.py \
+  --sources-only --cache .cache/pdf-hr-downloads
 node --test benchmarks/zg-retrieval/test/*.test.mjs .github/scripts/*comment.test.mjs
 uv sync --project benchmarks/swe-qa-bench --frozen
 uv run --project benchmarks/swe-qa-bench python -m unittest discover -s benchmarks/swe-qa-bench/tests -v
 ```
+
+以上只准备固定版本的 PDF 标注和元数据，不下载 PDF 或模型。Windows 请将
+虚拟环境的 `bin/python` 路径替换为 `Scripts/python.exe`。
 
 改动工作流后运行 `actionlint`；评分与报告改动可先用保存的证据[离线重放](zg-retrieval/README.md#replay-saved-evidence)，工作流集成在 fork 上验证。失败处理、身份或重跑逻辑的变更应补充对应回归用例。具体某次运行的验证记录写在 PR 中，README 保留当前行为和复现步骤。

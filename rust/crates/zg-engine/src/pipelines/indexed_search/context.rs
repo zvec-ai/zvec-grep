@@ -28,19 +28,27 @@ const DEFAULT_CONTEXT_TOTAL_LIMIT: usize = 30;
 const DEFAULT_CONTEXT_PRIORITY_LIMIT: usize = 6;
 const CONTEXT_GROUP_RRF_K: f64 = 60.0;
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub(crate) struct NormalizedContextRequest {
-    pub display_query: String,
-    pub routes: Vec<ContextRoute>,
-    pub groups: Vec<NormalizedContextGroup>,
+    display_query: String,
+    groups: Vec<NormalizedContextGroup>,
 }
 
-#[derive(Clone, Debug)]
-pub(crate) struct NormalizedContextGroup {
-    pub id: String,
-    pub query: String,
-    pub role: ContextQueryGroupRole,
-    pub routes: Vec<ContextRoute>,
+impl NormalizedContextRequest {
+    pub(crate) fn uses_vectors(&self) -> bool {
+        self.groups
+            .iter()
+            .flat_map(|group| &group.routes)
+            .any(|route| route.mode == ContextRouteMode::Vector)
+    }
+}
+
+#[derive(Debug)]
+struct NormalizedContextGroup {
+    id: String,
+    query: String,
+    role: ContextQueryGroupRole,
+    routes: Vec<ContextRoute>,
 }
 
 pub(crate) fn normalize_context_request(
@@ -99,32 +107,40 @@ pub(crate) fn normalize_context_request(
         .collect::<Vec<_>>();
     groups.extend(
         routes
-            .iter()
+            .into_iter()
             .enumerate()
             .map(|(index, route)| NormalizedContextGroup {
                 id: format!("Q{}", primary_queries.len() + index + 1),
                 query: route.query.clone(),
                 role: ContextQueryGroupRole::Supplemental,
-                routes: vec![route.clone()],
+                routes: vec![route],
             }),
     );
-    let all_routes = groups
-        .iter()
-        .flat_map(|group| group.routes.iter().cloned())
-        .collect::<Vec<_>>();
     let display_query = if primary_queries.is_empty() {
-        routes
+        groups
             .iter()
-            .map(|route| route.query.as_str())
+            .map(|group| group.query.as_str())
             .collect::<Vec<_>>()
             .join(" | ")
     } else {
         primary_queries.join(" | ")
     };
 
+    if options.fuse {
+        groups = vec![NormalizedContextGroup {
+            id: "Q1".to_owned(),
+            query: display_query.clone(),
+            role: if primary_queries.is_empty() {
+                ContextQueryGroupRole::Supplemental
+            } else {
+                ContextQueryGroupRole::Primary
+            },
+            routes: groups.into_iter().flat_map(|group| group.routes).collect(),
+        }];
+    }
+
     Ok(NormalizedContextRequest {
         display_query,
-        routes: all_routes,
         groups,
     })
 }
@@ -137,27 +153,10 @@ pub(crate) async fn context_from_index(
     options: &ContextOptions,
     request: &NormalizedContextRequest,
 ) -> Result<ContextResult, EngineError> {
-    let groups = if options.fuse {
-        vec![NormalizedContextGroup {
-            id: "Q1".to_owned(),
-            query: request.display_query.clone(),
-            role: if request
-                .groups
-                .iter()
-                .any(|group| group.role == ContextQueryGroupRole::Primary)
-            {
-                ContextQueryGroupRole::Primary
-            } else {
-                ContextQueryGroupRole::Supplemental
-            },
-            routes: request.routes.clone(),
-        }]
-    } else {
-        request.groups.clone()
-    };
+    let groups = &request.groups;
     let limit = context_group_limit(options.limit, groups.len());
     let mut searches = Vec::with_capacity(groups.len());
-    for group in &groups {
+    for group in groups {
         searches.push(
             search_workspace_index(
                 workspace.source_root(),
@@ -176,17 +175,17 @@ pub(crate) async fn context_from_index(
         );
     }
 
-    build_context_result(root, workspace, request, &groups, searches, limit)
+    build_context_result(root, workspace, request, searches, limit)
 }
 
 fn build_context_result(
     root: &Path,
     workspace: &Workspace,
     request: &NormalizedContextRequest,
-    groups: &[NormalizedContextGroup],
     mut searches: Vec<SearchPlanResult>,
     group_limit: usize,
 ) -> Result<ContextResult, EngineError> {
+    let groups = &request.groups;
     let group_items = searches
         .iter()
         .zip(groups)
@@ -232,6 +231,7 @@ fn build_context_result(
         workspace_index: Some(ContextWorkspaceIndex {
             root: workspace.source_root().to_path_buf(),
             path: workspace.layout().storage_dir().to_path_buf(),
+            scan: Some(workspace.shared_scan()),
         }),
         items,
         stage_traces,
@@ -1015,6 +1015,9 @@ mod tests {
         .expect("request");
         let index = IndexState::Enabled(Box::new(
             IndexDescriptor::new(
+                crate::domain::FtsConfig::default(),
+                std::collections::BTreeMap::new(),
+                std::collections::BTreeMap::new(),
                 EmbeddingModelInfo::new(
                     crate::domain::model::ModelInfo::new(
                         "local".to_owned(),
@@ -1033,10 +1036,7 @@ mod tests {
                     None,
                 )
                 .expect("valid embedding metadata"),
-                std::collections::BTreeMap::new(),
-                std::collections::BTreeMap::new(),
                 false,
-                crate::domain::FtsConfig::default(),
             )
             .expect("index descriptor"),
         ));
@@ -1048,12 +1048,13 @@ mod tests {
             }
             let workspace = Workspace::new(
                 root,
-                WorkspaceLayout::new(root.join(".zvec-grep")).expect("layout"),
+                WorkspaceLayout::new(root).expect("layout"),
                 crate::domain::ScanRules::default(),
                 crate::workspace::CURRENT_INDEX_VERSION,
                 Some(generation.clone()),
                 0,
                 0,
+                None,
                 index.clone(),
             )
             .expect("workspace");
@@ -1063,7 +1064,6 @@ mod tests {
                 &requested_root,
                 &workspace,
                 &request,
-                &request.groups,
                 vec![search.clone()],
                 10,
             )
@@ -1145,8 +1145,8 @@ mod tests {
     }
 
     #[test]
-    fn normalizes_primary_and_supplemental_query_groups_like_main() {
-        let request = normalize_context_request(&ContextOptions {
+    fn normalizes_primary_and_supplemental_query_groups() {
+        let mut options = ContextOptions {
             query: Some(" alpha ".to_owned()),
             queries: vec![" beta ".to_owned()],
             routes: vec![ContextRoute {
@@ -1154,8 +1154,8 @@ mod tests {
                 query: " gamma ".to_owned(),
             }],
             ..ContextOptions::default()
-        })
-        .expect("normalized context request");
+        };
+        let request = normalize_context_request(&options).expect("normalized context request");
 
         assert_eq!(request.display_query, "alpha | beta");
         assert_eq!(request.groups.len(), 3);
@@ -1164,7 +1164,52 @@ mod tests {
         assert_eq!(request.groups[0].routes.len(), 2);
         assert_eq!(request.groups[2].id, "Q3");
         assert_eq!(request.groups[2].role, ContextQueryGroupRole::Supplemental);
-        assert_eq!(request.routes.len(), 5);
+        assert!(request.uses_vectors());
+
+        options.fuse = true;
+        let fused = normalize_context_request(&options).expect("fused context request");
+        let [group] = fused.groups.as_slice() else {
+            panic!("expected one fused group");
+        };
+        assert_eq!(group.id, "Q1");
+        assert_eq!(group.query, "alpha | beta");
+        assert_eq!(group.role, ContextQueryGroupRole::Primary);
+        let routes: Vec<_> = request
+            .groups
+            .into_iter()
+            .flat_map(|group| group.routes)
+            .collect();
+        assert_eq!(group.routes, routes);
+        assert!(fused.uses_vectors());
+    }
+
+    #[test]
+    fn explicit_routes_preserve_their_modes_and_supplemental_role() {
+        let mut options = ContextOptions {
+            routes: ["alpha", "beta"]
+                .into_iter()
+                .map(|query| ContextRoute {
+                    mode: ContextRouteMode::Fts,
+                    query: query.into(),
+                })
+                .collect(),
+            fuse: true,
+            ..ContextOptions::default()
+        };
+        let request = normalize_context_request(&options).expect("fused FTS routes");
+        let [group] = request.groups.as_slice() else {
+            panic!("expected one fused group");
+        };
+        assert_eq!(group.role, ContextQueryGroupRole::Supplemental);
+        assert_eq!(group.query, "alpha | beta");
+        assert_eq!(group.routes, options.routes);
+        assert!(!request.uses_vectors());
+
+        options.routes[1].mode = ContextRouteMode::Vector;
+        options.fuse = false;
+        let request = normalize_context_request(&options).expect("separate FTS and vector routes");
+        assert_eq!(request.groups.len(), 2);
+        assert!(request.uses_vectors());
     }
 
     #[test]

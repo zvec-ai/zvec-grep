@@ -12,11 +12,12 @@ use crate::{
     },
 };
 
-const CI_MODELS: [&str; 9] = [
+const CI_MODELS: [&str; 10] = [
     "local/bekko-256-int8",
     "local/potion-code-16m-v2",
     "local/all-minilm-l6-v2",
     "local/embeddinggemma-300m",
+    "local/embeddinggemma-2",
     "local/bge-small-en-v1.5",
     "local/multilingual-e5-small",
     "local/jina-embeddings-v2-base-code",
@@ -80,10 +81,10 @@ async fn download_load_and_embed(reference: &str, cache_dir: PathBuf, device: De
     let model = create_embedding_model(
         reference,
         Some(ModelConfig {
-            cache_dir: Some(cache_dir),
             device: Some(device),
             ..ModelConfig::default()
         }),
+        Some(cache_dir),
         ModelComputeRuntime::shared(),
         1,
         None,

@@ -31,7 +31,7 @@ async fn loaded_fixture(root: &Path) -> Model2VecEmbeddingModel {
     entry.normalize = false;
     let model = Model2VecEmbeddingModel::new(
         entry,
-        ModelConfig::default(),
+        None,
         crate::models::runtime::ModelComputeRuntime::shared(),
     );
     model.state.lock().await.loaded = Some(Arc::new(LoadedModel {

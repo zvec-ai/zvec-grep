@@ -52,6 +52,8 @@ export function run(
     let stdout = "",
       stderr = "",
       timedOut = false;
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
     child.stdout.on("data", (part) => {
       stdout += part;
       log?.(String(part));

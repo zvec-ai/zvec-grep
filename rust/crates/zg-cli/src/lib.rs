@@ -237,10 +237,11 @@ impl FtsArgs {
     /// Returns preset loading or analysis validation errors.
     pub fn into_update(
         self,
-    ) -> Result<zg_engine::api::index::FtsConfigUpdate, zg_engine::EngineError> {
-        let update = zg_engine::api::index::FtsConfigUpdate {
-            tokenizer: self.tokenizer,
-            filters: self.filters.map(|filters| {
+    ) -> Result<Option<zg_engine::api::index::FtsConfigUpdate>, zg_engine::EngineError> {
+        zg_engine::config::fts_languages::resolve(
+            self.lang.as_deref(),
+            self.tokenizer,
+            self.filters.map(|filters| {
                 if filters.is_empty() {
                     Vec::new()
                 } else {
@@ -250,9 +251,8 @@ impl FtsArgs {
                         .collect()
                 }
             }),
-            extra_params: self.extra_params,
-        };
-        zg_engine::config::fts_languages::resolve(self.lang.as_deref(), update)
+            self.extra_params,
+        )
     }
 }
 
@@ -622,6 +622,9 @@ pub struct QueryArgs {
     pub fuse: bool,
     #[arg(long, value_enum)]
     pub refresh: Option<RefreshMode>,
+    /// Report workspace freshness from a direct scan or the connected daemon's watcher.
+    #[arg(long)]
+    pub check_workspace: bool,
     #[arg(long = "prefer-symbol")]
     pub prefer_symbol: bool,
     #[arg(long = "symbol-type", value_enum)]
@@ -662,6 +665,11 @@ impl QueryArgs {
             trace: self.trace,
             preview: self.preview.unwrap_or_default(),
             color: self.color.unwrap_or_default(),
+            workspace_status: if self.check_workspace {
+                WorkspaceStatus::Check
+            } else {
+                WorkspaceStatus::Hidden
+            },
         }
     }
 }
@@ -858,6 +866,18 @@ pub struct OutputOptions {
     pub trace: bool,
     pub preview: PreviewMode,
     pub color: ColorMode,
+    pub workspace_status: WorkspaceStatus,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum WorkspaceStatus {
+    /// Show the existing diagnostics and hit labels for shared renderers.
+    #[default]
+    Automatic,
+    /// Omit workspace freshness diagnostics and indexed hit status from CLI queries.
+    Hidden,
+    /// Report the workspace status even when the index is fresh.
+    Check,
 }
 
 #[derive(Debug)]
@@ -889,6 +909,8 @@ pub enum CliError {
     RgWithIndexedRoutes,
     #[error("--rg cannot be combined with indexed preview, trace, refresh, or symbol options")]
     RgWithIndexedOptions,
+    #[error("--check-workspace applies only to indexed queries and cannot be combined with --rg")]
+    WorkspaceCheckWithRg,
     #[error(
         "filesystem scanning options apply to --index or --rg; use --index to change saved scanning settings"
     )]
@@ -1381,6 +1403,7 @@ fn query_option_without_value(value: &str) -> bool {
             | "--debug"
             | "--trace"
             | "--fuse"
+            | "--check-workspace"
             | "--prefer-symbol"
             | "--allow-remote"
             | "--hidden"
@@ -1513,6 +1536,9 @@ fn context_refresh_policy(
 }
 
 fn validate_query(args: &QueryArgs, mode: ClientMode) -> Result<(), CliError> {
+    if args.check_workspace && args.rg {
+        return Err(CliError::WorkspaceCheckWithRg);
+    }
     if args.force_direct && mode != ClientMode::Direct {
         return Err(CliError::ForceDirectMode);
     }
@@ -1696,6 +1722,7 @@ fn uses_path_lookup(args: &QueryArgs) -> bool {
         && !args.prefer_symbol
         && !args.trace
         && args.refresh.is_none()
+        && !args.check_workspace
         && args.symbol_types.is_empty()
         && args.values.len() == 1
         && is_path_query(&args.values[0])
@@ -2020,6 +2047,7 @@ mod tests {
             vec!["zg", "--rg", "--null", "needle"],
             vec!["zg", "--rg", "--files", "--hybrid", "query"],
             vec!["zg", "--rg", "--files", "--refresh", "wait"],
+            vec!["zg", "--rg", "--files", "--check-workspace"],
             vec!["zg", "--rg", "--files", "--json"],
             vec!["zg", "--rg", "--files=true"],
         ] {
@@ -2031,6 +2059,15 @@ mod tests {
                 "{arguments:?}"
             );
         }
+    }
+
+    #[test]
+    fn workspace_checks_reject_rg_queries() {
+        let error = Cli::try_parse_from(["zg", "--check-workspace", "--rg", "needle"])
+            .expect("query syntax")
+            .into_plan(std::env::temp_dir())
+            .expect_err("unsupported workspace check");
+        assert!(matches!(error, CliError::WorkspaceCheckWithRg));
     }
 
     #[test]
@@ -2063,6 +2100,7 @@ mod tests {
             vec!["zg", "auth.ts", "--prefer-symbol"],
             vec!["zg", "auth.ts", "--trace"],
             vec!["zg", "auth.ts", "--refresh", "wait"],
+            vec!["zg", "auth.ts", "--mode", "direct", "--check-workspace"],
             vec!["zg", "auth.ts", "--symbol-type", "function"],
             vec!["zg", "--rg", "auth.ts"],
         ] {
@@ -3411,9 +3449,10 @@ mod tests {
             else {
                 panic!("index");
             };
-            assert_eq!(request.fts.tokenizer.as_deref(), Some("native-tokenizer"));
-            assert_eq!(request.fts.filters, Some(vec![]));
-            assert_eq!(request.fts.extra_params, Some(serde_json::Map::new()));
+            assert_eq!(
+                serde_json::to_value(&request.fts).expect("FTS update"),
+                serde_json::json!({"tokenizer":"native-tokenizer","filters":[],"extraParams":{}})
+            );
         }
         let cli = Cli::try_parse_from(["zg", "--index", "--drop", "--fts-filter", ""])
             .expect("drop syntax");

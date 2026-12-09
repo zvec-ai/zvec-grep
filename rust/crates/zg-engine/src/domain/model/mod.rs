@@ -1,10 +1,3 @@
-//! Model info exposes limits that pipelines can use to adjust their work,
-//! such as batch size.
-//! Limits that only determine whether an input is accepted are checked
-//! by the backend and are not exposed in model info.
-
-use std::path::PathBuf;
-
 use serde::{Deserialize, Serialize};
 
 mod http;
@@ -13,7 +6,7 @@ pub(crate) use http::{HttpAuth, HttpEmbeddingConfig};
 mod info;
 pub(crate) use info::ModelInfo;
 
-/// Connection and execution settings.
+/// Connection and execution settings for one model.
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(
     rename_all = "camelCase",
@@ -29,8 +22,6 @@ pub(crate) struct ModelConfig<Key = String> {
     pub http: Option<HttpEmbeddingConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device: Option<Device>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cache_dir: Option<PathBuf>,
 }
 
 impl<Key> Default for ModelConfig<Key> {
@@ -40,7 +31,6 @@ impl<Key> Default for ModelConfig<Key> {
             endpoint: None,
             http: None,
             device: None,
-            cache_dir: None,
         }
     }
 }
@@ -53,7 +43,6 @@ impl<Key> std::fmt::Debug for ModelConfig<Key> {
             .field("endpoint", &self.endpoint)
             .field("http", &self.http)
             .field("device", &self.device)
-            .field("cache_dir", &self.cache_dir)
             .finish()
     }
 }
@@ -92,7 +81,6 @@ pub enum ModelProgress {
         model_ref: String,
         message: String,
     },
-    /// Optional model work ended with a fallback, rather than a usable model.
     Skipped {
         model_ref: String,
         message: String,
