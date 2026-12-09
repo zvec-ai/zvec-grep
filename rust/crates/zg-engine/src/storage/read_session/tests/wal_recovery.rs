@@ -16,7 +16,7 @@ impl Drop for CrashWriter {
 }
 
 fn interrupted_incremental_writer(root: &Path) -> ! {
-    let layout = WorkspaceLayout::new(root.join(".zvec-grep")).expect("layout");
+    let layout = WorkspaceLayout::new(root).expect("layout");
     let (_lock, storage) = write_unclosed_text(&layout, layout.index_dir(), "vineyard");
     let file = storage.list_files().expect("written file").remove(0);
     let mut snapshot = file.snapshot().clone();

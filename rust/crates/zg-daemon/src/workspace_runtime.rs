@@ -22,7 +22,7 @@ use zg_engine::{
     api::{
         context::{ContextOptions, ContextResult, options::RefreshPolicy},
         index::{
-            FtsConfigUpdate, IndexOptions, IndexResult,
+            IndexOptions, IndexResult,
             options::{ScanRulesUpdate, WorkspaceChange as IndexChange},
         },
         info::{InfoOptions, InfoResult, result::IndexStatusSnapshot},
@@ -1383,7 +1383,7 @@ fn index_template(options: &IndexOptions) -> IndexOptions {
     template.changes.clear();
     template.scan = ScanRulesUpdate::default();
     template.graph_indexing = None;
-    template.fts = FtsConfigUpdate::default();
+    template.fts = None;
     template.embedding = None;
     template.embedding_default = None;
     template
@@ -2467,9 +2467,10 @@ mod tests {
     }
     #[tokio::test]
     async fn manual_updates_replace_the_watcher_once_without_replaying_configuration() {
-        use zg_engine::api::index::options::ScanRulesUpdate;
+        use zg_engine::api::index::{FtsConfigUpdate, options::ScanRulesUpdate};
         let workspace = tempdir().expect("workspace");
         let root = workspace.path().canonicalize().expect("root");
+        let fts = FtsConfigUpdate::new(Some("standard".into()), None, None).expect("FTS update");
         let executor = Arc::new(RecordingExecutor::default());
         let (sender, receiver) = mpsc::channel(4);
         let watchers = Arc::new(ManualWatcherFactory {
@@ -2513,10 +2514,7 @@ mod tests {
                         max_depth: Some(None),
                         ..ScanRulesUpdate::default()
                     },
-                    fts: zg_engine::api::index::FtsConfigUpdate {
-                        tokenizer: Some("standard".into()),
-                        ..Default::default()
-                    },
+                    fts: Some(fts.clone()),
                     graph_indexing: Some(true),
                     ..IndexOptions::default()
                 },
@@ -2543,9 +2541,9 @@ mod tests {
         {
             let calls = executor.calls.lock().expect("calls");
             assert_eq!(calls[1].embedding_concurrency, Some(8));
-            assert_eq!(calls[1].fts.tokenizer.as_deref(), Some("standard"));
+            assert_eq!(calls[1].fts.as_ref(), Some(&fts));
             let watched = &calls[2];
-            assert!(watched.fts.is_empty());
+            assert!(watched.fts.is_none());
             assert_eq!(watched.embedding_concurrency, None);
             assert_eq!(watched.scan, ScanRulesUpdate::default());
             assert_eq!(

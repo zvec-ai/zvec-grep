@@ -1079,7 +1079,7 @@ async fn extract_candidate(
         .workspace
         .index()
         .descriptor()
-        .is_some_and(IndexDescriptor::graph_indexing);
+        .is_some_and(IndexDescriptor::graph);
     Ok(CandidateExtraction::Extracted {
         extracted: source.extract(options, graph)?,
         chunk_options: options,
@@ -1219,7 +1219,7 @@ fn model_for_content<'a>(
             EngineError::invalid_argument("indexing requires an enabled workspace")
         })?;
     let reference = index
-        .model_for(kind)
+        .embedding_model_for(kind)
         .ok_or_else(|| {
             EngineError::unsupported(format!(
                 "no embedding model configured for {} content",
@@ -2204,7 +2204,7 @@ fn scanned_files(
         }
         let relative_path = SourcePath::new(discovered.relative_path.clone())?;
         let id = existing.get(&relative_path).map(|file| file.id());
-        let absolute_path = workspace.source_path(&relative_path);
+        let absolute_path = workspace.source_root().join(&relative_path);
         // A saved successful index proves support, but larger files still need
         // classification when their limit depends on the format. This also
         // handles returning from an explicit size limit to the default limits.
@@ -3005,7 +3005,7 @@ mod tests {
             !plain_workspace
                 .index()
                 .descriptor()
-                .is_some_and(IndexDescriptor::graph_indexing),
+                .is_some_and(IndexDescriptor::graph),
             "graph indexing stays off until a workspace opts in"
         );
         let model = ConcurrentModel::new();
@@ -4005,14 +4005,18 @@ mod tests {
     fn workspace(root: &Path) -> Workspace {
         Workspace::new(
             root,
-            crate::domain::WorkspaceLayout::new(root.join(".zvec-grep")).expect("layout"),
+            crate::domain::WorkspaceLayout::new(root).expect("layout"),
             crate::domain::ScanRules::default(),
             crate::workspace::CURRENT_INDEX_VERSION,
             Some(uuid::Uuid::new_v4().to_string()),
             1,
             1,
+            None,
             crate::domain::IndexState::Enabled(Box::new(
                 IndexDescriptor::new(
+                    crate::domain::FtsConfig::default(),
+                    std::collections::BTreeMap::new(),
+                    std::collections::BTreeMap::new(),
                     EmbeddingModelInfo::new(
                         crate::domain::model::ModelInfo::new(
                             "local".to_owned(),
@@ -4031,10 +4035,7 @@ mod tests {
                         None,
                     )
                     .expect("valid embedding metadata"),
-                    std::collections::BTreeMap::new(),
-                    std::collections::BTreeMap::new(),
                     false,
-                    crate::domain::FtsConfig::default(),
                 )
                 .expect("index descriptor"),
             )),
@@ -4049,7 +4050,7 @@ mod tests {
             .descriptor()
             .expect("workspace index descriptor")
             .clone();
-        descriptor.set_graph_indexing(enabled);
+        descriptor.set_graph(enabled);
         Workspace::new(
             workspace.source_root(),
             workspace.layout().clone(),
@@ -4058,6 +4059,7 @@ mod tests {
             workspace.storage_generation().map(str::to_owned),
             workspace.created_epoch_ms(),
             workspace.updated_epoch_ms(),
+            workspace.model_cache_dir().map(ToOwned::to_owned),
             crate::domain::IndexState::Enabled(Box::new(descriptor)),
         )
         .expect("workspace")
@@ -4075,6 +4077,7 @@ mod tests {
             workspace.storage_generation().map(str::to_owned),
             workspace.created_epoch_ms(),
             workspace.updated_epoch_ms(),
+            workspace.model_cache_dir().map(ToOwned::to_owned),
             workspace.index().clone(),
         )
         .expect("workspace")
@@ -4742,11 +4745,11 @@ mod tests {
             workspace = {
                 let index = crate::domain::IndexState::Enabled(Box::new(
                     IndexDescriptor::new(
-                        first.info.clone(),
-                        BTreeMap::from([(ContentKind::Image, second.info.clone())]),
-                        std::collections::BTreeMap::new(),
-                        false,
                         crate::domain::FtsConfig::default(),
+                        std::collections::BTreeMap::new(),
+                        BTreeMap::from([(ContentKind::Image, second.info.clone())]),
+                        first.info.clone(),
+                        false,
                     )
                     .expect("index descriptor"),
                 ));
@@ -4762,6 +4765,7 @@ mod tests {
                     },
                     workspace.created_epoch_ms(),
                     workspace.updated_epoch_ms(),
+                    workspace.model_cache_dir().map(ToOwned::to_owned),
                     index,
                 )
                 .expect("workspace")

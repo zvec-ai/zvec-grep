@@ -3,7 +3,7 @@ use crate::domain::{
     ByteRange, Content, FileIndexStatus, FileSnapshot, MarkdownMetadata, Range, SymbolType,
     TextRange,
 };
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 fn file(id: u32, path: impl Into<PathBuf>) -> FileRecord {
     FileRecord::new(
@@ -45,7 +45,13 @@ fn model() -> EmbeddingModelInfo {
 
 fn metadata_store(path: &Path) -> Fragments {
     super::super::zvec::initialize().expect("initialize zvec");
-    Fragments::open(path, &[model()], &FtsConfig::default(), false).expect("fragment storage")
+    Fragments::open(
+        IndexLayout::new(path),
+        &[model()],
+        &FtsConfig::default(),
+        false,
+    )
+    .expect("fragment storage")
 }
 
 #[test]
@@ -53,7 +59,8 @@ fn fts_language_presets_work_with_the_native_analyzer_and_stem_english_by_defaul
     super::super::zvec::initialize().expect("initialize zvec");
     for preset in crate::config::fts_languages::builtins().into_values() {
         let root = tempfile::tempdir().expect("storage");
-        let store = Fragments::open(root.path(), &[model()], &preset.config, false)
+        let layout = IndexLayout::new(root.path());
+        let store = Fragments::open(layout, &[model()], &preset.config, false)
             .unwrap_or_else(|error| panic!("{}: {error}", preset.name));
         let (file, entities, mut entries) = metadata_fragments(1, "fixture");
         entries.truncate(1);
@@ -61,7 +68,7 @@ fn fts_language_presets_work_with_the_native_analyzer_and_stem_english_by_defaul
         write_fixture(&store, &file, &entities, &entries);
         store.flush().expect("flush");
         drop(store);
-        let reopened = Fragments::open(root.path(), &[model()], &preset.config, true)
+        let reopened = Fragments::open(layout, &[model()], &preset.config, true)
             .unwrap_or_else(|error| panic!("reopen {}: {error}", preset.name));
         let query = if preset.name == "en" {
             "runs"
@@ -109,13 +116,13 @@ fn configured_fts_analysis_controls_real_queries_and_survives_reopening() {
     ];
     for (tokenizer, filters, parameters, texts, queries) in cases {
         let root = tempfile::tempdir().expect("storage");
+        let layout = IndexLayout::new(root.path());
         let config = FtsConfig {
             tokenizer: tokenizer.into(),
             filters: filters.into_iter().map(str::to_owned).collect(),
             extra_params: parameters.as_object().expect("parameters").clone(),
         };
-        let store =
-            Fragments::open(root.path(), &[model()], &config, false).expect("custom analyzer");
+        let store = Fragments::open(layout, &[model()], &config, false).expect("custom analyzer");
         for (index, text) in texts.into_iter().enumerate() {
             let (file, entities, mut entries) =
                 metadata_fragments(u32::try_from(index + 1).expect("file id"), "fixture");
@@ -125,7 +132,7 @@ fn configured_fts_analysis_controls_real_queries_and_survives_reopening() {
         }
         store.flush().expect("flush");
         drop(store);
-        let reopened = Fragments::open(root.path(), &[model()], &config, true).expect("reopen");
+        let reopened = Fragments::open(layout, &[model()], &config, true).expect("reopen");
         for (query, expected) in queries {
             assert_eq!(
                 reopened
@@ -596,7 +603,13 @@ fn assert_filter_file_ids(store: &Fragments, path: &StoragePathFilter, expected:
 }
 
 fn reopen_filter_store(path: &Path) -> Fragments {
-    Fragments::open(path, &[model()], &FtsConfig::default(), true).expect("reopen fragments")
+    Fragments::open(
+        IndexLayout::new(path),
+        &[model()],
+        &FtsConfig::default(),
+        true,
+    )
+    .expect("reopen fragments")
 }
 
 #[test]
@@ -735,8 +748,13 @@ fn fragment_ownership_is_checked_across_model_collections() {
         metadata["model"]["name"] = serde_json::json!("other");
         other = serde_json::from_value(metadata).expect("valid model metadata");
     }
-    let store = Fragments::open(home.path(), &[model(), other], &FtsConfig::default(), false)
-        .expect("two models");
+    let store = Fragments::open(
+        IndexLayout::new(home.path()),
+        &[model(), other],
+        &FtsConfig::default(),
+        false,
+    )
+    .expect("two models");
     let (source, entities, entries) = metadata_fragments(u32::MAX, "owner");
     write_fixture(&store, &source, &entities, &entries);
     store
@@ -855,7 +873,7 @@ fn exact_symbol_lookup_collects_all_models_and_deduplicates_large_fragment_sets(
     )
     .expect("second model");
     let store = Fragments::open(
-        root.path(),
+        IndexLayout::new(root.path()),
         &[first.clone(), second.clone()],
         &FtsConfig::default(),
         false,

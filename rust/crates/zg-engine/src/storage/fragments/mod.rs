@@ -3,7 +3,6 @@
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
-    path::Path,
 };
 
 use zvec_rust::{
@@ -26,7 +25,7 @@ use crate::{
     EngineError, EngineResult,
     domain::{
         CodeMetadata, DirectoryId, Entity, EntityFragment, EntityId, EntityMetadata, FileId,
-        FileRecord, FragmentId, FtsConfig, IndexField, SourcePath,
+        FileRecord, FragmentId, FtsConfig, IndexField, IndexLayout, SourcePath,
         model::{EmbeddingMetric, EmbeddingModelInfo},
     },
     utils::sha256_hex_parts,
@@ -40,7 +39,7 @@ pub(super) struct Fragments {
 
 impl Fragments {
     pub(super) fn open(
-        root: &Path,
+        layout: IndexLayout<'_>,
         embeddings: &[EmbeddingModelInfo],
         fts: &FtsConfig,
         read_only: bool,
@@ -60,9 +59,8 @@ impl Fragments {
                 EmbeddingMetric::DotProduct => MetricType::Ip,
                 EmbeddingMetric::Euclidean => MetricType::L2,
             };
-            let name = fragment_collection_name(embedding);
             let collection = open_collection(
-                &root.join(&name),
+                &layout.fragments_dir(embedding),
                 &fragments_schema(dimension, metric, fts)?,
                 read_only,
             )?;
@@ -324,22 +322,6 @@ impl Fragments {
 
 fn primary_key(namespace: &str, value: &str) -> String {
     sha256_hex_parts([namespace.as_bytes(), b"\0", value.as_bytes()])
-}
-
-pub(super) fn fragment_collection_name(embedding: &EmbeddingModelInfo) -> String {
-    format!(
-        "fragments_{:.4}",
-        primary_key(
-            "space",
-            &format!(
-                "{}\0{}\0{}\0{:?}",
-                embedding.model().provider(),
-                embedding.model().name(),
-                embedding.dimension(),
-                embedding.metric()
-            )
-        )
-    )
 }
 
 fn identity_schema(name: &str) -> EngineResult<CollectionSchema> {

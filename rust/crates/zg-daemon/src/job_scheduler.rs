@@ -213,7 +213,7 @@ impl IndexJobScheduler {
             // rebuild flag, after every preceding request has finished.
             if !tail.cancellation.is_cancelled()
                 && !tail.explicit_fts
-                && options.fts.is_empty()
+                && options.fts.is_none()
                 && (!needs_followup || snapshot.state == JobState::Queued)
             {
                 // Once another caller relies on a job, request cancellation must not stop it.
@@ -450,7 +450,7 @@ fn create_job(
             progress: None,
             error: None,
         }),
-        explicit_fts: !options.fts.is_empty(),
+        explicit_fts: options.fts.is_some(),
         options: Mutex::new(Some(options)),
         cancellation: CancellationToken::new(),
         shared: AtomicBool::new(reason == JobReason::Watch),
@@ -1162,7 +1162,7 @@ mod tests {
         api::{
             context::options::FileFormat,
             index::{
-                IndexOptions, IndexResult,
+                FtsConfig, IndexOptions, IndexResult,
                 options::{ScanRulesUpdate, WorkspaceChange},
             },
         },
@@ -1877,7 +1877,7 @@ mod tests {
     async fn create_fts_index(
         engine: &zg_engine::ZvecGrep,
         root: &std::path::Path,
-        fts: zg_engine::api::index::FtsConfigUpdate,
+        fts: Option<zg_engine::api::index::FtsConfigUpdate>,
     ) {
         use zg_engine::api::index::options::{Device, EmbeddingModelSpec};
 
@@ -1907,16 +1907,14 @@ mod tests {
         for rebuild_first in [true, false] {
             let workspace = tempfile::tempdir().expect("workspace");
             let root = workspace.path().canonicalize().expect("root");
-            let standard = FtsConfigUpdate {
-                tokenizer: Some("standard".into()),
-                filters: Some(vec!["lowercase".into()]),
-                extra_params: Some(serde_json::Map::new()),
-            };
-            let jieba = FtsConfigUpdate {
-                tokenizer: Some("jieba".into()),
-                filters: Some(Vec::new()),
-                extra_params: Some(serde_json::Map::new()),
-            };
+            let standard: Option<FtsConfigUpdate> = serde_json::from_value(serde_json::json!({
+                "tokenizer": "standard", "filters": ["lowercase"], "extraParams": {}
+            }))
+            .expect("standard analysis");
+            let jieba: Option<FtsConfigUpdate> = serde_json::from_value(serde_json::json!({
+                "tokenizer": "jieba", "filters": [], "extraParams": {}
+            }))
+            .expect("Jieba analysis");
             create_fts_index(&executor, &root, standard.clone()).await;
             let submit = |fts, rebuild| {
                 scheduler
@@ -1941,13 +1939,10 @@ mod tests {
                 .await
                 .expect("hold queued jobs");
             let (rebuild, change) = if rebuild_first {
-                (
-                    submit(FtsConfigUpdate::default(), true),
-                    submit(jieba.clone(), false),
-                )
+                (submit(None, true), submit(jieba.clone(), false))
             } else {
                 let change = submit(jieba.clone(), false);
-                (submit(FtsConfigUpdate::default(), true), change)
+                (submit(None, true), change)
             };
             // A same-analysis request after both jobs checks the index left by them.
             let unchanged = submit(standard, false);
@@ -1961,7 +1956,10 @@ mod tests {
                 .error
                 .expect("configuration conflict");
             assert_eq!(error.report.code, EngineError::INVALID_ARGUMENT);
-            assert!(error.report.message.contains("different FTS configuration"));
+            assert_eq!(
+                error.report.message,
+                r#"FTS tokenizer would change from "standard" to "jieba""#
+            );
             for id in [rebuild, unchanged] {
                 assert_eq!(
                     scheduler.wait(id).await.expect("job").job.state,
@@ -2762,10 +2760,8 @@ mod tests {
                 root.clone(),
                 IndexOptions {
                     signal,
-                    fts: zg_engine::api::index::FtsConfigUpdate {
-                        tokenizer: Some(tokenizer.into()),
-                        ..Default::default()
-                    },
+                    fts: serde_json::from_value(serde_json::json!({"tokenizer": tokenizer}))
+                        .expect("FTS update"),
                     ..Default::default()
                 },
                 JobReason::Manual,
@@ -2811,7 +2807,11 @@ mod tests {
         assert_eq!(
             calls
                 .iter()
-                .filter_map(|options| options.fts.tokenizer.as_deref())
+                .filter_map(|options| options.fts.as_ref())
+                .map(|update| update
+                    .apply(&FtsConfig::default())
+                    .expect("analysis")
+                    .tokenizer)
                 .collect::<Vec<_>>(),
             ["standard", "whitespace", "ngram"]
         );
