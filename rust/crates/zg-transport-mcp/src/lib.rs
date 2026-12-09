@@ -896,6 +896,7 @@ pub struct RelationshipInput {
     #[schemars(length(max = 128))]
     pub globs: Option<GlobListInput>,
     /// Ordered case-insensitive glob rules, applied after globs, as in search.
+    #[schemars(default, schema_with = "encoded_list_schema::<PathListInput>")]
     pub insensitive_globs: Option<PathListInput>,
     /// Maximum call sites per matching symbol; defaults to 20, capped at 50.
     #[schemars(range(min = 1, max = MAX_RELATIONSHIP_EDGES), extend("type" = "integer"))]
@@ -912,10 +913,13 @@ pub struct SearchInput {
     #[schemars(length(max = 4000))]
     pub query: Option<String>,
     /// One or more primary hybrid-search groups.
+    #[schemars(default, schema_with = "encoded_list_schema::<QueryListInput>")]
     pub queries: Option<QueryListInput>,
     /// Supplemental lexical-route groups.
+    #[schemars(default, schema_with = "encoded_list_schema::<QueryListInput>")]
     pub fts: Option<QueryListInput>,
     /// Supplemental semantic/vector-route groups.
+    #[schemars(default, schema_with = "encoded_list_schema::<QueryListInput>")]
     pub vector: Option<QueryListInput>,
     /// Maximum returned items per query group or fused plan.
     #[schemars(range(min = 1, max = 50), extend("type" = "integer"))]
@@ -927,19 +931,24 @@ pub struct SearchInput {
     #[schemars(length(max = 128))]
     pub globs: Option<GlobListInput>,
     /// Ordered case-insensitive rg glob rules, applied after globs.
+    #[schemars(default, schema_with = "encoded_list_schema::<PathListInput>")]
     pub insensitive_globs: Option<PathListInput>,
     /// Ripgrep type names, such as ts, py, h or cpp.
-    #[schemars(default, schema_with = "file_type_list_schema")]
+    #[schemars(default, schema_with = "encoded_list_schema::<PathListInput>")]
     pub file_types: Option<PathListInput>,
-    #[schemars(default, schema_with = "file_type_list_schema")]
+    #[schemars(default, schema_with = "encoded_list_schema::<PathListInput>")]
     pub excluded_file_types: Option<PathListInput>,
     /// Formats inferred from indexed file names, such as rust or markdown; source contents are not inspected.
+    #[schemars(default, schema_with = "encoded_list_schema::<PathListInput>")]
     pub included_formats: Option<PathListInput>,
     /// Exclude matching file-name formats, taking precedence over included formats.
+    #[schemars(default, schema_with = "encoded_list_schema::<PathListInput>")]
     pub excluded_formats: Option<PathListInput>,
     /// Categories inferred from indexed file names, such as code or document.
+    #[schemars(default, schema_with = "encoded_list_schema::<PathListInput>")]
     pub categories: Option<PathListInput>,
     /// Exclude matching file-name categories, taking precedence over categories.
+    #[schemars(default, schema_with = "encoded_list_schema::<PathListInput>")]
     pub excluded_categories: Option<PathListInput>,
     /// Index-only refresh concurrency. ORT direct mode sets the session count. In server mode, limits this operation's session use within the startup-configured pool; omitted uses pool capacity. Queries share the pool with their own limit.
     /// Must be positive. ORT caps requests above pool capacity; it never resizes server pools or changes their shared CPU thread budget.
@@ -952,8 +961,8 @@ pub struct SearchInput {
     #[schemars(extend("type" = "boolean"))]
     pub prefer_symbol: Option<bool>,
     /// Restrict indexed results to symbol types.
-    #[serde(default)]
-    #[schemars(length(max = 7))]
+    #[serde(default, deserialize_with = "deserialize_symbol_types")]
+    #[schemars(with = "Vec<SymbolTypeInput>", length(max = 7))]
     pub symbol_types: Vec<SymbolTypeInput>,
     /// Only query files modified after this time.
     pub modified_after: Option<TimeInput>,
@@ -1419,10 +1428,28 @@ pub enum QueryListInput {
     Many(#[schemars(length(max = 32), inner(length(max = 4000)))] Vec<String>),
 }
 
+// Decode a single JSON envelope before checking the number and length of
+// values. Never reinterpret a native list element or the scalar query field.
+fn unpack_list(raw: String) -> Vec<String> {
+    if raw.trim_start().starts_with('[')
+        && let Ok(items) = serde_json::from_str::<Vec<String>>(&raw)
+    {
+        return items;
+    }
+    vec![raw]
+}
+
+fn unpack_paths(input: PathListInput) -> PathListInput {
+    match input {
+        PathListInput::One(raw) => PathListInput::Many(unpack_list(raw)),
+        many => many,
+    }
+}
+
 impl QueryListInput {
     fn normalized(self, name: &str) -> Result<Vec<String>, String> {
         let values = match self {
-            Self::One(value) => vec![value],
+            Self::One(value) => unpack_list(value),
             Self::Many(values) => values,
         };
         if values.len() > MAX_QUERY_GROUPS {
@@ -1504,6 +1531,37 @@ pub enum SymbolTypeInput {
     Interface,
     Module,
     Value,
+}
+
+// A mixed list is an OR filter. Keep the supported alternatives, but never
+// turn an explicitly restricted search into an unrestricted one by mistake.
+fn deserialize_symbol_types<'de, D>(deserializer: D) -> Result<Vec<SymbolTypeInput>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error;
+    let values = match PathListInput::deserialize(deserializer)? {
+        PathListInput::One(raw) => unpack_list(raw),
+        PathListInput::Many(values) => values,
+    };
+    if values.len() > 7 {
+        return Err(D::Error::custom("symbolTypes accepts at most 7 values"));
+    }
+    if values.is_empty() {
+        return Ok(Vec::new());
+    }
+    let supported: Vec<_> = values
+        .into_iter()
+        .filter_map(|name| {
+            serde_json::from_value::<SymbolTypeInput>(serde_json::Value::String(name)).ok()
+        })
+        .collect();
+    if supported.is_empty() {
+        return Err(D::Error::custom(
+            "symbolTypes contains no supported values. Use alias, class, enum, function, interface, module or value",
+        ));
+    }
+    Ok(supported)
 }
 
 impl From<SymbolTypeInput> for SymbolType {
@@ -1632,38 +1690,16 @@ fn is_directory_scope(pattern: &str) -> bool {
     })
 }
 
-fn query_directory_list(value: String, field: &str) -> Result<Vec<String>, String> {
-    validate_text(field, &value, 0, MAX_PATH_CHARS)?;
-    // Some clients send e.g. `["src/"]` as one string. Other bracketed
-    // patterns retain their ordinary glob semantics.
-    if value.trim_start().starts_with('[')
-        && let Ok(patterns) = serde_json::from_str::<Vec<String>>(&value)
-        && !patterns.is_empty()
-        && patterns.iter().all(|p| is_directory_scope(p.trim()))
-    {
-        return Ok(patterns);
-    }
-    Ok(vec![value])
-}
-
 fn normalize_query_globs(
-    globs: Option<GlobListInput>,
+    value: Option<GlobListInput>,
     insensitive: Option<PathListInput>,
 ) -> Result<Vec<GlobRule>, String> {
-    let globs = match globs {
-        Some(GlobListInput::One(value)) => Some(GlobListInput::Strings(query_directory_list(
-            value, "globs",
-        )?)),
+    let value = value.map(|v| match v {
+        GlobListInput::One(raw) => GlobListInput::Strings(unpack_list(raw)),
         other => other,
-    };
-    let insensitive = match insensitive {
-        Some(PathListInput::One(value)) => Some(PathListInput::Many(query_directory_list(
-            value,
-            "insensitiveGlobs",
-        )?)),
-        other => other,
-    };
-    let mut rules = normalize_globs(globs, insensitive)?.unwrap_or_default();
+    });
+    let insensitive = insensitive.map(unpack_paths);
+    let mut rules = normalize_globs(value, insensitive)?.unwrap_or_default();
     for rule in &mut rules {
         // A plain directory is shorthand for its files at any depth. Leave
         // exclusions and glob expressions to the engine's ordered matcher.
@@ -1674,26 +1710,17 @@ fn normalize_query_globs(
     Ok(rules)
 }
 
-fn file_type_list_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
-    let native = generator.subschema_for::<Option<PathListInput>>();
+fn encoded_list_schema<T: JsonSchema>(
+    generator: &mut schemars::SchemaGenerator,
+) -> schemars::Schema {
+    let native = generator.subschema_for::<Option<T>>();
     schemars::json_schema!({
         "anyOf": [native, { "type": "string", "pattern": r"^\s*\[", "contentMediaType": "application/json" }]
     })
 }
 
 fn normalize_types(input: Option<PathListInput>, field: &str) -> Result<Vec<String>, String> {
-    // A ripgrep type name cannot start with '['. Decode the envelope before
-    // checking the list length and the length of each individual type name.
-    let input = match input {
-        Some(PathListInput::One(value)) if value.trim_start().starts_with('[') => {
-            Some(match serde_json::from_str::<Vec<String>>(value.trim()) {
-                Ok(types) => PathListInput::Many(types),
-                Err(_) => PathListInput::One(value),
-            })
-        }
-        other => other,
-    };
-    let values = normalize_path_list(input, field)?;
+    let values = normalize_path_list(input.map(unpack_paths), field)?;
     let mut builder = ignore::types::TypesBuilder::new();
     builder.add_defaults();
     let definitions = builder.definitions();
@@ -1850,14 +1877,20 @@ impl SearchInput {
                     "excludedFileTypes",
                 )?,
                 globs: normalize_query_globs(self.globs, self.insensitive_globs)?,
-                included_formats: normalize_formats(self.included_formats, "includedFormats")?
-                    .unwrap_or_default(),
-                excluded_formats: normalize_formats(self.excluded_formats, "excludedFormats")?
-                    .unwrap_or_default(),
-                categories: normalize_categories(self.categories, "categories")?
+                included_formats: normalize_formats(
+                    self.included_formats.map(unpack_paths),
+                    "includedFormats",
+                )?
+                .unwrap_or_default(),
+                excluded_formats: normalize_formats(
+                    self.excluded_formats.map(unpack_paths),
+                    "excludedFormats",
+                )?
+                .unwrap_or_default(),
+                categories: normalize_categories(self.categories.map(unpack_paths), "categories")?
                     .unwrap_or_default(),
                 excluded_categories: normalize_categories(
-                    self.excluded_categories,
+                    self.excluded_categories.map(unpack_paths),
                     "excludedCategories",
                 )?
                 .unwrap_or_default(),
@@ -2828,7 +2861,7 @@ mod tests {
             (r#"["ml/"]"#, "ml/**"),
             (r#"["lib/unionlabs/"]"#, "lib/unionlabs/**"),
             ("src/", "src/**"),
-            (r#"["*.rs"]"#, r#"["*.rs"]"#),
+            (r#"["*.rs"]"#, "*.rs"),
             ("[a-z]*.rs", "[a-z]*.rs"),
             ("!cache/", "!cache/"),
         ] {
