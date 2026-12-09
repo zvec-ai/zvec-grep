@@ -52,17 +52,28 @@ pub(super) fn text_fragments(
     fragments
 }
 
-/// Choose a UTF-16 cut position, preferring punctuation near the chunk limit.
-pub(super) fn find_line_cut(line: &str, max_chars: usize) -> usize {
+/// Return a UTF-8 byte boundary within the UTF-16 budget. Near the limit,
+/// prefer the end of a paragraph, then a line, then punctuation or a word.
+pub(super) fn text_cut(text: &str, max_chars: usize) -> usize {
+    if text.len() <= max_chars {
+        return text.len();
+    }
     let min_position = max_chars.saturating_mul(7) / 10;
-    let mut best_position = None;
+    let mut best_end = None;
     let mut best_score = 0;
     let mut position = 0;
-    for character in line.chars() {
-        if position >= max_chars {
-            return best_position.unwrap_or(max_chars);
+    let mut blank_line = true;
+    for (offset, character) in text.char_indices() {
+        if position + character.len_utf16() > max_chars {
+            // A single supplementary character must still advance a tiny budget.
+            if offset == 0 {
+                return character.len_utf8();
+            }
+            return best_end.unwrap_or(offset);
         }
         let score = match character {
+            '\n' if blank_line => 6,
+            '\n' => 5,
             '.' | '!' | '?' => 4,
             ',' | ';' | ':' => 3,
             ' ' | '\t' => 2,
@@ -71,13 +82,10 @@ pub(super) fn find_line_cut(line: &str, max_chars: usize) -> usize {
         };
         if position >= min_position && score > 0 && score >= best_score {
             best_score = score;
-            best_position = Some(position + character.len_utf16());
+            best_end = Some(offset + character.len_utf8());
         }
+        blank_line = character == '\n' || (blank_line && character.is_whitespace());
         position += character.len_utf16();
     }
-    if position <= max_chars {
-        position
-    } else {
-        best_position.unwrap_or(max_chars)
-    }
+    text.len()
 }

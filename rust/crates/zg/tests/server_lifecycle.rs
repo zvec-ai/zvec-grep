@@ -1575,8 +1575,10 @@ fn indexed_fragment_coordinates_survive_direct_server_and_mcp() -> Result<(), Bo
     let home = TempDir::new()?;
     let workspace = TempDir::new()?;
     let embedding = EmbeddingServer::start()?;
-    // Exceed the configured model's input budget while keeping only two source lines.
-    let source = format!("# Heading\n{} linenumberprobe\n", "x".repeat(20_000));
+    // Split line 2 at the space. Its continuation exceeds the model's dense-text
+    // fragment budget, so the hit starts mid-line in both entity and source coordinates.
+    let continuation = format!("{} linenumberprobe", "界".repeat(12_000));
+    let source = format!("# Heading\n{} {continuation}\n", "x".repeat(13_000));
     std::fs::write(workspace.path().join("sample.md"), source)?;
     let index = Command::new(&binary)
         .current_dir(workspace.path())
@@ -1624,13 +1626,15 @@ fn indexed_fragment_coordinates_survive_direct_server_and_mcp() -> Result<(), Bo
             assert_command_success(&reply);
             let text = String::from_utf8(reply.stdout)?;
             let line_prefix = match preview {
-                "none" => "\n2\t...xxx",
-                "short" => "\n  2: ...xxx",
-                _ => "\n  2: xxx",
+                "none" => "\n2\t...界",
+                "short" => "\n  2: ...界",
+                _ => "\n  2: 界",
             };
             assert!(text.contains(line_prefix), "{mode} {preview}: {text}");
-            assert!(!text.contains("\n  1: xxx"), "{mode} {preview}: {text}");
-            assert!(!text.contains("\n1\txxx"), "{mode} {preview}: {text}");
+            if preview == "full" {
+                let displayed = text.lines().find_map(|line| line.strip_prefix("  2: "));
+                assert_eq!(displayed, Some(continuation.as_str()), "{mode}");
+            }
             outputs.push((text, String::from_utf8(reply.stderr)?));
         }
         assert_eq!(outputs[0], outputs[1], "direct/server {preview}");

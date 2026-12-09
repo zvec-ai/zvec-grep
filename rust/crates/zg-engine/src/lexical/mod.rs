@@ -830,7 +830,7 @@ impl MatchSink<'_, '_> {
             )
             .map_err(io::Error::other)
         };
-        let range = map_range(local)?;
+        let mut range = map_range(local)?;
         let bytes = text.as_bytes();
         let content_start = line_starts[local.start_line() - 1];
         let content_end = if first.end() > first.start() && bytes[first.end() - 1] == b'\n' {
@@ -847,25 +847,35 @@ impl MatchSink<'_, '_> {
             crate::utils::text_range_from_offsets(text, line_starts, content_start, content_end)
                 .map_err(io::Error::other)?,
         )?;
-        if let Some(positions) = &mut self.source_matches
-            && !positions.observe(content_range)?
-        {
-            return Ok(true);
-        }
-        if self
+        let at_limit = self
             .options
             .max_count
-            .is_some_and(|maximum| self.count >= maximum)
-        {
+            .is_some_and(|maximum| self.count >= maximum);
+        let mut match_ranges = if at_limit && self.source_matches.is_none() {
+            Vec::new()
+        } else {
+            self.match_ranges(text, line_starts, content_start, content_end)?
+                .into_iter()
+                .map(map_range)
+                .collect::<io::Result<Vec<_>>>()?
+        };
+        let additional_lines = if let Some(positions) = &mut self.source_matches {
+            let before = match_ranges.len();
+            let Some(added) = positions.observe(content_range, &mut match_ranges, at_limit) else {
+                return Ok(true);
+            };
+            if match_ranges.len() < before {
+                range = match_ranges[0];
+            }
+            added
+        } else {
+            1
+        };
+        if at_limit && additional_lines > 0 {
             self.count_truncated.store(true, Ordering::Relaxed);
             return Ok(false);
         }
-        let match_ranges = self
-            .match_ranges(text, line_starts, content_start, content_end)?
-            .into_iter()
-            .map(map_range)
-            .collect::<io::Result<Vec<_>>>()?;
-        self.count += 1;
+        self.count += additional_lines;
         self.results.push(
             range,
             content_range,

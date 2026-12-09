@@ -1,12 +1,12 @@
 use crate::{
     EngineError,
     domain::{Content, Range},
-    utils::{byte_offset_at_utf16_ceil, byte_offset_at_utf16_floor, line_byte_offsets, utf16_len},
+    utils::{line_byte_offsets, utf16_len},
 };
 
 use super::{
     ChunkOptions, ExtractedEntity, ExtractedEntityFragment, TextRange, TextSource,
-    chunking::find_line_cut, validate_formats,
+    chunking::text_cut, validate_formats,
 };
 
 const DEFAULT_TEXT_CHUNK_CHARS: usize = 3_600;
@@ -37,7 +37,7 @@ pub(super) fn extract_plain_text_entities(
             index,
             source_range: Range::Text(chunk.range),
             source_map: None,
-            content: Content::Text(chunk.text),
+            content: Content::Text(chunk.text.to_owned()),
             metadata: None,
             fragments: vec![ExtractedEntityFragment { range: Range::Full }],
         })
@@ -63,12 +63,12 @@ fn resolve_options(options: ChunkOptions) -> Result<(usize, usize), EngineError>
 }
 
 #[derive(Debug)]
-struct TextChunk {
-    text: String,
-    range: TextRange,
+pub(super) struct TextChunk<'text> {
+    text: &'text str,
+    pub(super) range: TextRange,
 }
 
-fn chunk_text(text: &str, max_chars: usize, overlap_chars: usize) -> Vec<TextChunk> {
+pub(super) fn chunk_text(text: &str, max_chars: usize, overlap_chars: usize) -> Vec<TextChunk<'_>> {
     if text.trim().is_empty() {
         return Vec::new();
     }
@@ -102,14 +102,15 @@ fn chunk_text(text: &str, max_chars: usize, overlap_chars: usize) -> Vec<TextChu
             end_index += 1;
         }
 
-        let chunk = lines[start_index..end_index].join("\n");
+        let end_line_index = end_index - 1;
+        let end = line_offsets[end_line_index] + lines[end_line_index].len();
+        let chunk = &text[line_offsets[start_index]..end];
         if !chunk.trim().is_empty() {
-            let end_line_index = end_index - 1;
             chunks.push(TextChunk {
                 text: chunk,
                 range: TextRange::from_coordinates(
                     line_offsets[start_index],
-                    line_offsets[end_line_index] + lines[end_line_index].len(),
+                    end,
                     start_index + 1,
                     end_index,
                     0,
@@ -128,25 +129,21 @@ fn chunk_text(text: &str, max_chars: usize, overlap_chars: usize) -> Vec<TextChu
     chunks
 }
 
-fn split_long_line(
-    line: &str,
+fn split_long_line<'text>(
+    line: &'text str,
     line_index: usize,
     line_offset: usize,
     max_chars: usize,
-    chunks: &mut Vec<TextChunk>,
+    chunks: &mut Vec<TextChunk<'text>>,
 ) {
     let mut byte_offset = 0;
     while byte_offset < line.len() {
         let rest = &line[byte_offset..];
-        let slice_chars = find_line_cut(rest, max_chars);
-        let mut slice_bytes = byte_offset_at_utf16_floor(rest, slice_chars);
-        if slice_bytes == 0 {
-            slice_bytes = byte_offset_at_utf16_ceil(rest, slice_chars);
-        }
+        let slice_bytes = text_cut(rest, max_chars);
         let slice = &rest[..slice_bytes];
         if !slice.trim().is_empty() {
             chunks.push(TextChunk {
-                text: slice.to_owned(),
+                text: slice,
                 range: TextRange::from_coordinates(
                     line_offset + byte_offset,
                     line_offset + byte_offset + slice_bytes,
@@ -207,16 +204,13 @@ mod tests {
         ] {
             let chunks = chunk_text(text, max_chars, 0);
             assert_eq!(
-                chunks
-                    .iter()
-                    .map(|chunk| chunk.text.as_str())
-                    .collect::<Vec<_>>(),
+                chunks.iter().map(|chunk| chunk.text).collect::<Vec<_>>(),
                 expected
             );
             let mut end = 0;
             for chunk in chunks {
                 assert!(
-                    crate::utils::utf16_len(&chunk.text) <= max_chars
+                    crate::utils::utf16_len(chunk.text) <= max_chars
                         || (max_chars == 1 && chunk.text.chars().count() == 1)
                 );
                 assert_eq!(chunk.range.start_byte_offset(), end);
@@ -239,7 +233,7 @@ mod tests {
         assert_eq!(chunks[0].text, "aaaaaaa.");
         let mut end = 0;
         for chunk in chunks {
-            assert!(crate::utils::utf16_len(&chunk.text) <= 10);
+            assert!(crate::utils::utf16_len(chunk.text) <= 10);
             assert_eq!(chunk.range.start_byte_offset(), end);
             end = chunk.range.end_byte_offset();
             assert_eq!(&text[chunk.range.start_byte_offset()..end], chunk.text);

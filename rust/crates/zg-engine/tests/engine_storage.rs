@@ -872,7 +872,7 @@ async fn whitespace_only_ranges_do_not_fail_complete_file_indexing() -> TestResu
     assert_eq!((indexed.files_added, indexed.files_failed), (1, 0));
     let info = engine.info(info_options(root)).await?;
     let entities = native_documents(&info.index_path.join("entities"))?;
-    let payloads = entities
+    let mut payloads = entities
         .iter()
         .map(|doc| {
             serde_json::from_str::<Value>(
@@ -882,18 +882,38 @@ async fn whitespace_only_ranges_do_not_fail_complete_file_indexing() -> TestResu
             )
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let entity = payloads
-        .iter()
-        .find(|entity| entity["content"]["value"] == preamble)
-        .expect("canonical content preserves every whitespace byte");
+    payloads.sort_by_key(|entity| {
+        entity["source_range"]["start_byte_offset"]
+            .as_u64()
+            .expect("source start")
+    });
+    let (heading, preamble_parts) = payloads.split_last().expect("Markdown entities");
+    assert_eq!(heading["content"]["value"], "# Heading\r\nbody");
+    assert!(preamble_parts.len() > 1);
     let mut covered = vec![false; preamble.len()];
-    for fragment in entity["fragments"].as_array().expect("fragments") {
-        let selected = &fragment["range"];
-        let start = usize::try_from(selected["start_offset"].as_u64().expect("start"))?;
-        let end = usize::try_from(selected["end_offset"].as_u64().expect("end"))?;
-        assert!(!preamble[start..end].trim().is_empty());
-        covered[start..end].fill(true);
+    let mut origin = 0;
+    for entity in preamble_parts {
+        let content = entity["content"]["value"].as_str().expect("preamble text");
+        let end = origin + content.len();
+        assert_eq!(entity["source_range"]["start_byte_offset"], origin);
+        assert_eq!(entity["source_range"]["end_byte_offset"], end);
+        assert_eq!(preamble.get(origin..end), Some(content));
+        for fragment in entity["fragments"].as_array().expect("fragments") {
+            let range = &fragment["range"];
+            let (start, stop) = match range["kind"].as_str() {
+                Some("full") => (0, content.len()),
+                Some("byte") => (
+                    usize::try_from(range["start_offset"].as_u64().expect("start"))?,
+                    usize::try_from(range["end_offset"].as_u64().expect("end"))?,
+                ),
+                other => panic!("unexpected fragment range {other:?}"),
+            };
+            assert!(!content[start..stop].trim().is_empty());
+            covered[origin + start..origin + stop].fill(true);
+        }
+        origin = end;
     }
+    assert_eq!(origin, preamble.len());
     for (offset, character) in preamble.char_indices() {
         if !character.is_whitespace() {
             assert!(

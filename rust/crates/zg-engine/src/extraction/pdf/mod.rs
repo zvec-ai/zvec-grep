@@ -1,20 +1,19 @@
-//! PDF conversion produces transient Markdown plus provenance. Entity and
-//! fragment extraction stays shared with ordinary Markdown documents.
-
-use std::sync::Arc;
+//! PDF conversion produces transient Markdown plus provenance. Physical pages
+//! constrain entity ranges within the recognized Markdown sections.
 
 use crate::{
     EngineError,
-    domain::{Content, FileFormat, PdfSourceMap, Range},
+    domain::{FileFormat, PdfSourceMap},
 };
 
-use super::{ChunkOptions, ExtractedEntity, TextSource, markdown};
+use super::{ChunkOptions, ExtractedEntity, TextSource};
 
 mod assembly;
 mod enhancement;
 mod filter;
 mod render;
 mod service;
+mod windows;
 #[cfg(test)]
 pub(crate) use service::PdfExtractionError;
 pub(crate) use service::{PdfExtractionPort, PdfExtractionService};
@@ -39,29 +38,7 @@ pub(super) fn extract(
         return Ok(Vec::new());
     }
     source.source_map.validate(&source.text.text)?;
-    let markdown_source = TextSource {
-        formats: vec![FileFormat::Markdown],
-        ..source.text.clone()
-    };
-    let mut entities = markdown::extract(&markdown_source, options)?;
-    for entity in &mut entities {
-        let Range::Text(range) = &entity.source_range else {
-            return Err(EngineError::internal(
-                "Markdown entity has no text coordinates",
-            ));
-        };
-        let Content::Text(text) = &entity.content else {
-            return Err(EngineError::internal(
-                "Markdown entity has non-text content",
-            ));
-        };
-        let map = source
-            .source_map
-            .slice(range.start_byte_offset()..range.end_byte_offset(), text)?;
-        entity.source_range = Range::Pdf(map.locate(0..text.len())?.into());
-        entity.source_map = Some(Arc::new(map));
-    }
-    Ok(entities)
+    windows::extract(source, options)
 }
 
 #[cfg(test)]
