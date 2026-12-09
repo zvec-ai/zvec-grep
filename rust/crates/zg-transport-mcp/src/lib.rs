@@ -732,6 +732,22 @@ impl ZvecGrepMcpServer {
     }
 }
 
+// Check the original field name before rmcp and the consent handler deserialize
+// the request. Both paths should give the caller the same actionable error.
+fn list_argument_example(tool: &str, field: &str) -> Option<&'static str> {
+    match (tool, field) {
+        (
+            AGENT_TOOL_NAME | "zvec_grep_callers" | "zvec_grep_callees",
+            "globs" | "insensitiveGlobs",
+        ) => Some(r#"["src/**"]"#),
+        (AGENT_TOOL_NAME, "queries" | "fts" | "vector") => Some(r#"["parse request"]"#),
+        (AGENT_TOOL_NAME, "fileTypes" | "excludedFileTypes") => Some(r#"["ts"]"#),
+        (AGENT_TOOL_NAME, "includedFormats" | "excludedFormats") => Some(r#"["rust"]"#),
+        (AGENT_TOOL_NAME, "categories" | "excludedCategories") => Some(r#"["code"]"#),
+        _ => None,
+    }
+}
+
 impl ServerHandler for ZvecGrepMcpServer {
     fn get_info(&self) -> ServerInfo {
         self.server_info(None)
@@ -760,6 +776,19 @@ impl ServerHandler for ZvecGrepMcpServer {
     ) -> Result<CallToolResponse, ErrorData> {
         if let Some(arguments) = &request.arguments {
             for (field, value) in arguments {
+                if let Some(example) = list_argument_example(&request.name, field) {
+                    if !value.is_null()
+                        && !value
+                            .as_array()
+                            .is_some_and(|items| items.iter().all(serde_json::Value::is_string))
+                    {
+                        return Err(ErrorData::invalid_params(
+                            format!("{field} must be an array of strings, e.g. {example}"),
+                            None,
+                        ));
+                    }
+                    continue;
+                }
                 if value.is_null()
                     && !(request.name == "zvec_grep_index"
                         && matches!(field.as_str(), "maxDepth" | "maxFileSizeBytes"))
@@ -878,11 +907,9 @@ pub enum GlobListInput {
     Rules(Vec<GlobInput>),
 }
 
-// Advertise optional numeric/boolean inputs as scalar types, with optionality
-// expressed by the object's required list. Qwen-compatible tool parsers can
-// return strings for schemars' nullable type arrays. These schema-only overrides
-// preserve strict serde types and acceptance of null as absence. Do not apply
-// them to fields where null clears a saved setting (Option<Option<T>>).
+// Advertise optional scalars and lists using a single schema type. Some tool
+// parsers stringify values for nullable unions. Optional lists still deserialize
+// null as absence. Index fields where null clears a setting stay nullable.
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RelationshipInput {
@@ -893,13 +920,11 @@ pub struct RelationshipInput {
     #[schemars(length(min = 1, max = MAX_RELATIONSHIP_SYMBOL_CHARS))]
     pub symbol: String,
     /// Ordered workspace-relative glob rules for definitions and suggestions; call-site files remain unrestricted.
-    #[serde(default, deserialize_with = "strict_globs")]
-    #[schemars(with = "Vec<String>", length(max = 128), inner(length(max = 1024)))]
-    pub globs: Option<GlobListInput>,
+    #[schemars(length(max = 128), inner(length(max = 1024)), extend("type" = "array"))]
+    pub globs: Option<Vec<String>>,
     /// Ordered case-insensitive glob rules, applied after globs, as in search.
-    #[serde(default, deserialize_with = "strict_paths")]
-    #[schemars(with = "Vec<String>", length(max = 128), inner(length(max = 1024)))]
-    pub insensitive_globs: Option<PathListInput>,
+    #[schemars(length(max = 128), inner(length(max = 1024)), extend("type" = "array"))]
+    pub insensitive_globs: Option<Vec<String>>,
     /// Maximum call sites per matching symbol; defaults to 20, capped at 50.
     #[schemars(range(min = 1, max = MAX_RELATIONSHIP_EDGES), extend("type" = "integer"))]
     pub limit: Option<usize>,
@@ -915,17 +940,14 @@ pub struct SearchInput {
     #[schemars(length(max = 4000))]
     pub query: Option<String>,
     /// One or more primary hybrid-search groups.
-    #[serde(default, deserialize_with = "strict_queries")]
-    #[schemars(with = "Vec<String>", length(max = 32), inner(length(max = 4000)))]
-    pub queries: Option<QueryListInput>,
+    #[schemars(length(max = 32), inner(length(max = 4000)), extend("type" = "array"))]
+    pub queries: Option<Vec<String>>,
     /// Supplemental lexical-route groups.
-    #[serde(default, deserialize_with = "strict_queries")]
-    #[schemars(with = "Vec<String>", length(max = 32), inner(length(max = 4000)))]
-    pub fts: Option<QueryListInput>,
+    #[schemars(length(max = 32), inner(length(max = 4000)), extend("type" = "array"))]
+    pub fts: Option<Vec<String>>,
     /// Supplemental semantic/vector-route groups.
-    #[serde(default, deserialize_with = "strict_queries")]
-    #[schemars(with = "Vec<String>", length(max = 32), inner(length(max = 4000)))]
-    pub vector: Option<QueryListInput>,
+    #[schemars(length(max = 32), inner(length(max = 4000)), extend("type" = "array"))]
+    pub vector: Option<Vec<String>>,
     /// Maximum returned items per query group or fused plan.
     #[schemars(range(min = 1, max = 50), extend("type" = "integer"))]
     pub limit: Option<usize>,
@@ -933,36 +955,28 @@ pub struct SearchInput {
     #[serde(default)]
     pub preview: SearchPreview,
     /// Ordered path glob rules; later matching rules take precedence.
-    #[serde(default, deserialize_with = "strict_globs")]
-    #[schemars(with = "Vec<String>", length(max = 128), inner(length(max = 1024)))]
-    pub globs: Option<GlobListInput>,
+    #[schemars(length(max = 128), inner(length(max = 1024)), extend("type" = "array"))]
+    pub globs: Option<Vec<String>>,
     /// Ordered case-insensitive rg glob rules, applied after globs.
-    #[serde(default, deserialize_with = "strict_paths")]
-    #[schemars(with = "Vec<String>", length(max = 128), inner(length(max = 1024)))]
-    pub insensitive_globs: Option<PathListInput>,
+    #[schemars(length(max = 128), inner(length(max = 1024)), extend("type" = "array"))]
+    pub insensitive_globs: Option<Vec<String>>,
     /// Ripgrep type names, such as ts, py, h or cpp.
-    #[serde(default, deserialize_with = "strict_paths")]
-    #[schemars(with = "Vec<String>", length(max = 128), inner(length(max = 1024)))]
-    pub file_types: Option<PathListInput>,
-    #[serde(default, deserialize_with = "strict_paths")]
-    #[schemars(with = "Vec<String>", length(max = 128), inner(length(max = 1024)))]
-    pub excluded_file_types: Option<PathListInput>,
+    #[schemars(length(max = 128), inner(length(max = 1024)), extend("type" = "array"))]
+    pub file_types: Option<Vec<String>>,
+    #[schemars(length(max = 128), inner(length(max = 1024)), extend("type" = "array"))]
+    pub excluded_file_types: Option<Vec<String>>,
     /// Formats inferred from indexed file names, such as rust or markdown; source contents are not inspected.
-    #[serde(default, deserialize_with = "strict_paths")]
-    #[schemars(with = "Vec<String>", length(max = 128), inner(length(max = 1024)))]
-    pub included_formats: Option<PathListInput>,
+    #[schemars(length(max = 128), inner(length(max = 1024)), extend("type" = "array"))]
+    pub included_formats: Option<Vec<String>>,
     /// Exclude matching file-name formats, taking precedence over included formats.
-    #[serde(default, deserialize_with = "strict_paths")]
-    #[schemars(with = "Vec<String>", length(max = 128), inner(length(max = 1024)))]
-    pub excluded_formats: Option<PathListInput>,
+    #[schemars(length(max = 128), inner(length(max = 1024)), extend("type" = "array"))]
+    pub excluded_formats: Option<Vec<String>>,
     /// Categories inferred from indexed file names, such as code or document.
-    #[serde(default, deserialize_with = "strict_paths")]
-    #[schemars(with = "Vec<String>", length(max = 128), inner(length(max = 1024)))]
-    pub categories: Option<PathListInput>,
+    #[schemars(length(max = 128), inner(length(max = 1024)), extend("type" = "array"))]
+    pub categories: Option<Vec<String>>,
     /// Exclude matching file-name categories, taking precedence over categories.
-    #[serde(default, deserialize_with = "strict_paths")]
-    #[schemars(with = "Vec<String>", length(max = 128), inner(length(max = 1024)))]
-    pub excluded_categories: Option<PathListInput>,
+    #[schemars(length(max = 128), inner(length(max = 1024)), extend("type" = "array"))]
+    pub excluded_categories: Option<Vec<String>>,
     /// Index-only refresh concurrency. ORT direct mode sets the session count. In server mode, limits this operation's session use within the startup-configured pool; omitted uses pool capacity. Queries share the pool with their own limit.
     /// Must be positive. ORT caps requests above pool capacity; it never resizes server pools or changes their shared CPU thread budget.
     #[schemars(range(min = 1), extend("type" = "integer"))]
@@ -1436,65 +1450,6 @@ struct ModelStatusOutput {
 
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
 #[serde(untagged)]
-pub enum QueryListInput {
-    One(#[schemars(length(max = 4000))] String),
-    Many(#[schemars(length(max = 32), inner(length(max = 4000)))] Vec<String>),
-}
-
-// Search and relationship tools accept only JSON arrays of strings.
-// The index management API has its own unchanged wire format.
-fn strict_queries<'de, D>(deserializer: D) -> Result<Option<QueryListInput>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    Vec::<String>::deserialize(deserializer).map(|items| Some(QueryListInput::Many(items)))
-}
-
-fn strict_paths<'de, D>(deserializer: D) -> Result<Option<PathListInput>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    Vec::<String>::deserialize(deserializer).map(|items| Some(PathListInput::Many(items)))
-}
-
-fn strict_globs<'de, D>(deserializer: D) -> Result<Option<GlobListInput>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    Vec::<String>::deserialize(deserializer).map(|items| Some(GlobListInput::Strings(items)))
-}
-
-impl QueryListInput {
-    fn normalized(self, name: &str) -> Result<Vec<String>, String> {
-        let values = match self {
-            Self::One(value) => vec![value],
-            Self::Many(values) => values,
-        };
-        if values.len() > MAX_QUERY_GROUPS {
-            return Err(format!("{name} accepts at most {MAX_QUERY_GROUPS} values"));
-        }
-        for value in &values {
-            validate_text(
-                name,
-                value,
-                0,
-                if name == "queries" || name == "fts" || name == "vector" {
-                    MAX_QUERY_CHARS
-                } else {
-                    MAX_PATH_CHARS
-                },
-            )?;
-        }
-        Ok(values
-            .into_iter()
-            .map(|value| value.trim().to_owned())
-            .filter(|value| !value.is_empty())
-            .collect())
-    }
-}
-
-#[derive(Clone, Debug, Deserialize, JsonSchema)]
-#[serde(untagged)]
 pub enum PathListInput {
     One(#[schemars(length(max = 1024))] String),
     Many(#[schemars(length(max = 128), inner(length(max = 1024)))] Vec<String>),
@@ -1753,7 +1708,11 @@ impl RelationshipInput {
             root: Some(root),
             symbol: self.symbol,
             kinds: Some(vec![zg_engine::api::relationships::GraphEdgeKind::Calls]),
-            globs: normalize_globs(self.globs, self.insensitive_globs)?.unwrap_or_default(),
+            globs: normalize_globs(
+                self.globs.map(GlobListInput::Strings),
+                self.insensitive_globs.map(PathListInput::Many),
+            )?
+            .unwrap_or_default(),
             limit: self.limit,
             ..RelationshipOptions::default()
         };
@@ -1820,20 +1779,33 @@ impl SearchInput {
             trace: self.trace.unwrap_or(false),
             prefer_symbol: self.prefer_symbol.unwrap_or(false),
             filter: QueryFilter {
-                file_types: normalize_types(self.file_types, "fileTypes")?,
+                file_types: normalize_types(self.file_types.map(PathListInput::Many), "fileTypes")?,
                 excluded_file_types: normalize_types(
-                    self.excluded_file_types,
+                    self.excluded_file_types.map(PathListInput::Many),
                     "excludedFileTypes",
                 )?,
-                globs: normalize_globs(self.globs, self.insensitive_globs)?.unwrap_or_default(),
-                included_formats: normalize_formats(self.included_formats, "includedFormats")?
-                    .unwrap_or_default(),
-                excluded_formats: normalize_formats(self.excluded_formats, "excludedFormats")?
-                    .unwrap_or_default(),
-                categories: normalize_categories(self.categories, "categories")?
-                    .unwrap_or_default(),
+                globs: normalize_globs(
+                    self.globs.map(GlobListInput::Strings),
+                    self.insensitive_globs.map(PathListInput::Many),
+                )?
+                .unwrap_or_default(),
+                included_formats: normalize_formats(
+                    self.included_formats.map(PathListInput::Many),
+                    "includedFormats",
+                )?
+                .unwrap_or_default(),
+                excluded_formats: normalize_formats(
+                    self.excluded_formats.map(PathListInput::Many),
+                    "excludedFormats",
+                )?
+                .unwrap_or_default(),
+                categories: normalize_categories(
+                    self.categories.map(PathListInput::Many),
+                    "categories",
+                )?
+                .unwrap_or_default(),
                 excluded_categories: normalize_categories(
-                    self.excluded_categories,
+                    self.excluded_categories.map(PathListInput::Many),
                     "excludedCategories",
                 )?
                 .unwrap_or_default(),
@@ -2214,12 +2186,19 @@ fn normalize_optional_one(value: Option<String>, name: &str) -> Result<Vec<Strin
         .collect())
 }
 
-fn normalize_query_list(value: Option<QueryListInput>, name: &str) -> Result<Vec<String>, String> {
-    let values = value.map_or_else(|| Ok(Vec::new()), |value| value.normalized(name))?;
+fn normalize_query_list(value: Option<Vec<String>>, name: &str) -> Result<Vec<String>, String> {
+    let values = value.unwrap_or_default();
+    if values.len() > MAX_QUERY_GROUPS {
+        return Err(format!("{name} accepts at most {MAX_QUERY_GROUPS} values"));
+    }
     for value in &values {
         validate_text(name, value, 0, MAX_QUERY_CHARS)?;
     }
-    Ok(values)
+    Ok(values
+        .into_iter()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .collect())
 }
 
 fn normalize_path_list(value: Option<PathListInput>, name: &str) -> Result<Vec<String>, String> {
@@ -2677,9 +2656,8 @@ mod tests {
     use zg_engine::{EngineError, ZvecGrep};
 
     use super::{
-        AGENT_TOOL_NAME, FULL_TOOL_NAMES, FreshnessInput, IndexInput, IndexToolRequest,
-        QueryListInput, RgInput, SearchInput, ServerStatusProvider, ServerStatusSnapshot,
-        ZvecGrepMcpServer, error_result,
+        AGENT_TOOL_NAME, FULL_TOOL_NAMES, FreshnessInput, IndexInput, IndexToolRequest, RgInput,
+        SearchInput, ServerStatusProvider, ServerStatusSnapshot, ZvecGrepMcpServer, error_result,
     };
 
     struct FixedStatus;
@@ -2724,14 +2702,11 @@ mod tests {
             root: test_root().display().to_string(),
             query: Some("call chain".to_owned()),
             queries: None,
-            fts: Some(QueryListInput::One("run".to_owned())),
+            fts: Some(vec!["run".to_owned()]),
             vector: None,
             limit: Some(8),
             preview: super::SearchPreview::Short,
-            globs: Some(super::GlobListInput::Rules(vec![super::GlobInput {
-                pattern: "*.rs".to_owned(),
-                case_insensitive: false,
-            }])),
+            globs: Some(vec!["*.rs".to_owned()]),
             insensitive_globs: None,
             file_types: None,
             excluded_file_types: None,
@@ -3447,6 +3422,93 @@ mod tests {
                 .instructions
                 .is_some_and(|instructions| instructions.contains("zvec_grep_index"))
         );
+    }
+
+    #[tokio::test]
+    async fn search_and_relationship_list_contract() {
+        use rmcp::{ServiceExt, model::CallToolRequestParams};
+        use serde_json::json;
+
+        let server = ZvecGrepMcpServer::agent_direct(Arc::new(ZvecGrep::new()));
+        let tools = server.listed_tools();
+        let (server_io, client_io) = tokio::io::duplex(8192);
+        let task = tokio::spawn(async move {
+            server
+                .serve(server_io)
+                .await
+                .expect("server")
+                .waiting()
+                .await
+        });
+        let client = ().serve(client_io).await.expect("client");
+        for name in super::AGENT_TOOL_NAMES {
+            let tool = tools.iter().find(|tool| tool.name == name).expect("tool");
+            let schema = &tool.input_schema;
+            let required = schema["required"].as_array().expect("required");
+            let mut fields = vec!["globs", "insensitiveGlobs"];
+            let mut args = if name == AGENT_TOOL_NAME {
+                fields.extend([
+                    "queries",
+                    "fts",
+                    "vector",
+                    "fileTypes",
+                    "excludedFileTypes",
+                    "includedFormats",
+                    "excludedFormats",
+                    "categories",
+                    "excludedCategories",
+                ]);
+                json!({"root": test_root(), "query": "run"})
+            } else {
+                json!({"root": test_root(), "symbol": "run"})
+            };
+            let accepts = |value| {
+                if name == AGENT_TOOL_NAME {
+                    serde_json::from_value::<SearchInput>(value).is_ok()
+                } else {
+                    serde_json::from_value::<super::RelationshipInput>(value).is_ok()
+                }
+            };
+            for field in fields {
+                let property = &schema["properties"][field];
+                assert_eq!(property["type"], "array", "{name}.{field}");
+                assert_eq!(property["items"]["type"], "string");
+                assert!(property.get("anyOf").is_none() && property.get("oneOf").is_none());
+                assert!(!required.contains(&json!(field)));
+                let (count, length) = if matches!(field, "queries" | "fts" | "vector") {
+                    (32, 4000)
+                } else {
+                    (128, 1024)
+                };
+                assert_eq!(property["maxItems"], count);
+                assert_eq!(property["items"]["maxLength"], length);
+                for valid in [json!(null), json!(["run"])] {
+                    args[field] = valid;
+                    assert!(accepts(args.clone()), "{name}.{field}");
+                }
+                for bad in [
+                    json!("src/**"),
+                    json!(r#"["src/**"]"#),
+                    json!([{"pattern":"src/**"}]),
+                    json!(["src/**", 1]),
+                ] {
+                    args[field] = bad;
+                    assert!(!accepts(args.clone()), "{name}.{field}");
+                    let request = CallToolRequestParams::new(name)
+                        .with_arguments(args.as_object().expect("arguments").clone());
+                    let error = client.call_tool(request).await.expect_err("invalid list");
+                    assert!(
+                        matches!(error, rmcp::ServiceError::McpError(ref e)
+                        if e.code == rmcp::model::ErrorCode::INVALID_PARAMS
+                        && e.message.starts_with(&format!("{field} must be an array of strings, e.g. ["))),
+                        "{error:?}"
+                    );
+                }
+                args.as_object_mut().expect("arguments").remove(field);
+            }
+        }
+        client.cancel().await.expect("close client");
+        task.await.expect("server task").expect("server stop");
     }
 
     #[test]

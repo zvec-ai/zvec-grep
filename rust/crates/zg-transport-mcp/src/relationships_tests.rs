@@ -248,7 +248,7 @@ async fn relationship_wire_calls_route_without_indexing_and_return_only_text() {
             let response = client
                 .call_tool(
                     CallToolRequestParams::new(name).with_arguments(
-                        json!({"root": root(), "symbol": " Subject::run ", "globs": ["src/subject.rs"], "limit": 2})
+                        json!({"root": root(), "symbol": " Subject::run ", "globs": ["src/subject.rs"], "insensitiveGlobs": null, "limit": 2})
                             .as_object()
                             .expect("arguments")
                             .clone(),

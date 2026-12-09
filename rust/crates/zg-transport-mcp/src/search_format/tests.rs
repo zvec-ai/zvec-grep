@@ -502,7 +502,7 @@ async fn public_tool_preview_matches_cli_without_changing_retrieval() {
                 *backend.result.lock().expect("result") = original.clone();
                 backend.requests.lock().expect("requests").clear();
                 for preview in [None, Some("short"), Some("full")] {
-                    let mut args = serde_json::json!({"root": std::env::temp_dir(), "fts": ["fixture"], "autoUpdate": false, "limit": 2});
+                    let mut args = serde_json::json!({"root": std::env::temp_dir(), "fts": ["fixture"], "queries": null, "globs": null, "autoUpdate": false, "limit": 2});
                     if let Some(preview) = preview { args["preview"] = preview.into(); }
                     let mut request = CallToolRequestParams::new("zvec_grep_search");
                     request.arguments = args.as_object().cloned();
