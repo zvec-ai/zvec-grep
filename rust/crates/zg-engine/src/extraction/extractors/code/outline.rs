@@ -2,12 +2,12 @@
 
 use std::path::Path;
 
+use super::graph::{is_call_scan_barrier, is_unreported_call};
 use super::{
     adapter::{LanguageAdapter, named_children, resolve_adapter},
     grammar,
 };
 use crate::domain::{Content, EntityMetadata, FileFormat, Language, SymbolType};
-use crate::extraction::graph::{is_call_scan_barrier, is_unreported_call};
 use tree_sitter::{Node, Parser, Tree};
 
 const MAX_CALLS: usize = 24;

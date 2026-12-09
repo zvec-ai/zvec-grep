@@ -6,12 +6,13 @@ use std::sync::Arc;
 use crate::{
     EngineError,
     domain::{Content, FileFormat, PdfSourceMap, PdfSourcePart, Range},
+    extraction::{
+        ChunkOptions, ExtractedEntity, TextSource,
+        source_map::{SegmentSourceMap, SourceMap, SourcePart},
+    },
 };
 
-use super::{
-    ChunkOptions, ExtractedEntity, TextSource, markdown,
-    source_map::{SegmentSourceMap, SourceMap, SourcePart},
-};
+use super::markdown;
 
 mod assembly;
 mod enhancement;

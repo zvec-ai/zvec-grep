@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     domain::{Content, FileFormat, Range as EntityRange},
-    extraction::{ChunkOptions, markdown, test_source},
+    extraction::{ChunkOptions, extract, test_source},
 };
 
 fn part<L>(text_range: Range<usize>, location: L) -> SourcePart<L> {
@@ -249,7 +249,7 @@ fn markdown_entities_can_be_remapped_without_changing_the_extraction_path() {
             ],
         )
         .expect("source map");
-        let entities = markdown::extract(
+        let entities = extract(
             &source,
             ChunkOptions {
                 max_chunk_chars: Some(48),

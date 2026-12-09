@@ -52,7 +52,7 @@ class BuildTests(unittest.TestCase):
         return REAL_CHECK_OUTPUT(["git", "-C", str(source or self.source), *arguments],
                                  text=True, stderr=subprocess.DEVNULL).strip()
 
-    def build(self, external=None, during_cargo=None):
+    def build(self, external=None, during_cargo=None, driver="extraction::extractors::pdf::tests::pdf_native_layout_smoke"):
         self.cargo_env = None
         self.listing_env = None
 
@@ -71,7 +71,7 @@ class BuildTests(unittest.TestCase):
         def capture(command, *args, **kwargs):
             if command[0] == str(self.binary):
                 self.listing_env = kwargs["env"]
-                return builder.TEST_NAME + ": test\n"
+                return driver + ": test\n"
             if command[0] == "rustc":
                 return "rustc test-toolchain\n"
             return REAL_CHECK_OUTPUT(command, *args, **kwargs)
@@ -83,6 +83,10 @@ class BuildTests(unittest.TestCase):
         with patch.dict(os.environ, environment, clear=True), patch.object(builder.subprocess, "run", side_effect=invoke):
             with patch.object(builder.subprocess, "check_output", side_effect=capture), redirect_stdout(io.StringIO()):
                 return builder.build(self.source, self.output)
+
+    def test_frozen_baseline_driver_is_recorded_with_its_original_module_path(self):
+        driver = "extraction::pdf::tests::pdf_native_layout_smoke"
+        self.assertEqual(self.build(external=self.external_ort, driver=driver)["test_name"], driver)
 
     def test_external_runtime_works_without_staged_library(self):
         result = self.build(external=self.external_ort)

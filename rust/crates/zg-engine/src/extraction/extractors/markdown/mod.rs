@@ -1,14 +1,16 @@
+mod sections;
+
+use self::sections::{Heading, Section, split_sections};
 use crate::{
     EngineError,
     domain::{Content, EntityMetadata, FileFormat, MarkdownMetadata, Range},
 };
 
-use super::{
+use super::plain_text::extract_plain_text_entities;
+use crate::extraction::{
     ChunkOptions, ExtractedEntity, TextSource, chunk_options_for_metadata,
     chunking::text_fragments,
-    sectioning::{Heading, Section, split_sections},
     source_map::{SourceMap, TextSourceMap},
-    text::extract_plain_text_entities,
     validate_formats,
 };
 
@@ -192,12 +194,9 @@ fn markdown_metadata(section: &Section<'_>) -> EntityMetadata {
 
 #[cfg(test)]
 mod tests {
-    use crate::domain::{Content, EntityMetadata, FileFormat, MarkdownMetadata, Range, TextRange};
-
-    use super::super::{test_content, test_metadata};
-
-    use super::super::{ChunkOptions, test_source};
     use super::extract;
+    use crate::domain::{Content, EntityMetadata, FileFormat, MarkdownMetadata, Range, TextRange};
+    use crate::extraction::{ChunkOptions, test_content, test_metadata, test_source};
 
     fn extraction_snapshot(
         entities: &[crate::extraction::ExtractedEntity],

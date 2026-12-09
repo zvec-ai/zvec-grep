@@ -51,33 +51,3 @@ pub(super) fn text_fragments(
     }
     fragments
 }
-
-/// Choose a UTF-16 cut position, preferring punctuation near the chunk limit.
-pub(super) fn find_line_cut(line: &str, max_chars: usize) -> usize {
-    let min_position = max_chars.saturating_mul(7) / 10;
-    let mut best_position = None;
-    let mut best_score = 0;
-    let mut position = 0;
-    for character in line.chars() {
-        if position >= max_chars {
-            return best_position.unwrap_or(max_chars);
-        }
-        let score = match character {
-            '.' | '!' | '?' => 4,
-            ',' | ';' | ':' => 3,
-            ' ' | '\t' => 2,
-            '-' | '/' | '\\' => 1,
-            _ => 0,
-        };
-        if position >= min_position && score > 0 && score >= best_score {
-            best_score = score;
-            best_position = Some(position + character.len_utf16());
-        }
-        position += character.len_utf16();
-    }
-    if position <= max_chars {
-        position
-    } else {
-        best_position.unwrap_or(max_chars)
-    }
-}

@@ -1,6 +1,6 @@
 use crate::domain::{Content, Range};
 
-use super::{ExtractedEntity, ExtractedEntityFragment, ImageSource};
+use crate::extraction::{ExtractedEntity, ExtractedEntityFragment, ImageSource};
 
 pub(super) fn extract(source: &ImageSource) -> Vec<ExtractedEntity> {
     vec![ExtractedEntity {
@@ -15,13 +15,12 @@ pub(super) fn extract(source: &ImageSource) -> Vec<ExtractedEntity> {
 
 #[cfg(test)]
 mod tests {
-    use crate::domain::{Content, FileFormat, ImageContent, Range};
-
-    use super::super::{
-        ChunkOptions, ImageSource, extract as extract_source, extract_for_indexing, test_content,
-    };
     use super::extract;
-    use crate::extraction::test_metadata;
+    use crate::domain::{Content, FileFormat, ImageContent, Range};
+    use crate::extraction::{
+        ChunkOptions, ImageSource, extract as extract_source, extract_for_indexing, test_content,
+        test_metadata,
+    };
 
     fn image_source(data: Vec<u8>) -> ImageSource {
         ImageSource {

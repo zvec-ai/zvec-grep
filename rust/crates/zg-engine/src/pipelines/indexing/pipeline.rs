@@ -2622,7 +2622,9 @@ impl TimingCollector {
 
 #[cfg(test)]
 mod tests {
-    use crate::extraction::{TextSource, extract_for_indexing};
+    use crate::extraction::{
+        PdfExtractionError, PdfExtractionPort, PdfMarkdownSource, TextSource, extract_for_indexing,
+    };
     use std::collections::HashSet;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -3082,22 +3084,19 @@ mod tests {
     }
 
     #[async_trait]
-    impl crate::extraction::pdf::PdfExtractionPort for FixturePdf {
+    impl PdfExtractionPort for FixturePdf {
         async fn convert(
             &self,
             path: SourcePath,
             bytes: Arc<[u8]>,
             _signal: CancellationToken,
             _progress: Option<Arc<dyn Fn(crate::domain::model::ModelProgress) + Send + Sync>>,
-        ) -> Result<
-            crate::extraction::pdf::PdfMarkdownSource,
-            crate::extraction::pdf::PdfExtractionError,
-        > {
+        ) -> Result<PdfMarkdownSource, PdfExtractionError> {
             self.calls.fetch_add(1, Ordering::AcqRel);
             if self.fail.load(Ordering::Acquire) {
-                return Err(crate::extraction::pdf::PdfExtractionError::Runtime(
-                    EngineError::internal("PDFium runtime unavailable"),
-                ));
+                return Err(PdfExtractionError::Runtime(EngineError::internal(
+                    "PDFium runtime unavailable",
+                )));
             }
             if bytes.ends_with(b"document-failure") {
                 return Err(EngineError::invalid_argument("page 2 could not be parsed").into());
@@ -3129,7 +3128,7 @@ mod tests {
             } else {
                 source_map
             };
-            Ok(crate::extraction::pdf::PdfMarkdownSource {
+            Ok(PdfMarkdownSource {
                 warnings: if bytes.ends_with(b"native-fallback") {
                     vec![format!(
                         "{}: page 3: using native PDF text without layout filtering",

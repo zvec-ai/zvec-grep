@@ -1,12 +1,11 @@
 use crate::{
     EngineError,
-    domain::{Content, Range},
+    domain::{Content, Range, TextRange},
     utils::{byte_offset_at_utf16_ceil, byte_offset_at_utf16_floor, line_byte_offsets, utf16_len},
 };
 
-use super::{
-    ChunkOptions, ExtractedEntity, ExtractedEntityFragment, TextRange, TextSource,
-    chunking::find_line_cut, validate_formats,
+use crate::extraction::{
+    ChunkOptions, ExtractedEntity, ExtractedEntityFragment, TextSource, validate_formats,
 };
 
 const DEFAULT_TEXT_CHUNK_CHARS: usize = 3_600;
@@ -189,14 +188,41 @@ fn compute_next_start_line(
     }
 }
 
+/// Choose a UTF-16 cut position, preferring punctuation near the chunk limit.
+fn find_line_cut(line: &str, max_chars: usize) -> usize {
+    let min_position = max_chars.saturating_mul(7) / 10;
+    let mut best_position = None;
+    let mut best_score = 0;
+    let mut position = 0;
+    for character in line.chars() {
+        if position >= max_chars {
+            return best_position.unwrap_or(max_chars);
+        }
+        let score = match character {
+            '.' | '!' | '?' => 4,
+            ',' | ';' | ':' => 3,
+            ' ' | '\t' => 2,
+            '-' | '/' | '\\' => 1,
+            _ => 0,
+        };
+        if position >= min_position && score > 0 && score >= best_score {
+            best_score = score;
+            best_position = Some(position + character.len_utf16());
+        }
+        position += character.len_utf16();
+    }
+    if position <= max_chars {
+        position
+    } else {
+        best_position.unwrap_or(max_chars)
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use crate::domain::{Content, FileFormat, Range, TextRange};
-
-    use super::super::test_content;
-
-    use super::super::{ChunkOptions, test_source};
     use super::{chunk_text, extract};
+    use crate::domain::{Content, FileFormat, Range, TextRange};
+    use crate::extraction::{ChunkOptions, test_content, test_source};
 
     #[test]
     fn unicode_chunks_obey_the_budget_and_advance_at_tiny_limits() {

@@ -14,9 +14,6 @@ import tarfile
 import time
 
 
-TEST_NAME = "extraction::pdf::tests::pdf_native_layout_smoke"
-
-
 def checked_output(command, cwd):
     return subprocess.check_output(command, cwd=cwd, text=True).strip()
 
@@ -142,8 +139,10 @@ def build(source, output, target_dir=None):
         [str(binary), "--list", "--ignored"],
         env={**build_env, **runtime_env}, text=True,
     )
-    if f"{TEST_NAME}: test" not in listing.splitlines():
-        raise RuntimeError(f"Source does not expose the existing PDF driver: {TEST_NAME}")
+    drivers = [line.removesuffix(": test") for line in listing.splitlines()
+               if line.endswith("::pdf::tests::pdf_native_layout_smoke: test")]
+    if len(drivers) != 1:
+        raise RuntimeError(f"Expected one ignored PDF extraction driver, found: {drivers}")
     if sha256(ort_path) != ort_sha256:
         raise ValueError("ONNX Runtime changed while checking the extraction driver")
     if source_snapshot(source) != snapshot:
@@ -152,7 +151,7 @@ def build(source, output, target_dir=None):
         **provenance,
         "executable": str(binary),
         "executable_sha256": sha256(binary),
-        "test_name": TEST_NAME,
+        "test_name": drivers[0],
         "runtime_env": runtime_env,
         "ort_runtime": {"path": str(ort_path), "sha256": ort_sha256,
                         "source": "ORT_DYLIB_PATH" if external_ort is not None else "cargo_profile"},

@@ -2,7 +2,7 @@
 //! callers choose chunk budgets only after the searchable text is available.
 use super::{
     ChunkOptions, ExtractionOutput, SourceKind, TextSource,
-    pdf::{PdfExtractionPort, PdfExtractionService, PdfMarkdownSource},
+    extractors::pdf::{PdfExtractionPort, PdfExtractionService, PdfMarkdownSource},
 };
 use crate::{
     EngineError, ErrorReport,
@@ -40,17 +40,13 @@ impl PreparedSource {
     pub(crate) fn extract(
         &self,
         options: ChunkOptions,
-        graph: bool,
+        collect_graph: bool,
     ) -> Result<ExtractionOutput, EngineError> {
         let source: super::Source<'_> = match self {
             Self::Text(s) => s.into(),
             Self::Pdf(s) => s.into(),
         };
-        if graph {
-            super::extract_for_indexing(source, options)
-        } else {
-            super::extract_without_graph(source, options)
-        }
+        super::extractors::extract(source, options, collect_graph)
     }
     fn warnings(&self) -> Vec<String> {
         let Self::Pdf(source) = self else {
