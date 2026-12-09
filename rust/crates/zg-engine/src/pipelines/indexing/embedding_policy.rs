@@ -1,9 +1,9 @@
 //! Workspace-sensitive defaults without loading models or changing index state.
 
-use std::{collections::HashMap, path::Path};
+use std::{collections::HashMap, path::Path, time::Instant};
 
 use tokio_util::sync::CancellationToken;
-use zg_host_native::{NativeScanner, ScanRequest, ScanSnapshot, TaskControl, WorkspaceScannerPort};
+use zg_host_native::{NativeScanner, ScanRequest, TaskControl, WorkspaceScannerPort};
 
 use crate::{
     EngineError,
@@ -21,7 +21,7 @@ use crate::{
     models::{ModelError, ResolveEmbeddingReferenceOptions, resolve_embedding_reference},
 };
 
-use super::pipeline::{default_file_size_limit, map_host_error, throw_if_cancelled};
+use super::pipeline::{TimedScan, default_file_size_limit, map_host_error, throw_if_cancelled};
 
 pub(super) const CODE_MODEL: &str = "local/potion-code-16m-v2";
 const TEXT_MODEL: &str = "local/bekko-256-int8";
@@ -112,7 +112,7 @@ pub(super) async fn select_for_index(
     scan: &ScanRules,
     existing: Option<&Workspace>,
     options: &IndexOptions,
-) -> Result<(EmbeddingSelection, Option<ScanSnapshot>), EngineError> {
+) -> Result<(EmbeddingSelection, Option<TimedScan>), EngineError> {
     let configured = configured_selection(existing, options)?;
     if configured.as_ref().is_some_and(|selection| {
         options.embedding_default.is_some()
@@ -138,9 +138,10 @@ pub(super) async fn analyze(
     root: &Path,
     scan: &ScanRules,
     signal: Option<CancellationToken>,
-) -> Result<(EmbeddingAnalysis, ScanSnapshot), EngineError> {
+) -> Result<(EmbeddingAnalysis, TimedScan), EngineError> {
     throw_if_cancelled(signal.as_ref())?;
     let control = TaskControl::new(signal.clone().unwrap_or_default());
+    let started = Instant::now();
     let snapshot = scanner
         .discover(
             &ScanRequest {
@@ -151,6 +152,7 @@ pub(super) async fn analyze(
         )
         .await
         .map_err(map_host_error)?;
+    let elapsed = started.elapsed();
     let scan = scan.clone();
     tokio::task::spawn_blocking(move || {
         let mut code = EmbeddingEvidence::default();
@@ -197,7 +199,10 @@ pub(super) async fn analyze(
                 .saturating_add(file.size_bytes.min(FILE_WEIGHT_LIMIT));
         }
         throw_if_cancelled(signal.as_ref())?;
-        Ok((summarize(code, text, other_files), snapshot))
+        Ok((
+            summarize(code, text, other_files),
+            TimedScan { snapshot, elapsed },
+        ))
     })
     .await
     .map_err(|error| EngineError::internal(format!("workspace analysis worker failed: {error}")))?

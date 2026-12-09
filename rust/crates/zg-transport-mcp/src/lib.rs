@@ -226,7 +226,6 @@ pub struct IndexRuntimeSnapshot {
     pub indexed_revision: u64,
     pub active_job_id: Option<String>,
     pub job_state: Option<IndexOperationState>,
-    pub warnings: Vec<String>,
     pub progress: Option<zg_engine::api::index::progress::IndexProgress>,
     pub error: Option<IndexOperationError>,
 }
@@ -270,6 +269,11 @@ pub trait IndexOperationProvider: Send + Sync {
     }
 
     fn runtime_snapshot(&self, _root: &Path) -> Option<IndexRuntimeSnapshot> {
+        None
+    }
+
+    /// Only explicit status polls need the last manual job's warning payload.
+    fn index_warnings(&self, _root: &Path) -> Option<(String, Vec<String>)> {
         None
     }
 }
@@ -701,7 +705,8 @@ impl ZvecGrepMcpServer {
             match self.index_operations.info(&self.engine, request).await {
                 Ok(reply) => {
                     let runtime = self.index_operations.runtime_snapshot(&reply.root);
-                    info_result_to_tool_result(reply, runtime)
+                    let warnings = self.index_operations.index_warnings(&reply.root);
+                    info_result_to_tool_result(reply, runtime, warnings)
                 }
                 Err(error) => error_result(&error),
             },
@@ -1265,6 +1270,9 @@ struct IndexRuntimeStatusOutput {
     active_job_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     job_state: Option<IndexJobState>,
+    /// Manual job that produced these warnings, even after a watcher refresh.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    warning_job_id: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     warnings: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2377,9 +2385,14 @@ fn drop_result_to_result(root: &Path, removed: bool) -> CallToolResult {
 fn info_result_to_tool_result(
     reply: InfoResult,
     runtime: Option<IndexRuntimeSnapshot>,
+    warnings: Option<(String, Vec<String>)>,
 ) -> CallToolResult {
     let mut output = IndexStatusOutput::from(reply);
     output.runtime = runtime.map(IndexRuntimeStatusOutput::from);
+    if let (Some(runtime), Some((job_id, warnings))) = (&mut output.runtime, warnings) {
+        runtime.warning_job_id = Some(job_id);
+        runtime.warnings = warnings;
+    }
     structured_result(output)
 }
 
@@ -2494,7 +2507,8 @@ impl From<IndexRuntimeSnapshot> for IndexRuntimeStatusOutput {
             indexed_revision: runtime.indexed_revision,
             active_job_id: runtime.active_job_id,
             job_state: runtime.job_state.map(index_job_state),
-            warnings: runtime.warnings,
+            warning_job_id: None,
+            warnings: Vec::new(),
             progress: runtime.progress.map(|progress| IndexJobProgressOutput {
                 phase: match progress.phase {
                     zg_engine::api::index::progress::IndexProgressPhase::Scanning => "scanning",
@@ -2811,7 +2825,7 @@ mod tests {
                 status: None,
                 suggestion: Some("zg --index --rebuild".into()),
             };
-            let output = super::info_result_to_tool_result(reply, None)
+            let output = super::info_result_to_tool_result(reply, None, None)
                 .structured_content
                 .expect("status output");
             assert_schema_validates(&validator, &output);
@@ -2878,7 +2892,7 @@ mod tests {
             }),
             suggestion: None,
         };
-        let output = super::info_result_to_tool_result(reply, None)
+        let output = super::info_result_to_tool_result(reply, None, None)
             .structured_content
             .expect("status output");
         assert_schema_validates(&output_validator("zvec_grep_index_status"), &output);
@@ -3166,7 +3180,6 @@ mod tests {
             dirty_revision: 1,
             indexed_revision: 0,
             active_job_id: Some("test".into()),
-            warnings: Vec::new(),
             job_state: Some(super::IndexOperationState::Running),
             progress: Some(IndexProgress {
                 phase: IndexProgressPhase::Indexing,
@@ -3178,9 +3191,13 @@ mod tests {
             }),
             error: None,
         };
-        let output = super::info_result_to_tool_result(reply, Some(runtime))
-            .structured_content
-            .expect("status output");
+        let output = super::info_result_to_tool_result(
+            reply,
+            Some(runtime),
+            Some(("manual".into(), vec!["added code filter".into()])),
+        )
+        .structured_content
+        .expect("status output");
         let validator = output_validator("zvec_grep_index_status");
         assert_schema_validates(&validator, &output);
         let mut invalid = output;
@@ -3267,6 +3284,7 @@ mod tests {
                     status: None,
                     suggestion: None,
                 },
+                None,
                 None,
             );
             let dropped = super::drop_result_to_result(Path::new(input), true);
@@ -3887,7 +3905,6 @@ mod tests {
             dirty_revision: 0,
             indexed_revision: 0,
             active_job_id: None,
-            warnings: Vec::new(),
             job_state: Some(super::IndexOperationState::Running),
             progress: Some(IndexProgress {
                 phase: IndexProgressPhase::Indexing,

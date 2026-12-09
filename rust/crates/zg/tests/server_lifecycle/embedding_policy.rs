@@ -91,12 +91,67 @@ fn mcp_index(
             "",
         )?);
         let result = &status["result"]["structuredContent"];
-        if result["runtime"]["active_job_id"] == response["result"]["structuredContent"]["job_id"] {
-            assert_eq!(result["runtime"]["warnings"], *warnings, "{status}");
-        }
+        assert_eq!(
+            result["runtime"]["warning_job_id"], response["result"]["structuredContent"]["job_id"],
+            "{status}"
+        );
+        assert_eq!(result["runtime"]["warnings"], *warnings, "{status}");
     } else {
         assert!(warnings.is_null(), "{response}");
     }
+    Ok(())
+}
+
+#[test]
+fn background_code_filter_warning_survives_watcher_refresh() -> Result<(), Box<dyn Error>> {
+    let _permit = server_test_permit();
+    let binary = PathBuf::from(env!("CARGO_BIN_EXE_zg"));
+    let home = TempDir::new()?;
+    let (mut guard, _) = start_server(&binary, &home, "full", None, |command| {
+        isolate(command, home.path());
+    })?;
+    let port = guard.listen.parse::<SocketAddr>()?.port();
+    let root = TempDir::new()?;
+    workspace_files(root.path(), false)?;
+    let call = |name: &str| -> Result<serde_json::Value, Box<dyn Error>> {
+        let response = rpc(&modern_post(
+            port,
+            "tools/call",
+            json!({"name": name, "arguments": {"root": root.path()}}),
+            "",
+        )?);
+        Ok(response["result"]["structuredContent"].clone())
+    };
+    let submitted = call("zvec_grep_index")?;
+    let id = submitted["job_id"].as_str().expect("background job");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let status = call("zvec_grep_index_status")?;
+        let runtime = &status["runtime"];
+        if runtime["watcher_active"] == true
+            && runtime["job_state"] == "succeeded"
+            && runtime["active_job_id"] != id
+        {
+            assert_eq!(runtime["warning_job_id"], id, "{status}");
+            assert!(
+                runtime["warnings"][0]
+                    .as_str()
+                    .is_some_and(|message| message.contains("Automatically added 'code'")),
+                "{status}"
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Watcher did not settle: {status}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    mcp_index(port, root.path(), true, false)?;
+    let status = call("zvec_grep_index_status")?;
+    assert!(status["runtime"]["warnings"].is_null(), "{status}");
+    assert!(status["runtime"]["warning_job_id"].is_null(), "{status}");
+    assert_command_success(&guard.stop()?);
     Ok(())
 }
 

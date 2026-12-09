@@ -8,7 +8,7 @@ use std::{
 use std::sync::{Arc, Mutex};
 
 use tokio_util::sync::CancellationToken;
-use zg_host_native::{NativeScanner, ScanSnapshot, WorkspaceScannerPort};
+use zg_host_native::{NativeScanner, WorkspaceScannerPort};
 
 use crate::{
     EngineError,
@@ -59,7 +59,7 @@ use super::{
     embedding_policy,
     input_budget::embedding_input_budget,
     pipeline::{
-        IndexEmbeddingRuntime, IndexingContext, get_workspace_index_status,
+        IndexEmbeddingRuntime, IndexingContext, TimedScan, get_workspace_index_status,
         index_workspace_with_snapshot, workspace_index_status_from_files,
     },
 };
@@ -331,7 +331,7 @@ impl WorkspaceIndexService {
         extractor: crate::extraction::ExtractionService,
         options: &IndexOptions,
         home_lock: Arc<LockGuard>,
-        snapshot: Option<ScanSnapshot>,
+        snapshot: Option<TimedScan>,
     ) -> Result<(IndexResult, Option<IndexProgress>), EngineError> {
         let storage_path = if rebuilding {
             workspace.layout().staged_index_dir()
@@ -390,7 +390,8 @@ impl WorkspaceIndexService {
                 }
             })
         });
-        let result = index_workspace_with_snapshot(
+        // Keep the indexing future out of the stack frame of queries that refresh.
+        let result = Box::pin(index_workspace_with_snapshot(
             &IndexingContext {
                 workspace,
                 storage: &writer.session.storage,
@@ -403,7 +404,7 @@ impl WorkspaceIndexService {
                 changes: &options.changes,
             },
             snapshot,
-        )
+        ))
         .await;
         // Cross-file resolution runs once per pass, after every file snapshot is
         // durable. A failed sweep degrades to "still pending": unresolved

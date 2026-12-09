@@ -142,9 +142,15 @@ pub(super) async fn index_workspace(
     index_workspace_with_snapshot(context, None).await
 }
 
+/// Discovery reused from workspace analysis still belongs to the first scan.
+pub(super) struct TimedScan {
+    pub snapshot: ScanSnapshot,
+    pub elapsed: Duration,
+}
+
 pub(super) async fn index_workspace_with_snapshot(
     context: &IndexingContext<'_>,
-    snapshot: Option<ScanSnapshot>,
+    snapshot: Option<TimedScan>,
 ) -> Result<IndexResult, EngineError> {
     validate_context(context)?;
     let extraction_operation = ExtractionOperation::new(context.extractor);
@@ -155,6 +161,14 @@ pub(super) async fn index_workspace_with_snapshot(
     let context = &operation_context;
     let started = Instant::now();
     let mut timings = TimingCollector::default();
+    let (snapshot, discovery_time) = match snapshot {
+        Some(scan) => {
+            // Classification below records the file count for each pass.
+            timings.record("index_scan", scan.elapsed, 0);
+            (Some(scan.snapshot), scan.elapsed)
+        }
+        None => (None, Duration::ZERO),
+    };
     let mut model_prepared = false;
 
     let first = run_index_pass(
@@ -219,31 +233,21 @@ pub(super) async fn index_workspace_with_snapshot(
     })?;
     timings.record("index_optimize", finalize_started.elapsed(), 1);
 
-    let mut result = build_index_result(&passes, started.elapsed(), timings);
+    let mut result = build_index_result(&passes, started.elapsed() + discovery_time, timings);
     result.warnings = extraction_operation.warnings();
-    if result.files_failed > 0 {
-        report(
-            context,
-            IndexProgress {
-                phase: IndexProgressPhase::Done,
-                files_total: Some(final_pass.diff.pending_count()),
-                files_indexed: Some(final_pass.stats.files_indexed),
-                files_failed: Some(result.files_failed),
-                detail: Some("indexing completed with failed files".to_owned()),
-                embedding: None,
-            },
-        );
-        return Ok(result);
-    }
-
+    let detail = if result.files_failed > 0 {
+        "indexing completed with failed files"
+    } else {
+        DETAIL_INDEXING_COMPLETE
+    };
     report(
         context,
         IndexProgress {
             phase: IndexProgressPhase::Done,
             files_total: Some(final_pass.diff.pending_count()),
             files_indexed: Some(final_pass.stats.files_indexed),
-            files_failed: Some(0),
-            detail: Some(DETAIL_INDEXING_COMPLETE.to_owned()),
+            files_failed: Some(result.files_failed),
+            detail: Some(detail.to_owned()),
             embedding: None,
         },
     );
@@ -3091,6 +3095,40 @@ mod tests {
         })
         .await
         .expect("index workspace");
+    }
+
+    #[tokio::test]
+    async fn reused_discovery_counts_toward_scan_and_total_time() {
+        let directory = tempdir().expect("workspace");
+        let scanner = RecordingScanner::new();
+        let result = index_workspace_with_snapshot(
+            &IndexingContext {
+                workspace: &workspace(directory.path()),
+                storage: &MemoryStorage::default(),
+                scanner: &scanner,
+                extractor: &crate::extraction::ExtractionService::default(),
+                embedding_models: &[&ConcurrentModel::new()],
+                embedding_concurrency: None,
+                on_progress: None,
+                signal: None,
+                changes: &[],
+            },
+            Some(TimedScan {
+                snapshot: ScanSnapshot::default(),
+                elapsed: Duration::from_secs(60),
+            }),
+        )
+        .await
+        .expect("index with precomputed discovery");
+        let scan = result
+            .timings
+            .iter()
+            .find(|entry| entry.name == "index_scan")
+            .expect("scan");
+        assert!(scanner.requests.lock().expect("requests").is_empty());
+        assert!(scan.duration_micros >= 60_000_000);
+        assert!(result.duration_micros >= scan.duration_micros);
+        assert_eq!(scan.count, Some(0));
     }
 
     #[derive(Clone)]

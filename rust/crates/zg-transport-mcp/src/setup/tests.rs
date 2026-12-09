@@ -140,7 +140,6 @@ impl IndexOperationProvider for Jobs {
             dirty_revision: 0,
             indexed_revision: 0,
             active_job_id: Some("setup-job".into()),
-            warnings: Vec::new(),
             job_state: Some(if error.is_some() {
                 IndexOperationState::Failed
             } else {

@@ -88,6 +88,8 @@ struct CachedIndexStatus {
     /// Invalidating a snapshot does not repair the unfinished files it observed.
     needs_repair: bool,
     job: Option<(uuid::Uuid, JobState)>,
+    /// Watcher reconciliation can replace the active job before a client polls.
+    last_manual_job: Option<uuid::Uuid>,
 }
 
 impl CachedIndexStatus {
@@ -1108,6 +1110,14 @@ impl IndexOperationProvider for WorkspaceRuntimeManager {
             .map_err(WorkspaceRuntimeError::into_engine_error)
     }
 
+    fn index_warnings(&self, root: &Path) -> Option<(String, Vec<String>)> {
+        let canonical_root = std::fs::canonicalize(root).ok()?;
+        let runtime = lock(&self.inner.runtimes).get(&canonical_root).cloned()?;
+        let id = lock(&runtime.index_status).last_manual_job?;
+        let warnings = self.inner.scheduler.warnings(id);
+        (!warnings.is_empty()).then(|| (id.to_string(), warnings))
+    }
+
     fn runtime_snapshot(&self, root: &Path) -> Option<IndexRuntimeSnapshot> {
         let canonical_root = std::fs::canonicalize(root).ok()?;
         let runtime = lock(&self.inner.runtimes).get(&canonical_root).cloned()?;
@@ -1135,11 +1145,6 @@ impl IndexOperationProvider for WorkspaceRuntimeManager {
             indexed_revision: snapshot.indexed_revision,
             active_job_id: job.as_ref().map(|job| job.id.to_string()),
             job_state: job.as_ref().map(|job| operation_state(job.state)),
-            warnings: job
-                .as_ref()
-                .filter(|job| job.state == JobState::Succeeded)
-                .map(|job| self.inner.scheduler.warnings(job.id))
-                .unwrap_or_default(),
             progress: job.as_ref().and_then(|job| job.progress.clone()),
             error: job.and_then(|job| {
                 job.error.map(|error| IndexOperationError {
