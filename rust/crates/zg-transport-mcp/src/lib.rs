@@ -737,12 +737,15 @@ impl ZvecGrepMcpServer {
 fn list_argument_example(tool: &str, field: &str) -> Option<&'static str> {
     match (tool, field) {
         (
-            AGENT_TOOL_NAME | "zvec_grep_callers" | "zvec_grep_callees",
+            AGENT_TOOL_NAME | "zvec_grep_callers" | "zvec_grep_callees" | "zvec_grep_index",
             "globs" | "insensitiveGlobs",
         ) => Some(r#"["src/**"]"#),
         (AGENT_TOOL_NAME, "queries" | "fts" | "vector") => Some(r#"["parse request"]"#),
         (AGENT_TOOL_NAME, "fileTypes" | "excludedFileTypes") => Some(r#"["ts"]"#),
-        (AGENT_TOOL_NAME, "includedFormats" | "excludedFormats") => Some(r#"["rust"]"#),
+        (AGENT_TOOL_NAME | "zvec_grep_index", "includedFormats" | "excludedFormats") => {
+            Some(r#"["rust"]"#)
+        }
+        ("zvec_grep_index", "ignoreFiles") => Some(r#"[".gitignore"]"#),
         (AGENT_TOOL_NAME, "categories" | "excludedCategories") => Some(r#"["code"]"#),
         _ => None,
     }
@@ -880,15 +883,6 @@ pub struct GlobInput {
     pub case_insensitive: bool,
 }
 
-impl From<GlobInput> for GlobRule {
-    fn from(value: GlobInput) -> Self {
-        Self {
-            pattern: value.pattern,
-            case_insensitive: value.case_insensitive,
-        }
-    }
-}
-
 impl From<GlobRule> for GlobInput {
     fn from(value: GlobRule) -> Self {
         Self {
@@ -896,15 +890,6 @@ impl From<GlobRule> for GlobInput {
             case_insensitive: value.case_insensitive,
         }
     }
-}
-
-/// Public string/list globs plus the existing typed-rule extension.
-#[derive(Clone, Debug, Deserialize, JsonSchema)]
-#[serde(untagged)]
-pub enum GlobListInput {
-    One(String),
-    Strings(Vec<String>),
-    Rules(Vec<GlobInput>),
 }
 
 // Advertise optional scalars and lists using a single schema type. Some tool
@@ -1049,13 +1034,17 @@ pub struct IndexInput {
     #[schemars(extend("type" = "boolean"))]
     pub reset_paths: Option<bool>,
     /// Persist file-name formats to include, such as rust or markdown; omitted keeps the saved list.
-    pub included_formats: Option<PathListInput>,
+    #[schemars(length(max = 128), inner(length(max = 1024)), extend("type" = "array"))]
+    pub included_formats: Option<Vec<String>>,
     /// Persist file-name formats to exclude; an empty list clears this restriction.
-    pub excluded_formats: Option<PathListInput>,
-    #[schemars(length(max = 128))]
-    pub globs: Option<GlobListInput>,
+    #[schemars(length(max = 128), inner(length(max = 1024)), extend("type" = "array"))]
+    pub excluded_formats: Option<Vec<String>>,
+    /// Case-sensitive path rules. Omit to keep existing rules or pass [] to clear them.
+    #[schemars(length(max = 128), inner(length(max = 1024)), extend("type" = "array"))]
+    pub globs: Option<Vec<String>>,
     /// Ordered case-insensitive rg glob rules, applied after globs.
-    pub insensitive_globs: Option<PathListInput>,
+    #[schemars(length(max = 128), inner(length(max = 1024)), extend("type" = "array"))]
+    pub insensitive_globs: Option<Vec<String>>,
     #[schemars(extend("type" = "boolean"))]
     pub include_hidden: Option<bool>,
     /// Apply built-in exclusions and discovered ignore files; explicit ignore files stay active.
@@ -1064,7 +1053,9 @@ pub struct IndexInput {
     /// Whether indexing scans nested Git repositories and submodules.
     #[schemars(extend("type" = "boolean"))]
     pub nested_git: Option<bool>,
-    pub ignore_files: Option<PathListInput>,
+    /// Ignore files relative to the workspace root. Omit to keep the saved list.
+    #[schemars(length(max = 128), inner(length(max = 1024)), extend("type" = "array"))]
+    pub ignore_files: Option<Vec<String>>,
     #[serde(default, deserialize_with = "deserialize_optional_update")]
     pub max_depth: Option<Option<usize>>,
     /// Maximum file size in bytes; zero excludes all files, null clears the saved limit.
@@ -1448,42 +1439,6 @@ struct ModelStatusOutput {
     active_leases: usize,
 }
 
-#[derive(Clone, Debug, Deserialize, JsonSchema)]
-#[serde(untagged)]
-pub enum PathListInput {
-    One(#[schemars(length(max = 1024))] String),
-    Many(#[schemars(length(max = 128), inner(length(max = 1024)))] Vec<String>),
-}
-
-impl PathListInput {
-    fn normalized(self, name: &str) -> Result<Vec<String>, String> {
-        let values = match self {
-            Self::One(value) => vec![value],
-            Self::Many(values) => values,
-        };
-        if values.len() > MAX_PATH_FILTERS {
-            return Err(format!("{name} accepts at most {MAX_PATH_FILTERS} values"));
-        }
-        for value in &values {
-            validate_text(
-                name,
-                value,
-                0,
-                if name == "queries" || name == "fts" || name == "vector" {
-                    MAX_QUERY_CHARS
-                } else {
-                    MAX_PATH_CHARS
-                },
-            )?;
-        }
-        Ok(values
-            .into_iter()
-            .map(|value| value.trim().to_owned())
-            .filter(|value| !value.is_empty())
-            .collect())
-    }
-}
-
 #[derive(Clone, Copy, Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum DeviceInput {
@@ -1539,92 +1494,37 @@ const fn default_auto_update() -> bool {
     true
 }
 
-fn normalize_index_globs(
-    input: Option<GlobListInput>,
-    insensitive: Option<PathListInput>,
-) -> Result<ScanRulesUpdate, String> {
-    let complete_globs = matches!(&input, Some(GlobListInput::Rules(_)));
-    let (globs, sensitive_globs, insensitive_globs) = if complete_globs {
-        (normalize_globs(input, insensitive)?, None, None)
-    } else {
-        (
-            None,
-            normalize_globs(input, None)?,
-            normalize_globs(None, insensitive)?,
-        )
-    };
-    if globs.as_ref().map_or(0, Vec::len)
-        + sensitive_globs.as_ref().map_or(0, Vec::len)
-        + insensitive_globs.as_ref().map_or(0, Vec::len)
-        > MAX_PATH_FILTERS
-    {
+fn normalize_glob_groups(
+    input: Option<Vec<String>>,
+    insensitive: Option<Vec<String>>,
+) -> Result<(Vec<GlobRule>, Vec<GlobRule>), String> {
+    let sensitive = normalize_path_list(input, "globs")?;
+    let insensitive = normalize_path_list(insensitive, "insensitiveGlobs")?;
+    if sensitive.len() + insensitive.len() > MAX_PATH_FILTERS {
         return Err(format!("globs accepts at most {MAX_PATH_FILTERS} values"));
     }
-    Ok(ScanRulesUpdate {
-        globs,
-        sensitive_globs,
-        insensitive_globs,
-        ..Default::default()
-    })
+    let rules = |patterns: Vec<String>, case_insensitive| {
+        patterns
+            .into_iter()
+            .map(|pattern| GlobRule {
+                pattern,
+                case_insensitive,
+            })
+            .collect()
+    };
+    Ok((rules(sensitive, false), rules(insensitive, true)))
 }
 
 fn normalize_globs(
-    input: Option<GlobListInput>,
-    insensitive: Option<PathListInput>,
-) -> Result<Option<Vec<GlobRule>>, String> {
-    let input = input
-        .map(|input| {
-            Ok::<_, String>(match input {
-                GlobListInput::One(pattern) => {
-                    normalize_path_list(Some(PathListInput::One(pattern)), "globs")?
-                        .into_iter()
-                        .map(|pattern| GlobInput {
-                            pattern,
-                            case_insensitive: false,
-                        })
-                        .collect()
-                }
-                GlobListInput::Strings(patterns) => {
-                    normalize_path_list(Some(PathListInput::Many(patterns)), "globs")?
-                        .into_iter()
-                        .map(|pattern| GlobInput {
-                            pattern,
-                            case_insensitive: false,
-                        })
-                        .collect()
-                }
-                GlobListInput::Rules(rules) => rules,
-            })
-        })
-        .transpose()?;
-    let input = if let Some(insensitive) = insensitive {
-        let mut rules = input.unwrap_or_default();
-        rules.extend(
-            normalize_path_list(Some(insensitive), "insensitiveGlobs")?
-                .into_iter()
-                .map(|pattern| GlobInput {
-                    pattern,
-                    case_insensitive: true,
-                }),
-        );
-        Some(rules)
-    } else {
-        input
-    };
-    input
-        .map(|rules| {
-            if rules.len() > MAX_PATH_FILTERS {
-                return Err(format!("globs accepts at most {MAX_PATH_FILTERS} values"));
-            }
-            for rule in &rules {
-                validate_text("glob pattern", &rule.pattern, 1, MAX_PATH_CHARS)?;
-            }
-            Ok(rules.into_iter().map(Into::into).collect())
-        })
-        .transpose()
+    input: Option<Vec<String>>,
+    insensitive: Option<Vec<String>>,
+) -> Result<Vec<GlobRule>, String> {
+    let (mut rules, insensitive) = normalize_glob_groups(input, insensitive)?;
+    rules.extend(insensitive);
+    Ok(rules)
 }
 
-fn normalize_types(input: Option<PathListInput>, field: &str) -> Result<Vec<String>, String> {
+fn normalize_types(input: Option<Vec<String>>, field: &str) -> Result<Vec<String>, String> {
     let mut builder = ignore::types::TypesBuilder::new();
     builder.add_defaults();
     let definitions = builder.definitions();
@@ -1663,30 +1563,26 @@ fn normalize_types(input: Option<PathListInput>, field: &str) -> Result<Vec<Stri
 }
 
 fn normalize_formats(
-    input: Option<PathListInput>,
+    input: Option<Vec<String>>,
     field: &str,
 ) -> Result<Option<Vec<FileFormat>>, String> {
     normalize_filter_names(input, field, FileFormat::parse)
 }
 
 fn normalize_categories(
-    input: Option<PathListInput>,
+    input: Option<Vec<String>>,
     field: &str,
 ) -> Result<Option<Vec<FileCategory>>, String> {
     normalize_filter_names(input, field, FileCategory::parse)
 }
 
 fn normalize_filter_names<T>(
-    input: Option<PathListInput>,
+    input: Option<Vec<String>>,
     field: &str,
     parse: fn(&str) -> Option<T>,
 ) -> Result<Option<Vec<T>>, String> {
     input
-        .map(|input| {
-            let values = match input {
-                PathListInput::One(value) => vec![value],
-                PathListInput::Many(values) => values,
-            };
+        .map(|values| {
             if values.len() > MAX_PATH_FILTERS {
                 return Err(format!("{field} accepts at most {MAX_PATH_FILTERS} values"));
             }
@@ -1708,11 +1604,7 @@ impl RelationshipInput {
             root: Some(root),
             symbol: self.symbol,
             kinds: Some(vec![zg_engine::api::relationships::GraphEdgeKind::Calls]),
-            globs: normalize_globs(
-                self.globs.map(GlobListInput::Strings),
-                self.insensitive_globs.map(PathListInput::Many),
-            )?
-            .unwrap_or_default(),
+            globs: normalize_globs(self.globs, self.insensitive_globs)?,
             limit: self.limit,
             ..RelationshipOptions::default()
         };
@@ -1779,33 +1671,20 @@ impl SearchInput {
             trace: self.trace.unwrap_or(false),
             prefer_symbol: self.prefer_symbol.unwrap_or(false),
             filter: QueryFilter {
-                file_types: normalize_types(self.file_types.map(PathListInput::Many), "fileTypes")?,
+                file_types: normalize_types(self.file_types, "fileTypes")?,
                 excluded_file_types: normalize_types(
-                    self.excluded_file_types.map(PathListInput::Many),
+                    self.excluded_file_types,
                     "excludedFileTypes",
                 )?,
-                globs: normalize_globs(
-                    self.globs.map(GlobListInput::Strings),
-                    self.insensitive_globs.map(PathListInput::Many),
-                )?
-                .unwrap_or_default(),
-                included_formats: normalize_formats(
-                    self.included_formats.map(PathListInput::Many),
-                    "includedFormats",
-                )?
-                .unwrap_or_default(),
-                excluded_formats: normalize_formats(
-                    self.excluded_formats.map(PathListInput::Many),
-                    "excludedFormats",
-                )?
-                .unwrap_or_default(),
-                categories: normalize_categories(
-                    self.categories.map(PathListInput::Many),
-                    "categories",
-                )?
-                .unwrap_or_default(),
+                globs: normalize_globs(self.globs, self.insensitive_globs)?,
+                included_formats: normalize_formats(self.included_formats, "includedFormats")?
+                    .unwrap_or_default(),
+                excluded_formats: normalize_formats(self.excluded_formats, "excludedFormats")?
+                    .unwrap_or_default(),
+                categories: normalize_categories(self.categories, "categories")?
+                    .unwrap_or_default(),
                 excluded_categories: normalize_categories(
-                    self.excluded_categories.map(PathListInput::Many),
+                    self.excluded_categories,
                     "excludedCategories",
                 )?
                 .unwrap_or_default(),
@@ -1875,8 +1754,13 @@ impl IndexInput {
             }
         }
 
-        let glob_update = normalize_index_globs(self.globs, self.insensitive_globs)?;
+        // A missing list keeps its saved rules. An explicit [] clears just that list.
+        let update_sensitive = self.globs.is_some();
+        let update_insensitive = self.insensitive_globs.is_some();
+        let (sensitive, insensitive) = normalize_glob_groups(self.globs, self.insensitive_globs)?;
         let scan = ScanRulesUpdate {
+            sensitive_globs: update_sensitive.then_some(sensitive),
+            insensitive_globs: update_insensitive.then_some(insensitive),
             included_formats: normalize_formats(self.included_formats, "includedFormats")?,
             excluded_formats: normalize_formats(self.excluded_formats, "excludedFormats")?,
             include_hidden: self.include_hidden,
@@ -1892,7 +1776,7 @@ impl IndexInput {
             max_depth: self.max_depth,
             max_file_size_bytes: self.max_file_size_bytes,
             follow_symlinks: self.follow_symlinks,
-            ..glob_update
+            ..Default::default()
         };
         if let Some(paths) = &scan.ignore_files {
             validate_scoped_paths(&root, paths, "ignore file")?;
@@ -2187,26 +2071,31 @@ fn normalize_optional_one(value: Option<String>, name: &str) -> Result<Vec<Strin
 }
 
 fn normalize_query_list(value: Option<Vec<String>>, name: &str) -> Result<Vec<String>, String> {
+    normalize_string_list(value, name, MAX_QUERY_GROUPS, MAX_QUERY_CHARS)
+}
+
+fn normalize_path_list(value: Option<Vec<String>>, name: &str) -> Result<Vec<String>, String> {
+    normalize_string_list(value, name, MAX_PATH_FILTERS, MAX_PATH_CHARS)
+}
+
+fn normalize_string_list(
+    value: Option<Vec<String>>,
+    name: &str,
+    max_items: usize,
+    max_chars: usize,
+) -> Result<Vec<String>, String> {
     let values = value.unwrap_or_default();
-    if values.len() > MAX_QUERY_GROUPS {
-        return Err(format!("{name} accepts at most {MAX_QUERY_GROUPS} values"));
+    if values.len() > max_items {
+        return Err(format!("{name} accepts at most {max_items} values"));
     }
     for value in &values {
-        validate_text(name, value, 0, MAX_QUERY_CHARS)?;
+        validate_text(name, value, 0, max_chars)?;
     }
     Ok(values
         .into_iter()
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty())
         .collect())
-}
-
-fn normalize_path_list(value: Option<PathListInput>, name: &str) -> Result<Vec<String>, String> {
-    let values = value.map_or_else(|| Ok(Vec::new()), |value| value.normalized(name))?;
-    for value in &values {
-        validate_text(name, value, 0, MAX_PATH_CHARS)?;
-    }
-    Ok(values)
 }
 
 fn validate_text(name: &str, value: &str, min: usize, max: usize) -> Result<(), String> {
@@ -2742,7 +2631,7 @@ mod tests {
             assert!(request.filter.included_formats.is_empty());
         }
         let index: IndexInput = serde_json::from_value(
-            serde_json::json!({"root":test_root(), "globs":"*.h", "follow":true}),
+            serde_json::json!({"root":test_root(), "globs":["*.h"], "follow":true}),
         )
         .expect("index");
         let IndexToolRequest::Index { options, wait, .. } = index.into_request().expect("mapping")
@@ -3425,11 +3314,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn search_and_relationship_list_contract() {
+    async fn mcp_string_list_contract() {
         use rmcp::{ServiceExt, model::CallToolRequestParams};
         use serde_json::json;
 
-        let server = ZvecGrepMcpServer::agent_direct(Arc::new(ZvecGrep::new()));
+        let server =
+            ZvecGrepMcpServer::full_direct(Arc::new(ZvecGrep::new()), Arc::new(FixedStatus));
         let tools = server.listed_tools();
         let (server_io, client_io) = tokio::io::duplex(8192);
         let task = tokio::spawn(async move {
@@ -3441,7 +3331,10 @@ mod tests {
                 .await
         });
         let client = ().serve(client_io).await.expect("client");
-        for name in super::AGENT_TOOL_NAMES {
+        for name in super::AGENT_TOOL_NAMES
+            .into_iter()
+            .chain(["zvec_grep_index"])
+        {
             let tool = tools.iter().find(|tool| tool.name == name).expect("tool");
             let schema = &tool.input_schema;
             let required = schema["required"].as_array().expect("required");
@@ -3459,12 +3352,17 @@ mod tests {
                     "excludedCategories",
                 ]);
                 json!({"root": test_root(), "query": "run"})
+            } else if name == "zvec_grep_index" {
+                fields.extend(["ignoreFiles", "includedFormats", "excludedFormats"]);
+                json!({"root": test_root()})
             } else {
                 json!({"root": test_root(), "symbol": "run"})
             };
             let accepts = |value| {
                 if name == AGENT_TOOL_NAME {
                     serde_json::from_value::<SearchInput>(value).is_ok()
+                } else if name == "zvec_grep_index" {
+                    serde_json::from_value::<IndexInput>(value).is_ok()
                 } else {
                     serde_json::from_value::<super::RelationshipInput>(value).is_ok()
                 }
@@ -3802,7 +3700,7 @@ mod tests {
         let input: IndexInput = serde_json::from_value(serde_json::json!({
             "root": test_root(),
             "includedFormats": ["rust", "typescript"],
-            "excludedFormats": "json"
+            "excludedFormats": ["json"]
         }))
         .expect("index formats");
         let IndexToolRequest::Index { options, .. } = input.into_request().expect("index request")
@@ -3864,40 +3762,61 @@ mod tests {
     }
 
     #[test]
-    fn typed_index_globs_replace_the_complete_saved_list() {
-        let parsed: IndexInput = serde_json::from_value(serde_json::json!({
-            "root": test_root(),
-            "globs": [{"pattern": "*.MD", "caseInsensitive": true}, {"pattern": "secret/**"}],
-            "insensitiveGlobs": ["notes/**"]
-        }))
-        .expect("typed globs");
-        let IndexToolRequest::Index { options, .. } = parsed.into_request().expect("request")
-        else {
-            panic!("index request expected");
+    fn index_lists_preserve_saved_rules_on_null_and_clear_on_empty_arrays() {
+        use serde_json::json;
+        let request = |mut args: serde_json::Value| {
+            args["root"] = json!(test_root());
+            let input: IndexInput = serde_json::from_value(args).expect("index input");
+            let IndexToolRequest::Index { options, .. } =
+                input.into_request().expect("index request")
+            else {
+                panic!("index request expected");
+            };
+            options.scan
         };
-        let scan = super::ScanRulesUpdate {
-            globs: Some(vec![super::GlobRule {
-                pattern: "!secret/**".to_owned(),
+        let mut initial = request(json!({
+            "includedFormats": ["rust"], "excludedFormats": ["json"], "ignoreFiles": [".ignore"]
+        }));
+        // Saved rules can interleave both case modes even though new requests use two lists.
+        initial.globs = Some(vec![
+            super::GlobRule {
+                pattern: "*.MD".to_owned(),
                 case_insensitive: true,
-            }]),
-            ..Default::default()
-        }
-        .apply(&super::ScanRules::default())
-        .expect("saved scan rules");
-        let scan = options.scan.apply(&scan).expect("updated scan rules");
+            },
+            super::GlobRule::from("secret/**"),
+            super::GlobRule {
+                pattern: "notes/**".to_owned(),
+                case_insensitive: true,
+            },
+        ]);
+        let initial = initial.apply(&super::ScanRules::default()).expect("save");
+        let saved: super::ScanRules =
+            serde_json::from_value(serde_json::to_value(&initial).expect("persist"))
+                .expect("reload");
+        assert_eq!(saved, initial);
+        let unchanged = request(json!({
+            "globs": null, "insensitiveGlobs": null, "ignoreFiles": null,
+            "includedFormats": null, "excludedFormats": null
+        }));
+        assert_eq!(unchanged, request(json!({})));
+        assert_eq!(unchanged.apply(&saved).expect("preserve"), saved);
+        let status =
+            serde_json::to_value(super::RootSpecOutput::new(&test_root(), &saved)).expect("status");
         assert_eq!(
-            scan.globs(),
-            vec![
-                super::GlobRule {
-                    pattern: "*.MD".to_owned(),
-                    case_insensitive: true
-                },
-                super::GlobRule::from("secret/**"),
-                super::GlobRule {
-                    pattern: "notes/**".to_owned(),
-                    case_insensitive: true
-                },
-            ]
+            status["glob_rules"],
+            json!([
+                {"pattern": "*.MD", "caseInsensitive": true},
+                {"pattern": "secret/**", "caseInsensitive": false},
+                {"pattern": "notes/**", "caseInsensitive": true}
+            ])
+        );
+        let cleared = request(json!({
+            "globs": [], "insensitiveGlobs": [], "ignoreFiles": [],
+            "includedFormats": [], "excludedFormats": []
+        }));
+        assert_eq!(
+            cleared.apply(&saved).expect("clear"),
+            super::ScanRules::default()
         );
     }
 
@@ -4123,7 +4042,12 @@ mod tests {
         assert!(debug);
         assert_eq!(request.root, Some(test_root()));
         assert_eq!(
-            request.scan.globs.as_ref().expect("valid test fixture")[0].pattern,
+            request
+                .scan
+                .sensitive_globs
+                .as_ref()
+                .expect("valid test fixture")[0]
+                .pattern,
             "*.rs"
         );
         assert_eq!(
@@ -4319,10 +4243,7 @@ mod tests {
             reset_paths: None,
             included_formats: None,
             excluded_formats: None,
-            globs: Some(super::GlobListInput::Rules(vec![super::GlobInput {
-                pattern: "*.rs".to_owned(),
-                case_insensitive: false,
-            }])),
+            globs: Some(vec!["*.rs".to_owned()]),
             insensitive_globs: None,
             include_hidden: None,
             use_default_ignores: None,
