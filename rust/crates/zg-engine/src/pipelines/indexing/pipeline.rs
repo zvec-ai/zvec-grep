@@ -14,11 +14,8 @@ use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use zg_host_native::{
     DiscoveredFile, HostError, HostErrorSite, ReadBatchRequest, RootSpec, ScanRequest,
-    SourceFile as HostSource, TaskControl, WorkspaceScannerPort,
+    ScanSnapshot, SourceFile as HostSource, TaskControl, WorkspaceScannerPort,
 };
-
-#[cfg(test)]
-use zg_host_native::ScanSnapshot;
 
 use crate::{
     EngineError, ErrorSite,
@@ -138,8 +135,16 @@ pub(crate) struct IndexingContext<'context> {
     pub changes: &'context [WorkspaceChange],
 }
 
-pub(crate) async fn index_workspace(
+#[cfg(test)]
+pub(super) async fn index_workspace(
     context: &IndexingContext<'_>,
+) -> Result<IndexResult, EngineError> {
+    index_workspace_with_snapshot(context, None).await
+}
+
+pub(super) async fn index_workspace_with_snapshot(
+    context: &IndexingContext<'_>,
+    snapshot: Option<ScanSnapshot>,
 ) -> Result<IndexResult, EngineError> {
     validate_context(context)?;
     let extraction_operation = ExtractionOperation::new(context.extractor);
@@ -152,7 +157,15 @@ pub(crate) async fn index_workspace(
     let mut timings = TimingCollector::default();
     let mut model_prepared = false;
 
-    let first = run_index_pass(context, &mut timings, None, &[], &mut model_prepared).await?;
+    let first = run_index_pass(
+        context,
+        &mut timings,
+        snapshot,
+        None,
+        &[],
+        &mut model_prepared,
+    )
+    .await?;
     let mut passes = vec![first];
     if passes[0].stats.files_failed > 0 {
         let succeeded = passes[0].stats.files_indexed;
@@ -175,6 +188,7 @@ pub(crate) async fn index_workspace(
             run_index_pass(
                 context,
                 &mut timings,
+                None,
                 Some(ProgressBase {
                     files_succeeded: succeeded,
                     files_total,
@@ -411,6 +425,7 @@ impl ScannedFile {
 async fn run_index_pass(
     context: &IndexingContext<'_>,
     timings: &mut TimingCollector,
+    snapshot: Option<ScanSnapshot>,
     progress_base: Option<ProgressBase>,
     retry_paths: &[PathBuf],
     model_prepared: &mut bool,
@@ -445,17 +460,20 @@ async fn run_index_pass(
     let existing = scope.filter_stored(root, &all_stored);
     let scan_started = Instant::now();
     let control = task_control(context.signal.clone());
-    let snapshot = context
-        .scanner
-        .discover(
-            &ScanRequest {
-                roots: vec![host_root(context.workspace)?],
-                scope_paths: scope.scan_paths(),
-            },
-            &control,
-        )
-        .await
-        .map_err(map_host_error)?;
+    let snapshot = match snapshot {
+        Some(snapshot) => snapshot,
+        None => context
+            .scanner
+            .discover(
+                &ScanRequest {
+                    roots: vec![host_root(context.workspace)?],
+                    scope_paths: scope.scan_paths(),
+                },
+                &control,
+            )
+            .await
+            .map_err(map_host_error)?,
+    };
     let (scanned, classification_skips) =
         classify_files(context.workspace, snapshot.files, &all_stored, &control).await?;
     let (mut skipped, mut skipped_counts) =

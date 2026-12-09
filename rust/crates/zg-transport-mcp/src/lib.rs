@@ -226,6 +226,7 @@ pub struct IndexRuntimeSnapshot {
     pub indexed_revision: u64,
     pub active_job_id: Option<String>,
     pub job_state: Option<IndexOperationState>,
+    pub warnings: Vec<String>,
     pub progress: Option<zg_engine::api::index::progress::IndexProgress>,
     pub error: Option<IndexOperationError>,
 }
@@ -978,8 +979,11 @@ pub struct IndexInput {
     pub fts_lang: Option<String>,
     /// Full-text tokenizer for this workspace. New indexes inherit the global tokenizer (default: standard), including when only filters or extra parameters are set. Compatible indexes keep their saved analysis. Changes require rebuild.
     pub fts_tokenizer: Option<String>,
-    /// Ordered native full-text filter names replacing the saved list. An empty list disables filters.
+    /// Ordered native full-text filters before automatic code detection. To disable all filters, set [] and autoCodeFilter to false.
     pub fts_filters: Option<Vec<String>>,
+    /// Prepend code on code-dominant first builds and rebuilds (default true). Does not remove an existing code filter.
+    #[schemars(extend("type" = "boolean"))]
+    pub auto_code_filter: Option<bool>,
     /// Extra full-text analysis parameters replacing the saved object. Use an empty object to clear parameters.
     /// Jieba dictionary paths must be absolute.
     pub fts_extra_params: Option<serde_json::Map<String, serde_json::Value>>,
@@ -1111,6 +1115,8 @@ struct IndexOutput {
     error: Option<IndexJobErrorOutput>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     failed_files: Vec<FailedFileOutput>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    warnings: Vec<String>,
     /// Completed indexing statistics, timings and skipped files when debug is requested.
     #[serde(skip_serializing_if = "Option::is_none")]
     debug: Option<serde_json::Value>,
@@ -1259,6 +1265,8 @@ struct IndexRuntimeStatusOutput {
     active_job_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     job_state: Option<IndexJobState>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    warnings: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     progress: Option<IndexJobProgressOutput>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1896,6 +1904,7 @@ impl IndexInput {
                 root: Some(root),
                 rebuild: self.rebuild.unwrap_or(false),
                 graph_indexing: self.graph_indexing,
+                auto_code_filter: self.auto_code_filter,
                 fts: zg_engine::config::fts_languages::resolve(
                     self.fts_lang.as_deref(),
                     self.fts_tokenizer,
@@ -1927,6 +1936,7 @@ impl IndexInput {
             || self.fts_lang.is_some()
             || self.fts_tokenizer.is_some()
             || self.fts_filters.is_some()
+            || self.auto_code_filter.is_some()
             || self.fts_extra_params.is_some()
             || self.reset_paths.is_some()
             || self.included_formats.is_some()
@@ -2310,6 +2320,11 @@ fn index_operation_to_result(reply: &IndexOperationResult, debug: bool) -> CallT
         action: Some(IndexActionOutput::Index),
         dropped: None,
         error: reply.error.as_ref().map(index_job_error_output),
+        warnings: reply
+            .result
+            .as_ref()
+            .map(|result| result.warnings.clone())
+            .unwrap_or_default(),
         failed_files: reply.result.as_ref().map_or_else(Vec::new, |result| {
             result
                 .failed_files
@@ -2346,6 +2361,7 @@ fn drop_result_to_index_result(root: &Path, removed: bool) -> CallToolResult {
         dropped: Some(removed),
         error: None,
         failed_files: Vec::new(),
+        warnings: Vec::new(),
         debug: None,
         scan_diagnostics: None,
     })
@@ -2478,6 +2494,7 @@ impl From<IndexRuntimeSnapshot> for IndexRuntimeStatusOutput {
             indexed_revision: runtime.indexed_revision,
             active_job_id: runtime.active_job_id,
             job_state: runtime.job_state.map(index_job_state),
+            warnings: runtime.warnings,
             progress: runtime.progress.map(|progress| IndexJobProgressOutput {
                 phase: match progress.phase {
                     zg_engine::api::index::progress::IndexProgressPhase::Scanning => "scanning",
@@ -2993,6 +3010,7 @@ mod tests {
             error: None,
             result: Some(zg_engine::api::index::IndexResult {
                 files_scanned: 3,
+                warnings: vec!["added code filter".into()],
                 ..Default::default()
             }),
         };
@@ -3002,6 +3020,7 @@ mod tests {
                 .expect("output")
         };
         assert!(output(&reply, false).get("debug").is_none());
+        assert_eq!(output(&reply, false)["warnings"][0], "added code filter");
         assert_eq!(output(&reply, true)["debug"]["files_scanned"], 3);
         assert!(output(&reply, true)["debug"]["timings"].is_array());
         reply.result = None;
@@ -3147,6 +3166,7 @@ mod tests {
             dirty_revision: 1,
             indexed_revision: 0,
             active_job_id: Some("test".into()),
+            warnings: Vec::new(),
             job_state: Some(super::IndexOperationState::Running),
             progress: Some(IndexProgress {
                 phase: IndexProgressPhase::Indexing,
@@ -3656,7 +3676,8 @@ mod tests {
     #[test]
     fn fts_mcp_options_preserve_empty_values_and_are_rejected_for_drop() {
         let input = serde_json::json!({
-            "root": test_root(), "ftsTokenizer": "standard", "ftsFilters": [], "ftsExtraParams": {}, "rebuild": true
+            "root": test_root(), "ftsTokenizer": "standard", "ftsFilters": [], "ftsExtraParams": {}, "rebuild": true,
+            "autoCodeFilter": false
         });
         let parsed: IndexInput = serde_json::from_value(input.clone()).expect("FTS input");
         let IndexToolRequest::Index { options, .. } = parsed.into_request().expect("index") else {
@@ -3666,7 +3687,13 @@ mod tests {
             serde_json::to_value(&options.fts).expect("FTS update"),
             serde_json::json!({"tokenizer":"standard","filters":[],"extraParams":{}})
         );
-        for field in ["ftsTokenizer", "ftsFilters", "ftsExtraParams"] {
+        assert_eq!(options.auto_code_filter, Some(false));
+        for field in [
+            "ftsTokenizer",
+            "ftsFilters",
+            "ftsExtraParams",
+            "autoCodeFilter",
+        ] {
             let mut drop = serde_json::json!({"root": test_root(), "drop": true});
             drop[field] = input[field].clone();
             let parsed: IndexInput = serde_json::from_value(drop).expect("drop input");
@@ -3860,6 +3887,7 @@ mod tests {
             dirty_revision: 0,
             indexed_revision: 0,
             active_job_id: None,
+            warnings: Vec::new(),
             job_state: Some(super::IndexOperationState::Running),
             progress: Some(IndexProgress {
                 phase: IndexProgressPhase::Indexing,
@@ -4198,6 +4226,7 @@ mod tests {
             fts_lang: None,
             fts_tokenizer: None,
             fts_filters: None,
+            auto_code_filter: None,
             fts_extra_params: None,
             root: test_root().display().to_string(),
             api_key: None,

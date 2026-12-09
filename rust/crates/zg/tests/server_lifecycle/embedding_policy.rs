@@ -56,7 +56,12 @@ fn cli_index(
     Ok(())
 }
 
-fn mcp_index(port: u16, root: &Path, rebuild: bool) -> Result<(), Box<dyn Error>> {
+fn mcp_index(
+    port: u16,
+    root: &Path,
+    rebuild: bool,
+    expect_code_warning: bool,
+) -> Result<(), Box<dyn Error>> {
     let response = rpc(&modern_post(
         port,
         "tools/call",
@@ -71,6 +76,27 @@ fn mcp_index(port: u16, root: &Path, rebuild: bool) -> Result<(), Box<dyn Error>
         response["result"]["structuredContent"]["state"], "succeeded",
         "{response}"
     );
+    let warnings = &response["result"]["structuredContent"]["warnings"];
+    if expect_code_warning {
+        assert!(
+            warnings[0]
+                .as_str()
+                .is_some_and(|message| message.contains("Automatically added 'code'")),
+            "{response}"
+        );
+        let status = rpc(&modern_post(
+            port,
+            "tools/call",
+            json!({"name": "zvec_grep_index_status", "arguments": {"root": root}}),
+            "",
+        )?);
+        let result = &status["result"]["structuredContent"];
+        if result["runtime"]["active_job_id"] == response["result"]["structuredContent"]["job_id"] {
+            assert_eq!(result["runtime"]["warnings"], *warnings, "{status}");
+        }
+    } else {
+        assert!(warnings.is_null(), "{response}");
+    }
     Ok(())
 }
 
@@ -113,7 +139,7 @@ fn embedding_policy_matches_direct_server_and_mcp() -> Result<(), Box<dyn Error>
             let root = TempDir::new()?;
             workspace_files(root.path(), text)?;
             if mode == "mcp" {
-                mcp_index(port, root.path(), false)?;
+                mcp_index(port, root.path(), false, !text)?;
             } else {
                 cli_index(&guard, root.path(), mode, false)?;
             }
@@ -126,7 +152,7 @@ fn embedding_policy_matches_direct_server_and_mcp() -> Result<(), Box<dyn Error>
                 workspace_files(root.path(), true)?;
             }
             if mode == "mcp" {
-                mcp_index(port, root.path(), true)?;
+                mcp_index(port, root.path(), true, text)?;
             } else {
                 cli_index(&guard, root.path(), mode, true)?;
             }

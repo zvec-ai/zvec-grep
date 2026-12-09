@@ -213,7 +213,7 @@ impl IndexJobScheduler {
             // rebuild flag, after every preceding request has finished.
             if !tail.cancellation.is_cancelled()
                 && !tail.explicit_fts
-                && options.fts.is_none()
+                && !has_fts_update(&options)
                 && (!needs_followup || snapshot.state == JobState::Queued)
             {
                 // Once another caller relies on a job, request cancellation must not stop it.
@@ -306,6 +306,17 @@ impl IndexJobScheduler {
             .latest_by_root
             .get(canonical_root)
             .map(|job| lock(&job.snapshot).clone())
+    }
+
+    /// Background MCP callers retrieve notices when polling the completed job.
+    pub(crate) fn warnings(&self, id: Uuid) -> Vec<String> {
+        let job = lock(&self.inner.state).jobs.get(&id).cloned();
+        job.and_then(|job| {
+            lock(&job.result)
+                .as_ref()
+                .map(|result| result.warnings.clone())
+        })
+        .unwrap_or_default()
     }
 
     pub(crate) fn has_active_root(&self, canonical_root: &PathBuf) -> bool {
@@ -450,7 +461,7 @@ fn create_job(
             progress: None,
             error: None,
         }),
-        explicit_fts: options.fts.is_some(),
+        explicit_fts: has_fts_update(&options),
         options: Mutex::new(Some(options)),
         cancellation: CancellationToken::new(),
         shared: AtomicBool::new(reason == JobReason::Watch),
@@ -609,6 +620,10 @@ fn finish_job(inner: &Arc<SchedulerInner>, job: &Arc<ScheduledJob>) {
     if let Some(followup) = followup {
         spawn_job(Arc::clone(inner), followup);
     }
+}
+
+fn has_fts_update(options: &IndexOptions) -> bool {
+    options.fts.is_some() || options.auto_code_filter.is_some()
 }
 
 fn has_selection_update(options: &IndexOptions) -> bool {
@@ -1896,6 +1911,48 @@ mod tests {
             })
             .await
             .expect("create standard index");
+    }
+
+    #[tokio::test]
+    async fn auto_code_filter_opt_out_is_not_coalesced_with_default_jobs() {
+        let executor = Arc::new(RecordingExecutor {
+            calls: Mutex::new(Vec::new()),
+            started: Notify::new(),
+            releases: tokio::sync::Semaphore::new(0),
+        });
+        let scheduler = IndexJobScheduler::new(executor.clone(), SchedulerConfig::default());
+        let root = std::env::temp_dir().join("fts-auto-code");
+        let submit = |auto_code_filter| {
+            scheduler
+                .submit(
+                    root.clone(),
+                    IndexOptions {
+                        auto_code_filter,
+                        ..Default::default()
+                    },
+                    JobReason::Manual,
+                )
+                .expect("submit")
+                .job
+                .id
+        };
+        let first = submit(None);
+        executor.started.notified().await;
+        let second = submit(Some(false));
+        let third = submit(None);
+        assert_ne!(first, second);
+        assert_ne!(second, third);
+        executor.releases.add_permits(3);
+        scheduler.wait(third).await.expect("completed");
+        scheduler.shutdown().await;
+        let calls = executor.calls.lock().expect("calls");
+        assert_eq!(
+            calls
+                .iter()
+                .map(|options| options.auto_code_filter)
+                .collect::<Vec<_>>(),
+            [None, Some(false), None]
+        );
     }
 
     #[tokio::test]

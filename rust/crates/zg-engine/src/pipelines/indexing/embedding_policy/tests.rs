@@ -3,6 +3,16 @@ use std::{fs, path::Path};
 use super::*;
 use crate::api::index::options::ScanRulesUpdate;
 
+async fn analyze(
+    root: &Path,
+    scan: &ScanRules,
+    signal: Option<CancellationToken>,
+) -> Result<EmbeddingAnalysis, EngineError> {
+    super::analyze(&NativeScanner::default(), root, scan, signal)
+        .await
+        .map(|(analysis, _)| analysis)
+}
+
 fn write(root: &Path, path: &str, bytes: impl AsRef<[u8]>) {
     let path = root.join(path);
     fs::create_dir_all(path.parent().expect("parent")).expect("directories");

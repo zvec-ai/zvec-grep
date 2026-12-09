@@ -1179,7 +1179,7 @@ async fn execute_index(
                 output.color,
             );
             let reporter = progress.reporter();
-            let result = if server {
+            let mut result = if server {
                 let home = zg_daemon::resolve_home(home.map(Path::to_owned))?;
                 zg_daemon::index_with_progress(&home, *request, &reporter).await?
             } else {
@@ -1202,6 +1202,14 @@ async fn execute_index(
             )
             .await?;
             progress.finish();
+            if output.debug {
+                eprintln!("Index diagnostics: {}", serde_json::to_string(&result)?);
+            }
+            // Explicit indexing has a separate stderr channel. Do not repeat
+            // notices in the summary written to stdout.
+            for warning in result.warnings.drain(..) {
+                report_warning(&warning);
+            }
             zg_cli::write_index_with_options(
                 zg_cli::stdout(),
                 &info.root,
@@ -1210,12 +1218,6 @@ async fn execute_index(
                 output,
                 zg_cli::stdout_supports_ansi(),
             )?;
-            if output.debug {
-                eprintln!("Index diagnostics: {}", serde_json::to_string(&result)?);
-            }
-            for warning in &result.warnings {
-                report_warning(warning);
-            }
             if result.files_failed > 0 {
                 if zg_cli::stdout_supports_ansi() && !output.debug {
                     return Ok(ExitCode::FAILURE);

@@ -1135,6 +1135,11 @@ impl IndexOperationProvider for WorkspaceRuntimeManager {
             indexed_revision: snapshot.indexed_revision,
             active_job_id: job.as_ref().map(|job| job.id.to_string()),
             job_state: job.as_ref().map(|job| operation_state(job.state)),
+            warnings: job
+                .as_ref()
+                .filter(|job| job.state == JobState::Succeeded)
+                .map(|job| self.inner.scheduler.warnings(job.id))
+                .unwrap_or_default(),
             progress: job.as_ref().and_then(|job| job.progress.clone()),
             error: job.and_then(|job| {
                 job.error.map(|error| IndexOperationError {
@@ -1384,6 +1389,7 @@ fn index_template(options: &IndexOptions) -> IndexOptions {
     template.scan = ScanRulesUpdate::default();
     template.graph_indexing = None;
     template.fts = None;
+    template.auto_code_filter = None;
     template.embedding = None;
     template.embedding_default = None;
     template
@@ -1490,6 +1496,7 @@ mod tests {
         use zg_engine::api::index::options::{Device, EmbeddingModelSpec};
 
         let template = super::index_template(&IndexOptions {
+            auto_code_filter: Some(false),
             api_key: Some("one-operation-key".into()),
             endpoint: Some("https://example.test/embeddings".into()),
             device: Some(Device::Cpu),
@@ -1519,6 +1526,7 @@ mod tests {
         assert!(template.endpoint.is_none());
         assert!(template.embedding.is_none());
         assert!(template.embedding_default.is_none());
+        assert!(template.auto_code_filter.is_none());
         assert!(template.device.is_none());
     }
 

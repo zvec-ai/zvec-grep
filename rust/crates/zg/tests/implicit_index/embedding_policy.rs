@@ -138,6 +138,7 @@ fn capped_weights_and_rebuild_choices_match_in_direct_and_server_modes() {
             "{stderr}"
         );
         assert!(!stderr.contains("Workspace: code-dominant"));
+        assert!(stderr.contains("Automatically added 'code'"), "{stderr}");
         fixture.assert_model(mode, TEXT);
         let explicit = fixture.success(&[
             "--index",

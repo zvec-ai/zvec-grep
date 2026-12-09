@@ -73,6 +73,84 @@ impl Fixture {
 struct ServerCleanup<'a>(&'a Fixture);
 
 #[test]
+fn fts_auto_code_filter_is_applied_only_on_builds_in_both_modes() {
+    for mode in ["direct", "server"] {
+        let fixture = Fixture::new();
+        let _cleanup = ServerCleanup(&fixture);
+        if mode == "server" {
+            fixture.success(&[
+                "--server",
+                "on",
+                "--listen",
+                &format!("127.0.0.1:{}", available_port()),
+            ]);
+        }
+        // Exercise discovery at the 60% threshold without downloading a model.
+        fs::write(fixture.root.path().join("main.rs"), " ".repeat(60)).expect("code");
+        fs::write(fixture.root.path().join("notes.md"), " ".repeat(40)).expect("docs");
+        fixture.success(&["--config", "fts", "set", "--fts-lang", "en"]);
+        let defaults = fixture.user.path().join(".zvec-grep/fts.json");
+        let original = fs::read(&defaults).expect("global defaults");
+        let index = |args: &[&str], expected: &[&str], warned: bool| {
+            let output =
+                fixture.success(&[&["--index", "--mode", mode, "--color", "never"], args].concat());
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(
+                stderr.matches("Automatically added 'code'").count(),
+                usize::from(warned),
+                "{mode} {args:?}: {stderr}"
+            );
+            assert_eq!(stderr.contains("--no-auto-code-filter"), warned, "{stderr}");
+            assert!(!String::from_utf8_lossy(&output.stdout).contains("Automatically added"));
+            let manifest: serde_json::Value = serde_json::from_slice(
+                &fs::read(fixture.root.path().join(".zvec-grep/manifest.json")).expect("manifest"),
+            )
+            .expect("JSON");
+            let fts = &manifest["index"]["descriptor"]["fts"];
+            assert_eq!(fts["filters"], json!(expected), "{mode} {args:?}");
+            assert_eq!(fts["extraParams"]["stemmer_lang"], "english");
+        };
+        let english = &["code", "lowercase", "stemmer"];
+        index(&["--embedding", "local/potion-code-16m-v2"], english, true);
+        index(&["--fts-lang", "en"], english, false);
+        index(&["--rebuild"], english, false);
+        index(
+            &[
+                "--rebuild",
+                "--fts-filter",
+                "lowercase",
+                "--no-auto-code-filter",
+            ],
+            &["lowercase"],
+            false,
+        );
+        index(&[], &["lowercase"], false);
+        index(&["--rebuild"], &["code", "lowercase"], true);
+        index(
+            &["--rebuild", "--fts-filter", "ascii_folding,lowercase"],
+            &["code", "ascii_folding", "lowercase"],
+            true,
+        );
+        index(
+            &["--rebuild", "--fts-filter", "lowercase,code"],
+            &["lowercase", "code"],
+            false,
+        );
+        index(&["--rebuild", "--fts-filter", ""], &["code"], true);
+        index(
+            &["--rebuild", "--fts-filter", "", "--no-auto-code-filter"],
+            &[],
+            false,
+        );
+        index(&["--rebuild", "--fts-lang", "en"], english, true);
+        assert_eq!(
+            fs::read(defaults).expect("unchanged global defaults"),
+            original
+        );
+    }
+}
+
+#[test]
 #[allow(clippy::too_many_lines)]
 fn fts_language_configuration_lists_sources_and_saves_only_expanded_values() {
     let fixture = Fixture::new();
