@@ -779,6 +779,15 @@ impl ServerHandler for ZvecGrepMcpServer {
     ) -> Result<CallToolResponse, ErrorData> {
         if let Some(arguments) = &request.arguments {
             for (field, value) in arguments {
+                if value.is_null()
+                    && !(request.name == "zvec_grep_index"
+                        && matches!(field.as_str(), "maxDepth" | "maxFileSizeBytes"))
+                {
+                    return Err(ErrorData::invalid_params(
+                        format!("{field} cannot be null; omit the field to use its default"),
+                        None,
+                    ));
+                }
                 if let Some(example) = list_argument_example(&request.name, field) {
                     if !value
                         .as_array()
@@ -790,15 +799,6 @@ impl ServerHandler for ZvecGrepMcpServer {
                         ));
                     }
                     continue;
-                }
-                if value.is_null()
-                    && !(request.name == "zvec_grep_index"
-                        && matches!(field.as_str(), "maxDepth" | "maxFileSizeBytes"))
-                {
-                    return Err(ErrorData::invalid_params(
-                        format!("{field} cannot be null; omit the field to use its default"),
-                        None,
-                    ));
                 }
                 if request.name == "zvec_grep_search"
                     && matches!(
@@ -3397,12 +3397,22 @@ mod tests {
                     let request = CallToolRequestParams::new(name)
                         .with_arguments(args.as_object().expect("arguments").clone());
                     let error = client.call_tool(request).await.expect_err("invalid list");
-                    assert!(
-                        matches!(error, rmcp::ServiceError::McpError(ref e)
-                        if e.code == rmcp::model::ErrorCode::INVALID_PARAMS
-                        && e.message.starts_with(&format!("{field} must be an array of strings, e.g. ["))),
-                        "{error:?}"
-                    );
+                    let rmcp::ServiceError::McpError(error) = error else {
+                        panic!("expected an MCP parameter error, got {error:?}");
+                    };
+                    assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+                    if args[field].is_null() {
+                        assert_eq!(
+                            error.message,
+                            format!("{field} cannot be null; omit the field to use its default")
+                        );
+                    } else {
+                        assert!(
+                            error.message.starts_with(&format!(
+                                "{field} must be an array of strings, e.g. ["
+                            ))
+                        );
+                    }
                 }
                 args.as_object_mut().expect("arguments").remove(field);
             }
