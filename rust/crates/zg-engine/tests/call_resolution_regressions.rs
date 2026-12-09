@@ -1,4 +1,6 @@
 //! Regression checks for call targets across scopes, assignments and imports.
+#[path = "csharp_semantics/mod.rs"]
+mod csharp_semantics;
 #[allow(dead_code)]
 mod support;
 
@@ -174,6 +176,19 @@ async fn check_indexed_queries(root: &Path, rebuild: bool, case: &str, queries: 
     let indexed = indexed.expect("index sources");
     assert_eq!(indexed.files_failed, 0, "{case}: {indexed:?}");
 
+    if rebuild {
+        // Rebuilds retain stale-name evidence. Consume it without edits so a
+        // later single-file mutation cannot pass through unrelated invalidation.
+        let engine = ZvecGrep::new();
+        let mut options = index_options(root);
+        options.graph_indexing = Some(true);
+        let refreshed = engine.index(options).await.expect("settle rebuilt index");
+        engine.close();
+        assert_eq!(refreshed.files_failed, 0, "{case}: {refreshed:?}");
+        assert_eq!(refreshed.files_added, 0, "{case}: {refreshed:?}");
+        assert_eq!(refreshed.files_modified, 0, "{case}: {refreshed:?}");
+    }
+
     // Query a reopened store so the assertions cover persisted relationships.
     let engine = ZvecGrep::new();
     let mut errors = Vec::new();
@@ -278,6 +293,12 @@ struct Shared {};
     queries.push(callees("example.cpp", "Child::emit", "CppBase::work"));
     check_indexed_queries(&root, false, "incremental addition", &queries).await;
     check_indexed_queries(&root, true, "mixed-language rebuild", &queries).await;
+    let csharp = root.join("Names.cs");
+    fs::write(&csharp, "class Child {} class Client {} class JavaChild {} class Base {} class PyBase {} class CppBase {} class Shared {}").expect("add C# namesakes");
+    check_indexed_queries(&root, false, "C# namesakes added", &queries).await;
+    check_indexed_queries(&root, true, "C# mixed-language rebuild", &queries).await;
+    fs::remove_file(csharp).expect("remove C# namesakes");
+    check_indexed_queries(&root, false, "C# namesakes removed", &queries).await;
     fs::remove_file(cpp).expect("remove C++ namesakes");
     queries.pop();
     check_indexed_queries(&root, false, "incremental removal", &queries).await;
@@ -2010,6 +2031,1228 @@ async fn single_import_binds_the_name_in_the_module() {
             operation: "callees",
             symbol: "m::f",
             expected: json!([{"name":"m::f","edges":[{"symbol":{"name":"save","startLine":1}}]}]),
+            ..Query::default()
+        }],
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn csharp_unreferenced_projects_do_not_supply_external_call_targets() {
+    for project in [
+        "<Project />",
+        r#"<Project><ItemGroup><ProjectReference Include="../Other/Other.csproj" Exclude="../Other/Other.csproj" /></ItemGroup></Project>"#,
+        r#"<Project><ItemDefinitionGroup><ProjectReference><ReferenceOutputAssembly>false</ReferenceOutputAssembly></ProjectReference></ItemDefinitionGroup><ItemGroup><ProjectReference Include="../Other/Other.csproj" /></ItemGroup></Project>"#,
+    ] {
+        check_case(Case {
+        name: "csharp_unreferenced_projects_do_not_supply_external_call_targets",
+        files: vec![
+            SourceFile { path: "App/App.csproj", source: project },
+            SourceFile { path: "App/Caller.cs", source: "class Caller { void Run() { global::System.IO.File.Exists(\"test\"); } }" },
+            SourceFile { path: "Other/Other.csproj", source: "<Project />" },
+            SourceFile { path: "Other/File.cs", source: "namespace System.IO; public class File { public static bool Exists(string path) => true; }" },
+        ],
+        queries: vec![Query { operation: "callees", symbol: "Caller::Run", expected: json!([{"name": "Caller::Run", "edges": []}]), ..Query::default() }],
+    }).await;
+    }
+}
+
+#[tokio::test]
+async fn csharp_project_references_keep_visible_types_despite_unrelated_local_names() {
+    check_case(Case {
+        name: "csharp_project_references_keep_visible_types_despite_unrelated_local_names",
+        files: vec![
+            SourceFile { path: "App/App.csproj", source: "<Project><ItemGroup><ProjectReference Include=\"..\\Lib\\Lib.csproj\" /></ItemGroup></Project>" },
+            SourceFile { path: "App/Caller.cs", source: "namespace Shared; class Caller { void Run(Worker worker) { worker.Run(); } }" },
+            SourceFile { path: "App/Unrelated.cs", source: "namespace Unrelated; class Worker { public void Run() {} }" },
+            SourceFile { path: "Lib/Lib.csproj", source: "<Project />" },
+            SourceFile { path: "Lib/Worker.cs", source: "namespace Shared; public class Worker { public void Run() {} }" },
+        ],
+        queries: vec![Query { operation: "callees", symbol: "Shared::Caller::Run", expected: json!([{"name": "Shared::Caller::Run", "edges": [{"symbol": {"name": "Shared::Worker::Run", "filePath": std::path::Path::new("Lib").join("Worker.cs")}}]}]), ..Query::default() }],
+    }).await;
+}
+
+#[tokio::test]
+async fn csharp_namespace_alias_qualifiers_ignore_value_shadowing() {
+    check_case(Case {
+        name: "csharp_namespace_alias_qualifiers_ignore_value_shadowing",
+        files: vec![SourceFile { path: "Aliases.cs", source: concat!(
+            "using Alias = Lib;\n",
+            "class Worker { public static void Run() {} }\n",
+            "namespace Lib { public class Worker { public static void Run() {} } }\n",
+            "class Caller {\n",
+            "    void ViaAlias(int Alias) { Alias::Worker.Run(); }\n",
+            "    void ViaGlobal(int global) { global::Worker.Run(); }\n",
+            "    void ViaGeneric<Alias>() { Alias::Worker.Run(); }\n",
+            "    void ViaValue(int Alias) { Alias.Worker.Run(); }\n",
+            "}\n",
+        ) }],
+        queries: vec![
+            Query { operation: "callees", symbol: "Caller::ViaAlias", expected: json!([{"name": "Caller::ViaAlias", "edges": [{"symbol": {"name": "Lib::Worker::Run"}}]}]), ..Query::default() },
+            Query { operation: "callees", symbol: "Caller::ViaGlobal", expected: json!([{"name": "Caller::ViaGlobal", "edges": [{"symbol": {"name": "Worker::Run"}}]}]), ..Query::default() },
+            Query { operation: "callees", symbol: "Caller::ViaGeneric", expected: json!([{"name": "Caller::ViaGeneric", "edges": [{"symbol": {"name": "Lib::Worker::Run"}}]}]), ..Query::default() },
+            Query { operation: "callees", symbol: "Caller::ViaValue", expected: json!([{"name": "Caller::ViaValue", "edges": []}]), ..Query::default() },
+        ],
+    }).await;
+}
+
+#[tokio::test]
+async fn csharp_project_reference_changes_requeue_unchanged_callers() {
+    let directory = tempfile::tempdir().expect("workspace");
+    let root = directory.path().canonicalize().expect("canonical root");
+    let server = EmbeddingServer::start().expect("embedding server");
+    configure_remote_model(&root, server.address).expect("embedding configuration");
+    fs::create_dir(root.join("App")).expect("app directory");
+    fs::create_dir(root.join("Lib")).expect("library directory");
+    fs::write(
+        root.join("App/Caller.cs"),
+        "class Caller { void Run(Lib.Worker worker) { worker.Run(); } }",
+    )
+    .expect("caller");
+    fs::write(
+        root.join("Lib/Worker.cs"),
+        "namespace Lib; public class Worker { public void Run() {} }",
+    )
+    .expect("worker");
+    fs::write(root.join("Lib/Lib.csproj"), "<Project />").expect("library project");
+    let app_project = root.join("App/App.csproj");
+    let mut query = Query {
+        operation: "callees",
+        symbol: "Caller::Run",
+        expected: json!([{"name": "Caller::Run", "edges": []}]),
+        ..Query::default()
+    };
+    fs::write(&app_project, "<Project />").expect("app project");
+    check_indexed_queries(
+        &root,
+        true,
+        "unreferenced project",
+        std::slice::from_ref(&query),
+    )
+    .await;
+    fs::write(&app_project, r#"<Project><ItemGroup><ProjectReference Include="../Lib/Lib.csproj" /></ItemGroup></Project>"#).expect("add project reference");
+    query.expected = json!([{"name": "Caller::Run", "edges": [{"symbol": {"name": "Lib::Worker::Run", "filePath": std::path::Path::new("Lib").join("Worker.cs")}}]}]);
+    check_indexed_queries(
+        &root,
+        false,
+        "reference added incrementally",
+        std::slice::from_ref(&query),
+    )
+    .await;
+    check_indexed_queries(
+        &root,
+        true,
+        "referenced project rebuild",
+        std::slice::from_ref(&query),
+    )
+    .await;
+    fs::write(&app_project, r#"<Project><ItemGroup><ProjectReference Include="../Lib/Lib.csproj"><ReferenceOutputAssembly>false</ReferenceOutputAssembly></ProjectReference></ItemGroup></Project>"#).expect("disable assembly reference");
+    query.expected = json!([{"name": "Caller::Run", "edges": []}]);
+    check_indexed_queries(
+        &root,
+        false,
+        "reference disabled incrementally",
+        std::slice::from_ref(&query),
+    )
+    .await;
+    check_indexed_queries(
+        &root,
+        true,
+        "disabled reference rebuild",
+        std::slice::from_ref(&query),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn csharp_symbols_do_not_capture_cpp_using_members() {
+    check_case(Case {
+        name: "csharp_symbols_do_not_capture_cpp_using_members",
+        files: vec![
+            SourceFile {
+                path: "caller.cpp",
+                source: "template<class T> struct Caller : Base<T> { using Base<T>::Run; void Call() { Run(); } };\n",
+            },
+            SourceFile {
+                path: "Decoy.cs",
+                source: "class Base { public void Run() {} }\n",
+            },
+        ],
+        queries: vec![Query {
+            operation: "callees",
+            symbol: "Caller::Call",
+            expected: json!([{"name": "Caller::Call", "edges": []}]),
+            ..Query::default()
+        }],
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn csharp_symbols_do_not_hide_go_receiver_types() {
+    check_case(Case {
+        name: "csharp_symbols_do_not_hide_go_receiver_types",
+        files: vec![
+            SourceFile { path: "go.mod", source: "module example.com/project\n\ngo 1.23\n" },
+            SourceFile {
+                path: "count/count.go",
+                source: "package count\ntype Count int\nfunc (c Count) Work() {}\nfunc local(c Count) { c.Work() }\n",
+            },
+            SourceFile {
+                path: "count/Decoy.cs",
+                source: "class Count { public void Work() {} }\n",
+            },
+            SourceFile {
+                path: "app/app.go",
+                source: "package app\nimport \"example.com/project/count\"\nfunc invoke(c count.Count) { c.Work() }\n",
+            },
+        ],
+        queries: vec![
+            Query {
+                operation: "callees", symbol: "local",
+                expected: json!([{"name": "local", "edges": [{"symbol": {"name": "Count::Work", "filePath": std::path::Path::new("count").join("count.go")}}]}]),
+                ..Query::default()
+            },
+            Query {
+                operation: "callees", symbol: "invoke",
+                expected: json!([{"name": "invoke", "edges": [{"symbol": {"name": "Count::Work", "filePath": std::path::Path::new("count").join("count.go")}}]}]),
+                ..Query::default()
+            },
+        ],
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn csharp_bare_calls_do_not_bind_type_declarations() {
+    check_case(Case {
+        name: "csharp_bare_calls_do_not_bind_type_declarations",
+        files: vec![SourceFile {
+            path: "Calls.cs",
+            source: concat!(
+                "class Save {}\n",
+                "class Caller { void Run() { Save(); } void Construct() { new Save(); } }\n",
+                "class Service { void Save() {} void Run() { Save(); } }\n",
+            ),
+        }],
+        queries: vec![
+            Query {
+                operation: "callees", symbol: "Caller::Run",
+                expected: json!([{"name": "Caller::Run", "edges": []}]),
+                ..Query::default()
+            },
+            Query {
+                operation: "callers", symbol: "::Save",
+                expected: json!([{"name": "Save", "edges": [{"symbol": {"name": "Caller::Construct"}}]}]),
+                ..Query::default()
+            },
+            Query {
+                operation: "callees", symbol: "Service::Run",
+                expected: json!([{"name": "Service::Run", "edges": [{"symbol": {"name": "Service::Save"}}]}]),
+                ..Query::default()
+            },
+        ],
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn csharp_direct_construction_receivers_resolve_members() {
+    check_case(Case {
+        name: "csharp_direct_construction_receivers_resolve_members",
+        files: vec![
+            SourceFile {
+                path: "Calls.cs",
+                source: concat!(
+                    "using Alias = N.Worker;\n",
+                    "namespace N { class Worker { public int Id; public Worker(int value = 0) {} public void Run() {} } }\n",
+                    "class Caller { int Worker => 0; int Seed() => 1; void Call(int Alias) {\n",
+                    "new N.Worker().Run();\n",
+                    "(new global::N.Worker()).Run();\n",
+                    "new Alias().Run();\n",
+                    "new N.Worker(Seed()) { Id = Seed() }.Run();\n",
+                    "new N.Box<(int, int)>()?.Run();\n",
+                    "new External.Worker().Run();\n",
+                    "(new N.Box<int>[1]).Run();\n",
+                    "} }\n",
+                ),
+            },
+            SourceFile {
+                path: "Generic.cs",
+                source: "namespace N; class Box<T> { public Box() {} public void Run() {} }\n",
+            },
+            SourceFile {
+                path: "Decoy.cs",
+                source: "namespace N; class Box { public Box() {} public void Run() {} }\n",
+            },
+        ],
+        queries: vec![Query {
+            operation: "callees",
+            symbol: "Caller::Call",
+            expected: json!([{"name": "Caller::Call", "edges": [
+                {"symbol": {"name": "N::Worker::Worker"}, "line": 4},
+                {"symbol": {"name": "N::Worker::Run"}, "line": 4},
+                {"symbol": {"name": "N::Worker::Worker"}, "line": 5},
+                {"symbol": {"name": "N::Worker::Run"}, "line": 5},
+                {"symbol": {"name": "N::Worker::Worker"}, "line": 6},
+                {"symbol": {"name": "N::Worker::Run"}, "line": 6},
+                {"symbol": {"name": "N::Worker::Worker"}, "line": 7},
+                {"symbol": {"name": "Caller::Seed"}, "line": 7},
+                {"symbol": {"name": "Caller::Seed"}, "line": 7},
+                {"symbol": {"name": "N::Worker::Run"}, "line": 7},
+                {"symbol": {"name": "N::Box::Box", "filePath": "Generic.cs"}, "line": 8},
+                {"symbol": {"name": "N::Box::Run", "filePath": "Generic.cs"}, "line": 8}
+            ]}]),
+            ..Query::default()
+        }],
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn csharp_type_parameters_do_not_bind_same_named_concrete_types() {
+    check_case(Case {
+        name: "csharp_type_parameters_do_not_bind_same_named_concrete_types",
+        files: vec![SourceFile {
+            path: "Generic.cs",
+            source: concat!(
+                "interface IWorker { void Work(); }\n",
+                "class T { public void Work() {} }\n",
+                "class Container<T> where T : IWorker, new() {\n",
+                "    public void Run(T value) { value.Work(); }\n",
+                "    public void Construct() { new T().Work(); }\n",
+                "    public void Concrete(global::T value) { value.Work(); }\n",
+                "}\n",
+                "class Caller {\n",
+                "    public void Run<T>(T value) where T : IWorker { value.Work(); }\n",
+                "    public void Outer<T>(T value) where T : IWorker {\n",
+                "        void Captured() { value.Work(); }\n",
+                "        Captured();\n",
+                "    }\n",
+                "    public void Concrete(T value) { value.Work(); }\n",
+                "    public void OuterConcrete(T value) {\n",
+                "        void Captured<T>(T generic) where T : IWorker { value.Work(); generic.Work(); }\n",
+                "    }\n",
+                "}\n",
+                "class Outer<T> { class Inner { public class T { public void Work() {} } void Run(T value) { value.Work(); } } }\n",
+                "namespace Scoped { using T = global::T; class Caller<T> where T : IWorker { void Run(T value) { value.Work(); } } }\n",
+            ),
+        }],
+        queries: vec![
+            Query { operation: "callees", symbol: "Container::Run", expected: json!([{"name": "Container::Run", "edges": []}]), ..Query::default() },
+            Query { operation: "callees", symbol: "Container::Construct", expected: json!([{"name": "Container::Construct", "edges": []}]), ..Query::default() },
+            Query { operation: "callees", symbol: "Caller::Run", expected: json!([{"name": "Caller::Run", "edges": []}]), ..Query::default() },
+            Query { operation: "callees", symbol: "Caller::Outer::Captured", expected: json!([{"name": "Caller::Outer::Captured", "edges": []}]), ..Query::default() },
+            Query { operation: "callees", symbol: "Container::Concrete", expected: json!([{"name": "Container::Concrete", "edges": [{"symbol": {"name": "T::Work"}}]}]), ..Query::default() },
+            Query { operation: "callees", symbol: "Caller::Concrete", expected: json!([{"name": "Caller::Concrete", "edges": [{"symbol": {"name": "T::Work"}}]}]), ..Query::default() },
+            Query { operation: "callees", symbol: "Caller::OuterConcrete::Captured", expected: json!([{"name": "Caller::OuterConcrete::Captured", "edges": [{"symbol": {"name": "T::Work"}}]}]), ..Query::default() },
+            Query { operation: "callees", symbol: "Outer::Inner::Run", expected: json!([{"name": "Outer::Inner::Run", "edges": [{"symbol": {"name": "Outer::Inner::T::Work"}}]}]), ..Query::default() },
+            Query { operation: "callees", symbol: "Scoped::Caller::Run", expected: json!([{"name": "Scoped::Caller::Run", "edges": []}]), ..Query::default() },
+        ],
+    }).await;
+}
+
+#[tokio::test]
+async fn csharp_file_local_types_shadow_global_types_only_in_their_file() {
+    check_case(Case {
+        name: "csharp_file_local_types_shadow_global_types_only_in_their_file",
+        files: vec![
+            SourceFile { path: "A.cs", source: "file static class Helper { public static void Run() {} } class A { void Call() { Helper.Run(); } }" },
+            SourceFile { path: "B.cs", source: "file static class Helper { public static void Run() {} } class B { void Call() { Helper.Run(); } }" },
+            SourceFile { path: "Global.cs", source: "static class Helper { public static void Run() {} } class Global { void Call() { Helper.Run(); } }" },
+        ],
+        queries: vec![
+            Query { operation: "callees", symbol: "A::Call", expected: json!([{"name": "A::Call", "edges": [{"symbol": {"name": "Helper::Run", "filePath": "A.cs"}}]}]), ..Query::default() },
+            Query { operation: "callees", symbol: "B::Call", expected: json!([{"name": "B::Call", "edges": [{"symbol": {"name": "Helper::Run", "filePath": "B.cs"}}]}]), ..Query::default() },
+            Query { operation: "callees", symbol: "Global::Call", expected: json!([{"name": "Global::Call", "edges": [{"symbol": {"name": "Helper::Run", "filePath": "Global.cs"}}]}]), ..Query::default() },
+        ],
+    }).await;
+}
+
+#[tokio::test]
+async fn csharp_primary_constructor_parameters_are_visible_to_members() {
+    check_case(Case {
+        name: "csharp_primary_constructor_parameters_are_visible_to_members",
+        files: vec![SourceFile {
+            path: "Primary.cs",
+            source: concat!(
+                "class Worker { public void Run() {} }\n",
+                "class Caller(Worker worker) { void Call() { worker.Run(); } }\n",
+                "record RecordCaller(Worker worker) { void Call() { worker.Run(); } }\n",
+                "class Shadowed(Worker worker) { void Call(System.Action worker) { worker(); } }\n",
+                "class NestedCaller(Worker worker) { public class Worker { public void Run() {} } void Call() { worker.Run(); } }\n",
+            ),
+        }],
+        queries: vec![
+            Query { operation: "callees", symbol: "Caller::Call", expected: json!([{"name": "Caller::Call", "edges": [{"symbol": {"name": "Worker::Run"}}]}]), ..Query::default() },
+            Query { operation: "callees", symbol: "RecordCaller::Call", expected: json!([{"name": "RecordCaller::Call", "edges": [{"symbol": {"name": "Worker::Run"}}]}]), ..Query::default() },
+            Query { operation: "callees", symbol: "Shadowed::Call", expected: json!([{"name": "Shadowed::Call", "edges": []}]), ..Query::default() },
+            Query { operation: "callees", symbol: "NestedCaller::Call", expected: json!([{"name": "NestedCaller::Call", "edges": [{"symbol": {"name": "NestedCaller::Worker::Run"}}]}]), ..Query::default() },
+        ],
+    }).await;
+}
+
+#[tokio::test]
+async fn csharp_nested_type_qualifiers_preserve_namespace_and_generic_identity() {
+    check_case(Case {
+        name: "csharp_nested_type_qualifiers_preserve_namespace_and_generic_identity",
+        files: vec![
+            SourceFile { path: "Generic.cs", source: "namespace A.B; partial class Outer<T> { public static void Work() {} void Implicit(Inner x) { x.Run(); } public partial class Inner { public void Run() {} void Call() { Work(); } } }" },
+            SourceFile { path: "Plain.cs", source: "namespace A.B; partial class Outer { public partial class Inner { public void Run() {} public static void Work() {} } }" },
+            SourceFile { path: "Caller.cs", source: "namespace A.B; class Caller { void Generic(A.B.Outer<int>.Inner x) { x.Run(); } void Plain(A.B.Outer.Inner x) { x.Run(); } }" },
+        ],
+        queries: vec![
+            Query { operation: "callees", symbol: "A.B::Caller::Generic", expected: json!([{"name": "A.B::Caller::Generic", "edges": [{"symbol": {"name": "A.B::Outer::Inner::Run", "filePath": "Generic.cs"}}]}]), ..Query::default() },
+            Query { operation: "callees", symbol: "A.B::Caller::Plain", expected: json!([{"name": "A.B::Caller::Plain", "edges": [{"symbol": {"name": "A.B::Outer::Inner::Run", "filePath": "Plain.cs"}}]}]), ..Query::default() },
+            Query { operation: "callees", symbol: "A.B::Outer::Inner::Call", expected: json!([{"name": "A.B::Outer::Inner::Call", "edges": [{"symbol": {"name": "A.B::Outer::Work", "filePath": "Generic.cs"}}]}]), ..Query::default() },
+            Query { operation: "callees", symbol: "A.B::Outer::Implicit", expected: json!([{"name": "A.B::Outer::Implicit", "edges": [{"symbol": {"name": "A.B::Outer::Inner::Run", "filePath": "Generic.cs"}}]}]), ..Query::default() },
+        ],
+    }).await;
+}
+
+#[tokio::test]
+async fn csharp_resolves_same_class_generic_and_null_conditional_calls() {
+    check_case(Case {
+        name: "csharp_resolves_same_class_generic_and_null_conditional_calls",
+        files: vec![
+            SourceFile {
+                path: "Worker.cs",
+                source: concat!(
+                    "namespace App;\n",
+                    "class Worker {\n",
+                    "    int seed = Seed();\n",
+                    "    public int Value => Compute();\n",
+                    "    public void Run(Other? other, string raw) {\n",
+                    "        Tick();\n",
+                    "        this?.Tick();\n",
+                    "        Parse<int>(raw);\n",
+                    "        other?.Flush();\n",
+                    "        void Local() {\n",
+                    "            Tick();\n",
+                    "            this.Tick();\n",
+                    "        }\n",
+                    "        Local();\n",
+                    "    }\n",
+                    "    int Seed() => 1;\n",
+                    "    int Compute() => 2;\n",
+                    "    void Tick() {}\n",
+                    "    T Parse<T>(string raw) => default!;\n",
+                    "}\n",
+                    "class Other {\n",
+                    "    public void Flush() {}\n",
+                    "    public void Run() { Missing(); Tick(); }\n",
+                    "}\n",
+                ),
+            },
+            SourceFile {
+                path: "External.cs",
+                source: "namespace App;\nclass Foreign {\n    public void Missing() {}\n}\n",
+            },
+        ],
+        queries: vec![
+            Query {
+                operation: "callees",
+                symbol: "App::Worker::Run",
+                expected: json!([{"name": "App::Worker::Run", "edges": [
+                    {"symbol": {"name": "App::Worker::Tick"}, "line": 6},
+                    {"symbol": {"name": "App::Worker::Tick"}, "line": 7},
+                    {"symbol": {"name": "App::Worker::Parse"}, "line": 8},
+                    {"symbol": {"name": "App::Other::Flush"}, "line": 9},
+                    {"symbol": {"name": "App::Worker::Run::Local"}, "line": 14}
+                ]}]),
+                ..Query::default()
+            },
+            Query {
+                operation: "callees",
+                symbol: "App::Worker::Run::Local",
+                expected: json!([{"name": "App::Worker::Run::Local", "edges": [
+                    {"symbol": {"name": "App::Worker::Tick"}, "line": 11},
+                    {"symbol": {"name": "App::Worker::Tick"}, "line": 12}
+                ]}]),
+                ..Query::default()
+            },
+            Query {
+                operation: "callees",
+                symbol: "App::Worker::seed",
+                expected: json!([{"name": "App::Worker::seed", "edges": [
+                    {"symbol": {"name": "App::Worker::Seed"}, "line": 3}
+                ]}]),
+                ..Query::default()
+            },
+            Query {
+                operation: "callees",
+                symbol: "App::Worker::Value",
+                expected: json!([{"name": "App::Worker::Value", "edges": [
+                    {"symbol": {"name": "App::Worker::Compute"}, "line": 4}
+                ]}]),
+                ..Query::default()
+            },
+            Query {
+                operation: "callers",
+                symbol: "App::Worker::Tick",
+                expected: json!([{"name": "App::Worker::Tick", "edges": [
+                    {"symbol": {"name": "App::Worker::Run"}, "line": 6},
+                    {"symbol": {"name": "App::Worker::Run"}, "line": 7},
+                    {"symbol": {"name": "App::Worker::Run::Local"}, "line": 11},
+                    {"symbol": {"name": "App::Worker::Run::Local"}, "line": 12}
+                ]}]),
+                ..Query::default()
+            },
+            Query {
+                operation: "callees",
+                symbol: "App::Other::Run",
+                expected: json!([{"name": "App::Other::Run", "edges": []}]),
+                ..Query::default()
+            },
+        ],
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn csharp_nested_types_and_local_functions_follow_enclosing_scope_precedence() {
+    check_case(Case {
+        name: "csharp_nested_types_and_local_functions_follow_enclosing_scope_precedence",
+        files: vec![SourceFile {
+            path: "Nested.cs",
+            source: concat!(
+                "namespace App;\n",
+                "class Outer {\n",
+                "    static void Shared() {}\n",
+                "    static void OuterOnly() {}\n",
+                "    class Inner {\n",
+                "        void Shared() {}\n",
+                "        public void Run() {\n",
+                "            Shared();\n",
+                "            OuterOnly();\n",
+                "            void Shadowed() {\n",
+                "                void Shared() {}\n",
+                "                void InnerLocal() {\n",
+                "                    Shared();\n",
+                "                    this.Shared();\n",
+                "                }\n",
+                "                InnerLocal();\n",
+                "            }\n",
+                "            Shadowed();\n",
+                "        }\n",
+                "    }\n",
+                "}\n",
+            ),
+        }],
+        queries: vec![
+            Query {
+                operation: "callees",
+                symbol: "App::Outer::Inner::Run",
+                expected: json!([{"name": "App::Outer::Inner::Run", "edges": [
+                    {"symbol": {"name": "App::Outer::Inner::Shared"}, "line": 8},
+                    {"symbol": {"name": "App::Outer::OuterOnly"}, "line": 9},
+                    {"symbol": {"name": "App::Outer::Inner::Run::Shadowed"}, "line": 18}
+                ]}]),
+                ..Query::default()
+            },
+            Query {
+                operation: "callees",
+                symbol: "App::Outer::Inner::Run::Shadowed::InnerLocal",
+                expected: json!([{"name": "App::Outer::Inner::Run::Shadowed::InnerLocal", "edges": [
+                    {"symbol": {"name": "App::Outer::Inner::Run::Shadowed::Shared"}, "line": 13},
+                    {"symbol": {"name": "App::Outer::Inner::Shared"}, "line": 14}
+                ]}]),
+                ..Query::default()
+            },
+        ],
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn csharp_partial_types_resolve_across_files_without_merging_non_partial_types() {
+    check_case(Case {
+        name: "csharp_partial_types_resolve_across_files_without_merging_non_partial_types",
+        files: vec![
+            SourceFile {
+                path: "Form.cs",
+                source: concat!(
+                    "namespace WinApp;\n",
+                    "public partial class MainForm {\n",
+                    "    public MainForm() {\n",
+                    "        InitializeComponent();\n",
+                    "        this.InitializeComponent();\n",
+                    "        OnlyInNonPartial();\n",
+                    "    }\n",
+                    "}\n",
+                ),
+            },
+            SourceFile {
+                path: "Form.Designer.cs",
+                source: concat!(
+                    "namespace WinApp;\n",
+                    "partial class MainForm {\n",
+                    "    private void InitializeComponent() {}\n",
+                    "}\n",
+                ),
+            },
+            SourceFile {
+                path: "Other/MainForm.cs",
+                source: concat!(
+                    "namespace WinApp;\n",
+                    "class MainForm {\n",
+                    "    public void Run() {\n",
+                    "        InitializeComponent();\n",
+                    "    }\n",
+                    "    public void OnlyInNonPartial() {}\n",
+                    "}\n",
+                ),
+            },
+        ],
+        queries: vec![
+            Query {
+                operation: "callees",
+                symbol: "WinApp::MainForm::MainForm",
+                expected: json!([{"name": "WinApp::MainForm::MainForm", "edges": [
+                    {"symbol": {"name": "WinApp::MainForm::InitializeComponent"}, "line": 4},
+                    {"symbol": {"name": "WinApp::MainForm::InitializeComponent"}, "line": 5}
+                ]}]),
+                ..Query::default()
+            },
+            Query {
+                operation: "callers",
+                symbol: "WinApp::MainForm::InitializeComponent",
+                expected: json!([{"name": "WinApp::MainForm::InitializeComponent", "edges": [
+                    {"symbol": {"name": "WinApp::MainForm::MainForm"}, "line": 4},
+                    {"symbol": {"name": "WinApp::MainForm::MainForm"}, "line": 5}
+                ]}]),
+                ..Query::default()
+            },
+            Query {
+                operation: "callees",
+                symbol: "WinApp::MainForm::Run",
+                expected: json!([{"name": "WinApp::MainForm::Run", "edges": []}]),
+                ..Query::default()
+            },
+        ],
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn csharp_delegate_parameters_and_locals_shadow_same_named_methods() {
+    check_case(Case {
+        name: "csharp_delegate_parameters_and_locals_shadow_same_named_methods",
+        files: vec![
+            SourceFile {
+                path: "Shadow.cs",
+                source: concat!(
+                    "namespace App;\n",
+                    "delegate void Handler();\n",
+                    "class Other {\n",
+                    "    public void Flush() {}\n",
+                    "}\n",
+                    "class Worker {\n",
+                    "    void Tick() {}\n",
+                    "    System.Action GetAction() => Tick;\n",
+                    "    public void WithDelegateParam(System.Action Tick) {\n",
+                    "        Tick();\n",
+                    "        this.Tick();\n",
+                    "    }\n",
+                    "    public void WithSameFileDelegate(Handler Tick) {\n",
+                    "        Tick();\n",
+                    "    }\n",
+                    "    public void WithScopedLocal(bool flag) {\n",
+                    "        if (flag) {\n",
+                    "            var Tick = GetAction();\n",
+                    "            Tick();\n",
+                    "        }\n",
+                    "        Tick();\n",
+                    "    }\n",
+                    "    public void WithLocalCapture(System.Action Tick, Other? other) {\n",
+                    "        void Local() {\n",
+                    "            Tick();\n",
+                    "            this.Tick();\n",
+                    "            other?.Flush();\n",
+                    "        }\n",
+                    "        Local();\n",
+                    "    }\n",
+                    "    public void WithTypedLocal() {\n",
+                    "        var other = new Other();\n",
+                    "        other.Flush();\n",
+                    "    }\n",
+                    "}\n",
+                ),
+            },
+            SourceFile {
+                path: "Legacy.cs",
+                source: "namespace Legacy;\nclass Other {\n    public void Flush() {}\n}\n",
+            },
+        ],
+        queries: vec![
+            Query {
+                operation: "callees",
+                symbol: "App::Worker::WithDelegateParam",
+                expected: json!([{"name": "App::Worker::WithDelegateParam", "edges": [
+                    {"symbol": {"name": "App::Worker::Tick"}, "line": 11}
+                ]}]),
+                ..Query::default()
+            },
+            Query {
+                operation: "callees",
+                symbol: "App::Worker::WithSameFileDelegate",
+                expected: json!([{"name": "App::Worker::WithSameFileDelegate", "edges": []}]),
+                ..Query::default()
+            },
+            Query {
+                operation: "callees",
+                symbol: "App::Worker::WithScopedLocal",
+                expected: json!([{"name": "App::Worker::WithScopedLocal", "edges": [
+                    {"symbol": {"name": "App::Worker::GetAction"}, "line": 18},
+                    {"symbol": {"name": "App::Worker::Tick"}, "line": 21}
+                ]}]),
+                ..Query::default()
+            },
+            Query {
+                operation: "callees",
+                symbol: "App::Worker::WithLocalCapture::Local",
+                expected: json!([{"name": "App::Worker::WithLocalCapture::Local", "edges": [
+                    {"symbol": {"name": "App::Worker::Tick"}, "line": 26},
+                    {"symbol": {"name": "App::Other::Flush"}, "line": 27}
+                ]}]),
+                ..Query::default()
+            },
+            Query {
+                operation: "callees",
+                symbol: "App::Worker::WithTypedLocal",
+                expected: json!([{"name": "App::Worker::WithTypedLocal", "edges": [
+                    {"symbol": {"name": "App::Other"}, "line": 32},
+                    {"symbol": {"name": "App::Other::Flush"}, "line": 33}
+                ]}]),
+                ..Query::default()
+            },
+        ],
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn csharp_partial_types_stay_isolated_across_csproj_assemblies() {
+    let first_designer = std::path::Path::new("AppA").join("Form.Designer.cs");
+    let second_designer = std::path::Path::new("AppB").join("Form.Designer.cs");
+    let first_form = std::path::Path::new("AppA").join("Form.cs");
+    let first_program = std::path::Path::new("AppA").join("Program.cs");
+    check_case(Case {
+        name: "csharp_partial_types_stay_isolated_across_csproj_assemblies",
+        files: vec![
+            SourceFile { path: "AppA/AppA.csproj", source: "<Project Sdk=\"Microsoft.NET.Sdk\"/>\n" },
+            SourceFile {
+                path: "AppA/Form.cs",
+                source: "namespace App;\npublic partial class MainForm {\n    public MainForm() {\n        InitializeComponent();\n        this.InitializeComponent();\n    }\n}\n",
+            },
+            SourceFile {
+                path: "AppA/Form.Designer.cs",
+                source: "namespace App;\npartial class MainForm {\n    private void InitializeComponent() {}\n}\n",
+            },
+            SourceFile {
+                path: "AppA/Program.cs",
+                source: "namespace App;\nclass Program {\n    public void Show(MainForm form) { form.InitializeComponent(); }\n}\n",
+            },
+            SourceFile { path: "AppB/AppB.csproj", source: "<Project Sdk=\"Microsoft.NET.Sdk\"/>\n" },
+            SourceFile {
+                path: "AppB/Form.cs",
+                source: "namespace App;\npublic partial class MainForm {\n    public MainForm() {\n        InitializeComponent();\n        this.InitializeComponent();\n    }\n}\n",
+            },
+            SourceFile {
+                path: "AppB/Form.Designer.cs",
+                source: "namespace App;\npartial class MainForm {\n    private void InitializeComponent() {}\n}\n",
+            },
+        ],
+        queries: vec![
+            Query {
+                operation: "callees",
+                symbol: "App::MainForm::MainForm",
+                file: Some("AppA/Form.cs"),
+                expected: json!([{"name": "App::MainForm::MainForm", "edges": [
+                    {"symbol": {"name": "App::MainForm::InitializeComponent", "filePath": first_designer}, "line": 4},
+                    {"symbol": {"name": "App::MainForm::InitializeComponent", "filePath": first_designer}, "line": 5}
+                ]}]),
+            },
+            Query {
+                operation: "callees",
+                symbol: "App::MainForm::MainForm",
+                file: Some("AppB/Form.cs"),
+                expected: json!([{"name": "App::MainForm::MainForm", "edges": [
+                    {"symbol": {"name": "App::MainForm::InitializeComponent", "filePath": second_designer}, "line": 4},
+                    {"symbol": {"name": "App::MainForm::InitializeComponent", "filePath": second_designer}, "line": 5}
+                ]}]),
+            },
+            Query {
+                operation: "callees",
+                symbol: "App::Program::Show",
+                file: Some("AppA/Program.cs"),
+                expected: json!([{"name": "App::Program::Show", "edges": [
+                    {"symbol": {"name": "App::MainForm::InitializeComponent", "filePath": first_designer}, "line": 3}
+                ]}]),
+            },
+            Query {
+                operation: "callers",
+                symbol: "App::MainForm::InitializeComponent",
+                file: Some("AppA/Form.Designer.cs"),
+                expected: json!([{"name": "App::MainForm::InitializeComponent", "edges": [
+                    {"symbol": {"name": "App::MainForm::MainForm", "filePath": first_form}, "line": 4},
+                    {"symbol": {"name": "App::MainForm::MainForm", "filePath": first_form}, "line": 5},
+                    {"symbol": {"name": "App::Program::Show", "filePath": first_program}, "line": 3}
+                ]}]),
+            },
+        ],
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn csharp_dotted_namespaces_and_same_named_properties_resolve_parameter_types() {
+    check_case(Case {
+        name: "csharp_dotted_namespaces_and_same_named_properties_resolve_parameter_types",
+        files: vec![
+            SourceFile {
+                path: "Models.cs",
+                source: "namespace Acme.Models;\npublic class Worker {\n    public void Flush() {}\n}\n",
+            },
+            SourceFile {
+                path: "NestedNs.cs",
+                source: "namespace Beta {\n    namespace Models {\n        public class Worker {\n            public void Flush() {}\n        }\n    }\n}\n",
+            },
+            SourceFile {
+                path: "Runner.cs",
+                source: concat!(
+                    "namespace App;\n",
+                    "class Client {\n",
+                    "    public void Flush() {}\n",
+                    "}\n",
+                    "class Service {\n",
+                    "    public Client Client { get; }\n",
+                    "    public void RunDotted(Acme.Models.Worker worker) => worker.Flush();\n",
+                    "    public void RunGlobal(global::Acme.Models.Worker worker) => worker.Flush();\n",
+                    "    public void RunNestedNs(Beta.Models.Worker worker) => worker.Flush();\n",
+                    "    public void RunSameNamedProperty(Client value) => value.Flush();\n",
+                    "}\n",
+                ),
+            },
+        ],
+        queries: vec![
+            Query {
+                operation: "callees",
+                symbol: "App::Service::RunDotted",
+                expected: json!([{"name": "App::Service::RunDotted", "edges": [
+                    {"symbol": {"name": "Acme.Models::Worker::Flush"}, "line": 7}
+                ]}]),
+                ..Query::default()
+            },
+            Query {
+                operation: "callees",
+                symbol: "App::Service::RunGlobal",
+                expected: json!([{"name": "App::Service::RunGlobal", "edges": [
+                    {"symbol": {"name": "Acme.Models::Worker::Flush"}, "line": 8}
+                ]}]),
+                ..Query::default()
+            },
+            Query {
+                operation: "callees",
+                symbol: "App::Service::RunNestedNs",
+                expected: json!([{"name": "App::Service::RunNestedNs", "edges": [
+                    {"symbol": {"name": "Beta::Models::Worker::Flush"}, "line": 9}
+                ]}]),
+                ..Query::default()
+            },
+            Query {
+                operation: "callees",
+                symbol: "App::Service::RunSameNamedProperty",
+                expected: json!([{"name": "App::Service::RunSameNamedProperty", "edges": [
+                    {"symbol": {"name": "App::Client::Flush"}, "line": 10}
+                ]}]),
+                ..Query::default()
+            },
+        ],
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn csharp_new_expression_reaches_the_type_not_a_same_named_method() {
+    check_case(Case {
+        name: "csharp_new_expression_reaches_the_type_not_a_same_named_method",
+        files: vec![SourceFile {
+            path: "Maker.cs",
+            source: concat!(
+                "namespace App;\n",
+                "class Item {}\n",
+                "class Maker {\n",
+                "    Item Item() => new Item();\n",
+                "}\n",
+            ),
+        }],
+        queries: vec![Query {
+            operation: "callees",
+            symbol: "App::Maker::Item",
+            expected: json!([{"name": "App::Maker::Item", "edges": [
+                {"symbol": {"name": "App::Item"}, "line": 4}
+            ]}]),
+            ..Query::default()
+        }],
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn csharp_calls_require_a_visible_owner_and_unambiguous_overload() {
+    check_case(Case {
+        name: "csharp_calls_require_a_visible_owner_and_unambiguous_overload",
+        files: vec![SourceFile {
+            path: "Calls.cs",
+            source: concat!(
+                "class Decoy { public static void Flush() {} }\n",
+                "namespace App {\n",
+                "using Decoy = System.IO.MemoryStream;\n",
+                "using static Helpers;\n",
+                "class Box<T> { public Box(T value) {} }\n",
+                "class Other { public void Flush() {} }\n",
+                "class C { void Flush() {} void Pick(string s) {} void Pick<T>(T value) {}\n",
+                "void Run(Other @this, Decoy Decoy, C c) {\n",
+                "@this.Flush();\n",
+                "Decoy.Flush();\n",
+                "c.Pick(1);\n",
+                "new Box<int>(1);\n",
+                "{ void Local() {} Local(); }\n",
+                "Local();\n",
+                "} } }\n",
+                "static class Helpers { public static void Local() {} }\n",
+            ),
+        }],
+        queries: vec![Query {
+            operation: "callees",
+            symbol: "App::C::Run",
+            expected: json!([{"name": "App::C::Run", "edges": [
+                {"symbol": {"name": "App::Other::Flush"}, "line": 9},
+                {"symbol": {"name": "App::Box::Box"}, "line": 12},
+                {"symbol": {"name": "App::C::Run::Local"}, "line": 13}
+            ]}]),
+            ..Query::default()
+        }],
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn csharp_qualified_static_calls_and_implicit_construction() {
+    check_case(Case {
+        name: "csharp_qualified_static_calls_and_implicit_construction",
+        files: vec![
+            SourceFile {
+                path: "Program.cs",
+                source: concat!(
+                    "using System.IO;\n",
+                    "class Item { static Item() {} public int Id; }\n",
+                    "class Program { void Call() {\n",
+                    "File.Exists(\"x\");\n",
+                    "N.Box<int>.Run();\n",
+                    "new Item { Id = 1 };\n",
+                    "new Item();\n",
+                    "} }\n",
+                    "class Result<T> { public static int Ok(T value) => 1; }\n",
+                    "class View { int Result => 0; int Get() => Result<int>.Ok(1); }\n",
+                    "class Tuples { void Call() { N.Box<(int, int)>.Run(); Parse<int[,]>(); } void Parse<T>() {} }\n",
+                ),
+            },
+            SourceFile {
+                path: "Generic.cs",
+                source: "namespace N; public class Box<T> { public static void Run() {} }\n",
+            },
+            SourceFile {
+                path: "Decoys.cs",
+                source: "namespace Tools { public class File { public static bool Exists(string path) => false; } }\nnamespace N { public class Box { public static void Run() {} } }\n",
+            },
+        ],
+        queries: vec![
+            Query {
+                operation: "callees",
+                symbol: "Program::Call",
+                expected: json!([{"name": "Program::Call", "edges": [
+                    {"symbol": {"filePath": "Generic.cs", "name": "N::Box::Run"}, "line": 5},
+                    {"symbol": {"name": "Item"}, "line": 6},
+                    {"symbol": {"name": "Item"}, "line": 7}
+                ]}]),
+                ..Query::default()
+            },
+            Query {
+                operation: "callees",
+                symbol: "View::Get",
+                expected: json!([{"name": "View::Get", "edges": [
+                    {"symbol": {"name": "Result::Ok"}, "line": 10}
+                ]}]),
+                ..Query::default()
+            },
+            Query {
+                operation: "callees",
+                symbol: "Tuples::Call",
+                expected: json!([{"name": "Tuples::Call", "edges": [
+                    {"symbol": {"filePath": "Generic.cs", "name": "N::Box::Run"}, "line": 11},
+                    {"symbol": {"name": "Tuples::Parse"}, "line": 11}
+                ]}]),
+                ..Query::default()
+            },
+        ],
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn csharp_aliases_primary_constructors_and_optional_overloads() {
+    check_case(Case {
+        name: "csharp_aliases_primary_constructors_and_optional_overloads",
+        files: vec![
+            SourceFile {
+                path: "Global.cs",
+                source: "public class Worker { public void Run() {} }",
+            },
+            SourceFile {
+                path: "Caller.cs",
+                source: concat!(
+                    "namespace App;\nusing W = Worker;\nusing G = global::Worker;\n",
+                    "class Worker { public void Run() {} }\n",
+                    "record Row(int Id);\n",
+                    "partial class Caller { void F() {} public void Call(W w, G g) {\n",
+                    "w.Run();\ng.Run();\nnew Row(1);\nthis.F();\nthis.F(1);\n} }\n",
+                ),
+            },
+            SourceFile {
+                path: "Overload.cs",
+                source: "namespace App; partial class Caller { void F(int x, int y = 0) {} }",
+            },
+        ],
+        queries: vec![Query {
+            operation: "callees",
+            symbol: "App::Caller::Call",
+            expected: json!([{"name":"App::Caller::Call","edges":[
+                {"symbol":{"name":"App::Worker::Run"},"line":7},
+                {"symbol":{"name":"Worker::Run"},"line":8},
+                {"symbol":{"name":"App::Row"},"line":9},
+                {"symbol":{"filePath":"Caller.cs","name":"App::Caller::F"},"line":10},
+                {"symbol":{"filePath":"Overload.cs","name":"App::Caller::F"},"line":11}
+            ]}]),
+            ..Query::default()
+        }],
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn csharp_member_types_reopened_namespaces_and_struct_constructors() {
+    check_case(Case {
+        name: "csharp_member_types_reopened_namespaces_and_struct_constructors",
+        files: vec![
+            SourceFile { path: "Caller.cs", source: concat!(
+                "namespace N { using W = First; partial class Caller { partial void Changed(); partial void Log(string text); partial void Flush(int count = 0);\n",
+                "void Call() { new W(); this.Changed(); worker.Run(); this.worker.Run(); Prop.Run(); this.Log(\"x\"); this.Flush(); } } }\n",
+                "namespace N { using W = Second; class Other { void Call() { new W(); } } }\n",
+                "class First {} class Second {}\n",
+                "record struct Point(int X);\n",
+                "class Make { global::System.String Get(int n = 0) => \"\"; void Run() { new Point(); new Point(1); this.Get(); } }",
+            ) },
+            SourceFile { path: "Impl.cs", source: concat!(
+                "namespace N; using Alias = Worker;\n",
+                "partial class Caller { partial void Changed() {} partial void Log(global::System.String text) {} partial void Flush(int count) {} readonly Alias worker = new Alias(); Alias Prop => worker; }\n",
+                "class Worker { public void Run() {} }",
+            ) },
+            SourceFile { path: "Native.cpp", source: "namespace Native { void run(); void call() { run(); } }" },
+            SourceFile { path: "Run.cpp", source: "namespace Native { void run() {} }" },
+            SourceFile { path: "Native.cs", source: "class Native {}" },
+            SourceFile { path: "Setter.cs", source: concat!(
+                "class A { public void Run() {} } class B { public void Run() {} }\n",
+                "class Setter { A value; B Item { set {\nvalue.Run();\nthis.value.Run();\n} get { value.Run(); return null; } } }",
+            ) },
+        ],
+        queries: vec![
+            Query { operation: "callees", symbol: "N::Caller::Call", expected: json!([{"name":"N::Caller::Call","edges":[
+                {"symbol":{"name":"First"}},{"symbol":{"name":"N::Caller::Changed","filePath":"Impl.cs"}},
+                {"symbol":{"name":"N::Caller::Log","filePath":"Impl.cs"}},{"symbol":{"name":"N::Caller::Flush","filePath":"Impl.cs"}},
+                {"symbol":{"name":"N::Worker::Run"}},{"symbol":{"name":"N::Worker::Run"}},{"symbol":{"name":"N::Worker::Run"}}
+            ]}]), ..Query::default() },
+            Query { operation: "callees", symbol: "N::Other::Call", expected: json!([{"name":"N::Other::Call","edges":[{"symbol":{"name":"Second"}}]}]), ..Query::default() },
+            Query { operation: "callees", symbol: "Make::Run", expected: json!([{"name":"Make::Run","edges":[{"symbol":{"name":"Point"}},{"symbol":{"name":"Point"}},{"symbol":{"name":"Make::Get"}}]}]), ..Query::default() },
+            Query { operation: "callees", symbol: "Native::call", expected: json!([{"name":"Native::call","edges":[{"symbol":{"name":"Native::run","filePath":"Run.cpp"}}]}]), ..Query::default() },
+            Query { operation: "callees", symbol: "Setter::Item", expected: json!([{"name":"Setter::Item","edges":[
+                {"symbol":{"name":"B::Run"},"line":3},{"symbol":{"name":"A::Run"},"line":4},{"symbol":{"name":"A::Run"},"line":5}
+            ]}]), ..Query::default() },
+        ],
+    }).await;
+}
+
+#[tokio::test]
+async fn csharp_partial_shadowing_incrementally_matches_rebuild() {
+    let directory = tempfile::tempdir().expect("source workspace");
+    let root = directory.path().canonicalize().expect("canonical root");
+    let server = EmbeddingServer::start().expect("embedding server");
+    configure_remote_model(&root, server.address).expect("embedding configuration");
+    let types = concat!(
+        "class Box<T> { public static void Run() {} }\n",
+        "class Parent { public static void Run() {} }\n",
+        "class Logger { public static void Flush() {} }\n",
+        "class Sink { public void Flush() {} }\n",
+    );
+    fs::write(root.join("Types.cs"), types).expect("types");
+    let caller = "partial class C { void Call() { Box<int>.Run(); Logger.Flush(); } }";
+    fs::write(root.join("Caller.cs"), caller).expect("caller");
+    let partial = root.join("Partial.cs");
+    for (rebuild, shadowed, nearer) in [
+        (true, false, false),
+        (false, true, false),
+        (false, true, true),
+        (true, true, true),
+        (false, true, false),
+        (false, false, false),
+    ] {
+        let declaration = if shadowed {
+            "partial class C { class Box<T> : Parent {} Sink Logger = new Sink(); }"
+        } else {
+            "partial class C {}"
+        };
+        if fs::read_to_string(&partial).ok().as_deref() != Some(declaration) {
+            fs::write(&partial, declaration).expect("partial declaration");
+        }
+        let nested = root.join("Nested.cs");
+        if nearer && !nested.exists() {
+            fs::write(&nested, "partial class C { class Sink {} }").expect("nested type");
+        } else if !nearer && nested.exists() {
+            fs::remove_file(&nested).expect("remove nested type");
+        }
+        let engine = ZvecGrep::new();
+        let mut options = index_options(&root);
+        options.graph_indexing = Some(true);
+        options.rebuild = rebuild;
+        let indexed = engine.index(options).await.expect("index");
+        assert_eq!(indexed.files_failed, 0);
+        let query = RelationshipOptions {
+            root: Some(root.clone()),
+            symbol: "C::Call".into(),
+            ..RelationshipOptions::default()
+        };
+        let result = engine.callees(query).await.expect("callees");
+        engine.close();
+        let expected = if nearer {
+            json!([])
+        } else if shadowed {
+            json!([{"symbol": {"name": "Sink::Flush"}}])
+        } else {
+            json!([{"symbol": {"name": "Box::Run"}}, {"symbol": {"name": "Logger::Flush"}}])
+        };
+        let actual = serde_json::to_value(&result.matches[0].edges).expect("serialize edges");
+        assert!(
+            matches_expected(&actual, &expected),
+            "rebuild={rebuild} shadowed={shadowed}: {actual}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn csharp_conditional_namespace_branches_do_not_nest() {
+    check_case(Case {
+        name: "csharp_conditional_namespace_branches_do_not_nest",
+        files: vec![SourceFile {
+            path: "Conditional.cs",
+            source: "#if false\nnamespace Wrong;\n#else\nnamespace Right;\nclass Item { public void Flush() {} }\n#endif\nclass C { void Run(global::Right.Item item) => item.Flush(); }\n",
+        }],
+        queries: vec![Query {
+            operation: "callees",
+            symbol: "Right::C::Run",
+            expected: json!([{"name": "Right::C::Run", "edges": [
+                {"symbol": {"name": "Right::Item::Flush"}, "line": 7}
+            ]}]),
+            ..Query::default()
+        }],
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn csharp_self_is_an_ordinary_identifier_not_the_current_instance() {
+    check_case(Case {
+        name: "csharp_self_is_an_ordinary_identifier_not_the_current_instance",
+        files: vec![SourceFile {
+            path: "SelfParam.cs",
+            source: concat!(
+                "namespace App;\n",
+                "class Other {\n",
+                "    public void Flush() {}\n",
+                "}\n",
+                "class C {\n",
+                "    public void Flush() {}\n",
+                "    public void Run(Other self) => self.Flush();\n",
+                "}\n",
+            ),
+        }],
+        queries: vec![Query {
+            operation: "callees",
+            symbol: "App::C::Run",
+            expected: json!([{"name": "App::C::Run", "edges": [
+                {"symbol": {"name": "App::Other::Flush"}, "line": 7}
+            ]}]),
+            ..Query::default()
+        }],
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn csharp_local_function_is_visible_only_inside_its_block() {
+    check_case(Case {
+        name: "csharp_local_function_is_visible_only_inside_its_block",
+        files: vec![SourceFile {
+            path: "Blocks.cs",
+            source: concat!(
+                "namespace App;\n",
+                "class C {\n",
+                "    void F() {}\n",
+                "    void Run() {\n",
+                "        {\n",
+                "            void F() {}\n",
+                "            F();\n",
+                "        }\n",
+                "        F();\n",
+                "    }\n",
+                "}\n",
+            ),
+        }],
+        queries: vec![Query {
+            operation: "callees",
+            symbol: "App::C::Run",
+            expected: json!([{"name": "App::C::Run", "edges": [
+                {"symbol": {"name": "App::C::Run::F"}, "line": 7},
+                {"symbol": {"name": "App::C::F"}, "line": 9}
+            ]}]),
+            ..Query::default()
+        }],
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn csharp_captured_parameter_shadows_members_when_the_outer_method_is_overloaded() {
+    check_case(Case {
+        name: "csharp_captured_parameter_shadows_members_when_the_outer_method_is_overloaded",
+        files: vec![SourceFile {
+            path: "Overloads.cs",
+            source: concat!(
+                "namespace App;\n",
+                "class C {\n",
+                "    void Tick() {}\n",
+                "    void Run(System.Action Tick) {\n",
+                "        void Local() { Tick(); }\n",
+                "        Local();\n",
+                "    }\n",
+                "    void Run(int value) {}\n",
+                "}\n",
+            ),
+        }],
+        queries: vec![Query {
+            operation: "callees",
+            symbol: "App::C::Run::Local",
+            expected: json!([{"name": "App::C::Run::Local", "edges": []}]),
             ..Query::default()
         }],
     })

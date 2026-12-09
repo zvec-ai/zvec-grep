@@ -18,6 +18,7 @@
 
 mod bindings;
 mod cpp_types;
+mod csharp;
 mod module_config;
 mod rust_types;
 
@@ -123,6 +124,7 @@ pub(crate) fn resolve_pending(
         source_root: source_root.map(Path::to_path_buf),
         ..RuleCaches::default()
     };
+    csharp::sync_project_layout(store, &snapshot, &mut caches, signal)?;
     let mut cursor = 0;
     loop {
         let page = store.list_pending_refs(PENDING_PAGE, cursor, &snapshot)?;
@@ -281,6 +283,8 @@ struct RuleCaches {
     rust_types: rust_types::TypeCache,
     cpp_types: cpp_types::TypeCache,
     javascript_imports: HashMap<u32, Arc<[bindings::JavascriptImport]>>,
+    /// Per-sweep C# project, containment, and `using` alias caches.
+    csharp: csharp::CSharpCaches,
 }
 
 impl RuleCaches {
@@ -340,6 +344,9 @@ fn classify(
     if let Some(outcome) = bindings::resolve_java_constructor(store, snapshot, stored, caches)? {
         return Ok(outcome);
     }
+    if let Some(outcome) = csharp::resolve_constructor(store, snapshot, stored, caches)? {
+        return Ok(outcome);
+    }
     if let Some(outcome) = cpp_types::resolve_constructor(store, snapshot, stored, caches)? {
         return Ok(outcome);
     }
@@ -352,31 +359,14 @@ fn classify(
     {
         return Ok(outcome);
     }
-    // TS/JS lexical calls were handled above. Keep this new binding rule
-    // confined to Go; other languages retain their existing resolution rules.
-    if stored.language == "go"
+    // TS/JS lexical calls were handled above. Check local/parameter bindings
+    // that shadow bare calls before class-scoped or workspace rules run.
+    if matches!(stored.language.as_str(), "go" | "csharp")
         && stored.reference.ref_kind == GraphEdgeKind::Calls
         && stored.reference.receiver_name.is_none()
+        && is_shadowed_by_declared_binding(store, snapshot, stored, caches)?
     {
-        let bindings = match caches
-            .declared_bindings
-            .entry(stored.reference.owner_id.clone())
-        {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => {
-                entry.insert(store.declared_bindings(&stored.reference.owner_id)?)
-            }
-        };
-        if bindings.iter().any(|binding| {
-            binding.name == stored.name_tail
-                && (binding.line as usize, binding.column as usize)
-                    <= (stored.reference.line, stored.reference.column)
-                && binding
-                    .scope_end
-                    .is_none_or(|end| (stored.reference.line, stored.reference.column) < end)
-        }) {
-            return Ok(Outcome::Deferred);
-        }
+        return Ok(Outcome::Deferred);
     }
     if is_unresolvable_import(snapshot, stored, &mut caches.module_paths) {
         return Ok(Outcome::Failed);
@@ -491,6 +481,9 @@ fn name_hits<'s>(
     // A name a nearer scope also declares binds to that declaration: the
     // enclosing namespace is searched before the workspace.
     let visible = enclosing_scope_hits(snapshot, stored, callable);
+    if stored.language == "csharp" {
+        return Ok(Some(visible));
+    }
     Ok(Some(prefer_definitions(visible)))
 }
 
@@ -524,6 +517,9 @@ fn classify_names(
             },
             None => Outcome::Deferred,
         });
+    }
+    if stored.language == "csharp" && stored.reference.ref_kind == GraphEdgeKind::Calls {
+        return csharp::resolve_call(store, snapshot, stored, &hits, caches);
     }
     if let Some(resolution) = resolve_receiver_class(store, snapshot, stored, &hits, caches)? {
         // The receiver names the enclosing instance or superclass, so the
@@ -750,6 +746,12 @@ fn linkage_reachable<'s>(
     hits: Vec<&'s NameIndexEntry>,
     caches: &mut RuleCaches,
 ) -> crate::EngineResult<Vec<&'s NameIndexEntry>> {
+    if stored.language == "csharp" {
+        return Ok(hits
+            .into_iter()
+            .filter(|hit| !hit.has_internal_linkage || hit.file_id == stored.file_id)
+            .collect());
+    }
     if !matches!(stored.language.as_str(), "c" | "cpp") {
         return Ok(hits);
     }
@@ -922,6 +924,10 @@ fn spells_a_scope(stored: &StoredPendingRef) -> bool {
 /// members there would drop exactly the target those forms address, so the
 /// bare-call rule stays off for Java and its class-scoped rules decide.
 ///
+/// C# also invokes members of enclosing types without `this.`, while top-level
+/// statements and local functions coexist with types. Its scope rules select
+/// visible members and local functions, so the bare-call filter stays off.
+///
 /// A construction site keeps type candidates: building a value is the one call
 /// where naming a type is correct. The two forms differ. A call initializing a
 /// value (`auto x = X(1)`, and every `new X()` in a language whose classes the
@@ -957,7 +963,8 @@ fn callable_targets<'s>(
             .filter(|hit| is_constructor_of(&stored.name_tail, &hit.qualified_name))
             .collect();
     }
-    let bare = stored.reference.receiver_name.is_none() && stored.language != "java";
+    let bare = stored.reference.receiver_name.is_none()
+        && !matches!(stored.language.as_str(), "java" | "csharp");
     hits.into_iter()
         .filter(|hit| is_callable_symbol(hit))
         .filter(|hit| {
@@ -2328,6 +2335,7 @@ fn alias_target_at(snapshot: &ResolutionSnapshot, language: &str, base: &str) ->
 fn is_self_receiver(language: &str, receiver: &str) -> bool {
     match language {
         "python" => matches!(receiver, "self" | "cls"),
+        "csharp" => receiver == "this",
         _ => matches!(receiver, "self" | "this"),
     }
 }
@@ -2546,7 +2554,7 @@ fn resolve_receiver_class(
         None if stored.language == "java" => "this",
         None => return Ok(None),
     };
-    let superclass = receiver == "super";
+    let superclass = receiver == "super" && stored.language != "csharp";
     if !superclass && !is_self_receiver(&stored.language, receiver) {
         return Ok(None);
     }
@@ -2592,6 +2600,39 @@ fn resolve_receiver_class(
         &scopes,
         branched,
     ))
+}
+
+/// Whether a bare call is shadowed by an in-scope parameter or local variable
+/// binding in its owner (or, for C# local functions, an enclosing function
+/// scope via `Contains`).
+fn is_shadowed_by_declared_binding(
+    store: &IndexStore,
+    snapshot: &ResolutionSnapshot,
+    stored: &StoredPendingRef,
+    caches: &mut RuleCaches,
+) -> crate::EngineResult<bool> {
+    let reference = &stored.reference;
+    let owners = if stored.language == "csharp" {
+        csharp::enclosing_function_ids(store, snapshot, stored, caches)?
+    } else {
+        vec![reference.owner_id.clone()]
+    };
+    for owner_id in owners {
+        let bindings = match caches.declared_bindings.entry(owner_id) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                let id = entry.key().clone();
+                entry.insert(store.declared_bindings(&id)?)
+            }
+        };
+        if bindings.iter().any(|binding| {
+            binding.name == stored.name_tail
+                && binding_holds_at_position(binding, reference.line, reference.column)
+        }) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Rust impl blocks in different files may share a type through an import,
@@ -2651,7 +2692,9 @@ fn resolve_receiver_typed(
     };
     // The self family has its own hierarchy rule; typed bindings only
     // address named locals, parameters and members.
-    if receiver == "super" || is_self_receiver(&stored.language, receiver) {
+    if (receiver == "super" && stored.language != "csharp")
+        || is_self_receiver(&stored.language, receiver)
+    {
         return Ok(None);
     }
     let Some(bound_type) = receiver_type_of(store, snapshot, stored, receiver, caches)? else {
@@ -3013,22 +3056,42 @@ fn declared_receiver_type(
     caches: &mut RuleCaches,
 ) -> crate::EngineResult<ReceiverBinding> {
     let reference = &stored.reference;
-    let local = {
-        let bindings = match caches.declared_bindings.entry(reference.owner_id.clone()) {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => entry.insert(store.declared_bindings(&reference.owner_id)?),
-        };
-        bindings
-            .iter()
-            .filter(|binding| binding.name == receiver && binding_holds_at(binding, reference.line))
-            .map(|binding| binding.bound_type.clone())
-            .next_back() // bindings are line-ordered; the latest earlier one shadows
+    let owners = if stored.language == "csharp" {
+        csharp::enclosing_function_ids(store, snapshot, stored, caches)?
+    } else {
+        vec![reference.owner_id.clone()]
     };
+    let mut local = None;
+    for owner_id in owners {
+        let bindings = match caches.declared_bindings.entry(owner_id) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                let id = entry.key().clone();
+                entry.insert(store.declared_bindings(&id)?)
+            }
+        };
+        let found = bindings
+            .iter()
+            .filter(|binding| {
+                binding.name == receiver
+                    && if stored.language == "csharp" {
+                        binding_holds_at_position(binding, reference.line, reference.column)
+                    } else {
+                        binding_holds_at(binding, reference.line)
+                    }
+            })
+            .map(|binding| binding.bound_type.clone())
+            .next_back(); // bindings are line-ordered; the latest earlier one shadows
+        if found.is_some() {
+            local = found;
+            break;
+        }
+    }
     match local {
         // The body rebound the name to a value the index cannot place or
         // stated only its absence, which shadows the annotation instead of
         // leaving it in effect.
-        Some(bound) if matches!(bound.as_str(), PYTHON_UNBOUND_TYPE | PYTHON_NONE_TYPE) => {
+        Some(bound) if matches!(bound.as_str(), PYTHON_UNBOUND_TYPE | PYTHON_NONE_TYPE | "?") => {
             return Ok(ReceiverBinding::Undecided);
         }
         Some(bound) => return Ok(ReceiverBinding::Known(bound)),
@@ -3299,6 +3362,24 @@ fn binding_holds_at(binding: &DeclaredBinding, line: usize) -> bool {
         Some(until) => usize::try_from(until).is_ok_and(|last| line <= last),
         None => true,
     }
+}
+
+fn binding_holds_at_position(binding: &DeclaredBinding, line: usize, column: usize) -> bool {
+    let (Ok(declared_line), Ok(declared_column)) = (
+        usize::try_from(binding.line),
+        usize::try_from(binding.column),
+    ) else {
+        return false;
+    };
+    if (declared_line, declared_column) > (line, column) {
+        return false;
+    }
+    if let Some(until) = binding.until
+        && usize::try_from(until).is_ok_and(|last| line > last)
+    {
+        return false;
+    }
+    binding.scope_end.is_none_or(|end| (line, column) < end)
 }
 
 /// The class scopes a body reads unqualified names from, in the order the
