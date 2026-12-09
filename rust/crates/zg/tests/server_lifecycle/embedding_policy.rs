@@ -153,7 +153,7 @@ fn mcp_first_query_recommends_and_builds_the_workspace_model() -> Result<(), Box
         workspace_files(root.path(), text)?;
         let expected = if text { TEXT } else { CODE };
         let original =
-            json!({"name":"zvec_grep_search", "arguments":{"root":root.path(), "fts":"needle"}});
+            json!({"name":"zvec_grep_search", "arguments":{"root":root.path(), "fts":["needle"]}});
         let prompt = rpc(&modern_post(port, "tools/call", original.clone(), "")?);
         assert_eq!(prompt["result"]["resultType"], "input_required", "{prompt}");
         let form = &prompt["result"]["inputRequests"]["index_setup"]["params"];

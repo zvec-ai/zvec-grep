@@ -893,9 +893,12 @@ pub struct RelationshipInput {
     #[schemars(length(min = 1, max = MAX_RELATIONSHIP_SYMBOL_CHARS))]
     pub symbol: String,
     /// Ordered workspace-relative glob rules for definitions and suggestions; call-site files remain unrestricted.
-    #[schemars(length(max = 128))]
+    #[serde(default, deserialize_with = "strict_globs")]
+    #[schemars(with = "Vec<String>", length(max = 128), inner(length(max = 1024)))]
     pub globs: Option<GlobListInput>,
     /// Ordered case-insensitive glob rules, applied after globs, as in search.
+    #[serde(default, deserialize_with = "strict_paths")]
+    #[schemars(with = "Vec<String>", length(max = 128), inner(length(max = 1024)))]
     pub insensitive_globs: Option<PathListInput>,
     /// Maximum call sites per matching symbol; defaults to 20, capped at 50.
     #[schemars(range(min = 1, max = MAX_RELATIONSHIP_EDGES), extend("type" = "integer"))]
@@ -912,10 +915,16 @@ pub struct SearchInput {
     #[schemars(length(max = 4000))]
     pub query: Option<String>,
     /// One or more primary hybrid-search groups.
+    #[serde(default, deserialize_with = "strict_queries")]
+    #[schemars(with = "Vec<String>", length(max = 32), inner(length(max = 4000)))]
     pub queries: Option<QueryListInput>,
     /// Supplemental lexical-route groups.
+    #[serde(default, deserialize_with = "strict_queries")]
+    #[schemars(with = "Vec<String>", length(max = 32), inner(length(max = 4000)))]
     pub fts: Option<QueryListInput>,
     /// Supplemental semantic/vector-route groups.
+    #[serde(default, deserialize_with = "strict_queries")]
+    #[schemars(with = "Vec<String>", length(max = 32), inner(length(max = 4000)))]
     pub vector: Option<QueryListInput>,
     /// Maximum returned items per query group or fused plan.
     #[schemars(range(min = 1, max = 50), extend("type" = "integer"))]
@@ -924,20 +933,35 @@ pub struct SearchInput {
     #[serde(default)]
     pub preview: SearchPreview,
     /// Ordered path glob rules; later matching rules take precedence.
-    #[schemars(length(max = 128))]
+    #[serde(default, deserialize_with = "strict_globs")]
+    #[schemars(with = "Vec<String>", length(max = 128), inner(length(max = 1024)))]
     pub globs: Option<GlobListInput>,
     /// Ordered case-insensitive rg glob rules, applied after globs.
+    #[serde(default, deserialize_with = "strict_paths")]
+    #[schemars(with = "Vec<String>", length(max = 128), inner(length(max = 1024)))]
     pub insensitive_globs: Option<PathListInput>,
     /// Ripgrep type names, such as ts, py, h or cpp.
+    #[serde(default, deserialize_with = "strict_paths")]
+    #[schemars(with = "Vec<String>", length(max = 128), inner(length(max = 1024)))]
     pub file_types: Option<PathListInput>,
+    #[serde(default, deserialize_with = "strict_paths")]
+    #[schemars(with = "Vec<String>", length(max = 128), inner(length(max = 1024)))]
     pub excluded_file_types: Option<PathListInput>,
     /// Formats inferred from indexed file names, such as rust or markdown; source contents are not inspected.
+    #[serde(default, deserialize_with = "strict_paths")]
+    #[schemars(with = "Vec<String>", length(max = 128), inner(length(max = 1024)))]
     pub included_formats: Option<PathListInput>,
     /// Exclude matching file-name formats, taking precedence over included formats.
+    #[serde(default, deserialize_with = "strict_paths")]
+    #[schemars(with = "Vec<String>", length(max = 128), inner(length(max = 1024)))]
     pub excluded_formats: Option<PathListInput>,
     /// Categories inferred from indexed file names, such as code or document.
+    #[serde(default, deserialize_with = "strict_paths")]
+    #[schemars(with = "Vec<String>", length(max = 128), inner(length(max = 1024)))]
     pub categories: Option<PathListInput>,
     /// Exclude matching file-name categories, taking precedence over categories.
+    #[serde(default, deserialize_with = "strict_paths")]
+    #[schemars(with = "Vec<String>", length(max = 128), inner(length(max = 1024)))]
     pub excluded_categories: Option<PathListInput>,
     /// Index-only refresh concurrency. ORT direct mode sets the session count. In server mode, limits this operation's session use within the startup-configured pool; omitted uses pool capacity. Queries share the pool with their own limit.
     /// Must be positive. ORT caps requests above pool capacity; it never resizes server pools or changes their shared CPU thread budget.
@@ -1415,6 +1439,29 @@ struct ModelStatusOutput {
 pub enum QueryListInput {
     One(#[schemars(length(max = 4000))] String),
     Many(#[schemars(length(max = 32), inner(length(max = 4000)))] Vec<String>),
+}
+
+// Search and relationship tools accept only JSON arrays of strings.
+// The index management API has its own unchanged wire format.
+fn strict_queries<'de, D>(deserializer: D) -> Result<Option<QueryListInput>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Vec::<String>::deserialize(deserializer).map(|items| Some(QueryListInput::Many(items)))
+}
+
+fn strict_paths<'de, D>(deserializer: D) -> Result<Option<PathListInput>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Vec::<String>::deserialize(deserializer).map(|items| Some(PathListInput::Many(items)))
+}
+
+fn strict_globs<'de, D>(deserializer: D) -> Result<Option<GlobListInput>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Vec::<String>::deserialize(deserializer).map(|items| Some(GlobListInput::Strings(items)))
 }
 
 impl QueryListInput {
@@ -2708,10 +2755,10 @@ mod tests {
     #[test]
     fn public_globs_types_and_follow_map_without_format_aliases() {
         for globs in [
-            serde_json::json!(" *.h "),
+            serde_json::json!([" *.h "]),
             serde_json::json!(["*.h", "!private/**"]),
         ] {
-            let search: SearchInput = serde_json::from_value(serde_json::json!({"root":test_root(), "query":"needle", "globs":globs, "insensitiveGlobs":"src/**", "fileTypes":["H"], "excludedFileTypes":"cpp"})).expect("public search");
+            let search: SearchInput = serde_json::from_value(serde_json::json!({"root":test_root(), "query":"needle", "globs":globs, "insensitiveGlobs":["src/**"], "fileTypes":["H"], "excludedFileTypes":["cpp"]})).expect("public search");
             let request = search.into_request().expect("mapping");
             assert_eq!(request.filter.globs[0].pattern, "*.h");
             assert!(request.filter.globs.last().expect("iglob").case_insensitive);
@@ -2730,7 +2777,7 @@ mod tests {
         assert!(!wait);
         assert_eq!(options.scan.follow_symlinks, Some(true));
         for arguments in [
-            serde_json::json!({"fileTypes":"not-a-real-type"}),
+            serde_json::json!({"fileTypes":["not-a-real-type"]}),
             serde_json::json!({"queries":[" ".repeat(4001)]}),
             serde_json::json!({"globs":vec!["*.rs"; 129]}),
         ] {
@@ -3682,7 +3729,7 @@ mod tests {
         assert!(error.contains("drop: true"));
         assert!(
             serde_json::from_value::<SearchInput>(serde_json::json!({
-                "root": test_root(), "fts": "needle", "ftsLang": "ru"
+                "root": test_root(), "fts": ["needle"], "ftsLang": "ru"
             }))
             .is_err()
         );
@@ -3702,7 +3749,7 @@ mod tests {
         };
         let query: SearchInput = serde_json::from_value(serde_json::json!({
             "root": test_root(), "query": "needle",
-            "includedFormats": ["rust", "typescript"], "excludedFormats": "json"
+            "includedFormats": ["rust", "typescript"], "excludedFormats": ["json"]
         }))
         .expect("query formats");
         let query = query.into_request().expect("query request");
@@ -3968,16 +4015,17 @@ mod tests {
     fn search_accepts_ordered_globs_and_engine_formats_and_rejects_scan_options() {
         let parsed: SearchInput = serde_json::from_value(serde_json::json!({
             "root": test_root(), "query": "needle",
-            "globs": [{"pattern": "*.RS", "caseInsensitive": true}, {"pattern": "!test.rs"}, {"pattern": " notes/** "}],
+            "globs": ["!test.rs", " notes/** "], "insensitiveGlobs": ["*.RS"],
             "includedFormats": ["rust"], "categories": ["code"],
             "modifiedAfter": 0, "modifiedBefore": 20, "symbolTypes": ["function"]
         }))
         .expect("valid test fixture");
         let request = parsed.into_request().expect("valid test fixture");
-        assert_eq!(request.filter.globs[0].pattern, "*.RS");
-        assert!(request.filter.globs[0].case_insensitive);
-        assert!(!request.filter.globs[1].case_insensitive);
-        assert_eq!(request.filter.globs[2].pattern, " notes/** ");
+        assert_eq!(request.filter.globs[0].pattern, "!test.rs");
+        assert!(!request.filter.globs[0].case_insensitive);
+        assert_eq!(request.filter.globs[1].pattern, "notes/**");
+        assert_eq!(request.filter.globs[2].pattern, "*.RS");
+        assert!(request.filter.globs[2].case_insensitive);
         assert_eq!(request.filter.included_formats[0].as_str(), "rust");
         assert_eq!(request.filter.categories[0].as_str(), "code");
         assert_eq!(request.filter.modified_after_epoch_ms, Some(0));

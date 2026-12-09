@@ -300,7 +300,7 @@ fn verify_previews(
                 let reply = bridge.request(&json!({
                     "jsonrpc": "2.0", "id": 2, "method": "tools/call",
                     "params": { "name": "zvec_grep_search", "arguments": {
-                        "root": root, "fts": "quasarneedle", "globs": [path],
+                        "root": root, "fts": ["quasarneedle"], "globs": [path],
                         "limit": 1, "autoUpdate": false, "preview": preview
                     } }
                 }))?;

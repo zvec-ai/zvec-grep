@@ -205,7 +205,7 @@ impl ClientHandler for Client {
 
 fn request(root: &Path) -> CallToolRequestParams {
     CallToolRequestParams::new("zvec_grep_search").with_arguments(
-        json!({"root": root, "fts": "needle"})
+        json!({"root": root, "fts": ["needle"]})
             .as_object()
             .expect("arguments")
             .clone(),
@@ -470,13 +470,11 @@ async fn modern_setup_accepts_key_reordering_binds_arguments_and_rejects_replay(
         .await
         .expect("client");
         let mut original = request(root.path());
-        original.arguments.as_mut().expect("arguments").insert(
-            "globs".into(),
-            json!([
-                {"pattern": "*.rs", "caseInsensitive": false},
-                {"pattern": "!target/**", "caseInsensitive": false}
-            ]),
-        );
+        original
+            .arguments
+            .as_mut()
+            .expect("arguments")
+            .insert("globs".into(), json!(["*.rs", "!target/**"]));
         let CallToolResponse::InputRequired(required) = client
             .call_tool_once(original.clone())
             .await
@@ -494,13 +492,6 @@ async fn modern_setup_accepts_key_reordering_binds_arguments_and_rejects_replay(
         retry.arguments = retry
             .arguments
             .map(|arguments| arguments.into_iter().rev().collect());
-        for rule in retry.arguments.as_mut().expect("arguments")["globs"]
-            .as_array_mut()
-            .expect("rules")
-        {
-            let fields = rule.as_object().expect("rule").clone();
-            *rule = Value::Object(fields.into_iter().rev().collect());
-        }
         assert_ne!(
             serde_json::to_vec(&retry.arguments).expect("reordered arguments"),
             serde_json::to_vec(&original.arguments).expect("original arguments"),
@@ -511,11 +502,10 @@ async fn modern_setup_accepts_key_reordering_binds_arguments_and_rejects_replay(
             .arguments
             .as_mut()
             .expect("args")
-            .insert("fts".into(), json!("changed"));
+            .insert("fts".into(), json!(["changed"]));
         assert!(client.call_tool_once(changed).await.is_err());
         let mut changed_value = retry.clone();
-        changed_value.arguments.as_mut().expect("arguments")["globs"][0]["caseInsensitive"] =
-            true.into();
+        changed_value.arguments.as_mut().expect("arguments")["globs"][0] = json!("*.toml");
         let mut changed_array = retry.clone();
         changed_array.arguments.as_mut().expect("arguments")["globs"]
             .as_array_mut()
