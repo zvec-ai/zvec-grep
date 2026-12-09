@@ -323,12 +323,13 @@ impl RuleCaches {
         language: &str,
     ) -> ClassScope {
         let key = (name.clone(), file_hint, FileFormat::parse(language));
-        let placement = if let Some(known) = self.class_scopes.get(&key) {
-            known.clone()
-        } else {
-            let placement = class_placement(snapshot, &name, file_hint, language);
-            self.class_scopes.insert(key, placement.clone());
-            placement
+        let placement = match self.class_scopes.entry(key) {
+            Entry::Occupied(entry) => entry.get().clone(),
+            Entry::Vacant(entry) => {
+                let placement = class_placement(snapshot, &name, file_hint, language);
+                entry.insert(placement.clone());
+                placement
+            }
         };
         ClassScope {
             name,
@@ -2442,13 +2443,14 @@ fn declarations_in<'a>(
                     return false;
                 }
             }
-            match (
-                scope.declared_in,
-                class_declaration_file(snapshot, declaring, Some(hit.file_id), language),
-            ) {
-                (Some(expected), Some(actual)) => actual == expected,
-                _ => true,
-            }
+            // A scope the name index places nowhere keeps every candidate: the
+            // comparison has nothing to expect, and asking for each candidate's
+            // declaring file would scan for an answer the match discards.
+            let Some(expected) = scope.declared_in else {
+                return true;
+            };
+            class_declaration_file(snapshot, declaring, Some(hit.file_id), language)
+                .is_none_or(|actual| actual == expected)
         })
         .copied()
         .collect()
@@ -2477,12 +2479,14 @@ fn bind_nearest_member(
     hits: &[&NameIndexEntry],
     scopes: &[ClassScope],
 ) -> Option<Resolution> {
+    // The lazy receiver walk answers through `member_in_scope`; reading a
+    // ready-made list through the same lookup keeps one rule for "stop at the
+    // nearest scope that declares it" on both paths.
     for scope in scopes {
-        let found = declarations_in(snapshot, hits, scope, &stored.language);
-        match found.as_slice() {
-            [] => {}
-            [hit] => return Some(member_resolution(stored, hit)),
-            _ => return None,
+        match member_in_scope(snapshot, stored, hits, scope) {
+            MemberLookup::Bound(resolution) => return Some(resolution),
+            MemberLookup::Ambiguous => return None,
+            MemberLookup::Absent => {}
         }
     }
     None
@@ -3510,18 +3514,19 @@ fn owner_class_scopes(
         return Ok(scopes);
     };
     for enclosing in enclosing_scopes(&owner.qualified_name) {
-        let Some(entity) =
-            class_entity_in(snapshot, enclosing, Some(stored.file_id), &stored.language)
-        else {
+        // One candidate scan answers both halves of the placement. The entity
+        // is read with the hint rather than through the sweep memo: a class two
+        // modules declare under one name is the one declared beside the
+        // reference, and the memo places entities workspace-wide.
+        let Some(spelled) = spelled_candidates(snapshot, enclosing, &stored.language) else {
+            continue;
+        };
+        let declared_in = declared_in_of(&spelled, Some(stored.file_id));
+        let Some(entity) = entity_of(spelled, Some(stored.file_id)) else {
             continue;
         };
         let root = ClassScope {
-            declared_in: class_declaration_file(
-                snapshot,
-                enclosing,
-                Some(stored.file_id),
-                &stored.language,
-            ),
+            declared_in,
             entity: Some(entity),
             name: enclosing.to_owned(),
         };
@@ -4464,6 +4469,9 @@ fn expand_base_level(
         let Some(base) = snapshot.entity_record(&base_id) else {
             continue;
         };
+        // The inheritance edge already names the base; the placement supplies
+        // only its declaring file, and the entity `class_scope` computes is
+        // replaced on purpose so a namesake cannot redirect the walk.
         let scope = ClassScope {
             entity: Some(base_id),
             ..caches.class_scope(snapshot, base.qualified_name.clone(), None, language)
