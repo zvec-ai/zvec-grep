@@ -1,18 +1,19 @@
 use super::*;
+use crate::EngineError;
 use crate::domain::{Content, EntityMetadata, FileFormat};
 
 pub(crate) fn extract_for_indexing<'source>(
     source: impl Into<Source<'source>>,
     options: ChunkOptions,
 ) -> Result<ExtractionOutput, EngineError> {
-    extractors::extract(source, options, true)
+    extractors::extract_output(source, options, true)
 }
 
 pub(crate) fn extract_without_graph<'source>(
     source: impl Into<Source<'source>>,
     options: ChunkOptions,
 ) -> Result<ExtractionOutput, EngineError> {
-    extractors::extract(source, options, false)
+    extractors::extract_output(source, options, false)
 }
 
 pub(super) fn test_source(format: FileFormat, relative_path: &str, text: &str) -> TextSource {

@@ -6,13 +6,21 @@ mod markdown;
 pub(super) mod pdf;
 mod plain_text;
 
-use super::{ChunkOptions, ExtractionOutput, Source, types::has_category};
+use super::{ChunkOptions, ExtractedEntity, ExtractionOutput, Source, types::has_category};
 use crate::{
     EngineError,
     domain::{Content, FileCategory, FileFormat, Range},
 };
 
-pub(super) fn extract<'source>(
+/// Extract entities for direct search, skipping file-local graph collection.
+pub(crate) fn extract<'source>(
+    source: impl Into<Source<'source>>,
+    options: ChunkOptions,
+) -> Result<Vec<ExtractedEntity>, EngineError> {
+    Ok(extract_output(source, options, false)?.fragments)
+}
+
+pub(super) fn extract_output<'source>(
     source: impl Into<Source<'source>>,
     options: ChunkOptions,
     collect_graph: bool,

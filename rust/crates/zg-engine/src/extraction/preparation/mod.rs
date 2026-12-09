@@ -46,7 +46,7 @@ impl PreparedSource {
             Self::Text(s) => s.into(),
             Self::Pdf(s) => s.into(),
         };
-        super::extractors::extract(source, options, collect_graph)
+        super::extractors::extract_output(source, options, collect_graph)
     }
     fn warnings(&self) -> Vec<String> {
         let Self::Pdf(source) = self else {
