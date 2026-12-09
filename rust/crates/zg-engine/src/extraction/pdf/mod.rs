@@ -5,10 +5,13 @@ use std::sync::Arc;
 
 use crate::{
     EngineError,
-    domain::{Content, FileFormat, PdfSourceMap, Range},
+    domain::{Content, FileFormat, PdfSourceMap, PdfSourcePart, Range},
 };
 
-use super::{ChunkOptions, ExtractedEntity, TextSource, markdown};
+use super::{
+    ChunkOptions, ExtractedEntity, TextSource, markdown,
+    source_map::{SegmentSourceMap, SourceMap, SourcePart},
+};
 
 mod assembly;
 mod enhancement;
@@ -44,6 +47,16 @@ pub(super) fn extract(
         ..source.text.clone()
     };
     let mut entities = markdown::extract(&markdown_source, options)?;
+    let parts = source
+        .source_map
+        .parts
+        .iter()
+        .map(|part| SourcePart {
+            text_range: part.range.clone(),
+            location: &part.block,
+        })
+        .collect();
+    let segments = SegmentSourceMap::new(&markdown_source.text, parts)?;
     for entity in &mut entities {
         let Range::Text(range) = &entity.source_range else {
             return Err(EngineError::internal(
@@ -55,9 +68,21 @@ pub(super) fn extract(
                 "Markdown entity has non-text content",
             ));
         };
-        let map = source
-            .source_map
-            .slice(range.start_byte_offset()..range.end_byte_offset(), text)?;
+        // Select the entity and rebase its source parts to entity-local offsets.
+        let selected = segments.map_range(range.start_byte_offset()..range.end_byte_offset())?;
+        let map = PdfSourceMap {
+            markdown_start: source.source_map.markdown_start + selected.text_range().start,
+            text_len: selected.text().len(),
+            parts: selected
+                .parts()
+                .iter()
+                .map(|part| PdfSourcePart {
+                    range: part.text_range.clone(),
+                    block: part.location.clone(),
+                })
+                .collect(),
+        };
+        map.validate(text)?;
         entity.source_range = Range::Pdf(map.locate(0..text.len())?.into());
         entity.source_map = Some(Arc::new(map));
     }
