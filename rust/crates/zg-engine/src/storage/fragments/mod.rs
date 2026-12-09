@@ -8,7 +8,7 @@ use std::{
 
 use zvec_rust::{
     Collection, CollectionSchema, DataType, Doc, FieldSchema, Fts, IndexParams, MetricType,
-    SearchQuery,
+    SearchQuery, f16,
 };
 
 use super::{
@@ -117,7 +117,7 @@ impl Fragments {
                 "encode searchable text",
             )?;
             native(
-                zg_zvec_fp16::add_embedding(&mut doc, "embedding", &entry.vector),
+                doc.add_vector_f16("embedding", &encode_embedding(&entry.vector)),
                 "encode embedding vector",
             )?;
             projections
@@ -296,7 +296,7 @@ impl Fragments {
             return Ok(Vec::new());
         }
         let mut request = native(
-            zg_zvec_fp16::embedding_query("embedding", vector, top_k(limit)?),
+            embedding_query(vector, top_k(limit)?),
             "create vector query",
         )?;
         configure_query(
@@ -648,6 +648,21 @@ pub(super) fn empty_filter(filter: Option<&StorageSearchFilter>) -> bool {
             || filter.symbol_names.as_ref().is_some_and(Vec::is_empty)
             || filter.symbol_types.as_ref().is_some_and(Vec::is_empty)
     })
+}
+
+// The engine uses f32 embeddings. Stored and query vectors use IEEE binary16.
+fn encode_embedding(vector: &[f32]) -> Vec<f16> {
+    vector.iter().copied().map(f16::from_f32).collect()
+}
+
+fn embedding_query(vector: &[f32], topk: i32) -> zvec_rust::Result<SearchQuery> {
+    if vector.is_empty() {
+        return Err(zvec_rust::Error {
+            code: zvec_rust::ErrorCode::InvalidArgument,
+            message: "embedding query vector is empty".into(),
+        });
+    }
+    SearchQuery::new_f16("embedding", &encode_embedding(vector), topk)
 }
 
 fn top_k(limit: usize) -> EngineResult<i32> {

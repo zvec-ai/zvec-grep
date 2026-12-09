@@ -779,17 +779,18 @@ fn embeddings_round_trip_as_fp16_and_remain_searchable() {
         .fetch(&[entries[1].fragment_id.as_str()])
         .expect("fetch fragment");
     assert_eq!(stored.len(), 1);
-    let decoded = zg_zvec_fp16::decode_embedding(&stored[0], "embedding")
+    let decoded = stored[0]
+        .get_vector_f16("embedding")
         .expect("decode embedding")
         .expect("stored vector");
     assert_eq!(decoded.len(), entries[1].vector.len());
     for (decoded, original) in decoded.iter().zip(&entries[1].vector) {
-        assert_eq!(
-            decoded.to_bits(),
-            half::f16::from_f32(*original).to_f32().to_bits()
-        );
+        assert_eq!(decoded.to_bits(), f16::from_f32(*original).to_bits());
     }
-    assert_ne!(decoded[0].to_bits(), entries[1].vector[0].to_bits());
+    assert_ne!(
+        decoded[0].to_f32().to_bits(),
+        entries[1].vector[0].to_bits()
+    );
 
     let hits = store
         .search_vector("fixture/fixture", &entries[1].vector, 1, None)
