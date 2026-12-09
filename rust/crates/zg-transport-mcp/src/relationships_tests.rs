@@ -27,7 +27,7 @@ fn relationship_inputs_preserve_engine_values_and_reject_unsafe_or_unknown_optio
         json!({"root": root(), "symbol": "run", "autoUpdate": true}),
         json!({"root": root(), "symbol": "run", "refresh": "wait"}),
         json!({"root": root(), "symbol": "run", "path": "src/main.rs"}),
-        json!({"root": root(), "symbol": "run", "globs": ["*.rs"]}),
+        json!({"root": root(), "symbol": "run", "globs": "*.rs"}),
     ] {
         assert!(serde_json::from_value::<RelationshipInput>(input).is_err());
     }

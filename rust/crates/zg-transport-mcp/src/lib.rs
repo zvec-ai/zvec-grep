@@ -795,12 +795,13 @@ impl ServerHandler for ZvecGrepMcpServer {
                         ));
                     }
                     if field == "globs"
-                        && !value
-                            .as_array()
-                            .is_some_and(|rules| rules.iter().all(serde_json::Value::is_object))
+                        && !value.as_array().is_some_and(|rules| {
+                            rules.iter().all(serde_json::Value::is_object)
+                                || rules.iter().all(serde_json::Value::is_string)
+                        })
                     {
                         return Err(ErrorData::invalid_params(
-                            r#"globs must be an array of rule objects, e.g. [{"pattern":"src/**"}]"#,
+                            r#"globs must be an array of strings or an array of rule objects, e.g. ["src/**"] or [{"pattern":"src/**"}]"#,
                             None,
                         ));
                     }
@@ -908,6 +909,14 @@ impl From<GlobRule> for GlobInput {
     }
 }
 
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[serde(untagged)]
+#[schemars(inline)]
+pub enum GlobListInput {
+    Strings(#[schemars(inner(length(min = 1, max = 1024)))] Vec<String>),
+    Rules(Vec<GlobInput>),
+}
+
 // Advertise optional scalars and lists using a single schema type. Some tool
 // parsers stringify values for nullable unions. Omit unused fields. Only the
 // index limits that use null to clear a saved setting stay nullable.
@@ -921,8 +930,9 @@ pub struct RelationshipInput {
     #[schemars(length(min = 1, max = MAX_RELATIONSHIP_SYMBOL_CHARS))]
     pub symbol: String,
     /// Ordered workspace-relative glob rules for definitions and suggestions; call-site files remain unrestricted.
-    #[schemars(length(max = 128), extend("type" = "array"))]
-    pub globs: Option<Vec<GlobInput>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "GlobListInput", extend("type" = "array", "maxItems" = 128))]
+    pub globs: Option<GlobListInput>,
     /// Maximum call sites per matching symbol; defaults to 20, capped at 50.
     #[schemars(range(min = 1, max = MAX_RELATIONSHIP_EDGES), extend("type" = "integer"))]
     pub limit: Option<usize>,
@@ -953,8 +963,9 @@ pub struct SearchInput {
     #[serde(default)]
     pub preview: SearchPreview,
     /// Ordered path glob rules; later matching rules take precedence.
-    #[schemars(length(max = 128), extend("type" = "array"))]
-    pub globs: Option<Vec<GlobInput>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "GlobListInput", extend("type" = "array", "maxItems" = 128))]
+    pub globs: Option<GlobListInput>,
     /// Ripgrep type names, such as ts, py, h or cpp.
     #[schemars(length(max = 128), inner(length(max = 1024)), extend("type" = "array"))]
     pub file_types: Option<Vec<String>>,
@@ -1050,8 +1061,9 @@ pub struct IndexInput {
     #[schemars(length(max = 128), inner(length(max = 1024)), extend("type" = "array"))]
     pub excluded_formats: Option<Vec<String>>,
     /// Ordered path rules. Omit to keep the saved list, pass [] to clear it, or replace it in full.
-    #[schemars(length(max = 128), extend("type" = "array"))]
-    pub globs: Option<Vec<GlobInput>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "GlobListInput", extend("type" = "array", "maxItems" = 128))]
+    pub globs: Option<GlobListInput>,
     #[schemars(extend("type" = "boolean"))]
     pub include_hidden: Option<bool>,
     /// Apply built-in exclusions and discovered ignore files; explicit ignore files stay active.
@@ -1501,7 +1513,17 @@ const fn default_auto_update() -> bool {
     true
 }
 
-fn normalize_globs(rules: Vec<GlobInput>) -> Result<Vec<GlobRule>, String> {
+fn normalize_globs(input: GlobListInput) -> Result<Vec<GlobRule>, String> {
+    let rules = match input {
+        GlobListInput::Strings(patterns) => patterns
+            .into_iter()
+            .map(|pattern| GlobInput {
+                pattern,
+                case_insensitive: false,
+            })
+            .collect(),
+        GlobListInput::Rules(rules) => rules,
+    };
     if rules.len() > MAX_PATH_FILTERS {
         return Err(format!("globs accepts at most {MAX_PATH_FILTERS} values"));
     }
@@ -1597,7 +1619,11 @@ impl RelationshipInput {
             root: Some(root),
             symbol: self.symbol,
             kinds: Some(vec![zg_engine::api::relationships::GraphEdgeKind::Calls]),
-            globs: normalize_globs(self.globs.unwrap_or_default())?,
+            globs: self
+                .globs
+                .map(normalize_globs)
+                .transpose()?
+                .unwrap_or_default(),
             limit: self.limit,
             ..RelationshipOptions::default()
         };
@@ -1669,7 +1695,11 @@ impl SearchInput {
                     self.excluded_file_types,
                     "excludedFileTypes",
                 )?,
-                globs: normalize_globs(self.globs.unwrap_or_default())?,
+                globs: self
+                    .globs
+                    .map(normalize_globs)
+                    .transpose()?
+                    .unwrap_or_default(),
                 included_formats: normalize_formats(self.included_formats, "includedFormats")?
                     .unwrap_or_default(),
                 excluded_formats: normalize_formats(self.excluded_formats, "excludedFormats")?
@@ -2582,7 +2612,7 @@ mod tests {
             vector: None,
             limit: Some(8),
             preview: super::SearchPreview::Short,
-            globs: Some(vec![super::GlobRule::from("*.rs").into()]),
+            globs: Some(super::GlobListInput::Strings(vec!["*.rs".into()])),
             file_types: None,
             excluded_file_types: None,
             included_formats: None,
@@ -3358,7 +3388,12 @@ mod tests {
                 let property = &schema["properties"][field];
                 assert_eq!(property["type"], "array", "{name}.{field}");
                 if field == "globs" {
-                    assert_eq!(property["items"]["$ref"], "#/$defs/GlobInput");
+                    let shapes = property["anyOf"].as_array().expect("both array shapes");
+                    assert_eq!(shapes.len(), 2);
+                    assert!(shapes.iter().all(|s| s["type"] == "array"));
+                    assert_eq!(shapes[0]["items"]["type"], "string");
+                    assert_eq!(shapes[0]["items"]["maxLength"], 1024);
+                    assert_eq!(shapes[1]["items"]["$ref"], "#/$defs/GlobInput");
                     let rule = &schema["$defs"]["GlobInput"];
                     assert_eq!(rule["required"], json!(["pattern"]));
                     assert_eq!(rule["properties"]["pattern"]["maxLength"], 1024);
@@ -3366,8 +3401,9 @@ mod tests {
                     assert_eq!(rule["additionalProperties"], false);
                 } else {
                     assert_eq!(property["items"]["type"], "string");
+                    assert!(property.get("anyOf").is_none());
                 }
-                assert!(property.get("anyOf").is_none() && property.get("oneOf").is_none());
+                assert!(property.get("oneOf").is_none());
                 assert!(!required.contains(&json!(field)));
                 let (count, length) = if matches!(field, "queries" | "fts" | "vector") {
                     (32, 4000)
@@ -3380,9 +3416,11 @@ mod tests {
                 }
                 assert!(deserializes(args.clone()), "{name}.{field} omitted");
                 let (valid, invalid) = if field == "globs" {
+                    args[field] = json!(["src/**", "!src/tests/**"]);
+                    assert!(deserializes(args.clone()), "{name}.globs string array");
                     (
                         json!([{"pattern":"*.rs","caseInsensitive":true},{"pattern":"!test.rs"}]),
-                        json!(["src/**"]),
+                        json!(["src/**", {"pattern":"!tests/**"}]),
                     )
                 } else {
                     (json!(["run"]), json!([{"pattern":"src/**"}]))
@@ -3414,11 +3452,9 @@ mod tests {
                             format!("{field} cannot be null; omit the field to use its default")
                         );
                     } else if field == "globs" {
-                        assert!(
-                            error
-                                .message
-                                .starts_with("globs must be an array of rule objects")
-                        );
+                        assert!(error.message.starts_with(
+                            "globs must be an array of strings or an array of rule objects"
+                        ));
                     } else {
                         assert!(
                             error.message.starts_with(&format!(
@@ -3828,7 +3864,7 @@ mod tests {
                 .globs(),
             saved.globs()
         );
-        let replaced = request(json!({"globs":[{"pattern":"*.rs"}]}));
+        let replaced = request(json!({"globs":["*.rs"]}));
         assert_eq!(
             replaced.apply(&saved).expect("replace").globs(),
             &[super::GlobRule::from("*.rs")]
@@ -4214,7 +4250,7 @@ mod tests {
             reset_paths: None,
             included_formats: None,
             excluded_formats: None,
-            globs: Some(vec![super::GlobRule::from("*.rs").into()]),
+            globs: Some(super::GlobListInput::Strings(vec!["*.rs".into()])),
             include_hidden: None,
             use_default_ignores: None,
             nested_git: None,
