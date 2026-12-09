@@ -353,7 +353,7 @@ mod tests {
                     "root": root.path(),
                     "embedding": "qwen/text-embedding-v4",
                     "endpoint": "https://embedding.example.test/v1",
-                    "globs": ["*.rs", "!target/**"],
+                    "globs": [{"pattern":"*.rs"}, {"pattern":"!target/**"}],
                     "ftsExtraParams": {"stemmer_lang": "english", "min_length": 2}
                 })
                 .as_object()
@@ -398,7 +398,8 @@ mod tests {
                     "fixture must change serialized key order"
                 );
                 let mut changed_value = retry.clone();
-                changed_value.arguments.as_mut().expect("arguments")["globs"][0] = "*.go".into();
+                changed_value.arguments.as_mut().expect("arguments")["globs"][0]["pattern"] =
+                    "*.go".into();
                 let mut changed_array = retry.clone();
                 changed_array.arguments.as_mut().expect("arguments")["globs"]
                     .as_array_mut()

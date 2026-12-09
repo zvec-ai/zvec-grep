@@ -470,11 +470,10 @@ async fn modern_setup_accepts_key_reordering_binds_arguments_and_rejects_replay(
         .await
         .expect("client");
         let mut original = request(root.path());
-        original
-            .arguments
-            .as_mut()
-            .expect("arguments")
-            .insert("globs".into(), json!(["*.rs", "!target/**"]));
+        original.arguments.as_mut().expect("arguments").insert(
+            "globs".into(),
+            json!([{"pattern":"*.rs"}, {"pattern":"!target/**"}]),
+        );
         let CallToolResponse::InputRequired(required) = client
             .call_tool_once(original.clone())
             .await
@@ -505,7 +504,8 @@ async fn modern_setup_accepts_key_reordering_binds_arguments_and_rejects_replay(
             .insert("fts".into(), json!(["changed"]));
         assert!(client.call_tool_once(changed).await.is_err());
         let mut changed_value = retry.clone();
-        changed_value.arguments.as_mut().expect("arguments")["globs"][0] = json!("*.toml");
+        changed_value.arguments.as_mut().expect("arguments")["globs"][0]["pattern"] =
+            json!("*.toml");
         let mut changed_array = retry.clone();
         changed_array.arguments.as_mut().expect("arguments")["globs"]
             .as_array_mut()

@@ -17,7 +17,6 @@ fn relationship_inputs_preserve_engine_values_and_reject_unsafe_or_unknown_optio
         symbol: "  Class::method  ".into(),
         limit: None,
         globs: None,
-        insensitive_globs: None,
     }
     .into_request()
     .expect("valid relationship request");
@@ -28,7 +27,7 @@ fn relationship_inputs_preserve_engine_values_and_reject_unsafe_or_unknown_optio
         json!({"root": root(), "symbol": "run", "autoUpdate": true}),
         json!({"root": root(), "symbol": "run", "refresh": "wait"}),
         json!({"root": root(), "symbol": "run", "path": "src/main.rs"}),
-        json!({"root": root(), "symbol": "run", "globs": [{"pattern": "*.rs"}]}),
+        json!({"root": root(), "symbol": "run", "globs": ["*.rs"]}),
     ] {
         assert!(serde_json::from_value::<RelationshipInput>(input).is_err());
     }
@@ -38,8 +37,7 @@ fn relationship_inputs_preserve_engine_values_and_reject_unsafe_or_unknown_optio
 fn relationship_globs_use_search_input_normalization() {
     let filters = json!({
         "root": root(),
-        "globs": ["src/**", "!src/tests/**"],
-        "insensitiveGlobs": ["*.RS"]
+        "globs": [{"pattern":"src/**"}, {"pattern":"*.RS","caseInsensitive":true}, {"pattern":"!src/tests/**"}]
     });
     let mut search = filters.clone();
     search["query"] = json!("run");
@@ -232,9 +230,9 @@ async fn relationship_wire_calls_route_without_indexing_and_return_only_text() {
                 json!({"root": root(), "symbol": "Foo::"}),
                 json!({"root": root(), "symbol": "run", "limit": 0}),
                 json!({"root": root(), "symbol": "run", "limit": MAX_RELATIONSHIP_EDGES + 1}),
-                json!({"root": root(), "symbol": "run", "globs": ["x".repeat(MAX_PATH_CHARS + 1)]}),
-                json!({"root": root(), "symbol": "run", "globs": ["!"]}),
-                json!({"root": root(), "symbol": "run", "globs": ["["]}),
+                json!({"root": root(), "symbol": "run", "globs": [{"pattern":"x".repeat(MAX_PATH_CHARS + 1)}]}),
+                json!({"root": root(), "symbol": "run", "globs": [{"pattern":"!"}]}),
+                json!({"root": root(), "symbol": "run", "globs": [{"pattern":"["}]}),
             ] {
                 let error = client.call_tool(CallToolRequestParams::new(name)
                     .with_arguments(arguments.as_object().expect("arguments").clone()))
@@ -248,7 +246,7 @@ async fn relationship_wire_calls_route_without_indexing_and_return_only_text() {
             let response = client
                 .call_tool(
                     CallToolRequestParams::new(name).with_arguments(
-                        json!({"root": root(), "symbol": " Subject::run ", "globs": ["src/subject.rs"], "limit": 2})
+                        json!({"root": root(), "symbol": " Subject::run ", "globs": [{"pattern":"src/subject.rs"}], "limit": 2})
                             .as_object()
                             .expect("arguments")
                             .clone(),
