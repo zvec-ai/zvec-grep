@@ -18,7 +18,7 @@ use tokio_util::sync::CancellationToken;
 use super::{IndexStore, StoreState, graph_disabled, graph_error};
 use crate::{
     EngineError, EngineResult,
-    domain::FileId,
+    domain::{FileFormat, FileId, SymbolType, formats_for_path},
     storage::{
         graph::{
             DeclaredBinding, EntityRecord, ImportReference, NameIndexEntry, PendingRefPage,
@@ -46,11 +46,16 @@ pub(crate) struct ResolutionSnapshot {
     /// Owning file of every entity, metadata-bearing or not: writeback
     /// visibility must answer for any endpoint, not only named symbols.
     owners: HashMap<String, u32>,
+    conditional_entities: HashSet<String>,
     paths: PathIndex,
     imports: HashMap<u32, Vec<u32>>,
 }
 
 impl ResolutionSnapshot {
+    pub(crate) fn is_conditional(&self, entity_id: &str) -> bool {
+        self.conditional_entities.contains(entity_id)
+    }
+
     /// Name-index hits for `name`, or `None` while any same-named entity's
     /// file is not currently Indexed. A hidden definition could change
     /// uniqueness, so the resolver defers instead of resolving. Bodyless
@@ -63,6 +68,15 @@ impl ResolutionSnapshot {
         (!self.hidden_names.contains(name)).then_some(candidates.as_slice())
     }
 
+    /// Possible namespace declarations, including hidden candidates: namespace
+    /// prefixes can block outer lookup but cannot by themselves prove a target.
+    pub(crate) fn namespace_candidates(&self) -> impl Iterator<Item = &NameIndexEntry> {
+        self.names
+            .values()
+            .flatten()
+            .filter(|entry| entry.symbol_type == Some(SymbolType::Module))
+    }
+
     /// The name-index record of one entity, when it has a symbol name.
     pub(crate) fn entity_record(&self, entity_id: &str) -> Option<&EntityRecord> {
         self.records.get(entity_id)
@@ -72,7 +86,26 @@ impl ResolutionSnapshot {
     /// every platform. Hidden files have no path: their specifiers must not
     /// anchor imports.
     pub(crate) fn file_path(&self, file_id: u32) -> Option<&str> {
-        self.paths.indexed_by_id.get(&file_id).map(String::as_str)
+        self.paths
+            .indexed_by_id
+            .get(&file_id)
+            .map(|file| file.path.as_str())
+    }
+
+    /// All formats the indexed file's name can represent (including shared headers).
+    pub(crate) fn file_formats(&self, file_id: u32) -> Option<&[FileFormat]> {
+        self.paths
+            .indexed_by_id
+            .get(&file_id)
+            .map(|file| file.formats.as_slice())
+    }
+
+    /// Every Indexed file's `(file_id, relative_path)` in this snapshot.
+    pub(crate) fn indexed_paths(&self) -> impl Iterator<Item = (u32, &str)> {
+        self.paths
+            .indexed_by_id
+            .iter()
+            .map(|(&id, path)| (id, path.path.as_str()))
     }
 
     /// The Indexed file owning `relative_path`, or `None` when absent or hidden.
@@ -159,11 +192,18 @@ struct PathIndex {
     /// IDs of files that finished indexing.
     indexed: HashSet<u32>,
     /// Path of every Indexed file, by ID.
-    indexed_by_id: HashMap<u32, String>,
+    indexed_by_id: HashMap<u32, IndexedPath>,
     /// ID of every Indexed file, by path.
     indexed_by_path: HashMap<String, u32>,
     /// Path of every file snapshot, including unfinished ones.
     known: HashSet<String>,
+}
+
+struct IndexedPath {
+    path: String,
+    /// File formats of each candidate's file, read once per file instead of
+    /// re-parsing the path for every reference that names the same symbol.
+    formats: Vec<FileFormat>,
 }
 
 impl PathIndex {
@@ -178,7 +218,13 @@ impl PathIndex {
             if file.index_status().is_indexed() {
                 let id = file.id().get();
                 index.indexed.insert(id);
-                index.indexed_by_id.insert(id, path.clone());
+                index.indexed_by_id.insert(
+                    id,
+                    IndexedPath {
+                        path: path.clone(),
+                        formats: formats_for_path(std::path::Path::new(&path)),
+                    },
+                );
                 index.indexed_by_path.insert(path.clone(), id);
             }
             index.known.insert(path);
@@ -194,6 +240,7 @@ struct SymbolIndex {
     names: HashMap<String, Vec<NameIndexEntry>>,
     records: HashMap<String, EntityRecord>,
     owners: HashMap<String, u32>,
+    conditional_entities: HashSet<String>,
 }
 
 impl SymbolIndex {
@@ -207,6 +254,9 @@ impl SymbolIndex {
             let Some(metadata) = metadata else {
                 continue;
             };
+            if metadata.is_conditional {
+                index.conditional_entities.insert(entity_id.clone());
+            }
             let Some(name) = metadata.symbol_name else {
                 continue;
             };
@@ -215,6 +265,10 @@ impl SymbolIndex {
                 None => name.clone(),
             };
             let arity = metadata.arity.and_then(|arity| u32::try_from(arity).ok());
+            let signature = metadata.signature.as_deref();
+            let is_csharp = metadata
+                .language
+                .is_some_and(|language| language.as_str() == "csharp");
             let entry = NameIndexEntry {
                 entity_id: entity_id.clone(),
                 file_id: file_id.get(),
@@ -223,14 +277,39 @@ impl SymbolIndex {
                 is_exported: metadata.is_exported,
                 arity,
                 is_declaration: metadata.is_declaration,
-                is_constructor: metadata
+                is_constructor: (metadata
                     .language
                     .is_some_and(|language| language.as_str() == "java")
-                    && metadata
+                    && signature
+                        .is_some_and(|signature| java_constructor_signature(signature, &name)))
+                    || (is_csharp
+                        && metadata.symbol_type == Some(SymbolType::Function)
+                        && signature.is_some_and(|signature| {
+                            csharp_constructor_signature(signature, &name)
+                        })),
+                is_csharp_struct: is_csharp
+                    && metadata.declares_type
+                    && signature.is_some_and(csharp_struct_signature),
+                is_partial: is_csharp
+                    && metadata.declares_type
+                    && signature.is_some_and(csharp_partial_signature),
+                csharp_generic_arity: signature.filter(|_| is_csharp).and_then(|signature| {
+                    csharp_declared_generic_arity(
+                        signature,
+                        &name,
+                        metadata.declares_type,
+                        metadata.symbol_type,
+                    )
+                }),
+                csharp_variable_arity: if is_csharp && arity.is_some() {
+                    metadata
                         .signature
                         .as_deref()
-                        .is_some_and(|signature| java_constructor_signature(signature, &name)),
-                parameters: parameter_evidence(metadata.signature.as_deref()),
+                        .and_then(csharp_variable_arity)
+                } else {
+                    None
+                },
+                parameters: parameter_evidence(signature),
                 package: metadata.package.clone(),
                 has_internal_linkage: metadata.has_internal_linkage,
                 declares_type: metadata.declares_type,
@@ -340,6 +419,417 @@ fn outer_parameter_group(signature: &str) -> Option<(usize, usize)> {
         }
     }
     group
+}
+
+/// Whether a C# type signature carries the `partial` modifier before its type
+/// keyword (`class`, `struct`, `interface`, `record`).
+fn csharp_partial_signature(signature: &str) -> bool {
+    let mut bracket_depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut token = String::new();
+    for ch in signature.chars().chain(std::iter::once(' ')) {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        if ch == '"' && bracket_depth > 0 {
+            in_string = true;
+            continue;
+        }
+        if ch == '[' {
+            bracket_depth += 1;
+            continue;
+        }
+        if ch == ']' {
+            bracket_depth = bracket_depth.saturating_sub(1);
+            continue;
+        }
+        if bracket_depth > 0 {
+            continue;
+        }
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            token.push(ch);
+            continue;
+        }
+        if !token.is_empty() {
+            if token == "partial" {
+                return true;
+            }
+            if matches!(token.as_str(), "class" | "struct" | "interface" | "record") {
+                return false;
+            }
+            token.clear();
+        }
+    }
+    false
+}
+
+/// Skips leading whitespace and C# `[...]` attribute lists from `slice`.
+fn skip_csharp_attributes(mut slice: &str) -> &str {
+    loop {
+        slice = slice.trim_start();
+        if !slice.starts_with('[') {
+            return slice;
+        }
+        let mut depth = 0usize;
+        let mut in_string = false;
+        let mut escaped = false;
+        let mut end = None;
+        for (offset, ch) in slice.char_indices() {
+            if in_string {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    in_string = false;
+                }
+                continue;
+            }
+            match ch {
+                '"' => in_string = true,
+                '[' => depth += 1,
+                ']' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        end = Some(offset + ch.len_utf8());
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(end) = end else {
+            return slice;
+        };
+        slice = &slice[end..];
+    }
+}
+
+/// Whether a C# signature declares an instance constructor for `name`: optional
+/// attributes and constructor modifiers followed directly by `name(...)` with
+/// no return type. Immune to `: base(...)` / `: this(...)` initializers and
+/// distinct from methods named after their enclosing class (`Item Item()`).
+fn csharp_constructor_signature(signature: &str, name: &str) -> bool {
+    let mut rest = skip_csharp_attributes(signature);
+    loop {
+        rest = rest.trim_start();
+        if let Some(after) = [
+            "public",
+            "private",
+            "protected",
+            "internal",
+            "unsafe",
+            "extern",
+            "partial",
+        ]
+        .into_iter()
+        .find_map(|modifier| rest.strip_prefix(modifier))
+        .filter(|after| after.is_empty() || after.starts_with(char::is_whitespace))
+        {
+            rest = after;
+            continue;
+        }
+        break;
+    }
+    let rest = rest.strip_prefix('@').unwrap_or(rest);
+    let Some(after_name) = rest.strip_prefix(name) else {
+        return false;
+    };
+    after_name.trim_start().starts_with('(')
+}
+
+/// Counts top-level comma-separated items inside `<...>` starting at the
+/// opening `<` of `slice`.
+fn count_angle_items(slice: &str) -> Option<u32> {
+    if !slice.starts_with('<') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut commas = 0u32;
+    let mut saw_content = false;
+    for ch in slice.chars() {
+        match ch {
+            '<' => depth += 1,
+            '>' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return saw_content.then_some(commas + 1);
+                }
+            }
+            ',' if depth == 1 => commas += 1,
+            c if depth == 1 && !c.is_whitespace() => saw_content = true,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Derives the generic type-parameter arity of a C# type declaration from its
+/// signature (`class Cache` → `Some(0)`, `class Cache<T, U>` → `Some(2)`).
+fn csharp_type_generic_arity(signature: &str, name: &str) -> Option<u32> {
+    let slice = skip_csharp_attributes(signature);
+    let mut depth = 0usize;
+    let mut offset = 0usize;
+    let bytes = slice.as_bytes();
+    while offset < bytes.len() {
+        let ch = slice[offset..].chars().next()?;
+        match ch {
+            '<' | '(' | '[' => {
+                depth += 1;
+                offset += ch.len_utf8();
+            }
+            '>' | ')' | ']' => {
+                depth = depth.saturating_sub(1);
+                offset += ch.len_utf8();
+            }
+            ':' | '{' if depth == 0 => break,
+            c if depth == 0 && (c == '@' || c == '_' || c.is_alphabetic()) => {
+                let start = offset;
+                offset += c.len_utf8();
+                while offset < bytes.len() {
+                    let next = slice[offset..].chars().next()?;
+                    if next == '_' || next.is_alphanumeric() {
+                        offset += next.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                let token = &slice[start..offset];
+                let normalized = token.strip_prefix('@').unwrap_or(token);
+                if normalized == name {
+                    let after = slice[offset..].trim_start();
+                    if after.starts_with('<') {
+                        return count_angle_items(after);
+                    }
+                    if after.is_empty()
+                        || after.starts_with(['(', ':', '{', ';', '='])
+                        || after.starts_with("where")
+                    {
+                        return Some(0);
+                    }
+                }
+            }
+            _ => offset += ch.len_utf8(),
+        }
+    }
+    Some(0)
+}
+
+/// Locates the `(start_inside, end_inside)` byte span of a C# callable's
+/// parameter list, stopping before `where`, `:`, `=>`, `{`, `;` so constructor
+/// initializers (`: base(...)`) and constraints (`where T : new()`) are skipped
+/// while tuple return types (`(int a, int b) Foo<T>(int x)`) still select the
+/// final parameter list before the body.
+fn csharp_parameter_span(signature: &str) -> Option<(usize, usize)> {
+    let trimmed = skip_csharp_attributes(signature);
+    let base = signature.len() - trimmed.len();
+    let mut angle_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut paren_depth = 0usize;
+    let mut paren_start = 0usize;
+    let mut in_string = false;
+    let mut in_char = false;
+    let mut escaped = false;
+    let mut last_group = None;
+    let bytes = trimmed.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let ch = trimmed[i..].chars().next()?;
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            i += ch.len_utf8();
+            continue;
+        }
+        if in_char {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '\'' {
+                in_char = false;
+            }
+            i += ch.len_utf8();
+            continue;
+        }
+        let top = angle_depth == 0 && bracket_depth == 0 && paren_depth == 0;
+        if top {
+            if ch == '{'
+                || ch == ';'
+                || (ch == ':'
+                    && bytes.get(i + 1) != Some(&b':')
+                    && i.checked_sub(1).and_then(|prev| bytes.get(prev)) != Some(&b':'))
+            {
+                break;
+            }
+            if trimmed[i..].starts_with("=>") {
+                break;
+            }
+            if trimmed[i..].starts_with("where")
+                && (i == 0
+                    || trimmed[..i]
+                        .chars()
+                        .next_back()
+                        .is_some_and(|prev| !prev.is_alphanumeric() && prev != '_'))
+                && trimmed[i + 5..]
+                    .chars()
+                    .next()
+                    .is_none_or(|next| !next.is_alphanumeric() && next != '_')
+            {
+                break;
+            }
+        }
+        match ch {
+            '"' => in_string = true,
+            '\'' => in_char = true,
+            '[' => bracket_depth += 1,
+            ']' => bracket_depth = bracket_depth.saturating_sub(1),
+            '<' if paren_depth == 0 && bracket_depth == 0 => angle_depth += 1,
+            '>' if paren_depth == 0 && bracket_depth == 0 => {
+                angle_depth = angle_depth.saturating_sub(1);
+            }
+            '(' if angle_depth == 0 && bracket_depth == 0 => {
+                if paren_depth == 0 {
+                    paren_start = i;
+                }
+                paren_depth += 1;
+            }
+            ')' if angle_depth == 0 && bracket_depth == 0 && paren_depth > 0 => {
+                paren_depth -= 1;
+                if paren_depth == 0 {
+                    last_group = Some((base + paren_start + 1, base + i));
+                }
+            }
+            _ => {}
+        }
+        i += ch.len_utf8();
+    }
+    last_group
+}
+
+/// Derives the generic type-parameter arity of a C# method/local function from
+/// its signature (`void Parse()` → `Some(0)`, `T Parse<T>()` → `Some(1)`).
+fn csharp_function_generic_arity(signature: &str) -> Option<u32> {
+    let (param_start, _) = csharp_parameter_span(signature)?;
+    let before = signature[..param_start.saturating_sub(1)].trim_end();
+    if !before.ends_with('>') {
+        return Some(0);
+    }
+    let mut depth = 0usize;
+    let mut open = None;
+    for (offset, ch) in before.char_indices().rev() {
+        match ch {
+            '>' => depth += 1,
+            '<' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    open = Some(offset);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    count_angle_items(&before[open?..])
+}
+
+fn csharp_struct_signature(signature: &str) -> bool {
+    let mut words = skip_csharp_attributes(signature)
+        .split_whitespace()
+        .skip_while(|word| !matches!(*word, "class" | "record" | "struct" | "interface" | "enum"));
+    matches!(
+        (words.next(), words.next()),
+        (Some("struct"), _) | (Some("record"), Some("struct"))
+    )
+}
+
+fn csharp_declared_generic_arity(
+    signature: &str,
+    name: &str,
+    declares_type: bool,
+    kind: Option<SymbolType>,
+) -> Option<u32> {
+    if declares_type {
+        csharp_type_generic_arity(signature, name)
+    } else if kind == Some(SymbolType::Function) {
+        csharp_function_generic_arity(signature)
+    } else {
+        None
+    }
+}
+
+/// Required count when a C# signature declares optional parameters or a
+/// trailing `params` array at the top level of its parameter list.
+fn csharp_variable_arity(signature: &str) -> Option<(u32, bool)> {
+    let (start, end) = csharp_parameter_span(signature)?;
+    let params = &signature[start..end];
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut in_char = false;
+    let mut escaped = false;
+    let mut prev_was_at = false;
+    let mut position = 0;
+    let mut required = None;
+    let mut token = String::new();
+    for ch in params.chars().chain(std::iter::once(' ')) {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        if in_char {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '\'' {
+                in_char = false;
+            }
+            continue;
+        }
+        if depth == 0 && (ch.is_alphanumeric() || ch == '_') {
+            token.push(ch);
+            continue;
+        }
+        if !token.is_empty() {
+            if token == "params" && !prev_was_at {
+                return Some((required.unwrap_or(position), true));
+            }
+            token.clear();
+            prev_was_at = false;
+        }
+        match ch {
+            '"' => in_string = true,
+            '\'' => in_char = true,
+            '(' | '[' | '{' | '<' => depth += 1,
+            ')' | ']' | '}' | '>' => depth = depth.saturating_sub(1),
+            '=' if depth == 0 => {
+                required.get_or_insert(position);
+            }
+            ',' if depth == 0 => position += 1,
+            '@' if depth == 0 => prev_was_at = true,
+            _ => prev_was_at = false,
+        }
+    }
+    required.map(|count| (count, false))
 }
 
 /// Constructors have no return type. Skip annotations, visibility and generic
@@ -601,6 +1091,7 @@ impl IndexStore {
                 hidden_names,
                 records: symbols.records,
                 owners: symbols.owners,
+                conditional_entities: symbols.conditional_entities,
                 paths,
                 imports,
             })
@@ -774,6 +1265,56 @@ impl IndexStore {
         self.read(|state| {
             graph(state)?
                 .inheritance_bases(entity_id)
+                .map_err(graph_error)
+        })
+    }
+
+    /// Direct parent entity containing `entity_id` via a `contains` edge.
+    pub(crate) fn containing_entity(&self, entity_id: &str) -> EngineResult<Option<String>> {
+        self.read(|state| {
+            graph(state)?
+                .containing_entity(entity_id)
+                .map_err(graph_error)
+        })
+    }
+
+    /// Reads one resolver-owned state entry persisted across sweeps.
+    pub(crate) fn resolver_state(&self, key: &str) -> EngineResult<Option<String>> {
+        self.read(|state| graph(state)?.resolver_state(key).map_err(graph_error))
+    }
+
+    /// Persists one resolver-owned state entry across sweeps.
+    pub(crate) fn set_resolver_state(&self, key: &str, value: &str) -> EngineResult<()> {
+        self.write(|state| {
+            state
+                .graph
+                .as_mut()
+                .map_err(|_| graph_disabled())?
+                .set_resolver_state(key, value)
+                .map_err(graph_error)
+        })
+    }
+
+    /// Deletes one resolver-owned state entry.
+    pub(crate) fn delete_resolver_state(&self, key: &str) -> EngineResult<()> {
+        self.write(|state| {
+            state
+                .graph
+                .as_mut()
+                .map_err(|_| graph_disabled())?
+                .delete_resolver_state(key)
+                .map_err(graph_error)
+        })
+    }
+
+    /// Requeues every resolved or failed reference for `language`.
+    pub(crate) fn requeue_language_resolutions(&self, language: &str) -> EngineResult<usize> {
+        self.write(|state| {
+            state
+                .graph
+                .as_mut()
+                .map_err(|_| graph_disabled())?
+                .requeue_language_resolutions(language)
                 .map_err(graph_error)
         })
     }

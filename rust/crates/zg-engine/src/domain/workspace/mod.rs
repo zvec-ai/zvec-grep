@@ -1,32 +1,44 @@
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use serde::{Deserialize, Serialize};
 
 use crate::{
     EngineError, EngineResult,
-    utils::{current_username, directory_exists, file_exists, resolve_directory},
+    utils::{current_username, resolve_directory},
 };
 
 use super::{FileFormat, GlobRule, IndexState, SourcePath};
 
+mod layout;
+pub(crate) use layout::WorkspaceLayout;
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Workspace {
+    /// Directory this workspace scans for files to index.
     source_root: SourceRoot,
+    /// Where the workspace stores its index and supporting files.
     #[serde(skip)]
     layout: WorkspaceLayout,
-    scan: ScanRules,
-    /// Shared artifact cache preference, independent of embedding selection.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    model_cache_dir: Option<PathBuf>,
+    /// Rules for selecting which files to index.
+    scan: Arc<ScanRules>,
     /// Compatibility version of the persisted index metadata and storage.
     index_version: u32,
     /// Identifies an index build for publication, recovery, and caching.
     storage_generation: Option<String>,
+    /// Workspace creation time in milliseconds since the Unix epoch.
     #[serde(rename = "createdTime")]
     created_epoch_ms: u64,
+    /// Last workspace update time in milliseconds since the Unix epoch.
     #[serde(rename = "updatedTime")]
     updated_epoch_ms: u64,
+    /// Preferred directory for caching model files.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model_cache_dir: Option<PathBuf>,
+    /// Index state and, when enabled, the descriptor used to build it.
     index: IndexState,
 }
 
@@ -40,18 +52,19 @@ impl Workspace {
         storage_generation: Option<String>,
         created_epoch_ms: u64,
         updated_epoch_ms: u64,
+        model_cache_dir: Option<PathBuf>,
         index: IndexState,
     ) -> EngineResult<Self> {
         let source_root = SourceRoot::new(source_root)?;
         let workspace = Self {
             source_root,
             layout,
-            scan,
-            model_cache_dir: None,
+            scan: Arc::new(scan),
             index_version,
             storage_generation,
             created_epoch_ms,
             updated_epoch_ms,
+            model_cache_dir,
             index,
         };
         workspace.validate()?;
@@ -67,25 +80,25 @@ impl Workspace {
         storage_generation: Option<String>,
         created_epoch_ms: u64,
         updated_epoch_ms: u64,
-        index: IndexState,
         model_cache_dir: Option<PathBuf>,
+        index: IndexState,
     ) -> EngineResult<Self> {
         let changed = source_root.environment_changed();
         let mut workspace = Self {
             source_root,
             layout,
-            scan,
-            model_cache_dir,
+            scan: Arc::new(scan),
             index_version,
             storage_generation,
             created_epoch_ms,
             updated_epoch_ms,
+            model_cache_dir,
             index,
         };
         workspace.validate()?;
         if changed {
             workspace.model_cache_dir = None;
-            workspace.index.invalidate_runtime_settings();
+            workspace.index.reset_runtime_settings();
         }
         Ok(workspace)
     }
@@ -112,7 +125,7 @@ impl Workspace {
             })?;
         } else if self.storage_generation.is_some() {
             return Err(EngineError::invalid_argument(format!(
-                "workspace {}: an unbuilt index cannot have storageGeneration",
+                "workspace {}: storageGeneration requires an enabled index",
                 self.source_root().display(),
             )));
         }
@@ -131,22 +144,8 @@ impl Workspace {
         &self.scan
     }
 
-    pub(crate) fn model_cache_dir(&self) -> Option<&Path> {
-        self.model_cache_dir.as_deref().or_else(|| {
-            // Released manifests stored the preference on the current embedding
-            // model. Read that model's setting even when selecting a new model.
-            let index = self.index.descriptor()?;
-            index
-                .embedding_configs()
-                .get(&index.default_embedding_model().model().reference())?
-                .cache_dir
-                .as_deref()
-        })
-    }
-
-    pub(crate) fn with_model_cache_dir(mut self, cache_dir: Option<PathBuf>) -> Self {
-        self.model_cache_dir = cache_dir;
-        self
+    pub(crate) fn shared_scan(&self) -> Arc<ScanRules> {
+        Arc::clone(&self.scan)
     }
 
     pub(crate) fn index_version(&self) -> u32 {
@@ -165,12 +164,12 @@ impl Workspace {
         self.updated_epoch_ms
     }
 
-    pub(crate) fn index(&self) -> &IndexState {
-        &self.index
+    pub(crate) fn model_cache_dir(&self) -> Option<&Path> {
+        self.model_cache_dir.as_deref()
     }
 
-    pub(crate) fn source_path(&self, relative: &SourcePath) -> PathBuf {
-        self.source_root().join(relative)
+    pub(crate) fn index(&self) -> &IndexState {
+        &self.index
     }
 
     pub(crate) fn index_enabled(&self) -> bool {
@@ -222,153 +221,6 @@ impl SourceRoot {
         self.recorded_path != self.current_path.to_string_lossy().as_ref()
             || username.is_none()
             || self.recorded_username != username
-    }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct WorkspaceLayout {
-    /// Directory containing workspace data.
-    storage_dir: PathBuf,
-    /// Saved workspace settings and index metadata.
-    manifest_path: PathBuf,
-    /// Currently published index.
-    index_dir: PathBuf,
-    /// Staging and recovery data for index builds.
-    temp_dir: PathBuf,
-    /// Build state used to recover interrupted publication.
-    build_record_path: PathBuf,
-    /// Manifest prepared for the new index.
-    staged_manifest_path: PathBuf,
-    /// Index being built before publication.
-    staged_index_dir: PathBuf,
-    /// Previous index kept for rollback.
-    backup_index_dir: PathBuf,
-    /// Lock files coordinating index access.
-    locks_dir: PathBuf,
-    /// Coordinates shared reads and exclusive writes.
-    workspace_lock_path: PathBuf,
-    /// Blocks new readers while writers are waiting or active.
-    write_intent_lock_path: PathBuf,
-    /// Ensures cached index handles are closed before writes.
-    read_cache_lock_path: PathBuf,
-    /// Encryption key for saved model API keys.
-    credentials_key_path: PathBuf,
-    /// Saved remote embedding authorization grants.
-    authorization_path: PathBuf,
-    /// Serializes updates to authorization grants.
-    authorization_lock_path: PathBuf,
-}
-
-impl WorkspaceLayout {
-    #[allow(clippy::unnecessary_debug_formatting)] // Keep control characters in paths escaped.
-    pub(crate) fn new(storage_dir: PathBuf) -> EngineResult<Self> {
-        if !storage_dir.is_absolute() {
-            return Err(EngineError::invalid_argument(format!(
-                "workspace storage directory {storage_dir:?} must be an absolute path",
-            )));
-        }
-        directory_exists(&storage_dir)?;
-        let temp_dir = storage_dir.join("temp");
-        let locks_dir = storage_dir.join("locks");
-        Ok(Self {
-            manifest_path: storage_dir.join("manifest.json"),
-            index_dir: storage_dir.join("index"),
-            build_record_path: temp_dir.join("build.json"),
-            staged_manifest_path: temp_dir.join("manifest.json"),
-            staged_index_dir: temp_dir.join("new"),
-            backup_index_dir: temp_dir.join("old"),
-            workspace_lock_path: locks_dir.join("home"),
-            write_intent_lock_path: locks_dir.join("write-intent"),
-            read_cache_lock_path: locks_dir.join("read-cache"),
-            credentials_key_path: storage_dir.join("credentials.key"),
-            authorization_path: storage_dir.join("authorization.json"),
-            authorization_lock_path: storage_dir.join("authorization.lock"),
-            storage_dir,
-            temp_dir,
-            locks_dir,
-        })
-    }
-
-    pub(crate) fn storage_dir(&self) -> &Path {
-        &self.storage_dir
-    }
-
-    pub(crate) fn manifest_path(&self) -> &Path {
-        &self.manifest_path
-    }
-
-    pub(crate) fn index_dir(&self) -> &Path {
-        &self.index_dir
-    }
-
-    pub(crate) fn temp_dir(&self) -> &Path {
-        &self.temp_dir
-    }
-
-    pub(crate) fn build_record_path(&self) -> &Path {
-        &self.build_record_path
-    }
-
-    pub(crate) fn staged_manifest_path(&self) -> &Path {
-        &self.staged_manifest_path
-    }
-
-    pub(crate) fn staged_index_dir(&self) -> &Path {
-        &self.staged_index_dir
-    }
-
-    pub(crate) fn backup_index_dir(&self) -> &Path {
-        &self.backup_index_dir
-    }
-
-    pub(crate) fn locks_dir(&self) -> &Path {
-        &self.locks_dir
-    }
-
-    pub(crate) fn workspace_lock_path(&self) -> &Path {
-        &self.workspace_lock_path
-    }
-
-    pub(crate) fn write_intent_lock_path(&self) -> &Path {
-        &self.write_intent_lock_path
-    }
-
-    pub(crate) fn read_cache_lock_path(&self) -> &Path {
-        &self.read_cache_lock_path
-    }
-
-    pub(crate) fn credentials_key_path(&self) -> &Path {
-        &self.credentials_key_path
-    }
-
-    pub(crate) fn authorization_path(&self) -> &Path {
-        &self.authorization_path
-    }
-
-    pub(crate) fn authorization_lock_path(&self) -> &Path {
-        &self.authorization_lock_path
-    }
-
-    pub(crate) fn has_manifest(&self) -> EngineResult<bool> {
-        file_exists(self.manifest_path())
-    }
-
-    pub(crate) fn has_build_record(&self) -> EngineResult<bool> {
-        Ok(directory_exists(self.temp_dir())? && file_exists(self.build_record_path())?)
-    }
-
-    pub(crate) fn has_index_data(&self) -> EngineResult<bool> {
-        let mut found = file_exists(self.manifest_path())?;
-        found |= directory_exists(self.index_dir())?;
-        if directory_exists(self.temp_dir())? {
-            for path in [self.build_record_path(), self.staged_manifest_path()] {
-                found |= file_exists(path)?;
-            }
-            for path in [self.staged_index_dir(), self.backup_index_dir()] {
-                found |= directory_exists(path)?;
-            }
-        }
-        Ok(found)
     }
 }
 
@@ -544,7 +396,7 @@ mod tests {
 
     use super::{ScanRules, SourceRoot, Workspace, WorkspaceLayout};
     use crate::domain::{
-        ContentKind, FileFormat, FtsConfig, IndexDescriptor, IndexState, SourcePath,
+        ContentKind, FileFormat, FtsConfig, IndexDescriptor, IndexState,
         model::{EmbeddingMetric, EmbeddingModelInfo, ModelInfo},
     };
 
@@ -567,21 +419,22 @@ mod tests {
         let embedding = EmbeddingModelInfo::new(model, 8, EmbeddingMetric::Cosine, None, None)
             .expect("embedding metadata");
         let index = IndexDescriptor::new(
-            embedding,
-            BTreeMap::new(),
-            BTreeMap::new(),
-            false,
             FtsConfig::default(),
+            BTreeMap::new(),
+            BTreeMap::new(),
+            embedding,
+            false,
         )
         .expect("index descriptor");
         Workspace::new(
             root,
-            WorkspaceLayout::new(root.join(".zvec-grep")).expect("layout"),
+            WorkspaceLayout::new(root).expect("layout"),
             scan,
             crate::workspace::CURRENT_INDEX_VERSION,
             Some(uuid::Uuid::new_v4().to_string()),
             10,
             20,
+            None,
             IndexState::Enabled(Box::new(index)),
         )
         .expect("workspace")
@@ -593,14 +446,14 @@ mod tests {
         source.set_current_path(root).expect("current source path");
         Workspace::from_manifest(
             source,
-            WorkspaceLayout::new(root.join(".zvec-grep")).expect("current layout"),
+            WorkspaceLayout::new(root).expect("current layout"),
             serde_json::from_value(saved["scan"].clone()).expect("scan fields"),
             serde_json::from_value(saved["indexVersion"].clone()).expect("index version"),
             serde_json::from_value(saved["storageGeneration"].clone()).expect("storage generation"),
             serde_json::from_value(saved["createdTime"].clone()).expect("created time"),
             serde_json::from_value(saved["updatedTime"].clone()).expect("updated time"),
-            serde_json::from_value(saved["index"].clone()).expect("index fields"),
             serde_json::from_value(saved["modelCacheDir"].clone()).expect("model cache"),
+            serde_json::from_value(saved["index"].clone()).expect("index fields"),
         )
         .expect("workspace from manifest")
     }
@@ -649,10 +502,7 @@ mod tests {
             saved
         );
         assert_eq!(
-            fs::read_to_string(
-                restored.source_path(&SourcePath::new("main.rs").expect("source path"))
-            )
-            .expect("read moved source"),
+            fs::read_to_string(restored.source_root().join("main.rs")).expect("read moved source"),
             "fn main() {}\n"
         );
         let ignore_files = restored.scan().resolve_ignore_files(restored.source_root());

@@ -90,7 +90,7 @@ using the server user's mappings. zvec validates the resolved analyzer.
 
 Indexes persist the three resolved fields. Queries, watcher refreshes, and
 ordinary rebuilds use the saved analysis even after defaults or mappings
-change. Historical indexes without FTS metadata use Jieba with lowercase.
+change. After an index version mismatch, a rebuild uses the current FTS defaults.
 To change an index, supply the new analysis on the rebuild request, for example
 `zg --index /path/to/docs --rebuild --fts-lang en`. Use `zg --status` to see
 the saved analysis.
@@ -226,5 +226,5 @@ this boundary when setup submits a background build.
 | [Pipelines](src/pipelines/README.md) | Indexing, indexed retrieval, and direct search; [ranking](src/pipelines/indexed_search/ranking/README.md) combines retrieval evidence. |
 | [Models](src/models/mod.rs) | Model catalogs, embedding and layout backends, downloads, and reusable runtimes. |
 | [Storage](src/storage/mod.rs) and [workspace](src/workspace/README.md) | Collection schemas and operations; workspace discovery, manifests, locks, and publication. |
-| [Authorization](src/authorization.rs) and [config](src/config.rs) | Remote-service consent and configuration resolution. |
+| [Authorization](src/authorization.rs) and [config](src/config/mod.rs) | Remote-service consent and configuration resolution. |
 | [Errors](src/error.rs) and [utilities](src/utils/mod.rs) | Diagnostics and shared text, encoding, hashing, and filesystem helpers. |

@@ -1,0 +1,2 @@
+# These files have byte-level identities shared by Python and Node.js.
+benchmarks/zg-retrieval/pdf/hr/*.json text eol=lf

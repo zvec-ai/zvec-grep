@@ -9,6 +9,7 @@ import { validateIndexCounts } from "../core/index-counts.mjs";
 import { validateIndexSettings } from "../core/index-settings.mjs";
 import { buildTraceData } from "../reports/trace-data.mjs";
 import { renderGoldTrace } from "../reports/trace-html.mjs";
+import { getPdfProfile } from "../pdf/hr/profiles.mjs";
 import { indexSettingsComparisonMarkdown } from "../reports/index-settings.mjs";
 import { QA_SCORING } from "../core/suite.mjs";
 import { buildCombined } from "./combined.mjs";
@@ -22,6 +23,12 @@ import {
 import { compareReports } from "../reports/compare.mjs";
 import { QUALITY_METRICS } from "../reports/ci.mjs";
 import {
+  PDF_METRICS,
+  PDF_METRIC_LABELS,
+  pdfComparisonIdentity,
+  validatePdfReport,
+} from "../reports/pdf.mjs";
+import {
   QA_ENTITY_METRICS,
   QA_RECALL_METRICS,
   qaPercentCell,
@@ -32,6 +39,7 @@ const identity = (repository, commit) => ({ repository, commit });
 const SUITE_TITLES = [
   ["sweqa", "SWE-QA20"],
   ...PILOT_NAMES.map((name) => [name, PILOT_SUITES[name].report.comparison]),
+  ["pdf", "ViDoRe v3 HR · PDF"],
 ];
 
 export const QA_DIAGNOSTICS = {
@@ -238,8 +246,59 @@ export function compareCombinedResults(baseline, candidate, metadata) {
     }
   }
   const aacr = baseline.pilots.aacr.report.summary[0];
+  const hasPdf =
+    baseline.schema_version >= 2 ||
+    candidate.schema_version >= 2 ||
+    baseline.pdf !== undefined ||
+    candidate.pdf !== undefined;
+  let pdfIdentity;
+  if (hasPdf) {
+    const checked = {};
+    for (const [side, combined] of Object.entries({ baseline, candidate })) {
+      assert.equal(combined.pdf?.status, "success", `${side}: PDF incomplete`);
+      checked[side] = validatePdfReport(combined.pdf.report, {
+        candidateCommit: metadata[side].commit,
+      });
+    }
+    pdfIdentity = pdfComparisonIdentity(checked.baseline);
+    assert.deepEqual(
+      pdfComparisonIdentity(checked.candidate),
+      pdfIdentity,
+      "PDF profile, inputs, page protocol, scorer or model identity differs between versions",
+    );
+    for (const field of ["index_counts", "index_settings"]) {
+      const validate =
+        field === "index_counts" ? validateIndexCounts : validateIndexSettings;
+      const target = field === "index_counts" ? indexCounts : indexSettings;
+      target.pdf = Object.fromEntries(
+        Object.entries(checked).map(([side, report]) => [
+          side,
+          report[field] === undefined ? null : validate(report[field]),
+        ]),
+      );
+    }
+    for (const mode of MODES) {
+      const before = checked.baseline.summary.find((row) => row.mode === mode);
+      const after = checked.candidate.summary.find((row) => row.mode === mode);
+      rows.push({
+        suite: "pdf",
+        mode,
+        model: checked.baseline.model,
+        metrics: Object.fromEntries(
+          PDF_METRICS.map((metric) => [
+            metric,
+            {
+              baseline: before.metrics[metric],
+              candidate: after.metrics[metric],
+              delta: after.metrics[metric] - before.metrics[metric],
+            },
+          ]),
+        ),
+      });
+    }
+  }
   return {
-    schema_version: 2,
+    schema_version: hasPdf ? 3 : 2,
     kind: "retrieval-version-comparison",
     status: "success",
     preview: "full",
@@ -256,6 +315,7 @@ export function compareCombinedResults(baseline, candidate, metadata) {
         }
       : {}),
     harness_commit: baseline.harness_commit,
+    ...(hasPdf ? { pdf_identity: pdfIdentity } : {}),
     index_counts: indexCounts,
     index_settings: indexSettings,
     rows,
@@ -284,6 +344,8 @@ export async function compareRuns(baseline, candidate, metadata) {
       );
     return buildCombined({
       ...bundle.reports,
+      includePdf:
+        bundle.summary.schema_version >= 2 || bundle.reports.pdf !== undefined,
       candidateCommit: expected.commit,
       candidateRef: expected.commit,
       harnessCommit: bundle.summary.harness_commit,
@@ -351,17 +413,26 @@ export function markdownVersionComparison(result, { traceUrl } = {}) {
     (row) =>
       row.suite === "sweqa" && (row.file_diagnostic || row.entity_diagnostic),
   );
+  const hasPdf = result.rows.some((row) => row.suite === "pdf");
   const lines = [
     "## Retrieval-only",
     "",
     `**${result.status === "success" ? "✅ Complete" : "❌ Failed / incomplete"}** · Baseline ${version("baseline")} · Candidate ${version("candidate")}`,
     "",
-    "Quality scores are percentages. Different values show **baseline → candidate**; identical values are shown once. Both versions use the same queries, Gold and local embedding models, with five calls per question and mode.",
+    "Quality scores are percentages. Different values show **baseline → candidate**; identical values are shown once. Both versions use the same queries, Gold and embedding identities. " +
+      (hasPdf
+        ? "Code/text suites use five calls per question and mode; PDF uses one call per question and mode, so repeat stability is not measured."
+        : "Each question and mode uses five calls."),
     "Indexed corpus totals count each independently built index once; modes and repetitions do not multiply them. N/A means the count was not recorded.",
     "ZG input limits are per embedding input, not measured token use. Fragment length and overlap budgets use UTF-16 units, before metadata allowance. Missing settings are N/A.",
   ];
   if (result.preview === "full")
-    lines.push("", 'Both versions explicitly request `preview: "full"`.');
+    lines.push(
+      "",
+      hasPdf
+        ? 'Both versions explicitly request `preview: "full"` for the code/text suites. PDF uses public CLI detail.'
+        : 'Both versions explicitly request `preview: "full"`.',
+    );
   if (result.rows.length) {
     const fileMetrics = {
       hit_at_1: "file_hit_at_1",
@@ -372,6 +443,34 @@ export function markdownVersionComparison(result, { traceUrl } = {}) {
     };
     for (const [suite, title] of SUITE_TITLES) {
       if (!result.rows.some((row) => row.suite === suite)) continue;
+      if (suite === "pdf") {
+        const { name, corpus } = getPdfProfile(result.pdf_identity.profile);
+        lines.push(
+          "",
+          `### ${title}`,
+          "",
+          indexCountComparison(result.index_counts?.pdf),
+          "",
+          indexSettingsComparisonMarkdown(
+            result.index_settings?.pdf,
+            result.rows.find((row) => row.suite === "pdf")?.model,
+          ),
+          "",
+          `${name} profile · ${corpus.queries} original English queries · ${corpus.documents} complete PDFs · ${corpus.pages.toLocaleString("en-US")} pages · ${corpus.positive_qrels.toLocaleString("en-US")} graded page judgments · one call per query/mode (${corpus.queries * MODES.length} calls; three page-scoring runs). Repeat stability is N/A. File MRR retains native entity ranks; page metrics use the same Matched/fallback projection and linear graded nDCG on both versions. Page MRR@100 and Page MRR@10 average reciprocal ranks across queries at cutoffs of 100 and 10 pages. Internal retrieval stages are unavailable; the trace contains observed native-to-page ranks.`,
+          "",
+          `| Mode | ${PDF_METRIC_LABELS.map(([label]) => label).join(" | ")} |`,
+          `| --- | ${PDF_METRICS.map(() => "---:").join(" | ")} |`,
+        );
+        for (const mode of ["fts", "vector", "hybrid"]) {
+          const row = result.rows.find(
+            (item) => item.suite === suite && item.mode === mode,
+          );
+          lines.push(
+            `| ${mode} | ${PDF_METRICS.map((metric) => comparisonCell(row?.metrics?.[metric])).join(" | ")} |`,
+          );
+        }
+        continue;
+      }
       const qa = suite === "sweqa" && hasQa;
       const pilotQa = result.rows.some(
         (row) => row.suite === suite && row.entity_diagnostic,
@@ -471,10 +570,15 @@ export function markdownVersionComparison(result, { traceUrl } = {}) {
 }
 
 export async function readComparisonInput(directory) {
-  const names = ["zg", ...PILOT_NAMES];
   const json = async (path) => JSON.parse(await readFile(path, "utf8"));
+  const summary = await json(join(directory, "summary.json"));
+  const names = [
+    "zg",
+    ...PILOT_NAMES,
+    ...(summary.schema_version >= 2 ? ["pdf"] : []),
+  ];
   return {
-    summary: await json(join(directory, "summary.json")),
+    summary,
     reports: Object.fromEntries(
       await Promise.all(
         names.map(async (name) => [
@@ -554,7 +658,7 @@ export async function main(args = process.argv.slice(2)) {
     baseline = undefined;
     candidate = undefined;
     result = {
-      schema_version: 2,
+      schema_version: 3,
       kind: "retrieval-version-comparison",
       status: "failed",
       ...metadata,

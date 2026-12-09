@@ -12,7 +12,7 @@ resource use. Setup, frozen inputs and scoring details live with each suite.
 
 | Benchmark           | Scope                                                                                                                       | Local instructions                                                                                                    |
 | ------------------- | --------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
-| Retrieval-only      | SWE-QA20, BEIR, DuRetrieval, Quarry and AACR traces (10 queries, 8 semantic and 2 exact-lookup controls); hybrid, fts and vector | [SWE-QA20 runner](zg-retrieval/README.md#run-swe-qa20-locally), [expansion runners](zg-retrieval/expansion/README.md) |
+| Retrieval-only      | SWE-QA20, BEIR, DuRetrieval, Quarry, AACR traces (10 queries, 8 semantic and 2 exact-lookup controls) and ViDoRe v3 HR (318 English queries); hybrid, fts and vector | [SWE-QA20 runner](zg-retrieval/README.md#run-swe-qa20-locally), [expansion runners](zg-retrieval/expansion/README.md), [complete PDF HR](zg-retrieval/pdf/hr/README.md) |
 | SWE-QA e2e          | 20 software-engineering questions; baseline vs zvec-grep agent profiles                                                     | [Setup and smoke runs](swe-qa-bench/README.md#local-setup)                                                            |
 | BrowseComp-Plus e2e | 100 questions over a fixed document corpus                                                                                  | [Setup and execution](browse-comp-plus/README.md)                                                                     |
 
@@ -42,15 +42,15 @@ Remote embedding also requires its own key and endpoint; see
 | Relevant benchmark source/workflow changes                   | Offline benchmark regression checks                           | CI logs; no model calls                                                       |
 
 Automatic PR checks require no maintainer role or model secrets. A new push
-cancels the previous automatic run for that PR. All version comparisons show
-**base / head / delta** for File Hit@1/5/10, MRR@10 and nDCG@10, with links to both
-commits. `retrieval-base-*` and `retrieval-head-*` retain per-version evidence.
+cancels the previous automatic run for that PR. Version comparisons show **base / head / delta** with links to both commits.
+Code/text keeps its File/Entity metrics; PDF reports File MRR@10 and page
+Recall@10/100, MRR@10, nDCG@10 and full-run reciprocal rank. `retrieval-base-*` and `retrieval-head-*` retain per-version evidence.
 
 [Retrieval PR comment](../.github/workflows/retrieval-pr-comment.yml) publishes
 the completed automatic run through a separate `workflow_run` job. It creates
 one English result comment per PR and updates it on later runs and reruns,
 including for fork contributions. It links both commits and the source run,
-shows all fifteen suite/mode rows with base / head / delta, separates diagnostic
+shows all eighteen suite/mode rows with base / head / delta, separates diagnostic
 scores from formal scores, and marks missing or invalid results as incomplete. Cancelled runs and results for outdated base/head
 commits are skipped. Manual comparison dispatches do not post this automatic
 comment; `@zg-bench` retains its own per-request comment.
@@ -128,10 +128,18 @@ reusable workflows and updates status through [bench-comment.mjs](../.github/scr
 From the repository root, run offline checks before a model-backed experiment:
 
 ```sh
+python3.12 -m venv .cache/pdf-hr-venv
+.cache/pdf-hr-venv/bin/python -m pip install -r benchmarks/zg-retrieval/pdf/hr/requirements.txt
+.cache/pdf-hr-venv/bin/python benchmarks/zg-retrieval/pdf/hr/prepare.py \
+  --sources-only --cache .cache/pdf-hr-downloads
 node --test benchmarks/zg-retrieval/test/*.test.mjs .github/scripts/*comment.test.mjs
 uv sync --project benchmarks/swe-qa-bench --frozen
 uv run --project benchmarks/swe-qa-bench python -m unittest discover -s benchmarks/swe-qa-bench/tests -v
 ```
+
+This prepares only pinned PDF annotation/metadata records; no PDFs or models are
+downloaded for these checks. On Windows, use
+`.cache/pdf-hr-venv/Scripts/python.exe` instead of the `bin/python` path.
 
 Lint changed workflows with `actionlint`. Use [offline replay](zg-retrieval/README.md#replay-saved-evidence)
 to check scoring/report changes against saved evidence, and use a fork run to

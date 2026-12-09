@@ -1,22 +1,44 @@
 //! Shared context ownership and dispatch of independent embedding inputs.
-use std::collections::{BTreeMap, VecDeque};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    num::NonZeroUsize,
+};
 
 use tokio::sync::{oneshot, watch};
+
+use crate::models::runtime::priority::PriorityQueue;
+
+mod waiters;
+use waiters::{PendingWorker, WaitingOperation, dispatch_waiters};
 
 use super::worker::Submission;
 
 use super::{
-    Arc, CancellationToken, EmbeddingResult, LlamaContextPool, LlamaContextProfile,
-    LlamaContextWorker, LlamaExecutionBackend, LlamaExecutionBudget, LlamaModel, LlamaResources,
-    LlamaWorkerJob, LlamaWorkerLease, LlamaWorkerResponse, ModelError, Ordering,
-    PreparedLlamaBatch, PreparedLlamaInput, StdMutex, check_cancelled, llama_batch_capacity,
-    llama_context_worker, llama_micro_batch_capacity, lock_llama_mutex,
+    Arc, CancellationToken, EmbeddingOptions, EmbeddingPurpose, EmbeddingResult, LlamaContextPool,
+    LlamaContextProfile, LlamaContextWorker, LlamaExecutionBackend, LlamaExecutionBudget,
+    LlamaModel, LlamaResources, LlamaWorkerJob, LlamaWorkerLease, LlamaWorkerResponse, ModelError,
+    Ordering, PreparedLlamaBatch, PreparedLlamaInput, StdMutex, check_cancelled,
+    llama_batch_capacity, llama_context_worker, llama_micro_batch_capacity, lock_llama_mutex,
 };
 
-#[derive(Default)]
 pub(super) struct LlamaContextPoolState {
     pub(super) workers: Vec<Arc<LlamaContextWorker>>,
     admission: ContextAdmission,
+    pending: PriorityQueue<WaitingOperation>,
+}
+
+impl Default for LlamaContextPoolState {
+    fn default() -> Self {
+        Self {
+            workers: Vec::new(),
+            admission: ContextAdmission::default(),
+            // Each dispatch is one input. Periodic document turns keep a long
+            // query stream from starving indexing without alternating every input.
+            pending: PriorityQueue::with_document_turns(
+                NonZeroUsize::new(256).expect("nonzero query burst"),
+            ),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -202,6 +224,7 @@ struct LlamaBatchExecution {
     context_size: u32,
     budget: LlamaExecutionBudget,
     concurrency: usize,
+    purpose: EmbeddingPurpose,
 }
 
 impl LlamaBatchExecution {
@@ -287,10 +310,12 @@ impl LlamaContextPool {
         self.run_with_lease(
             prepared,
             context_size,
-            execution_concurrency,
-            scope,
-            signal,
-            None,
+            &EmbeddingOptions {
+                execution_concurrency,
+                execution_scope: scope,
+                signal: signal.cloned(),
+                ..EmbeddingOptions::default()
+            },
         )
         .await
     }
@@ -299,11 +324,10 @@ impl LlamaContextPool {
         &self,
         prepared: PreparedLlamaBatch,
         context_size: u32,
-        execution_concurrency: usize,
-        scope: Option<Arc<()>>,
-        signal: Option<&CancellationToken>,
-        execution_lease: Option<Arc<dyn Send + Sync>>,
+        options: &EmbeddingOptions,
     ) -> Result<EmbeddingResult, ModelError> {
+        let signal = options.signal.as_ref();
+        let execution_concurrency = options.execution_concurrency;
         check_cancelled(signal)?;
         let architecture = self
             .model
@@ -320,14 +344,15 @@ impl LlamaContextPool {
             context_size,
             budget,
             concurrency: execution_concurrency,
+            purpose: options.purpose,
         };
-        let operation = self.register_operation(budget.contexts, scope);
+        let operation = self.register_operation(budget.contexts, options.execution_scope.clone());
         run_prepared(
             prepared,
             execution,
             operation,
             signal,
-            execution_lease,
+            options.execution_lease.clone(),
             || self.create_worker(),
         )
         .await
@@ -347,14 +372,15 @@ impl LlamaContextPool {
         operation: &Arc<LlamaOperationLease>,
         signal: Option<&CancellationToken>,
     ) -> Result<LlamaWorkerLease, ModelError> {
+        let mut waiting =
+            PendingWorker::new(Arc::clone(operation), EmbeddingPurpose::Document, signal);
         loop {
-            let generation = self.completion.generation();
             check_cancelled(signal)?;
-            if let Some(worker) = operation.try_lease_worker(|| self.create_worker())? {
+            if let Some(worker) = waiting.try_lease(|| self.create_worker())? {
                 return Ok(worker);
             }
             tokio::select! {
-                () = self.completion.wait(generation) => {},
+                () = waiting.wait() => {},
                 () = cancelled(signal) => check_cancelled(signal)?,
             }
         }
@@ -394,6 +420,7 @@ async fn run_prepared(
         .collect::<Result<VecDeque<_>, ModelError>>()?;
     let completion = Arc::clone(&operation.completion);
     let mut pending = Vec::new();
+    let mut waiting = None;
     let mut vectors = (0..input_count).map(|_| None).collect::<Vec<_>>();
     let mut failure = None;
     loop {
@@ -404,12 +431,22 @@ async fn run_prepared(
         {
             failure = Some(error);
         }
+        if failure.is_some() {
+            drop(waiting.take());
+        }
         while failure.is_none() && !inputs.is_empty() && pending.len() < execution.budget.contexts {
-            let lease = match operation.try_lease_worker(&mut create_worker) {
-                Ok(Some(lease)) => lease,
+            let waiter = waiting.get_or_insert_with(|| {
+                PendingWorker::new(Arc::clone(&operation), execution.purpose, signal)
+            });
+            let lease = match waiter.try_lease(&mut create_worker) {
+                Ok(Some(lease)) => {
+                    drop(waiting.take());
+                    lease
+                }
                 Ok(None) => break,
                 Err(error) => {
                     failure = Some(error);
+                    drop(waiting.take());
                     break;
                 }
             };
@@ -453,7 +490,8 @@ async fn run_prepared(
         // On cancellation/failure, drain submitted jobs asynchronously. If this
         // future is dropped, the worker still owns all its permits and keepalives.
         tokio::select! {
-            () = completion.wait(generation) => {},
+            () = completion.wait(generation), if !pending.is_empty() => {},
+            () = wait_for_worker(waiting.as_ref()), if waiting.is_some() => {},
             () = cancelled(signal), if failure.is_none() => {},
         }
     }
@@ -469,6 +507,12 @@ async fn run_prepared(
         })
         .collect::<Result<Vec<_>, _>>()?;
     Ok(EmbeddingResult { vectors, truncated })
+}
+
+async fn wait_for_worker(waiting: Option<&PendingWorker>) {
+    if let Some(waiting) = waiting {
+        waiting.wait().await;
+    }
 }
 
 fn dispatch_input(
@@ -536,46 +580,13 @@ impl LlamaOperationLease {
         })
     }
 
+    #[cfg(test)]
     fn try_lease_worker(
         self: &Arc<Self>,
         create_worker: impl FnOnce() -> Result<Arc<LlamaContextWorker>, ModelError>,
     ) -> Result<Option<LlamaWorkerLease>, ModelError> {
-        let mut state = lock_llama_mutex(&self.state);
-        if !state.admission.try_acquire(self.id) {
-            return Ok(None);
-        }
-        let worker = state
-            .workers
-            .iter()
-            .find(|worker| {
-                !worker.busy.load(Ordering::Acquire) && !worker.failed.load(Ordering::Acquire)
-            })
-            .cloned();
-        let worker = match worker {
-            Some(worker) => worker,
-            None => match create_worker() {
-                Ok(worker) => {
-                    state.workers.push(Arc::clone(&worker));
-                    worker
-                }
-                Err(error) => {
-                    state.admission.release(self.id);
-                    self.completion.notify();
-                    return Err(error);
-                }
-            },
-        };
-        worker.busy.store(true, Ordering::Release);
-        tracing::debug!(
-            pooled_workers = state.workers.len(),
-            active_context_jobs = state.admission.in_flight,
-            shared_context_limit = state.admission.limit(),
-            "llama.cpp context acquired"
-        );
-        Ok(Some(LlamaWorkerLease {
-            operation: Arc::clone(self),
-            worker,
-        }))
+        PendingWorker::new(Arc::clone(self), EmbeddingPurpose::Document, None)
+            .try_lease(create_worker)
     }
 }
 
@@ -626,6 +637,7 @@ impl Drop for LlamaWorkerLease {
         self.worker.busy.store(false, Ordering::Release);
         state.admission.release(self.operation.id);
         let retired = retire_idle_workers(&mut state);
+        dispatch_waiters(&mut state);
         drop(state);
         shutdown_workers(retired);
         self.operation.completion.notify();

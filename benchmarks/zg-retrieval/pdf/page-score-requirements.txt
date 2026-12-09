@@ -1,0 +1,4 @@
+# CPU scorer only; no retrieval models or ViDoRe framework dependencies.
+pytrec-eval-terrier==0.5.11
+numpy==1.26.4
+scipy==1.13.1

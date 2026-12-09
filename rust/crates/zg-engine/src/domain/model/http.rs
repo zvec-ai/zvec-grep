@@ -125,18 +125,27 @@ impl HttpEmbeddingConfig {
         )
     }
 
-    pub(crate) fn ensure_index_compatible(&self, other: &Self) -> EngineResult<()> {
-        if self.model != other.model
-            || self.dimension != other.dimension
-            || self.metric != other.metric
-            || self.query_prefix != other.query_prefix
-            || self.document_prefix != other.document_prefix
-        {
-            return Err(EngineError::invalid_argument(
-                "HTTP embedding definition changed; rebuild the index",
-            ));
-        }
-        Ok(())
+    pub(crate) fn ensure_index_compatible(
+        &self,
+        requested: &Self,
+        reference: &str,
+    ) -> EngineResult<()> {
+        let field = if self.model != requested.model {
+            "model"
+        } else if self.dimension != requested.dimension {
+            "dimension"
+        } else if self.metric != requested.metric {
+            "metric"
+        } else if self.query_prefix != requested.query_prefix {
+            "queryPrefix"
+        } else if self.document_prefix != requested.document_prefix {
+            "documentPrefix"
+        } else {
+            return Ok(());
+        };
+        Err(EngineError::invalid_argument(format!(
+            "Changing the HTTP embedding {field} for {reference} requires an index rebuild"
+        )))
     }
 }
 
@@ -151,33 +160,53 @@ fn valid_env_name(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn http_prefix_budget_and_space_compatibility() {
-        let config: HttpEmbeddingConfig = serde_json::from_value(serde_json::json!({
+    use serde_json::{from_value, json, to_value};
+
+    fn config() -> HttpEmbeddingConfig {
+        from_value(json!({
             "model": "served/model", "dimension": 4, "maxInputTokens": 100, "auth": "none",
             "queryPrefix": "query: ", "documentPrefix": "文: "
         }))
-        .expect("valid test fixture");
+        .expect("valid test fixture")
+    }
+
+    #[test]
+    fn http_compatibility_errors_name_the_changed_field() {
+        let config = config();
+        for (field, replacement) in [
+            ("model", json!("changed")),
+            ("dimension", json!(8)),
+            ("metric", json!("dot_product")),
+            ("queryPrefix", json!("changed")),
+            ("documentPrefix", json!("changed")),
+        ] {
+            let mut value = to_value(&config).expect("serialize config");
+            value[field] = replacement;
+            let changed = from_value(value).expect("changed config");
+            let error = config
+                .ensure_index_compatible(&changed, "http/alias")
+                .expect_err("changed setting");
+            assert_eq!(
+                error.message(),
+                format!(
+                    "Changing the HTTP embedding {field} for http/alias requires an index rebuild"
+                )
+            );
+        }
+        let mut transport = config.clone();
+        transport.timeout_ms = 1;
+        config
+            .ensure_index_compatible(&transport, "http/alias")
+            .expect("compatible timeout");
+    }
+
+    #[test]
+    fn http_prefix_budget() {
+        let config = config();
         let info = config.model_info("http/alias").expect("valid test fixture");
         assert_eq!(info.model().provider(), "http");
         assert_eq!(info.model().name(), "alias");
         assert_eq!(info.max_input_tokens(), Some(93));
-        for field in [
-            "model",
-            "dimension",
-            "metric",
-            "queryPrefix",
-            "documentPrefix",
-        ] {
-            let mut value = serde_json::to_value(&config).expect("valid test fixture");
-            value[field] = match field {
-                "dimension" => serde_json::json!(8),
-                "metric" => serde_json::json!("dot_product"),
-                _ => serde_json::json!("changed"),
-            };
-            let changed = serde_json::from_value(value).expect("valid test fixture");
-            assert!(config.ensure_index_compatible(&changed).is_err(), "{field}");
-        }
         let mut query_prefix = config.clone();
         query_prefix.query_prefix = "문장🙂".into();
         query_prefix.document_prefix.clear();
@@ -193,10 +222,5 @@ mod tests {
         let mut exhausted = config.clone();
         exhausted.max_input_tokens = 7;
         assert!(exhausted.validate().is_err());
-        let mut transport = config.clone();
-        transport.timeout_ms = 1;
-        config
-            .ensure_index_compatible(&transport)
-            .expect("valid test fixture");
     }
 }

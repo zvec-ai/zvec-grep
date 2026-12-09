@@ -32,8 +32,7 @@ use crate::models::{
 };
 
 type ModelFactory = dyn Fn(
-        &str,
-        ModelConfig,
+        ModelRuntimeRequest,
         ModelComputeRuntime,
         usize,
         Option<Arc<LlamaResources>>,
@@ -154,6 +153,7 @@ enum ModelTask {
 pub(crate) struct ModelRuntimeRequest {
     reference: String,
     options: ModelConfig,
+    cache_dir: Option<PathBuf>,
     embedding_concurrency: Option<usize>,
 }
 
@@ -166,8 +166,14 @@ impl ModelRuntimeRequest {
         Self {
             reference: reference.into(),
             options,
+            cache_dir: None,
             embedding_concurrency,
         }
+    }
+
+    pub(crate) fn with_cache_dir(mut self, cache_dir: Option<PathBuf>) -> Self {
+        self.cache_dir = cache_dir;
+        self
     }
 }
 
@@ -222,15 +228,21 @@ pub(crate) struct ModelRuntimeSnapshot {
 
 impl ModelRuntimeManager {
     pub(crate) fn new() -> Self {
-        Self::with_factory(|reference, options, compute, sessions, llama| {
-            create_embedding_model(reference, Some(options), compute, sessions, llama)
+        Self::with_factory(|request, compute, sessions, llama| {
+            create_embedding_model(
+                &request.reference,
+                Some(request.options),
+                request.cache_dir,
+                compute,
+                sessions,
+                llama,
+            )
         })
     }
 
     fn with_factory(
         factory: impl Fn(
-            &str,
-            ModelConfig,
+            ModelRuntimeRequest,
             ModelComputeRuntime,
             usize,
             Option<Arc<LlamaResources>>,
@@ -301,32 +313,24 @@ impl ModelRuntimeManager {
         let request = ModelRuntimeRequest::new(
             crate::models::catalog::layout::PP_S_REFERENCE,
             ModelConfig {
-                cache_dir: config.cache_dir,
                 device: Some(Device::Cpu),
                 ..ModelConfig::default()
             },
             Some(1),
-        );
+        )
+        .with_cache_dir(config.cache_dir);
         self.acquire_for_task(request, ModelTask::Layout)
             .map(|inner| LayoutRuntimeLease { inner })
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "Keep model creation and lease accounting in one locked operation"
-    )]
     fn acquire_for_task(
         &self,
         request: ModelRuntimeRequest,
         task: ModelTask,
     ) -> Result<RuntimeLease, ModelError> {
-        let ModelRuntimeRequest {
-            reference,
-            options,
-            embedding_concurrency,
-        } = request;
+        let embedding_concurrency = request.embedding_concurrency;
         validate_embedding_concurrency(embedding_concurrency)?;
-        let mut key = ModelRuntimeKey::for_request(&reference, &options, embedding_concurrency);
+        let mut key = ModelRuntimeKey::for_request(&request);
         key.task = task;
         if task == ModelTask::Layout {
             key.local_limit = Some(1);
@@ -338,15 +342,15 @@ impl ModelRuntimeManager {
         if state.closed {
             return Err(manager_closed());
         }
-        if is_transformers(&reference) {
+        if is_transformers(&key.reference) {
             key.ort_sessions = Some(state.server_ort_sessions.unwrap_or_else(|| {
                 super::ort_config::session_count(
                     embedding_concurrency.unwrap_or(self.inner.default_ort_sessions),
                 )
             }));
         }
-        let llama =
-            is_llama(&reference).then(|| self.inner.llama_resources(&state, embedding_concurrency));
+        let llama = is_llama(&key.reference)
+            .then(|| self.inner.llama_resources(&state, embedding_concurrency));
         key.llama_contexts = llama.as_ref().map(|resources| resources.contexts);
         self.inner.start_maintenance(&mut state)?;
         retired.extend(state.retire_idle(self.inner.policy, Instant::now()));
@@ -360,16 +364,15 @@ impl ModelRuntimeManager {
             // so this guarantees a single instance without blocking on I/O.
             let model = match task {
                 ModelTask::Embedding => RuntimeModel::Embedding((self.inner.factory)(
-                    &reference,
-                    options,
+                    request,
                     self.inner.compute_runtime.clone(),
                     key.ort_sessions.unwrap_or(1),
                     llama,
                 )?),
                 ModelTask::Layout => RuntimeModel::Layout(create_layout_model(
-                    &reference,
+                    &key.reference,
                     LayoutModelConfig {
-                        cache_dir: options.cache_dir,
+                        cache_dir: request.cache_dir,
                     },
                     self.inner.compute_runtime.clone(),
                 )?),
@@ -380,7 +383,7 @@ impl ModelRuntimeManager {
                     active_operations: AtomicUsize::new(0),
                     batch_permits: key.local_limit.is_some().then(|| {
                         Arc::new(Semaphore::new(
-                            batch_concurrency(&reference, key.local_limit).unwrap_or(1),
+                            batch_concurrency(&key.reference, key.local_limit).unwrap_or(1),
                         ))
                     }),
                 }),
@@ -396,13 +399,13 @@ impl ModelRuntimeManager {
             entry
         };
         let (concurrency, admission) = entry.runtime.model.operation_limits(
-            &reference,
+            &key.reference,
             embedding_concurrency,
             key.local_limit,
         );
         if embedding_concurrency.is_some_and(|value| value != concurrency) {
             tracing::info!(
-                model = reference,
+                model = key.reference,
                 requested = embedding_concurrency,
                 effective = concurrency,
                 "Embedding concurrency capped by backend resources"
@@ -615,7 +618,7 @@ impl ModelRuntimeLease {
 
     pub(crate) fn matches_query_request(&self, request: &ModelRuntimeRequest) -> bool {
         // Queries may borrow writer storage while using a separate native budget.
-        let mut key = ModelRuntimeKey::new(&request.reference, &request.options);
+        let mut key = ModelRuntimeKey::for_request(request);
         key.local_limit = self.inner.key.local_limit;
         key.ort_sessions = self.inner.key.ort_sessions;
         key.llama_contexts = self.inner.key.llama_contexts;
@@ -864,29 +867,22 @@ impl Drop for ActiveOperationGuard {
 }
 
 impl ModelRuntimeKey {
-    fn new(reference: &str, options: &ModelConfig) -> Self {
+    fn for_request(request: &ModelRuntimeRequest) -> Self {
+        let options = &request.options;
         Self {
             task: ModelTask::Embedding,
-            reference: reference.to_owned(),
+            reference: request.reference.clone(),
             api_key_fingerprint: options.api_key.as_deref().map(secret_fingerprint),
             endpoint: options.endpoint.clone(),
             http: options.http.clone(),
-            model_cache_dir: options.cache_dir.clone(),
+            model_cache_dir: request.cache_dir.clone(),
             device: options.device,
-            local_limit: (!is_transformers(reference))
-                .then(|| local_runtime_limit(reference, None))
+            local_limit: (!is_transformers(&request.reference))
+                .then(|| local_runtime_limit(&request.reference, request.embedding_concurrency))
                 .flatten(),
             ort_sessions: None,
             llama_contexts: None,
         }
-    }
-
-    fn for_request(reference: &str, options: &ModelConfig, concurrency: Option<usize>) -> Self {
-        let mut key = Self::new(reference, options);
-        if !is_transformers(reference) {
-            key.local_limit = local_runtime_limit(reference, concurrency);
-        }
-        key
     }
 }
 

@@ -6,3 +6,7 @@ package-lock.json
 *.tgz
 *.md
 rust/
+
+# Generated HR records and the byte-hashed corpus mapping.
+benchmarks/zg-retrieval/pdf/hr/.generated/
+benchmarks/zg-retrieval/pdf/hr/corpus-map.json

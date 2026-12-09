@@ -10,6 +10,7 @@ on:
       - .github/workflows/retrieval-pr.yml
       - .github/workflows/retrieval-pr-comment.yml
       - .github/actions/retrieval-authorize/**
+      - .github/actions/retrieval-pdf-sources/**
       - .github/scripts/bench-comment*.mjs
       - .github/scripts/retrieval-pr-comment*.mjs
       - benchmarks/swe-qa-bench/**
@@ -27,6 +28,7 @@ on:
       - .github/workflows/retrieval-pr.yml
       - .github/workflows/retrieval-pr-comment.yml
       - .github/actions/retrieval-authorize/**
+      - .github/actions/retrieval-pdf-sources/**
       - .github/scripts/bench-comment*.mjs
       - .github/scripts/retrieval-pr-comment*.mjs
       - benchmarks/swe-qa-bench/**
@@ -52,9 +54,8 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v6
-        with:
-          python-version: "3.12"
+      - name: Prepare trusted PDF source records for publisher tests
+        uses: ./.github/actions/retrieval-pdf-sources
       - uses: actions/setup-node@v6
         with:
           node-version: "24"

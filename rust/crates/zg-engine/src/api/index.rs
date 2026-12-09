@@ -30,15 +30,16 @@ pub mod options {
         /// Build from empty storage and replace the active index only after success.
         pub rebuild: bool,
         /// Explicit workspace analysis overrides. Changes require a rebuild.
-        #[serde(default, skip_serializing_if = "super::FtsConfigUpdate::is_empty")]
-        pub fts: super::FtsConfigUpdate,
+        #[serde(
+            default,
+            deserialize_with = "deserialize_fts_update",
+            skip_serializing_if = "Option::is_none"
+        )]
+        pub fts: Option<super::FtsConfigUpdate>,
         /// Turns walk-time code graph indexing on or off for this workspace.
         ///
-        /// Omitted keeps the saved setting, and a workspace saved before this
-        /// option existed indexes without a graph. Changing the setting requires
-        /// `rebuild`: the graph and the rest of the index must describe the same
-        /// build, so a refresh that flips the switch is rejected and the published
-        /// index stays untouched.
+        /// Omission keeps the setting from a compatible index. New indexes
+        /// default to graph indexing off. Changing the setting requires a rebuild.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub graph_indexing: Option<bool>,
         /// Automatic refreshes require an existing enabled index instead of creating one.
@@ -108,6 +109,13 @@ pub mod options {
         /// serialized across the daemon protocol.
         #[serde(skip)]
         pub signal: Option<CancellationToken>,
+    }
+
+    // Omission uses the field default. A present value must be an update object.
+    fn deserialize_fts_update<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<super::FtsConfigUpdate>, D::Error> {
+        super::FtsConfigUpdate::deserialize(deserializer).map(Some)
     }
 
     pub use crate::domain::{ContentKind, FileFormat, GlobRule, ScanRules};
@@ -291,6 +299,32 @@ pub mod options {
     #[cfg(test)]
     mod selection_update_tests {
         use super::*;
+
+        #[test]
+        fn fts_request_distinguishes_omission_empty_updates_and_explicit_clears() {
+            use serde_json::json;
+            let mut request =
+                serde_json::to_value(IndexOptions::default()).expect("default request");
+            assert!(request.get("fts").is_none());
+            let parsed: IndexOptions =
+                serde_json::from_value(request.clone()).expect("omitted FTS");
+            assert!(parsed.fts.is_none());
+            request["fts"] = json!(null);
+            assert!(serde_json::from_value::<IndexOptions>(request.clone()).is_err());
+            request["fts"] = json!({});
+            let error =
+                serde_json::from_value::<IndexOptions>(request.clone()).expect_err("empty update");
+            assert!(error.to_string().contains("at least one FTS option"));
+            for clear in [json!({"filters": []}), json!({"extraParams": {}})] {
+                request["fts"] = clear.clone();
+                let parsed: IndexOptions =
+                    serde_json::from_value(request.clone()).expect("explicit clear");
+                assert_eq!(
+                    serde_json::to_value(parsed.fts).expect("serialize update"),
+                    clear
+                );
+            }
+        }
 
         #[test]
         fn unrelated_updates_preserve_ignore_paths() {

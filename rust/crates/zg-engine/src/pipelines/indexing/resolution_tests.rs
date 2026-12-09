@@ -2182,3 +2182,58 @@ fn sweep_keeps_an_unsettled_conditional_from_defining_a_macro() {
         "a macro that is only possibly defined cannot suppress the call"
     );
 }
+
+#[test]
+fn csharp_global_qualifiers_wait_for_hidden_parent_types() {
+    let home = tempfile::tempdir().expect("workspace");
+    for project in ["App", "Lib"] {
+        std::fs::create_dir(home.path().join(project)).expect("project directory");
+    }
+    std::fs::write(home.path().join("App/App.csproj"), r#"<Project><ItemGroup><ProjectReference Include="../Lib/Lib.csproj"/></ItemGroup></Project>"#).expect("project reference");
+    std::fs::write(home.path().join("Lib/Lib.csproj"), "<Project/>").expect("library project");
+    let store = open(&home.path().join("index"));
+    index_source(
+        &store,
+        "App/Base.cs",
+        "class Base { public class Worker { public static void Run(){} } }",
+    );
+    let local = index_source(&store, "App/Local.cs", "class F : Base {}");
+    let library = index_source(
+        &store,
+        "Lib/Types.cs",
+        "class F { public class Worker { public static void Run(){} } }",
+    );
+    let caller = index_source(
+        &store,
+        "App/Caller.cs",
+        "using W = global::F.Worker; class Caller { void Call(){ global::F.Worker.Run(); W.Run(); } }",
+    );
+    let owner = pending_call_owner(&store, caller, "Run");
+    for status in [
+        FileIndexStatus::NotIndexed,
+        FileIndexStatus::Deleting,
+        FileIndexStatus::Failed {
+            error: "fixture".into(),
+        },
+    ] {
+        store
+            .set_test_file_status(local, status)
+            .expect("hide parent namesake");
+        assert!(
+            store
+                .resolution_snapshot(None)
+                .expect("snapshot")
+                .lookup_candidates("F")
+                .is_none()
+        );
+        resolve_pending(&store, Some(home.path()), None).expect("hidden parent sweep");
+        assert!(
+            call_target_files(&store, &owner).is_empty(),
+            "a visible tail cannot bypass a hidden parent name"
+        );
+    }
+    store.delete_file(local).expect("remove hidden declaration");
+    store.requeue_stale_resolutions().expect("requeue");
+    resolve_pending(&store, Some(home.path()), None).expect("recovered sweep");
+    assert_eq!(call_target_files(&store, &owner), vec![library, library]);
+}

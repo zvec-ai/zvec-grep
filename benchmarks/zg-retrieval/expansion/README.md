@@ -74,20 +74,21 @@ Full preview displays each retrieved Entity's complete content; short preview
 displays excerpts. Preserve earlier default-short artifacts and use their
 matching scorer for review.
 
-All five suites use the same public response parser. It tolerates one empty
+The five code/text suites use the same public response parser. It tolerates one empty
 trailing source line immediately after a result's public range, matching the
 Rust MCP presentation of files ending in a newline. Nonempty or further
 out-of-range source lines are still rejected.
 
 After one shared Rust package build, SWE-QA20, BEIR, DuRetrieval, Quarry and AACR
-run in five parallel suite jobs. BEIR and DuRetrieval use
+run alongside the [complete ViDoRe v3 HR PDF suite](../pdf/hr/README.md)
+in six parallel suite jobs. BEIR, DuRetrieval and PDF use
 `local/bekko-256-int8`; the three code suites use
 `local/potion-code-16m-v2`. These configured models are the default `local`
-workflow choice. The optional `remote` choice overrides all five suites with
+workflow choice. The optional `remote` choice overrides all six suites with
 `qwen/qwen3.7-text-embedding` without changing the pinned dataset files. Each
 job publishes its own aggregate metrics and
 per-question results, including failed questions. The final `Retrieval results`
-job publishes one page with all five suite sections, even if a suite fails.
+job publishes one page with all six suite sections, even if a suite fails.
 
 BEIR and DuRetrieval's Parquet readers are pinned in separate requirements
 files and installed only in their CI jobs. A local run needs the corresponding

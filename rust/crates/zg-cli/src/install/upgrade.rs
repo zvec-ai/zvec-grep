@@ -10,10 +10,10 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use super::{
-    InstallError, atomic_write, copilot_config_path, env_path, env_path_non_empty, grok_home,
-    home_dir, install_theme, jsonc_set_path, parse_json_object, parse_jsonc_object_options,
-    qoder_ide_path, resolve_atomic_target, resolve_opencode_config, resolve_pi_home,
-    resolve_qwen_home, vscode_config_paths,
+    InstallError, antigravity, atomic_write, copilot_config_path, env_path, env_path_non_empty,
+    grok_home, home_dir, install_theme, jsonc_set_path, parse_json_object,
+    parse_jsonc_object_options, qoder_ide_path, resolve_atomic_target, resolve_opencode_config,
+    resolve_pi_home, resolve_qwen_home, vscode_config_paths,
 };
 use crate::{
     ColorMode, InstallArgs, MessageKind,
@@ -339,6 +339,11 @@ fn configuration_files() -> Vec<Result<ConfigFile, InstallError>> {
         ),
         json(qoder_ide_path(), "mcpServers", Format::Jsonc),
         json(copilot_config_path(), "mcpServers", Format::Json),
+        json(
+            antigravity::config_path(),
+            "mcpServers",
+            Format::JsoncTrailing,
+        ),
         resolve_pi_home().map(|path| ConfigFile {
             path: path.join("mcp.json"),
             container: "mcpServers",
@@ -468,6 +473,7 @@ fn known_stdio_args(args: &[Value]) -> bool {
 
 fn launch(name: &str, server: &Value) -> Launch {
     let named = matches!(name, "zvec_grep" | "zvec-grep");
+    let http = launch::has_http_url(server);
     let Some(server) = server.as_object() else {
         return if named {
             Launch::Manual
@@ -480,12 +486,7 @@ fn launch(name: &str, server: &Value) -> Launch {
     } else {
         Launch::Ignore
     };
-    if server
-        .get("url")
-        .or_else(|| server.get("httpUrl"))
-        .and_then(Value::as_str)
-        .is_some()
-    {
+    if http {
         return if named && !server.contains_key("command") {
             Launch::Compatible
         } else {
@@ -661,6 +662,7 @@ fn upgrade_json(
             replace_executable,
         } = launch
         {
+            super::check_jsonc_server_keys(&file.path, source, file.container, name)?;
             let path = &[file.container, name.as_str(), array];
             next = crate::jsonc::replace_array_string(&next, path, action_index, "--server")
                 .map_err(|error| InstallError::Message(error.to_string()))?;
