@@ -2013,6 +2013,7 @@ mod tests {
         running.on_progress.expect("scheduler reporter").report(
             zg_engine::api::index::progress::IndexProgress {
                 phase: zg_engine::api::index::progress::IndexProgressPhase::Indexing,
+                setup_warning: None,
                 files_total: Some(7),
                 files_indexed: Some(2),
                 files_failed: Some(0),

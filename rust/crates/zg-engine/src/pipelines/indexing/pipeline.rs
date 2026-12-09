@@ -187,7 +187,6 @@ pub(super) async fn index_workspace_with_snapshot(
         report(
             context,
             IndexProgress {
-                phase: IndexProgressPhase::Scanning,
                 files_total: Some(files_total),
                 files_indexed: Some(succeeded),
                 files_failed: Some(passes[0].stats.files_failed),
@@ -195,7 +194,7 @@ pub(super) async fn index_workspace_with_snapshot(
                     "retrying {} failed files",
                     passes[0].stats.files_failed
                 )),
-                embedding: None,
+                ..IndexProgress::scanning()
             },
         );
         passes.push(
@@ -220,6 +219,7 @@ pub(super) async fn index_workspace_with_snapshot(
         context,
         IndexProgress {
             phase: IndexProgressPhase::Finalizing,
+            setup_warning: None,
             files_total: Some(final_pass.diff.pending_count()),
             files_indexed: Some(final_pass.stats.files_indexed + final_pass.stats.files_failed),
             files_failed: Some(final_pass.stats.files_failed),
@@ -244,6 +244,7 @@ pub(super) async fn index_workspace_with_snapshot(
         context,
         IndexProgress {
             phase: IndexProgressPhase::Done,
+            setup_warning: None,
             files_total: Some(final_pass.diff.pending_count()),
             files_indexed: Some(final_pass.stats.files_indexed),
             files_failed: Some(result.files_failed),
@@ -438,10 +439,8 @@ async fn run_index_pass(
     report(
         context,
         IndexProgress {
-            phase: IndexProgressPhase::Scanning,
             files_total: progress_base.map(|base| base.files_total),
             files_indexed: progress_base.map(|base| base.files_succeeded),
-            files_failed: None,
             detail: Some(if progress_base.is_some() {
                 "scanning retry candidates".to_owned()
             } else if context.changes.is_empty() {
@@ -449,7 +448,7 @@ async fn run_index_pass(
             } else {
                 "scanning changed paths".to_owned()
             }),
-            embedding: None,
+            ..IndexProgress::scanning()
         },
     );
 
@@ -492,17 +491,15 @@ async fn run_index_pass(
     report(
         context,
         IndexProgress {
-            phase: IndexProgressPhase::Scanning,
             files_total: Some(progress_base.map_or(diff.candidates.len(), |base| base.files_total)),
             files_indexed: Some(progress_base.map_or(0, |base| base.files_succeeded)),
-            files_failed: None,
             detail: Some(format!(
                 "{} candidates, {} deleted, {} unchanged",
                 diff.candidates.len(),
                 diff.deleted.len(),
                 diff.unchanged
             )),
-            embedding: None,
+            ..IndexProgress::scanning()
         },
     );
 
@@ -2088,6 +2085,7 @@ fn report_embedding_progress(
     if let Some(reporter) = reporter {
         reporter.report(IndexProgress {
             phase: IndexProgressPhase::Indexing,
+            setup_warning: None,
             files_total: None,
             files_indexed: None,
             files_failed: None,
@@ -2109,6 +2107,7 @@ fn report_indexing(
         context,
         IndexProgress {
             phase: IndexProgressPhase::Indexing,
+            setup_warning: None,
             files_total: Some(progress_base.map_or(diff.pending_count(), |base| base.files_total)),
             files_indexed: Some(
                 progress_base.map_or(0, |base| base.files_succeeded)

@@ -132,6 +132,7 @@ mod tests {
                 let reporter = reporter.expect("progress requested");
                 reporter.report(IndexProgress {
                     phase: zg_engine::api::index::progress::IndexProgressPhase::Scanning,
+                    setup_warning: None,
                     files_total: None,
                     files_indexed: None,
                     files_failed: None,

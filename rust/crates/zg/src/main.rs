@@ -850,7 +850,8 @@ async fn ensure_query_index(
     engine.close();
     progress.finish();
     drop(cancellation);
-    let result = result?;
+    let mut result = result?;
+    progress.remove_reported_warnings(&mut result.warnings);
     zg_cli::write_index_with_options(io::stderr().lock(), &info.root, &result, None, output, ansi)?;
     Ok(true)
 }
@@ -1202,6 +1203,7 @@ async fn execute_index(
             )
             .await?;
             progress.finish();
+            progress.remove_reported_warnings(&mut result.warnings);
             if output.debug {
                 eprintln!("Index diagnostics: {}", serde_json::to_string(&result)?);
             }

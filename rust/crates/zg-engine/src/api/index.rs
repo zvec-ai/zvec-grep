@@ -59,9 +59,10 @@ pub mod options {
         pub scan: ScanRulesUpdate,
         /// The single model used to embed text content in this workspace.
         pub embedding: Option<EmbeddingModelSpec>,
-        /// Caller-resolved default, used only if neither an explicit model nor
-        /// an existing index is present at writer admission. Daemon clients must
-        /// check setup capabilities before sending this optional v2 extension.
+        /// Caller-resolved default. An explicit or saved model takes precedence,
+        /// but first builds can reuse the workspace analysis after model selection.
+        /// Daemon clients must check setup capabilities before sending this
+        /// optional v2 extension.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub embedding_default: Option<super::embedding::EmbeddingSelection>,
         /// Positive index-only concurrency: llama.cpp contexts, ORT sessions, or remote requests.
@@ -669,6 +670,7 @@ pub mod progress {
             .prioritize_model_progress();
             let indexing = IndexProgress {
                 phase: IndexProgressPhase::Indexing,
+                setup_warning: None,
                 files_total: Some(10),
                 files_indexed: Some(0),
                 files_failed: Some(0),
@@ -786,11 +788,30 @@ pub mod progress {
     #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
     pub struct IndexProgress {
         pub phase: IndexProgressPhase,
+        /// A workspace setup notice retained across coalesced progress snapshots.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub setup_warning: Option<Arc<str>>,
         pub files_total: Option<usize>,
         pub files_indexed: Option<usize>,
         pub files_failed: Option<usize>,
         pub detail: Option<String>,
         pub embedding: Option<IndexEmbeddingProgress>,
+    }
+
+    impl IndexProgress {
+        /// Starts a scan before file counts or setup decisions are available.
+        #[must_use]
+        pub(crate) fn scanning() -> Self {
+            Self {
+                phase: IndexProgressPhase::Scanning,
+                setup_warning: None,
+                files_total: None,
+                files_indexed: None,
+                files_failed: None,
+                detail: None,
+                embedding: None,
+            }
+        }
     }
 }
 

@@ -3183,6 +3183,7 @@ mod tests {
             job_state: Some(super::IndexOperationState::Running),
             progress: Some(IndexProgress {
                 phase: IndexProgressPhase::Indexing,
+                setup_warning: None,
                 files_total: Some(1),
                 files_indexed: Some(0),
                 files_failed: Some(0),
@@ -3908,6 +3909,7 @@ mod tests {
             job_state: Some(super::IndexOperationState::Running),
             progress: Some(IndexProgress {
                 phase: IndexProgressPhase::Indexing,
+                setup_warning: None,
                 files_total: Some(1),
                 files_indexed: Some(1),
                 files_failed: Some(0),

@@ -101,6 +101,19 @@ fn fts_auto_code_filter_is_applied_only_on_builds_in_both_modes() {
                 "{mode} {args:?}: {stderr}"
             );
             assert_eq!(stderr.contains("--no-auto-code-filter"), warned, "{stderr}");
+            if warned {
+                let warning = stderr
+                    .find("Warning: Code-dominant")
+                    .expect("setup warning");
+                // Fast server jobs can coalesce scanning into a later snapshot.
+                let stage = stderr
+                    .find("Scanning")
+                    .or_else(|| stderr.find("Finishing index"));
+                assert!(
+                    warning < stage.expect("index progress"),
+                    "{mode} {args:?}: {stderr}"
+                );
+            }
             assert!(!String::from_utf8_lossy(&output.stdout).contains("Automatically added"));
             let manifest: serde_json::Value = serde_json::from_slice(
                 &fs::read(fixture.root.path().join(".zvec-grep/manifest.json")).expect("manifest"),

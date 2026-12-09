@@ -170,7 +170,16 @@ impl WorkspaceIndexService {
         .await?;
         let mut code_warning = None;
         if rebuilding && auto_code {
-            let scene = if let Some(analysis) = &selection.analysis {
+            // Interactive setup can choose a different model without changing
+            // the workspace that was analyzed for the recommendation.
+            let analysis = selection.analysis.as_ref().or_else(|| {
+                options
+                    .embedding_default
+                    .as_ref()
+                    .filter(|_| existing.is_none())
+                    .and_then(|choice| choice.analysis.as_ref())
+            });
+            let scene = if let Some(analysis) = analysis {
                 analysis.scene
             } else {
                 // An explicit or saved model needs no recommendation. Reuse
@@ -217,26 +226,25 @@ impl WorkspaceIndexService {
             // A changed selection can admit files outside a watcher's narrow change scope.
             options.changes.clear();
         }
-        if options.embedding.is_none() {
-            if let Some(reporter) = options.on_progress.take() {
-                let explanation = selection.clone();
-                // Daemon clients consume coalesced snapshots. Keep the decision on
-                // every event, including completion, rather than a lossy one-off event.
-                let reporter = IndexProgressReporter::new(move |mut progress| {
+        if (options.embedding.is_none() || code_warning.is_some())
+            && let Some(reporter) = options.on_progress.take()
+        {
+            let explanation = options.embedding.is_none().then(|| selection.clone());
+            let warning = code_warning.as_deref().map(Arc::<str>::from);
+            // Daemon clients consume coalesced snapshots. Keep setup decisions on
+            // every event, including completion, rather than a lossy one-off event.
+            let reporter = IndexProgressReporter::new(move |mut progress| {
+                if let Some(explanation) = &explanation {
                     progress.embedding.get_or_insert_default().selection =
                         Some(explanation.clone());
-                    reporter.report(progress);
-                });
-                reporter.report(IndexProgress {
-                    phase: IndexProgressPhase::Scanning,
-                    files_total: None,
-                    files_indexed: None,
-                    files_failed: None,
-                    detail: None,
-                    embedding: None,
-                });
-                options.on_progress = Some(reporter);
-            }
+                }
+                progress.setup_warning.clone_from(&warning);
+                reporter.report(progress);
+            });
+            reporter.report(IndexProgress::scanning());
+            options.on_progress = Some(reporter);
+        }
+        if options.embedding.is_none() {
             // Freeze this operation's choice before acquiring models. Auto device
             // and absent runtime overrides preserve the saved workspace settings.
             options.embedding = Some(EmbeddingModelSpec {
@@ -381,7 +389,7 @@ impl WorkspaceIndexService {
             let reporter = reporter.clone();
             let completion = Arc::clone(&completion);
             crate::api::index::progress::IndexProgressReporter::new(move |progress| {
-                if progress.phase == crate::api::index::progress::IndexProgressPhase::Done {
+                if progress.phase == IndexProgressPhase::Done {
                     *completion
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(progress);
@@ -464,7 +472,7 @@ impl WorkspaceIndexService {
             // manifest still take time. Keep that work visible without reporting
             // Done before the active generation is durable.
             reporter.report(IndexProgress {
-                phase: crate::api::index::progress::IndexProgressPhase::Finalizing,
+                phase: IndexProgressPhase::Finalizing,
                 detail: Some(DETAIL_SAVING_INDEX.to_owned()),
                 ..progress.clone()
             });
@@ -2566,6 +2574,7 @@ mod tests {
             (vec!["lowercase"], false, false, false, true),
             (vec!["lowercase"], false, true, false, true),
             (vec!["lowercase"], false, true, true, false),
+            (vec!["lowercase"], false, false, true, false),
             (vec!["lowercase", "code"], false, false, false, false),
             (vec!["lowercase"], true, false, false, false),
         ] {
@@ -2586,9 +2595,12 @@ mod tests {
             }
             if preflight {
                 options.embedding_default = Some(
-                    super::resolve_index_embedding(options.clone())
-                        .await
-                        .expect("preflight"),
+                    super::resolve_index_embedding(IndexOptions {
+                        embedding: None,
+                        ..options.clone()
+                    })
+                    .await
+                    .expect("preflight"),
                 );
             }
             let result = service.index(&models, options).await.expect("build");

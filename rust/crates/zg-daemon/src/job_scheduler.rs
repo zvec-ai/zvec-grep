@@ -2949,6 +2949,7 @@ mod tests {
                 .expect("scheduler should attach progress")
                 .report(zg_engine::api::index::progress::IndexProgress {
                     phase: zg_engine::api::index::progress::IndexProgressPhase::Indexing,
+                    setup_warning: None,
                     files_total: Some(10),
                     files_indexed: Some(4),
                     files_failed: Some(1),
@@ -2983,6 +2984,7 @@ mod tests {
             let reporter = options.on_progress.expect("reporter");
             reporter.report(IndexProgress {
                 phase: IndexProgressPhase::Indexing,
+                setup_warning: None,
                 files_total: Some(1),
                 files_indexed: Some(0),
                 files_failed: Some(0),
@@ -2996,6 +2998,7 @@ mod tests {
             });
             reporter.report(IndexProgress {
                 phase: IndexProgressPhase::Indexing,
+                setup_warning: None,
                 files_total: Some(1),
                 files_indexed: Some(0),
                 files_failed: Some(0),
