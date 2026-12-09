@@ -1442,7 +1442,7 @@ fn unpack_list(raw: String) -> Vec<String> {
 fn unpack_paths(input: PathListInput) -> PathListInput {
     match input {
         PathListInput::One(raw) => PathListInput::Many(unpack_list(raw)),
-        many => many,
+        PathListInput::Many(_) => input,
     }
 }
 
