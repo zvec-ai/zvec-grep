@@ -317,7 +317,7 @@ impl Fragments {
         let mut request = native(embedding_query(vector, top_k), "create vector query")?;
         if self.vector_engine == VectorEngine::Diskann {
             native(
-                request.set_diskann_params(DiskannQueryParams::new(top_k.max(1000))),
+                request.set_diskann_params(DiskannQueryParams::new(top_k.max(300))),
                 "configure DiskANN search",
             )?;
         }
