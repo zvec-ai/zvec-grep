@@ -780,10 +780,9 @@ impl ServerHandler for ZvecGrepMcpServer {
         if let Some(arguments) = &request.arguments {
             for (field, value) in arguments {
                 if let Some(example) = list_argument_example(&request.name, field) {
-                    if !value.is_null()
-                        && !value
-                            .as_array()
-                            .is_some_and(|items| items.iter().all(serde_json::Value::is_string))
+                    if !value
+                        .as_array()
+                        .is_some_and(|items| items.iter().all(serde_json::Value::is_string))
                     {
                         return Err(ErrorData::invalid_params(
                             format!("{field} must be an array of strings, e.g. {example}"),
@@ -893,8 +892,8 @@ impl From<GlobRule> for GlobInput {
 }
 
 // Advertise optional scalars and lists using a single schema type. Some tool
-// parsers stringify values for nullable unions. Optional lists still deserialize
-// null as absence. Index fields where null clears a setting stay nullable.
+// parsers stringify values for nullable unions. Omit unused fields. Only the
+// index limits that use null to clear a saved setting stay nullable.
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RelationshipInput {
@@ -3358,7 +3357,7 @@ mod tests {
             } else {
                 json!({"root": test_root(), "symbol": "run"})
             };
-            let accepts = |value| {
+            let deserializes = |value| {
                 if name == AGENT_TOOL_NAME {
                     serde_json::from_value::<SearchInput>(value).is_ok()
                 } else if name == "zvec_grep_index" {
@@ -3380,18 +3379,21 @@ mod tests {
                 };
                 assert_eq!(property["maxItems"], count);
                 assert_eq!(property["items"]["maxLength"], length);
-                for valid in [json!(null), json!(["run"])] {
-                    args[field] = valid;
-                    assert!(accepts(args.clone()), "{name}.{field}");
-                }
+                assert!(deserializes(args.clone()), "{name}.{field} omitted");
+                args[field] = json!(["run"]);
+                assert!(deserializes(args.clone()), "{name}.{field}");
                 for bad in [
+                    json!(null),
                     json!("src/**"),
                     json!(r#"["src/**"]"#),
                     json!([{"pattern":"src/**"}]),
                     json!(["src/**", 1]),
                 ] {
                     args[field] = bad;
-                    assert!(!accepts(args.clone()), "{name}.{field}");
+                    // Option<T> accepts null in serde. The MCP entry point rejects it.
+                    if !args[field].is_null() {
+                        assert!(!deserializes(args.clone()), "{name}.{field}");
+                    }
                     let request = CallToolRequestParams::new(name)
                         .with_arguments(args.as_object().expect("arguments").clone());
                     let error = client.call_tool(request).await.expect_err("invalid list");
@@ -3762,7 +3764,7 @@ mod tests {
     }
 
     #[test]
-    fn index_lists_preserve_saved_rules_on_null_and_clear_on_empty_arrays() {
+    fn index_lists_preserve_saved_rules_when_omitted_and_clear_on_empty_arrays() {
         use serde_json::json;
         let request = |mut args: serde_json::Value| {
             args["root"] = json!(test_root());
@@ -3794,11 +3796,7 @@ mod tests {
             serde_json::from_value(serde_json::to_value(&initial).expect("persist"))
                 .expect("reload");
         assert_eq!(saved, initial);
-        let unchanged = request(json!({
-            "globs": null, "insensitiveGlobs": null, "ignoreFiles": null,
-            "includedFormats": null, "excludedFormats": null
-        }));
-        assert_eq!(unchanged, request(json!({})));
+        let unchanged = request(json!({}));
         assert_eq!(unchanged.apply(&saved).expect("preserve"), saved);
         let status =
             serde_json::to_value(super::RootSpecOutput::new(&test_root(), &saved)).expect("status");

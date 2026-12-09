@@ -82,7 +82,7 @@ removal_condition = "Node.js 提供同等能力或这些扩展不再有客户端
 [[difference]]
 id = "mcp-string-list-arguments"
 owner = "MCP/file-selection"
-reason = "Node.js 的 boundedStringList 和 pathFilterInputSchema 允许单个字符串。Rust 的 search、callers、callees 和 index 的 globs 与 insensitiveGlobs 只接受字符串数组，避免将 JSON 编码的列表误当作单个模式。相同约束适用于 search 的 queries、fts、vector、文件类型和类别列表、search 与 index 的格式列表，以及 index 的 ignoreFiles。显式 null 等同省略，index 传空数组会清除对应列表。字符串规则去除首尾空白，先应用 globs，再应用 insensitiveGlobs。省略两组规则时保留已存的交错顺序。单个混合查询仍可用 query。验证见 mcp_string_list_contract。"
+reason = "Node.js 的 boundedStringList 和 pathFilterInputSchema 允许单个字符串。Rust 的 search、callers、callees 和 index 的 globs 与 insensitiveGlobs 只接受字符串数组，避免将 JSON 编码的列表误当作单个模式。相同约束适用于 search 的 queries、fts、vector、文件类型和类别列表、search 与 index 的格式列表，以及 index 的 ignoreFiles。index 传空数组会清除对应列表。字符串规则去除首尾空白，先应用 globs，再应用 insensitiveGlobs。省略两组规则时保留已存的交错顺序。单个混合查询仍可用 query。验证见 mcp_string_list_contract。"
 removal_condition = "Node.js 采用相同的列表参数契约，或不再需要与 Node.js 对照。"
 
 [[difference]]
