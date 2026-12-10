@@ -170,13 +170,14 @@ fn parse_structural_source(
         return None;
     }
     let bytes = fs::read(absolute_path).ok()?;
-    let text = decode_text(&bytes, true)?.into_owned();
+    let text = decode_text(&bytes, true)?;
+    let source_path = SourcePath::new(relative_path).ok()?;
     let source = TextSource {
-        relative_path: SourcePath::new(relative_path).ok()?,
-        formats,
-        text,
+        relative_path: source_path.as_path(),
+        formats: &formats,
+        text: &text,
     };
-    let entities = extract(&source, ChunkOptions::default()).ok()?;
+    let entities = extract(source, ChunkOptions::default()).ok()?;
     let structural = collect_structural_fragments(entities);
     if structural.fragments.is_empty() {
         return None;

@@ -4,32 +4,25 @@ use crate::{
     utils::{byte_offset_at_utf16_ceil, byte_offset_at_utf16_floor, line_byte_offsets, utf16_len},
 };
 
-use crate::extraction::{
-    ChunkOptions, ExtractedEntity, ExtractedEntityFragment, TextSource, validate_formats,
-};
+use crate::extraction::{ChunkOptions, ExtractedEntity, ExtractedEntityFragment};
 
 const DEFAULT_TEXT_CHUNK_CHARS: usize = 3_600;
 const DEFAULT_TEXT_CHUNK_OVERLAP_CHARS: usize = 540;
 
 pub(super) fn extract(
-    source: &TextSource,
+    text: &str,
     options: ChunkOptions,
 ) -> Result<Vec<ExtractedEntity>, EngineError> {
-    validate_formats(&source.formats)?;
     let (max_chars, overlap_chars) = resolve_options(options)?;
-    Ok(extract_plain_text_entities(
-        source,
-        max_chars,
-        overlap_chars,
-    ))
+    Ok(extract_plain_text_entities(text, max_chars, overlap_chars))
 }
 
 pub(super) fn extract_plain_text_entities(
-    source: &TextSource,
+    text: &str,
     max_chars: usize,
     overlap_chars: usize,
 ) -> Vec<ExtractedEntity> {
-    chunk_text(&source.text, max_chars, overlap_chars)
+    chunk_text(text, max_chars, overlap_chars)
         .into_iter()
         .enumerate()
         .map(|(index, chunk)| ExtractedEntity {
@@ -221,8 +214,8 @@ fn find_line_cut(line: &str, max_chars: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::{chunk_text, extract};
-    use crate::domain::{Content, FileFormat, Range, TextRange};
-    use crate::extraction::{ChunkOptions, test_content, test_source};
+    use crate::domain::{Content, Range, TextRange};
+    use crate::extraction::{ChunkOptions, test_content};
 
     #[test]
     fn unicode_chunks_obey_the_budget_and_advance_at_tiny_limits() {
@@ -275,13 +268,9 @@ mod tests {
 
     #[test]
     fn validates_chunks_ranges_and_overlap_like_typescript() {
-        let source = test_source(
-            FileFormat::Text,
-            "fixture.txt",
-            "alpha beta\ngamma delta\nepsilon zeta\n",
-        );
+        let text = "alpha beta\ngamma delta\nepsilon zeta\n";
         let chunks = extract(
-            &source,
+            text,
             ChunkOptions {
                 max_chunk_chars: Some(18),
                 chunk_overlap_chars: Some(6),
@@ -305,11 +294,10 @@ mod tests {
     #[test]
     fn splits_long_unicode_lines_on_character_boundaries() {
         let text = format!("前言\r\nprefix {} suffix\r\n尾声", "😀".repeat(20));
-        let source = test_source(FileFormat::Text, "unicode.txt", &text);
         let line_starts = [0, "前言\r\n".len(), text.len() - "尾声".len()];
         for max_chars in [1, 10] {
             let chunks = extract(
-                &source,
+                &text,
                 ChunkOptions {
                     max_chunk_chars: Some(max_chars),
                     chunk_overlap_chars: Some(0),
@@ -326,9 +314,7 @@ mod tests {
                     panic!("text range expected");
                 };
                 assert_eq!(
-                    source
-                        .text
-                        .get(range.start_byte_offset()..range.end_byte_offset()),
+                    text.get(range.start_byte_offset()..range.end_byte_offset()),
                     Some(content.as_str())
                 );
                 assert_eq!(
@@ -342,31 +328,33 @@ mod tests {
             }
         }
 
-        let source = test_source(FileFormat::Text, "whitespace.txt", "\t中😀 \r\n\r\n");
-        let chunks = extract(&source, ChunkOptions::default()).expect("whitespace extraction");
+        let whitespace = "\t中😀 \r\n\r\n";
+        let chunks = extract(whitespace, ChunkOptions::default()).expect("whitespace extraction");
         assert_eq!(chunks.len(), 1);
-        assert_eq!(test_content(&chunks[0]), Content::Text(source.text.clone()));
+        assert_eq!(
+            test_content(&chunks[0]),
+            Content::Text(whitespace.to_owned())
+        );
         let Range::Text(range) = chunks[0].source_range() else {
             panic!("text range expected");
         };
         assert_eq!(
             crate::utils::slice_text(
-                &source.text,
+                whitespace,
                 range.start_byte_offset(),
                 range.end_byte_offset()
             )
             .expect("full source span"),
-            source.text
+            whitespace
         );
         assert_eq!((range.end_line(), range.end_byte_column()), (3, 0));
     }
 
     #[test]
     fn rejects_invalid_options_and_empty_metadata() {
-        let source = test_source(FileFormat::Text, "fixture.txt", "value");
         assert!(
             extract(
-                &source,
+                "value",
                 ChunkOptions {
                     max_chunk_chars: Some(0),
                     chunk_overlap_chars: None,
@@ -376,7 +364,7 @@ mod tests {
         );
         assert!(
             extract(
-                &source,
+                "value",
                 ChunkOptions {
                     max_chunk_chars: Some(10),
                     chunk_overlap_chars: Some(10),
@@ -385,9 +373,8 @@ mod tests {
             .is_err()
         );
 
-        let blank = test_source(FileFormat::Text, "blank.txt", " \n\t");
         assert!(
-            extract(&blank, ChunkOptions::default())
+            extract(" \n\t", ChunkOptions::default())
                 .expect("blank extraction")
                 .is_empty()
         );

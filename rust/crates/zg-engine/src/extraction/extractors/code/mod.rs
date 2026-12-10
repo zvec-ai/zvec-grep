@@ -30,7 +30,7 @@ use self::graph::{
 use super::plain_text::extract_plain_text_entities;
 use crate::extraction::{
     ChunkOptions, ExtractedEntity, ExtractionOutput, TextSource, chunk_options_for_metadata,
-    chunking::text_fragments, validate_formats,
+    chunking::text_fragments,
 };
 
 const DEFAULT_CODE_CHUNK_CHARS: usize = 3_600;
@@ -72,13 +72,12 @@ fn extract_code(
     jsx: bool,
     collect_graph: bool,
 ) -> Result<ExtractionOutput, EngineError> {
-    if !super::is_code_source(&source.formats) {
+    if !super::is_code_source(source.formats) {
         return Ok(ExtractionOutput {
             fragments: Vec::new(),
             graph: None,
         });
     }
-    validate_formats(&source.formats)?;
     let (max_chars, overlap_chars) = resolve_options(options)?;
 
     if source
@@ -89,7 +88,7 @@ fn extract_code(
         let fragments = extract_script_blocks(source, max_chars, overlap_chars)?;
         return if fragments.is_empty() {
             Ok(ExtractionOutput {
-                fragments: fallback(source, max_chars, overlap_chars),
+                fragments: extract_plain_text_entities(source.text, max_chars, overlap_chars),
                 graph: None,
             })
         } else {
@@ -119,7 +118,7 @@ fn extract_code(
     if parser.set_language(&language).is_err() {
         return Ok(fallback_output(source, max_chars, overlap_chars));
     }
-    let Some(tree) = parser.parse(&source.text, None) else {
+    let Some(tree) = parser.parse(source.text, None) else {
         return Ok(fallback_output(source, max_chars, overlap_chars));
     };
     // The scan and the walk that follow recurse once per level of this tree,
@@ -259,7 +258,7 @@ fn assemble_output(
             .then(|| partition_walk(graph_context, entity_heads))
             .filter(|graph| !graph.directives.is_empty());
         return ExtractionOutput {
-            fragments: fallback(source, max_chars, overlap_chars),
+            fragments: extract_plain_text_entities(source.text, max_chars, overlap_chars),
             graph: partitioned,
         };
     }
@@ -310,10 +309,6 @@ fn resolve_options(options: ChunkOptions) -> Result<(usize, usize), EngineError>
     Ok((max_chars, overlap_chars))
 }
 
-fn fallback(source: &TextSource, max_chars: usize, overlap_chars: usize) -> Vec<ExtractedEntity> {
-    extract_plain_text_entities(source, max_chars, overlap_chars)
-}
-
 /// What a file no adapter parses still yields: its text, chunked, and no
 /// graph. Nothing was walked, so there are no edges to partition.
 fn fallback_output(
@@ -322,7 +317,7 @@ fn fallback_output(
     overlap_chars: usize,
 ) -> ExtractionOutput {
     ExtractionOutput {
-        fragments: fallback(source, max_chars, overlap_chars),
+        fragments: extract_plain_text_entities(source.text, max_chars, overlap_chars),
         graph: None,
     }
 }
@@ -1046,7 +1041,7 @@ fn append_entity(
     )
     .expect("parser coordinates refer to source text");
     let content = crate::utils::slice_text(
-        &source.text,
+        source.text,
         range.start_byte_offset(),
         range.end_byte_offset(),
     )
@@ -1146,8 +1141,7 @@ fn append_code_gaps(
         return;
     }
 
-    let line_offsets = line_byte_offsets(&source.text);
-    let mut gap_source = source.clone();
+    let line_offsets = line_byte_offsets(source.text);
     for (start, end) in gaps {
         let gap = &source.text[start..end];
         let text = gap.trim();
@@ -1155,8 +1149,7 @@ fn append_code_gaps(
             continue;
         }
         let text_start = start + (gap.len() - gap.trim_start().len());
-        text.clone_into(&mut gap_source.text);
-        let chunks = fallback(&gap_source, max_chars, overlap_chars);
+        let chunks = extract_plain_text_entities(text, max_chars, overlap_chars);
         let remapped =
             remap_script_block_entities(source, chunks, output.len(), &line_offsets, text_start);
         output.extend(remapped);
@@ -1350,12 +1343,14 @@ fn extract_script_blocks(
     max_chars: usize,
     overlap_chars: usize,
 ) -> Result<Vec<ExtractedEntity>, EngineError> {
-    let line_offsets = line_byte_offsets(&source.text);
+    let line_offsets = line_byte_offsets(source.text);
     let mut fragments = Vec::new();
-    for block in find_script_blocks(&source.text) {
-        let mut block_source = source.clone();
-        block_source.formats = vec![block.format];
-        block.text.clone_into(&mut block_source.text);
+    for block in find_script_blocks(source.text) {
+        let block_source = TextSource {
+            relative_path: source.relative_path,
+            formats: std::slice::from_ref(&block.format),
+            text: block.text,
+        };
         let block_fragments = extract_code(
             &block_source,
             ChunkOptions {
@@ -1474,7 +1469,7 @@ fn remap_script_block_entities(
             entity.index += start_index;
             if let Range::Text(range) = &mut entity.source_range {
                 *range = crate::utils::text_range_from_offsets(
-                    &source.text,
+                    source.text,
                     line_offsets,
                     start_byte_offset + range.start_byte_offset(),
                     start_byte_offset + range.end_byte_offset(),

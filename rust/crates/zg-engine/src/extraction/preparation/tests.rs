@@ -19,11 +19,7 @@ impl ExtractionPort for Fixture {
             b"cancel" => Err(ExtractionError::Dependency(EngineError::cancelled(
                 "cancelled",
             ))),
-            _ => Ok(PreparedSource::Text(TextSource {
-                relative_path: request.path.clone(),
-                formats: vec![FileFormat::Markdown],
-                text: "# Heading\n\nContent".into(),
-            })),
+            _ => Ok(PreparedSource::Text("# Heading\n\nContent".into())),
         }
     }
 }
@@ -119,22 +115,19 @@ async fn text_preparation_preserves_decoding_and_never_prepares_models() {
     let models = ModelRuntimeManager::new();
     let extractor = ExtractionService::new(models.clone(), Some(cache.path().to_owned()));
     let path = SourcePath::new("notes.md").expect("valid fixture");
+    let formats = &[FileFormat::Markdown];
     let source = extractor
-        .prepare(request(
-            &path,
-            &[FileFormat::Markdown],
-            b"\xef\xbb\xbf# Heading\n\nContent",
-        ))
+        .prepare(request(&path, formats, b"\xef\xbb\xbf# Heading\n\nContent"))
         .await
         .expect("prepare native Markdown");
     assert_eq!(source.text(), "# Heading\n\nContent");
-    assert!(
-        !source
-            .extract(ChunkOptions::default(), false)
-            .expect("valid fixture")
-            .fragments
-            .is_empty()
-    );
+    let extracted = source
+        .extract(&path, formats, ChunkOptions::default(), false)
+        .expect("extract Markdown");
+    assert!(matches!(
+        extracted.fragments[0].metadata.as_ref(),
+        Some(crate::domain::EntityMetadata::Markdown(section)) if section.heading.as_deref() == Some("Heading")
+    ));
     assert_eq!(models.snapshot().cached_runtimes, 0);
     assert!(
         std::fs::read_dir(cache.path())

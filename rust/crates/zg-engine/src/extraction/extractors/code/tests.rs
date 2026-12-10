@@ -34,7 +34,7 @@ fn signature<'a>(fragments: &'a [super::ExtractedEntity], name: &str) -> &'a str
 )]
 fn csharp_extracts_declarations_with_scopes_signatures_and_docs() {
     let source = test_source(
-        FileFormat::CSharp,
+        &[FileFormat::CSharp],
         "src/模型.cs",
         r#"
 namespace Acme.Models;
@@ -73,13 +73,13 @@ public partial class Worker : IWorker {
     parser
         .set_language(&super::grammar(FileFormat::CSharp, false).expect("grammar"))
         .expect("compatible grammar");
-    let tree = parser.parse(&source.text, None).expect("C# parses");
+    let tree = parser.parse(source.text, None).expect("C# parses");
     assert!(
         !tree.root_node().has_error(),
         "{}",
         tree.root_node().to_sexp()
     );
-    let fragments = extract(&source, ChunkOptions::default()).expect("C# extraction");
+    let fragments = extract(source, ChunkOptions::default()).expect("C# extraction");
     for (name, kind) in [
         ("Acme.Models", SymbolType::Module),
         ("IWorker", SymbolType::Interface),
@@ -171,11 +171,11 @@ fn csharp_preserves_nested_namespaces_and_script_statements() {
             FileFormat::from_file_name(std::path::Path::new(path).file_name().expect("file name"));
         assert!(formats.contains(&FileFormat::CSharp));
         let source = test_source(
-            FileFormat::CSharp,
+            &[FileFormat::CSharp],
             path,
             "using System;\nConsole.WriteLine(\"before\");\nint Twice(int n) => n * 2;\nConsole.WriteLine(Twice(2));\nnamespace A { namespace B { class C { public void Run() {} } } }",
         );
-        let fragments = extract(&source, ChunkOptions::default()).expect("script extraction");
+        let fragments = extract(source, ChunkOptions::default()).expect("script extraction");
         for fragment in &fragments {
             assert_source_backed(&source, fragment);
         }
@@ -197,18 +197,21 @@ fn csharp_preserves_nested_namespaces_and_script_statements() {
         assert_eq!(method.scope.as_deref(), Some("A::B::C"));
     }
     let source = test_source(
-        FileFormat::CSharp,
+        &[FileFormat::CSharp],
         "only.csx",
         "Console.WriteLine(\"only\");",
     );
-    let fragments = extract(&source, ChunkOptions::default()).expect("fallback");
-    assert_eq!(test_content(&fragments[0]), Content::Code(source.text));
+    let fragments = extract(source, ChunkOptions::default()).expect("fallback");
+    assert_eq!(
+        test_content(&fragments[0]),
+        Content::Code(source.text.to_owned())
+    );
 }
 
 #[test]
 fn csharp_counts_parameters_and_preserves_chunk_ranges() {
     let source = test_source(
-        FileFormat::CSharp,
+        &[FileFormat::CSharp],
         "src/Worker.cs",
         concat!(
             "namespace App {\r\n",
@@ -389,7 +392,7 @@ fn assert_source_backed(source: &super::TextSource, entity: &super::ExtractedEnt
     };
     assert_eq!(
         crate::utils::slice_text(
-            &source.text,
+            source.text,
             range.start_byte_offset(),
             range.end_byte_offset()
         )
@@ -432,24 +435,21 @@ fn assert_source_backed(source: &super::TextSource, entity: &super::ExtractedEnt
 
 #[test]
 fn preserves_typescript_metadata_scope_and_source_ranges() {
-    let source = test_source(
-        FileFormat::TypeScript,
-        "contract.ts",
-        &[
-            "/** Adds one. */",
-            "async function add(value: number): Promise<number> {",
-            "  return helper(value);",
-            "}",
-            "export function publish() { return add(1); }",
-            "class Box {",
-            "  private value = 1;",
-            "  static create() { return new Box(); }",
-            "}",
-        ]
-        .join("\n"),
-    );
+    let text = [
+        "/** Adds one. */",
+        "async function add(value: number): Promise<number> {",
+        "  return helper(value);",
+        "}",
+        "export function publish() { return add(1); }",
+        "class Box {",
+        "  private value = 1;",
+        "  static create() { return new Box(); }",
+        "}",
+    ]
+    .join("\n");
+    let source = test_source(&[FileFormat::TypeScript], "contract.ts", &text);
     let fragments = extract(
-        &source,
+        source,
         ChunkOptions {
             max_chunk_chars: Some(500),
             chunk_overlap_chars: Some(50),
@@ -538,44 +538,41 @@ fn preserves_typescript_metadata_scope_and_source_ranges() {
     reason = "each language's whole metadata is asserted in one fixture"
 )]
 fn preserves_php_symbols_scopes_properties_and_constants() {
-    let source = test_source(
-        FileFormat::Php,
-        "fixture.php",
-        &[
-            "<?php",
-            "namespace App {",
-            "/** Charges a guest. */",
-            "interface ChargerInterface { public function charge(int $cents): bool; }",
-            "trait Loggable { public function log(string $msg): void {} }",
-            "enum ChargeStatus: string { case Paid = 'paid'; const int MIN = 1; }",
-            "abstract class BaseCharger implements ChargerInterface {",
-            "  /** The wallet. */",
-            "  #[Inject]",
-            "  private readonly Wallet $wallet;",
-            "  public const int MAX = 100, MIN = 0;",
-            "  public string $full {",
-            "    get => $this->a;",
-            "    set(string $v) { $this->a = $v; }",
-            "  }",
-            "  private(set) int $counter = 0;",
-            "  const LIMIT = true ? 10 : 20;",
-            "  public static function make(int $limit): static { return new static($limit); }",
-            "  public function __construct(",
-            "    private Logger $logger,",
-            "    protected(set) string $tag,",
-            "    public array &$items,",
-            "    int $plain,",
-            "  ) {}",
-            "}",
-            "function helper(int $x): int { return $x * 2; }",
-            "}",
-        ]
-        .join("\n"),
-    );
+    let text = [
+        "<?php",
+        "namespace App {",
+        "/** Charges a guest. */",
+        "interface ChargerInterface { public function charge(int $cents): bool; }",
+        "trait Loggable { public function log(string $msg): void {} }",
+        "enum ChargeStatus: string { case Paid = 'paid'; const int MIN = 1; }",
+        "abstract class BaseCharger implements ChargerInterface {",
+        "  /** The wallet. */",
+        "  #[Inject]",
+        "  private readonly Wallet $wallet;",
+        "  public const int MAX = 100, MIN = 0;",
+        "  public string $full {",
+        "    get => $this->a;",
+        "    set(string $v) { $this->a = $v; }",
+        "  }",
+        "  private(set) int $counter = 0;",
+        "  const LIMIT = true ? 10 : 20;",
+        "  public static function make(int $limit): static { return new static($limit); }",
+        "  public function __construct(",
+        "    private Logger $logger,",
+        "    protected(set) string $tag,",
+        "    public array &$items,",
+        "    int $plain,",
+        "  ) {}",
+        "}",
+        "function helper(int $x): int { return $x * 2; }",
+        "}",
+    ]
+    .join("\n");
+    let source = test_source(&[FileFormat::Php], "fixture.php", &text);
     // The indexing walk computes every fact retrieval and the resolver
     // read; only the graph-free search walk leaves the resolver's own
     // facts at their defaults.
-    let fragments = extract_for_indexing(&source, ChunkOptions::default())
+    let fragments = extract_for_indexing(source, ChunkOptions::default())
         .expect("php extraction")
         .fragments;
     let expected: [(&str, SymbolType, &str, &str, Option<&str>); 16] = [
@@ -782,21 +779,18 @@ fn preserves_php_symbols_scopes_properties_and_constants() {
 
 #[test]
 fn extracts_php_symbols_from_templates_mixing_html() {
-    let source = test_source(
-        FileFormat::Php,
-        "view.phtml",
-        &[
-            "<html><body>",
-            "<?php",
-            "function title(string $name): string { return ucfirst($name); }",
-            "?>",
-            "<h1><?= title('home') ?></h1>",
-            "<?php class Widget { public function render(): void {} } ?>",
-            "</body></html>",
-        ]
-        .join("\n"),
-    );
-    let fragments = extract(&source, ChunkOptions::default()).expect("phtml extraction");
+    let text = [
+        "<html><body>",
+        "<?php",
+        "function title(string $name): string { return ucfirst($name); }",
+        "?>",
+        "<h1><?= title('home') ?></h1>",
+        "<?php class Widget { public function render(): void {} } ?>",
+        "</body></html>",
+    ]
+    .join("\n");
+    let source = test_source(&[FileFormat::Php], "view.phtml", &text);
+    let fragments = extract(source, ChunkOptions::default()).expect("phtml extraction");
     assert!(matches!(
         test_metadata(named(&fragments, "title")),
         Some(EntityMetadata::Code(CodeMetadata { signature: Some(signature), .. }))
@@ -831,8 +825,8 @@ fn keeps_php_statements_outside_declarations_searchable() {
         "echo key();",
     ]
     .join("\n");
-    let source = test_source(FileFormat::Php, "bootstrap.php", &text);
-    let fragments = extract(&source, ChunkOptions::default()).expect("php extraction");
+    let source = test_source(&[FileFormat::Php], "bootstrap.php", &text);
+    let fragments = extract(source, ChunkOptions::default()).expect("php extraction");
     assert!(matches!(
         test_metadata(named(&fragments, "key")),
         Some(EntityMetadata::Code(CodeMetadata { documentation: Some(doc), .. }))
@@ -866,18 +860,15 @@ fn keeps_php_statements_outside_declarations_searchable() {
 
 #[test]
 fn keeps_comments_between_split_php_elements_searchable() {
-    let source = test_source(
-        FileFormat::Php,
-        "constants.php",
-        &[
-            "<?php",
-            "/** Shared documentation. */",
-            "const /* ALPHA_MARKER */ A = 1,",
-            "      /* BETA_MARKER */ B = 2;",
-        ]
-        .join("\n"),
-    );
-    let fragments = extract(&source, ChunkOptions::default()).expect("php extraction");
+    let text = [
+        "<?php",
+        "/** Shared documentation. */",
+        "const /* ALPHA_MARKER */ A = 1,",
+        "      /* BETA_MARKER */ B = 2;",
+    ]
+    .join("\n");
+    let source = test_source(&[FileFormat::Php], "constants.php", &text);
+    let fragments = extract(source, ChunkOptions::default()).expect("php extraction");
     for name in ["A", "B"] {
         assert!(
             matches!(
@@ -913,11 +904,11 @@ fn plain_chunks(fragments: &[ExtractedEntity]) -> Vec<String> {
 #[test]
 fn preserves_c_go_and_python_language_specific_metadata() {
     let c_source = test_source(
-        FileFormat::C,
+        &[FileFormat::C],
         "fixture.c",
         "typedef struct Widget { int value; } Widget;\nstatic int add(int a, int b) { return a + b; }",
     );
-    let c = extract(&c_source, ChunkOptions::default()).expect("c extraction");
+    let c = extract(c_source, ChunkOptions::default()).expect("c extraction");
     assert_eq!(
         test_metadata(named(&c, "Widget")).cloned(),
         Some(EntityMetadata::Code(CodeMetadata {
@@ -946,20 +937,17 @@ fn preserves_c_go_and_python_language_specific_metadata() {
         Some(EntityMetadata::Code(CodeMetadata { signature: Some(signature), .. })) if signature == "static int add(int a, int b)"
     ));
 
-    let go_source = test_source(
-        FileFormat::Go,
-        "fixture.go",
-        &[
-            "package demo",
-            "type Widget struct { value int }",
-            "func (w *Widget) Value() int { return w.value }",
-            "type Queue[Item any] struct {}",
-            "func (q *Queue[Item]) Take(x Item) {}",
-            "type Reader interface { Read() string }",
-        ]
-        .join("\n"),
-    );
-    let go = extract(&go_source, ChunkOptions::default()).expect("go extraction");
+    let text = [
+        "package demo",
+        "type Widget struct { value int }",
+        "func (w *Widget) Value() int { return w.value }",
+        "type Queue[Item any] struct {}",
+        "func (q *Queue[Item]) Take(x Item) {}",
+        "type Reader interface { Read() string }",
+    ]
+    .join("\n");
+    let go_source = test_source(&[FileFormat::Go], "fixture.go", &text);
+    let go = extract(go_source, ChunkOptions::default()).expect("go extraction");
     assert!(matches!(
         test_metadata(named(&go, "Take")),
         Some(EntityMetadata::Code(meta)) if meta.scope.as_deref() == Some("Queue")
@@ -1000,11 +988,11 @@ fn preserves_c_go_and_python_language_specific_metadata() {
     ));
 
     let python_source = test_source(
-        FileFormat::Python,
+        &[FileFormat::Python],
         "fixture.py",
         "class Service:\n    @staticmethod\n    async def fetch(value: str) -> str:\n        return value",
     );
-    let python = extract(&python_source, ChunkOptions::default()).expect("python extraction");
+    let python = extract(python_source, ChunkOptions::default()).expect("python extraction");
     assert_eq!(
         test_metadata(named(&python, "fetch")).cloned(),
         Some(EntityMetadata::Code(CodeMetadata {
@@ -1032,24 +1020,21 @@ fn preserves_c_go_and_python_language_specific_metadata() {
 
 #[test]
 fn signatures_preserve_direct_exports_without_implementation_bodies() {
-    let source = test_source(
-        FileFormat::TypeScript,
-        "signatures.ts",
-        &[
-            "export class Service {",
-            "  static create() { return new Service(); }",
-            "  private load = async (id: number) => { return id; };",
-            "}",
-            "export default async function start() { return new Service(); }",
-            "export const read = (id: number) => id + 1, write = async () => { return 2; };",
-            "const settings = { hidden: 'implementation' };",
-            "export const wrapped = memo((id: number) => { return id; });",
-            "export declare function declared(value: string): void;",
-            "function configure(options = { mode: 'strict  mode' }) { return options; }",
-        ]
-        .join("\n"),
-    );
-    let fragments = extract(&source, ChunkOptions::default()).expect("typescript extraction");
+    let text = [
+        "export class Service {",
+        "  static create() { return new Service(); }",
+        "  private load = async (id: number) => { return id; };",
+        "}",
+        "export default async function start() { return new Service(); }",
+        "export const read = (id: number) => id + 1, write = async () => { return 2; };",
+        "const settings = { hidden: 'implementation' };",
+        "export const wrapped = memo((id: number) => { return id; });",
+        "export declare function declared(value: string): void;",
+        "function configure(options = { mode: 'strict  mode' }) { return options; }",
+    ]
+    .join("\n");
+    let source = test_source(&[FileFormat::TypeScript], "signatures.ts", &text);
+    let fragments = extract(source, ChunkOptions::default()).expect("typescript extraction");
     for (name, expected) in [
         ("Service", "export class Service"),
         ("create", "static create()"),
@@ -1074,20 +1059,17 @@ fn signatures_preserve_direct_exports_without_implementation_bodies() {
 
 #[test]
 fn signatures_exclude_python_decorators_and_their_arguments() {
-    let source = test_source(
-        FileFormat::Python,
-        "signatures.py",
-        &[
-            "@registered(name=\"Service  API\")",
-            "class Service:",
-            "    @staticmethod",
-            "    @route(\"a  b\")",
-            "    async def fetch(value: str) -> str:",
-            "        return value",
-        ]
-        .join("\n"),
-    );
-    let fragments = extract(&source, ChunkOptions::default()).expect("python extraction");
+    let text = [
+        "@registered(name=\"Service  API\")",
+        "class Service:",
+        "    @staticmethod",
+        "    @route(\"a  b\")",
+        "    async def fetch(value: str) -> str:",
+        "        return value",
+    ]
+    .join("\n");
+    let source = test_source(&[FileFormat::Python], "signatures.py", &text);
+    let fragments = extract(source, ChunkOptions::default()).expect("python extraction");
     assert_eq!(signature(&fragments, "Service"), "class Service:");
     assert_eq!(
         signature(&fragments, "fetch"),
@@ -1098,30 +1080,27 @@ fn signatures_exclude_python_decorators_and_their_arguments() {
 #[test]
 fn signatures_exclude_rust_diagnostic_messages() {
     let source = test_source(
-        FileFormat::Rust,
+        &[FileFormat::Rust],
         "signatures.rs",
         "#[diagnostic::on_unimplemented(note = \"consider adding Serialize to your type\")]\npub trait Serialize {}",
     );
-    let fragments = extract(&source, ChunkOptions::default()).expect("rust extraction");
+    let fragments = extract(source, ChunkOptions::default()).expect("rust extraction");
     assert_eq!(signature(&fragments, "Serialize"), "pub trait Serialize");
 }
 
 #[test]
 fn signatures_exclude_rust_attributes_and_preserve_visibility_and_documentation() {
-    let source = test_source(
-        FileFormat::Rust,
-        "signatures.rs",
-        &[
-            "#[must_use = \"use  the result\"]",
-            "// Load a value.",
-            "#[inline]",
-            "/// Keep the result.",
-            "pub(crate) async unsafe fn load(value: usize) -> usize { value }",
-            "pub fn plain() {}",
-        ]
-        .join("\n"),
-    );
-    let fragments = extract(&source, ChunkOptions::default()).expect("rust extraction");
+    let text = [
+        "#[must_use = \"use  the result\"]",
+        "// Load a value.",
+        "#[inline]",
+        "/// Keep the result.",
+        "pub(crate) async unsafe fn load(value: usize) -> usize { value }",
+        "pub fn plain() {}",
+    ]
+    .join("\n");
+    let source = test_source(&[FileFormat::Rust], "signatures.rs", &text);
+    let fragments = extract(source, ChunkOptions::default()).expect("rust extraction");
     assert_eq!(
         signature(&fragments, "load"),
         "pub(crate) async unsafe fn load(value: usize) -> usize"
@@ -1153,13 +1132,13 @@ fn graph_facts_cleared(metadata: Option<&EntityMetadata>) -> Option<EntityMetada
 #[test]
 fn skipping_graph_collection_keeps_every_entity() {
     let source = test_source(
-        FileFormat::Rust,
+        &[FileFormat::Rust],
         "skip.rs",
         "fn caller() { callee(); }\nfn callee() {}\nstruct Api;\nimpl Api { fn run(&self) {} }\n",
     );
     let with_graph =
-        extract_for_indexing(&source, ChunkOptions::default()).expect("graph extraction");
-    let without = crate::extraction::extract_without_graph(&source, ChunkOptions::default())
+        extract_for_indexing(source, ChunkOptions::default()).expect("graph extraction");
+    let without = crate::extraction::extract_without_graph(source, ChunkOptions::default())
         .expect("graph-free extraction");
     assert!(
         with_graph.graph.is_some(),
@@ -1217,7 +1196,7 @@ fn unused_initializer_entities_keep_the_files_other_text_searchable() {
     // entity. The file used to fall back to its whole text; the entities
     // alone would drop the constant beside them from retrieval.
     let source = test_source(
-        FileFormat::Cpp,
+        &[FileFormat::Cpp],
         "marker.cpp",
         concat!(
             "#include \"api.h\"\n",
@@ -1226,10 +1205,10 @@ fn unused_initializer_entities_keep_the_files_other_text_searchable() {
         ),
     );
     for fragments in [
-        extract_for_indexing(&source, ChunkOptions::default())
+        extract_for_indexing(source, ChunkOptions::default())
             .expect("graph extraction")
             .fragments,
-        crate::extraction::extract_without_graph(&source, ChunkOptions::default())
+        crate::extraction::extract_without_graph(source, ChunkOptions::default())
             .expect("graph-free extraction")
             .fragments,
     ] {
@@ -1266,7 +1245,7 @@ fn a_local_objects_properties_do_not_shadow_the_files_own_function() {
     // enter the enclosing body's local table: `run()` calls the file's
     // function, not the object's property.
     let source = test_source(
-        FileFormat::JavaScript,
+        &[FileFormat::JavaScript],
         "shadow.js",
         concat!(
             "function run() {}\n",
@@ -1277,7 +1256,7 @@ fn a_local_objects_properties_do_not_shadow_the_files_own_function() {
         ),
     );
     let extracted =
-        extract_for_indexing(&source, ChunkOptions::default()).expect("graph extraction");
+        extract_for_indexing(source, ChunkOptions::default()).expect("graph extraction");
     assert!(
         !extracted.fragments.iter().any(|fragment| matches!(
             test_metadata(fragment),
@@ -1317,9 +1296,9 @@ fn object_literal_members_keep_last_property_wins_at_scale() {
         .expect("append to a string");
     }
     literal.push_str("};\nfunction second0() {}\nfunction first0() {}\n");
-    let source = test_source(FileFormat::TypeScript, "scale.ts", &literal);
+    let source = test_source(&[FileFormat::TypeScript], "scale.ts", &literal);
     let extracted =
-        extract_for_indexing(&source, ChunkOptions::default()).expect("graph extraction");
+        extract_for_indexing(source, ChunkOptions::default()).expect("graph extraction");
     let metadata = extracted
         .fragments
         .iter()
@@ -1350,11 +1329,11 @@ fn nested_calls_inside_arguments_reach_the_graph() {
     // declarations only, so the inner call is reachable solely through
     // the outer call's argument subtree.
     let source = test_source(
-        FileFormat::Rust,
+        &[FileFormat::Rust],
         "nested_calls.rs",
         "fn inner() {}\nfn outer(_: ()) {}\nfn caller() { outer(inner()); }\n",
     );
-    let graph = extract_for_indexing(&source, ChunkOptions::default())
+    let graph = extract_for_indexing(source, ChunkOptions::default())
         .expect("extraction")
         .graph
         .expect("code sources carry a graph");
@@ -1381,7 +1360,7 @@ fn nested_calls_inside_receivers_reach_the_graph() {
     use crate::domain::GraphEdgeKind;
 
     let source = test_source(
-        FileFormat::Rust,
+        &[FileFormat::Rust],
         "chained_calls.rs",
         concat!(
             "struct Api;\n",
@@ -1394,7 +1373,7 @@ fn nested_calls_inside_receivers_reach_the_graph() {
     let language = grammar(FileFormat::Rust, false).expect("rust grammar");
     let mut parser = Parser::new();
     parser.set_language(&language).expect("grammar loads");
-    let tree = parser.parse(&source.text, None).expect("source parses");
+    let tree = parser.parse(source.text, None).expect("source parses");
 
     let mut entities = Vec::new();
     let mut graph_context = WalkContext::new();
@@ -1431,7 +1410,7 @@ fn empty_brace_initializer_queues_no_nameless_construction() {
     use crate::domain::GraphEdgeKind;
 
     let source = test_source(
-        FileFormat::Cpp,
+        &[FileFormat::Cpp],
         "empty_initializer.cpp",
         concat!(
             "struct Wallet {\n",
@@ -1440,7 +1419,7 @@ fn empty_brace_initializer_queues_no_nameless_construction() {
             "int run(const Wallet& wallet = {}, int limit = 0) { return limit; }\n",
         ),
     );
-    let graph = extract_for_indexing(&source, ChunkOptions::default())
+    let graph = extract_for_indexing(source, ChunkOptions::default())
         .expect("extraction")
         .graph
         .expect("code sources carry a graph");
@@ -1467,7 +1446,7 @@ fn recovery_declarator_binds_no_nameless_name() {
     use crate::domain::GraphEdgeKind;
 
     let source = test_source(
-        FileFormat::Cpp,
+        &[FileFormat::Cpp],
         "recovered_declarator.cpp",
         concat!(
             "class LEVELDB_EXPORT Iterator {\n",
@@ -1480,7 +1459,7 @@ fn recovery_declarator_binds_no_nameless_name() {
             "};\n",
         ),
     );
-    let graph = extract_for_indexing(&source, ChunkOptions::default())
+    let graph = extract_for_indexing(source, ChunkOptions::default())
         .expect("extraction")
         .graph
         .expect("code sources carry a graph");
@@ -1589,7 +1568,7 @@ fn php_member_calls_never_bind_to_same_named_functions() {
     // A method call keeps its receiver even when the resolver cannot read
     // it, so it stays pending instead of binding to the global `record()`.
     let source = test_source(
-        FileFormat::Php,
+        &[FileFormat::Php],
         "audit.php",
         concat!(
             "<?php\n",
@@ -1603,7 +1582,7 @@ fn php_member_calls_never_bind_to_same_named_functions() {
             "}\n",
         ),
     );
-    let graph = extract_for_indexing(&source, ChunkOptions::default())
+    let graph = extract_for_indexing(source, ChunkOptions::default())
         .expect("extraction")
         .graph
         .expect("code sources carry a graph");
@@ -1640,11 +1619,11 @@ fn nested_calls_stay_inside_their_owning_entity() {
     // inside a method is claimed once — by the method — instead of being
     // duplicated by the class that also encloses the site.
     let source = test_source(
-        FileFormat::Java,
+        &[FileFormat::Java],
         "Boundary.java",
         "class A { void run() { outer(inner()); } }\n",
     );
-    let graph = extract_for_indexing(&source, ChunkOptions::default())
+    let graph = extract_for_indexing(source, ChunkOptions::default())
         .expect("extraction")
         .graph
         .expect("code sources carry a graph");
@@ -1670,11 +1649,11 @@ fn type_scoped_member_names_do_not_bind_from_file_scope() {
     // file-level name, so `caller`'s bare `run()` must stay pending rather
     // than claim `A::run` before the resolver weighs the import.
     let source = test_source(
-        FileFormat::TypeScript,
+        &[FileFormat::TypeScript],
         "shadow.ts",
         "import { run } from './other';\nclass A { run() {} }\nfunction caller() { run(); }\n",
     );
-    let graph = extract_for_indexing(&source, ChunkOptions::default())
+    let graph = extract_for_indexing(source, ChunkOptions::default())
         .expect("extraction")
         .graph
         .expect("code sources carry a graph");
@@ -1693,11 +1672,11 @@ fn overload_calls_keep_their_arity() {
     // `x.run()` and `x.run(1)` may name different overloads; partition must
     // keep both call shapes instead of collapsing to the first one.
     let source = test_source(
-        FileFormat::Java,
+        &[FileFormat::Java],
         "Overload.java",
         "class A { void caller(Api x) { x.run(); x.run(1); } }\n",
     );
-    let graph = extract_for_indexing(&source, ChunkOptions::default())
+    let graph = extract_for_indexing(source, ChunkOptions::default())
         .expect("extraction")
         .graph
         .expect("code sources carry a graph");
@@ -1723,11 +1702,11 @@ fn java_entities_record_the_package_their_source_declares() {
     // A Java name carries no package, so the declaring file's package is
     // the only evidence that tells two same-named classes apart.
     let source = test_source(
-        FileFormat::Java,
+        &[FileFormat::Java],
         "src/main/java/example/java/util/List.java",
         "package example.java.util;\n\npublic class List {\n  public void add(int value) {\n  }\n}\n",
     );
-    let entities = extract_for_indexing(&source, ChunkOptions::default())
+    let entities = extract_for_indexing(source, ChunkOptions::default())
         .expect("extraction")
         .fragments;
     for name in ["List", "add"] {
@@ -1743,8 +1722,8 @@ fn java_entities_record_the_package_their_source_declares() {
 
     // A source without the declaration is in the default package, which is
     // evidence, unlike a package no index recorded.
-    let source = test_source(FileFormat::Java, "List.java", "public class List {\n}\n");
-    let entities = extract_for_indexing(&source, ChunkOptions::default())
+    let source = test_source(&[FileFormat::Java], "List.java", "public class List {\n}\n");
+    let entities = extract_for_indexing(source, ChunkOptions::default())
         .expect("extraction")
         .fragments;
     assert!(
@@ -1768,12 +1747,13 @@ fn java_package_names_ignore_comments_and_formatting() {
         "package /* lead */ com.acme;",
         "package com.\n  acme;",
     ] {
+        let text = format!("{declaration}\n\npublic class Util {{\n}}\n");
         let source = test_source(
-            FileFormat::Java,
+            &[FileFormat::Java],
             "src/main/java/com/acme/Util.java",
-            &format!("{declaration}\n\npublic class Util {{\n}}\n"),
+            &text,
         );
-        let entities = extract_for_indexing(&source, ChunkOptions::default())
+        let entities = extract_for_indexing(source, ChunkOptions::default())
             .expect("extraction")
             .fragments;
         assert!(
@@ -1790,7 +1770,7 @@ fn java_package_names_ignore_comments_and_formatting() {
 #[test]
 fn documentation_preserves_rust_doc_attributes_in_source_order() {
     let source = test_source(
-        FileFormat::Rust,
+        &[FileFormat::Rust],
         "docs.rs",
         r###"/// First paragraph.
 #[doc = "Searchable\n\"quoted\" \x74ext \u{4E2D}\\path"]
@@ -1802,7 +1782,7 @@ pub trait Documented {}
 #[deprecated(note = "deprecated_only")]
 pub fn undocumented() {}"###,
     );
-    let entities = extract_for_indexing(&source, ChunkOptions::default())
+    let entities = extract_for_indexing(source, ChunkOptions::default())
         .expect("extraction")
         .fragments;
     let entity = named(&entities, "Documented");
@@ -1886,8 +1866,8 @@ fn documentation_follows_declaration_wrappers() {
     ];
     let mut missing = Vec::new();
     for (format, path, text, name) in fixtures {
-        let source = test_source(format, path, text);
-        let entities = extract_for_indexing(&source, ChunkOptions::default())
+        let source = test_source(std::slice::from_ref(&format), path, text);
+        let entities = extract_for_indexing(source, ChunkOptions::default())
             .expect("extraction")
             .fragments;
         let entity = named(&entities, name);
@@ -1912,11 +1892,11 @@ fn documentation_follows_declaration_wrappers() {
 #[test]
 fn documentation_keeps_rust_inner_docs_on_their_owner() {
     let source = test_source(
-        FileFormat::Rust,
+        &[FileFormat::Rust],
         "docs.rs",
         "//! Crate documentation.\n#![doc = \"Crate details.\"]\n/// Module summary.\npub mod service {\n    //! Inner module summary.\n    #![doc = \"Additional module details.\"]\n    /*! Final module details. */\n    pub fn undocumented() {}\n}",
     );
-    let entities = extract_for_indexing(&source, ChunkOptions::default())
+    let entities = extract_for_indexing(source, ChunkOptions::default())
         .expect("extraction")
         .fragments;
     assert!(matches!(
@@ -1956,12 +1936,9 @@ fn documentation_decodes_rust_strings_without_interpreting_other_attributes() {
         (r#"#[doc(alias = "attribute_only")]"#, None),
     ];
     for (attribute, expected) in fixtures {
-        let source = test_source(
-            FileFormat::Rust,
-            "docs.rs",
-            &format!("{attribute}\npub fn read() {{}}"),
-        );
-        let entities = extract_for_indexing(&source, ChunkOptions::default())
+        let text = format!("{attribute}\npub fn read() {{}}");
+        let source = test_source(&[FileFormat::Rust], "docs.rs", &text);
+        let entities = extract_for_indexing(source, ChunkOptions::default())
             .expect("extraction")
             .fragments;
         let Some(EntityMetadata::Code(metadata)) = test_metadata(named(&entities, "read")) else {
@@ -2001,8 +1978,8 @@ fn documentation_does_not_cross_symbol_boundaries() {
         ),
     ];
     for (format, path, text, name, expected, undocumented) in fixtures {
-        let source = test_source(format, path, text);
-        let entities = extract_for_indexing(&source, ChunkOptions::default())
+        let source = test_source(std::slice::from_ref(&format), path, text);
+        let entities = extract_for_indexing(source, ChunkOptions::default())
             .expect("extraction")
             .fragments;
         let Some(EntityMetadata::Code(metadata)) = test_metadata(named(&entities, name)) else {
@@ -2113,8 +2090,8 @@ public class Service {
         ),
     ];
     for (format, path, text, expected) in fixtures {
-        let source = test_source(format, path, text);
-        let entities = extract_for_indexing(&source, ChunkOptions::default())
+        let source = test_source(std::slice::from_ref(&format), path, text);
+        let entities = extract_for_indexing(source, ChunkOptions::default())
             .expect("code extraction for indexing")
             .fragments;
         for &(name, expected_signature) in expected {
@@ -2135,11 +2112,11 @@ public class Service {
 #[test]
 fn signatures_preserve_literals_that_look_like_comments_or_attributes() {
     let source = test_source(
-        FileFormat::TypeScript,
+        &[FileFormat::TypeScript],
         "literals.ts",
         r##"export function read(value: "/*type*/" | "//type" = "//type", marker = "#[type]  @type") { return value; }"##,
     );
-    let entities = extract_for_indexing(&source, ChunkOptions::default())
+    let entities = extract_for_indexing(source, ChunkOptions::default())
         .expect("typescript extraction")
         .fragments;
     assert_eq!(
@@ -2190,8 +2167,8 @@ fn classifies_enums_across_languages() {
     ];
 
     for (format, text, name, expected) in fixtures {
-        let source = test_source(format, "fixture", text);
-        let fragments = extract(&source, ChunkOptions::default()).expect("symbol extraction");
+        let source = test_source(std::slice::from_ref(&format), "fixture", text);
+        let fragments = extract(source, ChunkOptions::default()).expect("symbol extraction");
         let Some(EntityMetadata::Code(metadata)) = test_metadata(named(&fragments, name)) else {
             panic!("expected code metadata for {format:?} {name}");
         };
@@ -2277,8 +2254,8 @@ fn classifies_classes_interfaces_and_aliases() {
     ];
 
     for (format, text, name, expected) in fixtures {
-        let source = test_source(format, "fixture", text);
-        let fragments = extract(&source, ChunkOptions::default()).expect("symbol extraction");
+        let source = test_source(std::slice::from_ref(&format), "fixture", text);
+        let fragments = extract(source, ChunkOptions::default()).expect("symbol extraction");
         let Some(EntityMetadata::Code(metadata)) = test_metadata(named(&fragments, name)) else {
             panic!("expected code metadata for {format:?} {name}");
         };
@@ -2316,8 +2293,8 @@ fn classifies_type_declarations_without_value_fallback() {
     ];
 
     for (format, text, name, expected) in fixtures {
-        let source = test_source(format, "fixture", text);
-        let fragments = extract(&source, ChunkOptions::default()).expect("symbol extraction");
+        let source = test_source(std::slice::from_ref(&format), "fixture", text);
+        let fragments = extract(source, ChunkOptions::default()).expect("symbol extraction");
         let Some(EntityMetadata::Code(metadata)) = test_metadata(named(&fragments, name)) else {
             panic!("expected code metadata for {format:?} {name}");
         };
@@ -2328,11 +2305,11 @@ fn classifies_type_declarations_without_value_fallback() {
 #[test]
 fn cpp_namespaces_are_scopes_not_entities() {
     let source = test_source(
-        FileFormat::Cpp,
+        &[FileFormat::Cpp],
         "fixture.cpp",
         "namespace api { int run() { return 1; } }",
     );
-    let fragments = extract(&source, ChunkOptions::default()).expect("symbol extraction");
+    let fragments = extract(source, ChunkOptions::default()).expect("symbol extraction");
     let names = fragments
         .iter()
         .filter_map(|fragment| match test_metadata(fragment) {
@@ -2412,8 +2389,8 @@ fn extracts_named_modules_and_values_without_local_variable_expansion() {
         ),
     ];
     for (format, text, name, expected) in fixtures {
-        let source = test_source(format, "fixture", text);
-        let fragments = extract(&source, ChunkOptions::default()).expect("symbol extraction");
+        let source = test_source(std::slice::from_ref(&format), "fixture", text);
+        let fragments = extract(source, ChunkOptions::default()).expect("symbol extraction");
         assert!(
             matches!(
                 test_metadata(named(&fragments, name)),
@@ -2424,11 +2401,11 @@ fn extracts_named_modules_and_values_without_local_variable_expansion() {
     }
 
     let source = test_source(
-        FileFormat::TypeScript,
+        &[FileFormat::TypeScript],
         "locals.ts",
         "const limit = 8; function run() { const local = 1; return local; } const { nested } = input;",
     );
-    let fragments = extract(&source, ChunkOptions::default()).expect("symbol extraction");
+    let fragments = extract(source, ChunkOptions::default()).expect("symbol extraction");
     let names = fragments
         .iter()
         .filter_map(|fragment| match test_metadata(fragment) {
@@ -2452,7 +2429,7 @@ fn keeps_unowned_callbacks_searchable_without_local_symbols() {
                     const tail = 2;\n\
                     function covered() { register(() => { const inside = 'coveredneedle'; }); }\n";
     for format in [FileFormat::JavaScript, FileFormat::TypeScript] {
-        let source = test_source(format, "callbacks", text);
+        let source = test_source(std::slice::from_ref(&format), "callbacks", text);
         for collect_graph in [false, true] {
             let output = super::extract(
                 &source,
@@ -2504,9 +2481,9 @@ fn value_declarations_preserve_anonymous_class_methods() {
             "class Host { Object worker = new Object() { void run() {} }; }",
         ),
     ] {
-        let source = test_source(format, "fixture", text);
+        let source = test_source(std::slice::from_ref(&format), "fixture", text);
         let fragments =
-            extract(&source, ChunkOptions::default()).expect("anonymous class extraction");
+            extract(source, ChunkOptions::default()).expect("anonymous class extraction");
         assert!(
             matches!(
                 test_metadata(named(&fragments, "run")),
@@ -2522,16 +2499,13 @@ fn value_declarations_preserve_anonymous_class_methods() {
 
 #[test]
 fn impl_class_keeps_method_metadata_and_complete_source() {
-    let source = test_source(
-        FileFormat::Rust,
-        "fixture.rs",
-        &format!(
-            "impl User {{\n    fn name(&self) -> &str {{\n        \"{}\"\n    }}\n}}",
-            "a".repeat(300)
-        ),
+    let text = format!(
+        "impl User {{\n    fn name(&self) -> &str {{\n        \"{}\"\n    }}\n}}",
+        "a".repeat(300)
     );
+    let source = test_source(&[FileFormat::Rust], "fixture.rs", &text);
     let fragments = extract(
-        &source,
+        source,
         ChunkOptions {
             max_chunk_chars: Some(160),
             chunk_overlap_chars: Some(20),
@@ -2548,7 +2522,7 @@ fn impl_class_keeps_method_metadata_and_complete_source() {
         }))
     ));
     assert_source_backed(&source, owner);
-    assert_eq!(owner.content, Content::Code(source.text.clone()));
+    assert_eq!(owner.content, Content::Code(source.text.to_owned()));
     assert!(matches!(
         test_metadata(named(&fragments, "name")),
         Some(EntityMetadata::Code(CodeMetadata {
@@ -2611,9 +2585,9 @@ fn supports_the_typescript_language_matrix() {
         ),
     ];
     for (format, path, source_text, expected) in fixtures {
-        let source = test_source(format, path, source_text);
+        let source = test_source(std::slice::from_ref(&format), path, source_text);
         let fragments = extract(
-            &source,
+            source,
             ChunkOptions {
                 max_chunk_chars: Some(500),
                 chunk_overlap_chars: Some(50),
@@ -2650,9 +2624,9 @@ fn long_entities_preserve_headers_delimiters_and_large_whitespace_gaps() {
             ),
         ),
     ] {
-        let source = test_source(format, path, &text);
+        let source = test_source(std::slice::from_ref(&format), path, &text);
         let entities = extract_for_indexing(
-            &source,
+            source,
             ChunkOptions {
                 max_chunk_chars: Some(120),
                 chunk_overlap_chars: Some(18),
@@ -2684,22 +2658,19 @@ fn long_entities_preserve_headers_delimiters_and_large_whitespace_gaps() {
 
 #[test]
 fn remaps_component_script_blocks_and_preserves_fallbacks() {
-    let source = test_source(
-        FileFormat::Svelte,
-        "fixture.svelte",
-        &[
-            "<h1>你好 😀</h1>",
-            "<script>",
-            "export const first = () => 1;",
-            "</script>",
-            "<p>中间</p>",
-            "<script lang=\"ts\">",
-            "export function second(value: number) { return value; }",
-            "</script>",
-        ]
-        .join("\r\n"),
-    );
-    let fragments = extract(&source, ChunkOptions::default()).expect("svelte extraction");
+    let text = [
+        "<h1>你好 😀</h1>",
+        "<script>",
+        "export const first = () => 1;",
+        "</script>",
+        "<p>中间</p>",
+        "<script lang=\"ts\">",
+        "export function second(value: number) { return value; }",
+        "</script>",
+    ]
+    .join("\r\n");
+    let source = test_source(&[FileFormat::Svelte], "fixture.svelte", &text);
+    let fragments = extract(source, ChunkOptions::default()).expect("svelte extraction");
     let first = named(&fragments, "first");
     let second = named(&fragments, "second");
     assert_source_backed(&source, first);
@@ -2714,12 +2685,12 @@ fn remaps_component_script_blocks_and_preserves_fallbacks() {
     ));
 
     let inline_script = test_source(
-        FileFormat::Vue,
+        &[FileFormat::Vue],
         "inline.vue",
         "<p>你好 😀</p><script>export function inline() { return 1; }</script>",
     );
     let fragments =
-        extract(&inline_script, ChunkOptions::default()).expect("inline script extraction");
+        extract(inline_script, ChunkOptions::default()).expect("inline script extraction");
     let inline = named(&fragments, "inline");
     assert_source_backed(&inline_script, inline);
     let Range::Text(range) = inline.source_range() else {
@@ -2732,11 +2703,11 @@ fn remaps_component_script_blocks_and_preserves_fallbacks() {
     );
 
     let plain_script = test_source(
-        FileFormat::Vue,
+        &[FileFormat::Vue],
         "plain.vue",
         "<template>你好 😀</template>\r\n<script lang=\"ts\">\r\n// 没有声明\r\n</script>",
     );
-    let fallback = extract(&plain_script, ChunkOptions::default()).expect("script fallback");
+    let fallback = extract(plain_script, ChunkOptions::default()).expect("script fallback");
     assert_eq!(fallback.len(), 1);
     assert_source_backed(&plain_script, &fallback[0]);
     assert_eq!(
@@ -2749,12 +2720,12 @@ fn remaps_component_script_blocks_and_preserves_fallbacks() {
         Range::Text(range) if range.end_line() == 4 && range.end_byte_column() == 0
     ));
 
-    let no_script = test_source(FileFormat::Svelte, "plain.svelte", "<h1>No script</h1>");
-    let fallback = extract(&no_script, ChunkOptions::default()).expect("component fallback");
+    let no_script = test_source(&[FileFormat::Svelte], "plain.svelte", "<h1>No script</h1>");
+    let fallback = extract(no_script, ChunkOptions::default()).expect("component fallback");
     assert_eq!(fallback.len(), 1);
     assert_eq!(
         test_content(&fallback[0]),
-        Content::Code(no_script.text.clone())
+        Content::Code(no_script.text.to_owned())
     );
     assert!(test_metadata(&fallback[0]).is_none());
 }
@@ -2773,9 +2744,9 @@ fn preserves_local_fragment_ranges_across_component_script_blocks() {
         (FileFormat::Vue, "fixture.vue"),
         (FileFormat::Svelte, "fixture.svelte"),
     ] {
-        let source = test_source(format, path, &text);
+        let source = test_source(std::slice::from_ref(&format), path, &text);
         let fragments = extract(
-            &source,
+            source,
             ChunkOptions {
                 max_chunk_chars: Some(100),
                 chunk_overlap_chars: Some(10),
@@ -2796,17 +2767,14 @@ fn preserves_local_fragment_ranges_across_component_script_blocks() {
 
 #[test]
 fn unicode_windows_are_source_backed_and_character_bounded() {
-    let source = test_source(
-        FileFormat::TypeScript,
-        "unicode.ts",
-        &format!(
-            "export function emoji() {{ return \"{}\"; }}",
-            "😀".repeat(80)
-        ),
+    let text = format!(
+        "export function emoji() {{ return \"{}\"; }}",
+        "😀".repeat(80)
     );
+    let source = test_source(&[FileFormat::TypeScript], "unicode.ts", &text);
     for (max_chars, overlap_chars) in [(1, 0), (31, 7)] {
         let fragments = extract(
-            &source,
+            source,
             ChunkOptions {
                 max_chunk_chars: Some(max_chars),
                 chunk_overlap_chars: Some(overlap_chars),
@@ -2833,11 +2801,11 @@ fn unicode_windows_are_source_backed_and_character_bounded() {
 #[test]
 fn reports_utf8_byte_offsets_before_structured_entities() {
     let source = test_source(
-        FileFormat::TypeScript,
+        &[FileFormat::TypeScript],
         "offsets.ts",
         "const prefix = \"你好 😀\";\r\nexport function afterEmoji() { return true; }",
     );
-    let fragments = extract(&source, ChunkOptions::default()).expect("offset extraction");
+    let fragments = extract(source, ChunkOptions::default()).expect("offset extraction");
     let fragment = named(&fragments, "afterEmoji");
     assert_source_backed(&source, fragment);
     let Range::Text(range) = *fragment.source_range() else {
@@ -2860,14 +2828,14 @@ fn reports_utf8_byte_offsets_before_structured_entities() {
 #[test]
 fn unsupported_and_declaration_free_code_fall_back_to_plain_text() {
     for source in [
-        test_source(FileFormat::Ruby, "fixture.rb", "puts 'hello'"),
-        test_source(FileFormat::TypeScript, "plain.ts", "// no declarations"),
+        test_source(&[FileFormat::Ruby], "fixture.rb", "puts 'hello'"),
+        test_source(&[FileFormat::TypeScript], "plain.ts", "// no declarations"),
     ] {
-        let fragments = extract(&source, ChunkOptions::default()).expect("fallback");
+        let fragments = extract(source, ChunkOptions::default()).expect("fallback");
         assert_eq!(fragments.len(), 1);
         assert_eq!(
             test_content(&fragments[0]),
-            Content::Code(source.text.clone())
+            Content::Code(source.text.to_owned())
         );
         assert!(test_metadata(&fragments[0]).is_none());
     }
@@ -2880,7 +2848,7 @@ fn walk_collects_contains_edges_and_pending_references() {
     use crate::domain::GraphEdgeKind;
 
     let source = test_source(
-        FileFormat::TypeScript,
+        &[FileFormat::TypeScript],
         "fixture.ts",
         concat!(
             "import { helper } from \"./utils.js\";\n",
@@ -2901,7 +2869,7 @@ fn walk_collects_contains_edges_and_pending_references() {
     let language = grammar(FileFormat::TypeScript, false).expect("typescript grammar");
     let mut parser = Parser::new();
     parser.set_language(&language).expect("grammar loads");
-    let tree = parser.parse(&source.text, None).expect("source parses");
+    let tree = parser.parse(source.text, None).expect("source parses");
 
     let mut entities = Vec::new();
     let mut graph_context = WalkContext::new();
@@ -2985,7 +2953,7 @@ fn walk_collects_rust_imports_and_calls() {
     use crate::domain::GraphEdgeKind;
 
     let source = test_source(
-        FileFormat::Rust,
+        &[FileFormat::Rust],
         "fixture.rs",
         concat!(
             "use std::collections::HashMap;\n",
@@ -2999,7 +2967,7 @@ fn walk_collects_rust_imports_and_calls() {
     let language = grammar(FileFormat::Rust, false).expect("rust grammar");
     let mut parser = Parser::new();
     parser.set_language(&language).expect("grammar loads");
-    let tree = parser.parse(&source.text, None).expect("source parses");
+    let tree = parser.parse(source.text, None).expect("source parses");
 
     let mut entities = Vec::new();
     let mut graph_context = WalkContext::new();
@@ -3033,7 +3001,7 @@ fn partitions_in_file_references_after_the_walk() {
     use crate::domain::{EdgeProvenance, GraphEdgeKind};
 
     let source = test_source(
-        FileFormat::TypeScript,
+        &[FileFormat::TypeScript],
         "fixture.ts",
         concat!(
             "import { helper } from \"./utils.js\";\n",
@@ -3050,7 +3018,7 @@ fn partitions_in_file_references_after_the_walk() {
             "}\n",
         ),
     );
-    let extracted = extract_for_indexing(&source, ChunkOptions::default()).expect("extracts");
+    let extracted = extract_for_indexing(source, ChunkOptions::default()).expect("extracts");
     let graph = extracted.graph.expect("code walk produces a graph");
 
     // Entities in walk order: Widget = 0, constructor = 1, main = 2. Head
@@ -3111,7 +3079,7 @@ fn module_local_definition_shadows_the_file_scope_for_bare_calls() {
     // `storage::flush`'s bare `save()` reaches the module's definition, and
     // the top-level one keeps only the callers that name it from file scope.
     let source = test_source(
-        FileFormat::Rust,
+        &[FileFormat::Rust],
         "lib.rs",
         concat!(
             "/// Normalize a value before storing it.\n",
@@ -3130,7 +3098,7 @@ fn module_local_definition_shadows_the_file_scope_for_bare_calls() {
             "}\n",
         ),
     );
-    let extracted = extract_for_indexing(&source, ChunkOptions::default()).expect("extracts");
+    let extracted = extract_for_indexing(source, ChunkOptions::default()).expect("extracts");
     let graph = extracted.graph.expect("code walk produces a graph");
 
     // Walk order: normalize 0, save 1, import_record 2, export_record 3,
@@ -3157,7 +3125,7 @@ fn nested_function_items_answer_the_bare_calls_of_their_bodies() {
     // declares a `save` of its own, and the nearer function item wins
     // before the walk accepts that module's answer.
     let source = test_source(
-        FileFormat::Rust,
+        &[FileFormat::Rust],
         "lib.rs",
         concat!(
             "pub fn save(value: i32) -> i32 { value }\n",
@@ -3175,7 +3143,7 @@ fn nested_function_items_answer_the_bare_calls_of_their_bodies() {
             "}\n",
         ),
     );
-    let extracted = extract_for_indexing(&source, ChunkOptions::default()).expect("extracts");
+    let extracted = extract_for_indexing(source, ChunkOptions::default()).expect("extracts");
     let graph = extracted.graph.expect("code walk produces a graph");
 
     // Walk order: save 0, m 1, m::save 2, m::outer 3, outer::save 4,
@@ -3201,7 +3169,7 @@ fn a_module_beside_a_function_of_the_same_name_keeps_the_call_on_the_function() 
     // beside `fn save`. A bare `save()` is a call, and only the function
     // answers it whatever order the two are declared in.
     let source = test_source(
-        FileFormat::Rust,
+        &[FileFormat::Rust],
         "lib.rs",
         concat!(
             "pub fn save(value: i32) -> i32 { value }\n",
@@ -3215,7 +3183,7 @@ fn a_module_beside_a_function_of_the_same_name_keeps_the_call_on_the_function() 
             "}\n",
         ),
     );
-    let extracted = extract_for_indexing(&source, ChunkOptions::default()).expect("extracts");
+    let extracted = extract_for_indexing(source, ChunkOptions::default()).expect("extracts");
     let graph = extracted.graph.expect("code walk produces a graph");
 
     // Walk order: save 0, m 1, m::save 2, m::save (module) 3, m::flush 4.
@@ -3240,7 +3208,7 @@ fn a_local_use_declaration_keeps_its_call_pending() {
     // than the module's own `save`: which function the import names is the
     // resolver's question, so the call must not bind the module's namesake.
     let source = test_source(
-        FileFormat::Rust,
+        &[FileFormat::Rust],
         "lib.rs",
         concat!(
             "pub mod m {\n",
@@ -3254,7 +3222,7 @@ fn a_local_use_declaration_keeps_its_call_pending() {
             "}\n",
         ),
     );
-    let extracted = extract_for_indexing(&source, ChunkOptions::default()).expect("extracts");
+    let extracted = extract_for_indexing(source, ChunkOptions::default()).expect("extracts");
     let graph = extracted.graph.expect("code walk produces a graph");
 
     // Walk order: m 0, m::save 1, m::flush 2.
@@ -3283,7 +3251,7 @@ fn c_include_forms_specialize_import_references() {
     use crate::domain::GraphEdgeKind;
 
     let source = test_source(
-        FileFormat::Cpp,
+        &[FileFormat::Cpp],
         "fixture.cpp",
         concat!(
             "#include <string>\n",
@@ -3296,7 +3264,7 @@ fn c_include_forms_specialize_import_references() {
             "}\n",
         ),
     );
-    let extracted = extract_for_indexing(&source, ChunkOptions::default()).expect("extracts");
+    let extracted = extract_for_indexing(source, ChunkOptions::default()).expect("extracts");
     let graph = extracted.graph.expect("code walk produces a graph");
 
     let imports: Vec<&str> = graph
@@ -3402,58 +3370,46 @@ fn code_fields(entity: &super::ExtractedEntity) -> (Option<usize>, bool) {
 
 #[test]
 fn arity_and_export_flags_follow_declaration_shapes() {
-    let typescript = test_source(
-        FileFormat::TypeScript,
-        "fixture.ts",
-        &[
-            "export function visible(count: number): void {}",
-            "function hidden() {}",
-            "export const bag = { grab(item: string) { return item; } };",
-        ]
-        .join("\n"),
-    );
-    let fragments = extract(&typescript, ChunkOptions::default()).expect("ts extraction");
+    let text = [
+        "export function visible(count: number): void {}",
+        "function hidden() {}",
+        "export const bag = { grab(item: string) { return item; } };",
+    ]
+    .join("\n");
+    let typescript = test_source(&[FileFormat::TypeScript], "fixture.ts", &text);
+    let fragments = extract(typescript, ChunkOptions::default()).expect("ts extraction");
     assert_eq!(code_fields(named(&fragments, "visible")), (Some(1), true));
     assert_eq!(code_fields(named(&fragments, "hidden")), (Some(0), false));
     // The bag owns the export; its members stay module-internal.
     assert_eq!(code_fields(named(&fragments, "grab")), (Some(1), false));
 
-    let rust = test_source(
-        FileFormat::Rust,
-        "lib.rs",
-        &[
-            "pub struct Gauge;",
-            "impl Gauge {",
-            "    pub fn add(&mut self, delta: u32) -> u32 { delta }",
-            "    fn reset(&self) {}",
-            "}",
-        ]
-        .join("\n"),
-    );
-    let fragments = extract(&rust, ChunkOptions::default()).expect("rust extraction");
+    let text = [
+        "pub struct Gauge;",
+        "impl Gauge {",
+        "    pub fn add(&mut self, delta: u32) -> u32 { delta }",
+        "    fn reset(&self) {}",
+        "}",
+    ]
+    .join("\n");
+    let rust = test_source(&[FileFormat::Rust], "lib.rs", &text);
+    let fragments = extract(rust, ChunkOptions::default()).expect("rust extraction");
     assert_eq!(code_fields(named(&fragments, "Gauge")), (None, true));
     assert_eq!(code_fields(named(&fragments, "add")), (Some(1), true));
     assert_eq!(code_fields(named(&fragments, "reset")), (Some(0), false));
 
-    let python = test_source(
-        FileFormat::Python,
-        "mod.py",
-        &["def top(level):", "    return level", ""].join("\n"),
-    );
-    let fragments = extract(&python, ChunkOptions::default()).expect("py extraction");
+    let text = ["def top(level):", "    return level", ""].join("\n");
+    let python = test_source(&[FileFormat::Python], "mod.py", &text);
+    let fragments = extract(python, ChunkOptions::default()).expect("py extraction");
     assert_eq!(code_fields(named(&fragments, "top")), (Some(1), true));
 
-    let member = test_source(
-        FileFormat::Python,
-        "svc.py",
-        &[
-            "class Service:",
-            "    def fetch(self, value):",
-            "        return value",
-        ]
-        .join("\n"),
-    );
-    let fragments = extract(&member, ChunkOptions::default()).expect("py member extraction");
+    let text = [
+        "class Service:",
+        "    def fetch(self, value):",
+        "        return value",
+    ]
+    .join("\n");
+    let member = test_source(&[FileFormat::Python], "svc.py", &text);
+    let fragments = extract(member, ChunkOptions::default()).expect("py member extraction");
     // The leading receiver is excluded; class members are not importable.
     assert_eq!(code_fields(named(&fragments, "fetch")), (Some(1), false));
 }
@@ -3477,9 +3433,10 @@ fn nested_blocks(depth: usize) -> String {
 fn a_tree_deeper_than_the_walk_bound_answers_as_plain_text() {
     // Generated sources nest far past what the walk and the graph scans can
     // follow; walking this one used to abort the whole index.
-    let source = test_source(FileFormat::Rust, "generated.rs", &nested_blocks(8_000));
-    let indexed = extract_for_indexing(&source, ChunkOptions::default()).expect("extraction");
-    let searched = crate::extraction::extract_without_graph(&source, ChunkOptions::default())
+    let text = nested_blocks(8_000);
+    let source = test_source(&[FileFormat::Rust], "generated.rs", &text);
+    let indexed = extract_for_indexing(source, ChunkOptions::default()).expect("extraction");
+    let searched = crate::extraction::extract_without_graph(source, ChunkOptions::default())
         .expect("graph-free extraction");
     for (setting, output) in [("indexing", &indexed), ("search", &searched)] {
         assert!(
@@ -3520,8 +3477,9 @@ fn a_tree_deeper_than_the_walk_bound_answers_as_plain_text() {
 fn a_tree_within_the_walk_bound_still_names_its_entities() {
     // Hand-written nesting stays well under the bound, and the guard must
     // leave ordinary files with their named entities and their graph.
-    let source = test_source(FileFormat::Rust, "nested.rs", &nested_blocks(40));
-    let output = extract_for_indexing(&source, ChunkOptions::default()).expect("extraction");
+    let text = nested_blocks(40);
+    let source = test_source(&[FileFormat::Rust], "nested.rs", &text);
+    let output = extract_for_indexing(source, ChunkOptions::default()).expect("extraction");
     assert!(
         matches!(
             test_metadata(named(&output.fragments, "deep")),

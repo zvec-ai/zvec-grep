@@ -1,12 +1,12 @@
 //! Asynchronous file preparation. Format dependencies stay behind this boundary;
 //! callers choose chunk budgets only after the searchable text is available.
 use super::{
-    ChunkOptions, ExtractionOutput, SourceKind, TextSource,
+    ChunkOptions, ExtractionOutput, TextSource,
     extractors::pdf::{PdfExtractionPort, PdfExtractionService, PdfMarkdownSource},
 };
 use crate::{
     EngineError, ErrorReport,
-    domain::{FileFormat, SourcePath, model::ModelProgress},
+    domain::{FileCategory, FileFormat, SourcePath, model::ModelProgress},
     models::{LayoutModelConfig, ModelRuntimeManager},
     utils::{DecodeFailure, decode_index_text},
 };
@@ -18,6 +18,48 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
+/// Whether file preparation supports the detected formats.
+pub(crate) fn supports(formats: &[FileFormat]) -> bool {
+    source_kind(formats).is_some()
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum SourceKind {
+    Text,
+    Pdf,
+}
+
+fn source_kind(formats: &[FileFormat]) -> Option<SourceKind> {
+    if formats.contains(&FileFormat::Pdf) {
+        return Some(SourceKind::Pdf);
+    }
+    if FileCategory::Image.matches_any(formats) {
+        return None;
+    }
+    if FileCategory::Code.matches_any(formats)
+        || FileCategory::Data.matches_any(formats)
+        || formats.iter().any(|format| {
+            matches!(
+                format,
+                FileFormat::AsciiDoc
+                    | FileFormat::Eml
+                    | FileFormat::Markdown
+                    | FileFormat::Mhtml
+                    | FileFormat::Org
+                    | FileFormat::Rst
+                    | FileFormat::Rtf
+                    | FileFormat::Srt
+                    | FileFormat::Text
+                    | FileFormat::WebVtt
+            )
+        })
+    {
+        Some(SourceKind::Text)
+    } else {
+        None
+    }
+}
+
 pub(crate) struct ExtractionRequest<'a> {
     pub path: &'a SourcePath,
     pub formats: &'a [FileFormat],
@@ -27,36 +69,45 @@ pub(crate) struct ExtractionRequest<'a> {
 }
 
 pub(crate) enum PreparedSource {
-    Text(TextSource),
+    Text(String),
     Pdf(PdfMarkdownSource),
 }
 impl PreparedSource {
     pub(crate) fn text(&self) -> &str {
         match self {
-            Self::Text(s) => &s.text,
-            Self::Pdf(s) => &s.text.text,
+            Self::Text(text) => text,
+            Self::Pdf(pdf) => &pdf.text,
         }
     }
+
+    /// Extract entities using the path and formats from the preparation request.
     pub(crate) fn extract(
         &self,
+        path: &SourcePath,
+        formats: &[FileFormat],
         options: ChunkOptions,
         collect_graph: bool,
     ) -> Result<ExtractionOutput, EngineError> {
         let source: super::Source<'_> = match self {
-            Self::Text(s) => s.into(),
-            Self::Pdf(s) => s.into(),
+            Self::Text(text) => TextSource {
+                relative_path: path.as_path(),
+                formats,
+                text,
+            }
+            .into(),
+            Self::Pdf(pdf) => pdf.into(),
         };
         super::extractors::extract_output(source, options, collect_graph)
     }
-    fn warnings(&self) -> Vec<String> {
+    fn warnings(&self, path: &SourcePath) -> Vec<String> {
         let Self::Pdf(source) = self else {
             return Vec::new();
         };
         let mut warnings = source.warnings.clone();
-        if source.text.text.trim().is_empty() {
+        if source.text.trim().is_empty() {
             warnings.push(format!(
                 "{}: no searchable native text remained after PDF extraction; OCR is not enabled",
-                source.text.relative_path.display()
+                path.display()
             ));
         }
         warnings
@@ -146,7 +197,7 @@ impl ExtractionPort for ExtractionService {
             signal,
             on_progress,
         } = request;
-        match super::source_kind(formats) {
+        match source_kind(formats) {
             Some(SourceKind::Text) => {
                 let text = decode_index_text(formats, &bytes).map_err(|failure| {
                     ExtractionError::NoText {
@@ -154,15 +205,11 @@ impl ExtractionPort for ExtractionService {
                         failure,
                     }
                 })?;
-                Ok(PreparedSource::Text(TextSource {
-                    relative_path: path.clone(),
-                    formats: formats.to_vec(),
-                    text: text.into_owned(),
-                }))
+                Ok(PreparedSource::Text(text.into_owned()))
             }
             Some(SourceKind::Pdf) => self
                 .pdf
-                .convert(path.clone(), bytes, signal, on_progress)
+                .convert(path, bytes, signal, on_progress)
                 .await
                 .map(PreparedSource::Pdf)
                 .map_err(|error| {
@@ -174,7 +221,7 @@ impl ExtractionPort for ExtractionService {
                         ExtractionError::Document(error)
                     }
                 }),
-            _ => Err(EngineError::unsupported(format!(
+            None => Err(EngineError::unsupported(format!(
                 "cannot index {}: unsupported source",
                 path.display()
             ))
@@ -214,7 +261,8 @@ impl ExtractionPort for ExtractionOperation<'_> {
         if request.signal.is_cancelled() {
             return Err(EngineError::cancelled("Source extraction cancelled").into());
         }
-        let kind = super::source_kind(request.formats);
+        let path = request.path;
+        let kind = source_kind(request.formats);
         if let Some(error) = kind.and_then(|kind| {
             self.failed
                 .lock()
@@ -237,7 +285,7 @@ impl ExtractionPort for ExtractionOperation<'_> {
                 Err(ExtractionError::Dependency(error))
             }
             Ok(source) => {
-                for warning in source.warnings() {
+                for warning in source.warnings(path) {
                     let mut warnings = self
                         .warnings
                         .lock()

@@ -1,68 +1,21 @@
 //! Prepared inputs and indexing options for extraction.
 
+use std::path::Path;
+
 use super::{PartitionedGraph, extractors::pdf::PdfMarkdownSource};
 use crate::EngineError;
-use crate::domain::{
-    Content, EntityMetadata, FileCategory, FileFormat, ImageContent, Range, SourcePath,
-};
+use crate::domain::{Content, EntityMetadata, FileFormat, ImageContent, Range};
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct TextSource {
-    pub relative_path: SourcePath,
-    pub formats: Vec<FileFormat>,
-    pub text: String,
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct TextSource<'a> {
+    pub relative_path: &'a Path,
+    pub formats: &'a [FileFormat],
+    pub text: &'a str,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct ImageSource {
     pub content: ImageContent,
-}
-
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub(crate) enum SourceKind {
-    Text,
-    Pdf,
-    Image(FileFormat),
-}
-
-pub(crate) fn source_kind(formats: &[FileFormat]) -> Option<SourceKind> {
-    if formats.contains(&FileFormat::Pdf) {
-        return Some(SourceKind::Pdf);
-    }
-    if let Some(format) = formats
-        .iter()
-        .find(|format| format.categories().contains(&FileCategory::Image))
-    {
-        return Some(SourceKind::Image(*format));
-    }
-    if has_category(formats, FileCategory::Code)
-        || has_category(formats, FileCategory::Data)
-        || formats.iter().any(|format| {
-            matches!(
-                format,
-                FileFormat::AsciiDoc
-                    | FileFormat::Eml
-                    | FileFormat::Markdown
-                    | FileFormat::Mhtml
-                    | FileFormat::Org
-                    | FileFormat::Rst
-                    | FileFormat::Rtf
-                    | FileFormat::Srt
-                    | FileFormat::Text
-                    | FileFormat::WebVtt
-            )
-        })
-    {
-        Some(SourceKind::Text)
-    } else {
-        None
-    }
-}
-
-pub(super) fn has_category(formats: &[FileFormat], category: FileCategory) -> bool {
-    formats
-        .iter()
-        .any(|format| format.categories().contains(&category))
 }
 
 pub(super) fn validate_formats(formats: &[FileFormat]) -> Result<(), EngineError> {
@@ -81,7 +34,7 @@ pub(super) fn validate_formats(formats: &[FileFormat]) -> Result<(), EngineError
 }
 
 pub(crate) enum Source<'source> {
-    Text(&'source TextSource),
+    Text(TextSource<'source>),
     Image(&'source ImageSource),
     Pdf(&'source PdfMarkdownSource),
 }
@@ -92,8 +45,8 @@ impl<'source> From<&'source PdfMarkdownSource> for Source<'source> {
     }
 }
 
-impl<'source> From<&'source TextSource> for Source<'source> {
-    fn from(source: &'source TextSource) -> Self {
+impl<'source> From<TextSource<'source>> for Source<'source> {
+    fn from(source: TextSource<'source>) -> Self {
         Self::Text(source)
     }
 }

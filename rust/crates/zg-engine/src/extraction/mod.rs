@@ -9,16 +9,13 @@ mod source_map;
 mod tests;
 mod types;
 
-// Source classification.
-pub(crate) use types::SourceKind;
-pub(crate) use types::source_kind;
-
 // File preparation.
 pub(crate) use preparation::ExtractionError;
 pub(crate) use preparation::ExtractionOperation;
 pub(crate) use preparation::ExtractionPort;
 pub(crate) use preparation::ExtractionRequest;
 pub(crate) use preparation::ExtractionService;
+pub(crate) use preparation::supports;
 
 // Extraction inputs and results.
 pub(crate) use extractors::extract;
@@ -44,7 +41,6 @@ pub(crate) use extractors::code::graph::PartitionedGraph;
 
 // Helpers shared by the format-specific extractors.
 use embedding_input::chunk_options_for_metadata;
-use types::validate_formats;
 
 // Test support.
 #[cfg(test)]

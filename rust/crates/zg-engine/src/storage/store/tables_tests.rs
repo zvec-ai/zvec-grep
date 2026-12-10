@@ -49,7 +49,7 @@ fn metadata_store(path: &Path) -> IndexStore {
 )]
 fn pdf_markdown_search_round_trip_keeps_pages_and_blocks() {
     use crate::domain::{PdfBlock, PdfSourceMap, PdfSourcePart};
-    use crate::extraction::{ChunkOptions, PdfMarkdownSource, TextSource, extract_without_graph};
+    use crate::extraction::{ChunkOptions, PdfMarkdownSource, extract_without_graph};
     let temporary = tempfile::tempdir().expect("storage");
     let store = metadata_store(temporary.path());
     let text = "# Recovery\n\nThe process waits\ncontinuation across physical pages.\n";
@@ -57,11 +57,7 @@ fn pdf_markdown_search_round_trip_keeps_pages_and_blocks() {
     let extracted = extract_without_graph(
         &PdfMarkdownSource {
             warnings: Vec::new(),
-            text: TextSource {
-                relative_path: SourcePath::new("manual.pdf").expect("path"),
-                formats: vec![crate::domain::FileFormat::Pdf],
-                text: text.into(),
-            },
+            text: text.into(),
             source_map: PdfSourceMap {
                 markdown_start: 0,
                 text_len: text.len(),

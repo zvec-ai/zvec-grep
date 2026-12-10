@@ -44,7 +44,7 @@ impl PdfExtractionError {
 pub(crate) trait PdfExtractionPort: Send + Sync {
     async fn convert(
         &self,
-        path: SourcePath,
+        path: &SourcePath,
         bytes: Arc<[u8]>,
         signal: CancellationToken,
         on_progress: Option<Arc<dyn Fn(ModelProgress) + Send + Sync>>,
@@ -70,7 +70,7 @@ impl PdfExtractionService {
 impl PdfExtractionPort for PdfExtractionService {
     async fn convert(
         &self,
-        path: SourcePath,
+        path: &SourcePath,
         bytes: Arc<[u8]>,
         signal: CancellationToken,
         on_progress: Option<Arc<dyn Fn(ModelProgress) + Send + Sync>>,
@@ -88,7 +88,7 @@ impl PdfExtractionPort for PdfExtractionService {
         });
         let mut enhancement = Enhancement {
             disabled: &self.layout_disabled,
-            path: &path,
+            path,
             options: LayoutOptions {
                 signal: Some(signal.clone()),
                 on_progress: on_progress.clone(),
@@ -139,7 +139,7 @@ impl PdfExtractionPort for PdfExtractionService {
         let page_count = pages.len();
         let assembly_signal = signal.clone();
         let mut result = tokio::task::spawn_blocking(move || {
-            assembly::finish(pages, bookmarks, path, &assembly_signal)
+            assembly::finish(pages, bookmarks, &assembly_signal)
         })
         .await
         .map_err(|e| EngineError::internal(format!("PDF assembly worker failed: {e}")))??;

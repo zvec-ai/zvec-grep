@@ -240,7 +240,7 @@ fn markdown_entities_can_be_remapped_without_changing_the_extraction_path() {
             ),
         ];
         let text = blocks.concat();
-        let source = test_source(FileFormat::Markdown, "converted.md", &text);
+        let source = test_source(&[FileFormat::Markdown], "converted.md", &text);
         let map = SegmentSourceMap::new(
             &text,
             vec![
@@ -250,7 +250,7 @@ fn markdown_entities_can_be_remapped_without_changing_the_extraction_path() {
         )
         .expect("source map");
         let entities = extract(
-            &source,
+            source,
             ChunkOptions {
                 max_chunk_chars: Some(48),
                 chunk_overlap_chars: Some(5),

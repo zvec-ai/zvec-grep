@@ -6,7 +6,7 @@ mod markdown;
 pub(super) mod pdf;
 mod plain_text;
 
-use super::{ChunkOptions, ExtractedEntity, ExtractionOutput, Source, types::has_category};
+use super::{ChunkOptions, ExtractedEntity, ExtractionOutput, Source, types::validate_formats};
 use crate::{
     EngineError,
     domain::{Content, FileCategory, FileFormat, Range},
@@ -25,48 +25,47 @@ pub(super) fn extract_output<'source>(
     options: ChunkOptions,
     collect_graph: bool,
 ) -> Result<ExtractionOutput, EngineError> {
-    let source = source.into();
-    let source_text = match &source {
-        Source::Text(source) => Some(source.text.as_str()),
-        Source::Image(_) | Source::Pdf(_) => None,
-    };
-    let output = match source {
-        Source::Pdf(source) => Ok(ExtractionOutput {
-            fragments: pdf::extract(source, options)?,
-            graph: None,
-        }),
-        Source::Text(source) if is_code_source(&source.formats) => {
-            code::extract(source, options, collect_graph)
-        }
-        Source::Image(source) => Ok(ExtractionOutput {
-            fragments: image::extract(source),
-            graph: None,
-        }),
-        Source::Text(source) if source.formats.contains(&FileFormat::Markdown) => {
-            Ok(ExtractionOutput {
-                fragments: markdown::extract(source, options)?,
+    let source = match source.into() {
+        Source::Text(source) => source,
+        Source::Pdf(pdf) => {
+            return Ok(ExtractionOutput {
+                fragments: pdf::extract(pdf, options)?,
                 graph: None,
-            })
+            });
         }
-        Source::Text(source) => Ok(ExtractionOutput {
-            fragments: plain_text::extract(source, options)?,
+        Source::Image(image) => {
+            return Ok(ExtractionOutput {
+                fragments: image::extract(image),
+                graph: None,
+            });
+        }
+    };
+    validate_formats(source.formats)?;
+    let output = if is_code_source(source.formats) {
+        code::extract(&source, options, collect_graph)?
+    } else {
+        let fragments = if source.formats.contains(&FileFormat::Markdown) {
+            markdown::extract(source.text, options)?
+        } else {
+            plain_text::extract(source.text, options)?
+        };
+        ExtractionOutput {
+            fragments,
             graph: None,
-        }),
-    }?;
-    if let Some(source_text) = source_text {
-        for entity in &output.fragments {
-            if let Range::Text(range) = &entity.source_range {
-                let original = crate::utils::slice_text(
-                    source_text,
-                    range.start_byte_offset(),
-                    range.end_byte_offset(),
-                )?;
-                if !matches!(&entity.content, Content::Text(content) | Content::Code(content) if content == original)
-                {
-                    return Err(EngineError::internal(
-                        "entity content differs from its source range",
-                    ));
-                }
+        }
+    };
+    for entity in &output.fragments {
+        if let Range::Text(range) = &entity.source_range {
+            let original = crate::utils::slice_text(
+                source.text,
+                range.start_byte_offset(),
+                range.end_byte_offset(),
+            )?;
+            if !matches!(&entity.content, Content::Text(content) | Content::Code(content) if content == original)
+            {
+                return Err(EngineError::internal(
+                    "entity content differs from its source range",
+                ));
             }
         }
     }
@@ -74,5 +73,5 @@ pub(super) fn extract_output<'source>(
 }
 
 pub(super) fn is_code_source(formats: &[FileFormat]) -> bool {
-    !has_category(formats, FileCategory::Data) && has_category(formats, FileCategory::Code)
+    !FileCategory::Data.matches_any(formats) && FileCategory::Code.matches_any(formats)
 }

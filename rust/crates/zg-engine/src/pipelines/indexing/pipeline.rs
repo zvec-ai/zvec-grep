@@ -41,7 +41,7 @@ use crate::{
     },
     extraction::{
         ExtractedEntity, ExtractionError, ExtractionOperation, ExtractionPort, ExtractionRequest,
-        SourceKind, source_kind, vector_content_for_fragment,
+        vector_content_for_fragment,
     },
     file_selection::ScanPolicy,
     models::{
@@ -54,6 +54,7 @@ use crate::{
 
 use super::{
     graph_assembly, input_budget::index_chunk_options, model_progress, storage::IndexStorage,
+    supports_text_indexing,
 };
 
 const MAX_SKIPPED_FILE_SAMPLES: usize = 20;
@@ -1081,7 +1082,7 @@ async fn extract_candidate(
         .descriptor()
         .is_some_and(IndexDescriptor::graph);
     Ok(CandidateExtraction::Extracted {
-        extracted: source.extract(options, graph)?,
+        extracted: source.extract(path, formats, options, graph)?,
         chunk_options: options,
     })
 }
@@ -2241,19 +2242,16 @@ fn scanned_files(
         };
         let explicit_maximum = workspace.scan().max_file_size_bytes();
         let maximum = explicit_maximum.unwrap_or_else(|| default_file_size_limit(&formats));
-        let reason = match source_kind(&formats) {
-            None | Some(SourceKind::Image(_)) => Some(
-                if formats
-                    .iter()
-                    .any(|format| format.categories().contains(&FileCategory::Binary))
-                {
-                    SkippedFileReason::Binary
-                } else {
-                    SkippedFileReason::Unsupported
-                },
-            ),
-            Some(_) if discovered.size_bytes > maximum => Some(SkippedFileReason::TooLarge),
-            Some(_) => None,
+        let reason = if !supports_text_indexing(&formats) {
+            Some(if FileCategory::Binary.matches_any(&formats) {
+                SkippedFileReason::Binary
+            } else {
+                SkippedFileReason::Unsupported
+            })
+        } else if discovered.size_bytes > maximum {
+            Some(SkippedFileReason::TooLarge)
+        } else {
+            None
         };
         if let Some(reason) = reason {
             if skipped.len() < MAX_SKIPPED_FILE_SAMPLES {
@@ -2278,16 +2276,11 @@ fn scanned_files(
 }
 
 pub(super) fn default_file_size_limit(formats: &[FileFormat]) -> u64 {
-    let has_category = |category| {
-        formats
-            .iter()
-            .any(|format| format.categories().contains(&category))
-    };
-    if has_category(FileCategory::Image) {
+    if FileCategory::Image.matches_any(formats) {
         10 * 1024 * 1024
-    } else if has_category(FileCategory::Data) {
+    } else if FileCategory::Data.matches_any(formats) {
         16 * 1024 * 1024
-    } else if has_category(FileCategory::Code) {
+    } else if FileCategory::Code.matches_any(formats) {
         MIN_DEFAULT_FILE_SIZE_BYTES
     } else {
         256 * 1024 * 1024
@@ -2670,12 +2663,12 @@ mod tests {
         ];
         for (format, path, text) in fixtures {
             let source = TextSource {
-                relative_path: SourcePath::new(path).expect("source path"),
-                formats: vec![format],
-                text: text.to_owned(),
+                relative_path: Path::new(path),
+                formats: &[format],
+                text,
             };
             let options = crate::extraction::ChunkOptions::default();
-            let extracted = extract_for_indexing(&source, options).expect("extract code");
+            let extracted = extract_for_indexing(source, options).expect("extract code");
             let bound = bind_entities(FileId::new(42), extracted.fragments).expect("bind entities");
             assert_eq!(bound.entities.len(), 1, "{format:?}");
             let entity = &bound.entities[0];
@@ -2711,15 +2704,15 @@ mod tests {
     #[test]
     fn binding_preserves_complete_entities_and_independent_fragment_ids() {
         let source = TextSource {
-            relative_path: SourcePath::new("README.md").expect("source path"),
-            formats: vec![FileFormat::Markdown],
-            text: format!("preamble\n\n# Heading\n\n{}", "source contents ".repeat(80)),
+            relative_path: Path::new("README.md"),
+            formats: &[FileFormat::Markdown],
+            text: &format!("preamble\n\n# Heading\n\n{}", "source contents ".repeat(80)),
         };
         let options = crate::extraction::ChunkOptions {
             max_chunk_chars: Some(64),
             chunk_overlap_chars: Some(0),
         };
-        let extracted = extract_for_indexing(&source, options).expect("extract markdown");
+        let extracted = extract_for_indexing(source, options).expect("extract markdown");
         let file_id = FileId::new(42);
         let bound = bind_entities(file_id, extracted.fragments.clone()).expect("bind entities");
         let mut reordered = extracted.fragments;
@@ -2745,7 +2738,7 @@ mod tests {
                     entity.content(),
                     &Content::Text(
                         crate::utils::slice_text(
-                            &source.text,
+                            source.text,
                             range.start_byte_offset(),
                             range.end_byte_offset()
                         )
@@ -3087,7 +3080,7 @@ mod tests {
     impl PdfExtractionPort for FixturePdf {
         async fn convert(
             &self,
-            path: SourcePath,
+            path: &SourcePath,
             bytes: Arc<[u8]>,
             _signal: CancellationToken,
             _progress: Option<Arc<dyn Fn(crate::domain::model::ModelProgress) + Send + Sync>>,
@@ -3137,11 +3130,7 @@ mod tests {
                 } else {
                     Vec::new()
                 },
-                text: TextSource {
-                    relative_path: path,
-                    formats: vec![FileFormat::Pdf],
-                    text,
-                },
+                text,
                 source_map,
             })
         }
@@ -5280,6 +5269,7 @@ mod tests {
             b"unsupported document fixture",
         )
         .expect("unsupported document");
+        std::fs::write(directory.path().join("drawing.odg"), b"drawing").expect("drawing");
         let workspace = workspace(directory.path());
         let scanner = NativeScanner::default();
         let storage = MemoryStorage::default();
@@ -5312,14 +5302,14 @@ mod tests {
                 .collect()
         );
         assert_eq!(storage.identities.lock().expect("catalog").len(), 4);
-        assert_eq!(result.skipped.len(), 3);
+        assert_eq!(result.skipped.len(), 4);
         assert_eq!(
             result
                 .skipped
                 .iter()
                 .map(|file| file.path.clone())
                 .collect::<HashSet<_>>(),
-            ["database", "unrecognized", "document.docx"]
+            ["database", "unrecognized", "document.docx", "drawing.odg"]
                 .into_iter()
                 .map(|name| workspace.source_root().join(name))
                 .collect()

@@ -5,9 +5,9 @@ use std::sync::Arc;
 
 use crate::{
     EngineError,
-    domain::{Content, FileFormat, PdfSourceMap, PdfSourcePart, Range},
+    domain::{Content, PdfSourceMap, PdfSourcePart, Range},
     extraction::{
-        ChunkOptions, ExtractedEntity, TextSource,
+        ChunkOptions, ExtractedEntity,
         source_map::{SegmentSourceMap, SourceMap, SourcePart},
     },
 };
@@ -25,7 +25,7 @@ pub(crate) use service::{PdfExtractionPort, PdfExtractionService};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct PdfMarkdownSource {
-    pub text: TextSource,
+    pub text: String,
     pub source_map: PdfSourceMap,
     pub warnings: Vec<String>,
 }
@@ -34,20 +34,11 @@ pub(super) fn extract(
     source: &PdfMarkdownSource,
     options: ChunkOptions,
 ) -> Result<Vec<ExtractedEntity>, EngineError> {
-    if !source.text.formats.contains(&FileFormat::Pdf) {
-        return Err(EngineError::invalid_argument(
-            "PDF extraction requires a PDF source",
-        ));
-    }
-    if source.text.text.trim().is_empty() && source.source_map.parts.is_empty() {
+    if source.text.trim().is_empty() && source.source_map.parts.is_empty() {
         return Ok(Vec::new());
     }
-    source.source_map.validate(&source.text.text)?;
-    let markdown_source = TextSource {
-        formats: vec![FileFormat::Markdown],
-        ..source.text.clone()
-    };
-    let mut entities = markdown::extract(&markdown_source, options)?;
+    source.source_map.validate(&source.text)?;
+    let mut entities = markdown::extract(&source.text, options)?;
     let parts = source
         .source_map
         .parts
@@ -57,7 +48,7 @@ pub(super) fn extract(
             location: &part.block,
         })
         .collect();
-    let segments = SegmentSourceMap::new(&markdown_source.text, parts)?;
+    let segments = SegmentSourceMap::new(&source.text, parts)?;
     for entity in &mut entities {
         let Range::Text(range) = &entity.source_range else {
             return Err(EngineError::internal(

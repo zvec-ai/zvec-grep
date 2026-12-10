@@ -16,11 +16,15 @@ pub(crate) fn extract_without_graph<'source>(
     extractors::extract_output(source, options, false)
 }
 
-pub(super) fn test_source(format: FileFormat, relative_path: &str, text: &str) -> TextSource {
+pub(super) fn test_source<'a>(
+    formats: &'a [FileFormat],
+    relative_path: &'a str,
+    text: &'a str,
+) -> TextSource<'a> {
     TextSource {
-        relative_path: crate::domain::SourcePath::new(relative_path).expect("source path"),
-        formats: vec![format],
-        text: text.to_owned(),
+        relative_path: std::path::Path::new(relative_path),
+        formats,
+        text,
     }
 }
 
@@ -33,42 +37,51 @@ pub(super) fn test_content(entity: &ExtractedEntity) -> Content {
 }
 
 #[test]
-fn routes_supported_sources_without_confusing_formats_and_reader_capabilities() {
-    for (format, expected) in [
-        (FileFormat::Rust, Some(SourceKind::Text)),
-        (FileFormat::Markdown, Some(SourceKind::Text)),
-        (FileFormat::Json, Some(SourceKind::Text)),
-        (FileFormat::Png, Some(SourceKind::Image(FileFormat::Png))),
-        (FileFormat::Svg, Some(SourceKind::Image(FileFormat::Svg))),
-        (FileFormat::Pdf, Some(SourceKind::Pdf)),
-        (FileFormat::Word, None),
-        (FileFormat::Unknown, None),
-        (FileFormat::Binary, None),
+fn reports_supported_formats_for_file_preparation() {
+    use FileFormat::*;
+    for (formats, expected) in [
+        (&[Rust][..], true),
+        (&[Markdown], true),
+        (&[Json, TypeScript], true),
+        (&[Pdf], true),
+        (&[Png], false),
+        (&[Svg], false),
+        (&[Odg], false),
+        (&[Png, Markdown], false),
+        (&[Word], false),
+        (&[Unknown], false),
+        (&[Binary], false),
+        (&[], false),
     ] {
-        assert_eq!(source_kind(&[format]), expected);
+        assert_eq!(supports(formats), expected, "{formats:?}");
     }
-    let mut source = test_source(
-        FileFormat::Json,
+}
+
+#[test]
+fn extracts_mixed_data_and_code_formats_as_data() {
+    let source = test_source(
+        &[FileFormat::Json, FileFormat::TypeScript],
         "tsconfig.json",
         "{\"compilerOptions\": {}}",
     );
-    source.formats.push(FileFormat::TypeScript);
-    assert!(!extractors::is_code_source(&source.formats));
-    let fragments = extract(&source, ChunkOptions::default()).expect("data extraction");
+    assert!(!extractors::is_code_source(source.formats));
+    let fragments = extract(source, ChunkOptions::default()).expect("data extraction");
     assert_eq!(fragments.len(), 1);
-    assert_eq!(test_content(&fragments[0]), Content::Text(source.text));
+    assert_eq!(
+        test_content(&fragments[0]),
+        Content::Text(source.text.to_owned())
+    );
     assert!(test_metadata(&fragments[0]).is_none());
 }
 
 #[test]
 fn rejects_invalid_format_sets_without_requiring_file_records() {
-    let mut source = test_source(FileFormat::Text, "fixture.txt", "source text");
     for formats in [
-        vec![],
-        vec![FileFormat::Rust, FileFormat::Rust],
-        vec![FileFormat::Markdown, FileFormat::Unknown],
+        &[][..],
+        &[FileFormat::Rust, FileFormat::Rust],
+        &[FileFormat::Markdown, FileFormat::Unknown],
     ] {
-        source.formats = formats;
-        assert!(extract(&source, ChunkOptions::default()).is_err());
+        let source = test_source(formats, "fixture.txt", "source text");
+        assert!(extract(source, ChunkOptions::default()).is_err());
     }
 }
