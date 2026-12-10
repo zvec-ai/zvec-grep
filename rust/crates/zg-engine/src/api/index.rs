@@ -27,6 +27,15 @@ pub mod options {
     pub struct IndexOptions {
         /// Workspace whose index is being updated. `None` uses the working directory.
         pub root: Option<PathBuf>,
+        /// Registers the workspace storage directory for future operations.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub index_dir: Option<PathBuf>,
+        /// Pins the resolved location while an in-process job is queued or running.
+        #[serde(skip)]
+        pub location_lease: Option<crate::workspace_location::LocationLease>,
+        /// Rejects stale background work instead of moving it to another storage directory.
+        #[serde(skip)]
+        pub expected_index_dir: Option<PathBuf>,
         /// Build from empty storage and replace the active index only after success.
         pub rebuild: bool,
         /// Explicit workspace analysis overrides. Changes require a rebuild.

@@ -135,8 +135,14 @@ fn prepare_build_with(
         publishing: false,
     };
     if record.previous_manifest.is_none() {
-        // The workspace lock may already have created .zvec-grep during this first build.
-        sync(target.source_root())?;
+        // The workspace lock may already have created the storage directory during this first build.
+        sync(
+            target
+                .layout()
+                .storage_dir()
+                .parent()
+                .unwrap_or(target.source_root()),
+        )?;
     }
     ensure_directory(target.layout().temp_dir())?;
     write_record(target.layout(), &record)?;

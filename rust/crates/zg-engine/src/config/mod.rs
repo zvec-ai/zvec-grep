@@ -158,6 +158,7 @@ fn parse_global_config(value: &Value) -> Result<Value, EngineError> {
             "client",
             "server",
             "log",
+            "workspaceStorage",
         ],
         "config",
     )?;
@@ -174,6 +175,7 @@ fn parse_global_config(value: &Value) -> Result<Value, EngineError> {
         ("client", parse_client),
         ("server", parse_server),
         ("log", parse_log),
+        ("workspaceStorage", parse_workspace_storage),
     ] {
         if let Some(section) = fields.get(name) {
             let section = section.as_object().ok_or_else(|| invalid_field(name))?;
@@ -183,6 +185,30 @@ fn parse_global_config(value: &Value) -> Result<Value, EngineError> {
         }
     }
     Ok(Value::Object(parsed))
+}
+
+fn parse_workspace_storage(fields: &Map<String, Value>) -> Result<Option<Value>, EngineError> {
+    for (root, storage) in fields {
+        if !Path::new(root).is_absolute()
+            || !storage
+                .as_str()
+                .is_some_and(|value| Path::new(value).is_absolute())
+        {
+            return Err(invalid_field("workspaceStorage"));
+        }
+    }
+    Ok(non_empty_object(fields.clone()))
+}
+
+pub(crate) fn update_workspace_storage(
+    update: impl FnOnce(&mut Value) -> Result<(), EngineError>,
+) -> Result<(), EngineError> {
+    let path = global_config_path()?;
+    update_config_file(&path, || {
+        let mut config = read_at(&path)?;
+        update(&mut config)?;
+        parse_global_config(&config)
+    })
 }
 
 fn parse_defaults(fields: &Map<String, Value>) -> Result<Option<Value>, EngineError> {
@@ -687,7 +713,9 @@ fn update_config_file<T: serde::Serialize>(
     let value = update()?;
     let bytes = serde_json::to_vec_pretty(&value)
         .map_err(|error| EngineError::internal(error.to_string()))?;
-    atomic_write(path, &bytes)?;
+    if fs::read(path).ok().as_deref() != Some(bytes.as_slice()) {
+        atomic_write(path, &bytes)?;
+    }
     // Retry this sync even when a previous attempt left the directory in place.
     if parent.file_name().is_some() {
         sync_directory(parent.parent().unwrap_or(parent))?;

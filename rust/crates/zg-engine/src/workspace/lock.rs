@@ -27,6 +27,7 @@ pub(crate) enum LockMode {
 
 #[derive(Debug)]
 pub(crate) struct LockGuard {
+    _location: Option<super::location::LocationLease>,
     // Release the cache barrier before allowing new workspace readers.
     _read_cache: Option<File>,
     // Closing the file releases the lock. Keep its path in place so every
@@ -60,6 +61,7 @@ pub(crate) fn try_acquire_file_lock(
         ),
     })?;
     Ok(LockGuard {
+        _location: None,
         _file: file,
         _read_cache: None,
         _intent: None,
@@ -135,6 +137,35 @@ impl<'a> LockWait<'a> {
                 self.wait_for_retry(storage_dir, operation).await?;
             }
         }
+        let location = super::location::acquire(source_root, layout)?;
+        self.acquire_write(layout, operation, location).await
+    }
+
+    pub(crate) async fn location_for_drop(
+        &self,
+        source_root: &Path,
+        layout: &WorkspaceLayout,
+    ) -> Result<super::location::LocationLease, EngineError> {
+        loop {
+            self.check_cancelled()?;
+            match super::location::acquire_for_drop(source_root, layout) {
+                Err(error) if error.code() == EngineError::RESOURCE_BUSY => {
+                    self.wait_for_retry(layout.storage_dir(), "index.drop")
+                        .await?;
+                }
+                result => return result,
+            }
+        }
+    }
+
+    pub(crate) async fn acquire_write(
+        &self,
+        layout: &WorkspaceLayout,
+        operation: &str,
+        location: super::location::LocationLease,
+    ) -> Result<LockGuard, EngineError> {
+        self.check_cancelled()?;
+        let storage_dir = layout.storage_dir();
         check_workspace_parent(storage_dir, operation)?;
         // Writers share an intent lock while queued and while writing. Readers
         // need it exclusively only during admission, so active readers can drain
@@ -151,6 +182,7 @@ impl<'a> LockWait<'a> {
         self.acquire_file(&residency, storage_dir, LockMode::Exclusive, operation)
             .await?;
         Ok(LockGuard {
+            _location: Some(location),
             _read_cache: Some(residency),
             _file: file,
             _intent: Some(intent),
@@ -180,6 +212,7 @@ pub(crate) fn try_acquire_workspace_read(
     layout: &WorkspaceLayout,
     operation: &str,
 ) -> Result<Option<LockGuard>, EngineError> {
+    let location = super::location::acquire(source_root, layout)?;
     check_workspace_parent(layout.storage_dir(), operation)?;
     loop {
         let intent = open_lock_file(layout.write_intent_lock_path(), operation)?;
@@ -192,6 +225,7 @@ pub(crate) fn try_acquire_workspace_read(
         }
         if !index::needs_recovery(layout)? {
             return Ok(Some(LockGuard {
+                _location: Some(location),
                 _read_cache: None,
                 _file: file,
                 _intent: None,
@@ -353,6 +387,7 @@ pub(crate) fn acquire_workspace_lock(
             }
         }
         return Ok(LockGuard {
+            _location: None,
             _read_cache: Some(cache_lock),
             ..lock
         });

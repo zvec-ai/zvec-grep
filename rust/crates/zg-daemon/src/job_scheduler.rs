@@ -153,6 +153,7 @@ struct ScheduledJob {
     options: Mutex<Option<IndexOptions>>,
     cancellation: CancellationToken,
     explicit_fts: bool,
+    storage_directory: Option<PathBuf>,
     shared: AtomicBool,
     result: Mutex<Option<IndexResult>>,
     finished: AtomicBool,
@@ -214,6 +215,11 @@ impl IndexJobScheduler {
             if !tail.cancellation.is_cancelled()
                 && !tail.explicit_fts
                 && options.fts.is_none()
+                && tail.storage_directory
+                    == options
+                        .expected_index_dir
+                        .clone()
+                        .or_else(|| options.index_dir.clone())
                 && (!needs_followup || snapshot.state == JobState::Queued)
             {
                 // Once another caller relies on a job, request cancellation must not stop it.
@@ -451,6 +457,10 @@ fn create_job(
             error: None,
         }),
         explicit_fts: options.fts.is_some(),
+        storage_directory: options
+            .expected_index_dir
+            .clone()
+            .or_else(|| options.index_dir.clone()),
         options: Mutex::new(Some(options)),
         cancellation: CancellationToken::new(),
         shared: AtomicBool::new(reason == JobReason::Watch),
@@ -757,6 +767,7 @@ fn merge_runtime_options(current: &mut IndexOptions, incoming: &mut IndexOptions
     // Preserve runtime/model updates and caller defaults across queued jobs. A
     // filter-only request must not erase a queued manual job's model or credentials.
     merge_update(&mut current.root, incoming.root.take());
+    merge_update(&mut current.location_lease, incoming.location_lease.take());
     merge_update(&mut current.embedding, incoming.embedding.take());
     merge_update(
         &mut current.embedding_default,
@@ -2349,6 +2360,7 @@ mod tests {
     #[test]
     fn merged_refresh_preserves_target_scoped_once_consent() {
         let target = zg_engine::authorization::IndexAuthorization {
+            index_dir: None,
             root: std::env::temp_dir(),
             workspace_roots: vec![std::env::temp_dir()],
             model: "qwen/text-embedding-v4".into(),

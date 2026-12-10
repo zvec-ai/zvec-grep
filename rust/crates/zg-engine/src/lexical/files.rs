@@ -112,7 +112,8 @@ fn list_sync(
                 root,
                 Arc::clone(policy),
                 Arc::clone(&policy_errors),
-            );
+                request.options.follow,
+            )?;
         }
         for entry in walker.build() {
             check_cancelled(&request)?;
@@ -165,11 +166,13 @@ fn apply_policy(
     root: &Path,
     policy: Arc<dyn PathPolicy>,
     errors: Arc<Mutex<Vec<String>>>,
-) {
+    follow: bool,
+) -> EngineResult<()> {
+    let storage = crate::workspace::location::StorageExclusions::new(root)?;
     let root = root.to_path_buf();
     walker.filter_entry(move |entry| {
         let relative = entry.path().strip_prefix(&root).unwrap_or(entry.path());
-        if is_hard_ignored_path(relative) {
+        if is_hard_ignored_path(relative) || storage.contains(entry.path(), follow) {
             return false;
         }
         let selected = if entry.file_type().is_some_and(|kind| kind.is_dir()) {
@@ -185,6 +188,7 @@ fn apply_policy(
             false
         })
     });
+    Ok(())
 }
 
 #[cfg(test)]

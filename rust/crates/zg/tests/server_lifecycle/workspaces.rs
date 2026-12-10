@@ -118,3 +118,103 @@ fn mcp_workspaces_are_ephemeral_and_ignore_legacy_registries() -> Result<(), Box
     }
     Ok(())
 }
+
+#[test]
+fn external_storage_survives_restart_and_direct_relocation() -> Result<(), Box<dyn Error>> {
+    let _permit = server_test_permit();
+    let binary = PathBuf::from(env!("CARGO_BIN_EXE_zg"));
+    let home = TempDir::new()?;
+    let source = TempDir::new()?;
+    let storage = TempDir::new()?;
+    let first = storage.path().join("first");
+    let second = storage.path().join("second");
+    let configure = |command: &mut Command| {
+        command
+            .env("HOME", home.path())
+            .env("USERPROFILE", home.path())
+            .env_remove("ZVEC_GREP_EMBEDDING")
+            .env_remove("ZVEC_GREP_ENDPOINT")
+            .env_remove("ZVEC_GREP_DEVICE");
+    };
+    let cli = |args: &[&str]| -> Result<Output, std::io::Error> {
+        let mut command = Command::new(&binary);
+        configure(&mut command);
+        command
+            .current_dir(source.path())
+            .args(args)
+            .arg("--home")
+            .arg(home.path());
+        command.output()
+    };
+    for restart in [false, true] {
+        let (mut guard, _) = start_server(&binary, &home, "full", None, configure)?;
+        let mut bridge = StdioBridge::spawn(&binary, home.path(), &guard.listen)?;
+        bridge.request(&json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": { "protocolVersion": "2025-11-25", "capabilities": {},
+                "clientInfo": { "name": "storage-lifecycle-test", "version": "1" } }
+        }))?;
+        bridge.notify(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))?;
+        if !restart {
+            let result = call_tool(
+                &mut bridge,
+                "zvec_grep_index",
+                &json!({
+                    "root": source.path(), "indexDir": first, "wait": true,
+                    "embedding": "local/potion-code-16m-v2"
+                }),
+            )?;
+            assert_eq!(result["state"], "succeeded", "{result}");
+            assert!(first.join("manifest.json").is_file());
+        }
+        let info = call_tool(
+            &mut bridge,
+            "zvec_grep_index_status",
+            &json!({"root": source.path()}),
+        )?;
+        assert_eq!(
+            info["persistent"]["workspace_index"]["root"],
+            json!(zg_cli::output_path(&source.path().canonicalize()?))
+        );
+        call_tool(
+            &mut bridge,
+            "zvec_grep_search",
+            &json!({"root": source.path(), "fts": "absent"}),
+        )?;
+        assert_command_success(&cli(&["--index", "--mode", "server"])?);
+        if restart {
+            // Keep the daemon alive while a direct client drops and relocates its index.
+            assert_command_success(&cli(&["--index", "--drop", "--mode", "direct"])?);
+            assert_command_success(&cli(&[
+                "--index",
+                "--mode",
+                "direct",
+                "--index-dir",
+                second.to_str().ok_or("storage path")?,
+            ])?);
+            call_tool(
+                &mut bridge,
+                "zvec_grep_search",
+                &json!({"root": source.path(), "fts": "absent"}),
+            )?;
+            let result = call_tool(
+                &mut bridge,
+                "zvec_grep_index",
+                &json!({"root": source.path(), "wait": true}),
+            )?;
+            assert_eq!(result["state"], "succeeded", "{result}");
+            assert!(!first.join("manifest.json").exists());
+            assert!(second.join("manifest.json").is_file());
+        }
+        bridge.close()?;
+        assert_command_success(&guard.stop()?);
+    }
+    assert!(!source.path().join(".zvec-grep").exists());
+    let config: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(home.path().join(".zvec-grep/config.json"))?)?;
+    assert_eq!(
+        config["workspaceStorage"][source.path().canonicalize()?.to_str().ok_or("root path")?],
+        json!(second.canonicalize()?)
+    );
+    Ok(())
+}

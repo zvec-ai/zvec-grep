@@ -989,6 +989,8 @@ pub struct IndexInput {
     /// Absolute workspace root visible to the daemon.
     #[schemars(length(min = 1, max = 1024))]
     pub root: String,
+    /// Absolute workspace storage directory visible to the server. Saves this location for subsequent operations using root alone. Does not migrate an existing index.
+    pub index_dir: Option<String>,
     /// Saves the embedding provider API key encrypted in this workspace for subsequent operations.
     /// The decryption key is stored in the same workspace; copying it preserves access to the credential.
     #[schemars(length(min = 1, max = 8192))]
@@ -998,7 +1000,7 @@ pub struct IndexInput {
     /// Remote embedding endpoint override.
     #[schemars(length(max = 2048))]
     pub endpoint: Option<String>,
-    /// Permanently remove the workspace index.
+    /// Permanently remove the workspace index and its saved storage location.
     #[schemars(extend("type" = "boolean"))]
     pub drop: Option<bool>,
     /// Single embedding model for this workspace; this version indexes text only.
@@ -1893,6 +1895,16 @@ impl IndexInput {
         };
         Ok(IndexToolRequest::Index {
             options: Box::new(IndexOptions {
+                index_dir: self
+                    .index_dir
+                    .map(|path| {
+                        let path = PathBuf::from(path);
+                        if !path.is_absolute() {
+                            return Err("indexDir must be an absolute directory".to_owned());
+                        }
+                        Ok(path)
+                    })
+                    .transpose()?,
                 root: Some(root),
                 rebuild: self.rebuild.unwrap_or(false),
                 graph_indexing: self.graph_indexing,
@@ -1918,7 +1930,8 @@ impl IndexInput {
     }
 
     fn has_index_options(&self) -> bool {
-        self.api_key.is_some()
+        self.index_dir.is_some()
+            || self.api_key.is_some()
             || self.device.is_some()
             || self.endpoint.is_some()
             || self.embedding.is_some()
@@ -2938,6 +2951,28 @@ mod tests {
                 }))
                 .is_err()
             );
+        }
+    }
+
+    #[test]
+    fn index_storage_requires_an_absolute_path_and_cannot_be_used_with_drop() {
+        let storage = std::env::temp_dir().join("external-index");
+        let mut input = index_input();
+        input.index_dir = Some(storage.to_string_lossy().into_owned());
+        let IndexToolRequest::Index { options, .. } =
+            input.into_request().expect("external storage")
+        else {
+            panic!("index request");
+        };
+        assert_eq!(options.index_dir.as_deref(), Some(storage.as_path()));
+        for (path, drop) in [
+            ("relative/index".to_owned(), false),
+            (storage.to_string_lossy().into_owned(), true),
+        ] {
+            let mut input = index_input();
+            input.index_dir = Some(path);
+            input.drop = Some(drop);
+            assert!(input.into_request().is_err());
         }
     }
 
@@ -4194,6 +4229,7 @@ mod tests {
 
     fn index_input() -> IndexInput {
         IndexInput {
+            index_dir: None,
             graph_indexing: None,
             fts_lang: None,
             fts_tokenizer: None,

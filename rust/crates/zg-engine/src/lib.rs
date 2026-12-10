@@ -269,6 +269,9 @@ impl Default for ZvecGrep {
     }
 }
 
+/// Shared storage location resolution and registration for execution adapters.
+pub use workspace::location as workspace_location;
+
 #[cfg(test)]
 mod tests {
     use super::{EngineRuntimeSnapshot, ZvecGrep};

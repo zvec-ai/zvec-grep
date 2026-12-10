@@ -134,6 +134,10 @@ impl WorkspaceRuntimeManager {
 }
 
 impl WorkspaceRuntime {
+    pub(super) fn can_relocate(&self) -> bool {
+        lock(&self.lifecycle).active == 0
+    }
+
     pub(super) fn retire(&self) {
         lock(&self.lifecycle).retired = true;
     }

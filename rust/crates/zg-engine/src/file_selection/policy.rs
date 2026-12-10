@@ -29,7 +29,7 @@ const IGNORE_NAMES: [&str; 3] = [".gitignore", ".ignore", ".rgignore"];
 #[derive(Debug)]
 pub(crate) struct ScanPolicy {
     root: PathBuf,
-    index_path: PathBuf,
+    storage: crate::workspace::location::StorageExclusions,
     options: ScanRules,
     ignore_files: Vec<PathBuf>,
     matcher: GlobMatcher,
@@ -88,8 +88,7 @@ impl ScanPolicy {
         let control_paths = control_paths(root, options.use_default_ignores(), &ignore_files);
         let policy = Self {
             root: root.to_path_buf(),
-            index_path: std::fs::canonicalize(root.join(".zvec-grep"))
-                .unwrap_or_else(|_| root.join(".zvec-grep")),
+            storage: crate::workspace::location::StorageExclusions::new(root)?,
             options: options.clone(),
             ignore_files,
             matcher,
@@ -119,10 +118,7 @@ impl ScanPolicy {
         directory: bool,
         ancestors: Ancestors,
     ) -> Result<bool, HostError> {
-        if path.starts_with(&self.index_path)
-            || (self.options.follow_symlinks()
-                && std::fs::canonicalize(path).is_ok_and(|path| path.starts_with(&self.index_path)))
-        {
+        if self.storage.contains(path, self.options.follow_symlinks()) {
             return Ok(false);
         }
         let Ok(relative) = path.strip_prefix(&self.root) else {

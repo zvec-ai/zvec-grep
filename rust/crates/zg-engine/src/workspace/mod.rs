@@ -6,6 +6,7 @@ use crate::{EngineError, domain::WorkspaceLayout};
 
 pub(crate) mod credentials;
 pub(crate) mod index;
+pub mod location;
 pub(crate) mod lock;
 pub(crate) mod manifest;
 
@@ -23,7 +24,7 @@ pub(crate) fn find_nearest_workspace(
     let mut root = directory.to_path_buf();
     loop {
         let layout = WorkspaceLayout::new(&root)?;
-        if layout.has_manifest()? || layout.has_build_record()? {
+        if location::is_registered(&root)? || layout.has_manifest()? || layout.has_build_record()? {
             return Ok(Some((root, layout)));
         }
         if layout.has_index_data()? {
