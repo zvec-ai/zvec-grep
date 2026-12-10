@@ -26,7 +26,7 @@ Page numbers are one-based physical pages. Rectangles retain LiteParse's raw
 along with each page's dimensions. Separate regions are preserved without
 normalizing or merging them into a larger rectangle.
 
-Indexed results report the entity's pages; [direct search](../../pipelines/direct_search/README.md)
+Indexed results report the entity's pages; [direct search](../../../pipelines/direct_search/README.md)
 reports the actual match pages, excluding context-only pages. Full previews
 return the complete entity. CLI detail previews group raw boxes and page
 dimensions by page without exposing internal block identifiers.
@@ -38,6 +38,6 @@ back to native text. Invalid predictions are discarded before text filtering.
 PDFium is still required for native parsing. A file commits its complete
 extraction or fails; other files continue indexing.
 
-See [native builds](../../../../../docs/development/building.md#native-runtime-downloads-and-overrides)
-for PDFium preparation and [validation](../../../../../docs/development/validation.md)
+See [native builds](../../../../../../docs/development/building.md#native-runtime-downloads-and-overrides)
+for PDFium preparation and [validation](../../../../../../docs/development/validation.md)
 for extraction and packaged-runtime checks.

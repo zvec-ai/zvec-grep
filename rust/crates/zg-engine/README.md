@@ -235,7 +235,7 @@ this boundary when setup submits a background build.
 | [API](src/api/mod.rs) and [service](src/service.rs) | Public options and results; operation dispatch behind `ZvecGrep`. |
 | [Domain](src/domain/README.md) | defines shared data types for workspaces, sources, content, entities, and metadata. |
 | [File selection](src/file_selection/README.md) | Scan/watch policies and query filters. |
-| [Extraction](src/extraction/mod.rs) and [lexical search](src/lexical/mod.rs) | File preparation, source-preserving extraction and direct ripgrep search; [PDF](src/extraction/pdf/README.md) conversion and provenance. |
+| [Extraction](src/extraction/mod.rs) and [lexical search](src/lexical/mod.rs) | File preparation, source-preserving extraction and direct ripgrep search; [PDF](src/extraction/extractors/pdf/README.md) conversion and provenance. |
 | [Pipelines](src/pipelines/README.md) | Indexing, indexed retrieval, and direct search; [ranking](src/pipelines/indexed_search/ranking/README.md) combines retrieval evidence. |
 | [Models](src/models/mod.rs) | Model catalogs, embedding and layout backends, downloads, and reusable runtimes. |
 | [Storage](src/storage/mod.rs) and [workspace](src/workspace/README.md) | Collection schemas and operations; workspace discovery, manifests, locks, and publication. |

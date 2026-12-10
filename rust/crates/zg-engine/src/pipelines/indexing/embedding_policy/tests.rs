@@ -141,6 +141,7 @@ async fn formats_share_index_detection_and_do_not_count_ambiguous_files_twice() 
     write(root, "page.html", "<p>example</p>");
     write(root, "config.yaml", "key: value\n");
     write(root, "image.png", [1, 2, 3, 4]);
+    write(root, "drawing.odg", "drawing");
     write(root, "binary.unknown", [0, 1, 2, 3]);
     write(root, "empty.md", "");
     write(root, "oversized.rs", vec![b' '; 1024 * 1024 + 1]);

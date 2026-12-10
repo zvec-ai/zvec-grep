@@ -16,12 +16,14 @@ use crate::{
     },
     config,
     domain::{FileCategory, FileFormat, IndexDescriptor, ScanRules, Workspace},
-    extraction::{SourceKind, source_kind},
     file_selection::ScanPolicy,
     models::{ModelError, ResolveEmbeddingReferenceOptions, resolve_embedding_reference},
 };
 
-use super::pipeline::{TimedScan, default_file_size_limit, map_host_error, throw_if_cancelled};
+use super::{
+    pipeline::{TimedScan, default_file_size_limit, map_host_error, throw_if_cancelled},
+    supports_text_indexing,
+};
 
 pub(super) const CODE_MODEL: &str = "local/potion-code-16m-v2";
 const TEXT_MODEL: &str = "local/bekko-256-int8";
@@ -165,26 +167,19 @@ pub(super) async fn analyze(
                 other_files += 1;
                 continue;
             };
-            if !matches!(
-                source_kind(&formats),
-                Some(SourceKind::Text | SourceKind::Pdf)
-            ) || file.size_bytes
-                > scan
-                    .max_file_size_bytes()
-                    .unwrap_or_else(|| default_file_size_limit(&formats))
+            if !supports_text_indexing(&formats)
+                || file.size_bytes
+                    > scan
+                        .max_file_size_bytes()
+                        .unwrap_or_else(|| default_file_size_limit(&formats))
                 || file.size_bytes == 0
             {
                 continue;
             }
-            let has = |category| {
-                formats
-                    .iter()
-                    .any(|format| format.categories().contains(&category))
-            };
             let evidence = match (
-                has(FileCategory::Code),
-                has(FileCategory::Document),
-                has(FileCategory::Data),
+                FileCategory::Code.matches_any(&formats),
+                FileCategory::Document.matches_any(&formats),
+                FileCategory::Data.matches_any(&formats),
             ) {
                 (true, false, false) => &mut code,
                 (false, true, false) => &mut text,

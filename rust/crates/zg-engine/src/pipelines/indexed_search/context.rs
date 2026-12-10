@@ -868,12 +868,13 @@ mod tests {
         };
         for newline in ["", "\n", "\r\n"] {
             let source = format!("# Heading\nprefix {} needle{newline}", "x".repeat(5_000));
+            let relative_path = SourcePath::new("sample.md").expect("source path");
             let input = TextSource {
-                relative_path: SourcePath::new("sample.md").expect("source path"),
-                formats: vec![FileFormat::Markdown],
-                text: source.clone(),
+                relative_path: relative_path.as_path(),
+                formats: &[FileFormat::Markdown],
+                text: &source,
             };
-            let extracted = extract_for_indexing(&input, ChunkOptions::default())
+            let extracted = extract_for_indexing(input, ChunkOptions::default())
                 .expect("default Markdown extraction")
                 .fragments
                 .remove(0);
@@ -882,12 +883,7 @@ mod tests {
                 .expect("entity ID");
             let fragment = EntityFragment {
                 id: FragmentId::new(&id, 0),
-                range: extracted
-                    .fragments
-                    .last()
-                    .expect("EOF fragment")
-                    .range
-                    .clone(),
+                range: extracted.fragments.last().expect("EOF fragment").clone(),
             };
             let Range::Byte(bytes) = fragment.range else {
                 panic!("chunked source")
@@ -904,7 +900,7 @@ mod tests {
                 .expect("entity"),
                 file: FileRecord::new(
                     file_id,
-                    input.relative_path,
+                    relative_path,
                     FileSnapshot {
                         size_bytes: source.len() as u64,
                         modified_epoch_ms: None,

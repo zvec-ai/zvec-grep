@@ -228,37 +228,6 @@ impl PdfSourceMap {
         }
         Ok(())
     }
-
-    /// Selects an entity or fragment and rebases its source parts.
-    pub(crate) fn slice(&self, range: Range<usize>, text: &str) -> EngineResult<Self> {
-        if range.start > range.end || range.end > self.text_len || range.len() != text.len() {
-            return Err(EngineError::invalid_argument(
-                "invalid PDF source selection",
-            ));
-        }
-        let parts = self
-            .parts
-            .iter()
-            .filter_map(|part| {
-                let start = part.range.start.max(range.start);
-                let end = part.range.end.min(range.end);
-                (start < end).then(|| PdfSourcePart {
-                    range: start - range.start..end - range.start,
-                    block: part.block.clone(),
-                })
-            })
-            .collect();
-        let selected = Self {
-            markdown_start: self
-                .markdown_start
-                .checked_add(range.start)
-                .ok_or_else(|| EngineError::invalid_argument("PDF source offset overflow"))?,
-            text_len: text.len(),
-            parts,
-        };
-        selected.validate(text)?;
-        Ok(selected)
-    }
 }
 
 #[cfg(test)]

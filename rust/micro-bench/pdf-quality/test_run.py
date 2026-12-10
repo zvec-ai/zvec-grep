@@ -279,18 +279,19 @@ class ExtractionTests(unittest.TestCase):
         self.pdf = self.root / "sample.pdf"
         self.pdf.write_bytes(b"%PDF test input")
         self.sample = {"id": "sample", "pdf": self.pdf, "pdf_sha256": runner.sha256(self.pdf)}
+        self.command = [str(self.root / "binary"), "--exact", "fixture", "--ignored", "--nocapture"]
 
     def test_modified_pdf_is_rejected_before_extraction(self):
         self.pdf.write_bytes(b"Different PDF bytes")
         with patch.object(runner.subprocess, "run") as process:
             with self.assertRaisesRegex(ValueError, "checksum mismatch"):
-                runner.extract(self.root / "binary", self.sample, self.root / "modified", {}, 1)
+                runner.extract(self.command, self.sample, self.root / "modified", {}, 1)
         process.assert_not_called()
 
     def test_timeout_retains_failed_document_and_wall_time(self):
         output = self.root / "timeout"
         with patch.object(runner.subprocess, "run", side_effect=subprocess.TimeoutExpired("extractor", 1)):
-            row = runner.extract(self.root / "binary", self.sample, output, {}, 1)
+            row = runner.extract(self.command, self.sample, output, {}, 1)
         self.assertFalse(row["success"])
         self.assertIsNone(row["returncode"])
         self.assertNotIn("conversion_seconds", row)
@@ -300,7 +301,7 @@ class ExtractionTests(unittest.TestCase):
 
     def test_zero_exit_without_required_output_is_failure(self):
         with patch.object(runner.subprocess, "run", return_value=SimpleNamespace(returncode=0)):
-            row = runner.extract(self.root / "binary", self.sample, self.root / "empty", {}, 1)
+            row = runner.extract(self.command, self.sample, self.root / "empty", {}, 1)
         self.assertFalse(row["success"])
         self.assertNotIn("prediction_sha256", row)
 
