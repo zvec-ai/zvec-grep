@@ -12,6 +12,8 @@ contains the legacy TypeScript implementation.
 - [npm installation](npm/meta/README.md): native packages distributed through npm.
 - [Agent integration](https://zvec.org/en/docs/zvec-grep/agents/): client configuration.
 
+Run `zg --index --rebuild` after upgrading to pick up Python module-level variables in an existing index.
+
 ## Develop
 
 Run development commands from the workspace directory:

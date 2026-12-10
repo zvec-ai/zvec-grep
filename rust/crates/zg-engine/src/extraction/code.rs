@@ -1,5 +1,7 @@
 mod adapter;
 mod outline;
+mod python;
+mod python_chunks;
 
 pub(crate) use outline::code_outline;
 
@@ -233,16 +235,26 @@ fn assemble_output(
         entity_heads.push(output.len());
         append_entity(source, entity, max_chars, overlap_chars, &mut output);
     }
-    // Anonymous retrieval chunks follow the symbols, preserving graph ordinals.
-    append_code_gaps(
-        source,
-        entities,
-        tree.root_node(),
-        code_format,
-        max_chars,
-        overlap_chars,
-        &mut output,
-    );
+    // Retrieval-only entities follow the walked declarations so graph ordinals stay stable.
+    if code_format == FileFormat::Python {
+        python::append_module_variables(
+            tree.root_node(),
+            source,
+            max_chars,
+            overlap_chars,
+            &mut output,
+        );
+    } else {
+        append_code_gaps(
+            source,
+            entities,
+            tree.root_node(),
+            code_format,
+            max_chars,
+            overlap_chars,
+            &mut output,
+        );
+    }
     if output.is_empty() {
         // A file that declares no entity the walk could bound still describes
         // its translation units when it carries preprocessor directives — a
@@ -3933,6 +3945,114 @@ public class Service {
             })
             .collect::<Vec<_>>();
         assert_eq!(names, ["limit", "run"]);
+    }
+
+    #[test]
+    fn python_adds_only_module_bindings_to_existing_symbols() {
+        let source = test_source(
+            FileFormat::Python,
+            "args.py",
+            &[
+                "import argparse",
+                "HELP = '''--build=missing",
+                "--build=cascade'''",
+                "TEMPLATE = '''class Recipe:''' + HEADER + '''\r\n    pass'''",
+                "STATUS = 'Newer'",
+                "OFFSET = -(0x10)",
+                "alias = OPTIONS = {'recipe.py': TEMPLATE}",
+                "first, *rest = values",
+                "settings.mode = 'attribute'",
+                "settings['key'] = 99",
+                "register('startup')",
+                "class Checker:",
+                "    messages = OPTIONS",
+                "def check():",
+                "    local = 'inside'",
+            ]
+            .join("\r\n"),
+        );
+        for graph in [false, true] {
+            let output = super::extract_for_indexing(&source, ChunkOptions::default(), graph)
+                .expect("Python extraction");
+            assert_eq!(output.fragments.len(), 10);
+            assert_eq!(named(&output.fragments, "Checker").index, 0);
+            assert_eq!(named(&output.fragments, "check").index, 1);
+            for (name, expected) in [
+                ("HELP", "HELP"),
+                ("TEMPLATE", "TEMPLATE"),
+                ("STATUS", "STATUS = 'Newer'"),
+                ("OFFSET", "OFFSET = -(0x10)"),
+                ("alias", "alias"),
+                ("OPTIONS", "OPTIONS = {'recipe.py': TEMPLATE}"),
+                ("first", "first"),
+                ("rest", "rest"),
+            ] {
+                let variable = named(&output.fragments, name);
+                assert_eq!(variable.content, Content::Code(expected.to_owned()));
+                assert_eq!(variable.fragments.len(), 1);
+                assert!(matches!(
+                    test_metadata(variable),
+                    Some(EntityMetadata::Code(CodeMetadata {
+                        symbol_type: Some(SymbolType::Value),
+                        ..
+                    }))
+                ));
+            }
+            for entity in &output.fragments {
+                assert_source_backed(&source, entity);
+            }
+            assert_eq!(
+                output.graph.map(|g| g.head_fragment_indices),
+                graph.then(|| vec![0, 1])
+            );
+        }
+    }
+
+    #[test]
+    fn python_container_fragments_preserve_entries_and_their_owner() {
+        let pairs = (0..8)
+            .map(|i| format!("'key{i}': ('🍇-{i}', {i})"))
+            .collect::<Vec<_>>();
+        let methods = (0..10)
+            .map(|i| format!("'__method_{i}__'"))
+            .collect::<Vec<_>>();
+        let table = format!(
+            "RULES: dict = ({{{}, 'methods': [{}]}})",
+            pairs.join(", "),
+            methods.join(", ")
+        );
+        for tail in ["", "\r\nclass Checker:\r\n    messages = RULES"] {
+            let source = test_source(FileFormat::Python, "rules.py", &format!("{table}{tail}"));
+            let options = ChunkOptions {
+                max_chunk_chars: Some(64),
+                chunk_overlap_chars: Some(8),
+            };
+            let entities = extract(&source, options).expect("Python extraction");
+            let owner = named(&entities, "RULES");
+            assert_source_backed(&source, owner);
+            assert_eq!(owner.content, Content::Code(table.clone()));
+            let (budget, _) = super::chunk_options_for_metadata(64, 8, owner.metadata.as_ref());
+            let chunks: Vec<_> = owner
+                .fragments
+                .iter()
+                .map(|f| {
+                    let Range::Byte(r) = f.range else {
+                        panic!("expected multiple syntax chunks")
+                    };
+                    let start = usize::try_from(r.start_offset()).expect("fragment start");
+                    let end = usize::try_from(r.end_offset()).expect("fragment end");
+                    let text = &table[start..end];
+                    assert!(crate::utils::utf16_len(text) <= budget);
+                    text
+                })
+                .collect();
+            for entry in pairs.iter().chain(&methods) {
+                assert!(
+                    chunks.iter().any(|s| s.contains(entry.as_str())),
+                    "{entry} split"
+                );
+            }
+        }
     }
 
     #[test]
