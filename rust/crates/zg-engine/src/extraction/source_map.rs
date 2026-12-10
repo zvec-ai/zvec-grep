@@ -53,10 +53,6 @@ impl SourceMap for TextSourceMap<'_> {
 /// location. Slicing clips only `text_range`: a block location stays a whole block,
 /// rather than implying character-level geometry or affine source offsets.
 #[derive(Clone, Debug, Eq, PartialEq)]
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "Opt-in mapping for converted-format adapters.")
-)]
 pub(super) struct SourcePart<L> {
     pub text_range: Range<usize>,
     pub location: L,
@@ -72,20 +68,12 @@ pub(super) struct SourcePart<L> {
 /// and retain their position in that original document. No serialization or
 /// domain range representation is imposed on callers.
 #[derive(Clone, Debug, Eq, PartialEq)]
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "Opt-in mapping for converted-format adapters.")
-)]
 pub(super) struct SegmentSourceMap<'text, L> {
     text: &'text str,
     text_start: usize,
     parts: Vec<SourcePart<L>>,
 }
 
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "Opt-in mapping for converted-format adapters.")
-)]
 impl<'text, L> SegmentSourceMap<'text, L> {
     pub(super) fn new(text: &'text str, parts: Vec<SourcePart<L>>) -> EngineResult<Self> {
         let mut previous_start = 0;

@@ -11,7 +11,7 @@ use tempfile::TempDir;
 
 use crate::domain::{Content, model::EmbeddingMetric};
 use crate::{
-    domain::model::{EmbeddingPurpose, ModelConfig, ModelProgress},
+    domain::model::{EmbeddingPurpose, ModelProgress},
     models::{
         artifacts::ArtifactDownloadProgress,
         catalog::Model2VecConfig,
@@ -34,10 +34,7 @@ async fn matches_typescript_model2vec_oracle_and_reuses_loaded_assets() {
     let dependencies = Arc::new(FixtureDependencies::new(FixtureTokenizerMode::Oracle));
     let model = Model2VecEmbeddingModel::with_dependencies(
         fixture_entry(),
-        ModelConfig {
-            cache_dir: Some(root.path().to_path_buf()),
-            ..ModelConfig::default()
-        },
+        Some(root.path().to_path_buf()),
         dependencies.clone(),
         crate::models::runtime::ModelComputeRuntime::shared(),
     );
@@ -146,10 +143,7 @@ async fn concurrent_embeddings_share_one_lazy_loaded_runtime() {
     let dependencies = Arc::new(FixtureDependencies::new_concurrent());
     let model = Model2VecEmbeddingModel::with_dependencies(
         fixture_entry(),
-        ModelConfig {
-            cache_dir: Some(root.path().to_path_buf()),
-            ..ModelConfig::default()
-        },
+        Some(root.path().to_path_buf()),
         dependencies.clone(),
         crate::models::runtime::ModelComputeRuntime::shared(),
     );
@@ -195,10 +189,7 @@ async fn reports_truncation_and_validates_inputs_like_typescript() {
     entry.max_input_tokens = 2;
     let model = Model2VecEmbeddingModel::with_dependencies(
         entry,
-        ModelConfig {
-            cache_dir: Some(root.path().to_path_buf()),
-            ..ModelConfig::default()
-        },
+        Some(root.path().to_path_buf()),
         dependencies,
         crate::models::runtime::ModelComputeRuntime::shared(),
     );
@@ -253,10 +244,7 @@ async fn excludes_cached_artifacts_from_download_progress_like_typescript() {
     let dependencies = Arc::new(FixtureDependencies::new(FixtureTokenizerMode::Oracle));
     let model = Model2VecEmbeddingModel::with_dependencies(
         fixture_entry(),
-        ModelConfig {
-            cache_dir: Some(root.path().to_path_buf()),
-            ..ModelConfig::default()
-        },
+        Some(root.path().to_path_buf()),
         dependencies.clone(),
         crate::models::runtime::ModelComputeRuntime::shared(),
     );
@@ -306,10 +294,7 @@ async fn rejects_out_of_range_token_ids_like_typescript() {
     let dependencies = Arc::new(FixtureDependencies::new(FixtureTokenizerMode::OutOfRange));
     let model = Model2VecEmbeddingModel::with_dependencies(
         fixture_entry(),
-        ModelConfig {
-            cache_dir: Some(root.path().to_path_buf()),
-            ..ModelConfig::default()
-        },
+        Some(root.path().to_path_buf()),
         dependencies,
         crate::models::runtime::ModelComputeRuntime::shared(),
     );
@@ -336,10 +321,7 @@ async fn rejects_cancelled_embeddings_without_corrupting_the_loaded_runtime() {
     let dependencies = Arc::new(FixtureDependencies::new(FixtureTokenizerMode::Oracle));
     let model = Model2VecEmbeddingModel::with_dependencies(
         fixture_entry(),
-        ModelConfig {
-            cache_dir: Some(root.path().to_path_buf()),
-            ..ModelConfig::default()
-        },
+        Some(root.path().to_path_buf()),
         dependencies.clone(),
         crate::models::runtime::ModelComputeRuntime::shared(),
     );

@@ -17,15 +17,17 @@ fn acquire(
 ) -> Arc<ModelRuntimeLease> {
     Arc::new(
         manager
-            .acquire(ModelRuntimeRequest::new(
-                &config.reference,
-                ModelConfig {
-                    cache_dir: Some(config.cache.clone()),
-                    device: Some(config.device),
-                    ..Default::default()
-                },
-                Some(budget),
-            ))
+            .acquire(
+                ModelRuntimeRequest::new(
+                    &config.reference,
+                    ModelConfig {
+                        device: Some(config.device),
+                        ..Default::default()
+                    },
+                    Some(budget),
+                )
+                .with_cache_dir(Some(config.cache.clone())),
+            )
             .expect("shared runtime lease"),
     )
 }

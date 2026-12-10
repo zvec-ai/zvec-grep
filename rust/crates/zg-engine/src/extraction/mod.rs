@@ -2,6 +2,7 @@
 
 mod chunking;
 mod code;
+mod csharp;
 mod graph;
 mod image;
 mod markdown;

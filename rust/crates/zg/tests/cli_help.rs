@@ -128,17 +128,11 @@ fn index_help_distinguishes_explicit_indexing_from_automatic_search_indexing() {
         "{help}"
     );
     assert!(
-        help.contains("Rebuilds reuse readable stored settings"),
+        help.contains("Rebuilding a compatible index keeps saved"),
         "{help}"
     );
     assert!(
-        help.contains(
-            "including v2 embedding, scan and graph configuration; explicit options override"
-        ),
-        "{help}"
-    );
-    assert!(
-        help.contains("If settings cannot be read, supply them again"),
+        help.contains("zg --index --rebuild with the options you want. It uses new-index defaults"),
         "{help}"
     );
     assert!(

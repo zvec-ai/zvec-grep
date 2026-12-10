@@ -71,12 +71,15 @@ fn load_credentials_key(
     })
 }
 
-pub(crate) fn delete_credentials_key(layout: &WorkspaceLayout) -> EngineResult<()> {
+pub(crate) fn delete_credentials_key(layout: &WorkspaceLayout) -> EngineResult<bool> {
     let key_path = layout.credentials_key_path();
     reject_symlink(key_path)?;
     match fs::remove_file(key_path) {
-        Ok(()) => sync_directory(layout.storage_dir()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Ok(()) => {
+            sync_directory(layout.storage_dir())?;
+            Ok(true)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(EngineError::from_io("remove credentials key", &error)),
     }
 }
@@ -143,7 +146,7 @@ mod tests {
     #[test]
     fn credentials_round_trip() {
         let directory = tempfile::tempdir().expect("directory");
-        let layout = WorkspaceLayout::new(directory.path().join(".zvec-grep")).expect("layout");
+        let layout = WorkspaceLayout::new(directory.path()).expect("layout");
         fs::create_dir(layout.storage_dir()).expect("storage directory");
 
         let original = encrypt_api_key(&layout, "remote/model", "secret").expect("encrypt");
@@ -168,7 +171,7 @@ mod tests {
     #[test]
     fn invalid_credentials_are_rejected() {
         let directory = tempfile::tempdir().expect("directory");
-        let layout = WorkspaceLayout::new(directory.path().join(".zvec-grep")).expect("layout");
+        let layout = WorkspaceLayout::new(directory.path()).expect("layout");
         fs::create_dir(layout.storage_dir()).expect("storage directory");
 
         for value in ["", " \t\n"] {

@@ -281,7 +281,7 @@ impl ReadSessionLease {
         let graph_enabled = workspace
             .index()
             .descriptor()
-            .is_some_and(IndexDescriptor::graph_indexing);
+            .is_some_and(IndexDescriptor::graph);
         match cache {
             Some(cache) => cache.acquire(
                 layout,
