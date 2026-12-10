@@ -576,3 +576,89 @@ async fn csharp_dotted_namespace_changes_requeue_unchanged_alias_callers() {
         check_indexed_queries(&root, true, "dotted namespace rebuild", &queries).await;
     }
 }
+
+#[tokio::test]
+async fn csharp_linked_sources_follow_the_return_type_at_the_declaration() {
+    check_case(Case {
+        name: "csharp_linked_sources_follow_the_return_type_at_the_declaration",
+        files: vec![
+            SourceFile { path: "Directory.Build.props", source: r"<Project><PropertyGroup><Common>$(MSBuildThisFileDirectory)Shared\</Common></PropertyGroup></Project>" },
+            SourceFile { path: "App/App.csproj", source: r#"<Project>
+<ItemGroup Condition="'$(Stub)' != 'true'"><Compile Include="$(Common)**\*.cs" /></ItemGroup>
+<ItemGroup Condition="'$(Stub)' == 'true'"><Compile Remove="**\*.cs" /><Compile Include="Stub.cs" /></ItemGroup>
+</Project>"# },
+            SourceFile { path: "src/runtime.d.ts", source: "interface IDisposable { dispose(): void; }" },
+            SourceFile { path: "Other/IDisposable.cs", source: "class IDisposable {}" },
+            SourceFile { path: "Shared/Models/Address.cs", source: r"namespace Models;
+class Address { public int Port() => 1; public static Address Copy() => new Address(); }
+class Context : System.IDisposable {
+    public void Dispose() {}
+    protected Address? Read() => Address.Copy();
+}" },
+            SourceFile { path: "App/Parent.cs", source: "using Models; namespace Client; partial class Request : Context {}" },
+            SourceFile { path: "App/Request.cs", source: r"namespace Client;
+class Simple {
+    Models.Address Local { get; }
+    int Direct() => Local.Port();
+}
+partial class Request {
+    Models.Address Local { get; }
+    int Direct() => Local.Port();
+    int ViaBase() { var addr = Read(); return addr.Port(); }
+    int Shadow(System.Func<Other> Read) { var addr = Read(); return addr.Port(); }
+}
+class Other { public int Port() => 2; }" },
+            SourceFile { path: "App/Stub.cs", source: "class Stub { void Skip(Models.Address a){ a.Port(); } }" },
+            SourceFile { path: "Other/Other.csproj", source: "<Project/>" },
+            SourceFile { path: "Other/Decoy.cs", source: "class Decoy { void Skip(Models.Address a){ a.Port(); } }" },
+        ],
+        queries: vec![
+            Query {operation:"callers", symbol:"Models::Address::Port",expected:json!([{"name":"Models::Address::Port","edges":[{"symbol":{"name":"Client::Simple::Direct"}},{"symbol":{"name":"Client::Request::Direct"}},{"symbol":{"name":"Client::Request::ViaBase"}}]}]), ..Query::default()},
+            Query {operation:"callers", symbol:"Models::Address::Copy",expected:json!([{"name":"Models::Address::Copy","edges":[{"symbol":{"name":"Models::Context::Read"}}]}]), ..Query::default()},
+        ]
+    }).await;
+}
+
+#[tokio::test]
+async fn csharp_conditional_constructors_bind_only_the_unconditional_type() {
+    check_case(Case {
+        name: "csharp_conditional_constructors_bind_only_the_unconditional_type",
+        files: vec![SourceFile {path:"Token.cs",source:r"class Token {
+#if MODERN
+    public Token(string[] parts) {}
+#else
+    public Token(System.Collections.Generic.IEnumerable<string> parts) {}
+#endif
+}
+class User { void Build(string[] parts) { new Token(parts); } }
+class Decoy { public Decoy(int i){} public Decoy(string s){} }
+class Ambiguous { void Build(){ new Decoy(1); } }"}],
+        queries:vec![
+            Query {operation:"callees",symbol:"User::Build",expected:json!([{"name":"User::Build","edges":[{"symbol":{"name":"Token"},"line":8}]}]), ..Query::default()},
+            Query {operation:"callees",symbol:"Ambiguous::Build",expected:json!([{"name":"Ambiguous::Build","edges":[]}]), ..Query::default()},
+        ],
+    }).await;
+}
+
+#[tokio::test]
+async fn csharp_alias_and_ambiguous_factory_never_select_an_outer_namesake() {
+    check_case(Case {
+        name: "csharp_alias_and_ambiguous_factory_never_select_an_outer_namesake",
+        files: vec![
+            SourceFile {path:"Types.cs",source:r"namespace N;
+class Address { public static void Copy() {} public void Port() {} }
+class Base { protected class Address { public static void Copy() {} } }
+class Root {
+    Address Read(int n=0) => new Address();
+    Address Read(string s=null) => new Address();
+    void Use() { var addr = Read(); addr.Port(); }
+}"},
+            SourceFile {path:"Base.cs",source:"using IDisposable = N.Base; namespace N; partial class Owner : IDisposable {}"},
+            SourceFile {path:"Site.cs",source:"namespace N; partial class Owner { void Run() { Address.Copy(); } }"},
+        ],
+        queries:vec![
+            Query {operation:"callers",symbol:"N::Address::Copy",expected:json!([{"name":"N::Address::Copy","edges":[]}]), ..Query::default()},
+            Query {operation:"callers",symbol:"N::Address::Port",expected:json!([{"name":"N::Address::Port","edges":[]}]), ..Query::default()},
+        ],
+    }).await;
+}
