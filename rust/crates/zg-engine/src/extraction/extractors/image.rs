@@ -2,11 +2,7 @@ use crate::domain::{Content, ImageContent, Range};
 
 use crate::extraction::ExtractedEntity;
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "Image preparation is wired next")
-)]
-pub(super) fn extract(content: ImageContent) -> Vec<ExtractedEntity> {
+pub(in crate::extraction) fn extract(content: ImageContent) -> Vec<ExtractedEntity> {
     vec![ExtractedEntity {
         source_range: Range::Full,
         source_map: None,

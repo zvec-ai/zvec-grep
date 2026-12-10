@@ -45,7 +45,7 @@ pub(crate) trait PdfExtractionPort: Send + Sync {
     async fn convert(
         &self,
         path: &SourcePath,
-        bytes: Arc<[u8]>,
+        bytes: Vec<u8>,
         signal: CancellationToken,
         on_progress: Option<Arc<dyn Fn(ModelProgress) + Send + Sync>>,
     ) -> Result<PdfMarkdownSource, PdfExtractionError>;
@@ -71,7 +71,7 @@ impl PdfExtractionPort for PdfExtractionService {
     async fn convert(
         &self,
         path: &SourcePath,
-        bytes: Arc<[u8]>,
+        bytes: Vec<u8>,
         signal: CancellationToken,
         on_progress: Option<Arc<dyn Fn(ModelProgress) + Send + Sync>>,
     ) -> Result<PdfMarkdownSource, PdfExtractionError> {

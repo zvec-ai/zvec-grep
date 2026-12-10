@@ -3,19 +3,17 @@
 mod chunking;
 mod embedding_input;
 mod extractors;
-mod preparation;
+mod service;
 mod source_map;
 #[cfg(test)]
 mod tests;
 mod types;
 
-// File preparation.
-pub(crate) use preparation::ExtractionError;
-pub(crate) use preparation::ExtractionOperation;
-pub(crate) use preparation::ExtractionPort;
-pub(crate) use preparation::ExtractionRequest;
-pub(crate) use preparation::ExtractionService;
-pub(crate) use preparation::supports;
+// Extraction service.
+pub(crate) use service::ExtractionOperation;
+pub(crate) use service::ExtractionRequest;
+pub(crate) use service::ExtractionService;
+pub(crate) use service::supports;
 
 // Extraction inputs and results.
 pub(crate) use extractors::extract;

@@ -11,7 +11,7 @@ async fn pdf_conversion_honors_cancellation_before_native_work() {
     let result = service
         .convert(
             &SourcePath::new("cancelled.pdf").expect("valid test fixture"),
-            Arc::from(&b"invalid PDF"[..]),
+            b"invalid PDF".to_vec(),
             signal,
             None,
         )
@@ -34,7 +34,7 @@ async fn pdf_corruption_does_not_download_or_load_models() {
     let result = service
         .convert(
             &SourcePath::new("invalid.pdf").expect("valid test fixture"),
-            Arc::from(&b"invalid PDF"[..]),
+            b"invalid PDF".to_vec(),
             tokio_util::sync::CancellationToken::new(),
             None,
         )
@@ -63,7 +63,7 @@ async fn pdf_native_layout_smoke() {
     let result = service
         .convert(
             &SourcePath::new("sample.pdf").expect("valid test fixture"),
-            std::fs::read(input).expect("valid test fixture").into(),
+            std::fs::read(input).expect("valid test fixture"),
             tokio_util::sync::CancellationToken::new(),
             None,
         )

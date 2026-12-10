@@ -40,7 +40,7 @@ use crate::{
         model::{EmbeddingModelInfo, EmbeddingPurpose, EmbeddingResult},
     },
     extraction::{
-        ExtractedEntity, ExtractionError, ExtractionOperation, ExtractionPort, ExtractionRequest,
+        ExtractedEntity, ExtractionOperation, ExtractionRequest, ExtractionService,
         vector_content_for_fragment,
     },
     file_selection::ScanPolicy,
@@ -49,7 +49,7 @@ use crate::{
         ModelRuntimeLease,
     },
     storage::types::IndexedFragment,
-    utils::{DecodeFailure, collapse_whitespace, sha256_hex},
+    utils::{collapse_whitespace, sha256_hex},
 };
 
 use super::{
@@ -131,7 +131,7 @@ pub(crate) struct IndexingContext<'context> {
     pub workspace: &'context Workspace,
     pub storage: &'context dyn IndexStorage,
     pub scanner: &'context dyn WorkspaceScannerPort,
-    pub extractor: &'context dyn ExtractionPort,
+    pub extractor: &'context ExtractionService,
     pub embedding_models: &'context [&'context dyn IndexEmbeddingRuntime],
     pub embedding_concurrency: Option<usize>,
     pub on_progress: Option<IndexProgressReporter>,
@@ -139,21 +139,24 @@ pub(crate) struct IndexingContext<'context> {
     pub changes: &'context [WorkspaceChange],
 }
 
+struct IndexOperationState<'a> {
+    extraction: ExtractionOperation<'a>,
+    timings: TimingCollector,
+    model_prepared: bool,
+}
+
 pub(crate) async fn index_workspace(
     context: &IndexingContext<'_>,
 ) -> Result<IndexResult, EngineError> {
     validate_context(context)?;
-    let extraction_operation = ExtractionOperation::new(context.extractor);
-    let operation_context = IndexingContext {
-        extractor: &extraction_operation,
-        ..context.clone()
+    let mut operation = IndexOperationState {
+        extraction: context.extractor.start_operation(),
+        timings: TimingCollector::default(),
+        model_prepared: false,
     };
-    let context = &operation_context;
     let started = Instant::now();
-    let mut timings = TimingCollector::default();
-    let mut model_prepared = false;
 
-    let first = run_index_pass(context, &mut timings, None, &[], &mut model_prepared).await?;
+    let first = run_index_pass(context, &mut operation, None, &[]).await?;
     let mut passes = vec![first];
     if passes[0].stats.files_failed > 0 {
         let succeeded = passes[0].stats.files_indexed;
@@ -175,13 +178,12 @@ pub(crate) async fn index_workspace(
         passes.push(
             run_index_pass(
                 context,
-                &mut timings,
+                &mut operation,
                 Some(ProgressBase {
                     files_succeeded: succeeded,
                     files_total,
                 }),
                 &passes[0].stats.failed_files,
-                &mut model_prepared,
             )
             .await?,
         );
@@ -204,10 +206,12 @@ pub(crate) async fn index_workspace(
     context.storage.finalize_writes().map_err(|error| {
         EngineError::storage_failure(format!("failed to finalize index storage: {error}"))
     })?;
-    timings.record("index_optimize", finalize_started.elapsed(), 1);
+    operation
+        .timings
+        .record("index_optimize", finalize_started.elapsed(), 1);
 
-    let mut result = build_index_result(&passes, started.elapsed(), timings);
-    result.warnings = extraction_operation.warnings();
+    let mut result = build_index_result(&passes, started.elapsed(), operation.timings);
+    result.warnings = operation.extraction.into_warnings();
     if result.files_failed > 0 {
         report(
             context,
@@ -411,10 +415,9 @@ impl ScannedFile {
 
 async fn run_index_pass(
     context: &IndexingContext<'_>,
-    timings: &mut TimingCollector,
+    operation: &mut IndexOperationState<'_>,
     progress_base: Option<ProgressBase>,
     retry_paths: &[PathBuf],
-    model_prepared: &mut bool,
 ) -> Result<IndexPassResult, EngineError> {
     throw_if_cancelled(context.signal.as_ref())?;
     report(
@@ -463,11 +466,15 @@ async fn run_index_pass(
         collect_skips(&snapshot.diagnostics, classification_skips);
     let mut scanned = scope.filter_scanned(root, scanned);
     resolve_scanned_identities(context.storage, &mut scanned)?;
-    timings.record("index_scan", scan_started.elapsed(), scanned.len());
+    operation
+        .timings
+        .record("index_scan", scan_started.elapsed(), scanned.len());
 
     let diff_started = Instant::now();
     let mut diff = compute_diff(scanned, &existing);
-    timings.record("index_diff", diff_started.elapsed(), diff.files_scanned);
+    operation
+        .timings
+        .record("index_diff", diff_started.elapsed(), diff.files_scanned);
     report(
         context,
         IndexProgress {
@@ -487,21 +494,14 @@ async fn run_index_pass(
 
     let delete_started = Instant::now();
     delete_stale_files(context, &diff.deleted)?;
-    timings.record(
+    operation.timings.record(
         "index_delete_stale",
         delete_started.elapsed(),
         diff.deleted.len(),
     );
 
-    let mut stats = index_candidates(
-        context,
-        &control,
-        &mut diff,
-        timings,
-        progress_base,
-        model_prepared,
-    )
-    .await?;
+    let mut stats =
+        index_candidates(context, operation, &control, &mut diff, progress_base).await?;
     // Preparation-time skips join the samples the scan already collected:
     // both describe paths that hold no indexable text.
     skipped.append(&mut stats.skipped);
@@ -691,20 +691,18 @@ type EmbeddingFuture<'context> =
 
 async fn index_candidates(
     context: &IndexingContext<'_>,
+    operation: &mut IndexOperationState<'_>,
     control: &TaskControl,
     diff: &mut DiffPlan,
-    timings: &mut TimingCollector,
     progress_base: Option<ProgressBase>,
-    model_prepared: &mut bool,
 ) -> Result<IndexWriteStats, EngineError> {
     let mut running = FuturesUnordered::new();
     let result = index_candidates_inner(
         context,
+        operation,
         control,
         diff,
-        timings,
         progress_base,
-        model_prepared,
         &mut running,
     )
     .await;
@@ -720,11 +718,10 @@ async fn index_candidates(
 )]
 async fn index_candidates_inner<'context>(
     context: &'context IndexingContext<'context>,
+    operation: &mut IndexOperationState<'_>,
     control: &TaskControl,
     diff: &mut DiffPlan,
-    timings: &mut TimingCollector,
     progress_base: Option<ProgressBase>,
-    model_prepared: &mut bool,
     running: &mut FuturesUnordered<EmbeddingFuture<'context>>,
 ) -> Result<IndexWriteStats, EngineError> {
     let policy =
@@ -762,9 +759,11 @@ async fn index_candidates_inner<'context>(
         let prepared = if let Some(error) = candidate.scanned.detection_error.take() {
             Err(error)
         } else {
-            prepare_candidate(context, control, &candidate).await
+            prepare_candidate(context, &mut operation.extraction, control, &candidate).await
         };
-        timings.record("index_prepare", prepare_started.elapsed(), 1);
+        operation
+            .timings
+            .record("index_prepare", prepare_started.elapsed(), 1);
         throw_if_cancelled(context.signal.as_ref())?;
         let prepared = match prepared {
             Ok(PreparedCandidate::Unchanged(file)) => {
@@ -815,14 +814,16 @@ async fn index_candidates_inner<'context>(
         if prepared.fragments.is_empty() {
             let commit_started = Instant::now();
             let detail = commit_file(context.storage, prepared, Vec::new(), &mut stats)?;
-            timings.record("index_commit", commit_started.elapsed(), 1);
+            operation
+                .timings
+                .record("index_commit", commit_started.elapsed(), 1);
             report_indexing(context, &stats, diff, progress_base, Some(detail), None);
             continue;
         }
 
         if prepared.fragments.len() > max_batch_size {
             if !current_batch.is_empty() {
-                ensure_model_prepared(context, model_prepared).await?;
+                ensure_model_prepared(context, &mut operation.model_prepared).await?;
                 push_embedding(
                     running,
                     std::mem::take(&mut current_batch),
@@ -831,13 +832,13 @@ async fn index_candidates_inner<'context>(
                 );
                 current_fragments = 0;
             }
-            ensure_model_prepared(context, model_prepared).await?;
+            ensure_model_prepared(context, &mut operation.model_prepared).await?;
             push_embedding(running, vec![prepared], context, Arc::clone(&scheduler));
         } else {
             if current_fragments > 0
                 && current_fragments + prepared.fragments.len() > max_batch_size
             {
-                ensure_model_prepared(context, model_prepared).await?;
+                ensure_model_prepared(context, &mut operation.model_prepared).await?;
                 push_embedding(
                     running,
                     std::mem::take(&mut current_batch),
@@ -849,7 +850,7 @@ async fn index_candidates_inner<'context>(
             current_fragments += prepared.fragments.len();
             current_batch.push(prepared);
             if current_fragments == max_batch_size {
-                ensure_model_prepared(context, model_prepared).await?;
+                ensure_model_prepared(context, &mut operation.model_prepared).await?;
                 push_embedding(
                     running,
                     std::mem::take(&mut current_batch),
@@ -863,16 +864,30 @@ async fn index_candidates_inner<'context>(
         if running.len() >= scheduler.task_concurrency()
             && let Some(outcome) = running.next().await
         {
-            apply_embedding_outcome(context, diff, progress_base, timings, &mut stats, outcome)?;
+            apply_embedding_outcome(
+                context,
+                diff,
+                progress_base,
+                &mut operation.timings,
+                &mut stats,
+                outcome,
+            )?;
         }
     }
 
     if !current_batch.is_empty() {
-        ensure_model_prepared(context, model_prepared).await?;
+        ensure_model_prepared(context, &mut operation.model_prepared).await?;
         push_embedding(running, current_batch, context, Arc::clone(&scheduler));
     }
     while let Some(outcome) = running.next().await {
-        apply_embedding_outcome(context, diff, progress_base, timings, &mut stats, outcome)?;
+        apply_embedding_outcome(
+            context,
+            diff,
+            progress_base,
+            &mut operation.timings,
+            &mut stats,
+            outcome,
+        )?;
     }
     throw_if_cancelled(context.signal.as_ref())?;
     Ok(stats)
@@ -1043,39 +1058,31 @@ enum CandidateExtraction {
 
 async fn extract_candidate(
     context: &IndexingContext<'_>,
+    extraction: &mut ExtractionOperation<'_>,
     control: &TaskControl,
     path: &SourcePath,
     formats: &[FileFormat],
     bytes: Vec<u8>,
 ) -> Result<CandidateExtraction, EngineError> {
-    let source = match context
-        .extractor
+    let Some(source) = extraction
         .prepare(ExtractionRequest {
             path,
             formats,
-            bytes: bytes.into(),
+            bytes,
             signal: control.cancellation.clone(),
             on_progress: context
                 .on_progress
                 .clone()
                 .map(model_progress::for_extraction),
         })
-        .await
-    {
-        Ok(source) => source,
-        // Binary content is not something a source index can carry, so a path
-        // holding only bytes is skipped instead of failing the workspace. A
-        // BOM that does not decode is malformed text, which stays a failure.
-        Err(ExtractionError::NoText {
-            failure: DecodeFailure::Binary,
-            ..
-        }) => return Ok(CandidateExtraction::Skipped),
-        Err(error) => return Err(error.into()),
+        .await?
+    else {
+        return Ok(CandidateExtraction::Skipped);
     };
     // The model is read after preparation, so a path with no text leaves the
     // index even when no embedding model is ready yet.
     let model = model_for_content(context, ContentKind::Text)?;
-    let options = index_chunk_options(model.info().max_input_tokens(), Some(source.text()));
+    let options = index_chunk_options(model.info().max_input_tokens(), source.text());
     let graph = context
         .workspace
         .index()
@@ -1089,6 +1096,7 @@ async fn extract_candidate(
 
 async fn prepare_candidate(
     context: &IndexingContext<'_>,
+    extraction: &mut ExtractionOperation<'_>,
     control: &TaskControl,
     candidate: &IndexCandidate,
 ) -> Result<PreparedCandidate, EngineError> {
@@ -1125,6 +1133,7 @@ async fn prepare_candidate(
         .ok_or_else(|| EngineError::internal("index candidate must have a detected format"))?;
     let (extracted, chunk_options) = match extract_candidate(
         context,
+        extraction,
         control,
         file.relative_path(),
         formats,
@@ -3075,7 +3084,7 @@ mod tests {
         async fn convert(
             &self,
             path: &SourcePath,
-            bytes: Arc<[u8]>,
+            bytes: Vec<u8>,
             _signal: CancellationToken,
             _progress: Option<Arc<dyn Fn(crate::domain::model::ModelProgress) + Send + Sync>>,
         ) -> Result<PdfMarkdownSource, PdfExtractionError> {
