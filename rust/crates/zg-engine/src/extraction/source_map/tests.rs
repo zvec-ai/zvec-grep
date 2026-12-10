@@ -276,12 +276,12 @@ fn markdown_entities_can_be_remapped_without_changing_the_extraction_path() {
             assert_eq!(selected.text(), content);
             assert!(!selected.parts().is_empty());
             for fragment in &entity.fragments {
-                let local = if let EntityRange::Byte(range) = &fragment.range {
+                let local = if let EntityRange::Byte(range) = fragment {
                     usize::try_from(range.start_offset()).expect("start")
                         ..usize::try_from(range.end_offset()).expect("end")
                 } else {
                     assert!(
-                        matches!(&fragment.range, EntityRange::Full),
+                        matches!(fragment, EntityRange::Full),
                         "Markdown fragments must keep entity-relative byte coordinates"
                     );
                     0..content.len()

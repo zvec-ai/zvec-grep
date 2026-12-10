@@ -188,15 +188,15 @@ fn parse_structural_source(
 fn collect_structural_fragments(entities: Vec<ExtractedEntity>) -> StructuralSource {
     let mut metadata = HashMap::new();
     let mut fragments = Vec::new();
-    for entity in entities {
+    for (entity_index, entity) in entities.into_iter().enumerate() {
         let Some(value) = entity.metadata else {
             continue;
         };
-        metadata.insert(entity.index, value);
+        metadata.insert(entity_index, value);
         // The full entity remains a structural container for matches spanning
         // several retrieval ranges. It does not create a retrieval fragment.
         fragments.push(StructuralFragment {
-            entity_index: entity.index,
+            entity_index,
             entity_range: entity.source_range.clone(),
             range: entity.source_range.clone(),
         });
@@ -208,7 +208,7 @@ fn collect_structural_fragments(entities: Vec<ExtractedEntity>) -> StructuralSou
         let line_offsets = line_byte_offsets(content);
         for fragment in entity.fragments {
             let (Range::Text(source_range), Range::Byte(local_range)) =
-                (entity.source_range.clone(), fragment.range)
+                (entity.source_range.clone(), fragment)
             else {
                 continue;
             };
@@ -225,7 +225,7 @@ fn collect_structural_fragments(entities: Vec<ExtractedEntity>) -> StructuralSou
                 continue;
             };
             fragments.push(StructuralFragment {
-                entity_index: entity.index,
+                entity_index,
                 entity_range: entity.source_range.clone(),
                 range: Range::Text(range),
             });

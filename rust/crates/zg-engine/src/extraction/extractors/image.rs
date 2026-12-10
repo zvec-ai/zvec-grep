@@ -1,15 +1,18 @@
-use crate::domain::{Content, Range};
+use crate::domain::{Content, ImageContent, Range};
 
-use crate::extraction::{ExtractedEntity, ExtractedEntityFragment, ImageSource};
+use crate::extraction::ExtractedEntity;
 
-pub(super) fn extract(source: &ImageSource) -> Vec<ExtractedEntity> {
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "Image preparation is wired next")
+)]
+pub(super) fn extract(content: ImageContent) -> Vec<ExtractedEntity> {
     vec![ExtractedEntity {
-        index: 0,
         source_range: Range::Full,
         source_map: None,
-        content: Content::Image(source.content.clone()),
+        content: Content::Image(content),
         metadata: None,
-        fragments: vec![ExtractedEntityFragment { range: Range::Full }],
+        fragments: vec![Range::Full],
     }]
 }
 
@@ -17,37 +20,16 @@ pub(super) fn extract(source: &ImageSource) -> Vec<ExtractedEntity> {
 mod tests {
     use super::extract;
     use crate::domain::{Content, FileFormat, ImageContent, Range};
-    use crate::extraction::{
-        ChunkOptions, ImageSource, extract as extract_source, extract_for_indexing, test_content,
-        test_metadata,
-    };
-
-    fn image_source(data: Vec<u8>) -> ImageSource {
-        ImageSource {
-            content: ImageContent::new(data, FileFormat::Png).expect("image content"),
-        }
-    }
+    use crate::extraction::{test_content, test_metadata};
 
     #[test]
     fn preserves_image_bytes_format_and_file_range() {
-        let source = image_source(vec![1, 2, 3]);
-        let fragments = extract(&source);
-        assert_eq!(fragments.len(), 1);
-        assert_eq!(fragments[0].index(), 0);
-        assert_eq!(fragments[0].source_range(), &Range::Full);
-        assert_eq!(test_metadata(&fragments[0]), None);
-        assert_eq!(test_content(&fragments[0]), Content::Image(source.content));
-    }
-
-    #[test]
-    fn source_router_and_indexing_preserve_the_image_fragment() {
-        let source = image_source(vec![4, 5, 6]);
-        let direct = extract_source(&source, ChunkOptions::default()).expect("direct extraction");
-        let indexing = extract_for_indexing(&source, ChunkOptions::default())
-            .expect("indexing extraction")
-            .fragments;
-
-        assert_eq!(indexing.len(), 1);
-        assert_eq!(direct, indexing);
+        let content = ImageContent::new(vec![1, 2, 3], FileFormat::Png).expect("image content");
+        let entities = extract(content.clone());
+        assert_eq!(entities.len(), 1);
+        assert_eq!(entities[0].source_range(), &Range::Full);
+        assert_eq!(entities[0].fragments, vec![Range::Full]);
+        assert_eq!(test_metadata(&entities[0]), None);
+        assert_eq!(test_content(&entities[0]), Content::Image(content));
     }
 }

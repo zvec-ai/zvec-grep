@@ -30,7 +30,7 @@ pub(crate) struct PdfMarkdownSource {
     pub warnings: Vec<String>,
 }
 
-pub(super) fn extract(
+pub(crate) fn extract(
     source: &PdfMarkdownSource,
     options: ChunkOptions,
 ) -> Result<Vec<ExtractedEntity>, EngineError> {

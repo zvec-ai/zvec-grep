@@ -29,8 +29,7 @@ pub(super) fn extract(
     }
     let entities = split_sections(text, &headings)?
         .into_iter()
-        .enumerate()
-        .map(|(index, section)| {
+        .map(|section| {
             let metadata = markdown_metadata(&section);
             let (content_max, content_overlap) =
                 chunk_options_for_metadata(max_chars, overlap_chars, Some(&metadata));
@@ -42,7 +41,6 @@ pub(super) fn extract(
                     .expect("section range refers to source")
                     .to_owned();
             ExtractedEntity {
-                index,
                 source_range: Range::Text(range),
                 source_map: None,
                 fragments: text_fragments(&content, content_max, content_overlap),
@@ -188,7 +186,8 @@ mod tests {
     ) -> Vec<serde_json::Value> {
         entities
             .iter()
-            .map(|entity| {
+            .enumerate()
+            .map(|(index, entity)| {
                 let id = crate::domain::EntityId::new(
                     crate::domain::FileId::new(42),
                     &entity.content,
@@ -202,7 +201,7 @@ mod tests {
                     .fragments
                     .iter()
                     .map(|fragment| {
-                        let content = match fragment.range {
+                        let content = match fragment {
                             Range::Full => text.clone(),
                             Range::Byte(range) => crate::utils::slice_text(
                                 text,
@@ -216,7 +215,7 @@ mod tests {
                             }
                         };
                         serde_json::json!({
-                            "range": fragment.range,
+                            "range": fragment,
                             "embedding": crate::extraction::vector_content_for_fragment(
                                 &Content::Text(content), entity.metadata.as_ref(), Some(maximum)
                             ),
@@ -224,7 +223,7 @@ mod tests {
                     })
                     .collect::<Vec<_>>();
                 serde_json::json!({
-                    "index": entity.index,
+                    "index": index,
                     "id": id.as_str(),
                     "range": entity.source_range,
                     "content": entity.content,
@@ -355,8 +354,7 @@ mod tests {
     }
 
     fn assert_source_backed(text: &str, fragments: &[super::ExtractedEntity]) {
-        for (index, entity) in fragments.iter().enumerate() {
-            assert_eq!(entity.index, index);
+        for entity in fragments {
             let Content::Text(content) = &entity.content else {
                 panic!("text entity expected");
             };
@@ -370,7 +368,7 @@ mod tests {
             );
             let mut covered = vec![false; content.len()];
             for fragment in &entity.fragments {
-                let (start, end) = match fragment.range {
+                let (start, end) = match fragment {
                     Range::Full => (0, content.len()),
                     Range::Byte(local) => (
                         usize::try_from(local.start_offset()).expect("fragment start"),

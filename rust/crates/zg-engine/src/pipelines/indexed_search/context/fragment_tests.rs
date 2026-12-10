@@ -130,7 +130,7 @@ fn overlapping_python_fragments_preserve_the_entire_entity() {
             continue;
         };
         for fragment in entity.fragments {
-            let Range::Byte(bytes) = fragment.range else {
+            let Range::Byte(bytes) = fragment else {
                 continue;
             };
             let start = usize::try_from(bytes.start_offset()).expect("start");

@@ -6,40 +6,27 @@ mod markdown;
 pub(super) mod pdf;
 mod plain_text;
 
-use super::{ChunkOptions, ExtractedEntity, ExtractionOutput, Source, types::validate_formats};
+pub(crate) use pdf::extract as extract_pdf;
+
+use super::{ChunkOptions, ExtractedEntity, ExtractionOutput, TextSource, types::validate_formats};
 use crate::{
     EngineError,
     domain::{Content, FileCategory, FileFormat, Range},
 };
 
 /// Extract entities for direct search, skipping file-local graph collection.
-pub(crate) fn extract<'source>(
-    source: impl Into<Source<'source>>,
+pub(crate) fn extract(
+    source: TextSource<'_>,
     options: ChunkOptions,
 ) -> Result<Vec<ExtractedEntity>, EngineError> {
-    Ok(extract_output(source, options, false)?.fragments)
+    Ok(extract_text(source, options, false)?.fragments)
 }
 
-pub(super) fn extract_output<'source>(
-    source: impl Into<Source<'source>>,
+pub(super) fn extract_text(
+    source: TextSource<'_>,
     options: ChunkOptions,
     collect_graph: bool,
 ) -> Result<ExtractionOutput, EngineError> {
-    let source = match source.into() {
-        Source::Text(source) => source,
-        Source::Pdf(pdf) => {
-            return Ok(ExtractionOutput {
-                fragments: pdf::extract(pdf, options)?,
-                graph: None,
-            });
-        }
-        Source::Image(image) => {
-            return Ok(ExtractionOutput {
-                fragments: image::extract(image),
-                graph: None,
-            });
-        }
-    };
     validate_formats(source.formats)?;
     let output = if is_code_source(source.formats) {
         code::extract(&source, options, collect_graph)?

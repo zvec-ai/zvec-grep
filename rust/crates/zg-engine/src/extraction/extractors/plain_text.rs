@@ -4,7 +4,7 @@ use crate::{
     utils::{byte_offset_at_utf16_ceil, byte_offset_at_utf16_floor, line_byte_offsets, utf16_len},
 };
 
-use crate::extraction::{ChunkOptions, ExtractedEntity, ExtractedEntityFragment};
+use crate::extraction::{ChunkOptions, ExtractedEntity};
 
 const DEFAULT_TEXT_CHUNK_CHARS: usize = 3_600;
 const DEFAULT_TEXT_CHUNK_OVERLAP_CHARS: usize = 540;
@@ -24,14 +24,12 @@ pub(super) fn extract_plain_text_entities(
 ) -> Vec<ExtractedEntity> {
     chunk_text(text, max_chars, overlap_chars)
         .into_iter()
-        .enumerate()
-        .map(|(index, chunk)| ExtractedEntity {
-            index,
+        .map(|chunk| ExtractedEntity {
             source_range: Range::Text(chunk.range),
             source_map: None,
             content: Content::Text(chunk.text),
             metadata: None,
-            fragments: vec![ExtractedEntityFragment { range: Range::Full }],
+            fragments: vec![Range::Full],
         })
         .collect()
 }
@@ -278,7 +276,6 @@ mod tests {
         )
         .expect("text extraction");
         assert!(chunks.len() >= 2);
-        assert_eq!(chunks[0].index(), 0);
         assert_eq!(
             *chunks[0].source_range(),
             Range::Text(TextRange::from_coordinates(0, 10, 1, 1, 0, 10).expect("first line"))

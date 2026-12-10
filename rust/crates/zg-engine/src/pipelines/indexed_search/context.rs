@@ -883,12 +883,7 @@ mod tests {
                 .expect("entity ID");
             let fragment = EntityFragment {
                 id: FragmentId::new(&id, 0),
-                range: extracted
-                    .fragments
-                    .last()
-                    .expect("EOF fragment")
-                    .range
-                    .clone(),
+                range: extracted.fragments.last().expect("EOF fragment").clone(),
             };
             let Range::Byte(bytes) = fragment.range else {
                 panic!("chunked source")

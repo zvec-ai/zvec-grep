@@ -226,7 +226,7 @@ fn pdf_markdown_fragments_retain_exact_utf8_source_mapping() {
         [2]
     );
     for fragment in &entities[0].fragments {
-        let Range::Byte(range) = &fragment.range else {
+        let Range::Byte(range) = fragment else {
             continue;
         };
         let start = usize::try_from(range.start_offset()).expect("start");

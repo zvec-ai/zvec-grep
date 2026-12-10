@@ -21,10 +21,7 @@ pub(crate) use preparation::supports;
 pub(crate) use extractors::extract;
 pub(crate) use types::ChunkOptions;
 pub(crate) use types::ExtractedEntity;
-pub(crate) use types::ExtractedEntityFragment;
 pub(crate) use types::ExtractionOutput;
-pub(crate) use types::ImageSource;
-pub(crate) use types::Source;
 pub(crate) use types::TextSource;
 
 // Embedding inputs.
@@ -45,6 +42,8 @@ use embedding_input::chunk_options_for_metadata;
 // Test support.
 #[cfg(test)]
 pub(crate) use extractors::code::graph::{Constructs, PendingNameRef, ResolvedNameEdge};
+#[cfg(test)]
+pub(crate) use extractors::extract_pdf;
 #[cfg(test)]
 pub(crate) use extractors::pdf::{PdfExtractionError, PdfExtractionPort, PdfMarkdownSource};
 #[cfg(test)]

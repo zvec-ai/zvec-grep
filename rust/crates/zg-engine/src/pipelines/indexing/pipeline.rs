@@ -1397,13 +1397,13 @@ pub(super) fn bind_entities(
             .fragments
             .into_iter()
             .enumerate()
-            .map(|(ordinal, fragment)| {
+            .map(|(ordinal, range)| {
                 let ordinal = u32::try_from(ordinal).map_err(|_| {
                     EngineError::invalid_argument("fragment ordinal exceeds u32 limits")
                 })?;
                 Ok(EntityFragment {
                     id: FragmentId::new(&id, ordinal),
-                    range: fragment.range,
+                    range,
                 })
             })
             .collect::<Result<Vec<_>, EngineError>>()?;
@@ -2717,9 +2717,6 @@ mod tests {
         let bound = bind_entities(file_id, extracted.fragments.clone()).expect("bind entities");
         let mut reordered = extracted.fragments;
         reordered.reverse();
-        for (index, entity) in reordered.iter_mut().enumerate() {
-            entity.index = index + 100;
-        }
         let mut rebound = bind_entities(file_id, reordered).expect("bind reordered entities");
         rebound.entities.reverse();
         assert_eq!(bound.entities, rebound.entities);
@@ -2778,21 +2775,18 @@ mod tests {
     #[test]
     fn entities_without_indexable_content_leave_their_ordinal_behind() {
         let file_id = FileId::new(42);
-        let fragment = || vec![crate::extraction::ExtractedEntityFragment { range: Range::Full }];
         let blank = ExtractedEntity {
-            index: 0,
             source_range: Range::Full,
             content: Content::Code("  \n".into()),
             metadata: None,
-            fragments: fragment(),
+            fragments: vec![Range::Full],
             source_map: None,
         };
         let kept = ExtractedEntity {
-            index: 1,
             source_range: Range::Full,
             content: Content::Code("fn kept() {}".into()),
             metadata: None,
-            fragments: fragment(),
+            fragments: vec![Range::Full],
             source_map: None,
         };
         let bound = bind_entities(file_id, vec![blank, kept]).expect("blank entity is not fatal");

@@ -88,16 +88,21 @@ impl PreparedSource {
         options: ChunkOptions,
         collect_graph: bool,
     ) -> Result<ExtractionOutput, EngineError> {
-        let source: super::Source<'_> = match self {
-            Self::Text(text) => TextSource {
-                relative_path: path.as_path(),
-                formats,
-                text,
-            }
-            .into(),
-            Self::Pdf(pdf) => pdf.into(),
-        };
-        super::extractors::extract_output(source, options, collect_graph)
+        match self {
+            Self::Text(text) => super::extractors::extract_text(
+                TextSource {
+                    relative_path: path.as_path(),
+                    formats,
+                    text,
+                },
+                options,
+                collect_graph,
+            ),
+            Self::Pdf(pdf) => Ok(ExtractionOutput {
+                fragments: super::extractors::extract_pdf(pdf, options)?,
+                graph: None,
+            }),
+        }
     }
     fn warnings(&self, path: &SourcePath) -> Vec<String> {
         let Self::Pdf(source) = self else {

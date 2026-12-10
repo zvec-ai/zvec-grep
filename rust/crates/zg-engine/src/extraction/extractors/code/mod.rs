@@ -1048,7 +1048,6 @@ fn append_entity(
     .expect("parser range is valid UTF-8")
     .to_owned();
     output.push(ExtractedEntity {
-        index: output.len(),
         source_range: Range::Text(range),
         source_map: None,
         fragments: text_fragments(&content, content_max, content_overlap),
@@ -1150,8 +1149,7 @@ fn append_code_gaps(
         }
         let text_start = start + (gap.len() - gap.trim_start().len());
         let chunks = extract_plain_text_entities(text, max_chars, overlap_chars);
-        let remapped =
-            remap_script_block_entities(source, chunks, output.len(), &line_offsets, text_start);
+        let remapped = remap_script_block_entities(source, chunks, &line_offsets, text_start);
         output.extend(remapped);
     }
 }
@@ -1366,7 +1364,6 @@ fn extract_script_blocks(
         let remapped = remap_script_block_entities(
             source,
             block_fragments,
-            fragments.len(),
             &line_offsets,
             block.start_byte_offset,
         );
@@ -1459,14 +1456,12 @@ fn script_block_format(attrs: &str) -> (FileFormat, bool) {
 fn remap_script_block_entities(
     source: &TextSource,
     fragments: Vec<ExtractedEntity>,
-    start_index: usize,
     line_offsets: &[usize],
     start_byte_offset: usize,
 ) -> Vec<ExtractedEntity> {
     fragments
         .into_iter()
         .map(|mut entity| {
-            entity.index += start_index;
             if let Range::Text(range) = &mut entity.source_range {
                 *range = crate::utils::text_range_from_offsets(
                     source.text,

@@ -401,7 +401,7 @@ fn assert_source_backed(source: &super::TextSource, entity: &super::ExtractedEnt
     );
     let mut covered = vec![false; content.len()];
     for fragment in &entity.fragments {
-        let (start, end) = match fragment.range {
+        let (start, end) = match fragment {
             Range::Full => (0, content.len()),
             Range::Byte(local) => (
                 usize::try_from(local.start_offset()).expect("fragment start"),
@@ -516,20 +516,6 @@ fn preserves_typescript_metadata_scope_and_source_ranges() {
         *create.source_range(),
         Range::Text(range) if range.start_line() == 8
     ));
-    assert_eq!(
-        fragments
-            .iter()
-            .map(ExtractedEntity::index)
-            .collect::<HashSet<_>>()
-            .len(),
-        fragments.len()
-    );
-    assert!(
-        fragments
-            .iter()
-            .enumerate()
-            .all(|(index, fragment)| fragment.index() == index)
-    );
 }
 
 #[test]
@@ -850,12 +836,6 @@ fn keeps_php_statements_outside_declarations_searchable() {
             content
         );
     }
-    assert!(
-        fragments
-            .iter()
-            .enumerate()
-            .all(|(index, fragment)| fragment.index() == index)
-    );
 }
 
 #[test]
@@ -2456,9 +2436,8 @@ fn keeps_unowned_callbacks_searchable_without_local_symbols() {
             // Bodies already owned by symbols are not duplicated in gap chunks.
             assert!(!anonymous.contains("ownednested"));
             assert!(!anonymous.contains("coveredneedle"));
-            for (index, entity) in output.fragments.iter().enumerate() {
+            for entity in &output.fragments {
                 assert_source_backed(&source, entity);
-                assert_eq!(entity.index, index);
             }
             if let Some(graph) = output.graph {
                 assert_eq!(graph.head_fragment_indices.len(), names.len());
@@ -2640,7 +2619,7 @@ fn long_entities_preserve_headers_delimiters_and_large_whitespace_gaps() {
             let Content::Code(text) = &entity.content else {
                 panic!("text entity expected");
             };
-            let Range::Byte(range) = fragment.range else {
+            let Range::Byte(range) = fragment else {
                 panic!("chunked entity expected");
             };
             let start = usize::try_from(range.start_offset()).expect("fragment start");
@@ -2757,9 +2736,8 @@ fn preserves_local_fragment_ranges_across_component_script_blocks() {
         let second = named(&fragments, "second");
         assert!(first.fragments.len() > 1);
         assert!(second.fragments.len() > 1);
-        assert_ne!(first.index, second.index);
-        for (index, entity) in fragments.iter().enumerate() {
-            assert_eq!(entity.index, index);
+        assert_ne!(first.source_range(), second.source_range());
+        for entity in &fragments {
             assert_source_backed(&source, entity);
         }
     }
@@ -2788,7 +2766,7 @@ fn unicode_windows_are_source_backed_and_character_bounded() {
             let Content::Code(text) = &entity.content else {
                 panic!("text entity expected");
             };
-            let Range::Byte(range) = fragment.range else {
+            let Range::Byte(range) = fragment else {
                 panic!("chunked entity expected");
             };
             let start = usize::try_from(range.start_offset()).expect("fragment start");
