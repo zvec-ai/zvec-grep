@@ -292,6 +292,8 @@ pub(super) fn resolve_constructor(
 
 // Build-dependent overloads can still identify one unconditional type.
 // Never pick an individual constructor without knowing the build symbols.
+// Count only exact arities here. Optional parameters cannot establish that
+// different conditional declarations are interchangeable.
 fn conditional_overloads(
     snapshot: &ResolutionSnapshot,
     arity: Option<usize>,
@@ -1512,6 +1514,9 @@ fn types_have_bases(
 // Framework disposal interfaces cannot introduce inherited class members.
 // A workspace namesake or an alias in this partial declaration can change
 // the meaning, so keep the normal inherited-name barrier in those cases.
+// This exception is for type lookup only. Bare calls and value members keep
+// their existing inherited-name checks. Linked files have no single consuming
+// project, so names declared only in a consumer are outside this lookup.
 fn has_unmodeled_base(
     store: &IndexStore,
     snapshot: &ResolutionSnapshot,
@@ -1916,6 +1921,9 @@ fn project_is_visible(
         project_for_file(snapshot, candidate_file, caches),
     ) {
         (CSharpProject::None, CSharpProject::None) => true,
+        // Visibility runs from the project to its linked sources. A shared
+        // file can be compiled by several projects, so do not pick a consumer
+        // for the reverse lookup.
         (CSharpProject::Single(caller), CSharpProject::None) => {
             let (Some(from), Some(to)) = (
                 snapshot.file_path(caller_file),

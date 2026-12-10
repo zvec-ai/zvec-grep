@@ -2,9 +2,9 @@
 //! Follow only a single declaration on the current class or its direct base.
 use super::{
     IndexStore, NameIndexEntry, Resolution, ResolutionSnapshot, RuleCaches, StoredPendingRef,
-    SymbolType, canonical_path, compatible_candidates, containing_entity, enclosing_type_ids,
-    entry_by_id, file_using_aliases, project_is_visible, resolve_value_member_call,
-    same_type_entity_ids, select_callable,
+    SymbolType, canonical_path, compatible_candidates, containing_entity, enclosing_function_ids,
+    enclosing_type_ids, entry_by_id, file_using_aliases, project_is_visible,
+    resolve_value_member_call, same_type_entity_ids, select_callable,
 };
 use std::collections::{HashSet, hash_map::Entry};
 
@@ -35,10 +35,13 @@ pub(super) fn resolve(
         return Ok(None);
     };
     let own = same_type_entity_ids(store, snapshot, stored, entry, caches)?;
+    // An outer method's local function can shadow a factory inside a nested
+    // function. Check the declaration's lexical owners, excluding sibling scopes.
+    let functions = enclosing_function_ids(store, snapshot, stored, caches)?;
     let mut members = Vec::new();
     for method in methods {
         if let Some(id) = containing_entity(store, &method.entity_id, caches)? {
-            if id == stored.reference.owner_id {
+            if functions.contains(&id) {
                 return Ok(None);
             }
             members.push((id, method));

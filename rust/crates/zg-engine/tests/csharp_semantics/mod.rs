@@ -662,3 +662,40 @@ class Root {
         ],
     }).await;
 }
+
+#[tokio::test]
+async fn csharp_outer_local_function_shadows_factory_in_nested_function() {
+    check_case(Case {
+        name: "csharp_outer_local_function_shadows_factory_in_nested_function",
+        files: vec![SourceFile {
+            path: "Root.cs",
+            source: r"namespace N;
+class Address { public int Port() => 1; public int Size() => 2; }
+class Other { public int Port() => 3; }
+class Root {
+    Address Read() => new Address();
+    void Use() {
+        Other Read() => new Other();
+        int Inner() { var addr = Read(); return addr.Port(); }
+    }
+    void Separate() {
+        int Inner() { var addr = Read(); return addr.Size(); }
+    }
+}",
+        }],
+        queries: vec![
+            Query {
+                operation: "callers",
+                symbol: "N::Address::Port",
+                expected: json!([{"name":"N::Address::Port","edges":[]}]),
+                ..Query::default()
+            },
+            Query {
+                operation: "callers",
+                symbol: "N::Address::Size",
+                expected: json!([{"name":"N::Address::Size","edges":[{"symbol":{"name":"N::Root::Separate::Inner"},"line":11}]}]),
+                ..Query::default()
+            },
+        ],
+    }).await;
+}

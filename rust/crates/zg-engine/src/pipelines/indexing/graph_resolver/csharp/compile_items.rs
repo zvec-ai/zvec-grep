@@ -201,6 +201,8 @@ pub(super) fn read(root: &Path, project: &str) -> Includes {
     }
     for group in groups() {
         let condition = group.attribute("Condition").unwrap_or("true").trim();
+        // Only recognize the exact complementary spelling built above.
+        // Different spacing or casing can leave a valid link unresolved.
         let active =
             condition.eq_ignore_ascii_case("true") || guards.iter().any(|s| s == condition);
         for item in group.children().filter(|i| i.has_tag_name("Compile")) {
