@@ -1,7 +1,4 @@
-//! Format-independent heading hierarchy and section boundaries.
-//!
-//! Offsets refer only to the supplied UTF-8 text. Format adapters own heading
-//! recognition, metadata, and mapping extracted text back to the original file.
+//! Section boundaries and ancestor titles for headings recognized by the Markdown extractor.
 
 use std::ops::Range;
 

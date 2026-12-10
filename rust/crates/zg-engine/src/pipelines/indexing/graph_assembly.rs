@@ -1,7 +1,7 @@
 //! Pipeline-side assembly of the per-file graph result.
 //!
 //! The extraction layer partitions the walk output in entity-ordinal space
-//! (see `extraction::graph::partition`); this module maps those ordinals onto
+//! (see `extraction::extractors::code::graph::partition`); this module maps those ordinals onto
 //! the `EntityId`s the pipeline mints during fragment binding and assembles
 //! the final [`FileGraphResult`] for the graph persistence layer.
 //!

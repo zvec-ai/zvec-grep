@@ -2,12 +2,12 @@
 
 use std::path::Path;
 
+use super::graph::{is_call_scan_barrier, is_unreported_call};
 use super::{
     adapter::{LanguageAdapter, named_children, resolve_adapter},
     grammar,
 };
 use crate::domain::{Content, EntityMetadata, FileFormat, Language, SymbolType};
-use crate::extraction::graph::{is_call_scan_barrier, is_unreported_call};
 use tree_sitter::{Node, Parser, Tree};
 
 const MAX_CALLS: usize = 24;
@@ -494,10 +494,10 @@ mod tests {
     fn stored_functions_keep_syntactic_calls_in_source_order() {
         let source = "TEST_F(QueryInfoTest, Aggregation) {\n  auto engine = SQLEngine::create();\n  engine->parse_request();\n  ASSERT_EQ(meta_.get(), meta_.get());\n}";
         let extracted = crate::extraction::extract_for_indexing(
-            &crate::extraction::TextSource {
-                relative_path: crate::domain::SourcePath::new("missing.cpp").expect("source path"),
-                formats: vec![FileFormat::Cpp],
-                text: source.into(),
+            crate::extraction::TextSource {
+                relative_path: Path::new("missing.cpp"),
+                formats: &[FileFormat::Cpp],
+                text: source,
             },
             crate::extraction::ChunkOptions::default(),
         )
@@ -537,10 +537,12 @@ mod tests {
         name: &str,
     ) -> crate::extraction::ExtractedEntity {
         crate::extraction::extract_for_indexing(
-            &crate::extraction::TextSource {
-                relative_path: crate::domain::SourcePath::new(path).expect("source path"),
-                formats: FileFormat::from_file_name(Path::new(path).file_name().expect("filename")),
-                text: source.into(),
+            crate::extraction::TextSource {
+                relative_path: Path::new(path),
+                formats: &FileFormat::from_file_name(
+                    Path::new(path).file_name().expect("filename"),
+                ),
+                text: source,
             },
             crate::extraction::ChunkOptions::default(),
         )
