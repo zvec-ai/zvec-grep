@@ -468,6 +468,7 @@ async function runGroup(pilot, group, candidate, options, report, mcp) {
     );
     await run(candidate.cli, ["--server", "off"], { cwd: root, env });
     const ftsArgs = await benchmarkFtsArguments(candidate.cli, {
+      ftsLang: pilot.config.ftsLang,
       cwd: root,
       env,
     });

@@ -194,8 +194,8 @@ node benchmarks/zg-retrieval/pdf/ci-run.mjs \
 verifies the frozen inputs again, installs the package into an isolated consumer,
 records package and lock identities, and builds a fresh native index. PDF and
 model downloads may be cached; indexes and output directories are not reused.
-The PDF index preserves the candidate's default FTS settings and records them;
-the five code/text suites separately use `--fts-lang zh`.
+The PDF index preserves the candidate's default FTS settings and records them,
+matching the code and English text suites; only DuRetrieval passes `--fts-lang zh`.
 
 `--profile small` is the default and makes **50 × 3 × 1 = 150 calls** per
 candidate. Use `--profile full` and a new output directory for all

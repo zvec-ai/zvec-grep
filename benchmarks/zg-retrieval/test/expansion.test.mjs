@@ -5,7 +5,11 @@ import { loadPilot, pilotCorpusIds } from "../expansion/datasets.mjs";
 import { summarizeIndexSettings } from "../core/index-settings.mjs";
 import { locateFullEntity } from "../engines/zg/parse.mjs";
 import { summarizePilotEntity } from "../expansion/gold.mjs";
-import { PILOT_PREVIEW, PILOT_PROTOCOL } from "../expansion/config.mjs";
+import {
+  PILOT_PREVIEW,
+  PILOT_PROTOCOL,
+  PILOT_SUITES,
+} from "../expansion/config.mjs";
 import {
   searchArguments,
   summarizePilotBreakdown,
@@ -32,6 +36,34 @@ test("all pilot routes request full preview without changing the original query"
       preferSymbol: false,
     });
   }
+});
+
+test("only DuRetrieval overrides zg default FTS analysis with --fts-lang zh", async () => {
+  assert.deepEqual(
+    Object.fromEntries(
+      Object.entries(PILOT_SUITES).map(([name, config]) => [
+        name,
+        config.ftsLang,
+      ]),
+    ),
+    { beir: null, duretrieval: "zh", quarry: null, aacr: null },
+  );
+  const expansionRunner = await readFile(
+    new URL("../expansion/run.mjs", import.meta.url),
+    "utf8",
+  );
+  assert.match(
+    expansionRunner,
+    /benchmarkFtsArguments\(candidate\.cli,\s*\{\s*ftsLang:\s*pilot\.config\.ftsLang\b/,
+  );
+  const sweqaRunner = await readFile(
+    new URL("../engines/zg/run.mjs", import.meta.url),
+    "utf8",
+  );
+  assert.match(
+    sweqaRunner,
+    /benchmarkFtsArguments\(candidate\.cli,\s*\{\s*ftsLang:\s*null\b/,
+  );
 });
 
 test("expanded runner uses the flag-style Rust management interface", async () => {
