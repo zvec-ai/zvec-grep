@@ -7,6 +7,7 @@ use std::{
 
 use zg_engine::{
     api::index::{IndexResult, options::ScanRules},
+    api::info::DropResult,
     authorization::AuthorizationStatus,
 };
 
@@ -244,12 +245,15 @@ fn format_duration(milliseconds: u64) -> String {
 pub fn write_index_drop_result(
     mut writer: impl Write,
     root: &Path,
-    removed: bool,
+    result: &DropResult,
 ) -> io::Result<()> {
+    if let Some(notice) = &result.notice {
+        return writeln!(writer, "{notice}");
+    }
     writeln!(
         writer,
         "{} {}",
-        if removed {
+        if result.removed {
             "Dropped index for"
         } else {
             "No index found for"
@@ -264,21 +268,21 @@ pub fn write_index_drop_result(
 pub fn write_index_drop_with_options(
     mut writer: impl Write,
     root: &Path,
-    removed: bool,
+    result: &DropResult,
     color: ColorMode,
     terminal: bool,
 ) -> io::Result<()> {
-    if !terminal {
-        return write_index_drop_result(writer, root, removed);
+    if !terminal || result.notice.is_some() {
+        return write_index_drop_result(writer, root, result);
     }
     crate::write_message(
         &mut writer,
-        if removed {
+        if result.removed {
             crate::MessageKind::Success
         } else {
             crate::MessageKind::Info
         },
-        if removed {
+        if result.removed {
             "Index removed"
         } else {
             "No index found"
@@ -564,7 +568,7 @@ mod tests {
                 .contains(&format!("roots\t{expected}\n"))
         );
         let mut bytes = Vec::new();
-        write_index_drop_result(&mut bytes, root, true).expect("drop output");
+        write_index_drop_result(&mut bytes, root, &true.into()).expect("drop output");
         assert_eq!(
             String::from_utf8(bytes).expect("UTF-8"),
             format!("Dropped index for {expected}\n")

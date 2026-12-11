@@ -8,7 +8,7 @@ use zg_engine::ErrorReport;
 use zg_engine::api::{
     context::{ContextOptions, ContextResult},
     index::{IndexOptions, IndexResult, progress::IndexProgress},
-    info::{InfoOptions, InfoResult},
+    info::{DropResult, InfoOptions, InfoResult},
     relationships::{RelationshipOptions, RelationshipResult},
 };
 
@@ -53,7 +53,7 @@ pub enum DaemonReply {
     IndexAuthorization(Vec<zg_engine::authorization::IndexAuthorization>),
     QueryAuthorization(Vec<zg_engine::authorization::QueryAuthorization>),
     GrantIndexAuthorization,
-    DropIndex(bool),
+    DropIndex(DropResult),
     Info(Box<InfoResult>),
 }
 
@@ -98,6 +98,27 @@ mod tests {
     };
 
     use super::{DaemonCommand, ErrorReply, ExecutionResult, IndexStreamEvent};
+
+    #[test]
+    fn drop_replies_preserve_cleanup_notices() {
+        for result in [
+            super::DropResult::from(false),
+            super::DropResult::from(true),
+            super::DropResult {
+                removed: true,
+                notice: Some("Source directory does not exist; removed its mapping.".into()),
+            },
+        ] {
+            let reply = super::DaemonReply::DropIndex(result.clone());
+            let wire = serde_json::to_value(&reply).expect("encode drop result");
+            assert_eq!(wire["reply"]["removed"], result.removed);
+            assert_eq!(wire["reply"]["notice"].as_str(), result.notice.as_deref());
+            assert_eq!(
+                serde_json::from_value::<super::DaemonReply>(wire).expect("decode drop result"),
+                reply
+            );
+        }
+    }
 
     #[test]
     fn embedding_setup_keeps_the_v2_request_shape() {

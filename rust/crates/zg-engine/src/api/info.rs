@@ -3,6 +3,24 @@
 pub use options::InfoOptions;
 pub use result::InfoResult;
 
+/// Outcome of dropping index data and its storage registration.
+#[derive(Clone, Debug, Default, serde::Deserialize, Eq, PartialEq, serde::Serialize)]
+pub struct DropResult {
+    pub removed: bool,
+    /// Additional cleanup context to show to the caller.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
+}
+
+impl From<bool> for DropResult {
+    fn from(removed: bool) -> Self {
+        Self {
+            removed,
+            notice: None,
+        }
+    }
+}
+
 pub mod options {
     use std::path::PathBuf;
 

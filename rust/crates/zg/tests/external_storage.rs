@@ -119,6 +119,132 @@ fn external_storage_is_registered_discovered_and_removed_on_drop() {
 }
 
 #[test]
+fn drop_missing_source_cleans_registered_storage_and_reports_outcome() {
+    for scenario in ["renamed", "deleted", "both_deleted", "ancestors_deleted"] {
+        let f = Fixture::new();
+        let source = f.root.path().join("projects/app");
+        fs::create_dir_all(&source).expect("source");
+        let root = source.canonicalize().expect("registered root");
+        let target = f.storage.path().join("index-home");
+        f.success(&[
+            "--index",
+            source.to_str().expect("source path"),
+            "--mode",
+            "direct",
+            "--index-dir",
+            target.to_str().expect("storage path"),
+        ]);
+        let renamed = f.root.path().join("app-new");
+        match scenario {
+            "renamed" => fs::rename(&source, &renamed).expect("rename source"),
+            "ancestors_deleted" => {
+                fs::remove_dir_all(source.parent().expect("parent")).expect("delete parents");
+            }
+            _ => fs::remove_dir(&source).expect("delete source"),
+        }
+        if scenario == "both_deleted" {
+            fs::remove_dir_all(&target).expect("delete storage");
+        }
+        // A missing child must not select the registered parent or modify configuration.
+        let before = fs::read(f.config_path()).expect("config");
+        let failed = f
+            .command(&[
+                "--index",
+                source.join("missing-child").to_str().expect("child path"),
+                "--drop",
+                "--mode",
+                "direct",
+            ])
+            .output()
+            .expect("unknown root");
+        assert!(!failed.status.success());
+        assert_eq!(fs::read(f.config_path()).expect("config"), before);
+
+        let output = f.success(&[
+            "--index",
+            source.to_str().expect("source path"),
+            "--drop",
+            "--mode",
+            "direct",
+        ]);
+        let notice = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            notice.contains("does not exist. Removed its index path mapping."),
+            "{scenario}: {notice}"
+        );
+        assert!(
+            notice.contains(if scenario == "both_deleted" {
+                "No index data found at"
+            } else {
+                "Removed index data at"
+            }),
+            "{notice}"
+        );
+        assert!(
+            notice.contains(
+                target
+                    .file_name()
+                    .expect("storage name")
+                    .to_str()
+                    .expect("storage name")
+            )
+        );
+        assert!(f.mapping()[root.to_str().expect("root path")].is_null());
+        assert!(!target.join("manifest.json").exists());
+        assert!(!target.join("index").exists());
+        if scenario == "both_deleted" {
+            assert!(!target.exists(), "drop must not recreate missing storage");
+        }
+        // The old storage location is now available to a different source root.
+        fs::create_dir_all(&renamed).expect("new source");
+        f.success(&[
+            "--index",
+            renamed.to_str().expect("new source path"),
+            "--mode",
+            "direct",
+            "--index-dir",
+            target.to_str().expect("storage path"),
+        ]);
+        assert!(target.join("manifest.json").is_file());
+    }
+}
+
+#[test]
+fn drop_missing_source_retains_mapping_when_storage_cleanup_fails() {
+    let f = Fixture::new();
+    let source = f.root.path().join("app");
+    fs::create_dir(&source).expect("source");
+    let target = f.storage.path().join("index-home");
+    f.success(&[
+        "--index",
+        source.to_str().expect("source path"),
+        "--mode",
+        "direct",
+        "--index-dir",
+        target.to_str().expect("storage path"),
+    ]);
+    fs::remove_dir(&source).expect("delete source");
+    // A directory at a file path produces a portable cleanup failure, including on Windows.
+    let key = target.join("credentials.key");
+    fs::create_dir(&key).expect("invalid credentials key");
+    let before = fs::read(f.config_path()).expect("config");
+    let args = [
+        "--index",
+        source.to_str().expect("source path"),
+        "--drop",
+        "--mode",
+        "direct",
+    ];
+    let failed = f.command(&args).output().expect("failed drop");
+    assert!(!failed.status.success());
+    assert_eq!(fs::read(f.config_path()).expect("config"), before);
+    fs::remove_dir(key).expect("repair cleanup target");
+    f.success(&args);
+    assert!(f.mapping().is_null());
+    assert!(!target.join("manifest.json").exists());
+}
+
+#[test]
 fn changing_default_storage_requires_drop() {
     let f = Fixture::new();
     let target = f.storage.path().join("index-home");

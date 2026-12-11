@@ -25,7 +25,7 @@ use zg_engine::{
             IndexOptions, IndexResult,
             options::{ScanRulesUpdate, WorkspaceChange as IndexChange},
         },
-        info::{InfoOptions, InfoResult, result::IndexStatusSnapshot},
+        info::{DropResult, InfoOptions, InfoResult, result::IndexStatusSnapshot},
         relationships::{Direction, RelationshipOptions, RelationshipResult},
     },
 };
@@ -239,7 +239,7 @@ impl IndexExecutor for ZvecGrepIndexExecutor {
         }
     }
 
-    async fn drop_index(&self, options: InfoOptions) -> Result<bool, EngineError> {
+    async fn drop_index(&self, options: InfoOptions) -> Result<DropResult, EngineError> {
         self.engine.drop_index(options).await
     }
 }
@@ -648,10 +648,11 @@ impl WorkspaceRuntimeManager {
     pub(crate) async fn drop_index(
         &self,
         mut options: InfoOptions,
-    ) -> Result<bool, WorkspaceRuntimeError> {
-        let canonical_root = canonical_root(options.root.as_deref())?;
+    ) -> Result<DropResult, WorkspaceRuntimeError> {
+        let canonical_root =
+            zg_engine::workspace_location::resolve_drop_root(options.root.as_deref())?;
         options.root = Some(canonical_root.clone());
-        let _activity = self.existing_activity(Some(&canonical_root))?;
+        let _activity = self.activity_for_root(&canonical_root)?;
         self.invalidate_status(&canonical_root);
         self.stop_watching(&canonical_root).await?;
         self.inner.scheduler.cancel_root(&canonical_root);
@@ -767,6 +768,10 @@ impl WorkspaceRuntimeManager {
         root: Option<&Path>,
     ) -> Result<Option<RuntimeActivity>, EngineError> {
         let root = canonical_root(root).map_err(WorkspaceRuntimeError::into_engine_error)?;
+        self.activity_for_root(&root)
+    }
+
+    fn activity_for_root(&self, root: &Path) -> Result<Option<RuntimeActivity>, EngineError> {
         let runtimes = lock(&self.inner.runtimes);
         if self.inner.closed.load(Ordering::Acquire) {
             return Err(EngineError::resource_closed(
@@ -1143,7 +1148,7 @@ impl IndexOperationProvider for WorkspaceRuntimeManager {
         Ok(self.search_with_watcher(engine, request).await?.result)
     }
 
-    async fn drop_index(&self, options: InfoOptions) -> Result<bool, EngineError> {
+    async fn drop_index(&self, options: InfoOptions) -> Result<DropResult, EngineError> {
         WorkspaceRuntimeManager::drop_index(self, options)
             .await
             .map_err(WorkspaceRuntimeError::into_engine_error)
@@ -1525,7 +1530,7 @@ mod tests {
             IndexOptions, IndexResult,
             options::{ScanRules, WorkspaceChange as IndexChange},
         },
-        api::info::InfoOptions,
+        api::info::{DropResult, InfoOptions},
     };
     use zg_host_native::{
         AllowAllPaths, HostError, RootSpec, TaskControl, WatchRequest, WorkspaceChange,
@@ -1604,9 +1609,9 @@ mod tests {
             Ok(IndexResult::default())
         }
 
-        async fn drop_index(&self, _options: InfoOptions) -> Result<bool, EngineError> {
+        async fn drop_index(&self, _options: InfoOptions) -> Result<DropResult, EngineError> {
             self.drops.fetch_add(1, Ordering::AcqRel);
-            Ok(true)
+            Ok(true.into())
         }
     }
 
@@ -2471,7 +2476,7 @@ mod tests {
             .await
             .expect("drop should complete");
 
-        assert!(removed);
+        assert!(removed.removed);
         assert_eq!(watchers.closes.load(Ordering::Acquire), 1);
         assert_eq!(executor.drops.load(Ordering::Acquire), 1);
         assert_eq!(manager.snapshot().active_runtimes, 0);

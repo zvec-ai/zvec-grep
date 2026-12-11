@@ -54,7 +54,7 @@ use zg_engine::{
             },
         },
         info::{
-            InfoOptions, InfoResult,
+            DropResult, InfoOptions, InfoResult,
             result::{IndexCompatibility, InfoSource, WorkspaceIndexPolicy},
         },
         relationships::{
@@ -241,7 +241,7 @@ pub trait IndexOperationProvider: Send + Sync {
         wait: bool,
     ) -> Result<IndexOperationResult, EngineError>;
 
-    async fn drop_index(&self, options: InfoOptions) -> Result<bool, EngineError>;
+    async fn drop_index(&self, options: InfoOptions) -> Result<DropResult, EngineError>;
 
     async fn info(
         &self,
@@ -301,7 +301,7 @@ impl IndexOperationProvider for DirectIndexOperationProvider {
         })
     }
 
-    async fn drop_index(&self, options: InfoOptions) -> Result<bool, EngineError> {
+    async fn drop_index(&self, options: InfoOptions) -> Result<DropResult, EngineError> {
         self.engine.drop_index(options).await
     }
 }
@@ -1268,6 +1268,8 @@ struct ErrorSiteOutput {
 struct IndexDropOutput {
     root: String,
     removed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    notice: Option<String>,
 }
 
 #[derive(Clone, Debug, JsonSchema, Serialize)]
@@ -2310,26 +2312,27 @@ fn index_operation_to_result(reply: &IndexOperationResult, debug: bool) -> CallT
     })
 }
 
-fn drop_result_to_index_result(root: &Path, removed: bool) -> CallToolResult {
+fn drop_result_to_index_result(root: &Path, result: DropResult) -> CallToolResult {
     structured_result(IndexOutput {
         root: output_path(root).display().to_string(),
         job_id: "drop".to_owned(),
         state: IndexJobState::Succeeded,
         reused: false,
         action: Some(IndexActionOutput::Drop),
-        dropped: Some(removed),
+        dropped: Some(result.removed),
         error: None,
         failed_files: Vec::new(),
-        warnings: Vec::new(),
+        warnings: result.notice.into_iter().collect(),
         debug: None,
         scan_diagnostics: None,
     })
 }
 
-fn drop_result_to_result(root: &Path, removed: bool) -> CallToolResult {
+fn drop_result_to_result(root: &Path, result: DropResult) -> CallToolResult {
     structured_result(IndexDropOutput {
         root: output_path(root).display().to_string(),
-        removed,
+        removed: result.removed,
+        notice: result.notice,
     })
 }
 
@@ -3059,7 +3062,7 @@ mod tests {
                 assert_schema_validates(&validator, &output);
             }
         }
-        let mut invalid = super::drop_result_to_index_result(&test_root(), true)
+        let mut invalid = super::drop_result_to_index_result(&test_root(), true.into())
             .structured_content
             .expect("drop output");
         invalid["failed_files"] = serde_json::json!(false);
@@ -3077,11 +3080,11 @@ mod tests {
             for (validator, result) in [
                 (
                     &index_validator,
-                    super::drop_result_to_index_result(&test_root(), removed),
+                    super::drop_result_to_index_result(&test_root(), removed.into()),
                 ),
                 (
                     &drop_validator,
-                    super::drop_result_to_result(&test_root(), removed),
+                    super::drop_result_to_result(&test_root(), removed.into()),
                 ),
             ] {
                 assert_schema_validates(
@@ -3256,8 +3259,8 @@ mod tests {
                 None,
                 None,
             );
-            let dropped = super::drop_result_to_result(Path::new(input), true);
-            let index_dropped = super::drop_result_to_index_result(Path::new(input), true);
+            let dropped = super::drop_result_to_result(Path::new(input), true.into());
+            let index_dropped = super::drop_result_to_index_result(Path::new(input), true.into());
             for result in [&index, &status, &dropped, &index_dropped] {
                 let structured = result
                     .structured_content

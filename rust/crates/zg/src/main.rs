@@ -1254,7 +1254,7 @@ async fn execute_index(
             zg_cli::write_index_drop_with_options(
                 zg_cli::stdout(),
                 &root,
-                removed,
+                &removed,
                 output.color,
                 zg_cli::stdout_supports_ansi(),
             )?;

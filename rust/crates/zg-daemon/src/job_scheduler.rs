@@ -17,7 +17,7 @@ use uuid::Uuid;
 use zg_engine::{
     EngineError, ErrorReport,
     api::index::{IndexOptions, IndexResult, options::ScanRulesUpdate},
-    api::info::InfoOptions,
+    api::info::{DropResult, InfoOptions},
 };
 
 const MAX_PERSISTED_ERROR_CHARS: usize = 512;
@@ -29,8 +29,8 @@ const MAX_RETAINED_FINISHED_JOBS: usize = 256;
 pub(crate) trait IndexExecutor: Send + Sync {
     async fn index(&self, options: IndexOptions) -> Result<IndexResult, EngineError>;
 
-    async fn drop_index(&self, _options: InfoOptions) -> Result<bool, EngineError> {
-        Ok(false)
+    async fn drop_index(&self, _options: InfoOptions) -> Result<DropResult, EngineError> {
+        Ok(false.into())
     }
 }
 

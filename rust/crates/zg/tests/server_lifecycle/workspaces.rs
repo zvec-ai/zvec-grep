@@ -218,3 +218,97 @@ fn external_storage_survives_restart_and_direct_relocation() -> Result<(), Box<d
     );
     Ok(())
 }
+
+#[test]
+fn drop_missing_source_cleans_storage_via_server_and_mcp() -> Result<(), Box<dyn Error>> {
+    let _permit = server_test_permit();
+    let binary = PathBuf::from(env!("CARGO_BIN_EXE_zg"));
+    let home = TempDir::new()?;
+    let sources = TempDir::new()?;
+    let storage = TempDir::new()?;
+    let (mut guard, _) = start_server(&binary, &home, "full", None, |command| {
+        command
+            .env("HOME", home.path())
+            .env("USERPROFILE", home.path());
+    })?;
+    let mut bridge = StdioBridge::spawn(&binary, home.path(), &guard.listen)?;
+    bridge.request(&json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": { "protocolVersion": "2025-11-25", "capabilities": {},
+            "clientInfo": { "name": "missing-source-test", "version": "1" } }
+    }))?;
+    bridge.notify(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))?;
+    for mode in ["server", "zvec_grep_index", "zvec_grep_index_drop"] {
+        let source = sources.path().join(mode);
+        std::fs::create_dir(&source)?;
+        let registered_root = source.canonicalize()?;
+        let target = storage.path().join(mode);
+        let result = call_tool(
+            &mut bridge,
+            "zvec_grep_index",
+            &json!({
+                "root": source, "indexDir": target, "wait": true,
+                "embedding": "local/potion-code-16m-v2"
+            }),
+        )?;
+        assert_eq!(result["state"], "succeeded", "{result}");
+        assert!(target.join("manifest.json").is_file());
+        // Keep a resident runtime while its original source path disappears.
+        std::fs::rename(&source, sources.path().join(format!("{mode}-renamed")))?;
+        if mode == "zvec_grep_index_drop" {
+            std::fs::remove_dir_all(&target)?;
+        }
+        let notice = if mode == "server" {
+            let output = Command::new(&binary)
+                .args([
+                    "--index",
+                    source.to_str().ok_or("source path")?,
+                    "--drop",
+                    "--mode",
+                    "server",
+                    "--home",
+                ])
+                .arg(home.path())
+                .env("HOME", home.path())
+                .env("USERPROFILE", home.path())
+                .output()?;
+            assert_command_success(&output);
+            String::from_utf8(output.stdout)?
+        } else {
+            let arguments = if mode == "zvec_grep_index" {
+                json!({"root": source, "drop": true})
+            } else {
+                json!({"root": source})
+            };
+            let result = call_tool(&mut bridge, mode, &arguments)?;
+            let (removed, notice) = if mode == "zvec_grep_index" {
+                (&result["dropped"], &result["warnings"][0])
+            } else {
+                (&result["removed"], &result["notice"])
+            };
+            assert_eq!(removed, true, "{result}");
+            notice.as_str().ok_or("missing cleanup notice")?.to_owned()
+        };
+        assert!(
+            notice.contains("does not exist. Removed its index path mapping."),
+            "{notice}"
+        );
+        assert!(
+            notice.contains(if mode == "zvec_grep_index_drop" {
+                "No index data found at"
+            } else {
+                "Removed index data at"
+            }),
+            "{notice}"
+        );
+        assert!(!target.join("manifest.json").exists());
+        assert!(!target.join("index").exists());
+        let config: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(home.path().join(".zvec-grep/config.json"))?)?;
+        assert!(config["workspaceStorage"][registered_root.to_str().ok_or("root path")?].is_null());
+        assert_eq!(runtime_count(&mut bridge)?, 0);
+    }
+    bridge.close()?;
+    assert_command_success(&guard.stop()?);
+    Ok(())
+}

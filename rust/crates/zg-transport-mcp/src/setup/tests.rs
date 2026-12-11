@@ -22,7 +22,10 @@ impl IndexOperationProvider for ExistingIndex {
         panic!("existing indexes must never trigger initialization");
     }
 
-    async fn drop_index(&self, _: InfoOptions) -> Result<bool, EngineError> {
+    async fn drop_index(
+        &self,
+        _: InfoOptions,
+    ) -> Result<zg_engine::api::info::DropResult, EngineError> {
         panic!("unexpected drop");
     }
 
@@ -122,7 +125,10 @@ impl IndexOperationProvider for Jobs {
         })
     }
 
-    async fn drop_index(&self, _: InfoOptions) -> Result<bool, EngineError> {
+    async fn drop_index(
+        &self,
+        _: InfoOptions,
+    ) -> Result<zg_engine::api::info::DropResult, EngineError> {
         panic!("setup must never drop an index")
     }
 

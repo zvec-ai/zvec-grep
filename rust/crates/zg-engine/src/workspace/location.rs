@@ -122,6 +122,43 @@ pub(crate) fn drop_layout(root: &Path) -> EngineResult<WorkspaceLayout> {
     WorkspaceLayout::at(storage)
 }
 
+/// Resolve an exact registered root even after its source directory has disappeared.
+/// # Errors
+/// Returns path or configuration errors; missing unregistered roots remain invalid.
+pub fn resolve_drop_root(requested: Option<&Path>) -> EngineResult<PathBuf> {
+    let error = match resolve_directory(requested) {
+        Ok(root) => return Ok(root),
+        Err(error) if error.code() == EngineError::NOT_FOUND => error,
+        Err(error) => return Err(error),
+    };
+    let mut parent = std::path::absolute(requested.unwrap_or_else(|| Path::new(".")))
+        .map_err(|error| EngineError::from_io("resolve drop root", &error))?;
+    let mut tail = Vec::new();
+    // Canonicalize the surviving ancestor to preserve native path aliases and prefixes.
+    let mut root = loop {
+        match resolve_directory(Some(&parent)) {
+            Ok(root) => break root,
+            Err(cause) if cause.code() == EngineError::NOT_FOUND => {}
+            Err(cause) => return Err(cause),
+        }
+        let Some(name) = parent.file_name() else {
+            return Err(error);
+        };
+        tail.push(name.to_os_string());
+        if !parent.pop() {
+            return Err(error);
+        }
+    };
+    for name in tail.into_iter().rev() {
+        root.push(name);
+    }
+    if is_registered(&root)? {
+        Ok(root)
+    } else {
+        Err(error)
+    }
+}
+
 /// Clean up and unregister together, after acquiring the storage write lock when it exists.
 pub(crate) async fn drop_storage<T>(
     root: &Path,

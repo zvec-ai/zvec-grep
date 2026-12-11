@@ -23,7 +23,7 @@ use api::{
     context::{ContextOptions, ContextResult},
     files::{FilesOptions, FilesResult},
     index::{IndexOptions, IndexResult},
-    info::{InfoOptions, InfoResult},
+    info::{DropResult, InfoOptions, InfoResult},
     paths::{PathLookupResult, PathsOptions, PathsResult},
     relationships::{Direction, GraphEdgeKind, RelationshipOptions, RelationshipResult},
 };
@@ -220,7 +220,7 @@ impl ZvecGrep {
         })
     }
 
-    pub async fn drop_index(&self, options: InfoOptions) -> EngineResult<bool> {
+    pub async fn drop_index(&self, options: InfoOptions) -> EngineResult<DropResult> {
         self.service
             .drop_index(options)
             .await

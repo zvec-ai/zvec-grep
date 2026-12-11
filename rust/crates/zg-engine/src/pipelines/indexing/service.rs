@@ -22,7 +22,7 @@ use crate::{
             },
         },
         info::{
-            InfoOptions, InfoResult,
+            DropResult, InfoOptions, InfoResult,
             result::{
                 IndexCompatibility, IndexStats, InfoSource, WorkspaceIndexInfo,
                 WorkspaceIndexPolicy,
@@ -671,14 +671,18 @@ impl WorkspaceIndexService {
         })
     }
 
-    pub(crate) async fn drop_index(&self, options: &InfoOptions) -> Result<bool, EngineError> {
-        let root = resolve_directory(options.root.as_deref())?;
+    pub(crate) async fn drop_index(
+        &self,
+        options: &InfoOptions,
+    ) -> Result<DropResult, EngineError> {
+        let root = crate::workspace::location::resolve_drop_root(options.root.as_deref())?;
+        let missing_source = !directory_exists(&root)?;
         let layout = crate::workspace::location::drop_layout(&root)?;
         if !layout.has_index_data()?
             && !file_exists(layout.credentials_key_path())?
             && !crate::workspace::location::is_registered(&root)?
         {
-            return Ok(false);
+            return Ok(false.into());
         }
         let wait = LockWait::new(None, None)?;
         // A missing external directory has no storage to lock or recreate.
@@ -699,7 +703,22 @@ impl WorkspaceIndexService {
                 Ok(has_data || removed_key)
             })
             .await?;
-        Ok(removed_data || removed_location)
+        let notice = (missing_source && removed_location).then(|| {
+            format!(
+                "Source directory '{}' does not exist. Removed its index path mapping. {} '{}'.",
+                root.display(),
+                if removed_data {
+                    "Removed index data at"
+                } else {
+                    "No index data found at"
+                },
+                layout.storage_dir().display(),
+            )
+        });
+        Ok(DropResult {
+            removed: removed_data || removed_location,
+            notice,
+        })
     }
 }
 
@@ -2055,6 +2074,7 @@ mod tests {
                 })
                 .await
                 .expect("missing index should be an idempotent no-op")
+                .removed
         );
     }
 
@@ -2102,13 +2122,25 @@ mod tests {
             root: Some(root.path().to_owned()),
             ..Default::default()
         };
-        assert!(service.drop_index(&options).await.expect("finish drop"));
+        assert!(
+            service
+                .drop_index(&options)
+                .await
+                .expect("finish drop")
+                .removed
+        );
         assert!(!layout.credentials_key_path().exists());
         assert_eq!(
             std::fs::read(layout.authorization_path()).expect("consent"),
             b"consent"
         );
-        assert!(!service.drop_index(&options).await.expect("repeat drop"));
+        assert!(
+            !service
+                .drop_index(&options)
+                .await
+                .expect("repeat drop")
+                .removed
+        );
     }
 
     #[tokio::test]
@@ -2131,6 +2163,7 @@ mod tests {
                 .drop_index(&options)
                 .await
                 .expect("drop orphaned storage")
+                .removed
         );
         assert!(!storage.exists());
         assert!(
@@ -2138,6 +2171,7 @@ mod tests {
                 .drop_index(&options)
                 .await
                 .expect("empty container is not an index")
+                .removed
         );
     }
 
@@ -2549,6 +2583,7 @@ mod tests {
                 })
                 .await
                 .expect("drop incomplete build")
+                .removed
         );
         assert!(!layout.has_build_record().expect("build record"));
         assert!(!active.layout().index_dir().exists());
@@ -3355,6 +3390,7 @@ mod tests {
                 })
                 .await
                 .expect("drop moved workspace")
+                .removed
         );
         assert!(!moved.join(".zvec-grep/manifest.json").exists());
 
@@ -3799,6 +3835,7 @@ mod tests {
                 })
                 .await
                 .expect("no index to drop")
+                .removed
         );
         service
             .index(&models, empty_index_options(directory.path()))
@@ -4229,7 +4266,13 @@ mod tests {
         assert!(rebuilt.created_epoch_ms() >= manifest.created_epoch_ms());
         assert_ne!(rebuilt.storage_generation(), manifest.storage_generation());
 
-        assert!(service.drop_index(&info_options).await.expect("drop index"));
+        assert!(
+            service
+                .drop_index(&info_options)
+                .await
+                .expect("drop index")
+                .removed
+        );
         assert!(
             !super::directory_exists(rebuilt.layout().index_dir()).expect("storage was deleted")
         );
