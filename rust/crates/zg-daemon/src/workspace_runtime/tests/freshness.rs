@@ -704,6 +704,88 @@ async fn inspected_drift_is_evidence_but_pending_or_failed_counts_alone_are_not(
 }
 
 #[tokio::test]
+async fn background_queries_share_a_scan_rule_repair_after_registration_failure() {
+    let workspace = tempdir().expect("workspace");
+    let root = workspace.path().canonicalize().expect("root");
+    let engine = empty_search_engine(&root).await;
+    let (_sender, receiver) = mpsc::channel(8);
+    let watchers = Arc::new(BusyWatcherFactory {
+        inner: ManualWatcherFactory {
+            receiver: Arc::new(tokio::sync::Mutex::new(receiver)),
+            watches: Mutex::new(Vec::new()),
+            closes: Arc::new(AtomicUsize::new(0)),
+        },
+        busy: AtomicBool::new(false),
+        blocked: tokio::sync::Notify::new(),
+    });
+    let executor = Arc::new(RecordingExecutor::default());
+    let manager = WorkspaceRuntimeManager::new(
+        executor.clone(),
+        watchers.clone(),
+        SchedulerConfig::default(),
+    );
+    let search = |policy| manager.search_with_watcher(&engine, lexical_search(&root, policy));
+    search(RefreshPolicy::Wait).await.expect("warm watcher");
+    let runtime = manager
+        .existing_activity(Some(&root))
+        .expect("lookup")
+        .expect("warm runtime");
+    // Model a watcher still registered under the previous manifest's rules.
+    let previous_scan = super::super::ScanRulesUpdate {
+        include_hidden: Some(true),
+        ..Default::default()
+    }
+    .apply(&ScanRules::default())
+    .expect("previous rules");
+    super::super::lock(&runtime.freshness)
+        .watch
+        .as_mut()
+        .expect("warm watcher")
+        .scan = previous_scan;
+    watchers.busy.store(true, Ordering::Release);
+    assert!(search(RefreshPolicy::Wait).await.is_err());
+    assert_eq!(watchers.inner.closes.load(Ordering::Acquire), 0);
+    assert_eq!(
+        search(RefreshPolicy::Off)
+            .await
+            .expect("checked read")
+            .checked_workspace_status(),
+        "possibly_stale"
+    );
+
+    watchers.busy.store(false, Ordering::Release);
+    // Hold admission so all observations arrive before the replacement can start.
+    let admission = runtime.refresh.lock().await;
+    for _ in 0..3 {
+        let result =
+            tokio::time::timeout(Duration::from_secs(2), search(RefreshPolicy::Background))
+                .await
+                .expect("background does not wait for registration")
+                .expect("background search");
+        assert_eq!(
+            result.result.background_refresh.as_deref(),
+            Some("scheduled")
+        );
+    }
+    drop(admission);
+    assert_eq!(
+        search(RefreshPolicy::Wait)
+            .await
+            .expect("repaired search")
+            .checked_workspace_status(),
+        "fresh"
+    );
+    assert_eq!(watchers.inner.closes.load(Ordering::Acquire), 1);
+    assert_eq!(
+        executor.calls.lock().expect("index jobs").len(),
+        2,
+        "one initial scan and one repair"
+    );
+    manager.shutdown_all().await.expect("shutdown");
+    engine.close();
+}
+
+#[tokio::test]
 async fn background_scheduling_failure_does_not_imply_changed_files() {
     let workspace = tempdir().expect("workspace");
     let root = workspace.path().canonicalize().expect("root");

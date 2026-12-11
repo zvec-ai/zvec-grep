@@ -1,12 +1,12 @@
 //! Reconciliation proofs belong to the revision and recovery epoch a job observed.
 
-use std::{collections::HashMap, path::Path, sync::atomic::Ordering};
+use std::{collections::HashMap, path::Path, sync::Arc, sync::atomic::Ordering};
 
 use futures::FutureExt;
 use uuid::Uuid;
 
 use super::{
-    ContextResult, IndexOptions, RuntimeActivity, ScanRulesUpdate, WorkspaceRuntime,
+    ContextResult, IndexOptions, RuntimeActivity, ScanRules, ScanRulesUpdate, WorkspaceRuntime,
     WorkspaceWatch, lock,
 };
 use crate::job_scheduler::{
@@ -16,6 +16,9 @@ use crate::job_scheduler::{
 
 pub(super) struct Freshness {
     pub(super) watch: Option<WorkspaceWatch>,
+    // Keep a refresh's observation until registration has reread the saved rules.
+    pub(super) pending_scan: Option<Arc<ScanRules>>,
+    pub(super) background_scan_repair: bool,
     required_epoch: u64,
     reconciled_epoch: u64,
     jobs: HashMap<Uuid, Proof>,
@@ -104,6 +107,8 @@ impl Default for Freshness {
     fn default() -> Self {
         Self {
             watch: None,
+            pending_scan: None,
+            background_scan_repair: false,
             required_epoch: 1,
             reconciled_epoch: 0,
             jobs: HashMap::new(),
@@ -115,6 +120,17 @@ impl Default for Freshness {
 }
 
 impl WorkspaceRuntime {
+    pub(super) fn observe_scan_for_refresh(&self, scan: Arc<ScanRules>) {
+        let mut state = lock(&self.freshness);
+        let current = state
+            .pending_scan
+            .as_deref()
+            .or_else(|| state.watch.as_ref().map(|watch| &watch.scan));
+        if current != Some(scan.as_ref()) {
+            state.pending_scan = Some(scan);
+        }
+    }
+
     pub(super) fn observe_file_changes(&self, revision: u64) {
         lock(&self.freshness).observe_change(revision);
     }
@@ -173,6 +189,7 @@ impl WorkspaceRuntime {
 
     fn reconciled_epoch(&self, state: &Freshness) -> Option<u64> {
         (self.watcher_active.load(Ordering::Acquire)
+            && state.pending_scan.is_none()
             && state.jobs.is_empty()
             && state.reconciled_epoch == state.required_epoch
             && self.indexed_revision.load(Ordering::Acquire)
