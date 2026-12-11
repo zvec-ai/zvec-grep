@@ -43,6 +43,12 @@ pub struct ZvecGrep {
     service: service::EngineService,
 }
 
+/// A watch session and the saved selection rules used to register it.
+pub struct WorkspaceWatch {
+    pub session: std::sync::Arc<dyn zg_host_native::WorkspaceWatchSessionPort>,
+    pub scan: api::index::options::ScanRules,
+}
+
 #[allow(clippy::missing_errors_doc)]
 impl ZvecGrep {
     #[must_use]
@@ -171,6 +177,18 @@ impl ZvecGrep {
         root: &std::path::Path,
         control: &zg_host_native::TaskControl,
     ) -> EngineResult<std::sync::Arc<dyn zg_host_native::WorkspaceWatchSessionPort>> {
+        Ok(self
+            .watch_workspace_with_rules(root, control)
+            .await?
+            .session)
+    }
+
+    /// Returns the exact rules supplied to the native watcher with its session.
+    pub async fn watch_workspace_with_rules(
+        &self,
+        root: &std::path::Path,
+        control: &zg_host_native::TaskControl,
+    ) -> EngineResult<WorkspaceWatch> {
         use zg_host_native::WorkspaceWatcherFactoryPort;
 
         let info = self
@@ -192,10 +210,14 @@ impl ZvecGrep {
             .workspace_index
             .ok_or_else(|| EngineError::invalid_argument("workspace configuration is missing"))?;
         let root = file_selection::ScanPolicy::root_spec(&workspace.root, &workspace.scan)?;
-        zg_host_native::NativeWatcherFactory::default()
+        let session = zg_host_native::NativeWatcherFactory::default()
             .watch(&zg_host_native::WatchRequest { root }, control)
             .await
-            .map_err(pipelines::indexing::pipeline::map_host_error)
+            .map_err(pipelines::indexing::pipeline::map_host_error)?;
+        Ok(WorkspaceWatch {
+            session,
+            scan: workspace.scan,
+        })
     }
 
     pub async fn drop_index(&self, options: InfoOptions) -> EngineResult<bool> {

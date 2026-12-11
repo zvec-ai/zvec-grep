@@ -6,7 +6,6 @@ pub(super) struct Fixture {
     pub(super) engine: ZvecGrep,
     _directory: tempfile::TempDir,
     pub(super) root: PathBuf,
-    pub(super) home: PathBuf,
     pub(super) graph_path: PathBuf,
 }
 
@@ -14,8 +13,7 @@ impl Fixture {
     pub(super) fn new() -> Self {
         let directory = tempfile::tempdir().expect("workspace");
         let root = directory.path().canonicalize().expect("canonical root");
-        let home = root.join(".zvec-grep");
-        let layout = WorkspaceLayout::new(home.clone()).expect("layout");
+        let layout = WorkspaceLayout::new(&root).expect("layout");
         let manifest = Workspace::new(
             &root,
             layout.clone(),
@@ -24,13 +22,14 @@ impl Fixture {
             Some(uuid::Uuid::new_v4().to_string()),
             1,
             1,
+            None,
             IndexState::Enabled(Box::new(
                 IndexDescriptor::new(
-                    schema(),
-                    BTreeMap::new(),
-                    BTreeMap::new(),
-                    true,
                     FtsConfig::default(),
+                    BTreeMap::new(),
+                    BTreeMap::new(),
+                    schema(),
+                    true,
                 )
                 .expect("index descriptor"),
             )),
@@ -78,13 +77,12 @@ impl Fixture {
             engine,
             _directory: directory,
             root,
-            home,
             graph_path,
         }
     }
 
     pub(super) fn layout(&self) -> WorkspaceLayout {
-        WorkspaceLayout::new(self.home.clone()).expect("workspace layout")
+        WorkspaceLayout::new(&self.root).expect("workspace layout")
     }
 
     pub(super) fn storage_home(&self) -> &std::path::Path {

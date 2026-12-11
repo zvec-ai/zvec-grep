@@ -105,7 +105,7 @@ fn mcp_workspaces_are_ephemeral_and_ignore_legacy_registries() -> Result<(), Box
             &mut bridge,
             "zvec_grep_search",
             &json!({
-                "root": roots[0], "fts": "absent"
+                "root": roots[0], "fts": ["absent"]
             }),
         )?;
         assert_eq!(runtime_count(&mut bridge)?, 1);

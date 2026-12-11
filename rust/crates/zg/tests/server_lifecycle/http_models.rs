@@ -264,7 +264,10 @@ fn configured_http_models_survive_config_removal_and_daemon_restart() -> Result<
     ])?;
     assert!(!incompatible.status.success());
     let error = String::from_utf8_lossy(&incompatible.stderr);
-    assert!(error.contains("endpoint changed; rebuild"), "{error}");
+    assert!(
+        error.contains("HTTP embedding endpoint for http/fixture requires an index rebuild"),
+        "{error}"
+    );
     assert_eq!(embedding.request_count(), previous);
     let requests = embedding
         .requests

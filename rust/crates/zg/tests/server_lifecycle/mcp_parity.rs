@@ -376,7 +376,7 @@ fn modern_http_missing_index_requires_selection_and_survives_request_completion(
     let workspace = TempDir::new()?;
     let (mut guard, _) = start_server(&binary, &home, "agent", None, |_| {})?;
     let port = guard.listen.parse::<SocketAddr>()?.port();
-    let original = json!({"name": "zvec_grep_search", "arguments": {"root": workspace.path(), "fts": "needle"}});
+    let original = json!({"name": "zvec_grep_search", "arguments": {"root": workspace.path(), "fts": ["needle"]}});
     let selection = rpc(&modern_post(port, "tools/call", original.clone(), "")?);
     assert_eq!(
         selection["result"]["resultType"], "input_required",

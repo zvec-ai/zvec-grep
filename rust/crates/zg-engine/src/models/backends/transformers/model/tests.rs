@@ -254,7 +254,8 @@ fn cls_pooling_and_matrix_output_are_supported() {
 fn prefixes_and_catalog_info_match_main() {
     let model = TransformersEmbeddingModel::new(
         entry("mean", true),
-        ModelConfig::default(),
+        None,
+        None,
         crate::models::runtime::ModelComputeRuntime::shared(),
         1,
     );
@@ -309,10 +310,8 @@ async fn cancelled_initial_load_preserves_cancellation_code() {
     let cache = tempfile::tempdir().expect("model cache");
     let model = TransformersEmbeddingModel::new(
         entry("mean", true),
-        ModelConfig {
-            cache_dir: Some(cache.path().to_owned()),
-            ..ModelConfig::default()
-        },
+        Some(cache.path().to_owned()),
+        None,
         crate::models::runtime::ModelComputeRuntime::shared(),
         1,
     );
@@ -344,11 +343,8 @@ async fn cached_minilm_runs_real_onnx_inference() {
         .expect("catalog entry");
     let model = TransformersEmbeddingModel::new(
         entry,
-        ModelConfig {
-            cache_dir: Some(cache),
-            device: Some(Device::Cpu),
-            ..ModelConfig::default()
-        },
+        Some(cache),
+        Some(Device::Cpu),
         crate::models::runtime::ModelComputeRuntime::shared(),
         1,
     );
@@ -526,11 +522,8 @@ fn pool_fixture_model(
 ) -> TransformersEmbeddingModel {
     TransformersEmbeddingModel::new(
         entry,
-        ModelConfig {
-            cache_dir: Some(cache.to_path_buf()),
-            device: Some(device),
-            ..ModelConfig::default()
-        },
+        Some(cache.to_path_buf()),
+        Some(device),
         crate::models::runtime::ModelComputeRuntime::shared(),
         sessions,
     )
@@ -685,10 +678,8 @@ async fn cached_minilm_uses_cuda() {
         .expect("catalog entry");
     let model = TransformersEmbeddingModel::new(
         entry,
-        ModelConfig {
-            cache_dir: Some(cache),
-            ..ModelConfig::default()
-        },
+        Some(cache),
+        None,
         crate::models::runtime::ModelComputeRuntime::shared(),
         1,
     );
@@ -766,11 +757,8 @@ async fn cached_minilm_routes_metal_to_cpu_with_warning() {
     let captured = Arc::clone(&warnings);
     let model = TransformersEmbeddingModel::new(
         entry,
-        ModelConfig {
-            cache_dir: Some(cache),
-            device: Some(Device::Metal),
-            ..ModelConfig::default()
-        },
+        Some(cache),
+        Some(Device::Metal),
         crate::models::runtime::ModelComputeRuntime::shared(),
         1,
     );

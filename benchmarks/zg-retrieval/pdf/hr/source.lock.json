@@ -1,0 +1,123 @@
+{
+  "schema_version": 1,
+  "dataset": {
+    "id": "vidore/vidore_v3_hr",
+    "revision": "0cdf0979f2c5a0fd3e335e6373b9da48a9fe3bc3",
+    "split": "test",
+    "language": "english"
+  },
+  "license": "CC-BY-4.0",
+  "license_url": "https://creativecommons.org/licenses/by/4.0/",
+  "attribution": "ViDoRe v3 authors; European Union source reports. Original publisher URLs and per-document licenses are retained in manifest.frozen.json metadata.",
+  "selection": "All 318 original English queries; all 1731 associated original graded qrel rows including bounding boxes, annotators and content types; all 14 complete PDFs and 1110 pages. No Text-only, document-size or retrieval-result filtering.",
+  "transformations": [
+    "Select language == english and sort original query_id numerically.",
+    "Retrieve query text verbatim; keep answer and annotation records outside corpus/.",
+    "Map original corpus_id through doc_id and zero-based page_number_in_doc + 1 to physical PDF pages.",
+    "Project grades by original query_id and corpus_id; reject duplicates instead of aggregating or relabeling."
+  ],
+  "counts": {
+    "documents": 14,
+    "physical_pages": 1110,
+    "official_corpus_pages": 1110,
+    "all_language_queries": 1908,
+    "english_queries": 318,
+    "all_language_qrel_rows": 10386,
+    "english_qrel_rows": 1731,
+    "english_unique_query_page_pairs": 1731,
+    "english_qrel_grade_counts": {
+      "1": 1450,
+      "2": 281
+    },
+    "english_query_content_types": {
+      "Chart+Table+Text": 44,
+      "Text": 136,
+      "Table+Text": 47,
+      "Chart+Infographic+Text": 2,
+      "Infographic+Other+Table+Text": 1,
+      "Chart+Image+Infographic+Table+Text": 2,
+      "Chart+Text": 47,
+      "Chart+Infographic+Table+Text": 4,
+      "Infographic+Table+Text": 5,
+      "Infographic+Text": 14,
+      "Chart+Image+Text": 1,
+      "Image+Infographic+Text": 3,
+      "Chart+Infographic+N/A (If relevance score=0)+Table+Text": 1,
+      "Image+Infographic+Table+Text": 1,
+      "Image+Text": 1,
+      "Table": 6,
+      "Chart": 2,
+      "Chart+Other+Table+Text": 1
+    }
+  },
+  "source_files": [
+    {
+      "url": "https://huggingface.co/datasets/vidore/vidore_v3_hr/resolve/0cdf0979f2c5a0fd3e335e6373b9da48a9fe3bc3/queries/test-00000-of-00001.parquet",
+      "sha256": "bbf0bfa70498e036e93b4b4567e37ce23ad3a658f2b7dd3567bbd70285c03606",
+      "local_path": "queries.parquet",
+      "bytes": 556978
+    },
+    {
+      "url": "https://huggingface.co/datasets/vidore/vidore_v3_hr/resolve/0cdf0979f2c5a0fd3e335e6373b9da48a9fe3bc3/qrels/test-00000-of-00001.parquet",
+      "sha256": "cebab8cba5e9c283de546a88ed1a99df2e4aa7fdfd6ea14e6332f94fda80040a",
+      "local_path": "qrels.parquet",
+      "bytes": 79602
+    },
+    {
+      "url": "https://huggingface.co/datasets/vidore/vidore_v3_hr/resolve/0cdf0979f2c5a0fd3e335e6373b9da48a9fe3bc3/documents_metadata/test-00000-of-00001.parquet",
+      "sha256": "f002723055c1dc73cf998bc9b5bd5fb8be315624e2f977b0b7a86811d9565c6c",
+      "local_path": "documents_metadata.parquet",
+      "bytes": 6949
+    }
+  ],
+  "corpus_source": {
+    "url": "https://huggingface.co/datasets/vidore/vidore_v3_hr/resolve/0cdf0979f2c5a0fd3e335e6373b9da48a9fe3bc3/corpus/test-00000-of-00001.parquet",
+    "sha256": "79ae6980099204c7bc670317ef0ef31a0c9929c3e73476db64868a32f0594834",
+    "bytes": 442091664,
+    "selected_columns": ["corpus_id", "doc_id", "page_number_in_doc"],
+    "projection_sha256": "f4e46a4071981ec614054b5036b2486fbcb6aad71ca98bc9c7c76f57f9606fcd"
+  },
+  "dataset_card": {
+    "url": "https://huggingface.co/datasets/vidore/vidore_v3_hr/resolve/0cdf0979f2c5a0fd3e335e6373b9da48a9fe3bc3/README.md",
+    "sha256": "9a5a23114e7d46ce5d1db95b013e1a3e7d0ab68a21ab52b3f6abb1bc3c1afd8f",
+    "bytes": 9201
+  },
+  "upstream_pdf_inventory": {
+    "url": "https://huggingface.co/api/datasets/vidore/vidore_v3_hr/tree/0cdf0979f2c5a0fd3e335e6373b9da48a9fe3bc3/pdfs",
+    "verification": "All 14 frozen PDF SHA-256 and byte counts equal immutable-revision Hugging Face LFS oid and size."
+  },
+  "annotation_verification": "Frozen English records compare equal to filtered rows of the SHA-256-verified upstream query/qrel Parquet files; per-document metadata compares equal to all documents_metadata rows.",
+  "review_scope": "Existing upstream labels are retained, including known ambiguity; no new human adjudication or exhaustive answer-coverage claim.",
+  "frozen_files": {
+    "manifest.frozen.json": {
+      "sha256": "82e99e8e28077816a503e63ac15ce82021cdf36aee2cd0526893a249bae89bed",
+      "bytes": 153886
+    },
+    "queries.raw.json": {
+      "sha256": "e9bf11f007c8ecdae6fceff26fae38f938bf7890c695b1b0e56b3a863a11138e",
+      "bytes": 372622
+    },
+    "qrels.raw.json": {
+      "sha256": "5445ee7bb24273bf0e834b0400aa656f1168646ae49db172bf3bbb3ea797a498",
+      "bytes": 587713
+    },
+    "corpus-map.json": {
+      "sha256": "f4e46a4071981ec614054b5036b2486fbcb6aad71ca98bc9c7c76f57f9606fcd",
+      "bytes": 127844
+    }
+  },
+  "outputs": {
+    "manifest.json": {
+      "sha256": "82e99e8e28077816a503e63ac15ce82021cdf36aee2cd0526893a249bae89bed",
+      "bytes": 153886
+    },
+    "queries.json": {
+      "sha256": "dad692cad3f173f15d6486daee342ed2a4f3d8b35901a02a90daa80ba6da2b5d",
+      "bytes": 47420
+    },
+    "qrels.json": {
+      "sha256": "bd3cf8409fbf0b9845b621932658056c12fe7086b173fe06c13d127dcda3a246",
+      "bytes": 28889
+    }
+  }
+}

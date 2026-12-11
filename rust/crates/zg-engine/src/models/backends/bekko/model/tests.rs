@@ -74,10 +74,7 @@ impl Fixture {
     fn model(&self) -> BekkoEmbeddingModel {
         BekkoEmbeddingModel::new(
             self.entry,
-            ModelConfig {
-                cache_dir: Some(self.root.path().to_path_buf()),
-                ..ModelConfig::default()
-            },
+            Some(self.root.path().to_path_buf()),
             ModelComputeRuntime::shared(),
         )
     }
@@ -111,8 +108,7 @@ fn bekko_catalog_preserves_pinned_assets_and_public_limits() {
             revision: "cf6eaf4c1e7483e73cf331cd42593e6a698fb3f5",
         })
     );
-    let model =
-        BekkoEmbeddingModel::new(entry, ModelConfig::default(), ModelComputeRuntime::shared());
+    let model = BekkoEmbeddingModel::new(entry, None, ModelComputeRuntime::shared());
     assert_eq!(model.concurrency_defaults().initial, 1);
 }
 

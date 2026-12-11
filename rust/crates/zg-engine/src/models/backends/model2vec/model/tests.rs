@@ -11,7 +11,7 @@ use tempfile::TempDir;
 
 use crate::domain::{Content, model::EmbeddingMetric};
 use crate::{
-    domain::model::{EmbeddingPurpose, ModelConfig, ModelProgress},
+    domain::model::{EmbeddingPurpose, ModelProgress},
     models::{
         artifacts::ArtifactDownloadProgress,
         catalog::Model2VecConfig,
@@ -34,10 +34,7 @@ async fn embeds_fixture_and_reuses_loaded_assets() {
     let dependencies = Arc::new(FixtureDependencies::default());
     let model = Model2VecEmbeddingModel::with_dependencies(
         fixture_entry(),
-        ModelConfig {
-            cache_dir: Some(root.path().to_path_buf()),
-            ..ModelConfig::default()
-        },
+        Some(root.path().to_path_buf()),
         dependencies.clone(),
         crate::models::runtime::ModelComputeRuntime::shared(),
     );
@@ -129,10 +126,7 @@ async fn concurrent_embeddings_share_one_lazy_loaded_runtime() {
     let dependencies = Arc::new(FixtureDependencies::default());
     let model = Model2VecEmbeddingModel::with_dependencies(
         fixture_entry(),
-        ModelConfig {
-            cache_dir: Some(root.path().to_path_buf()),
-            ..ModelConfig::default()
-        },
+        Some(root.path().to_path_buf()),
         dependencies.clone(),
         crate::models::runtime::ModelComputeRuntime::shared(),
     );
@@ -169,10 +163,7 @@ async fn encodes_beyond_fragment_budget_and_validates_inputs() {
     entry.max_input_tokens = 2;
     let model = Model2VecEmbeddingModel::with_dependencies(
         entry,
-        ModelConfig {
-            cache_dir: Some(root.path().to_path_buf()),
-            ..ModelConfig::default()
-        },
+        Some(root.path().to_path_buf()),
         dependencies,
         crate::models::runtime::ModelComputeRuntime::shared(),
     );
@@ -225,10 +216,7 @@ async fn excludes_cached_artifacts_from_download_progress_like_typescript() {
     let dependencies = Arc::new(FixtureDependencies::default());
     let model = Model2VecEmbeddingModel::with_dependencies(
         fixture_entry(),
-        ModelConfig {
-            cache_dir: Some(root.path().to_path_buf()),
-            ..ModelConfig::default()
-        },
+        Some(root.path().to_path_buf()),
         dependencies.clone(),
         crate::models::runtime::ModelComputeRuntime::shared(),
     );
@@ -281,10 +269,7 @@ async fn rejects_vocab_larger_than_the_weight_table() {
     });
     let model = Model2VecEmbeddingModel::with_dependencies(
         fixture_entry(),
-        ModelConfig {
-            cache_dir: Some(root.path().to_path_buf()),
-            ..ModelConfig::default()
-        },
+        Some(root.path().to_path_buf()),
         dependencies,
         crate::models::runtime::ModelComputeRuntime::shared(),
     );
@@ -306,10 +291,7 @@ async fn rejects_cancelled_embeddings_without_corrupting_the_loaded_runtime() {
     let dependencies = Arc::new(FixtureDependencies::default());
     let model = Model2VecEmbeddingModel::with_dependencies(
         fixture_entry(),
-        ModelConfig {
-            cache_dir: Some(root.path().to_path_buf()),
-            ..ModelConfig::default()
-        },
+        Some(root.path().to_path_buf()),
         dependencies.clone(),
         crate::models::runtime::ModelComputeRuntime::shared(),
     );

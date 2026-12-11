@@ -14,7 +14,7 @@
 #[cfg(test)]
 mod tests;
 use super::{
-    AliasBinding, ClassScope, Entry, HashSet, IndexStore, NameIndexEntry, Outcome, Resolution,
+    AliasBinding, Entry, HashSet, IndexStore, NameIndexEntry, Outcome, Resolution,
     ResolutionSnapshot, Rule, RuleCaches, StoredPendingRef, SymbolType, alias_target_file,
     bind_hierarchy_member, collect_base_scopes, declares_in, importing_dir, is_type_scope,
     member_resolution, shadows_import, visible_scopes,
@@ -246,10 +246,9 @@ fn type_definition(
         else {
             return Ok(None);
         };
-        let candidates: Vec<_> = snapshot
-            .lookup_candidates(short)
+        let candidates: Vec<_> = super::compatible_candidates(snapshot, short, &stored.language)
             .unwrap_or_default()
-            .iter()
+            .into_iter()
             .filter(|hit| {
                 hit.symbol_type
                     .is_some_and(|kind| is_type_scope(kind) || kind == SymbolType::Alias)
@@ -264,10 +263,9 @@ fn type_definition(
         });
     }
     name = name.trim();
-    let candidates: Vec<_> = snapshot
-        .lookup_candidates(name)
+    let candidates: Vec<_> = super::compatible_candidates(snapshot, name, &stored.language)
         .unwrap_or_default()
-        .iter()
+        .into_iter()
         .filter(|hit| {
             hit.symbol_type
                 .is_some_and(|kind| is_type_scope(kind) || kind == SymbolType::Alias)
@@ -294,10 +292,9 @@ fn java_type_definition(
 ) -> crate::EngineResult<Option<NameIndexEntry>> {
     let name = binding.ty.replace('.', "::");
     let short = name.rsplit("::").next().unwrap_or(&name);
-    let candidates: Vec<_> = snapshot
-        .lookup_candidates(short)
+    let candidates: Vec<_> = super::compatible_candidates(snapshot, short, &stored.language)
         .unwrap_or_default()
-        .iter()
+        .into_iter()
         .filter(|hit| hit.symbol_type.is_some_and(is_type_scope))
         .collect();
     let local: Vec<_> = candidates
@@ -891,7 +888,7 @@ pub(super) fn resolve(
         };
         owner = next;
     }
-    resolve_member(store, snapshot, stored, hits, &owner)
+    resolve_member(store, snapshot, stored, hits, &owner, caches)
 }
 
 fn resolve_member(
@@ -900,6 +897,7 @@ fn resolve_member(
     stored: &StoredPendingRef,
     hits: &[&NameIndexEntry],
     owner: &NameIndexEntry,
+    caches: &mut RuleCaches,
 ) -> crate::EngineResult<Option<Resolution>> {
     let own: Vec<_> = hits
         .iter()
@@ -925,10 +923,22 @@ fn resolve_member(
     if stored.language == "go" {
         return Ok(None);
     }
-    let root = ClassScope::at(snapshot, owner.qualified_name.clone(), Some(owner.file_id));
+    let root = caches.class_scope(
+        snapshot,
+        owner.qualified_name.clone(),
+        Some(owner.file_id),
+        &stored.language,
+    );
     let mut scopes = vec![root.clone()];
-    let branched =
-        collect_base_scopes(store, snapshot, &root, &mut scopes, &mut HashSet::new(), 8)?;
+    let branched = collect_base_scopes(
+        store,
+        snapshot,
+        caches,
+        &root,
+        &mut scopes,
+        &stored.language,
+        8,
+    )?;
     let hierarchy_hits: Vec<_> = hits
         .iter()
         .filter(|hit| {
@@ -1132,10 +1142,9 @@ fn go_symbol_at(
     let Some(directory) = go_import_directory(store, snapshot, caches, file, package)? else {
         return Ok(None);
     };
-    let candidates: Vec<_> = snapshot
-        .lookup_candidates(short)
+    let candidates: Vec<_> = super::compatible_candidates(snapshot, short, "go")
         .unwrap_or_default()
-        .iter()
+        .into_iter()
         .filter(|hit| {
             snapshot
                 .file_path(hit.file_id)

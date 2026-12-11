@@ -24,7 +24,7 @@ use zg_engine::api::context::{
     result::{ContentRange, ContextItem},
 };
 
-use crate::{highlight::highlight_ranges, output_path, theme::StatusTheme};
+use crate::{WorkspaceStatus, highlight::highlight_ranges, output_path, theme::StatusTheme};
 
 /// Writes a warning with a trailing blank line, highlighting its label and commands.
 /// # Errors
@@ -245,16 +245,11 @@ fn lexical_content_ranges(item: &ContextItem) -> impl Iterator<Item = (usize, us
 /// Writes Node-compatible indexed-search status to the caller's diagnostic stream.
 /// # Errors
 /// Returns the underlying writer error.
-pub fn write_context_status(mut writer: impl Write, result: &ContextResult) -> io::Result<()> {
-    use zg_engine::api::context::result::ContextSource;
-    if result.source != ContextSource::Index {
-        return write_unindexed_warning(&mut writer, result);
-    }
-    let has_drift =
-        result.freshness.as_deref() == Some("possibly_stale") || result.has_stale_items();
-    if !has_drift && result.indexing.is_none() {
-        return Ok(());
-    }
+pub fn write_context_status(writer: impl Write, result: &ContextResult) -> io::Result<()> {
+    write_context_status_with_options(writer, result, crate::OutputOptions::default(), false)
+}
+
+fn write_plain_stale_status(mut writer: impl Write, result: &ContextResult) -> io::Result<()> {
     writeln!(writer, "status: possibly_stale")?;
     let Some(state) = result
         .indexing
@@ -302,7 +297,8 @@ pub fn rg_warnings(result: &ContextResult) -> impl Iterator<Item = String> + '_ 
     })
 }
 
-/// Writes concise terminal freshness diagnostics, preserving redirected output.
+/// Writes stable status lines for explicit workspace checks and redirected output.
+/// Automatic status reports use a concise warning in interactive terminals.
 ///
 /// # Errors
 /// Returns the underlying writer error.
@@ -313,16 +309,27 @@ pub fn write_context_status_with_options(
     terminal: bool,
 ) -> io::Result<()> {
     use zg_engine::api::context::result::ContextSource;
-    if !terminal {
-        return write_context_status(writer, result);
-    }
     if result.source != ContextSource::Index {
         return write_unindexed_warning(&mut writer, result);
+    }
+    match options.workspace_status {
+        WorkspaceStatus::Hidden => return Ok(()),
+        WorkspaceStatus::Check => {
+            return if result.freshness.as_deref() == Some("fresh") {
+                writeln!(writer, "status: fresh")
+            } else {
+                write_plain_stale_status(writer, result)
+            };
+        }
+        WorkspaceStatus::Automatic => {}
     }
     let has_drift =
         result.freshness.as_deref() == Some("possibly_stale") || result.has_stale_items();
     if !has_drift && result.indexing.is_none() {
         return Ok(());
+    }
+    if !terminal {
+        return write_plain_stale_status(writer, result);
     }
     let theme = StatusTheme::new(options.color, terminal);
     writeln!(
@@ -520,7 +527,7 @@ An ordinary single path-shaped query such as auth.ts first matches current file
 names without reading contents. If no name matches, current source is searched
 literally. A complete miss returns No matches., including with a warm index.
 Automatic path lookup prints a warning on stderr; use --hybrid to force
-hybrid search. Explicit query routes, trace, refresh and symbol options bypass it.
+hybrid search. Explicit query routes, trace, refresh, workspace checks and symbol options bypass it.
 With --files, every positional argument is an input file or directory; no pattern
 is required. Use -g 'auth.ts' to select files by name.
 
@@ -532,6 +539,10 @@ Result options:
   --trace                           Include per-hit indexed search trace
   --refresh <background|wait|off>   Refresh policy (defaults: server=background, direct=off)
                                     In direct mode, background warns and falls back to off
+  --check-workspace                 Report workspace freshness on stderr (default: off)
+                                    Direct scans the workspace. Server uses watcher coverage and index health.
+                                    With --refresh off, recent changes may still be buffered by the watcher.
+                                    Auto uses the daemon when online and scans directly when offline.
   --mode <direct|server|auto>       Select indexed query transport (default: auto)
 
 Preview modes: none keeps one source line; short uses compact bounded source;
@@ -615,8 +626,7 @@ FTS settings apply to the whole workspace index. Without FTS options or global
 FTS defaults, a new workspace uses standard + lowercase with no extra parameters.
 Explicit fields override the selected preset and global defaults. Setting only
 filters or extra parameters inherits the global tokenizer, which defaults to standard.
-Existing indexes retain their saved analysis, including during --rebuild without
-FTS options. Historical indexes without FTS metadata use jieba + lowercase.
+Compatible indexes retain their saved analysis during --rebuild without FTS options.
 Changing any saved setting requires --rebuild. Supplied filters and
 extra parameters replace the complete list/object. Indexing and querying use the
 same saved analysis; zg --status reports the effective configuration.
@@ -710,10 +720,10 @@ Enter to confirm, and Esc to exit. Remote models require data authorization.
 CLI searches wait for the complete index, including in --mode server.
 Non-interactive searches never create an index; run zg --index first.
 Model changes require --rebuild. Failed files are recorded; successful files
-remain searchable after a rebuild. Rebuilds reuse readable stored settings,
-including v2 embedding, scan and graph configuration; explicit options override
-them. If settings cannot be read, supply them again; model selection otherwise
-uses environment, configured default, or the workspace recommendation.
+remain searchable after a rebuild. Rebuilding a compatible index keeps saved
+settings unless you override them. After an index version mismatch, run
+zg --index --rebuild with the options you want. It uses new-index defaults
+for omitted settings.
 
 Environment:
   ZVEC_GREP_MODE         Default client mode: direct, server, or auto
@@ -771,9 +781,9 @@ FTS options:
   --fts-extra-params <json>           Parameter object, e.g. stemmer_lang or cut_mode; {} clears
 
 At least one FTS option is required. Supplied lists and parameter objects replace
-the previous value; omitted fields are preserved. FTS defaults apply only to new
-workspace indexes. Existing indexes retain their analysis, including during an
-ordinary rebuild. Use zg --index --rebuild with FTS options to change it.
+the previous value; omitted fields are preserved. FTS defaults apply to new
+indexes and rebuilds after a version mismatch. Compatible indexes retain their
+analysis. Use zg --index --rebuild with FTS options to change it.
 These defaults are saved in ~/.zvec-grep/fts.json (tokenizer, filters, extraParams).
 The initial defaults are standard + lowercase. Updating only filters or extra
 parameters preserves the configured tokenizer.
@@ -1687,6 +1697,27 @@ mod output_tests {
         assert_eq!(render(&result), "status: possibly_stale\n");
         result.source = ContextSource::Rg;
         assert_eq!(render(&result), "");
+    }
+
+    #[test]
+    fn explicit_workspace_check_uses_the_same_status_text_in_terminals_and_pipes() {
+        let mut result = indexed_result();
+        let options = OutputOptions {
+            workspace_status: crate::WorkspaceStatus::Check,
+            ..OutputOptions::default()
+        };
+        for freshness in ["fresh", "possibly_stale"] {
+            result.freshness = Some(freshness.into());
+            for terminal in [true, false] {
+                let mut status = Vec::new();
+                super::write_context_status_with_options(&mut status, &result, options, terminal)
+                    .expect("checked workspace status");
+                assert_eq!(
+                    String::from_utf8(status).expect("UTF-8"),
+                    format!("status: {freshness}\n")
+                );
+            }
+        }
     }
 
     #[test]

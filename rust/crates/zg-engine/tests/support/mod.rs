@@ -101,6 +101,13 @@ pub fn configure_remote_model(root: &Path, address: SocketAddr) -> std::io::Resu
         "index": {
             "state": "enabled",
             "descriptor": {
+                "fts": { "tokenizer": "jieba", "filters": ["lowercase"], "extraParams": {} },
+                "embeddingConfigs": {
+                    "qwen/text-embedding-v4": {
+                        "endpoint": format!("http://{address}/embeddings")
+                    }
+                },
+                "embeddingRoutes": {},
                 "defaultEmbeddingModel": {
                     "model": {
                         "provider": "qwen", "name": "text-embedding-v4",
@@ -109,13 +116,7 @@ pub fn configure_remote_model(root: &Path, address: SocketAddr) -> std::io::Resu
                     "dimension": 1024, "metric": "cosine",
                     "maxInputTokens": 8192, "maxImageBytes": null
                 },
-                "embeddingRoutes": {},
-                "embeddingConfigs": {
-                    "qwen/text-embedding-v4": {
-                        "endpoint": format!("http://{address}/embeddings")
-                    }
-                },
-                "graphIndexing": false
+                "graph": false
             }
         }
     });

@@ -150,6 +150,7 @@ impl SqliteGraphStorage {
             hierarchy_changed,
             graph.nodes.iter().filter_map(|node| node.name.as_deref()),
         )?;
+        super::invalidation::replace_csharp_dependencies(&tx, file_id, language, graph)?;
         tx.commit()?;
         Ok(())
     }

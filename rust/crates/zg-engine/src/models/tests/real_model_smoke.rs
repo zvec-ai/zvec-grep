@@ -81,10 +81,10 @@ async fn download_load_and_embed(reference: &str, cache_dir: PathBuf, device: De
     let model = create_embedding_model(
         reference,
         Some(ModelConfig {
-            cache_dir: Some(cache_dir),
             device: Some(device),
             ..ModelConfig::default()
         }),
+        Some(cache_dir),
         ModelComputeRuntime::shared(),
         1,
         None,

@@ -49,21 +49,15 @@ fn metadata_store(path: &Path) -> IndexStore {
 )]
 fn pdf_markdown_search_round_trip_keeps_pages_and_blocks() {
     use crate::domain::{PdfBlock, PdfSourceMap, PdfSourcePart};
-    use crate::extraction::{
-        ChunkOptions, TextSource, extract_without_graph, pdf::PdfMarkdownSource,
-    };
+    use crate::extraction::{ChunkOptions, PdfMarkdownSource, extract_pdf};
     let temporary = tempfile::tempdir().expect("storage");
     let store = metadata_store(temporary.path());
     let text = "# Recovery\n\nThe process waits\ncontinuation across physical pages.\n";
     let split = text.find("continuation").expect("split");
-    let extracted = extract_without_graph(
+    let extracted = extract_pdf(
         &PdfMarkdownSource {
             warnings: Vec::new(),
-            text: TextSource {
-                relative_path: SourcePath::new("manual.pdf").expect("path"),
-                formats: vec![crate::domain::FileFormat::Pdf],
-                text: text.into(),
-            },
+            text: text.into(),
             source_map: PdfSourceMap {
                 markdown_start: 0,
                 text_len: text.len(),
@@ -97,15 +91,15 @@ fn pdf_markdown_search_round_trip_keeps_pages_and_blocks() {
     let source = file(0, "manual.pdf");
     let mut entities = Vec::new();
     let mut entries = Vec::new();
-    for draft in extracted.fragments {
+    for draft in extracted {
         let id = EntityId::new(source.id(), &draft.content, &draft.source_range).expect("ID");
         let fragments = draft
             .fragments
             .into_iter()
             .enumerate()
-            .map(|(ordinal, fragment)| EntityFragment {
+            .map(|(ordinal, range)| EntityFragment {
                 id: FragmentId::new(&id, u32::try_from(ordinal).expect("ordinal")),
-                range: fragment.range,
+                range,
             })
             .collect::<Vec<_>>();
         for fragment in &fragments {
@@ -261,6 +255,7 @@ fn metadata_fragments(
             arity: None,
             is_exported: false,
             is_declaration: false,
+            is_conditional: false,
             package: None,
             has_internal_linkage: false,
             declares_type: false,
@@ -934,7 +929,8 @@ fn maximum_u32_directory_id_survives_reopen_and_filters_both_retrieval_collectio
     metadata_store(temporary.path())
         .close()
         .expect("create tables");
-    let directory_table = Directories::open(temporary.path(), false).expect("directory table");
+    let directory_table =
+        Directories::open(IndexLayout::new(temporary.path()), false).expect("directory table");
     let mut doc = Doc::new().expect("directory doc");
     doc.set_pk(&format!("d{}", u32::MAX));
     doc.add_u32("directory_id", u32::MAX).expect("directory ID");

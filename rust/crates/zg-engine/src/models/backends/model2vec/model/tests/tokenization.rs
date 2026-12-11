@@ -48,10 +48,7 @@ async fn model_uses_full_input_despite_serialized_truncation() {
             .expect("write invalid tokenizer");
         let model = Model2VecEmbeddingModel::with_dependencies(
             entry,
-            ModelConfig {
-                cache_dir: Some(root.path().to_owned()),
-                ..Default::default()
-            },
+            Some(root.path().to_owned()),
             Arc::new(FixtureDependencies::default()),
             crate::models::runtime::ModelComputeRuntime::shared(),
         );

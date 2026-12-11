@@ -2,14 +2,14 @@
 //! Template arguments identify wrappers; project members require one class body.
 //! These per-sweep caches never outlive the workspace resolution snapshot.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use tree_sitter::{Node, Parser};
 
 use super::{
     ClassScope, DeclaredBinding, FileFormat, GraphEdgeKind, IndexStore, NameIndexEntry, Outcome,
     ResolutionSnapshot, Rule, RuleCaches, StoredPendingRef, SymbolType, collect_base_scopes,
-    formats_for_path, is_type_scope, language_compatible_formats, member_resolution,
-    prefer_definitions, unique_arity_match,
+    is_type_scope, language_compatible_formats, member_resolution, prefer_definitions,
+    unique_arity_match,
 };
 
 #[derive(Clone, Eq, Hash, PartialEq)]
@@ -89,10 +89,7 @@ fn scopes(scope: &str) -> Vec<&str> {
 }
 
 fn compatible(snapshot: &ResolutionSnapshot, hit: &NameIndexEntry) -> bool {
-    let formats = snapshot
-        .file_path(hit.file_id)
-        .map(|path| formats_for_path(std::path::Path::new(path)));
-    language_compatible_formats(Some(FileFormat::Cpp), formats.as_deref())
+    language_compatible_formats(Some(FileFormat::Cpp), snapshot.file_formats(hit.file_id))
 }
 
 /// Keep nested template arguments while erasing them from the name index key.
@@ -378,6 +375,7 @@ fn member(
     owner: &NameIndexEntry,
     name: &str,
     arity: Option<usize>,
+    caches: &mut RuleCaches,
 ) -> crate::EngineResult<Option<NameIndexEntry>> {
     let Some(hits) = snapshot.lookup_candidates(name) else {
         return Ok(None);
@@ -395,8 +393,7 @@ fn member(
         entity: Some(owner.entity_id.clone()),
     };
     let mut scopes = vec![root.clone()];
-    let branched =
-        collect_base_scopes(store, snapshot, &root, &mut scopes, &mut HashSet::new(), 8)?;
+    let branched = collect_base_scopes(store, snapshot, caches, &root, &mut scopes, "cpp", 8)?;
     let mut inherited = None;
     for scope in scopes {
         let declarations = hits
@@ -519,7 +516,7 @@ fn expression_type(
                 let Some(name) = function.child_by_field_name("field") else {
                     return Ok(None);
                 };
-                return match member(store, snapshot, owner, text(name), arity)? {
+                return match member(store, snapshot, owner, text(name), arity, caches)? {
                     Some(function) => {
                         return_type(store, snapshot, caches, &function, remaining - 1)
                     }
@@ -629,6 +626,7 @@ pub(super) fn resolve_receiver(
         owner,
         &stored.name_tail,
         stored.reference.arity,
+        caches,
     )?;
     Ok(Some(target.map_or(Outcome::Deferred, |hit| {
         Outcome::Resolved {

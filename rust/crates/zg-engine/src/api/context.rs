@@ -503,6 +503,9 @@ pub mod result {
     pub struct ContextWorkspaceIndex {
         pub root: PathBuf,
         pub path: PathBuf,
+        /// In-process evidence from the workspace that served this read.
+        #[serde(skip)]
+        pub scan: Option<std::sync::Arc<crate::api::index::options::ScanRules>>,
     }
 
     pub use crate::domain::PdfRect;

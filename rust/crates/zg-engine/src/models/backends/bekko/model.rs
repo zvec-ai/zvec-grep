@@ -8,14 +8,14 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     domain::{
         Content,
-        model::{EmbeddingModelInfo, EmbeddingResult, ModelConfig, ModelInfo, ModelProgress},
+        model::{EmbeddingModelInfo, EmbeddingResult, ModelProgress},
     },
     models::{
         artifacts::{
             ArtifactHttpClient, ArtifactSource, LocalModelBackend, ModelDownloadProgressReporter,
             ResolveArtifacts, default_model_cache, resolve_model_artifacts,
         },
-        catalog::BekkoConfig,
+        catalog::{BekkoConfig, EmbeddingCatalogEntry},
         runtime::ModelComputeRuntime,
         spi::{
             EmbeddingModel, EmbeddingOptions, EmbeddingPrepareOptions, ModelError, input_text,
@@ -46,30 +46,13 @@ struct Loaded {
 impl BekkoEmbeddingModel {
     pub(crate) fn new(
         entry: BekkoConfig,
-        options: ModelConfig,
+        cache_dir: Option<PathBuf>,
         compute: ModelComputeRuntime,
     ) -> Self {
         Self {
             entry,
-            info: EmbeddingModelInfo::new(
-                ModelInfo::new(
-                    entry.provider.to_owned(),
-                    entry.model.to_owned(),
-                    [
-                        crate::domain::ContentKind::Text,
-                        crate::domain::ContentKind::Code,
-                    ],
-                    entry.max_batch_size,
-                )
-                .expect("valid Bekko model metadata"),
-                entry.dimension,
-                entry.metric,
-                Some(entry.max_input_tokens),
-                None,
-            )
-            .expect("valid Bekko embedding metadata"),
-            cache: options
-                .cache_dir
+            info: EmbeddingCatalogEntry::Bekko(entry).embedding_info(),
+            cache: cache_dir
                 .or_else(|| env::var_os("ZVEC_GREP_MODEL_CACHE").map(PathBuf::from))
                 .unwrap_or_else(|| default_model_cache(LocalModelBackend::Bekko)),
             compute,
