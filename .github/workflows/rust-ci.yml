@@ -19,8 +19,18 @@ on:
       - ".github/actions/**"
       - ".gitignore"
       - "!**/*.md"
+  schedule:
+    - cron: "23 18 * * *"
   workflow_dispatch:
     inputs:
+      nightly_model_sources:
+        description: Run only the nightly Linux checks for all configured live model sources
+        type: boolean
+        default: false
+      nightly_windows_call_resolution:
+        description: Run the full Rust call-resolution suite on Windows
+        type: boolean
+        default: false
       cuda_verify:
         description: Build CUDA-enabled tests and verify real GPU inference on trusted Linux/Windows GPU runners
         type: boolean
@@ -38,7 +48,7 @@ on:
 permissions: {}
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.sha }}-${{ inputs.platform || 'all' }}-${{ inputs.cuda_verify && 'cuda' || 'default' }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.sha }}-${{ inputs.nightly_model_sources && 'model-sources' || inputs.nightly_windows_call_resolution && 'windows-call-resolution' || inputs.platform || 'all' }}-${{ inputs.cuda_verify && 'cuda' || 'default' }}
   cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
 
 defaults:
@@ -53,8 +63,86 @@ env:
   RUST_BACKTRACE: 1
 
 jobs:
+  live-model-sources:
+    name: nightly Rust model sources
+    if: github.event_name == 'schedule' || inputs.nightly_model_sources
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          persist-credentials: false
+      - name: Install the pinned Rust toolchain
+        run: rustup show active-toolchain
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+        with:
+          workspaces: rust -> target
+          cache-directories: |
+            ~/.cargo/llama-cpp-sources/
+            ~/.cargo/llama-cpp-runtimes/
+            ~/.cache/pdfium-rs/
+      - name: Verify every local model from its configured live sources independently
+        shell: bash
+        run: |
+          mkdir -p model-logs
+          # Each suite downloads every configured model into fresh temporary caches.
+          cargo test --locked -p zg-engine --lib --config 'profile.test.package."sha2@0.11".opt-level=3' \
+            models::artifacts::downloader::tests::live_sources:: -- --ignored --nocapture --test-threads=2 \
+            2>&1 | tee model-logs/live-sources.log
+      - name: Check live-source catalog coverage
+        shell: python
+        run: |
+          import json, pathlib, re
+          output = pathlib.Path("model-logs/live-sources.log").read_text(encoding="utf-8", errors="replace")
+          if not re.search(r"test result: ok\. 2 passed; 0 failed; 0 ignored;", output):
+              raise RuntimeError("Expected exactly two passing live-source suites, with none skipped")
+          catalogs, supported, results = {}, {}, {}
+          for kind, payload in re.findall(r"LIVE_SOURCE_(CATALOG|RESULT)=(\{[^\n]+\})", output):
+              record = json.loads(payload)
+              source = record["source"]
+              if kind == "CATALOG":
+                  if source in catalogs:
+                      raise RuntimeError(f"Duplicate live-source catalog: {source}")
+                  models = record["models"]
+                  if not models or len(models) != len(set(models)):
+                      raise RuntimeError(f"Empty or duplicate local model catalog: {source}")
+                  catalogs[source] = set(models)
+                  configured = record["supported_models"]
+                  if (not configured or len(configured) != len(set(configured))
+                          or not set(configured) <= catalogs[source]):
+                      raise RuntimeError(f"Invalid configured model catalog: {source}")
+                  supported[source] = set(configured)
+              else:
+                  case = (source, record["model"])
+                  if case in results or record["status"] != "passed":
+                      raise RuntimeError(f"Duplicate or unsuccessful live-source case: {record}")
+                  results[case] = record
+          if set(catalogs) != {"huggingface", "modelscope"}:
+              raise RuntimeError(f"Missing or unexpected live-source catalogs: {catalogs}")
+          if catalogs["huggingface"] != catalogs["modelscope"]:
+              raise RuntimeError("Live-source suites must cover the same complete local catalog")
+          if supported["huggingface"] != catalogs["huggingface"]:
+              raise RuntimeError("Every local model must be checked from Hugging Face")
+          expected = {(source, model) for source, models in supported.items() for model in models}
+          if set(results) != expected:
+              raise RuntimeError(f"Live-source coverage mismatch: missing={expected - set(results)}, "
+                                 f"unexpected={set(results) - expected}")
+          print(f"Verified {len(results)} model/source cases across {len(catalogs['huggingface'])} local models")
+      - name: Retain live-source evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: nightly-live-model-sources
+          path: rust/model-logs/live-sources.log
+          if-no-files-found: warn
+          retention-days: 7
+
   source:
     name: Resolve source and test platforms
+    if: github.event_name != 'schedule' && !inputs.nightly_model_sources && !inputs.nightly_windows_call_resolution
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -171,7 +259,8 @@ jobs:
           node-version: 24
       - name: Test installed npm command lifecycle on this OS
         run: node --test scripts/npm-installed-cli.test.mjs scripts/standalone-installer.test.mjs
-      - name: Use a short Windows Cargo home
+      - &windows-cargo-home
+        name: Use a short Windows Cargo home
         if: runner.os == 'Windows'
         shell: python
         run: |
@@ -213,17 +302,19 @@ jobs:
         with:
           prefix-key: rust-ci-v4-test
           workspaces: rust -> target
-          cache-directories: |
+          cache-directories: &test-cache-directories |
             ${{ runner.os == 'Windows' && env.CARGO_HOME || '~/.cargo' }}/llama-cpp-sources/
             ${{ runner.os == 'Windows' && env.CARGO_HOME || '~/.cargo' }}/llama-cpp-runtimes/
             ${{ runner.os == 'macOS' && '~/Library/Caches' || runner.os == 'Windows' && '~/AppData/Local' || '~/.cache' }}/pdfium-rs/
           save-if: ${{ github.event_name != 'pull_request' }}
-      - name: Install cargo-nextest
+      - &install-nextest
+        name: Install cargo-nextest
         uses: taiki-e/install-action@8cca0918f8471c33515202b73f56ab27f2bed283 # v2.87.29
         with:
           tool: cargo-nextest@0.9.148
       # Keep Windows tests on the fast workspace drive, including GPU runners.
-      - name: Keep test temp files on the workspace drive
+      - &windows-test-temp
+        name: Keep test temp files on the workspace drive
         if: runner.os == 'Windows'
         shell: bash
         run: |
@@ -318,16 +409,23 @@ jobs:
           subprocess.run([sys.executable, "scripts/cuda/runtime.py", "--cargo-messages", "target/cargo-cli.json",
                           "--cargo-cli-archive", "target/cargo-cli.tgz"], check=True)
       - name: Compile workspace tests once
-        if: ${{ !matrix.cuda || runner.os != 'Linux' }}
+        if: ${{ !matrix.cuda }}
+        shell: bash
+        run: |
+          mkdir -p target
+          # Installer tests repeatedly hash the CLI and native libraries during bundle verification.
+          cargo nextest list --locked --workspace --all-targets --list-type binaries-only \
+            --config 'profile.test.package."sha2@0.11".opt-level=3' \
+            --message-format json > target/nextest-binaries.json
+      - name: Compile Windows CUDA workspace tests and record plugin locations
+        if: matrix.cuda && runner.os == 'Windows'
         shell: python
         run: |
-          import os, pathlib, subprocess
+          import pathlib, subprocess
           pathlib.Path("target").mkdir(exist_ok=True)
-          # Keep targets/features/profile identical to nextest; this JSON also
-          # identifies the active model tests and plugins for no-build GPU checks.
-          command = ["cargo", "test", "--locked", "--workspace", "--all-targets", "--no-run", "--message-format=json"]
-          if os.environ["CUDA_VERIFY"] == "true":
-              command += ["--features", "zg/cuda"]
+          # Keep Cargo's build-script records for staging the no-build GPU checks.
+          command = ["cargo", "test", "--locked", "--workspace", "--all-targets",
+                     "--features", "zg/cuda", "--no-run", "--message-format=json"]
           # Direct file output also avoids PowerShell 5's UTF-16 redirection.
           with pathlib.Path("target/ci-tests.json").open("w", encoding="utf-8") as output:
               subprocess.run(command, stdout=output, check=True)
@@ -353,7 +451,7 @@ jobs:
       - name: Prepare native library lookup for the compiled executables
         if: ${{ !matrix.cuda || runner.os != 'Linux' }}
         shell: python
-        run: |
+        run: &prepare-native-lookup |
           import os, pathlib, subprocess, sys
           if os.environ["CUDA_VERIFY"] == "true":
               subprocess.run([sys.executable, "scripts/cuda/runtime.py", "--cargo-messages",
@@ -372,14 +470,22 @@ jobs:
               with open(os.environ["GITHUB_PATH"], "a", encoding="utf-8") as search_path:
                   search_path.write("\n".join(directories) + "\n")
       - name: Run workspace tests
-        if: ${{ !matrix.cuda || runner.os != 'Linux' }}
-        shell: python
+        if: ${{ !matrix.cuda }}
+        shell: bash
         run: |
-          import os, subprocess
-          command = ["cargo", "nextest", "run", "--locked", "--workspace", "--all-targets", "--no-fail-fast"]
-          if os.environ["CUDA_VERIFY"] == "true":
-              command += ["--features", "zg/cuda"]
-          subprocess.run(command, check=True)
+          filter='all()'
+          if [[ "$RUNNER_OS" == Windows && "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            # Exercise path resolution on Windows PRs. The full language suite also runs on Windows nightly.
+            filter='not binary_id(=zg-engine::call_resolution_regressions)
+              or test(=go_subdirectory_module_and_major_version_imports)
+              or test(=typescript_config_comments_inheritance_and_invalid_boundaries)
+              or test(=java_wildcard_imports_respect_package_and_explicit_import_precedence)
+              or test(=rust_split_impls_resolve_relative_modules_within_each_cargo_crate)'
+          fi
+          cargo nextest run --binaries-metadata target/nextest-binaries.json --no-fail-fast -E "$filter"
+      - name: Run Windows CUDA workspace tests
+        if: matrix.cuda && runner.os == 'Windows'
+        run: cargo nextest run --locked --workspace --all-targets --features zg/cuda --no-fail-fast
       - name: Smoke test the compiled CLI
         if: ${{ !matrix.cuda || runner.os != 'Linux' }}
         shell: python
@@ -426,75 +532,15 @@ jobs:
         shell: python
         run: |
           import json, os, pathlib
-          records = [json.loads(line) for line in pathlib.Path("target/ci-tests.json").read_text(encoding="utf-8").splitlines()]
           if os.environ["CUDA_VERIFY"] == "true":
               # Run the exact transferable test payload, not the original OUT_DIR.
-              binaries = ([str(pathlib.Path("target/cuda-tests/bin/zg_engine.exe").resolve())]
-                          if os.name == "nt" else ["/work/rust/target/cuda-tests/bin/zg_engine"])
+              binary = (str(pathlib.Path("target/cuda-tests/bin/zg_engine.exe").resolve())
+                        if os.name == "nt" else "/work/rust/target/cuda-tests/bin/zg_engine")
           else:
-              binaries = [record["executable"] for record in records
-                          if record.get("reason") == "compiler-artifact"
-                          and record["target"]["name"] == "zg_engine"
-                          and record["profile"]["test"] and record.get("executable")]
-          assert len(binaries) == 1, f"Expected one zg-engine test executable: {binaries}"
+              metadata = json.loads(pathlib.Path("target/nextest-binaries.json").read_text(encoding="utf-8"))
+              binary = metadata["rust-binaries"]["zg-engine"]["binary-path"]
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
-              output.write(f"path={binaries[0]}\n")
-      - name: Verify every local model from its configured live sources independently
-        if: ${{ !matrix.cuda && matrix.platform == 'linux' }}
-        shell: python
-        env:
-          MODEL_TEST_BINARY: ${{ steps.model-test.outputs.path }}
-        run: |
-          import json, os, pathlib, re, subprocess
-          # Each suite downloads every model configured for its selected source
-          # into its own fresh temporary cache, retaining the full local catalog.
-          # Reuse the CPU test executable; no inference or extra build is needed.
-          logs = pathlib.Path("model-logs")
-          logs.mkdir(exist_ok=True)
-          log_path = logs / "live-sources.log"
-          try:
-              with log_path.open("w", encoding="utf-8") as log:
-                  subprocess.run([os.environ["MODEL_TEST_BINARY"],
-                      "models::artifacts::downloader::tests::live_sources::",
-                      "--ignored", "--nocapture", "--test-threads=1"],
-                      stdout=log, stderr=subprocess.STDOUT, timeout=3600, check=True)
-              output = log_path.read_text(encoding="utf-8", errors="replace")
-              if not re.search(r"test result: ok\. 2 passed; 0 failed; 0 ignored;", output):
-                  raise RuntimeError("Expected exactly two passing live-source suites, with none skipped")
-              catalogs, supported, results = {}, {}, {}
-              for kind, payload in re.findall(r"LIVE_SOURCE_(CATALOG|RESULT)=(\{[^\n]+\})", output):
-                  record = json.loads(payload)
-                  source = record["source"]
-                  if kind == "CATALOG":
-                      if source in catalogs:
-                          raise RuntimeError(f"Duplicate live-source catalog: {source}")
-                      models = record["models"]
-                      if not models or len(models) != len(set(models)):
-                          raise RuntimeError(f"Empty or duplicate local model catalog: {source}")
-                      catalogs[source] = set(models)
-                      configured = record["supported_models"]
-                      if (not configured or len(configured) != len(set(configured))
-                              or not set(configured) <= catalogs[source]):
-                          raise RuntimeError(f"Invalid configured model catalog: {source}")
-                      supported[source] = set(configured)
-                  else:
-                      case = (source, record["model"])
-                      if case in results or record["status"] != "passed":
-                          raise RuntimeError(f"Duplicate or unsuccessful live-source case: {record}")
-                      results[case] = record
-              if set(catalogs) != {"huggingface", "modelscope"}:
-                  raise RuntimeError(f"Missing or unexpected live-source catalogs: {catalogs}")
-              if catalogs["huggingface"] != catalogs["modelscope"]:
-                  raise RuntimeError("Live-source suites must cover the same complete local catalog")
-              if supported["huggingface"] != catalogs["huggingface"]:
-                  raise RuntimeError("Every local model must be checked from Hugging Face")
-              expected = {(source, model) for source, models in supported.items() for model in models}
-              if set(results) != expected:
-                  raise RuntimeError(f"Live-source coverage mismatch: missing={expected - set(results)}, "
-                                     f"unexpected={set(results) - expected}")
-              print(f"Verified {len(results)} model/source cases across {len(catalogs['huggingface'])} local models")
-          finally:
-              print(log_path.read_text(encoding="utf-8", errors="replace"), flush=True)
+              output.write(f"path={binary}\n")
       - name: Verify real models using the existing test binary
         if: ${{ !matrix.cuda || runner.os != 'Linux' }}
         shell: python
@@ -648,6 +694,44 @@ jobs:
           path: rust/model-logs/
           if-no-files-found: warn
           retention-days: 7
+
+  windows-call-resolution:
+    name: nightly Rust call resolution on Windows
+    if: github.event_name == 'schedule' || inputs.nightly_windows_call_resolution
+    runs-on: windows-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    env:
+      CUDA_VERIFY: "false"
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          persist-credentials: false
+      - *windows-cargo-home
+      - name: Install the pinned Rust toolchain
+        run: rustup show active-toolchain
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+        with:
+          prefix-key: rust-ci-v4-test
+          shared-key: test
+          workspaces: rust -> target
+          cache-directories: *test-cache-directories
+          save-if: false
+      - *install-nextest
+      - *windows-test-temp
+      - name: Build the Rust call-resolution tests
+        shell: bash
+        run: |
+          mkdir -p target
+          cargo nextest list --locked -p zg-engine --test call_resolution_regressions --list-type binaries-only \
+            --config 'profile.test.package."sha2@0.11".opt-level=3' --message-format json > target/nextest-binaries.json
+      - name: Prepare native library lookup for the compiled executables
+        shell: python
+        run: *prepare-native-lookup
+      - name: Run all call-resolution tests
+        run: cargo nextest run --binaries-metadata target/nextest-binaries.json --no-fail-fast
 
   cuda:
     name: rust CUDA models (${{ matrix.platform }}, no compilation)
