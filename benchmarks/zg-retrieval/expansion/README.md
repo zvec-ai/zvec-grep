@@ -4,8 +4,9 @@ These pilots use the Rust public MCP search route. They run independently of
 the frozen SWE-QA20 suite and report File metrics and diagnostic Entity metrics.
 
 `config.mjs` is the editable registry for pilot suite metadata: lock filename,
-expected query count, embedding model, gold projection, report labels, optional
-breakdown, and index timeout. PR comparison titles come from its
+expected query count, embedding model, optional FTS language preset (`zh` for
+DuRetrieval; omitted/default otherwise), gold projection, report labels,
+optional breakdown, and index timeout. PR comparison titles come from its
 `report.comparison` field. Quarry's indexed language extensions live there
 too. Original queries, relevance labels, corpus revisions, and source hashes
 remain in the pinned `data/*.json` files. Adding a pilot still requires a
