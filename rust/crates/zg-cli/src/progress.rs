@@ -2,7 +2,7 @@ use crate::{ColorMode, terminal::terminal_character_width};
 use std::fmt::Write as _;
 use std::{
     io::{self, Write},
-    sync::{Arc, Condvar, Mutex},
+    sync::{Arc, Condvar, Mutex, OnceLock},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -15,6 +15,7 @@ use zg_engine::api::index::progress::{
 pub struct IndexProgressDisplay {
     state: ProgressState,
     worker: Mutex<Option<JoinHandle<()>>>,
+    shown_warning: Arc<OnceLock<Arc<str>>>,
 }
 
 const FRAME_INTERVAL: Duration = Duration::from_millis(125);
@@ -73,6 +74,7 @@ impl PendingProgress {
 
 struct PlainOutput {
     writer: Box<dyn Write + Send>,
+    color: bool,
     last: Option<(Stage, Instant, String)>,
     selection: crate::embedding::SelectionDisplay,
     finished: bool,
@@ -83,11 +85,14 @@ impl IndexProgressDisplay {
     pub fn new(writer: impl Write + Send + 'static, terminal: bool, color: ColorMode) -> Self {
         let term = std::env::var("TERM").unwrap_or_default();
         if !terminal || term == "dumb" {
+            let selection = crate::embedding::SelectionDisplay::default();
             return Self {
+                shown_warning: Arc::clone(&selection.shown_warning),
                 state: ProgressState::Plain(Arc::new(Mutex::new(PlainOutput {
                     writer: Box::new(writer),
+                    color: crate::theme::StatusTheme::new(color, terminal).color,
                     last: None,
-                    selection: crate::embedding::SelectionDisplay::default(),
+                    selection,
                     finished: false,
                 }))),
                 worker: Mutex::new(None),
@@ -99,6 +104,8 @@ impl IndexProgressDisplay {
     fn terminal(writer: impl Write + Send + 'static, color: ColorMode, unicode: bool) -> Self {
         let pending = Arc::new((Mutex::new(PendingProgress::default()), Condvar::new()));
         let state = Arc::clone(&pending);
+        let selection = crate::embedding::SelectionDisplay::default();
+        let shown_warning = Arc::clone(&selection.shown_warning);
         let worker = thread::spawn(move || {
             let mut output = TerminalOutput {
                 writer: Box::new(writer),
@@ -106,7 +113,7 @@ impl IndexProgressDisplay {
                     || (color == ColorMode::Auto && std::env::var_os("NO_COLOR").is_none()),
                 unicode,
                 latest: None,
-                selection: crate::embedding::SelectionDisplay::default(),
+                selection,
                 stage: None,
                 stage_started: Instant::now(),
                 frame: String::with_capacity(512),
@@ -121,6 +128,7 @@ impl IndexProgressDisplay {
         Self {
             state: ProgressState::Terminal(pending),
             worker: Mutex::new(Some(worker)),
+            shown_warning,
         }
     }
 
@@ -158,6 +166,13 @@ impl IndexProgressDisplay {
                 }
             }
         })
+    }
+
+    /// Keep result-only notices, including when an older daemon sent no setup progress.
+    pub fn remove_reported_warnings(&self, warnings: &mut Vec<String>) {
+        if let Some(shown) = self.shown_warning.get() {
+            warnings.retain(|warning| warning != shown.as_ref());
+        }
     }
 
     pub fn finish(&self) {
@@ -200,7 +215,7 @@ impl PlainOutput {
         if self.finished {
             return Ok(());
         }
-        let selection = self.selection.lines(progress);
+        let selection = self.selection.lines(progress, self.color);
         if !selection.is_empty() {
             for line in selection {
                 writeln!(self.writer, "{line}")?;
@@ -380,7 +395,7 @@ fn render_loop(state: &(Mutex<PendingProgress>, Condvar), output: &mut TerminalO
 
 impl TerminalOutput {
     fn render_selection(&mut self, progress: &IndexProgress) {
-        let lines = self.selection.lines(progress);
+        let lines = self.selection.lines(progress, self.color);
         if lines.is_empty() {
             return;
         }
@@ -867,11 +882,54 @@ mod tests {
     fn indexing(indexed: usize, total: usize) -> IndexProgress {
         IndexProgress {
             phase: IndexProgressPhase::Indexing,
+            setup_warning: None,
             files_total: Some(total),
             files_indexed: Some(indexed),
             files_failed: None,
             detail: None,
             embedding: None,
+        }
+    }
+
+    #[test]
+    fn setup_warning_precedes_scanning_and_is_not_repeated_in_the_summary() {
+        use zg_engine::api::index::embedding::{EmbeddingSelection, EmbeddingSelectionSource};
+        for terminal in [false, true] {
+            let capture = Capture::default();
+            let display = if terminal {
+                IndexProgressDisplay::terminal(capture.clone(), ColorMode::Never, true)
+            } else {
+                IndexProgressDisplay::new(capture.clone(), false, ColorMode::Never)
+            };
+            let reporter = display.reporter();
+            let mut progress = IndexProgress {
+                phase: IndexProgressPhase::Scanning,
+                setup_warning: Some("Added code filter".into()),
+                embedding: Some(IndexEmbeddingProgress {
+                    selection: Some(EmbeddingSelection {
+                        model: "local/test".into(),
+                        source: EmbeddingSelectionSource::ExistingIndex,
+                        analysis: None,
+                    }),
+                    ..Default::default()
+                }),
+                ..indexing(0, 1)
+            };
+            reporter.report(progress.clone());
+            progress.phase = IndexProgressPhase::Indexing;
+            reporter.report(progress);
+            display.finish();
+            let text = capture.text();
+            let warning = text.find("Warning: Added code filter").expect("warning");
+            assert!(
+                text.find("Using: local/test").expect("model") < warning,
+                "{text}"
+            );
+            assert!(warning < text.find("Scanning").expect("scanning"), "{text}");
+            assert_eq!(text.matches("Added code filter").count(), 1, "{text}");
+            let mut warnings = vec!["Added code filter".into(), "PDF warning".into()];
+            display.remove_reported_warnings(&mut warnings);
+            assert_eq!(warnings, ["PDF warning"]);
         }
     }
 
@@ -887,6 +945,7 @@ mod tests {
             };
             let mut progress = indexing(0, 0);
             progress.phase = IndexProgressPhase::Done;
+            progress.setup_warning = Some("Added code filter".into());
             progress.embedding = Some(IndexEmbeddingProgress {
                 selection: Some(EmbeddingSelection {
                     model: "local/bekko-256-int8".into(),
@@ -898,6 +957,10 @@ mod tests {
             display.reporter().report(progress.clone());
             display.reporter().report(progress);
             display.finish();
+            assert_eq!(
+                capture.text().matches("Warning: Added code filter").count(),
+                1
+            );
             assert_eq!(
                 capture
                     .text()
@@ -958,6 +1021,7 @@ mod tests {
         // Consume no events until the test inspects them, so every report lands
         // in the same frame without depending on renderer thread scheduling.
         IndexProgressDisplay {
+            shown_warning: Arc::default(),
             state: ProgressState::Terminal(Arc::new((
                 Mutex::new(PendingProgress::default()),
                 Condvar::new(),
@@ -990,6 +1054,7 @@ mod tests {
         });
         let partial = IndexProgress {
             phase: IndexProgressPhase::Indexing,
+            setup_warning: None,
             files_total: None,
             files_indexed: None,
             files_failed: None,
@@ -1035,6 +1100,7 @@ mod tests {
         let reporter = display.reporter();
         let partial = IndexProgress {
             phase: IndexProgressPhase::Indexing,
+            setup_warning: None,
             files_total: None,
             files_indexed: None,
             files_failed: None,
@@ -1132,6 +1198,7 @@ mod tests {
         render_pending();
         let partial = IndexProgress {
             phase: IndexProgressPhase::Indexing,
+            setup_warning: None,
             files_total: None,
             files_indexed: None,
             files_failed: Some(4),
@@ -1625,6 +1692,7 @@ mod tests {
             let reporter = display.reporter();
             let progress = IndexProgress {
                 phase: IndexProgressPhase::Indexing,
+                setup_warning: None,
                 files_total: None,
                 files_indexed: None,
                 files_failed: None,
@@ -1650,6 +1718,7 @@ mod tests {
         let sanitized = format!("{}    tail", "模".repeat(120));
         let mut progress = IndexProgress {
             phase: IndexProgressPhase::Done,
+            setup_warning: None,
             files_total: None,
             files_indexed: None,
             files_failed: None,
@@ -1681,6 +1750,7 @@ mod tests {
     fn formats_download_bytes_and_index_counts() {
         let mut progress = IndexProgress {
             phase: IndexProgressPhase::Indexing,
+            setup_warning: None,
             files_total: Some(8),
             files_indexed: Some(3),
             files_failed: Some(1),

@@ -56,7 +56,12 @@ fn cli_index(
     Ok(())
 }
 
-fn mcp_index(port: u16, root: &Path, rebuild: bool) -> Result<(), Box<dyn Error>> {
+fn mcp_index(
+    port: u16,
+    root: &Path,
+    rebuild: bool,
+    expect_code_warning: bool,
+) -> Result<(), Box<dyn Error>> {
     let response = rpc(&modern_post(
         port,
         "tools/call",
@@ -71,6 +76,82 @@ fn mcp_index(port: u16, root: &Path, rebuild: bool) -> Result<(), Box<dyn Error>
         response["result"]["structuredContent"]["state"], "succeeded",
         "{response}"
     );
+    let warnings = &response["result"]["structuredContent"]["warnings"];
+    if expect_code_warning {
+        assert!(
+            warnings[0]
+                .as_str()
+                .is_some_and(|message| message.contains("Automatically added 'code'")),
+            "{response}"
+        );
+        let status = rpc(&modern_post(
+            port,
+            "tools/call",
+            json!({"name": "zvec_grep_index_status", "arguments": {"root": root}}),
+            "",
+        )?);
+        let result = &status["result"]["structuredContent"];
+        assert_eq!(
+            result["runtime"]["warning_job_id"], response["result"]["structuredContent"]["job_id"],
+            "{status}"
+        );
+        assert_eq!(result["runtime"]["warnings"], *warnings, "{status}");
+    } else {
+        assert!(warnings.is_null(), "{response}");
+    }
+    Ok(())
+}
+
+#[test]
+fn background_code_filter_warning_survives_watcher_refresh() -> Result<(), Box<dyn Error>> {
+    let _permit = server_test_permit();
+    let binary = PathBuf::from(env!("CARGO_BIN_EXE_zg"));
+    let home = TempDir::new()?;
+    let (mut guard, _) = start_server(&binary, &home, "full", None, |command| {
+        isolate(command, home.path());
+    })?;
+    let port = guard.listen.parse::<SocketAddr>()?.port();
+    let root = TempDir::new()?;
+    workspace_files(root.path(), false)?;
+    let call = |name: &str| -> Result<serde_json::Value, Box<dyn Error>> {
+        let response = rpc(&modern_post(
+            port,
+            "tools/call",
+            json!({"name": name, "arguments": {"root": root.path()}}),
+            "",
+        )?);
+        Ok(response["result"]["structuredContent"].clone())
+    };
+    let submitted = call("zvec_grep_index")?;
+    let id = submitted["job_id"].as_str().expect("background job");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let status = call("zvec_grep_index_status")?;
+        let runtime = &status["runtime"];
+        if runtime["watcher_active"] == true
+            && runtime["job_state"] == "succeeded"
+            && runtime["active_job_id"] != id
+        {
+            assert_eq!(runtime["warning_job_id"], id, "{status}");
+            assert!(
+                runtime["warnings"][0]
+                    .as_str()
+                    .is_some_and(|message| message.contains("Automatically added 'code'")),
+                "{status}"
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Watcher did not settle: {status}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    mcp_index(port, root.path(), true, false)?;
+    let status = call("zvec_grep_index_status")?;
+    assert!(status["runtime"]["warnings"].is_null(), "{status}");
+    assert!(status["runtime"]["warning_job_id"].is_null(), "{status}");
+    assert_command_success(&guard.stop()?);
     Ok(())
 }
 
@@ -113,7 +194,7 @@ fn embedding_policy_matches_direct_server_and_mcp() -> Result<(), Box<dyn Error>
             let root = TempDir::new()?;
             workspace_files(root.path(), text)?;
             if mode == "mcp" {
-                mcp_index(port, root.path(), false)?;
+                mcp_index(port, root.path(), false, !text)?;
             } else {
                 cli_index(&guard, root.path(), mode, false)?;
             }
@@ -126,7 +207,7 @@ fn embedding_policy_matches_direct_server_and_mcp() -> Result<(), Box<dyn Error>
                 workspace_files(root.path(), true)?;
             }
             if mode == "mcp" {
-                mcp_index(port, root.path(), true)?;
+                mcp_index(port, root.path(), true, text)?;
             } else {
                 cli_index(&guard, root.path(), mode, true)?;
             }
@@ -139,6 +220,40 @@ fn embedding_policy_matches_direct_server_and_mcp() -> Result<(), Box<dyn Error>
     Ok(())
 }
 
+fn assert_model_form(form: &serde_json::Value, scene: &str, expected: &str, offered: bool) {
+    let properties = &form["requestedSchema"]["properties"];
+    assert_eq!(properties["model"]["default"], expected, "{form}");
+    let message = form["message"].as_str().expect("message");
+    assert!(
+        !message.contains("Recommended") && !message.contains("FTS filters"),
+        "{message}"
+    );
+    assert_eq!(
+        properties["model"]["description"],
+        format!("{scene} workspace. Recommended model: {expected}.")
+    );
+    assert_eq!(
+        properties.get("autoCodeFilter").is_some(),
+        offered,
+        "{form}"
+    );
+    if offered {
+        let field = &properties["autoCodeFilter"];
+        assert_eq!(field["type"], "boolean");
+        assert_eq!(field["default"], true);
+        assert_eq!(
+            field["title"],
+            "Enable code identifier splitting (Recommended)"
+        );
+        assert!(
+            field["description"]
+                .as_str()
+                .expect("filter description")
+                .contains("[code, lowercase]")
+        );
+    }
+}
+
 #[test]
 fn mcp_first_query_recommends_and_builds_the_workspace_model() -> Result<(), Box<dyn Error>> {
     let _permit = server_test_permit();
@@ -148,30 +263,54 @@ fn mcp_first_query_recommends_and_builds_the_workspace_model() -> Result<(), Box
         isolate(command, home.path());
     })?;
     let port = guard.listen.parse::<SocketAddr>()?.port();
-    for text in [false, true] {
+    let config = home.path().join(".zvec-grep");
+    std::fs::create_dir_all(&config)?;
+    for (text, choice, configured, expected_filters) in [
+        (false, None, false, json!(["code", "lowercase"])),
+        (false, Some(true), false, json!(["code", "lowercase"])),
+        (false, Some(false), false, json!(["lowercase"])),
+        (true, None, false, json!(["lowercase"])),
+        (false, None, true, json!(["lowercase", "code"])),
+    ] {
+        let filters = if configured {
+            json!(["lowercase", "code"])
+        } else {
+            json!(["lowercase"])
+        };
+        std::fs::write(
+            config.join("fts.json"),
+            json!({"filters":filters}).to_string(),
+        )?;
         let root = TempDir::new()?;
         workspace_files(root.path(), text)?;
         let expected = if text { TEXT } else { CODE };
         let original =
-            json!({"name":"zvec_grep_search", "arguments":{"root":root.path(), "fts":"needle"}});
+            json!({"name":"zvec_grep_search", "arguments":{"root":root.path(), "fts":["needle"]}});
         let prompt = rpc(&modern_post(port, "tools/call", original.clone(), "")?);
         assert_eq!(prompt["result"]["resultType"], "input_required", "{prompt}");
         let form = &prompt["result"]["inputRequests"]["index_setup"]["params"];
-        assert_eq!(
-            form["requestedSchema"]["properties"]["model"]["default"], expected,
-            "{prompt}"
-        );
-        assert!(
-            form["message"]
-                .as_str()
-                .expect("message")
-                .contains(&format!("Recommended: {expected}"))
-        );
+        let scene = if text {
+            "Text-dominant"
+        } else {
+            "Code-dominant"
+        };
+        assert_model_form(form, scene, expected, !text && !configured);
         assert!(!root.path().join(".zvec-grep").exists());
+        // The selected model can differ from the recommendation. Changing
+        // the file mix while the form is open must not change its FTS choice.
+        let selected = if choice == Some(true) {
+            workspace_files(root.path(), true)?;
+            TEXT
+        } else {
+            expected
+        };
         let mut accepted = original.clone();
         accepted["requestState"] = prompt["result"]["requestState"].clone();
         accepted["inputResponses"] =
-            json!({"index_setup":{"action":"accept","content":{"model":expected}}});
+            json!({"index_setup":{"action":"accept","content":{"model":selected}}});
+        if let Some(choice) = choice {
+            accepted["inputResponses"]["index_setup"]["content"]["autoCodeFilter"] = json!(choice);
+        }
         let submitted = rpc(&modern_post(port, "tools/call", accepted, "")?);
         assert_eq!(
             submitted["result"]["structuredContent"]["status"], "indexing",
@@ -191,7 +330,14 @@ fn mcp_first_query_recommends_and_builds_the_workspace_model() -> Result<(), Box
             );
             std::thread::sleep(Duration::from_millis(50));
         }
-        assert_model(&guard, root.path(), expected)?;
+        assert_model(&guard, root.path(), selected)?;
+        let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(
+            root.path().join(".zvec-grep/manifest.json"),
+        )?)?;
+        assert_eq!(
+            manifest["index"]["descriptor"]["fts"]["filters"],
+            expected_filters
+        );
     }
     assert_command_success(&guard.stop()?);
     Ok(())

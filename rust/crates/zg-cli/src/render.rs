@@ -611,7 +611,8 @@ Index options:
   --graph[=true|false]               Enable or disable graph indexing; omitted keeps saved setting
   --fts-lang <name>                  Expand an FTS language preset; explicit FTS fields override it
   --fts-tokenizer <name>             Native tokenizer name for this workspace
-  --fts-filter <filters>             Ordered comma-separated native filter names; empty clears
+  --fts-filter <filters>             Ordered comma-separated native filters before auto detection
+  --no-auto-code-filter              Skip automatic insertion of the code filter
   --fts-extra-params <json>           JSON object of analysis parameters; {} clears
   --drop                            Permanently remove the workspace index
   --debug                           Print skipped-file diagnostics to stderr
@@ -632,7 +633,11 @@ FTS settings apply to the whole workspace index. Without FTS options or global
 FTS defaults, a new workspace uses standard + lowercase with no extra parameters.
 Explicit fields override the selected preset and global defaults. Setting only
 filters or extra parameters inherits the global tokenizer, which defaults to standard.
-Compatible indexes retain their saved analysis during --rebuild without FTS options.
+Rebuilds of compatible indexes start from the saved analysis.
+Initial builds and rebuilds prepend code to the resolved filters in code-dominant
+workspaces unless code is already present or --no-auto-code-filter is set.
+Use --fts-filter '' --no-auto-code-filter to disable all filters. Refreshes reuse
+the saved analysis.
 Changing any saved setting requires --rebuild. Supplied filters and
 extra parameters replace the complete list/object. Indexing and querying use the
 same saved analysis; zg --status reports the effective configuration.

@@ -15,6 +15,7 @@ use crate::{
     api::{
         index::{
             IndexOptions, IndexResult,
+            embedding::EmbeddingScene,
             options::EmbeddingModelSpec,
             progress::{
                 DETAIL_SAVING_INDEX, IndexProgress, IndexProgressPhase, IndexProgressReporter,
@@ -29,7 +30,7 @@ use crate::{
         },
     },
     domain::{
-        FileRecord, IndexDescriptor, IndexState, Workspace, WorkspaceLayout,
+        FileRecord, FtsConfigUpdate, IndexDescriptor, IndexState, Workspace, WorkspaceLayout,
         model::{Device, EncryptedApiKey, HttpAuth, HttpEmbeddingConfig, ModelConfig},
     },
     models::{
@@ -58,8 +59,8 @@ use super::{
     embedding_policy,
     input_budget::embedding_input_budget,
     pipeline::{
-        IndexEmbeddingRuntime, IndexingContext, get_workspace_index_status, index_workspace,
-        workspace_index_status_from_files,
+        IndexEmbeddingRuntime, IndexingContext, TimedScan, get_workspace_index_status,
+        index_workspace_with_snapshot, workspace_index_status_from_files,
     },
 };
 
@@ -135,7 +136,83 @@ impl WorkspaceIndexService {
         // Check the on-disk version before any recovery or storage mutation.
         let manifest = inspect_workspace_manifest(&requested_root, &layout)?;
         let existing = index_workspace_from_manifest(&requested_root, manifest, &options)?;
-        let (fts, scan) = validate_index_rules(&requested_root, existing.as_ref(), &mut options)?;
+        let previous_fts = existing
+            .as_ref()
+            .and_then(|workspace| workspace.index().descriptor())
+            .map(IndexDescriptor::fts);
+        let has_previous_fts = previous_fts.is_some();
+        let base_fts = match previous_fts {
+            Some(config) => config,
+            None => crate::config::fts_defaults()?,
+        };
+        let mut fts = match &options.fts {
+            Some(update) => update.apply(&base_fts)?,
+            None => base_fts.clone(),
+        };
+        let rebuilding =
+            options.rebuild || !existing.as_ref().is_some_and(Workspace::index_enabled);
+        // A refresh inherits the saved filters unless a list or language preset was supplied.
+        let resolve_filters = rebuilding
+            || options
+                .fts
+                .as_ref()
+                .is_some_and(FtsConfigUpdate::specifies_filters);
+        let auto_code =
+            resolve_filters && options.auto_code_filter != Some(false) && !fts.has_code_filter();
+        // Validate selection before recovery, storage, or model mutations.
+        options.scan.normalize_ignore_paths(&requested_root)?;
+        let scan = resolve_scan(existing.as_ref().map(Workspace::scan), &options)?;
+        crate::file_selection::ScanPolicy::new(&requested_root, &scan)?;
+        let (selection, mut snapshot) = embedding_policy::select_for_index(
+            self.scanner.as_ref(),
+            &requested_root,
+            &scan,
+            existing.as_ref(),
+            &options,
+        )
+        .await?;
+        let mut code_warning = None;
+        if auto_code {
+            // Interactive setup can choose a different model without changing
+            // the workspace that was analyzed for the recommendation.
+            let analysis = selection.analysis.as_ref().or_else(|| {
+                options
+                    .embedding_default
+                    .as_ref()
+                    .filter(|_| existing.is_none())
+                    .and_then(|choice| choice.analysis.as_ref())
+            });
+            let scene = if let Some(analysis) = analysis {
+                analysis.scene
+            } else {
+                // An explicit or saved model needs no recommendation. Reuse
+                // this discovery for indexing without changing model progress.
+                let (analysis, files) = embedding_policy::analyze(
+                    self.scanner.as_ref(),
+                    &requested_root,
+                    &scan,
+                    options.signal.clone(),
+                )
+                .await?;
+                snapshot = Some(files);
+                analysis.scene
+            };
+            if scene == EmbeddingScene::Code {
+                fts.prepend_code_filter();
+                code_warning = rebuilding.then(|| format!(
+                    "Code-dominant workspace detected. Automatically added 'code' to workspace FTS filters [{}]. Use --no-auto-code-filter to disable automatic insertion.",
+                    fts.filters.join(", ")
+                ));
+            }
+        }
+        if !options.rebuild && has_previous_fts && options.fts.is_some() {
+            base_fts.ensure_index_compatible(&fts).map_err(|error| {
+                error.with_help("Repeat the FTS options with `zg --index --rebuild` to change the workspace analysis.")
+            })?;
+        }
+        if rebuilding || options.fts.is_some() {
+            crate::storage::validate_fts(&fts)?;
+        }
         if options.rebuild {
             recover_build_for_rebuild(&layout)?;
         } else {
@@ -151,36 +228,31 @@ impl WorkspaceIndexService {
         // model: it is applied only by an explicit rebuild, and a plain refresh
         // is rejected by the descriptor compatibility check below.
         let graph = resolve_graph_indexing(existing.as_ref(), &options);
-        let rebuilding =
-            options.rebuild || !existing.as_ref().is_some_and(Workspace::index_enabled);
         if options.reset_paths
             || options.scan != crate::api::index::options::ScanRulesUpdate::default()
         {
             // A changed selection can admit files outside a watcher's narrow change scope.
             options.changes.clear();
         }
-        let selection =
-            embedding_policy::select(&requested_root, &scan, existing.as_ref(), &options).await?;
-        if options.embedding.is_none() {
-            if let Some(reporter) = options.on_progress.take() {
-                let explanation = selection.clone();
-                // Daemon clients consume coalesced snapshots. Keep the decision on
-                // every event, including completion, rather than a lossy one-off event.
-                let reporter = IndexProgressReporter::new(move |mut progress| {
+        if (options.embedding.is_none() || code_warning.is_some())
+            && let Some(reporter) = options.on_progress.take()
+        {
+            let explanation = options.embedding.is_none().then(|| selection.clone());
+            let warning = code_warning.as_deref().map(Arc::<str>::from);
+            // Daemon clients consume coalesced snapshots. Keep setup decisions on
+            // every event, including completion, rather than a lossy one-off event.
+            let reporter = IndexProgressReporter::new(move |mut progress| {
+                if let Some(explanation) = &explanation {
                     progress.embedding.get_or_insert_default().selection =
                         Some(explanation.clone());
-                    reporter.report(progress);
-                });
-                reporter.report(IndexProgress {
-                    phase: IndexProgressPhase::Scanning,
-                    files_total: None,
-                    files_indexed: None,
-                    files_failed: None,
-                    detail: None,
-                    embedding: None,
-                });
-                options.on_progress = Some(reporter);
-            }
+                }
+                progress.setup_warning.clone_from(&warning);
+                reporter.report(progress);
+            });
+            reporter.report(IndexProgress::scanning());
+            options.on_progress = Some(reporter);
+        }
+        if options.embedding.is_none() {
             // Freeze this operation's choice before acquiring models. Auto device
             // and absent runtime overrides preserve the saved workspace settings.
             options.embedding = Some(EmbeddingModelSpec {
@@ -242,12 +314,15 @@ impl WorkspaceIndexService {
                 extractor,
                 &options,
                 Arc::clone(&home_lock),
+                // A full discovery snapshot includes diagnostics outside a scoped refresh.
+                snapshot.filter(|_| options.changes.is_empty()),
             )
             .await;
         if result.is_err() && rebuilding {
             let _ = discard_build(&workspace);
         }
-        let (indexed, completed) = result?;
+        let (mut indexed, completed) = result?;
+        indexed.warnings.extend(code_warning);
         let now = epoch_millis();
         let wait = LockWait::new(options.signal.as_ref(), options.lock_timeout_ms)?;
         let publication =
@@ -274,7 +349,7 @@ impl WorkspaceIndexService {
     /// Opens the pass storage, runs the pipeline, sweeps cross-file references,
     /// and publishes. The steps are order-dependent — storage closes before the
     /// manifest selects the new generation — so they stay visible in one place.
-    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     async fn run_index(
         &self,
         workspace: &Workspace,
@@ -283,6 +358,7 @@ impl WorkspaceIndexService {
         extractor: crate::extraction::ExtractionService,
         options: &IndexOptions,
         home_lock: Arc<LockGuard>,
+        snapshot: Option<TimedScan>,
     ) -> Result<(IndexResult, Option<IndexProgress>), EngineError> {
         let storage_path = if rebuilding {
             workspace.layout().staged_index_dir()
@@ -332,7 +408,7 @@ impl WorkspaceIndexService {
             let reporter = reporter.clone();
             let completion = Arc::clone(&completion);
             crate::api::index::progress::IndexProgressReporter::new(move |progress| {
-                if progress.phase == crate::api::index::progress::IndexProgressPhase::Done {
+                if progress.phase == IndexProgressPhase::Done {
                     *completion
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(progress);
@@ -341,17 +417,21 @@ impl WorkspaceIndexService {
                 }
             })
         });
-        let result = index_workspace(&IndexingContext {
-            workspace,
-            storage: &writer.session.storage,
-            scanner: self.scanner.as_ref(),
-            extractor: &extractor,
-            embedding_models: &embedding_models,
-            embedding_concurrency: options.embedding_concurrency,
-            on_progress: pipeline_progress,
-            signal: options.signal.clone(),
-            changes: &options.changes,
-        })
+        // Keep the indexing future out of the stack frame of queries that refresh.
+        let result = Box::pin(index_workspace_with_snapshot(
+            &IndexingContext {
+                workspace,
+                storage: &writer.session.storage,
+                scanner: self.scanner.as_ref(),
+                extractor: &extractor,
+                embedding_models: &embedding_models,
+                embedding_concurrency: options.embedding_concurrency,
+                on_progress: pipeline_progress,
+                signal: options.signal.clone(),
+                changes: &options.changes,
+            },
+            snapshot,
+        ))
         .await;
         // Cross-file resolution runs once per pass, after every file snapshot is
         // durable. A failed sweep degrades to "still pending": unresolved
@@ -411,7 +491,7 @@ impl WorkspaceIndexService {
             // manifest still take time. Keep that work visible without reporting
             // Done before the active generation is durable.
             reporter.report(IndexProgress {
-                phase: crate::api::index::progress::IndexProgressPhase::Finalizing,
+                phase: IndexProgressPhase::Finalizing,
                 detail: Some(DETAIL_SAVING_INDEX.to_owned()),
                 ..progress.clone()
             });
@@ -654,11 +734,7 @@ fn validate_index_rules(
     if options.rebuild || !has_previous_fts || options.fts.is_some() {
         crate::storage::validate_fts(&fts)?;
     }
-    if !options.rebuild && has_previous_fts && options.fts.is_some() {
-        base_fts.ensure_index_compatible(&fts).map_err(|error| {
-            error.with_help("Repeat the FTS options with `zg --index --rebuild` to change the workspace analysis.")
-        })?;
-    }
+    // Effective filter compatibility is checked after automatic code analysis at writer admission.
     // Validate selection before recovery, storage, or model mutations.
     options.scan.normalize_ignore_paths(root)?;
     let scan = resolve_scan(existing.map(Workspace::scan), options)?;
@@ -2523,6 +2599,93 @@ mod tests {
                 device: Device::Cpu,
             }),
             ..IndexOptions::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn auto_code_filter_shares_one_walk_and_skips_unneeded_analysis() {
+        use std::sync::{Arc, Mutex};
+        use zg_host_native::{
+            HostError, NativeScanner, ReadBatchRequest, ScanRequest, ScanSnapshot, SourceFile,
+            TaskControl, WorkspaceScannerPort,
+        };
+
+        #[derive(Default)]
+        struct Walks(Mutex<Vec<bool>>);
+
+        #[async_trait::async_trait]
+        impl WorkspaceScannerPort for Walks {
+            async fn discover(
+                &self,
+                request: &ScanRequest,
+                control: &TaskControl,
+            ) -> Result<ScanSnapshot, HostError> {
+                // Only analysis runs before the staged index has been prepared.
+                let layout = WorkspaceLayout::new(&request.roots[0].path).expect("layout");
+                self.0
+                    .lock()
+                    .expect("walks")
+                    .push(layout.has_build_record().expect("build record"));
+                NativeScanner::new().discover(request, control).await
+            }
+
+            async fn read_batch(
+                &self,
+                request: &ReadBatchRequest,
+                control: &TaskControl,
+            ) -> Result<Vec<SourceFile>, HostError> {
+                NativeScanner::new().read_batch(request, control).await
+            }
+        }
+
+        let walks = Arc::new(Walks::default());
+        let mut service = WorkspaceIndexService::new();
+        service.scanner = walks.clone();
+        let models = ModelRuntimeManager::new();
+        for (filters, opt_out, automatic_model, preflight, expect_analysis) in [
+            (vec!["lowercase"], false, false, false, true),
+            (vec!["lowercase"], false, true, false, true),
+            (vec!["lowercase"], false, true, true, false),
+            (vec!["lowercase"], false, false, true, false),
+            (vec!["lowercase", "code"], false, false, false, false),
+            (vec!["lowercase"], true, false, false, false),
+        ] {
+            let root = tempdir().expect("workspace");
+            std::fs::write(root.path().join("lib.rs"), "  \n").expect("code");
+            let mut options = empty_index_options(root.path());
+            options.fts = Some(
+                crate::domain::FtsConfigUpdate::new(
+                    None,
+                    Some(filters.iter().copied().map(String::from).collect()),
+                    None,
+                )
+                .expect("filter override"),
+            );
+            options.auto_code_filter = opt_out.then_some(false);
+            if automatic_model {
+                options.embedding = None;
+            }
+            if preflight {
+                options.embedding_default = Some(
+                    super::resolve_index_embedding(IndexOptions {
+                        embedding: None,
+                        ..options.clone()
+                    })
+                    .await
+                    .expect("preflight"),
+                );
+            }
+            let result = service.index(&models, options).await.expect("build");
+            assert_eq!(result.files_scanned, 1);
+            assert_eq!(
+                !result.warnings.is_empty(),
+                !opt_out && !filters.contains(&"code")
+            );
+            assert_eq!(
+                std::mem::take(&mut *walks.0.lock().expect("walks")),
+                [!expect_analysis],
+                "{filters:?} opt_out={opt_out} automatic_model={automatic_model} preflight={preflight}"
+            );
         }
     }
 

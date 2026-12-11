@@ -3,6 +3,16 @@ use std::{fs, path::Path};
 use super::*;
 use crate::api::index::options::ScanRulesUpdate;
 
+async fn analyze(
+    root: &Path,
+    scan: &ScanRules,
+    signal: Option<CancellationToken>,
+) -> Result<EmbeddingAnalysis, EngineError> {
+    super::analyze(&NativeScanner::default(), root, scan, signal)
+        .await
+        .map(|(analysis, _)| analysis)
+}
+
 fn write(root: &Path, path: &str, bytes: impl AsRef<[u8]>) {
     let path = root.join(path);
     fs::create_dir_all(path.parent().expect("parent")).expect("directories");
@@ -131,6 +141,7 @@ async fn formats_share_index_detection_and_do_not_count_ambiguous_files_twice() 
     write(root, "page.html", "<p>example</p>");
     write(root, "config.yaml", "key: value\n");
     write(root, "image.png", [1, 2, 3, 4]);
+    write(root, "drawing.odg", "drawing");
     write(root, "binary.unknown", [0, 1, 2, 3]);
     write(root, "empty.md", "");
     write(root, "oversized.rs", vec![b' '; 1024 * 1024 + 1]);

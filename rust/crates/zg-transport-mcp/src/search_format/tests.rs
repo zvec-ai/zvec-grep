@@ -502,7 +502,7 @@ async fn public_tool_preview_matches_cli_without_changing_retrieval() {
                 *backend.result.lock().expect("result") = original.clone();
                 backend.requests.lock().expect("requests").clear();
                 for preview in [None, Some("short"), Some("full")] {
-                    let mut args = serde_json::json!({"root": std::env::temp_dir(), "fts": "fixture", "autoUpdate": false, "limit": 2});
+                    let mut args = serde_json::json!({"root": std::env::temp_dir(), "fts": ["fixture"], "autoUpdate": false, "limit": 2});
                     if let Some(preview) = preview { args["preview"] = preview.into(); }
                     let mut request = CallToolRequestParams::new("zvec_grep_search");
                     request.arguments = args.as_object().cloned();
@@ -524,7 +524,7 @@ async fn public_tool_preview_matches_cli_without_changing_retrieval() {
             let before = backend.requests.lock().expect("requests").len();
             for preview in ["none", "detail"] {
                 let mut invalid = CallToolRequestParams::new("zvec_grep_search");
-                invalid.arguments = serde_json::json!({"root": std::env::temp_dir(), "fts": "fixture", "preview": preview}).as_object().cloned();
+                invalid.arguments = serde_json::json!({"root": std::env::temp_dir(), "fts": ["fixture"], "preview": preview}).as_object().cloned();
                 let invalid = client.call_tool(invalid).await;
                 assert!(invalid.is_err() || invalid.expect("error result").is_error == Some(true));
             }

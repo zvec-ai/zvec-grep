@@ -105,7 +105,7 @@ fn mcp_workspaces_are_ephemeral_and_ignore_legacy_registries() -> Result<(), Box
             &mut bridge,
             "zvec_grep_search",
             &json!({
-                "root": roots[0], "fts": "absent"
+                "root": roots[0], "fts": ["absent"]
             }),
         )?;
         assert_eq!(runtime_count(&mut bridge)?, 1);
@@ -179,7 +179,7 @@ fn external_storage_survives_restart_and_direct_relocation() -> Result<(), Box<d
         call_tool(
             &mut bridge,
             "zvec_grep_search",
-            &json!({"root": source.path(), "fts": "absent"}),
+            &json!({"root": source.path(), "fts": ["absent"]}),
         )?;
         assert_command_success(&cli(&["--index", "--mode", "server"])?);
         if restart {
@@ -195,7 +195,7 @@ fn external_storage_survives_restart_and_direct_relocation() -> Result<(), Box<d
             call_tool(
                 &mut bridge,
                 "zvec_grep_search",
-                &json!({"root": source.path(), "fts": "absent"}),
+                &json!({"root": source.path(), "fts": ["absent"]}),
             )?;
             let result = call_tool(
                 &mut bridge,

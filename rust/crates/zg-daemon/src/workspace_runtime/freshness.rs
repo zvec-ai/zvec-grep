@@ -209,6 +209,9 @@ impl WorkspaceRuntime {
             let status_epoch = {
                 let mut cache = lock(&self.index_status);
                 let epoch = cache.invalidate();
+                if reason == JobReason::Manual {
+                    cache.last_manual_job = Some(submitted.job.id);
+                }
                 if reason == JobReason::Manual || !full {
                     // These jobs did not inspect the current workspace for a completion baseline.
                     cache.completion_baseline = None;

@@ -23,6 +23,15 @@ impl Default for FtsConfig {
 }
 
 impl FtsConfig {
+    pub(crate) fn has_code_filter(&self) -> bool {
+        self.filters.iter().any(|filter| filter == "code")
+    }
+
+    /// Split identifiers before lowercase or stemming can erase case boundaries.
+    pub(crate) fn prepend_code_filter(&mut self) {
+        self.filters.insert(0, "code".into());
+    }
+
     pub(crate) fn jieba_lowercase() -> Self {
         Self {
             tokenizer: "jieba".into(),
@@ -101,6 +110,10 @@ impl FtsConfigUpdate {
             filters,
             extra_params,
         }))
+    }
+
+    pub(crate) fn specifies_filters(&self) -> bool {
+        self.0.filters.is_some()
     }
 
     /// Applies explicit overrides without merging filter lists or parameter objects.
