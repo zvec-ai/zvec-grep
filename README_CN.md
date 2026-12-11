@@ -33,6 +33,10 @@
 将 ripgrep、BM25 与向量检索统一在一个本地优先的检索入口中。
 既可以由人在终端中搜索，也可以让 Agent 根据问题选择合适的本地检索方式。
 
+> [!IMPORTANT]
+> `main` 分支可能不稳定，开发期间索引格式可能变化但索引版本不会升级。
+> 建议使用 [release tag](https://github.com/zvec-ai/zvec-grep/releases)；若使用 `main`，更新 commit 或切换正式版后需运行 `zg --index --rebuild` 重建索引。
+
 <a id="tour"></a>
 
 ## 🎬 功能演示
