@@ -1,0 +1,69 @@
+name: Release issue notifications
+
+on:
+  release:
+    types: [published]
+  workflow_call:
+    inputs:
+      tag:
+        description: Release tag to notify for (for example, v0.3.2).
+        type: string
+        required: true
+      dry_run:
+        description: Log planned notifications without commenting or changing labels.
+        type: boolean
+        default: false
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to notify for (for example, v0.3.2).
+        type: string
+        required: true
+      dry_run:
+        description: Log planned notifications without commenting or changing labels.
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: release-notify-${{ inputs.tag || github.event.release.tag_name }}
+  cancel-in-progress: false
+
+jobs:
+  notify:
+    name: Notify pending-release issues
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      github.event_name == 'workflow_call' ||
+      (github.event_name == 'release' &&
+        github.repository == 'zvec-ai/zvec-grep' &&
+        !github.event.release.draft &&
+        !github.event.release.prerelease)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Notify issues included in the release
+        uses: actions/github-script@v8
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.event.release.tag_name }}
+          DRY_RUN: ${{ inputs.dry_run || false }}
+        with:
+          script: |
+            const { pathToFileURL } = require("node:url");
+            const { notifyReleasedIssues } = await import(
+              pathToFileURL(`${process.env.GITHUB_WORKSPACE}/.github/scripts/issue-triage.mjs`)
+            );
+            await notifyReleasedIssues({
+              github,
+              context,
+              core,
+              tag: process.env.RELEASE_TAG,
+              dryRun: process.env.DRY_RUN === "true",
+            });

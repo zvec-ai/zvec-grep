@@ -1,0 +1,152 @@
+name: Issue triage
+
+on:
+  issues:
+    types: [opened, reopened, labeled]
+  issue_comment:
+    types: [created]
+  push:
+    branches: [main]
+  schedule:
+    - cron: "15 2 * * *"
+  workflow_dispatch:
+    inputs:
+      action:
+        description: Maintenance action to run.
+        type: choice
+        options:
+          - stale
+          - sync-labels
+        default: stale
+      dry_run:
+        description: Log planned actions without modifying labels or issues.
+        type: boolean
+        default: false
+
+permissions: {}
+
+# Serialize status transitions per issue while allowing distinct issues to run in parallel.
+concurrency:
+  group: issue-triage-${{ github.event.issue.number || github.event_name }}
+  cancel-in-progress: false
+
+jobs:
+  triage:
+    name: Update issue status labels
+    if: >-
+      (github.event_name == 'issues' && (
+        github.event.action == 'opened' ||
+        github.event.action == 'reopened' ||
+        (github.event.action == 'labeled' && startsWith(github.event.label.name, 'status: '))
+      )) ||
+      (github.event_name == 'issue_comment' &&
+        !github.event.issue.pull_request &&
+        github.event.issue.state == 'open' &&
+        github.event.comment.user.type != 'Bot' &&
+        github.event.comment.user.login == github.event.issue.user.login &&
+        contains(github.event.issue.labels.*.name, 'status: waiting-for-author'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Apply issue status transition
+        uses: actions/github-script@v8
+        with:
+          script: |
+            const { pathToFileURL } = require("node:url");
+            const { handleIssueComment, handleIssueEvent } = await import(
+              pathToFileURL(`${process.env.GITHUB_WORKSPACE}/.github/scripts/issue-triage.mjs`)
+            );
+            if (context.eventName === "issue_comment") {
+              await handleIssueComment({ github, context, core });
+            } else {
+              await handleIssueEvent({ github, context, core });
+            }
+
+  mark-pending-release:
+    name: Mark closed issues as pending release
+    if: github.event_name == 'push' && github.repository == 'zvec-ai/zvec-grep'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Label issues closed by merged PRs
+        uses: actions/github-script@v8
+        with:
+          script: |
+            const { pathToFileURL } = require("node:url");
+            const { markPendingReleaseOnPush } = await import(
+              pathToFileURL(`${process.env.GITHUB_WORKSPACE}/.github/scripts/issue-triage.mjs`)
+            );
+            await markPendingReleaseOnPush({ github, context, core });
+
+  stale:
+    name: Sweep waiting-for-author issues
+    if: >-
+      (github.event_name == 'schedule' && github.repository == 'zvec-ai/zvec-grep') ||
+      (github.event_name == 'workflow_dispatch' && inputs.action == 'stale')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Warn or close inactive waiting-for-author issues
+        uses: actions/github-script@v8
+        env:
+          DRY_RUN: ${{ inputs.dry_run || false }}
+        with:
+          script: |
+            const { pathToFileURL } = require("node:url");
+            const { expireWaitingIssues } = await import(
+              pathToFileURL(`${process.env.GITHUB_WORKSPACE}/.github/scripts/issue-triage.mjs`)
+            );
+            await expireWaitingIssues({
+              github,
+              context,
+              core,
+              dryRun: process.env.DRY_RUN === "true",
+            });
+
+  sync-labels:
+    name: Sync issue status labels
+    if: github.event_name == 'workflow_dispatch' && inputs.action == 'sync-labels'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Create or update status labels
+        uses: actions/github-script@v8
+        env:
+          DRY_RUN: ${{ inputs.dry_run || false }}
+        with:
+          script: |
+            const { pathToFileURL } = require("node:url");
+            const { syncStatusLabels } = await import(
+              pathToFileURL(`${process.env.GITHUB_WORKSPACE}/.github/scripts/issue-triage.mjs`)
+            );
+            await syncStatusLabels({
+              github,
+              context,
+              core,
+              dryRun: process.env.DRY_RUN === "true",
+            });

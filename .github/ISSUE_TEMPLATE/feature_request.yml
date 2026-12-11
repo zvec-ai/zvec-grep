@@ -1,7 +1,7 @@
 name: Feature Request
 description: Suggest a new capability or an improvement to zvec-grep
 title: "[Feature]: "
-labels: ["enhancement"]
+labels: ["enhancement", "status: needs-triage"]
 body:
   - type: markdown
     attributes:

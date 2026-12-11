@@ -643,3 +643,17 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: node scripts/standalone-publish.mjs
+
+  notify-issues:
+    name: Notify issues included in the release
+    if: >-
+      ${{ !cancelled() && github.repository == 'zvec-ai/zvec-grep' && inputs.publish &&
+          inputs.dist_tag == 'latest' && needs.promote.result == 'success' &&
+          needs.standalone-publish.result == 'success' }}
+    needs: [source, promote, standalone-publish]
+    uses: ./.github/workflows/release-notify.yml
+    with:
+      tag: v${{ needs.source.outputs.version }}
+    permissions:
+      contents: read
+      issues: write
