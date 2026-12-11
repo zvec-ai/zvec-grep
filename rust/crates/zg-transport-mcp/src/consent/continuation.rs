@@ -255,6 +255,7 @@ mod tests {
             for allow_fts in [false, true] {
                 let targets = vec![authorization::QueryAuthorization {
                     target: authorization::IndexAuthorization {
+                        index_dir: None,
                         root: input.clone().into(),
                         workspace_roots: vec![source.into(), input.clone().into()],
                         model: "remote/test-model".into(),

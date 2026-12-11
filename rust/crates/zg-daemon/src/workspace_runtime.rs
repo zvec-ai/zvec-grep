@@ -25,7 +25,7 @@ use zg_engine::{
             IndexOptions, IndexResult,
             options::{ScanRulesUpdate, WorkspaceChange as IndexChange},
         },
-        info::{InfoOptions, InfoResult, result::IndexStatusSnapshot},
+        info::{DropResult, InfoOptions, InfoResult, result::IndexStatusSnapshot},
         relationships::{Direction, RelationshipOptions, RelationshipResult},
     },
 };
@@ -239,7 +239,7 @@ impl IndexExecutor for ZvecGrepIndexExecutor {
         }
     }
 
-    async fn drop_index(&self, options: InfoOptions) -> Result<bool, EngineError> {
+    async fn drop_index(&self, options: InfoOptions) -> Result<DropResult, EngineError> {
         self.engine.drop_index(options).await
     }
 }
@@ -345,6 +345,7 @@ impl WorkspaceRuntimeManager {
             // A submitted background job outlives the request that created it.
             options.signal = None;
         }
+        zg_engine::workspace_location::prepare_index(&mut options)?;
         let canonical_root = canonical_root(options.root.as_deref())?;
         options.root = Some(canonical_root.clone());
         let runtime = self.runtime(canonical_root, &options)?;
@@ -430,6 +431,7 @@ impl WorkspaceRuntimeManager {
     }
 
     /// Returns whether refresh work was scheduled or is already in flight.
+    #[allow(clippy::too_many_lines)] // Keep admission, draining, and completion in one sequence.
     async fn refresh_index(
         &self,
         mut options: IndexOptions,
@@ -438,6 +440,8 @@ impl WorkspaceRuntimeManager {
         let root = canonical_root(options.root.as_deref())
             .map_err(WorkspaceRuntimeError::into_engine_error)?;
         let runtime = self.runtime(root.clone(), &options)?;
+        options.expected_index_dir = lock(&runtime.index_template).expected_index_dir.clone();
+        zg_engine::workspace_location::prepare_index(&mut options)?;
         let reporter = options.on_progress.take();
         if !wait {
             // A submitted background job outlives the request that created it.
@@ -644,10 +648,11 @@ impl WorkspaceRuntimeManager {
     pub(crate) async fn drop_index(
         &self,
         mut options: InfoOptions,
-    ) -> Result<bool, WorkspaceRuntimeError> {
-        let canonical_root = canonical_root(options.root.as_deref())?;
+    ) -> Result<DropResult, WorkspaceRuntimeError> {
+        let canonical_root =
+            zg_engine::workspace_location::resolve_drop_root(options.root.as_deref())?;
         options.root = Some(canonical_root.clone());
-        let _activity = self.existing_activity(Some(&canonical_root))?;
+        let _activity = self.activity_for_root(&canonical_root)?;
         self.invalidate_status(&canonical_root);
         self.stop_watching(&canonical_root).await?;
         self.inner.scheduler.cancel_root(&canonical_root);
@@ -710,8 +715,40 @@ impl WorkspaceRuntimeManager {
                 "workspace runtimes have been closed",
             ));
         }
+        let storage = match &options.expected_index_dir {
+            Some(target) => target.clone(),
+            None => zg_engine::workspace_location::resolve(&canonical_root)?,
+        };
+        if let Some(old) = runtimes.get(&canonical_root) {
+            let previous = lock(&old.index_template).expected_index_dir.clone();
+            if previous
+                .as_ref()
+                .is_some_and(|previous| previous != &storage)
+            {
+                // An in-flight initial external build has not published its config.json
+                // mapping yet, so status callers without an explicit target see default storage.
+                let pending_unregistered = options.expected_index_dir.is_none()
+                    && self.inner.scheduler.has_active_root(&canonical_root)
+                    && !zg_engine::workspace_location::is_registered(&canonical_root)?;
+                if !pending_unregistered {
+                    if !old.can_relocate() || self.inner.scheduler.has_active_root(&canonical_root)
+                    {
+                        return Err(EngineError::resource_busy(
+                            "Workspace location changed while its runtime is active",
+                        ));
+                    }
+                    old.retire();
+                    let old = runtimes.remove(&canonical_root).expect("existing runtime");
+                    self.inner.scheduler.forget_root(&canonical_root);
+                    tokio::spawn(async move {
+                        let _ = Self::close_watcher(&old).await;
+                    });
+                }
+            }
+        }
         let runtime = runtimes.entry(canonical_root.clone()).or_insert_with(|| {
-            let template = index_template(options);
+            let mut template = index_template(options);
+            template.expected_index_dir = Some(storage);
             Arc::new(WorkspaceRuntime {
                 lifecycle: Mutex::new(RuntimeLifecycle::default()),
                 canonical_root,
@@ -739,6 +776,10 @@ impl WorkspaceRuntimeManager {
         root: Option<&Path>,
     ) -> Result<Option<RuntimeActivity>, EngineError> {
         let root = canonical_root(root).map_err(WorkspaceRuntimeError::into_engine_error)?;
+        self.activity_for_root(&root)
+    }
+
+    fn activity_for_root(&self, root: &Path) -> Result<Option<RuntimeActivity>, EngineError> {
         let runtimes = lock(&self.inner.runtimes);
         if self.inner.closed.load(Ordering::Acquire) {
             return Err(EngineError::resource_closed(
@@ -748,7 +789,18 @@ impl WorkspaceRuntimeManager {
         // Queries may name a subdirectory or a symlink to an active workspace.
         Ok(runtimes
             .iter()
-            .filter(|(candidate, _)| root.starts_with(candidate))
+            .filter(|(candidate, runtime)| {
+                root.starts_with(candidate)
+                    && lock(&runtime.index_template)
+                        .expected_index_dir
+                        .as_ref()
+                        .is_none_or(|expected| {
+                            zg_engine::workspace_location::resolve(candidate)
+                                .as_ref()
+                                .ok()
+                                == Some(expected)
+                        })
+            })
             .max_by_key(|(candidate, _)| candidate.components().count())
             .and_then(|(_, runtime)| RuntimeActivity::begin(runtime, true)))
     }
@@ -1104,7 +1156,7 @@ impl IndexOperationProvider for WorkspaceRuntimeManager {
         Ok(self.search_with_watcher(engine, request).await?.result)
     }
 
-    async fn drop_index(&self, options: InfoOptions) -> Result<bool, EngineError> {
+    async fn drop_index(&self, options: InfoOptions) -> Result<DropResult, EngineError> {
         WorkspaceRuntimeManager::drop_index(self, options)
             .await
             .map_err(WorkspaceRuntimeError::into_engine_error)
@@ -1375,6 +1427,7 @@ fn index_template(options: &IndexOptions) -> IndexOptions {
     let mut template = options.clone();
     // Saved workspace settings are authoritative for subsequent watch jobs.
     // Configuration patches and one-operation controls must never be replayed.
+    template.index_dir = None;
     template.signal = None;
     template.lock_timeout_ms = None;
     template.on_progress = None;
@@ -1485,7 +1538,7 @@ mod tests {
             IndexOptions, IndexResult,
             options::{ScanRules, WorkspaceChange as IndexChange},
         },
-        api::info::InfoOptions,
+        api::info::{DropResult, InfoOptions},
     };
     use zg_host_native::{
         AllowAllPaths, HostError, RootSpec, TaskControl, WatchRequest, WorkspaceChange,
@@ -1564,9 +1617,9 @@ mod tests {
             Ok(IndexResult::default())
         }
 
-        async fn drop_index(&self, _options: InfoOptions) -> Result<bool, EngineError> {
+        async fn drop_index(&self, _options: InfoOptions) -> Result<DropResult, EngineError> {
             self.drops.fetch_add(1, Ordering::AcqRel);
-            Ok(true)
+            Ok(true.into())
         }
     }
 
@@ -1948,7 +2001,18 @@ mod tests {
         .await
         .expect("background must return without a permit")
         .expect("scheduled");
-        jobs.recv().await.expect("refresh should start");
+        let refresh = jobs.recv().await.expect("refresh should start");
+        assert_eq!(
+            refresh.expected_index_dir,
+            Some(
+                workspace
+                    .path()
+                    .canonicalize()
+                    .expect("root")
+                    .join(".zvec-grep")
+            )
+        );
+        drop(refresh);
         assert_eq!(manager.snapshot().jobs.running, 1);
         executor.release.add_permits(1);
         manager
@@ -2420,7 +2484,7 @@ mod tests {
             .await
             .expect("drop should complete");
 
-        assert!(removed);
+        assert!(removed.removed);
         assert_eq!(watchers.closes.load(Ordering::Acquire), 1);
         assert_eq!(executor.drops.load(Ordering::Acquire), 1);
         assert_eq!(manager.snapshot().active_runtimes, 0);
@@ -2516,6 +2580,7 @@ mod tests {
                     allow_remote: true,
                     embedding_concurrency: Some(8),
                     authorized_remote: vec![zg_engine::authorization::IndexAuthorization {
+                        index_dir: None,
                         root: root.clone(),
                         workspace_roots: vec![root.clone()],
                         model: "qwen/text-embedding-v4".into(),

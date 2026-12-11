@@ -26,6 +26,9 @@ use std::{
 /// Resolved workspace and destination disclosed before an index operation.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct IndexAuthorization {
+    /// Candidate storage disclosed with consent; omitted uses the saved location.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index_dir: Option<PathBuf>,
     pub root: PathBuf,
     pub workspace_roots: Vec<PathBuf>,
     pub model: String,
@@ -66,7 +69,8 @@ pub fn index_authorizations(
     options: &crate::api::index::IndexOptions,
 ) -> Result<Vec<IndexAuthorization>, EngineError> {
     let requested_root = resolve_directory(options.root.as_deref())?;
-    let layout = WorkspaceLayout::new(&requested_root)?;
+    let layout =
+        crate::workspace::location::candidate(&requested_root, options.index_dir.as_deref())?;
     let existing =
         inspect_workspace_manifest(&requested_root, &layout)?.into_workspace(options.rebuild)?;
     authorizations_for_manifest(options, &requested_root, existing.as_ref())
@@ -122,9 +126,12 @@ fn authorization_for_manifest(
     )?;
     let root = fs::canonicalize(workspace_root).map_err(io)?;
     if approved_destination(&root, &model, &endpoint, &options.authorized_remote)
-        || read_grants(&root)?
-            .iter()
-            .any(|g| g.model == model && g.endpoint == endpoint)
+        || read_grants_at(
+            &root,
+            &crate::workspace::location::candidate(&root, options.index_dir.as_deref())?,
+        )?
+        .iter()
+        .any(|g| g.model == model && g.endpoint == endpoint)
     {
         return Ok(None);
     }
@@ -133,6 +140,7 @@ fn authorization_for_manifest(
     let endpoint_host = format_endpoint_host(&url);
     let workspace_roots = vec![root.clone()];
     Ok(Some(IndexAuthorization {
+        index_dir: options.index_dir.clone(),
         root,
         workspace_roots,
         model,
@@ -234,15 +242,20 @@ pub fn query_authorizations(
 pub fn grant_index(target: &IndexAuthorization) -> Result<(), EngineError> {
     let root = fs::canonicalize(&target.root).map_err(io)?;
     let endpoint = remote_endpoint(&target.model, Some(&target.endpoint))?;
-    persist_grant(Grant {
-        version: 1,
-        root,
-        username: authorization_username()?,
-        capability: "embedding".into(),
-        scope: "workspace".into(),
-        model: target.model.clone(),
-        endpoint,
-    })
+    let layout = crate::workspace::location::candidate(&root, target.index_dir.as_deref())?;
+    persist_grant_at(
+        Grant {
+            version: 1,
+            root,
+            username: authorization_username()?,
+            capability: "embedding".into(),
+            scope: "workspace".into(),
+            model: target.model.clone(),
+            endpoint,
+        },
+        &layout,
+        target.index_dir.is_some(),
+    )
 }
 
 #[derive(Serialize, Deserialize)]
@@ -431,13 +444,35 @@ pub fn grant(
 
 fn persist_grant(grant: Grant) -> Result<(), EngineError> {
     let layout = WorkspaceLayout::new(&grant.root)?;
-    ensure_directory(layout.storage_dir())?;
+    persist_grant_at(grant, &layout, false)
+}
+
+fn persist_grant_at(
+    grant: Grant,
+    layout: &WorkspaceLayout,
+    explicit_storage: bool,
+) -> Result<(), EngineError> {
+    if explicit_storage {
+        fs::create_dir_all(layout.storage_dir()).map_err(io)?;
+    } else {
+        ensure_directory(layout.storage_dir())?;
+    }
     let _lock = crate::workspace::lock::try_acquire_file_lock(
         layout.authorization_lock_path(),
         crate::workspace::lock::LockMode::Exclusive,
         "authorization.grant",
     )?;
-    let mut grants = read_grants(&grant.root)?;
+    // Another workspace may have requested this empty directory during consent preflight.
+    if explicit_storage
+        && read_grant_records(&grant.root, layout)?
+            .iter()
+            .any(|saved| saved.root != grant.root)
+    {
+        return Err(EngineError::invalid_argument(
+            "Index directory belongs to another workspace",
+        ));
+    }
+    let mut grants = read_grants_at(&grant.root, layout)?;
     grants.retain(|previous| previous.model != grant.model || previous.endpoint != grant.endpoint);
     grants.push(grant);
     let bytes = serde_json::to_vec_pretty(&grants).map_err(json)?;
@@ -447,6 +482,10 @@ fn persist_grant(grant: Grant) -> Result<(), EngineError> {
 
 fn read_grants(root: &Path) -> Result<Vec<Grant>, EngineError> {
     let layout = WorkspaceLayout::new(root)?;
+    read_grants_at(root, &layout)
+}
+
+fn read_grant_records(root: &Path, layout: &WorkspaceLayout) -> Result<Vec<Grant>, EngineError> {
     let path = layout.authorization_path();
     reject_symlink(path)?;
     let bytes = match fs::read(path) {
@@ -460,6 +499,11 @@ fn read_grants(root: &Path) -> Result<Vec<Grant>, EngineError> {
             root.display()
         ))
     })?;
+    Ok(records)
+}
+
+fn read_grants_at(root: &Path, layout: &WorkspaceLayout) -> Result<Vec<Grant>, EngineError> {
+    let records = read_grant_records(root, layout)?;
     let Some(username) = current_username() else {
         return Ok(Vec::new());
     };
@@ -598,27 +642,15 @@ pub(crate) fn require_with_targets(
     endpoint: &str,
     once: bool,
     targets: &[IndexAuthorization],
+    index_dir: Option<&Path>,
 ) -> Result<(), EngineError> {
     let root = fs::canonicalize(root).map_err(io)?;
-    require(
-        &root,
-        model,
-        endpoint,
-        once || approved_destination(&root, model, endpoint, targets),
-    )
-}
-
-pub(crate) fn require(
-    root: &Path,
-    model: &str,
-    endpoint: &str,
-    once: bool,
-) -> Result<(), EngineError> {
-    if once {
+    if once || approved_destination(&root, model, endpoint, targets) {
         return Ok(());
     }
-    let root = fs::canonicalize(root).map_err(io)?;
-    if read_grants(&root)?
+    // The first external build reads consent before its storage is registered.
+    let layout = crate::workspace::location::candidate(&root, index_dir)?;
+    if read_grants_at(&root, &layout)?
         .iter()
         .any(|g| g.model == model && g.endpoint == endpoint)
     {
@@ -1066,6 +1098,7 @@ mod tests {
             &target.endpoint,
             false,
             &targets,
+            None,
         )
         .expect("exact approved destination");
         let other_root = tempfile::tempdir().expect("different workspace");
@@ -1086,7 +1119,7 @@ mod tests {
                 target.endpoint.as_str(),
             ),
         ] {
-            assert!(require_with_targets(root, model, endpoint, false, &targets).is_err());
+            assert!(require_with_targets(root, model, endpoint, false, &targets, None).is_err());
         }
         let once = IndexOptions {
             allow_remote: true,

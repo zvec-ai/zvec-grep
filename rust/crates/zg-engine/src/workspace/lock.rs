@@ -135,6 +135,16 @@ impl<'a> LockWait<'a> {
                 self.wait_for_retry(storage_dir, operation).await?;
             }
         }
+        self.acquire_write(layout, operation).await
+    }
+
+    pub(crate) async fn acquire_write(
+        &self,
+        layout: &WorkspaceLayout,
+        operation: &str,
+    ) -> Result<LockGuard, EngineError> {
+        self.check_cancelled()?;
+        let storage_dir = layout.storage_dir();
         check_workspace_parent(storage_dir, operation)?;
         // Writers share an intent lock while queued and while writing. Readers
         // need it exclusively only during admission, so active readers can drain
@@ -190,6 +200,7 @@ pub(crate) fn try_acquire_workspace_read(
         if !try_lock_handle(&file, LockMode::Shared)? {
             return Ok(None);
         }
+        super::location::ensure_current(source_root, layout)?;
         if !index::needs_recovery(layout)? {
             return Ok(Some(LockGuard {
                 _read_cache: None,
@@ -241,6 +252,7 @@ fn try_recover_publication(
     if !try_lock_handle(&residency, LockMode::Exclusive)? {
         return Ok(false);
     }
+    super::location::ensure_current(source_root, layout)?;
     crate::workspace::manifest::read_workspace_manifest(source_root, layout)?;
     index::recover_build(layout)?;
     Ok(true)

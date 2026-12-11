@@ -47,7 +47,10 @@ impl WorkspaceLayout {
                 "workspace source root {source_root:?} must be an absolute path",
             )));
         }
-        let storage_dir = source_root.join(".zvec-grep");
+        Self::at(crate::workspace::location::storage_dir(source_root)?)
+    }
+
+    pub(crate) fn at(storage_dir: PathBuf) -> EngineResult<Self> {
         directory_exists(&storage_dir)?;
         let temp_dir = storage_dir.join("temp");
         let locks_dir = storage_dir.join("locks");

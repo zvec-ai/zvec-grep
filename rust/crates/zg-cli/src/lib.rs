@@ -21,9 +21,10 @@ mod terminal;
 mod theme;
 pub use diagnostics::{diagnostic_color_for_args, exit_parse_error, format_error_report};
 pub use management::{
-    write_authorization_revoke_result, write_authorization_revoke_with_options,
-    write_authorization_status, write_config_result, write_index_drop_result,
-    write_index_drop_with_options, write_index_result, write_index_with_options,
+    drop_cleanup_notice, write_authorization_revoke_result,
+    write_authorization_revoke_with_options, write_authorization_status, write_config_result,
+    write_index_drop_result, write_index_drop_with_options, write_index_result,
+    write_index_with_options,
 };
 pub use messages::{MessageKind, write_error_message, write_error_report, write_message};
 pub use paths::output_path;
@@ -710,6 +711,9 @@ pub struct IndexArgs {
     #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
     pub graph: Option<bool>,
     pub root: Option<PathBuf>,
+    /// Save the full workspace storage directory; later commands only need root.
+    #[arg(long, value_name = "DIR")]
+    pub index_dir: Option<PathBuf>,
     #[arg(long)]
     pub mode: Option<ClientMode>,
     #[arg(long)]
@@ -1204,6 +1208,7 @@ fn management_option_with_value(text: &str) -> bool {
     matches!(
         text,
         "--embedding"
+            | "--index-dir"
             | "--fts-lang"
             | "--fts-tokenizer"
             | "--fts-filter"
@@ -1758,6 +1763,7 @@ fn index_plan(mut args: IndexArgs, current_dir: &Path) -> Result<CliPlan, CliErr
     };
     if args.drop {
         if args.rebuild
+            || args.index_dir.is_some()
             || args.graph.is_some()
             || args.no_auto_code_filter
             || args.reset_paths
@@ -1812,6 +1818,10 @@ fn index_plan(mut args: IndexArgs, current_dir: &Path) -> Result<CliPlan, CliErr
         home,
         operation: IndexOperation::Build(Box::new(IndexOptions {
             root: Some(root),
+            index_dir: args
+                .index_dir
+                .as_deref()
+                .map(|path| resolve_from(current_dir, Some(path))),
             rebuild: args.rebuild,
             graph_indexing: args.graph,
             fts: args.fts.into_update()?,

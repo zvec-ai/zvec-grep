@@ -2188,7 +2188,7 @@ fn validate_context(context: &IndexingContext<'_>) -> Result<(), EngineError> {
 }
 
 fn host_root(workspace: &Workspace) -> Result<RootSpec, EngineError> {
-    ScanPolicy::root_spec(workspace.source_root(), workspace.scan())
+    ScanPolicy::workspace_root_spec(workspace)
 }
 
 async fn classify_files(

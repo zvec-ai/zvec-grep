@@ -606,6 +606,7 @@ const INDEX_HELP: &str = r"Usage:
   zg --index [root] --drop
 
 Index options:
+  --index-dir <DIR>                 Save the full workspace storage directory
   --rebuild                         Rebuild the existing index
   --graph[=true|false]               Enable or disable graph indexing; omitted keeps saved setting
   --fts-lang <name>                  Expand an FTS language preset; explicit FTS fields override it
@@ -622,6 +623,12 @@ Graph indexing defaults to disabled for new indexes. Changing it on an existing
 index requires --rebuild, for example: zg --index --rebuild --graph.
 
 Dropping an index runs immediately without a confirmation prompt.
+
+An explicit --index-dir is remembered in the user's config.json. Later commands
+and MCP tools only need the workspace root. Index data, locks, and temporary files
+stay in that directory. Existing data is not moved: drop the old index before
+changing a registered location. Dropping an index also removes its location setting,
+including when the original source directory was renamed or deleted.
 
 FTS settings apply to the whole workspace index. Without FTS options or global
 FTS defaults, a new workspace uses standard + lowercase with no extra parameters.

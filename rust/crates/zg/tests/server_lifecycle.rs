@@ -4,6 +4,8 @@ mod http_models;
 mod mcp_parity;
 #[path = "server_lifecycle/relationships.rs"]
 mod relationships;
+#[path = "server_lifecycle/storage_concurrency.rs"]
+mod storage_concurrency;
 #[path = "server_lifecycle/workspaces.rs"]
 mod workspaces;
 
@@ -1750,7 +1752,12 @@ fn stdio_remote_consent(protocol: &str) -> Result<(), Box<dyn Error>> {
     assert_eq!(grants[0]["root"], json!(workspace.path().canonicalize()?));
     assert_eq!(grants[0]["username"], "consent-user");
     assert!(!home.path().join("authorization.key").exists());
-    assert!(!home.path().join(".zvec-grep").exists());
+    // Configuration lock lives under ~/.zvec-grep/locks; authorization and credentials must remain workspace-scoped.
+    for entry in std::fs::read_dir(home.path().join(".zvec-grep"))? {
+        let entry = entry?;
+        assert_eq!(entry.file_name(), "locks", "unexpected global state");
+        assert!(entry.file_type()?.is_dir());
+    }
     let (queried, prompts) = bridge.request_with_consent(&search(6), "cancel")?;
     assert_eq!(prompts, 0, "valid workspace grants must skip elicitation");
     assert_eq!(queried["result"]["isError"], false, "{queried}");

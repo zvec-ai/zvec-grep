@@ -158,6 +158,7 @@ fn parse_global_config(value: &Value) -> Result<Value, EngineError> {
             "client",
             "server",
             "log",
+            "workspaceStorage",
         ],
         "config",
     )?;
@@ -174,6 +175,7 @@ fn parse_global_config(value: &Value) -> Result<Value, EngineError> {
         ("client", parse_client),
         ("server", parse_server),
         ("log", parse_log),
+        ("workspaceStorage", parse_workspace_storage),
     ] {
         if let Some(section) = fields.get(name) {
             let section = section.as_object().ok_or_else(|| invalid_field(name))?;
@@ -183,6 +185,49 @@ fn parse_global_config(value: &Value) -> Result<Value, EngineError> {
         }
     }
     Ok(Value::Object(parsed))
+}
+
+fn parse_workspace_storage(fields: &Map<String, Value>) -> Result<Option<Value>, EngineError> {
+    for (root, storage) in fields {
+        if !Path::new(root).is_absolute()
+            || !storage
+                .as_str()
+                .is_some_and(|value| Path::new(value).is_absolute())
+        {
+            return Err(invalid_field("workspaceStorage"));
+        }
+    }
+    Ok(non_empty_object(fields.clone()))
+}
+
+/// Hold the existing configuration lock through index publication and optional registration.
+pub(crate) async fn with_workspace_storage<T>(
+    wait: &crate::workspace::lock::LockWait<'_>,
+    update: impl FnOnce(&mut Value) -> Result<T, EngineError>,
+    publish: impl FnOnce() -> Result<(), EngineError>,
+) -> Result<T, EngineError> {
+    let path = global_config_path()?;
+    let lock = loop {
+        wait.check_cancelled()?;
+        match lock_config_file(&path) {
+            Err(error) if error.code() == EngineError::RESOURCE_BUSY => {
+                wait.wait_for_retry(&path, "workspace.publish").await?;
+            }
+            result => break result?,
+        }
+    };
+    let mut config = read_at(&path)?;
+    let previous = config.clone();
+    let result = update(&mut config)?;
+    // Default storage participates in arbitration without creating a configuration entry.
+    if config != previous {
+        write_config_file(&path, &parse_global_config(&config)?)?;
+    }
+    // Registration precedes publication so interruption always leaves a discoverable target.
+    // Retain it on publication failure: the next writer can recover or rebuild that target.
+    publish()?;
+    drop(lock);
+    Ok(result)
 }
 
 fn parse_defaults(fields: &Map<String, Value>) -> Result<Option<Value>, EngineError> {
@@ -652,6 +697,30 @@ fn update_config_file<T: serde::Serialize>(
     path: &Path,
     update: impl FnOnce() -> Result<T, EngineError>,
 ) -> Result<(), EngineError> {
+    let _lock = lock_config_file_with_retry(path)?;
+    // Each file is read, updated, and atomically replaced under the configuration lock.
+    write_config_file(path, &update()?)
+}
+
+fn lock_config_file_with_retry(
+    path: &Path,
+) -> Result<crate::workspace::lock::LockGuard, EngineError> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        match lock_config_file(path) {
+            Err(error) if error.code() == EngineError::RESOURCE_BUSY => {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err(error);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5).min(remaining));
+            }
+            result => return result,
+        }
+    }
+}
+
+fn lock_config_file(path: &Path) -> Result<crate::workspace::lock::LockGuard, EngineError> {
     let parent = path
         .parent()
         .ok_or_else(|| EngineError::invalid_argument("Invalid config path"))?;
@@ -678,16 +747,20 @@ fn update_config_file<T: serde::Serialize>(
             &error,
         ));
     }
-    let _lock = crate::workspace::lock::try_acquire_file_lock(
+    crate::workspace::lock::try_acquire_file_lock(
         &parent.join("locks/config"),
         crate::workspace::lock::LockMode::Exclusive,
         "global-config.update",
-    )?;
-    // Each file is read, updated, and atomically replaced under the configuration lock.
-    let value = update()?;
-    let bytes = serde_json::to_vec_pretty(&value)
+    )
+}
+
+fn write_config_file(path: &Path, value: &impl serde::Serialize) -> Result<(), EngineError> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let bytes = serde_json::to_vec_pretty(value)
         .map_err(|error| EngineError::internal(error.to_string()))?;
-    atomic_write(path, &bytes)?;
+    if fs::read(path).ok().as_deref() != Some(bytes.as_slice()) {
+        atomic_write(path, &bytes)?;
+    }
     // Retry this sync even when a previous attempt left the directory in place.
     if parent.file_name().is_some() {
         sync_directory(parent.parent().unwrap_or(parent))?;

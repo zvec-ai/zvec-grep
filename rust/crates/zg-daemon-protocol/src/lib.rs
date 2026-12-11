@@ -8,7 +8,7 @@ use zg_engine::ErrorReport;
 use zg_engine::api::{
     context::{ContextOptions, ContextResult},
     index::{IndexOptions, IndexResult, progress::IndexProgress},
-    info::{InfoOptions, InfoResult},
+    info::{DropResult, InfoOptions, InfoResult},
     relationships::{RelationshipOptions, RelationshipResult},
 };
 
@@ -53,7 +53,7 @@ pub enum DaemonReply {
     IndexAuthorization(Vec<zg_engine::authorization::IndexAuthorization>),
     QueryAuthorization(Vec<zg_engine::authorization::QueryAuthorization>),
     GrantIndexAuthorization,
-    DropIndex(bool),
+    DropIndex(DropResult),
     Info(Box<InfoResult>),
 }
 
@@ -98,6 +98,30 @@ mod tests {
     };
 
     use super::{DaemonCommand, ErrorReply, ExecutionResult, IndexStreamEvent};
+
+    #[test]
+    fn drop_replies_preserve_cleanup_details() {
+        for result in [
+            super::DropResult::from(false),
+            super::DropResult::from(true),
+            super::DropResult {
+                removed: true,
+                removed_data: false,
+                removed_mapping: true,
+                missing_source: true,
+                root: Some("/work/app".into()),
+                storage_dir: Some("/cache/app".into()),
+            },
+        ] {
+            let reply = super::DaemonReply::DropIndex(result.clone());
+            let wire = serde_json::to_value(&reply).expect("encode drop result");
+            assert_eq!(wire["reply"]["removed"], result.removed);
+            assert_eq!(
+                serde_json::from_value::<super::DaemonReply>(wire).expect("decode drop result"),
+                reply
+            );
+        }
+    }
 
     #[test]
     fn embedding_setup_keeps_the_v2_request_shape() {

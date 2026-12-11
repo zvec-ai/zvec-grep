@@ -8,7 +8,7 @@ use crate::{
     api::{
         context::{ContextOptions, ContextResult},
         index::{IndexOptions, IndexResult},
-        info::{InfoOptions, InfoResult},
+        info::{DropResult, InfoOptions, InfoResult},
         relationships::{Direction, RelationshipOptions, RelationshipResult},
     },
     models::ModelRuntimeManager,
@@ -169,7 +169,7 @@ impl EngineService {
     /// # Errors
     ///
     /// Returns an engine error when index removal fails or no storage backend is configured.
-    pub(crate) async fn drop_index(&self, options: InfoOptions) -> Result<bool, EngineError> {
+    pub(crate) async fn drop_index(&self, options: InfoOptions) -> Result<DropResult, EngineError> {
         self.ensure_open()?;
         self.indexing.drop_index(&options).await
     }

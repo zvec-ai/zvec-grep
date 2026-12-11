@@ -54,7 +54,7 @@ use zg_engine::{
             },
         },
         info::{
-            InfoOptions, InfoResult,
+            DropResult, InfoOptions, InfoResult,
             result::{IndexCompatibility, InfoSource, WorkspaceIndexPolicy},
         },
         relationships::{
@@ -241,7 +241,7 @@ pub trait IndexOperationProvider: Send + Sync {
         wait: bool,
     ) -> Result<IndexOperationResult, EngineError>;
 
-    async fn drop_index(&self, options: InfoOptions) -> Result<bool, EngineError>;
+    async fn drop_index(&self, options: InfoOptions) -> Result<DropResult, EngineError>;
 
     async fn info(
         &self,
@@ -301,7 +301,7 @@ impl IndexOperationProvider for DirectIndexOperationProvider {
         })
     }
 
-    async fn drop_index(&self, options: InfoOptions) -> Result<bool, EngineError> {
+    async fn drop_index(&self, options: InfoOptions) -> Result<DropResult, EngineError> {
         self.engine.drop_index(options).await
     }
 }
@@ -591,7 +591,7 @@ impl ZvecGrepMcpServer {
             IndexToolRequest::Drop(request) => {
                 let root = request_root(request.root.as_deref());
                 match self.index_operations.drop_index(request).await {
-                    Ok(removed) => drop_result_to_index_result(&root, removed),
+                    Ok(removed) => drop_result_to_index_result(&root, &removed),
                     Err(error) => error_result(&error),
                 }
             }
@@ -600,7 +600,7 @@ impl ZvecGrepMcpServer {
 
     #[tool(
         name = "zvec_grep_index_drop",
-        description = "Delete the persisted index for an absolute workspace root and release its daemon runtime.",
+        description = "Delete the persisted index and its saved storage location for an absolute workspace root, including when the original source directory was renamed or deleted, and release its daemon runtime.",
         output_schema = output_schema::<IndexDropOutput>(),
         annotations(
             title = "Drop zvec-grep workspace index",
@@ -623,7 +623,7 @@ impl ZvecGrepMcpServer {
             include_counts: false,
         };
         Ok(match self.index_operations.drop_index(request).await {
-            Ok(removed) => drop_result_to_result(&root, removed),
+            Ok(removed) => drop_result_to_result(&root, &removed),
             Err(error) => error_result(&error),
         })
     }
@@ -1048,6 +1048,8 @@ pub struct IndexInput {
     /// Absolute workspace root visible to the daemon.
     #[schemars(length(min = 1, max = 1024))]
     pub root: String,
+    /// Absolute workspace storage directory visible to the server. Saves this location for subsequent operations using root alone. Does not migrate an existing index.
+    pub index_dir: Option<String>,
     /// Saves the embedding provider API key encrypted in this workspace for subsequent operations.
     /// The decryption key is stored in the same workspace; copying it preserves access to the credential.
     #[schemars(length(min = 1, max = 8192))]
@@ -1057,7 +1059,7 @@ pub struct IndexInput {
     /// Remote embedding endpoint override.
     #[schemars(length(max = 2048))]
     pub endpoint: Option<String>,
-    /// Permanently remove the workspace index.
+    /// Permanently remove the workspace index and its saved storage location.
     #[schemars(extend("type" = "boolean"))]
     pub drop: Option<bool>,
     /// Single embedding model for this workspace; this version indexes text only.
@@ -1266,6 +1268,8 @@ struct ErrorSiteOutput {
 struct IndexDropOutput {
     root: String,
     removed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    notice: Option<String>,
 }
 
 #[derive(Clone, Debug, JsonSchema, Serialize)]
@@ -1836,6 +1840,16 @@ impl IndexInput {
         };
         Ok(IndexToolRequest::Index {
             options: Box::new(IndexOptions {
+                index_dir: self
+                    .index_dir
+                    .map(|path| {
+                        let path = PathBuf::from(path);
+                        if !path.is_absolute() {
+                            return Err("indexDir must be an absolute directory".to_owned());
+                        }
+                        Ok(path)
+                    })
+                    .transpose()?,
                 root: Some(root),
                 rebuild: self.rebuild.unwrap_or(false),
                 graph_indexing: self.graph_indexing,
@@ -1862,7 +1876,8 @@ impl IndexInput {
     }
 
     fn has_index_options(&self) -> bool {
-        self.api_key.is_some()
+        self.index_dir.is_some()
+            || self.api_key.is_some()
             || self.device.is_some()
             || self.endpoint.is_some()
             || self.embedding.is_some()
@@ -2297,26 +2312,29 @@ fn index_operation_to_result(reply: &IndexOperationResult, debug: bool) -> CallT
     })
 }
 
-fn drop_result_to_index_result(root: &Path, removed: bool) -> CallToolResult {
+fn drop_result_to_index_result(root: &Path, result: &DropResult) -> CallToolResult {
+    let notice = zg_cli::drop_cleanup_notice(root, result);
     structured_result(IndexOutput {
         root: output_path(root).display().to_string(),
         job_id: "drop".to_owned(),
         state: IndexJobState::Succeeded,
         reused: false,
         action: Some(IndexActionOutput::Drop),
-        dropped: Some(removed),
+        dropped: Some(result.removed),
         error: None,
         failed_files: Vec::new(),
-        warnings: Vec::new(),
+        warnings: notice.into_iter().collect(),
         debug: None,
         scan_diagnostics: None,
     })
 }
 
-fn drop_result_to_result(root: &Path, removed: bool) -> CallToolResult {
+fn drop_result_to_result(root: &Path, result: &DropResult) -> CallToolResult {
+    let notice = zg_cli::drop_cleanup_notice(root, result);
     structured_result(IndexDropOutput {
         root: output_path(root).display().to_string(),
-        removed,
+        removed: result.removed,
+        notice,
     })
 }
 
@@ -2906,6 +2924,28 @@ mod tests {
     }
 
     #[test]
+    fn index_storage_requires_an_absolute_path_and_cannot_be_used_with_drop() {
+        let storage = std::env::temp_dir().join("external-index");
+        let mut input = index_input();
+        input.index_dir = Some(storage.to_string_lossy().into_owned());
+        let IndexToolRequest::Index { options, .. } =
+            input.into_request().expect("external storage")
+        else {
+            panic!("index request");
+        };
+        assert_eq!(options.index_dir.as_deref(), Some(storage.as_path()));
+        for (path, drop) in [
+            ("relative/index".to_owned(), false),
+            (storage.to_string_lossy().into_owned(), true),
+        ] {
+            let mut input = index_input();
+            input.index_dir = Some(path);
+            input.drop = Some(drop);
+            assert!(input.into_request().is_err());
+        }
+    }
+
+    #[test]
     fn index_accepts_all_supported_devices() {
         for device in ["auto", "cpu", "metal", "vulkan", "cuda"] {
             let mut index = index_input();
@@ -3024,7 +3064,7 @@ mod tests {
                 assert_schema_validates(&validator, &output);
             }
         }
-        let mut invalid = super::drop_result_to_index_result(&test_root(), true)
+        let mut invalid = super::drop_result_to_index_result(&test_root(), &true.into())
             .structured_content
             .expect("drop output");
         invalid["failed_files"] = serde_json::json!(false);
@@ -3042,11 +3082,11 @@ mod tests {
             for (validator, result) in [
                 (
                     &index_validator,
-                    super::drop_result_to_index_result(&test_root(), removed),
+                    super::drop_result_to_index_result(&test_root(), &removed.into()),
                 ),
                 (
                     &drop_validator,
-                    super::drop_result_to_result(&test_root(), removed),
+                    super::drop_result_to_result(&test_root(), &removed.into()),
                 ),
             ] {
                 assert_schema_validates(
@@ -3221,8 +3261,8 @@ mod tests {
                 None,
                 None,
             );
-            let dropped = super::drop_result_to_result(Path::new(input), true);
-            let index_dropped = super::drop_result_to_index_result(Path::new(input), true);
+            let dropped = super::drop_result_to_result(Path::new(input), &true.into());
+            let index_dropped = super::drop_result_to_index_result(Path::new(input), &true.into());
             for result in [&index, &status, &dropped, &index_dropped] {
                 let structured = result
                     .structured_content
@@ -4293,6 +4333,7 @@ mod tests {
 
     fn index_input() -> IndexInput {
         IndexInput {
+            index_dir: None,
             graph_indexing: None,
             fts_lang: None,
             fts_tokenizer: None,
