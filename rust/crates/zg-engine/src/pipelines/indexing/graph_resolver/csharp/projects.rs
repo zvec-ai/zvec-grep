@@ -18,33 +18,30 @@ pub(super) fn references(root: &Path, project: &str) -> BTreeSet<String> {
         return BTreeSet::new();
     };
     let mut references = BTreeSet::new();
-    for item in document.descendants().filter(|node| {
-        node.is_element()
-            && node
-                .tag_name()
-                .name()
-                .eq_ignore_ascii_case("ProjectReference")
-    }) {
+    for item in document
+        .descendants()
+        .filter(|node| has_tag_name_ignore_case(*node, "ProjectReference"))
+    {
         // Item defaults require evaluation before all items, irrespective of
         // their source order. This static reader does not establish visibility
         // in a project that supplies its own reference defaults.
         if item
             .parent()
-            .is_some_and(|parent| parent.has_tag_name("ItemDefinitionGroup"))
+            .is_some_and(|parent| has_tag_name_ignore_case(parent, "ItemDefinitionGroup"))
         {
             return BTreeSet::new();
         }
         if !item.parent().is_some_and(|group| {
-            group.has_tag_name("ItemGroup")
+            has_tag_name_ignore_case(group, "ItemGroup")
                 && group
                     .parent()
-                    .is_some_and(|parent| parent.has_tag_name("Project"))
+                    .is_some_and(|parent| has_tag_name_ignore_case(parent, "Project"))
         }) {
             continue;
         }
         let conditions: Vec<_> = item
             .ancestors()
-            .filter_map(|node| node.attribute("Condition"))
+            .filter_map(|node| attribute_ignore_case(node, "Condition"))
             .collect();
         if conditions
             .iter()
@@ -55,10 +52,8 @@ pub(super) fn references(root: &Path, project: &str) -> BTreeSet<String> {
         let conditional = conditions
             .iter()
             .any(|condition| !condition.trim().eq_ignore_ascii_case("true"));
-        if let Some(specifier) = item
-            .attribute("Remove")
-            .or_else(|| item.attribute("Update"))
-        {
+        let remove = attribute_ignore_case(item, "Remove");
+        if let Some(specifier) = remove.or_else(|| attribute_ignore_case(item, "Update")) {
             // A literal mutation affects only its named items. An unknown
             // expression could match any current reference, but a later
             // unconditional Include can establish visibility again.
@@ -68,7 +63,7 @@ pub(super) fn references(root: &Path, project: &str) -> BTreeSet<String> {
                     continue;
                 }
                 if let Some(target) = target_key(&root, directory, target)
-                    && (item.attribute("Remove").is_some()
+                    && (remove.is_some()
                         || !metadata_allows(item, "ReferenceOutputAssembly", |value| {
                             value.eq_ignore_ascii_case("true")
                         })
@@ -84,9 +79,7 @@ pub(super) fn references(root: &Path, project: &str) -> BTreeSet<String> {
         // Exclusions can remove this item after Include expansion. Without
         // evaluating their paths and expressions, no reference is confirmed.
         if conditional
-            || item
-                .attribute("Exclude")
-                .is_some_and(|value| !value.trim().is_empty())
+            || attribute_ignore_case(item, "Exclude").is_some_and(|value| !value.trim().is_empty())
         {
             continue;
         }
@@ -97,7 +90,7 @@ pub(super) fn references(root: &Path, project: &str) -> BTreeSet<String> {
         }) {
             continue;
         }
-        let Some(include) = item.attribute("Include") else {
+        let Some(include) = attribute_ignore_case(item, "Include") else {
             continue;
         };
         // Normalize Windows-style MSBuild paths on every host. Expressions,
@@ -140,11 +133,21 @@ fn metadata_allows(
         .all(|attribute| allows(attribute.value().trim()))
         && item
             .children()
-            .filter(|node| node.is_element() && node.tag_name().name().eq_ignore_ascii_case(name))
+            .filter(|node| has_tag_name_ignore_case(*node, name))
             .all(|node| {
-                node.attribute("Condition").is_none()
+                attribute_ignore_case(node, "Condition").is_none()
                     && node.text().is_some_and(|value| allows(value.trim()))
             })
+}
+
+fn has_tag_name_ignore_case(node: roxmltree::Node<'_, '_>, name: &str) -> bool {
+    node.is_element() && node.tag_name().name().eq_ignore_ascii_case(name)
+}
+
+fn attribute_ignore_case<'a>(node: roxmltree::Node<'a, 'a>, name: &str) -> Option<&'a str> {
+    node.attributes()
+        .find(|attribute| attribute.name().eq_ignore_ascii_case(name))
+        .map(|attribute| attribute.value())
 }
 
 #[cfg(test)]
@@ -286,6 +289,59 @@ mod tests {
         ] {
             fs::write(root.join(&project), source).expect("app project");
             assert!(references(root, project.to_str().expect("project path")).is_empty());
+        }
+    }
+
+    #[test]
+    fn msbuild_element_and_attribute_matching_is_case_insensitive() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let root = workspace.path();
+        fs::create_dir(root.join("App")).expect("app directory");
+        fs::create_dir(root.join("Lib")).expect("library directory");
+        fs::write(root.join("Lib/Lib.csproj"), "<Project />").expect("library project");
+        let project = "App/App.csproj";
+        let expected = "Lib/Lib.csproj";
+
+        for (source, visible) in [
+            (
+                r#"<project><itemgroup><projectreference include="../Lib/Lib.csproj" /></itemgroup></project>"#,
+                true,
+            ),
+            (
+                r#"<Project><ItemGroup><ProjectReference Include="../Lib/Lib.csproj" condition="false" /></ItemGroup></Project>"#,
+                false,
+            ),
+            (
+                r#"<Project><ItemGroup condition="$(TargetFramework) == 'net8.0'"><ProjectReference Include="../Lib/Lib.csproj" /></ItemGroup></Project>"#,
+                false,
+            ),
+            (
+                r#"<Project><ItemGroup><ProjectReference Include="../Lib/Lib.csproj" exclude="../Lib/Lib.csproj" /></ItemGroup></Project>"#,
+                false,
+            ),
+            (
+                r#"<Project><ItemGroup><ProjectReference Include="../Lib/Lib.csproj" /><ProjectReference remove="../Lib/Lib.csproj" /></ItemGroup></Project>"#,
+                false,
+            ),
+            (
+                r#"<Project><ItemGroup><ProjectReference Include="../Lib/Lib.csproj" /><ProjectReference update="../Lib/Lib.csproj" ReferenceOutputAssembly="false" /></ItemGroup></Project>"#,
+                false,
+            ),
+            (
+                r#"<Project><itemdefinitiongroup><ProjectReference><ReferenceOutputAssembly>false</ReferenceOutputAssembly></ProjectReference></itemdefinitiongroup><ItemGroup><ProjectReference Include="../Lib/Lib.csproj" /></ItemGroup></Project>"#,
+                false,
+            ),
+            (
+                r#"<Project><ItemGroup><ProjectReference Include="../Lib/Lib.csproj"><ReferenceOutputAssembly condition="$(Skip)">true</ReferenceOutputAssembly></ProjectReference></ItemGroup></Project>"#,
+                false,
+            ),
+        ] {
+            fs::write(root.join(project), source).expect("app project");
+            assert_eq!(
+                references(root, project).contains(expected),
+                visible,
+                "{source}"
+            );
         }
     }
 }
