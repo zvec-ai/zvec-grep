@@ -725,17 +725,25 @@ impl WorkspaceRuntimeManager {
                 .as_ref()
                 .is_some_and(|previous| previous != &storage)
             {
-                if !old.can_relocate() || self.inner.scheduler.has_active_root(&canonical_root) {
-                    return Err(EngineError::resource_busy(
-                        "Workspace location changed while its runtime is active",
-                    ));
+                // An in-flight initial external build has not published its config.json
+                // mapping yet, so status callers without an explicit target see default storage.
+                let pending_unregistered = options.expected_index_dir.is_none()
+                    && self.inner.scheduler.has_active_root(&canonical_root)
+                    && !zg_engine::workspace_location::is_registered(&canonical_root)?;
+                if !pending_unregistered {
+                    if !old.can_relocate() || self.inner.scheduler.has_active_root(&canonical_root)
+                    {
+                        return Err(EngineError::resource_busy(
+                            "Workspace location changed while its runtime is active",
+                        ));
+                    }
+                    old.retire();
+                    let old = runtimes.remove(&canonical_root).expect("existing runtime");
+                    self.inner.scheduler.forget_root(&canonical_root);
+                    tokio::spawn(async move {
+                        let _ = Self::close_watcher(&old).await;
+                    });
                 }
-                old.retire();
-                let old = runtimes.remove(&canonical_root).expect("existing runtime");
-                self.inner.scheduler.forget_root(&canonical_root);
-                tokio::spawn(async move {
-                    let _ = Self::close_watcher(&old).await;
-                });
             }
         }
         let runtime = runtimes.entry(canonical_root.clone()).or_insert_with(|| {

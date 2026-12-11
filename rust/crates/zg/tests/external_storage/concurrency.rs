@@ -195,6 +195,10 @@ fn ordinary_reads_do_not_acquire_the_configuration_lock() {
     let _guard = lock_config(&f);
     f.success(&["--fts", "absent", "--refresh", "off", "--mode", "direct"]);
     f.success(&["--status", "--mode", "direct"]);
+    // Existing default storage updates, rebuilds, and drops also avoid the global config lock.
+    f.success(&["--index", "--mode", "direct"]);
+    f.success(&["--index", "--rebuild", "--mode", "direct"]);
+    f.success(&["--index", "--drop", "--mode", "direct"]);
     assert!(!f.config_path().exists());
     assert!(
         !f.user
@@ -205,17 +209,302 @@ fn ordinary_reads_do_not_acquire_the_configuration_lock() {
 }
 
 #[cfg(unix)]
-#[test]
-fn existing_indexes_can_be_queried_with_a_read_only_home() {
-    use std::os::unix::fs::PermissionsExt;
-    struct Restore(Vec<(PathBuf, fs::Permissions)>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            for (path, permissions) in &self.0 {
-                fs::set_permissions(path, permissions.clone()).expect("restore permissions");
-            }
+struct RestorePermissions(Vec<(PathBuf, fs::Permissions)>);
+
+#[cfg(unix)]
+impl Drop for RestorePermissions {
+    fn drop(&mut self) {
+        for (path, permissions) in &self.0 {
+            fs::set_permissions(path, permissions.clone()).expect("restore permissions");
         }
     }
+}
+
+#[cfg(unix)]
+fn freeze_tree_read_only(root: &Path) -> RestorePermissions {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut restore = RestorePermissions(Vec::new());
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(path) = pending.pop() {
+        let metadata = fs::metadata(&path).expect("metadata");
+        if metadata.is_dir() {
+            pending.extend(
+                fs::read_dir(&path)
+                    .expect("directory")
+                    .map(|entry| entry.expect("entry").path()),
+            );
+        }
+        restore.0.push((path, metadata.permissions()));
+    }
+    // Apply read-only permissions bottom-up so parent directories stay traversable while descending.
+    for (path, _) in restore.0.iter().rev() {
+        let mode = if fs::metadata(path).expect("metadata").is_dir() {
+            0o555
+        } else {
+            0o444
+        };
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("read-only mode");
+    }
+    restore
+}
+
+#[cfg(unix)]
+#[test]
+fn existing_default_storage_lifecycle_works_with_a_read_only_home() {
+    let f = Fixture::new();
+    f.success(&["--index", "--mode", "direct"]);
+    let _restore = freeze_tree_read_only(f.user.path());
+    f.success(&["--index", "--mode", "direct"]);
+    f.success(&["--index", "--rebuild", "--mode", "direct"]);
+    f.success(&["--fts", "absent", "--refresh", "off", "--mode", "direct"]);
+    f.success(&["--status", "--mode", "direct"]);
+    f.success(&["--index", "--drop", "--mode", "direct"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn first_default_build_does_not_bypass_config_lock_when_home_is_read_only() {
+    // Case 1: simulate a sandboxed CLI with a read-only view of HOME while an unsandboxed
+    // process holds the writable config lock and publishes an external index for the same root.
+    let f = Fixture::new();
+    let default = f.root.path().join(".zvec-grep");
+    let external = f.storage.path().join("external");
+    let host_guard = lock_config(&f);
+    let restore = freeze_tree_read_only(f.user.path());
+    let failed = f
+        .command(&["--index", "--mode", "direct"])
+        .output()
+        .expect("default build with read-only home");
+    assert!(
+        !failed.status.success(),
+        "first default build must not publish unlocked when HOME is read-only"
+    );
+    for path in ["manifest.json", "index", "temp/build.json", "temp/new"] {
+        assert!(!default.join(path).exists(), "failed build retained {path}");
+    }
+    drop(restore);
+    drop(host_guard);
+    f.index(&external);
+    assert!(external.join("manifest.json").is_file());
+    assert!(!default.join("manifest.json").exists());
+
+    // Case 2: a fresh read-only HOME with no ~/.zvec-grep directory yet must also reject
+    // first default publication rather than bypassing cross-process arbitration.
+    let fresh = Fixture::new();
+    let _restore_fresh = freeze_tree_read_only(fresh.user.path());
+    let failed = fresh
+        .command(&["--index", "--mode", "direct"])
+        .output()
+        .expect("first default build with fresh read-only home");
+    assert!(!failed.status.success());
+    let fresh_default = fresh.root.path().join(".zvec-grep");
+    for path in ["manifest.json", "index", "temp/build.json", "temp/new"] {
+        assert!(
+            !fresh_default.join(path).exists(),
+            "failed build retained {path}"
+        );
+    }
+}
+
+#[test]
+fn missing_storage_drop_preserves_storage_reused_by_another_workspace() {
+    let f = Fixture::new();
+    let target = f.storage.path().join("shared");
+    f.index(&target);
+
+    let other_root = tempdir().expect("other workspace");
+    fs::write(
+        other_root.path().join("lib.rs"),
+        "pub fn reused_external_symbol() {}\n",
+    )
+    .expect("other source");
+    let staged_other = f.storage.path().join("other-staged");
+    let index_other = f
+        .command(&[
+            "--index",
+            "--mode",
+            "direct",
+            "--index-dir",
+            staged_other.to_str().expect("UTF-8 staged path"),
+        ])
+        .current_dir(other_root.path())
+        .output()
+        .expect("index other workspace");
+    assert!(
+        index_other.status.success(),
+        "{}",
+        String::from_utf8_lossy(&index_other.stderr)
+    );
+
+    fs::remove_dir_all(&target).expect("remove first workspace storage");
+    let guard = lock_config(&f);
+    let mut drop_a = Build(Some(
+        f.command(&["--index", "--drop", "--mode", "direct"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn drop a"),
+    ));
+    thread::sleep(Duration::from_millis(200));
+
+    // Reassign the path to the second workspace while drop A is blocked on the config lock.
+    fs::rename(&staged_other, &target).expect("reuse path for second workspace");
+    let root_b = other_root.path().canonicalize().expect("other root");
+    let canonical_target = target.canonicalize().expect("canonical target");
+    fs::write(
+        f.config_path(),
+        json!({
+            "version": 1,
+            "workspaceStorage": {
+                root_b.to_str().expect("UTF-8 root b"): canonical_target.to_str().expect("UTF-8 target")
+            }
+        })
+        .to_string(),
+    )
+    .expect("rewrite workspaceStorage");
+    drop(guard);
+
+    let output = drop_a.finish();
+    assert!(
+        !output.status.success(),
+        "stale drop must fail when registration changed"
+    );
+    assert!(target.join("manifest.json").is_file());
+    assert!(target.join("index").is_dir());
+    let search_other = f
+        .command(&[
+            "--fts",
+            "reused_external_symbol",
+            "--refresh",
+            "off",
+            "--mode",
+            "direct",
+        ])
+        .current_dir(other_root.path())
+        .output()
+        .expect("search reused workspace");
+    assert!(
+        search_other.status.success(),
+        "{}",
+        String::from_utf8_lossy(&search_other.stderr)
+    );
+    assert!(String::from_utf8_lossy(&search_other.stdout).contains("reused_external_symbol"));
+}
+
+#[test]
+fn missing_storage_drop_reacquires_local_lock_when_directory_reappears() {
+    let f = Fixture::new();
+    let target = f.storage.path().join("reappearing");
+    let parked = f.storage.path().join("parked");
+    f.index(&target);
+    fs::rename(&target, &parked).expect("hide storage");
+
+    let guard = lock_config(&f);
+    let mut drop_same = Build(Some(
+        f.command(&["--index", "--drop", "--mode", "direct"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn drop same"),
+    ));
+    thread::sleep(Duration::from_millis(200));
+
+    fs::rename(&parked, &target).expect("restore storage");
+    let reader_lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(target.join("locks/home"))
+        .expect("open storage lock");
+    reader_lock.lock_shared().expect("acquire shared lock");
+    drop(guard);
+
+    thread::sleep(Duration::from_millis(150));
+    assert!(
+        drop_same
+            .0
+            .as_mut()
+            .expect("child")
+            .try_wait()
+            .expect("poll")
+            .is_none(),
+        "drop must wait for storage-local write lock after reappearance"
+    );
+    assert!(target.join("manifest.json").is_file());
+    drop(reader_lock);
+
+    let done = drop_same.finish();
+    assert!(
+        done.status.success(),
+        "{}",
+        String::from_utf8_lossy(&done.stderr)
+    );
+    assert!(!target.join("manifest.json").exists());
+    assert!(!target.join("index").exists());
+    assert!(f.mapping().is_null());
+}
+
+#[test]
+fn losing_first_external_build_with_api_key_cleans_credentials_key_for_retry() {
+    let f = Fixture::new();
+    let target = f.storage.path().join("external");
+    let winner = f.storage.path().join("winner");
+    fs::create_dir(&winner).expect("winner storage");
+    let guard = lock_config(&f);
+    let mut command = f.command(&[
+        "--index",
+        "--mode",
+        "direct",
+        "--index-dir",
+        target.to_str().expect("target"),
+        "--embedding",
+        "qwen/text-embedding-v4",
+        "--endpoint",
+        "https://provider.test/embeddings",
+        "--api-key",
+        "test-secret-key",
+        "--allow-remote",
+    ]);
+    let mut build = Build(Some(
+        command
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn remote build"),
+    ));
+    build.wait_for_stage(&target);
+    assert!(
+        target.join("credentials.key").is_file(),
+        "first build creates credentials key before publication"
+    );
+    let root = f.root.path().canonicalize().expect("root");
+    fs::write(
+        f.config_path(),
+        json!({
+            "version": 1,
+            "workspaceStorage": {
+                root.to_str().expect("root"): winner.canonicalize().expect("winner")
+            }
+        })
+        .to_string(),
+    )
+    .expect("winning registration");
+    drop(guard);
+    let failed = build.finish();
+    assert!(!failed.status.success());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("Drop the existing index"));
+    assert!(
+        !target.join("credentials.key").exists(),
+        "abandoned first build must not leave credentials.key blocking retries"
+    );
+    f.success(&["--index", "--drop", "--mode", "direct"]);
+    f.index(&target);
+    assert!(target.join("manifest.json").is_file());
+}
+
+#[cfg(unix)]
+#[test]
+fn existing_indexes_can_be_queried_with_a_read_only_home() {
     for external in [false, true] {
         let f = Fixture::new();
         if external {
@@ -223,24 +512,7 @@ fn existing_indexes_can_be_queried_with_a_read_only_home() {
         } else {
             f.success(&["--index", "--mode", "direct"]);
         }
-        let mut restore = Restore(Vec::new());
-        let mut pending = vec![f.user.path().to_path_buf()];
-        while let Some(path) = pending.pop() {
-            let metadata = fs::metadata(&path).expect("metadata");
-            if metadata.is_dir() {
-                pending.extend(
-                    fs::read_dir(&path)
-                        .expect("directory")
-                        .map(|entry| entry.expect("entry").path()),
-                );
-            }
-            restore.0.push((path.clone(), metadata.permissions()));
-            fs::set_permissions(
-                path,
-                fs::Permissions::from_mode(if metadata.is_dir() { 0o555 } else { 0o444 }),
-            )
-            .expect("read-only home");
-        }
+        let restore = freeze_tree_read_only(f.user.path());
         f.success(&["--fts", "absent", "--refresh", "off", "--mode", "direct"]);
         f.success(&["--status", "--mode", "direct"]);
         drop(restore);

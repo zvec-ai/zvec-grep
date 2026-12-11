@@ -591,7 +591,7 @@ impl ZvecGrepMcpServer {
             IndexToolRequest::Drop(request) => {
                 let root = request_root(request.root.as_deref());
                 match self.index_operations.drop_index(request).await {
-                    Ok(removed) => drop_result_to_index_result(&root, removed),
+                    Ok(removed) => drop_result_to_index_result(&root, &removed),
                     Err(error) => error_result(&error),
                 }
             }
@@ -600,7 +600,7 @@ impl ZvecGrepMcpServer {
 
     #[tool(
         name = "zvec_grep_index_drop",
-        description = "Delete the persisted index for an absolute workspace root and release its daemon runtime.",
+        description = "Delete the persisted index and its saved storage location for an absolute workspace root, including when the original source directory was renamed or deleted, and release its daemon runtime.",
         output_schema = output_schema::<IndexDropOutput>(),
         annotations(
             title = "Drop zvec-grep workspace index",
@@ -623,7 +623,7 @@ impl ZvecGrepMcpServer {
             include_counts: false,
         };
         Ok(match self.index_operations.drop_index(request).await {
-            Ok(removed) => drop_result_to_result(&root, removed),
+            Ok(removed) => drop_result_to_result(&root, &removed),
             Err(error) => error_result(&error),
         })
     }
@@ -2312,7 +2312,8 @@ fn index_operation_to_result(reply: &IndexOperationResult, debug: bool) -> CallT
     })
 }
 
-fn drop_result_to_index_result(root: &Path, result: DropResult) -> CallToolResult {
+fn drop_result_to_index_result(root: &Path, result: &DropResult) -> CallToolResult {
+    let notice = zg_cli::drop_cleanup_notice(root, result);
     structured_result(IndexOutput {
         root: output_path(root).display().to_string(),
         job_id: "drop".to_owned(),
@@ -2322,17 +2323,18 @@ fn drop_result_to_index_result(root: &Path, result: DropResult) -> CallToolResul
         dropped: Some(result.removed),
         error: None,
         failed_files: Vec::new(),
-        warnings: result.notice.into_iter().collect(),
+        warnings: notice.into_iter().collect(),
         debug: None,
         scan_diagnostics: None,
     })
 }
 
-fn drop_result_to_result(root: &Path, result: DropResult) -> CallToolResult {
+fn drop_result_to_result(root: &Path, result: &DropResult) -> CallToolResult {
+    let notice = zg_cli::drop_cleanup_notice(root, result);
     structured_result(IndexDropOutput {
         root: output_path(root).display().to_string(),
         removed: result.removed,
-        notice: result.notice,
+        notice,
     })
 }
 
@@ -3062,7 +3064,7 @@ mod tests {
                 assert_schema_validates(&validator, &output);
             }
         }
-        let mut invalid = super::drop_result_to_index_result(&test_root(), true.into())
+        let mut invalid = super::drop_result_to_index_result(&test_root(), &true.into())
             .structured_content
             .expect("drop output");
         invalid["failed_files"] = serde_json::json!(false);
@@ -3080,11 +3082,11 @@ mod tests {
             for (validator, result) in [
                 (
                     &index_validator,
-                    super::drop_result_to_index_result(&test_root(), removed.into()),
+                    super::drop_result_to_index_result(&test_root(), &removed.into()),
                 ),
                 (
                     &drop_validator,
-                    super::drop_result_to_result(&test_root(), removed.into()),
+                    super::drop_result_to_result(&test_root(), &removed.into()),
                 ),
             ] {
                 assert_schema_validates(
@@ -3259,8 +3261,8 @@ mod tests {
                 None,
                 None,
             );
-            let dropped = super::drop_result_to_result(Path::new(input), true.into());
-            let index_dropped = super::drop_result_to_index_result(Path::new(input), true.into());
+            let dropped = super::drop_result_to_result(Path::new(input), &true.into());
+            let index_dropped = super::drop_result_to_index_result(Path::new(input), &true.into());
             for result in [&index, &status, &dropped, &index_dropped] {
                 let structured = result
                     .structured_content

@@ -424,7 +424,9 @@ fn registered_storage_cannot_be_shared_or_nested_for_another_workspace() {
             .output()
             .expect("test fixture");
         assert!(!output.status.success());
-        assert!(String::from_utf8_lossy(&output.stderr).contains("overlaps"));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("overlaps"), "{stderr}");
+        assert!(stderr.contains("--drop"), "{stderr}");
         assert_eq!(fs::read(f.config_path()).expect("test fixture"), before);
     }
 }
@@ -510,7 +512,10 @@ fn drop_clears_a_mapping_when_external_storage_was_already_removed() {
     let target = f.storage.path().join("index-home");
     f.index(&target);
     fs::remove_dir_all(&target).expect("test fixture");
-    f.success(&["--index", "--drop", "--mode", "direct"]);
+    let output = f.success(&["--index", "--drop", "--mode", "direct"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("Removed index path mapping"), "{stdout}");
+    assert!(stdout.contains("No index data found at"), "{stdout}");
     assert!(f.mapping().is_null());
     assert!(!target.exists());
     assert!(!f.root.path().join(".zvec-grep").exists());
@@ -568,10 +573,24 @@ fn explicit_storage_cannot_be_nested_in_an_existing_default_index() {
 #[test]
 fn centralized_storage_under_user_configuration_directory_is_allowed() {
     let f = Fixture::new();
-    let target = f.user.path().join(".zvec-grep/indexes/project");
-    f.index(&target);
-    assert!(target.join("manifest.json").is_file());
-    assert!(!f.root.path().join(".zvec-grep").exists());
-    f.success(&["--index", "--drop", "--mode", "direct"]);
-    assert!(f.mapping().is_null());
+    for subdir in ["indexes/project", "index/project"] {
+        let target = f.user.path().join(".zvec-grep").join(subdir);
+        f.index(&target);
+        assert!(target.join("manifest.json").is_file());
+        assert!(!f.root.path().join(".zvec-grep").exists());
+        f.success(&["--index", "--drop", "--mode", "direct"]);
+        assert!(f.mapping().is_null());
+    }
+    let reserved = f.user.path().join(".zvec-grep/locks/project");
+    let failed = f
+        .command(&[
+            "--index",
+            "--mode",
+            "direct",
+            "--index-dir",
+            reserved.to_str().expect("reserved path"),
+        ])
+        .output()
+        .expect("reserved global path");
+    assert!(!failed.status.success());
 }

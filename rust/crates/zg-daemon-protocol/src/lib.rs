@@ -100,19 +100,22 @@ mod tests {
     use super::{DaemonCommand, ErrorReply, ExecutionResult, IndexStreamEvent};
 
     #[test]
-    fn drop_replies_preserve_cleanup_notices() {
+    fn drop_replies_preserve_cleanup_details() {
         for result in [
             super::DropResult::from(false),
             super::DropResult::from(true),
             super::DropResult {
                 removed: true,
-                notice: Some("Source directory does not exist; removed its mapping.".into()),
+                removed_data: false,
+                removed_mapping: true,
+                missing_source: true,
+                root: Some("/work/app".into()),
+                storage_dir: Some("/cache/app".into()),
             },
         ] {
             let reply = super::DaemonReply::DropIndex(result.clone());
             let wire = serde_json::to_value(&reply).expect("encode drop result");
             assert_eq!(wire["reply"]["removed"], result.removed);
-            assert_eq!(wire["reply"]["notice"].as_str(), result.notice.as_deref());
             assert_eq!(
                 serde_json::from_value::<super::DaemonReply>(wire).expect("decode drop result"),
                 reply

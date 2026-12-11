@@ -73,12 +73,20 @@ fn configured(config: &Value, root: &Path) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-pub(crate) fn is_registered(root: &Path) -> EngineResult<bool> {
+/// Returns whether the canonical workspace root has an explicit storage mapping.
+/// # Errors
+/// Returns configuration read or validation errors.
+pub fn is_registered(root: &Path) -> EngineResult<bool> {
     Ok(configured(&crate::config::read()?, root).is_some())
 }
 
 pub(crate) fn storage_dir(root: &Path) -> EngineResult<PathBuf> {
     storage_dir_from_config(root, &crate::config::read()?)
+}
+
+pub(crate) fn storage_dir_in_config(root: &Path, config: &Value) -> EngineResult<(PathBuf, bool)> {
+    let registered = configured(config, root).is_some();
+    Ok((storage_dir_from_config(root, config)?, registered))
 }
 
 fn storage_dir_from_config(root: &Path, config: &Value) -> EngineResult<PathBuf> {
@@ -115,11 +123,14 @@ pub(crate) fn ensure_current(root: &Path, layout: &WorkspaceLayout) -> EngineRes
 }
 
 /// Dropping an already removed external directory still needs to clear its mapping.
-pub(crate) fn drop_layout(root: &Path) -> EngineResult<WorkspaceLayout> {
+pub(crate) fn drop_layout(root: &Path) -> EngineResult<(WorkspaceLayout, bool)> {
     let config = crate::config::read()?;
-    let storage = configured(&config, root).unwrap_or_else(|| root.join(".zvec-grep"));
+    let registered = configured(&config, root);
+    let storage = registered
+        .clone()
+        .unwrap_or_else(|| root.join(".zvec-grep"));
     check_registered_overlap(root, &storage, &config)?;
-    WorkspaceLayout::at(storage)
+    Ok((WorkspaceLayout::at(storage)?, registered.is_some()))
 }
 
 /// Resolve an exact registered root even after its source directory has disappeared.
@@ -159,13 +170,29 @@ pub fn resolve_drop_root(requested: Option<&Path>) -> EngineResult<PathBuf> {
     }
 }
 
-/// Clean up and unregister together, after acquiring the storage write lock when it exists.
-pub(crate) async fn drop_storage<T>(
+/// Revalidate that the locked drop target still matches the current storage registration.
+pub(crate) fn verify_drop_target(root: &Path, layout: &WorkspaceLayout) -> EngineResult<()> {
+    let config = crate::config::read()?;
+    let current = configured(&config, root).unwrap_or_else(|| root.join(".zvec-grep"));
+    if current != layout.storage_dir() {
+        return Err(EngineError::resource_busy(
+            "Workspace storage registration changed; retry",
+        ));
+    }
+    check_registered_overlap(root, &current, &config)
+}
+
+pub(crate) enum MissingStorageUnregister {
+    Removed,
+    StorageReappeared,
+}
+
+/// Remove an external workspace registration under the configuration lock after data cleanup.
+pub(crate) async fn unregister_storage(
     root: &Path,
     layout: &WorkspaceLayout,
     wait: &LockWait<'_>,
-    cleanup: impl FnOnce() -> EngineResult<T>,
-) -> EngineResult<(T, bool)> {
+) -> EngineResult<bool> {
     crate::config::with_workspace_storage(
         wait,
         |config| {
@@ -177,7 +204,6 @@ pub(crate) async fn drop_storage<T>(
                 ));
             }
             check_registered_overlap(root, &current, config)?;
-            let result = cleanup()?;
             if let Some(entries) = config
                 .get_mut("workspaceStorage")
                 .and_then(Value::as_object_mut)
@@ -185,7 +211,43 @@ pub(crate) async fn drop_storage<T>(
             {
                 entries.remove(key);
             }
-            Ok((result, previous.is_some()))
+            Ok(previous.is_some())
+        },
+        || Ok(()),
+    )
+    .await
+}
+
+/// Remove a missing external workspace registration under the configuration lock.
+/// If the storage directory reappears while still registered to `root`, retain the mapping
+/// so the caller can acquire the storage-local write lock before deleting data.
+pub(crate) async fn unregister_missing_storage(
+    root: &Path,
+    layout: &WorkspaceLayout,
+    wait: &LockWait<'_>,
+) -> EngineResult<MissingStorageUnregister> {
+    crate::config::with_workspace_storage(
+        wait,
+        |config| {
+            let previous = configured(config, root);
+            let current = previous.clone().unwrap_or_else(|| root.join(".zvec-grep"));
+            if current != layout.storage_dir() {
+                return Err(EngineError::resource_busy(
+                    "Workspace storage registration changed; retry",
+                ));
+            }
+            check_registered_overlap(root, &current, config)?;
+            if crate::utils::directory_exists(layout.storage_dir())? {
+                return Ok(MissingStorageUnregister::StorageReappeared);
+            }
+            if let Some(entries) = config
+                .get_mut("workspaceStorage")
+                .and_then(Value::as_object_mut)
+                && let Some(key) = root.to_str()
+            {
+                entries.remove(key);
+            }
+            Ok(MissingStorageUnregister::Removed)
         },
         || Ok(()),
     )
@@ -252,19 +314,24 @@ fn candidate_from_config(
 }
 
 fn check_relocation(root: &Path, registered: Option<&Path>) -> EngineResult<()> {
-    let default = root.join(".zvec-grep");
-    let old = registered.unwrap_or(&default);
-    if !old.is_dir() {
-        // An unregistered default path may be absent or a cloud-sync placeholder file.
-        if registered.is_none() {
-            return Ok(());
+    if let Some(old) = registered {
+        if !old.is_dir() {
+            return Err(EngineError::not_found(format!(
+                "Registered index directory '{}' is unavailable; drop the existing index before changing its storage directory",
+                old.display()
+            ))
+            .with_help(format!(
+                "Run `zg --index \"{}\" --drop` to clear the old registration, then retry.",
+                root.display()
+            )));
         }
-        return Err(EngineError::not_found(format!(
-            "Registered index directory '{}' is unavailable; restore it before changing storage",
-            old.display()
-        )));
+        return Err(EngineError::invalid_argument(
+            "Drop the existing index before changing its storage directory",
+        ));
     }
-    if has_published_index(old)? {
+    let default = root.join(".zvec-grep");
+    // An unregistered default path may be absent or a cloud-sync placeholder file.
+    if default.is_dir() && has_published_index(&default)? {
         return Err(EngineError::invalid_argument(
             "Drop the existing index before changing its storage directory",
         ));
@@ -280,6 +347,9 @@ fn check_registered_overlap(root: &Path, target: &Path, config: &Value) -> Engin
             {
                 return Err(EngineError::invalid_argument(format!(
                     "Index directory overlaps storage registered for '{owner}'"
+                ))
+                .with_help(format!(
+                    "Run `zg --index \"{owner}\" --drop` to remove the old registration and its index data."
                 )));
             }
         }
@@ -326,21 +396,37 @@ fn validate_target(root: &Path, target: &Path, config: &Value) -> EngineResult<(
 }
 
 fn check_default_overlap(target: &Path) -> EngineResult<()> {
+    let global_dir = crate::config::global_config_path()
+        .ok()
+        .and_then(|path| path.parent().map(Path::to_path_buf));
+    let canonical_global = global_dir
+        .as_deref()
+        .and_then(|path| path.canonicalize().ok());
     // Default storage has no registration entry but still owns every directory below it.
     for ancestor in target.ancestors().skip(1) {
         if ancestor
             .file_name()
             .is_some_and(|name| name == ".zvec-grep")
         {
+            let is_global = global_dir.as_deref() == Some(ancestor)
+                || canonical_global.as_deref() == Some(ancestor);
             // Reserve mutable index paths even before a concurrent default build publishes.
-            let reserved = target
+            let first = target
                 .strip_prefix(ancestor)
                 .ok()
                 .and_then(|relative| relative.components().next())
-                .is_some_and(|part| {
-                    matches!(part.as_os_str().to_str(), Some("index" | "temp" | "locks"))
-                });
-            if reserved || has_published_index(ancestor)? {
+                .and_then(|part| part.as_os_str().to_str());
+            let reserved = if is_global {
+                matches!(first, Some("locks" | "daemon" | "models"))
+            } else {
+                matches!(first, Some("index" | "temp" | "locks"))
+            };
+            let has_default_index = if is_global {
+                ancestor.is_dir() && WorkspaceLayout::at(ancestor.to_path_buf())?.has_manifest()?
+            } else {
+                has_published_index(ancestor)?
+            };
+            if reserved || has_default_index {
                 return Err(EngineError::invalid_argument(
                     "Index directory overlaps default workspace storage",
                 ));
@@ -449,6 +535,9 @@ fn prepare_index_from_config(options: &mut IndexOptions, config: &Value) -> Engi
         if !crate::authorization::index_authorizations(options)?.is_empty() {
             return Err(EngineError::permission_denied(
                 "Remote embedding authorization is required before building external storage",
+            )
+            .with_help(
+                "Pass --allow-remote for this operation or authorize the workspace first.",
             ));
         }
     }
@@ -475,41 +564,64 @@ pub(crate) async fn publish(
     root: &Path,
     layout: &WorkspaceLayout,
     options: &IndexOptions,
+    existing_default: bool,
     wait: &LockWait<'_>,
     publish_index: impl FnOnce() -> EngineResult<()>,
 ) -> EngineResult<()> {
-    crate::config::with_workspace_storage(wait, |config| {
-        let target = layout.storage_dir();
-        let previous = configured(config, root);
-        check_registered_overlap(root, target, config)?;
-        if let Some(old) = &previous
+    let target = layout.storage_dir();
+    let default = root.join(".zvec-grep");
+    if target == default && existing_default {
+        // An existing default index already prevents external registration, so
+        // refreshes and rebuilds do not need to acquire the global config lock.
+        let config = crate::config::read()?;
+        check_registered_overlap(root, target, &config)?;
+        if let Some(old) = configured(&config, root)
             && old != target
         {
-            return Err(location_conflict(old, target));
+            return Err(location_conflict(&old, target));
         }
-        let default = root.join(".zvec-grep");
-        if target != default {
-            if has_published_index(&default)? {
-                return Err(location_conflict(&default, target));
-            }
-            if previous.is_none() && options.index_dir.is_none() {
-                return Err(EngineError::resource_busy(
-                    "Workspace storage registration was removed; stale work cannot register it again",
-                ));
-            }
-        }
-        // Recheck default owners at publication too; their builds may have finished concurrently.
         check_default_overlap(target)?;
-        if target != default && previous.as_deref() != Some(target) {
-            let key = root.to_str().ok_or_else(|| EngineError::invalid_argument("Workspace path must be UTF-8"))?;
-            let value = target.to_str().ok_or_else(|| EngineError::invalid_argument("Index directory must be UTF-8"))?;
-            if !config["workspaceStorage"].is_object() {
-                config["workspaceStorage"] = json!({});
+        return publish_index();
+    }
+    crate::config::with_workspace_storage(
+        wait,
+        |config| {
+            let previous = configured(config, root);
+            check_registered_overlap(root, target, config)?;
+            if let Some(old) = &previous
+                && old != target
+            {
+                return Err(location_conflict(old, target));
             }
-            config["workspaceStorage"][key] = json!(value);
-        }
-        Ok(())
-    }, publish_index).await
+            if target != default {
+                if has_published_index(&default)? {
+                    return Err(location_conflict(&default, target));
+                }
+                if previous.is_none() && options.index_dir.is_none() {
+                    return Err(EngineError::resource_busy(
+                        "Workspace storage registration was removed; stale work cannot register it again",
+                    ));
+                }
+            }
+            // Recheck default owners at publication too; their builds may have finished concurrently.
+            check_default_overlap(target)?;
+            if target != default && previous.as_deref() != Some(target) {
+                let key = root
+                    .to_str()
+                    .ok_or_else(|| EngineError::invalid_argument("Workspace path must be UTF-8"))?;
+                let value = target
+                    .to_str()
+                    .ok_or_else(|| EngineError::invalid_argument("Index directory must be UTF-8"))?;
+                if !config["workspaceStorage"].is_object() {
+                    config["workspaceStorage"] = json!({});
+                }
+                config["workspaceStorage"][key] = json!(value);
+            }
+            Ok(())
+        },
+        publish_index,
+    )
+    .await
 }
 
 fn location_conflict(current: &Path, requested: &Path) -> EngineError {

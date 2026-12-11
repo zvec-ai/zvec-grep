@@ -44,8 +44,8 @@ use crate::{
         credentials::{decrypt_api_key, delete_credentials_key, encrypt_api_key},
         find_nearest_workspace,
         index::{
-            discard_build, drop_index_storage, prepare_build, publish_build, recover_build,
-            recover_build_for_rebuild,
+            cleanup_committed_build, commit_build, discard_build, drop_index_storage,
+            prepare_build, recover_build, recover_build_for_rebuild,
         },
         lock::{LockGuard, LockMode, LockWait},
         manifest::{
@@ -303,7 +303,12 @@ impl WorkspaceIndexService {
         )?;
         if rebuilding {
             options.changes.clear();
-            prepare_build(&workspace)?;
+            if let Err(error) = prepare_build(&workspace) {
+                if existing.is_none() && !layout.has_manifest().unwrap_or(true) {
+                    let _ = delete_credentials_key(&layout);
+                }
+                return Err(error);
+            }
         }
         let extractor = crate::extraction::ExtractionService::new(models.clone(), extraction_cache);
         let result = self
@@ -324,22 +329,33 @@ impl WorkspaceIndexService {
         let (mut indexed, completed) = result?;
         indexed.warnings.extend(code_warning);
         let now = epoch_millis();
+        let existing_default = existing.as_ref().is_some_and(Workspace::index_enabled)
+            && layout.storage_dir() == requested_root.join(".zvec-grep");
         let wait = LockWait::new(options.signal.as_ref(), options.lock_timeout_ms)?;
-        let publication =
-            crate::workspace::location::publish(&requested_root, &layout, &options, &wait, || {
+        let publication = crate::workspace::location::publish(
+            &requested_root,
+            &layout,
+            &options,
+            existing_default,
+            &wait,
+            || {
                 if rebuilding {
-                    publish_build(workspace.clone(), now)
+                    commit_build(workspace.clone(), now)
                 } else {
                     workspace.record_update(now);
                     write_workspace_manifest(workspace.layout().manifest_path(), &workspace)
                 }
-            })
-            .await;
+            },
+        )
+        .await;
         if publication.is_err() && rebuilding {
             // A losing registration owns only its unpublished generation, never another index.
-            discard_build(&workspace)?;
+            let _ = discard_build(&workspace);
         }
         publication?;
+        if rebuilding {
+            cleanup_committed_build(&layout);
+        }
         if let (Some(reporter), Some(progress)) = (&options.on_progress, completed) {
             reporter.report(progress);
         }
@@ -677,48 +693,66 @@ impl WorkspaceIndexService {
     ) -> Result<DropResult, EngineError> {
         let root = crate::workspace::location::resolve_drop_root(options.root.as_deref())?;
         let missing_source = !directory_exists(&root)?;
-        let layout = crate::workspace::location::drop_layout(&root)?;
-        if !layout.has_index_data()?
-            && !file_exists(layout.credentials_key_path())?
-            && !crate::workspace::location::is_registered(&root)?
-        {
-            return Ok(false.into());
-        }
         let wait = LockWait::new(None, None)?;
-        // A missing external directory has no storage to lock or recreate.
-        let _lock = if directory_exists(layout.storage_dir())? {
-            Some(wait.acquire_write(&layout, "index.drop").await?)
-        } else {
-            None
-        };
-        let (removed_data, removed_location) =
-            crate::workspace::location::drop_storage(&root, &layout, &wait, || {
-                // Corrupt metadata must not prevent explicit cleanup.
+        loop {
+            let (layout, registered) = crate::workspace::location::drop_layout(&root)?;
+            if !layout.has_index_data()?
+                && !file_exists(layout.credentials_key_path())?
+                && !registered
+            {
+                return Ok(false.into());
+            }
+            if directory_exists(layout.storage_dir())? {
+                let _lock = wait.acquire_write(&layout, "index.drop").await?;
+                crate::workspace::location::verify_drop_target(&root, &layout)?;
+                // Delete index data only while holding the storage-local write lock,
+                // so the global config lock only covers updating workspaceStorage.
                 let has_data = layout.has_index_data()?;
                 if has_data {
                     drop_index_storage(&layout)?;
                     delete_workspace_manifest(&layout)?;
                 }
                 let removed_key = delete_credentials_key(&layout)?;
-                Ok(has_data || removed_key)
-            })
-            .await?;
-        let notice = (missing_source && removed_location).then(|| {
-            format!(
-                "Source directory '{}' does not exist. Removed its index path mapping. {} '{}'.",
-                root.display(),
-                if removed_data {
-                    "Removed index data at"
+                let removed_data = has_data || removed_key;
+                let removed_mapping = if registered {
+                    crate::workspace::location::unregister_storage(&root, &layout, &wait).await?
                 } else {
-                    "No index data found at"
-                },
-                layout.storage_dir().display(),
-            )
-        });
-        Ok(DropResult {
-            removed: removed_data || removed_location,
-            notice,
-        })
+                    false
+                };
+                return Ok(DropResult {
+                    removed: removed_data || removed_mapping,
+                    removed_data,
+                    removed_mapping,
+                    missing_source,
+                    root: Some(root),
+                    storage_dir: removed_mapping.then(|| layout.storage_dir().to_path_buf()),
+                });
+            }
+            if !registered {
+                return Ok(false.into());
+            }
+            // A missing external directory has no storage to lock or recreate.
+            // Never delete data without holding the storage-local write lock; if the
+            // directory reappears while still owned by `root`, retry through the locked path.
+            match crate::workspace::location::unregister_missing_storage(&root, &layout, &wait)
+                .await?
+            {
+                crate::workspace::location::MissingStorageUnregister::Removed => {
+                    return Ok(DropResult {
+                        removed: true,
+                        removed_data: false,
+                        removed_mapping: true,
+                        missing_source,
+                        root: Some(root),
+                        storage_dir: Some(layout.storage_dir().to_path_buf()),
+                    });
+                }
+                crate::workspace::location::MissingStorageUnregister::StorageReappeared => {
+                    wait.wait_for_retry(layout.storage_dir(), "index.drop")
+                        .await?;
+                }
+            }
+        }
     }
 }
 
@@ -2503,7 +2537,7 @@ mod tests {
         .expect("active");
         let published = build_target(&active);
         super::prepare_build(&published).expect("build");
-        super::publish_build(published.clone(), super::epoch_millis())
+        crate::workspace::index::publish_build(published.clone(), super::epoch_millis())
             .expect("publish completed build");
         service
             .index(

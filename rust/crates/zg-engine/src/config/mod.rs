@@ -207,7 +207,7 @@ pub(crate) async fn with_workspace_storage<T>(
     publish: impl FnOnce() -> Result<(), EngineError>,
 ) -> Result<T, EngineError> {
     let path = global_config_path()?;
-    let _lock = loop {
+    let lock = loop {
         wait.check_cancelled()?;
         match lock_config_file(&path) {
             Err(error) if error.code() == EngineError::RESOURCE_BUSY => {
@@ -226,6 +226,7 @@ pub(crate) async fn with_workspace_storage<T>(
     // Registration precedes publication so interruption always leaves a discoverable target.
     // Retain it on publication failure: the next writer can recover or rebuild that target.
     publish()?;
+    drop(lock);
     Ok(result)
 }
 
@@ -696,9 +697,27 @@ fn update_config_file<T: serde::Serialize>(
     path: &Path,
     update: impl FnOnce() -> Result<T, EngineError>,
 ) -> Result<(), EngineError> {
-    let _lock = lock_config_file(path)?;
+    let _lock = lock_config_file_with_retry(path)?;
     // Each file is read, updated, and atomically replaced under the configuration lock.
     write_config_file(path, &update()?)
+}
+
+fn lock_config_file_with_retry(
+    path: &Path,
+) -> Result<crate::workspace::lock::LockGuard, EngineError> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        match lock_config_file(path) {
+            Err(error) if error.code() == EngineError::RESOURCE_BUSY => {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err(error);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5).min(remaining));
+            }
+            result => return result,
+        }
+    }
 }
 
 fn lock_config_file(path: &Path) -> Result<crate::workspace::lock::LockGuard, EngineError> {

@@ -1752,7 +1752,7 @@ fn stdio_remote_consent(protocol: &str) -> Result<(), Box<dyn Error>> {
     assert_eq!(grants[0]["root"], json!(workspace.path().canonicalize()?));
     assert_eq!(grants[0]["username"], "consent-user");
     assert!(!home.path().join("authorization.key").exists());
-    // Location locks are global; authorization and credentials must remain workspace-scoped.
+    // Configuration lock lives under ~/.zvec-grep/locks; authorization and credentials must remain workspace-scoped.
     for entry in std::fs::read_dir(home.path().join(".zvec-grep"))? {
         let entry = entry?;
         assert_eq!(entry.file_name(), "locks", "unexpected global state");

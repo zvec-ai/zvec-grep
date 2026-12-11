@@ -21,9 +21,10 @@ mod terminal;
 mod theme;
 pub use diagnostics::{diagnostic_color_for_args, exit_parse_error, format_error_report};
 pub use management::{
-    write_authorization_revoke_result, write_authorization_revoke_with_options,
-    write_authorization_status, write_config_result, write_index_drop_result,
-    write_index_drop_with_options, write_index_result, write_index_with_options,
+    drop_cleanup_notice, write_authorization_revoke_result,
+    write_authorization_revoke_with_options, write_authorization_status, write_config_result,
+    write_index_drop_result, write_index_drop_with_options, write_index_result,
+    write_index_with_options,
 };
 pub use messages::{MessageKind, write_error_message, write_error_report, write_message};
 pub use paths::output_path;

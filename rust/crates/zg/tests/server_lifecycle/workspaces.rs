@@ -1,6 +1,6 @@
 use super::*;
 
-fn call_tool(
+pub(super) fn call_tool(
     bridge: &mut StdioBridge,
     name: &str,
     arguments: &serde_json::Value,

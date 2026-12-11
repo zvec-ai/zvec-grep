@@ -179,18 +179,17 @@ pub(crate) fn discard_build(build: &Workspace) -> Result<(), EngineError> {
     {
         return Ok(());
     }
-    recover_build(build.layout())
+    let first_build = !record.had_index && record.previous_manifest.is_none();
+    recover_build(build.layout())?;
+    if first_build && !build.layout().has_manifest()? {
+        // No published manifest can reference a key created for an abandoned first build.
+        let _ = super::credentials::delete_credentials_key(build.layout());
+    }
+    Ok(())
 }
 
-pub(crate) fn publish_build(build: Workspace, updated_time: u64) -> Result<(), EngineError> {
-    publish_build_with(build, updated_time, &IndexStore::delete)
-}
-
-fn publish_build_with(
-    mut build: Workspace,
-    updated_time: u64,
-    delete_storage: &impl Fn(&Path) -> Result<(), EngineError>,
-) -> Result<(), EngineError> {
+/// Commit a staged generation without holding external arbitration locks across backup deletion.
+pub(crate) fn commit_build(mut build: Workspace, updated_time: u64) -> Result<(), EngineError> {
     build.record_update(updated_time);
     let layout = build.layout();
     let result = begin_publication(&build).and_then(|()| {
@@ -209,8 +208,30 @@ fn publish_build_with(
         let _ = discard_build(&build);
         return Err(error);
     }
+    Ok(())
+}
+
+/// Remove backup and staging artifacts after a committed build releases external locks.
+pub(crate) fn cleanup_committed_build(layout: &WorkspaceLayout) {
     // Keep the record if cleanup fails, so the next writer can finish it.
-    let _ = recover_build_with(layout, false, delete_storage);
+    let _ = recover_build_with(layout, false, &IndexStore::delete);
+}
+
+#[cfg(test)]
+pub(crate) fn publish_build(build: Workspace, updated_time: u64) -> Result<(), EngineError> {
+    publish_build_with(build, updated_time, &IndexStore::delete)
+}
+
+#[cfg(test)]
+fn publish_build_with(
+    build: Workspace,
+    updated_time: u64,
+    delete_storage: &impl Fn(&Path) -> Result<(), EngineError>,
+) -> Result<(), EngineError> {
+    let layout = build.layout().clone();
+    commit_build(build, updated_time)?;
+    // Keep the record if cleanup fails, so the next writer can finish it.
+    let _ = recover_build_with(&layout, false, delete_storage);
     Ok(())
 }
 

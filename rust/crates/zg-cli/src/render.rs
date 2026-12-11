@@ -627,7 +627,8 @@ Dropping an index runs immediately without a confirmation prompt.
 An explicit --index-dir is remembered in the user's config.json. Later commands
 and MCP tools only need the workspace root. Index data, locks, and temporary files
 stay in that directory. Existing data is not moved: drop the old index before
-changing a registered location. Dropping an index also removes its location setting.
+changing a registered location. Dropping an index also removes its location setting,
+including when the original source directory was renamed or deleted.
 
 FTS settings apply to the whole workspace index. Without FTS options or global
 FTS defaults, a new workspace uses standard + lowercase with no extra parameters.

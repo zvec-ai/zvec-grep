@@ -5,18 +5,27 @@ pub use result::InfoResult;
 
 /// Outcome of dropping index data and its storage registration.
 #[derive(Clone, Debug, Default, serde::Deserialize, Eq, PartialEq, serde::Serialize)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct DropResult {
     pub removed: bool,
-    /// Additional cleanup context to show to the caller.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub removed_data: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub removed_mapping: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub missing_source: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub notice: Option<String>,
+    pub root: Option<std::path::PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_dir: Option<std::path::PathBuf>,
 }
 
 impl From<bool> for DropResult {
     fn from(removed: bool) -> Self {
         Self {
             removed,
-            notice: None,
+            removed_data: removed,
+            ..Self::default()
         }
     }
 }

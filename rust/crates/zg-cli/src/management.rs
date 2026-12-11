@@ -238,6 +238,49 @@ fn format_duration(milliseconds: u64) -> String {
     }
 }
 
+/// Builds a human-readable summary when dropping an index cleans up a
+/// registered external mapping with a missing source or missing storage.
+#[must_use]
+pub fn drop_cleanup_notice(root: &Path, result: &DropResult) -> Option<String> {
+    if !result.removed_mapping {
+        return None;
+    }
+    let resolved_root = output_path(result.root.as_deref().unwrap_or(root));
+    let storage = result.storage_dir.as_deref().map(output_path);
+    if result.missing_source {
+        return Some(match storage {
+            Some(storage) => format!(
+                "Source directory '{}' does not exist. Removed its index path mapping. {} '{}'.",
+                resolved_root.display(),
+                if result.removed_data {
+                    "Removed index data at"
+                } else {
+                    "No index data found at"
+                },
+                storage.display(),
+            ),
+            None => format!(
+                "Source directory '{}' does not exist. Removed its index path mapping.",
+                resolved_root.display(),
+            ),
+        });
+    }
+    if !result.removed_data {
+        return Some(match storage {
+            Some(storage) => format!(
+                "Removed index path mapping for '{}'. No index data found at '{}'.",
+                resolved_root.display(),
+                storage.display(),
+            ),
+            None => format!(
+                "Removed index path mapping for '{}'. No index data found.",
+                resolved_root.display(),
+            ),
+        });
+    }
+    None
+}
+
 /// Writes the result of an explicit index removal.
 ///
 /// # Errors
@@ -247,7 +290,7 @@ pub fn write_index_drop_result(
     root: &Path,
     result: &DropResult,
 ) -> io::Result<()> {
-    if let Some(notice) = &result.notice {
+    if let Some(notice) = drop_cleanup_notice(root, result) {
         return writeln!(writer, "{notice}");
     }
     writeln!(
@@ -272,8 +315,44 @@ pub fn write_index_drop_with_options(
     color: ColorMode,
     terminal: bool,
 ) -> io::Result<()> {
-    if !terminal || result.notice.is_some() {
+    if !terminal {
         return write_index_drop_result(writer, root, result);
+    }
+    if result.removed_mapping && (result.missing_source || !result.removed_data) {
+        let resolved_root = result.root.as_deref().unwrap_or(root);
+        let title = if result.removed_data {
+            "Index and mapping removed"
+        } else {
+            "Index mapping removed"
+        };
+        let mut details = vec![if result.missing_source {
+            format!(
+                "Source directory '{}' does not exist.",
+                display_path(resolved_root)
+            )
+        } else {
+            display_path(resolved_root)
+        }];
+        if let Some(storage) = result.storage_dir.as_deref() {
+            details.push(format!(
+                "{} '{}'.",
+                if result.removed_data {
+                    "Removed index data at"
+                } else {
+                    "No index data found at"
+                },
+                display_path(storage),
+            ));
+        }
+        let refs = details.iter().map(String::as_str).collect::<Vec<_>>();
+        return crate::write_message(
+            &mut writer,
+            crate::MessageKind::Success,
+            title,
+            &refs,
+            color,
+            terminal,
+        );
     }
     crate::write_message(
         &mut writer,
@@ -473,6 +552,34 @@ mod tests {
     use super::*;
     use unicode_width::UnicodeWidthChar;
     use zg_engine::authorization::AuthorizationGrantStatus;
+
+    #[test]
+    fn drop_terminal_output_renders_structured_cleanup_and_strips_controls() {
+        let result = DropResult {
+            removed: true,
+            removed_data: false,
+            removed_mapping: true,
+            missing_source: true,
+            root: Some(std::path::PathBuf::from("/work/\x1b[2Japp")),
+            storage_dir: Some(std::path::PathBuf::from("/cache/app-index")),
+        };
+        let mut bytes = Vec::new();
+        write_index_drop_with_options(
+            &mut bytes,
+            Path::new("/work/app"),
+            &result,
+            ColorMode::Never,
+            true,
+        )
+        .expect("terminal drop output");
+        let text = String::from_utf8(bytes).expect("UTF-8");
+        assert!(text.contains("Index mapping removed"), "{text}");
+        assert!(text.contains("No index data found at"), "{text}");
+        assert!(
+            !text.contains('\x1b'),
+            "must strip terminal controls: {text:?}"
+        );
+    }
 
     #[test]
     fn pdf_warnings_are_visible_in_terminal_and_pipe_output() {

@@ -45,6 +45,8 @@ async fn preparation_does_not_register_storage_and_rejects_stale_background_targ
     );
     check_pending_consent(&home).await;
     check_publication_recovery(&home).await;
+    check_missing_storage_drop_reuse_race(&home).await;
+    check_missing_storage_drop_reappear_race(&home).await;
 }
 
 async fn check_pending_consent(home: &Path) {
@@ -104,7 +106,7 @@ async fn check_publication_recovery(home: &Path) {
     };
     prepare_index(&mut options).expect("prepare");
     let wait = LockWait::new(None, None).expect("wait");
-    let error = publish(&root, &layout, &options, &wait, || {
+    let error = publish(&root, &layout, &options, false, &wait, || {
         assert_eq!(
             storage_dir(&root).expect("registration precedes publication"),
             target
@@ -116,6 +118,17 @@ async fn check_publication_recovery(home: &Path) {
     assert!(error.message().contains("injected"));
     assert_eq!(storage_dir(&root).expect("recoverable target"), target);
     assert!(!layout.has_manifest().expect("manifest"));
+    // Changing to another location after a retained registration must fail fast at preflight.
+    let mut relocate = IndexOptions {
+        root: Some(root.clone()),
+        index_dir: Some(home.join("relocate-without-drop")),
+        ..Default::default()
+    };
+    let error = prepare_index(&mut relocate).expect_err("relocation requires drop");
+    assert!(
+        error.message().contains("Drop the existing index"),
+        "{error}"
+    );
     let engine = crate::ZvecGrep::new();
     engine
         .index(IndexOptions {
@@ -154,4 +167,190 @@ async fn check_publication_recovery(home: &Path) {
         EngineError::RESOURCE_BUSY
     );
     assert!(interrupted_preparation.index_dir.is_none());
+}
+
+async fn check_missing_storage_drop_reuse_race(home: &Path) {
+    let config_lock_path = home.join(".zvec-grep/locks/config");
+    let engine = crate::ZvecGrep::new();
+
+    let first_root = home.join("drop-race-first");
+    let second_root = home.join("drop-race-second");
+    fs::create_dir(&first_root).expect("first root");
+    fs::create_dir(&second_root).expect("second root");
+    fs::write(second_root.join("lib.rs"), "pub fn reused_marker() {}\n").expect("second source");
+    let first_root = resolve_directory(Some(&first_root)).expect("canonical first");
+    let second_root = resolve_directory(Some(&second_root)).expect("canonical second");
+    let shared_storage = first_root
+        .parent()
+        .expect("parent")
+        .join("drop-race-shared");
+    let staged_second = first_root
+        .parent()
+        .expect("parent")
+        .join("drop-race-second-staged");
+
+    engine
+        .index(IndexOptions {
+            root: Some(first_root.clone()),
+            index_dir: Some(shared_storage.clone()),
+            ..Default::default()
+        })
+        .await
+        .expect("index first");
+    engine
+        .index(IndexOptions {
+            root: Some(second_root.clone()),
+            index_dir: Some(staged_second.clone()),
+            ..Default::default()
+        })
+        .await
+        .expect("index second");
+    fs::remove_dir_all(&shared_storage).expect("remove first storage");
+
+    let config_guard = crate::workspace::lock::try_acquire_file_lock(
+        &config_lock_path,
+        crate::workspace::lock::LockMode::Exclusive,
+        "test.drop-race-reuse",
+    )
+    .expect("lock config");
+    let drop_target = first_root.clone();
+    let drop_task = tokio::spawn(async move {
+        crate::ZvecGrep::new()
+            .drop_index(crate::api::info::InfoOptions {
+                root: Some(drop_target),
+                ..Default::default()
+            })
+            .await
+    });
+    // Everything up to the first config lock acquisition is synchronous.
+    tokio::task::yield_now().await;
+    assert!(
+        !drop_task.is_finished(),
+        "stale drop must be waiting on config lock"
+    );
+
+    // Simulate another drop unregistering first_root and second_root reusing the path.
+    fs::rename(&staged_second, &shared_storage).expect("reuse storage for second");
+    fs::write(shared_storage.join("credentials.key"), b"second-key").expect("second key");
+    let mut config = crate::config::read().expect("read config");
+    let entries = config["workspaceStorage"]
+        .as_object_mut()
+        .expect("workspaceStorage");
+    entries.remove(first_root.to_str().expect("first root str"));
+    entries.insert(
+        second_root.to_str().expect("second root str").to_owned(),
+        json!(shared_storage.to_str().expect("shared str")),
+    );
+    fs::write(
+        home.join(".zvec-grep/config.json"),
+        serde_json::to_vec_pretty(&config).expect("serialize config"),
+    )
+    .expect("write config");
+    drop(config_guard);
+
+    let err = drop_task
+        .await
+        .expect("join stale drop")
+        .expect_err("stale drop must fail after ownership change");
+    assert_eq!(err.code(), EngineError::RESOURCE_BUSY);
+    assert!(
+        shared_storage.join("manifest.json").is_file(),
+        "reused workspace manifest must remain intact"
+    );
+    assert!(
+        shared_storage.join("index").is_dir(),
+        "reused workspace index must remain intact"
+    );
+    assert!(
+        shared_storage.join("credentials.key").is_file(),
+        "reused workspace credentials key must remain intact"
+    );
+    assert_eq!(
+        storage_dir(&second_root).expect("second mapping"),
+        shared_storage,
+        "second mapping must remain intact"
+    );
+}
+
+async fn check_missing_storage_drop_reappear_race(home: &Path) {
+    let config_lock_path = home.join(".zvec-grep/locks/config");
+    let engine = crate::ZvecGrep::new();
+
+    let owner_root = home.join("drop-race-reappear");
+    fs::create_dir(&owner_root).expect("owner root");
+    let owner_root = resolve_directory(Some(&owner_root)).expect("canonical owner");
+    let storage = owner_root
+        .parent()
+        .expect("parent")
+        .join("drop-race-reappear-storage");
+    let parked = owner_root
+        .parent()
+        .expect("parent")
+        .join("drop-race-reappear-parked");
+    engine
+        .index(IndexOptions {
+            root: Some(owner_root.clone()),
+            index_dir: Some(storage.clone()),
+            ..Default::default()
+        })
+        .await
+        .expect("index owner");
+    fs::rename(&storage, &parked).expect("hide storage");
+
+    let config_guard = crate::workspace::lock::try_acquire_file_lock(
+        &config_lock_path,
+        crate::workspace::lock::LockMode::Exclusive,
+        "test.drop-race-reappear",
+    )
+    .expect("lock config");
+    let drop_target = owner_root.clone();
+    let drop_task = tokio::spawn(async move {
+        crate::ZvecGrep::new()
+            .drop_index(crate::api::info::InfoOptions {
+                root: Some(drop_target),
+                ..Default::default()
+            })
+            .await
+    });
+    tokio::task::yield_now().await;
+    assert!(
+        !drop_task.is_finished(),
+        "reappear drop must be waiting on config lock"
+    );
+
+    fs::rename(&parked, &storage).expect("restore storage");
+    let layout = WorkspaceLayout::at(storage.clone()).expect("layout");
+    let reader_guard = crate::workspace::lock::try_acquire_file_lock(
+        layout.workspace_lock_path(),
+        crate::workspace::lock::LockMode::Shared,
+        "test.active-reader",
+    )
+    .expect("lock restored storage for reader");
+    drop(config_guard);
+
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(
+        !drop_task.is_finished(),
+        "reappeared storage must wait for storage-local write lock"
+    );
+    assert!(
+        storage.join("manifest.json").is_file(),
+        "drop must not delete data while a reader holds the local lock"
+    );
+    assert!(
+        is_registered(&owner_root).expect("owner still registered"),
+        "mapping must remain intact until locked cleanup finishes"
+    );
+    drop(reader_guard);
+
+    let result = drop_task
+        .await
+        .expect("join reappear drop")
+        .expect("locked retry drop succeeds");
+    assert!(result.removed);
+    assert!(result.removed_data);
+    assert!(result.removed_mapping);
+    assert!(!storage.join("manifest.json").exists());
+    assert!(!storage.join("index").exists());
+    assert!(!is_registered(&owner_root).expect("owner unregistered"));
 }
