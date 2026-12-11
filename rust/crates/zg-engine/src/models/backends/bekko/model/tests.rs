@@ -29,7 +29,7 @@ impl Fixture {
             serde_json::to_vec(&serde_json::json!({
             "version":"1.0", "truncation":{"direction":"Right","max_length":1,"strategy":"LongestFirst","stride":0},
             "padding":null, "added_tokens":[], "normalizer":{"type":"BertNormalizer","clean_text":true,"handle_chinese_chars":false,"strip_accents":false,"lowercase":false},
-            "pre_tokenizer":{"type":"Whitespace"},
+            "pre_tokenizer":{"type":"BertPreTokenizer"},
             "post_processor":{"type":"BertProcessing","sep":["negative",2],"cls":["negative",2]},
             "decoder":null,
             "model":{"type":"WordPiece","unk_token":"[UNK]","continuing_subword_prefix":"##",
@@ -131,7 +131,12 @@ async fn cached_artifacts_prepare_once_without_ort_and_keep_token_semantics() {
         model.ensure_loaded(None, None),
         model.ensure_loaded(None, None)
     );
-    assert!(Arc::ptr_eq(&one.expect("prepared"), &two.expect("reused")));
+    let loaded = one.expect("prepared");
+    assert!(Arc::ptr_eq(&loaded, &two.expect("reused")));
+    assert_eq!(
+        loaded.tokenizer.backend(),
+        model2vec_rs::model::TokenizerBackend::WordPiece
+    );
     std::fs::remove_dir_all(fixture.root.path().join("fixture"))
         .expect("remove source after loading");
     for purpose in [

@@ -2532,7 +2532,7 @@ dependencies = [
 [[package]]
 name = "model2vec-rs"
 version = "0.6.0"
-source = "git+https://github.com/zvec-ai/model2vec-rs.git?rev=bf5483d44d883b90b7808fd1f73e81c214f0e0b0#bf5483d44d883b90b7808fd1f73e81c214f0e0b0"
+source = "git+https://github.com/zvec-ai/model2vec-rs.git?rev=73cf71c08edd52e30d88165ef3313370de574a20#73cf71c08edd52e30d88165ef3313370de574a20"
 dependencies = [
  "anyhow",
  "half",

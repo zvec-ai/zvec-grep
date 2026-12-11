@@ -129,6 +129,12 @@ async fn assert_upstream_loader_parity(
         .ensure_loaded(None, None)
         .await
         .expect("prepared model");
+    if entry.reference == "local/potion-code-16m-v2" {
+        assert_eq!(
+            backend,
+            model2vec_rs::model::TokenizerBackend::GuardedWordPiece
+        );
+    }
     assert_eq!(loaded.tokenizer().backend(), backend, "{}", entry.reference);
     assert_eq!(loaded.encode(&samples), vectors, "{}", entry.reference);
 }
