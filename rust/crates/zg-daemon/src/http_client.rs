@@ -341,8 +341,12 @@ async fn send_http_request(
     if !is_loopback_host(host) {
         return Err(LoopbackHttpError::InvalidUri("host is not loopback").into());
     }
+    let connect_host = host
+        .strip_prefix('[')
+        .and_then(|value| value.strip_suffix(']'))
+        .unwrap_or(host);
     let port = authority.port_u16().unwrap_or(80);
-    let stream = TcpStream::connect((host, port))
+    let stream = TcpStream::connect((connect_host, port))
         .await
         .map_err(LoopbackHttpError::from)?;
     let io = TokioIo::new(stream);
@@ -362,7 +366,15 @@ async fn send_http_request(
 }
 
 fn is_loopback_host(host: &str) -> bool {
-    host == "localhost"
+    if let Some(ipv6) = host
+        .strip_prefix('[')
+        .and_then(|value| value.strip_suffix(']'))
+    {
+        return ipv6
+            .parse::<std::net::Ipv6Addr>()
+            .is_ok_and(|address| address.is_loopback());
+    }
+    host.eq_ignore_ascii_case("localhost")
         || host
             .parse::<IpAddr>()
             .is_ok_and(|address| address.is_loopback())
@@ -579,9 +591,43 @@ mod tests {
     #[test]
     fn http_client_accepts_only_loopback_hosts() {
         assert!(is_loopback_host("localhost"));
+        assert!(is_loopback_host("LOCALHOST"));
         assert!(is_loopback_host("127.0.0.1"));
         assert!(is_loopback_host("::1"));
+        assert!(is_loopback_host("[::1]"));
         assert!(!is_loopback_host("example.com"));
         assert!(!is_loopback_host("192.0.2.1"));
+        assert!(!is_loopback_host("[2001:db8::1]"));
+        assert!(!is_loopback_host("[127.0.0.1]"));
+        assert!(!is_loopback_host("[localhost]"));
+    }
+
+    #[tokio::test]
+    async fn post_json_supports_ipv6_loopback_uris() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let Ok(listener) = tokio::net::TcpListener::bind("[::1]:0").await else {
+            return;
+        };
+        let address = listener.local_addr().expect("address");
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let mut headers = Vec::new();
+            while !headers.ends_with(b"\r\n\r\n") {
+                headers.push(stream.read_u8().await.expect("header"));
+            }
+            let mut body = [0; 2];
+            stream.read_exact(&mut body).await.expect("body");
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                )
+                .await
+                .expect("response");
+        });
+        let response = super::post_json(&format!("http://{address}/admin/execute"), b"{}".to_vec())
+            .await
+            .expect("ipv6 loopback response");
+        assert_eq!(response, b"{}");
+        server.await.expect("server");
     }
 }
