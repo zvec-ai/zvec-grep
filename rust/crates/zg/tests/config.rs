@@ -73,6 +73,82 @@ impl Fixture {
 struct ServerCleanup<'a>(&'a Fixture);
 
 #[test]
+fn fts_refresh_compares_effective_filters_in_both_modes() {
+    for mode in ["direct", "server"] {
+        let fixture = Fixture::new();
+        let _cleanup = ServerCleanup(&fixture);
+        if mode == "server" {
+            fixture.success(&[
+                "--server",
+                "on",
+                "--listen",
+                &format!("127.0.0.1:{}", available_port()),
+            ]);
+        }
+        let args = ["--index", "--mode", mode];
+        let index = |flags: &[&str]| fixture.success(&[args.as_slice(), flags].concat());
+        let requires_rebuild = |flags: &[&str], expected, requested| {
+            let output = fixture.run(&[args.as_slice(), flags].concat());
+            let error = String::from_utf8_lossy(&output.stderr);
+            assert!(!output.status.success(), "{mode} {flags:?}");
+            assert!(
+                error.contains(&format!(
+                    "FTS filters would change from {expected} to {requested}"
+                )),
+                "{error}"
+            );
+            assert!(error.contains("--rebuild"), "{error}");
+        };
+        let manifest_path = fixture.root.path().join(".zvec-grep/manifest.json");
+        let manifest = || {
+            serde_json::from_slice::<serde_json::Value>(
+                &fs::read(&manifest_path).expect("manifest"),
+            )
+            .expect("JSON")
+        };
+        let with_code = r#"["code", "lowercase"]"#;
+        let without_code = r#"["lowercase"]"#;
+        let lowercase = ["--fts-filter", "lowercase"];
+
+        // Whitespace keeps the corpus classifiable without downloading a model.
+        let document = fixture.root.path().join("notes.md");
+        fs::write(&document, "   ").expect("document");
+        index(&["--fts-filter", "code,lowercase"]);
+        let original = manifest();
+        requires_rebuild(&lowercase, with_code, without_code);
+        assert_eq!(manifest()["index"], original["index"]);
+        assert_eq!(
+            manifest()["storageGeneration"],
+            original["storageGeneration"]
+        );
+
+        fs::rename(document, fixture.root.path().join("lib.rs"))
+            .expect("switch to a code workspace");
+        let refresh = index(&lowercase);
+        assert!(!String::from_utf8_lossy(&refresh.stderr).contains("Automatically added"));
+        assert_eq!(
+            manifest()["storageGeneration"],
+            original["storageGeneration"]
+        );
+        requires_rebuild(
+            &["--fts-filter", "lowercase", "--no-auto-code-filter"],
+            with_code,
+            without_code,
+        );
+
+        index(&[
+            "--rebuild",
+            "--fts-filter",
+            "lowercase",
+            "--no-auto-code-filter",
+        ]);
+        index(&[]);
+        index(&["--fts-tokenizer", "standard"]);
+        requires_rebuild(&lowercase, without_code, with_code);
+    }
+}
+
+#[test]
 fn fts_auto_code_filter_is_applied_only_on_builds_in_both_modes() {
     for mode in ["direct", "server"] {
         let fixture = Fixture::new();

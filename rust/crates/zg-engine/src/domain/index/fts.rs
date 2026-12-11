@@ -112,6 +112,10 @@ impl FtsConfigUpdate {
         }))
     }
 
+    pub(crate) fn specifies_filters(&self) -> bool {
+        self.0.filters.is_some()
+    }
+
     /// Applies explicit overrides without merging filter lists or parameter objects.
     /// # Errors
     /// Returns an error if an inherited tokenizer or filter name is malformed.

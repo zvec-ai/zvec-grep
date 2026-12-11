@@ -30,7 +30,7 @@ use crate::{
         },
     },
     domain::{
-        FileRecord, IndexDescriptor, IndexState, Workspace, WorkspaceLayout,
+        FileRecord, FtsConfigUpdate, IndexDescriptor, IndexState, Workspace, WorkspaceLayout,
         model::{Device, EncryptedApiKey, HttpAuth, HttpEmbeddingConfig, ModelConfig},
     },
     models::{
@@ -138,24 +138,14 @@ impl WorkspaceIndexService {
         };
         let rebuilding =
             options.rebuild || !existing.as_ref().is_some_and(Workspace::index_enabled);
-        let auto_code = options.auto_code_filter != Some(false) && !fts.has_code_filter();
-        // Repeating the original preset or filter list must match the saved
-        // analysis on refresh, without reclassifying a changing workspace.
-        if !rebuilding
-            && auto_code
-            && base_fts
-                .filters
-                .first()
-                .is_some_and(|filter| filter == "code")
-            && base_fts.filters[1..] == fts.filters
-        {
-            fts.prepend_code_filter();
-        }
-        if !options.rebuild && has_previous_fts && options.fts.is_some() {
-            base_fts.ensure_index_compatible(&fts).map_err(|error| {
-                error.with_help("Repeat the FTS options with `zg --index --rebuild` to change the workspace analysis.")
-            })?;
-        }
+        // A refresh inherits the saved filters unless a list or language preset was supplied.
+        let resolve_filters = rebuilding
+            || options
+                .fts
+                .as_ref()
+                .is_some_and(FtsConfigUpdate::specifies_filters);
+        let auto_code =
+            resolve_filters && options.auto_code_filter != Some(false) && !fts.has_code_filter();
         // Validate selection before recovery, storage, or model mutations.
         options.scan.normalize_ignore_paths(&requested_root)?;
         let scan = resolve_scan(existing.as_ref().map(Workspace::scan), &options)?;
@@ -169,7 +159,7 @@ impl WorkspaceIndexService {
         )
         .await?;
         let mut code_warning = None;
-        if rebuilding && auto_code {
+        if auto_code {
             // Interactive setup can choose a different model without changing
             // the workspace that was analyzed for the recommendation.
             let analysis = selection.analysis.as_ref().or_else(|| {
@@ -196,11 +186,16 @@ impl WorkspaceIndexService {
             };
             if scene == EmbeddingScene::Code {
                 fts.prepend_code_filter();
-                code_warning = Some(format!(
+                code_warning = rebuilding.then(|| format!(
                     "Code-dominant workspace detected. Automatically added 'code' to workspace FTS filters [{}]. Use --no-auto-code-filter to disable automatic insertion.",
                     fts.filters.join(", ")
                 ));
             }
+        }
+        if !options.rebuild && has_previous_fts && options.fts.is_some() {
+            base_fts.ensure_index_compatible(&fts).map_err(|error| {
+                error.with_help("Repeat the FTS options with `zg --index --rebuild` to change the workspace analysis.")
+            })?;
         }
         if rebuilding || options.fts.is_some() {
             crate::storage::validate_fts(&fts)?;
@@ -306,7 +301,8 @@ impl WorkspaceIndexService {
                 extractor,
                 &options,
                 Arc::clone(&home_lock),
-                snapshot,
+                // A full discovery snapshot includes diagnostics outside a scoped refresh.
+                snapshot.filter(|_| options.changes.is_empty()),
             )
             .await;
         if result.is_err() && rebuilding {
