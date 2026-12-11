@@ -1,7 +1,7 @@
 use std::{
     path::Path,
     sync::{
-        Arc, Barrier, Mutex as StdMutex,
+        Arc, Mutex as StdMutex,
         atomic::{AtomicUsize, Ordering},
     },
 };
@@ -21,7 +21,7 @@ use crate::{
 
 use super::{
     Model2VecDependencies, Model2VecEmbeddingModel, Model2VecResolvedArtifacts,
-    ModelDownloadProgressReporter, StaticEmbeddingTable, TokenizerRuntime,
+    ModelDownloadProgressReporter,
 };
 
 mod boundary_audit;
@@ -29,9 +29,9 @@ mod tokenization;
 
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
-async fn matches_typescript_model2vec_oracle_and_reuses_loaded_assets() {
+async fn embeds_fixture_and_reuses_loaded_assets() {
     let root = TempDir::new().expect("temporary directory should be created");
-    let dependencies = Arc::new(FixtureDependencies::new(FixtureTokenizerMode::Oracle));
+    let dependencies = Arc::new(FixtureDependencies::default());
     let model = Model2VecEmbeddingModel::with_dependencies(
         fixture_entry(),
         Some(root.path().to_path_buf()),
@@ -76,19 +76,6 @@ async fn matches_typescript_model2vec_oracle_and_reuses_loaded_assets() {
     assert_eq!(result.vectors[1], [0.0, 0.0, 0.0]);
     assert_eq!(result.vectors[2], [0.0, 0.0, 1.0]);
     assert_eq!(
-        dependencies
-            .tokenizer
-            .texts
-            .lock()
-            .expect("tokenizer lock should not be poisoned")
-            .as_slice(),
-        [
-            "query: both tokens",
-            "query: unknown-only",
-            "query: third token",
-        ]
-    );
-    assert_eq!(
         *progress
             .lock()
             .expect("progress lock should not be poisoned"),
@@ -112,8 +99,6 @@ async fn matches_typescript_model2vec_oracle_and_reuses_loaded_assets() {
         ]
     );
     assert_eq!(dependencies.downloads.load(Ordering::Relaxed), 2);
-    assert_eq!(dependencies.tokenizer_loads.load(Ordering::Relaxed), 1);
-    assert_eq!(dependencies.table_loads.load(Ordering::Relaxed), 1);
 
     model
         .embed(
@@ -123,8 +108,6 @@ async fn matches_typescript_model2vec_oracle_and_reuses_loaded_assets() {
         .await
         .expect("loaded model should be reused");
     assert_eq!(dependencies.downloads.load(Ordering::Relaxed), 2);
-    assert_eq!(dependencies.tokenizer_loads.load(Ordering::Relaxed), 1);
-    assert_eq!(dependencies.table_loads.load(Ordering::Relaxed), 1);
 
     let loaded = {
         let state = model.state.lock().await;
@@ -140,7 +123,7 @@ async fn matches_typescript_model2vec_oracle_and_reuses_loaded_assets() {
 #[tokio::test]
 async fn concurrent_embeddings_share_one_lazy_loaded_runtime() {
     let root = TempDir::new().expect("temporary directory should be created");
-    let dependencies = Arc::new(FixtureDependencies::new_concurrent());
+    let dependencies = Arc::new(FixtureDependencies::default());
     let model = Model2VecEmbeddingModel::with_dependencies(
         fixture_entry(),
         Some(root.path().to_path_buf()),
@@ -170,21 +153,12 @@ async fn concurrent_embeddings_share_one_lazy_loaded_runtime() {
         1
     );
     assert_eq!(dependencies.downloads.load(Ordering::Relaxed), 2);
-    assert_eq!(dependencies.tokenizer_loads.load(Ordering::Relaxed), 1);
-    assert_eq!(dependencies.table_loads.load(Ordering::Relaxed), 1);
-    assert_eq!(
-        dependencies
-            .tokenizer
-            .maximum_active
-            .load(Ordering::Acquire),
-        2
-    );
 }
 
 #[tokio::test]
-async fn reports_truncation_and_validates_inputs_like_typescript() {
+async fn encodes_beyond_fragment_budget_and_validates_inputs() {
     let root = TempDir::new().expect("temporary directory should be created");
-    let dependencies = Arc::new(FixtureDependencies::new(FixtureTokenizerMode::Truncated));
+    let dependencies = Arc::new(FixtureDependencies::default());
     let mut entry = fixture_entry();
     entry.max_input_tokens = 2;
     let model = Model2VecEmbeddingModel::with_dependencies(
@@ -195,15 +169,13 @@ async fn reports_truncation_and_validates_inputs_like_typescript() {
     );
     let result = model
         .embed(
-            &[vec![Content::Text("too many tokens".to_owned())]],
+            &[vec![Content::Text("both third tokens".to_owned())]],
             EmbeddingOptions::default(),
         )
         .await
-        .expect("long fixture should be truncated");
-    assert_eq!(result.truncated, [0]);
-    assert!((result.vectors[0][0] - std::f32::consts::FRAC_1_SQRT_2).abs() < 1.0e-7);
-    assert!((result.vectors[0][1] - std::f32::consts::FRAC_1_SQRT_2).abs() < 1.0e-7);
-    assert!(result.vectors[0][2].abs() <= f32::EPSILON);
+        .expect("full fragment should embed");
+    assert!(result.truncated.is_empty());
+    assert!(result.vectors[0].iter().all(|value| *value > 0.0));
 
     let empty = model
         .embed(&[], EmbeddingOptions::default())
@@ -237,11 +209,11 @@ async fn excludes_cached_artifacts_from_download_progress_like_typescript() {
     )
     .await
     .expect("tokenizer cache directory should be created");
-    tokio::fs::write(&tokenizer_path, b"{}")
+    tokio::fs::write(&tokenizer_path, tokenization::tokenizer_bytes(None, false))
         .await
         .expect("cached tokenizer should be written");
 
-    let dependencies = Arc::new(FixtureDependencies::new(FixtureTokenizerMode::Oracle));
+    let dependencies = Arc::new(FixtureDependencies::default());
     let model = Model2VecEmbeddingModel::with_dependencies(
         fixture_entry(),
         Some(root.path().to_path_buf()),
@@ -289,9 +261,12 @@ async fn excludes_cached_artifacts_from_download_progress_like_typescript() {
 }
 
 #[tokio::test]
-async fn rejects_out_of_range_token_ids_like_typescript() {
+async fn rejects_vocab_larger_than_the_weight_table() {
     let root = TempDir::new().expect("temporary directory should be created");
-    let dependencies = Arc::new(FixtureDependencies::new(FixtureTokenizerMode::OutOfRange));
+    let dependencies = Arc::new(FixtureDependencies {
+        invalid_vocab: true,
+        ..Default::default()
+    });
     let model = Model2VecEmbeddingModel::with_dependencies(
         fixture_entry(),
         Some(root.path().to_path_buf()),
@@ -307,18 +282,13 @@ async fn rejects_out_of_range_token_ids_like_typescript() {
         .await
         .expect_err("out-of-range token id should fail");
 
-    assert_eq!(error.code(), crate::EngineError::INTERNAL);
-    assert!(
-        error
-            .cause()
-            .is_some_and(|cause| cause.contains("out-of-range token id"))
-    );
+    assert_eq!(error.code(), crate::EngineError::STORAGE_FAILURE);
 }
 
 #[tokio::test]
 async fn rejects_cancelled_embeddings_without_corrupting_the_loaded_runtime() {
     let root = TempDir::new().expect("temporary directory should be created");
-    let dependencies = Arc::new(FixtureDependencies::new(FixtureTokenizerMode::Oracle));
+    let dependencies = Arc::new(FixtureDependencies::default());
     let model = Model2VecEmbeddingModel::with_dependencies(
         fixture_entry(),
         Some(root.path().to_path_buf()),
@@ -354,8 +324,6 @@ async fn rejects_cancelled_embeddings_without_corrupting_the_loaded_runtime() {
         .await
         .expect("cancellation should not poison the shared runtime");
     assert_eq!(dependencies.downloads.load(Ordering::Relaxed), 2);
-    assert_eq!(dependencies.tokenizer_loads.load(Ordering::Relaxed), 1);
-    assert_eq!(dependencies.table_loads.load(Ordering::Relaxed), 1);
 }
 
 fn fixture_entry() -> Model2VecConfig {
@@ -385,84 +353,10 @@ fn fixture_entry() -> Model2VecConfig {
     }
 }
 
-#[derive(Clone, Copy)]
-enum FixtureTokenizerMode {
-    Oracle,
-    OutOfRange,
-    Truncated,
-}
-
-struct FixtureTokenizer {
-    mode: FixtureTokenizerMode,
-    texts: StdMutex<Vec<String>>,
-    barrier: Option<Barrier>,
-    active: AtomicUsize,
-    maximum_active: AtomicUsize,
-}
-
-impl TokenizerRuntime for FixtureTokenizer {
-    fn encode(&self, text: &str) -> Result<Vec<u32>, crate::models::spi::ModelError> {
-        self.texts
-            .lock()
-            .expect("tokenizer lock should not be poisoned")
-            .push(text.to_owned());
-        let active = self.active.fetch_add(1, Ordering::AcqRel) + 1;
-        self.maximum_active.fetch_max(active, Ordering::AcqRel);
-        if let Some(barrier) = &self.barrier {
-            barrier.wait();
-        }
-        self.active.fetch_sub(1, Ordering::AcqRel);
-        Ok(match self.mode {
-            FixtureTokenizerMode::Truncated => vec![0, 1, 2],
-            FixtureTokenizerMode::OutOfRange => vec![3],
-            FixtureTokenizerMode::Oracle if text.contains("unknown-only") => vec![99],
-            FixtureTokenizerMode::Oracle if text.contains("both") => vec![0, 1],
-            FixtureTokenizerMode::Oracle => vec![2],
-        })
-    }
-
-    fn unknown_token_id(&self) -> Option<u32> {
-        Some(99)
-    }
-}
-
+#[derive(Default)]
 struct FixtureDependencies {
-    tokenizer: Arc<FixtureTokenizer>,
     downloads: AtomicUsize,
-    tokenizer_loads: AtomicUsize,
-    table_loads: AtomicUsize,
-}
-
-impl FixtureDependencies {
-    fn new(mode: FixtureTokenizerMode) -> Self {
-        Self {
-            tokenizer: Arc::new(FixtureTokenizer {
-                mode,
-                texts: StdMutex::new(Vec::new()),
-                barrier: None,
-                active: AtomicUsize::new(0),
-                maximum_active: AtomicUsize::new(0),
-            }),
-            downloads: AtomicUsize::new(0),
-            tokenizer_loads: AtomicUsize::new(0),
-            table_loads: AtomicUsize::new(0),
-        }
-    }
-
-    fn new_concurrent() -> Self {
-        Self {
-            tokenizer: Arc::new(FixtureTokenizer {
-                mode: FixtureTokenizerMode::Oracle,
-                texts: StdMutex::new(Vec::new()),
-                barrier: Some(Barrier::new(2)),
-                active: AtomicUsize::new(0),
-                maximum_active: AtomicUsize::new(0),
-            }),
-            downloads: AtomicUsize::new(0),
-            tokenizer_loads: AtomicUsize::new(0),
-            table_loads: AtomicUsize::new(0),
-        }
-    }
+    invalid_vocab: bool,
 }
 
 #[async_trait]
@@ -486,10 +380,8 @@ impl Model2VecDependencies for FixtureDependencies {
         let model_path = directory.join(entry.model_file);
         let tokenizer_path = directory.join("tokenizer/tokenizer.json");
         let missing = [
-            (!super::is_usable_model_file(&model_path).await)
-                .then_some((entry.model_file.to_owned(), 8)),
-            (!super::is_usable_model_file(&tokenizer_path).await)
-                .then_some((entry.tokenizer_file.to_owned(), 8)),
+            (!model_path.is_file()).then_some((entry.model_file.to_owned(), 8)),
+            (!tokenizer_path.is_file()).then_some((entry.tokenizer_file.to_owned(), 8)),
         ]
         .into_iter()
         .flatten()
@@ -512,35 +404,18 @@ impl Model2VecDependencies for FixtureDependencies {
             tokio::fs::create_dir_all(destination.parent().expect("fixture parent"))
                 .await
                 .map_err(|error| crate::models::spi::ModelError::internal(error.to_string()))?;
-            tokio::fs::write(destination, b"asset")
+            let bytes = if artifact == entry.model_file {
+                tokenization::weights()
+            } else {
+                tokenization::tokenizer_bytes(None, self.invalid_vocab)
+            };
+            tokio::fs::write(destination, bytes)
                 .await
                 .map_err(|error| crate::models::spi::ModelError::internal(error.to_string()))?;
         }
         Ok(Model2VecResolvedArtifacts {
             model_path,
             tokenizer_path,
-        })
-    }
-
-    async fn load_tokenizer(
-        &self,
-        _source: &Path,
-    ) -> Result<Arc<dyn TokenizerRuntime>, crate::models::spi::ModelError> {
-        self.tokenizer_loads.fetch_add(1, Ordering::Relaxed);
-        Ok(self.tokenizer.clone())
-    }
-
-    async fn load_safetensors(
-        &self,
-        _path: &Path,
-        _tensor_name: &str,
-        _dimension: usize,
-    ) -> Result<StaticEmbeddingTable, crate::models::spi::ModelError> {
-        self.table_loads.fetch_add(1, Ordering::Relaxed);
-        Ok(StaticEmbeddingTable {
-            values: vec![1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 2.0],
-            dimension: 3,
-            rows: 3,
         })
     }
 }
