@@ -34,6 +34,14 @@ unifies ripgrep, BM25, and vector search behind
 one local-first interface. Use it directly from the
 terminal, or let your agent use it for you.
 
+> [!IMPORTANT]
+> The `main` branch is under active development and may be unstable. During
+> development, the index format may change without bumping the index version.
+> We recommend using a [release tag](https://github.com/zvec-ai/zvec-grep/releases)
+> (or a published release). If you use `main`, rebuild your index with
+> `zg --index --rebuild` after updating to a new commit or switching to an
+> official release.
+
 <a id="tour"></a>
 
 ## 🎬 See it in action
