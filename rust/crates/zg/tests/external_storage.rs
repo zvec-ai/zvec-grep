@@ -1,3 +1,6 @@
+#[path = "external_storage/concurrency.rs"]
+mod concurrency;
+
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -180,6 +183,25 @@ fn changing_external_storage_requires_drop_and_unavailable_storage_never_falls_b
     f.success(&["--index", "--drop", "--mode", "direct"]);
     f.index(&second);
     fs::rename(&second, f.storage.path().join("offline")).expect("test fixture");
+    for rebuild in [false, true] {
+        let mut command = f.command(&[
+            "--index",
+            "--mode",
+            "direct",
+            "--index-dir",
+            second.to_str().expect("target"),
+        ]);
+        if rebuild {
+            command.arg("--rebuild");
+        }
+        let output = command.output().expect("explicit unavailable target");
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("unavailable"));
+        assert!(
+            !second.exists(),
+            "must not recreate an unavailable registered directory"
+        );
+    }
     let output = f
         .command(&["--status", "--mode", "direct"])
         .output()
@@ -415,4 +437,15 @@ fn explicit_storage_cannot_be_nested_in_an_existing_default_index() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("overlaps"));
     assert!(!target.exists());
     assert!(!f.config_path().exists());
+}
+
+#[test]
+fn centralized_storage_under_user_configuration_directory_is_allowed() {
+    let f = Fixture::new();
+    let target = f.user.path().join(".zvec-grep/indexes/project");
+    f.index(&target);
+    assert!(target.join("manifest.json").is_file());
+    assert!(!f.root.path().join(".zvec-grep").exists());
+    f.success(&["--index", "--drop", "--mode", "direct"]);
+    assert!(f.mapping().is_null());
 }

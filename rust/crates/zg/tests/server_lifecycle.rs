@@ -4,6 +4,8 @@ mod http_models;
 mod mcp_parity;
 #[path = "server_lifecycle/relationships.rs"]
 mod relationships;
+#[path = "server_lifecycle/storage_concurrency.rs"]
+mod storage_concurrency;
 #[path = "server_lifecycle/workspaces.rs"]
 mod workspaces;
 

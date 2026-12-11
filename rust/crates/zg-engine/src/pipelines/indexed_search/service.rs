@@ -364,6 +364,7 @@ fn search_model_request(
             &endpoint,
             options.allow_remote,
             &options.authorized_remote,
+            None,
         )?;
         (http.http, Some(endpoint))
     } else if local {
@@ -379,6 +380,7 @@ fn search_model_request(
             &endpoint,
             options.allow_remote,
             &options.authorized_remote,
+            None,
         )?;
         (None, Some(endpoint))
     };

@@ -101,10 +101,20 @@ impl WorkspaceIndexService {
         normalize_model_paths(&mut options)?;
         crate::workspace::location::prepare_index(&mut options)?;
         let requested_root = resolve_directory(options.root.as_deref())?;
-        let layout = WorkspaceLayout::new(&requested_root)?;
+        let layout = WorkspaceLayout::at(
+            options
+                .expected_index_dir
+                .clone()
+                .expect("prepared index location"),
+        )?;
         options.root = Some(requested_root.clone());
         if options.require_existing_index && !layout.has_manifest()? {
             return Err(missing_refresh_index(&requested_root));
+        }
+        if options.index_dir.is_some() || layout.storage_dir() == requested_root.join(".zvec-grep")
+        {
+            std::fs::create_dir_all(layout.storage_dir())
+                .map_err(|error| EngineError::from_io("create index directory", &error))?;
         }
         let home_lock = Arc::new(
             LockWait::new(options.signal.as_ref(), options.lock_timeout_ms)?
@@ -120,6 +130,8 @@ impl WorkspaceIndexService {
                 )
                 .await?,
         );
+        // Revalidate after waiting for another process using this same storage directory.
+        crate::workspace::location::prepare_index(&mut options)?;
         // Check the on-disk version before any recovery or storage mutation.
         let manifest = inspect_workspace_manifest(&requested_root, &layout)?;
         let existing = index_workspace_from_manifest(&requested_root, manifest, &options)?;
@@ -237,12 +249,22 @@ impl WorkspaceIndexService {
         }
         let (indexed, completed) = result?;
         let now = epoch_millis();
-        if rebuilding {
-            publish_build(workspace, now)?;
-        } else {
-            workspace.record_update(now);
-            write_workspace_manifest(workspace.layout().manifest_path(), &workspace)?;
+        let wait = LockWait::new(options.signal.as_ref(), options.lock_timeout_ms)?;
+        let publication =
+            crate::workspace::location::publish(&requested_root, &layout, &options, &wait, || {
+                if rebuilding {
+                    publish_build(workspace.clone(), now)
+                } else {
+                    workspace.record_update(now);
+                    write_workspace_manifest(workspace.layout().manifest_path(), &workspace)
+                }
+            })
+            .await;
+        if publication.is_err() && rebuilding {
+            // A losing registration owns only its unpublished generation, never another index.
+            discard_build(&workspace)?;
         }
+        publication?;
         if let (Some(reporter), Some(progress)) = (&options.on_progress, completed) {
             reporter.report(progress);
         }
@@ -579,25 +601,25 @@ impl WorkspaceIndexService {
             return Ok(false);
         }
         let wait = LockWait::new(None, None)?;
-        let location = wait.location_for_drop(&root, &layout).await?;
         // A missing external directory has no storage to lock or recreate.
         let _lock = if directory_exists(layout.storage_dir())? {
-            Some(
-                wait.acquire_write(&layout, "index.drop", location.clone())
-                    .await?,
-            )
+            Some(wait.acquire_write(&layout, "index.drop").await?)
         } else {
             None
         };
-        // Corrupt metadata must not prevent explicit cleanup.
-        let has_data = layout.has_index_data()?;
-        if has_data {
-            drop_index_storage(&layout)?;
-            delete_workspace_manifest(&layout)?;
-        }
-        let removed_key = delete_credentials_key(&layout)?;
-        let removed_location = crate::workspace::location::unregister(&root, &layout)?;
-        Ok(has_data || removed_key || removed_location)
+        let (removed_data, removed_location) =
+            crate::workspace::location::drop_storage(&root, &layout, &wait, || {
+                // Corrupt metadata must not prevent explicit cleanup.
+                let has_data = layout.has_index_data()?;
+                if has_data {
+                    drop_index_storage(&layout)?;
+                    delete_workspace_manifest(&layout)?;
+                }
+                let removed_key = delete_credentials_key(&layout)?;
+                Ok(has_data || removed_key)
+            })
+            .await?;
+        Ok(removed_data || removed_location)
     }
 }
 
@@ -914,6 +936,7 @@ fn acquire_model(
             &endpoint,
             options.allow_remote,
             &options.authorized_remote,
+            options.index_dir.as_deref(),
         )?;
         (http.http, Some(endpoint))
     } else {
@@ -935,6 +958,7 @@ fn acquire_model(
                 &endpoint,
                 options.allow_remote,
                 &options.authorized_remote,
+                options.index_dir.as_deref(),
             )?;
             Some(endpoint)
         };

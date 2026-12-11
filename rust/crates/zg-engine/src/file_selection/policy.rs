@@ -112,6 +112,23 @@ impl ScanPolicy {
         Ok(spec)
     }
 
+    /// A first build is not registered yet, but its storage must already be excluded.
+    pub(crate) fn workspace_root_spec(
+        workspace: &crate::domain::Workspace,
+    ) -> EngineResult<RootSpec> {
+        let root = workspace.source_root();
+        let options = workspace.scan();
+        let mut policy = Self::new(root, options)?;
+        policy
+            .storage
+            .insert(root, workspace.layout().storage_dir());
+        let mut spec = RootSpec::new(root.to_path_buf(), Arc::new(policy));
+        spec.follow = options.follow_symlinks();
+        spec.max_depth = options.max_depth();
+        spec.max_file_size_bytes = options.max_file_size_bytes();
+        Ok(spec)
+    }
+
     fn selected(
         &self,
         path: &Path,
@@ -166,6 +183,9 @@ impl ScanPolicy {
             return Ok(false);
         }
         // Ordinary exclusions need no marker checks or extra control watches.
+        if directory && crate::workspace::location::is_storage_directory(absolute) {
+            return Ok(false);
+        }
         Ok(!directory || self.options.nested_git() || !self.is_nested_repository(absolute)?)
     }
 

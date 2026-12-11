@@ -712,7 +712,10 @@ impl WorkspaceRuntimeManager {
                 "workspace runtimes have been closed",
             ));
         }
-        let storage = zg_engine::workspace_location::resolve(&canonical_root)?;
+        let storage = match &options.expected_index_dir {
+            Some(target) => target.clone(),
+            None => zg_engine::workspace_location::resolve(&canonical_root)?,
+        };
         if let Some(old) = runtimes.get(&canonical_root) {
             let previous = lock(&old.index_template).expected_index_dir.clone();
             if previous
@@ -1402,7 +1405,6 @@ fn index_template(options: &IndexOptions) -> IndexOptions {
     // Saved workspace settings are authoritative for subsequent watch jobs.
     // Configuration patches and one-operation controls must never be replayed.
     template.index_dir = None;
-    template.location_lease = None;
     template.signal = None;
     template.lock_timeout_ms = None;
     template.on_progress = None;
@@ -1974,7 +1976,6 @@ mod tests {
         .expect("background must return without a permit")
         .expect("scheduled");
         let refresh = jobs.recv().await.expect("refresh should start");
-        assert!(refresh.location_lease.is_some());
         assert_eq!(
             refresh.expected_index_dir,
             Some(

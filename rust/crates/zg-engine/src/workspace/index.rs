@@ -1,6 +1,9 @@
 //! Prepare, publish, recover, and remove workspace index storage.
 
-use std::{fs, path::Path};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -19,6 +22,8 @@ use crate::{
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct BuildRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_root: Option<PathBuf>,
     index_version: u32,
     generation: String,
     previous_manifest: Option<String>,
@@ -126,6 +131,7 @@ fn prepare_build_with(
         ));
     }
     let record = BuildRecord {
+        source_root: Some(target.source_root().to_path_buf()),
         index_version: super::CURRENT_INDEX_VERSION,
         generation: generation.to_owned(),
         previous_manifest: read_optional(target.layout().manifest_path())?
@@ -154,6 +160,13 @@ fn prepare_build_with(
         return Err(error);
     }
     Ok(())
+}
+
+/// The atomic build record identifies an unregistered external build for retry.
+pub(crate) fn pending_source_root(
+    layout: &WorkspaceLayout,
+) -> Result<Option<PathBuf>, EngineError> {
+    Ok(read_record(layout)?.and_then(|record| record.source_root))
 }
 
 /// A stale completion must never discard a newer attempt or a published index.

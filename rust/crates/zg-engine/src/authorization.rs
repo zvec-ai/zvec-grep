@@ -642,27 +642,15 @@ pub(crate) fn require_with_targets(
     endpoint: &str,
     once: bool,
     targets: &[IndexAuthorization],
+    index_dir: Option<&Path>,
 ) -> Result<(), EngineError> {
     let root = fs::canonicalize(root).map_err(io)?;
-    require(
-        &root,
-        model,
-        endpoint,
-        once || approved_destination(&root, model, endpoint, targets),
-    )
-}
-
-pub(crate) fn require(
-    root: &Path,
-    model: &str,
-    endpoint: &str,
-    once: bool,
-) -> Result<(), EngineError> {
-    if once {
+    if once || approved_destination(&root, model, endpoint, targets) {
         return Ok(());
     }
-    let root = fs::canonicalize(root).map_err(io)?;
-    if read_grants(&root)?
+    // The first external build reads consent before its storage is registered.
+    let layout = crate::workspace::location::candidate(&root, index_dir)?;
+    if read_grants_at(&root, &layout)?
         .iter()
         .any(|g| g.model == model && g.endpoint == endpoint)
     {
@@ -1110,6 +1098,7 @@ mod tests {
             &target.endpoint,
             false,
             &targets,
+            None,
         )
         .expect("exact approved destination");
         let other_root = tempfile::tempdir().expect("different workspace");
@@ -1130,7 +1119,7 @@ mod tests {
                 target.endpoint.as_str(),
             ),
         ] {
-            assert!(require_with_targets(root, model, endpoint, false, &targets).is_err());
+            assert!(require_with_targets(root, model, endpoint, false, &targets, None).is_err());
         }
         let once = IndexOptions {
             allow_remote: true,

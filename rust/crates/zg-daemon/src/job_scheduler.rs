@@ -767,7 +767,6 @@ fn merge_runtime_options(current: &mut IndexOptions, incoming: &mut IndexOptions
     // Preserve runtime/model updates and caller defaults across queued jobs. A
     // filter-only request must not erase a queued manual job's model or credentials.
     merge_update(&mut current.root, incoming.root.take());
-    merge_update(&mut current.location_lease, incoming.location_lease.take());
     merge_update(&mut current.embedding, incoming.embedding.take());
     merge_update(
         &mut current.embedding_default,
