@@ -693,15 +693,13 @@ impl WorkspaceIndexService {
     ) -> Result<DropResult, EngineError> {
         let root = crate::workspace::location::resolve_drop_root(options.root.as_deref())?;
         let missing_source = !directory_exists(&root)?;
+        let (layout, registered) = crate::workspace::location::drop_layout(&root)?;
+        if !layout.has_index_data()? && !file_exists(layout.credentials_key_path())? && !registered
+        {
+            return Ok(false.into());
+        }
         let wait = LockWait::new(None, None)?;
         loop {
-            let (layout, registered) = crate::workspace::location::drop_layout(&root)?;
-            if !layout.has_index_data()?
-                && !file_exists(layout.credentials_key_path())?
-                && !registered
-            {
-                return Ok(false.into());
-            }
             if directory_exists(layout.storage_dir())? {
                 let _lock = wait.acquire_write(&layout, "index.drop").await?;
                 crate::workspace::location::verify_drop_target(&root, &layout)?;
@@ -733,7 +731,8 @@ impl WorkspaceIndexService {
             }
             // A missing external directory has no storage to lock or recreate.
             // Never delete data without holding the storage-local write lock; if the
-            // directory reappears while still owned by `root`, retry through the locked path.
+            // directory reappears while still owned by `root`, retry the same target
+            // through the locked path without following any subsequent relocation.
             match crate::workspace::location::unregister_missing_storage(&root, &layout, &wait)
                 .await?
             {

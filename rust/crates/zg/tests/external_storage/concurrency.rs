@@ -313,12 +313,8 @@ fn missing_storage_drop_preserves_storage_reused_by_another_workspace() {
     let target = f.storage.path().join("shared");
     f.index(&target);
 
+    // Keep the second workspace empty so indexing never downloads embedding models.
     let other_root = tempdir().expect("other workspace");
-    fs::write(
-        other_root.path().join("lib.rs"),
-        "pub fn reused_external_symbol() {}\n",
-    )
-    .expect("other source");
     let staged_other = f.storage.path().join("other-staged");
     let index_other = f
         .command(&[
@@ -336,6 +332,7 @@ fn missing_storage_drop_preserves_storage_reused_by_another_workspace() {
         "{}",
         String::from_utf8_lossy(&index_other.stderr)
     );
+    let expected_manifest = fs::read(staged_other.join("manifest.json")).expect("other manifest");
 
     fs::remove_dir_all(&target).expect("remove first workspace storage");
     let guard = lock_config(&f);
@@ -350,6 +347,7 @@ fn missing_storage_drop_preserves_storage_reused_by_another_workspace() {
 
     // Reassign the path to the second workspace while drop A is blocked on the config lock.
     fs::rename(&staged_other, &target).expect("reuse path for second workspace");
+    fs::write(target.join("credentials.key"), b"other-key").expect("other sentinel key");
     let root_b = other_root.path().canonicalize().expect("other root");
     let canonical_target = target.canonicalize().expect("canonical target");
     fs::write(
@@ -370,26 +368,25 @@ fn missing_storage_drop_preserves_storage_reused_by_another_workspace() {
         !output.status.success(),
         "stale drop must fail when registration changed"
     );
-    assert!(target.join("manifest.json").is_file());
+    assert_eq!(
+        fs::read(target.join("manifest.json")).expect("manifest preserved"),
+        expected_manifest
+    );
     assert!(target.join("index").is_dir());
-    let search_other = f
-        .command(&[
-            "--fts",
-            "reused_external_symbol",
-            "--refresh",
-            "off",
-            "--mode",
-            "direct",
-        ])
+    assert_eq!(
+        fs::read(target.join("credentials.key")).expect("sentinel preserved"),
+        b"other-key"
+    );
+    let status_other = f
+        .command(&["--status", "--mode", "direct"])
         .current_dir(other_root.path())
         .output()
-        .expect("search reused workspace");
+        .expect("status reused workspace");
     assert!(
-        search_other.status.success(),
+        status_other.status.success(),
         "{}",
-        String::from_utf8_lossy(&search_other.stderr)
+        String::from_utf8_lossy(&status_other.stderr)
     );
-    assert!(String::from_utf8_lossy(&search_other.stdout).contains("reused_external_symbol"));
 }
 
 #[test]
