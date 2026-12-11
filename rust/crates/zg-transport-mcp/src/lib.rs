@@ -911,7 +911,13 @@ impl From<GlobRule> for GlobInput {
 
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
 #[serde(untagged)]
-#[schemars(inline)]
+// VS Code validates `items` on the outer array before it inspects the variants.
+// The derived array-level anyOf still rejects mixed strings and rule objects.
+#[schemars(inline, extend(
+    "type" = "array",
+    "maxItems" = 128,
+    "items" = {"anyOf": [{"type": "string"}, {"$ref": "#/$defs/GlobInput"}]}
+))]
 pub enum GlobListInput {
     Strings(#[schemars(inner(length(min = 1, max = 1024)))] Vec<String>),
     Rules(Vec<GlobInput>),
@@ -931,7 +937,7 @@ pub struct RelationshipInput {
     pub symbol: String,
     /// Ordered workspace-relative glob rules for definitions and suggestions; call-site files remain unrestricted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "GlobListInput", extend("type" = "array", "maxItems" = 128))]
+    #[schemars(with = "GlobListInput")]
     pub globs: Option<GlobListInput>,
     /// Maximum call sites per matching symbol; defaults to 20, capped at 50.
     #[schemars(range(min = 1, max = MAX_RELATIONSHIP_EDGES), extend("type" = "integer"))]
@@ -964,7 +970,7 @@ pub struct SearchInput {
     pub preview: SearchPreview,
     /// Ordered path glob rules; later matching rules take precedence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "GlobListInput", extend("type" = "array", "maxItems" = 128))]
+    #[schemars(with = "GlobListInput")]
     pub globs: Option<GlobListInput>,
     /// Ripgrep type names, such as ts, py, h or cpp.
     #[schemars(length(max = 128), inner(length(max = 1024)), extend("type" = "array"))]
@@ -1062,7 +1068,7 @@ pub struct IndexInput {
     pub excluded_formats: Option<Vec<String>>,
     /// Ordered path rules. Omit to keep the saved list, pass [] to clear it, or replace it in full.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "GlobListInput", extend("type" = "array", "maxItems" = 128))]
+    #[schemars(with = "GlobListInput")]
     pub globs: Option<GlobListInput>,
     #[schemars(extend("type" = "boolean"))]
     pub include_hidden: Option<bool>,
@@ -3388,6 +3394,11 @@ mod tests {
                 let property = &schema["properties"][field];
                 assert_eq!(property["type"], "array", "{name}.{field}");
                 if field == "globs" {
+                    assert_eq!(
+                        property["items"]["anyOf"],
+                        json!([{"type": "string"}, {"$ref": "#/$defs/GlobInput"}]),
+                        "{name}.globs must expose both element types on the outer array"
+                    );
                     let shapes = property["anyOf"].as_array().expect("both array shapes");
                     assert_eq!(shapes.len(), 2);
                     assert!(shapes.iter().all(|s| s["type"] == "array"));
