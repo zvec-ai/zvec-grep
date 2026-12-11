@@ -1,58 +1,46 @@
+mod sections;
+
+use self::sections::{Heading, Section, split_sections};
 use crate::{
     EngineError,
-    domain::{Content, EntityMetadata, FileFormat, MarkdownMetadata, Range},
+    domain::{Content, EntityMetadata, MarkdownMetadata, Range},
 };
 
-use super::{
-    ChunkOptions, ExtractedEntity, TextSource, chunk_options_for_metadata,
+use super::plain_text::extract_plain_text_entities;
+use crate::extraction::{
+    ChunkOptions, ExtractedEntity, chunk_options_for_metadata,
     chunking::text_fragments,
-    sectioning::{Heading, Section, split_sections},
     source_map::{SourceMap, TextSourceMap},
-    text::extract_plain_text_entities,
-    validate_formats,
 };
 
 const DEFAULT_MARKDOWN_CHUNK_CHARS: usize = 3_600;
 const DEFAULT_MARKDOWN_CHUNK_OVERLAP_CHARS: usize = 540;
 
 pub(super) fn extract(
-    source: &TextSource,
+    text: &str,
     options: ChunkOptions,
 ) -> Result<Vec<ExtractedEntity>, EngineError> {
-    if !source.formats.contains(&FileFormat::Markdown) {
-        return Ok(Vec::new());
-    }
-    validate_formats(&source.formats)?;
     let (max_chars, overlap_chars) = resolve_options(options)?;
-    let lines = source.text.split('\n').collect::<Vec<_>>();
-    let source_map = TextSourceMap::new(&source.text);
+    let lines = text.split('\n').collect::<Vec<_>>();
+    let source_map = TextSourceMap::new(text);
     let headings = scan_headings(&lines, source_map.line_starts());
     if headings.is_empty() {
-        return Ok(extract_plain_text_entities(
-            source,
-            max_chars,
-            overlap_chars,
-        ));
+        return Ok(extract_plain_text_entities(text, max_chars, overlap_chars));
     }
-    let entities = split_sections(&source.text, &headings)?
+    let entities = split_sections(text, &headings)?
         .into_iter()
-        .enumerate()
-        .map(|(index, section)| {
+        .map(|section| {
             let metadata = markdown_metadata(&section);
             let (content_max, content_overlap) =
                 chunk_options_for_metadata(max_chars, overlap_chars, Some(&metadata));
             let range = source_map
                 .map_range(section.range)
                 .expect("section coordinates refer to source text");
-            let content = crate::utils::slice_text(
-                &source.text,
-                range.start_byte_offset(),
-                range.end_byte_offset(),
-            )
-            .expect("section range refers to source")
-            .to_owned();
+            let content =
+                crate::utils::slice_text(text, range.start_byte_offset(), range.end_byte_offset())
+                    .expect("section range refers to source")
+                    .to_owned();
             ExtractedEntity {
-                index,
                 source_range: Range::Text(range),
                 source_map: None,
                 fragments: text_fragments(&content, content_max, content_overlap),
@@ -62,11 +50,7 @@ pub(super) fn extract(
         })
         .collect::<Vec<_>>();
     if entities.is_empty() {
-        Ok(extract_plain_text_entities(
-            source,
-            max_chars,
-            overlap_chars,
-        ))
+        Ok(extract_plain_text_entities(text, max_chars, overlap_chars))
     } else {
         Ok(entities)
     }
@@ -192,12 +176,9 @@ fn markdown_metadata(section: &Section<'_>) -> EntityMetadata {
 
 #[cfg(test)]
 mod tests {
-    use crate::domain::{Content, EntityMetadata, FileFormat, MarkdownMetadata, Range, TextRange};
-
-    use super::super::{test_content, test_metadata};
-
-    use super::super::{ChunkOptions, test_source};
     use super::extract;
+    use crate::domain::{Content, EntityMetadata, FileFormat, MarkdownMetadata, Range, TextRange};
+    use crate::extraction::{ChunkOptions, test_content, test_metadata, test_source};
 
     fn extraction_snapshot(
         entities: &[crate::extraction::ExtractedEntity],
@@ -205,7 +186,8 @@ mod tests {
     ) -> Vec<serde_json::Value> {
         entities
             .iter()
-            .map(|entity| {
+            .enumerate()
+            .map(|(index, entity)| {
                 let id = crate::domain::EntityId::new(
                     crate::domain::FileId::new(42),
                     &entity.content,
@@ -219,7 +201,7 @@ mod tests {
                     .fragments
                     .iter()
                     .map(|fragment| {
-                        let content = match fragment.range {
+                        let content = match fragment {
                             Range::Full => text.clone(),
                             Range::Byte(range) => crate::utils::slice_text(
                                 text,
@@ -233,7 +215,7 @@ mod tests {
                             }
                         };
                         serde_json::json!({
-                            "range": fragment.range,
+                            "range": fragment,
                             "embedding": crate::extraction::vector_content_for_fragment(
                                 &Content::Text(content), entity.metadata.as_ref(), Some(maximum)
                             ),
@@ -241,7 +223,7 @@ mod tests {
                     })
                     .collect::<Vec<_>>();
                 serde_json::json!({
-                    "index": entity.index,
+                    "index": index,
                     "id": id.as_str(),
                     "range": entity.source_range,
                     "content": entity.content,
@@ -265,25 +247,22 @@ mod tests {
         let mut snapshots = Vec::new();
         for fixture in fixtures {
             for newline in ["\n", "\r\n"] {
-                let source = test_source(
-                    FileFormat::Markdown,
-                    "README.md",
-                    &fixture.replace('\n', newline),
-                );
+                let text = fixture.replace('\n', newline);
+                let source = test_source(&[FileFormat::Markdown], "README.md", &text);
                 let mut outputs = Vec::new();
                 for (maximum, overlap) in [(64, 8), (3_600, 540)] {
                     let options = ChunkOptions {
                         max_chunk_chars: Some(maximum),
                         chunk_overlap_chars: Some(overlap),
                     };
-                    let entities = extract(&source, options).expect("markdown extraction");
+                    let entities = extract(&text, options).expect("markdown extraction");
                     assert_eq!(
                         entities,
-                        crate::extraction::extract(&source, options).expect("search extraction")
+                        crate::extraction::extract(source, options).expect("search extraction")
                     );
                     for output in [
-                        crate::extraction::extract_for_indexing(&source, options),
-                        crate::extraction::extract_without_graph(&source, options),
+                        crate::extraction::extract_for_indexing(source, options),
+                        crate::extraction::extract_without_graph(source, options),
                     ] {
                         let output = output.expect("indexing extraction");
                         assert_eq!(entities, output.fragments);
@@ -320,29 +299,25 @@ mod tests {
 
     #[test]
     fn handles_heading_styles_fences_hierarchy_and_windows() {
-        let source = test_source(
-            FileFormat::Markdown,
-            "README.md",
-            &[
-                "前言 😀",
-                "",
-                "# Parent #",
-                "intro paragraph",
-                "```md",
-                "# Not a heading",
-                "```",
-                "## Child",
-                "- item one",
-                "- 项目 😀 with enough text to force another window",
-                "Setext child",
-                "------------",
-                "body",
-                "",
-            ]
-            .join("\r\n"),
-        );
+        let text = [
+            "前言 😀",
+            "",
+            "# Parent #",
+            "intro paragraph",
+            "```md",
+            "# Not a heading",
+            "```",
+            "## Child",
+            "- item one",
+            "- 项目 😀 with enough text to force another window",
+            "Setext child",
+            "------------",
+            "body",
+            "",
+        ]
+        .join("\r\n");
         let fragments = extract(
-            &source,
+            &text,
             ChunkOptions {
                 max_chunk_chars: Some(48),
                 chunk_overlap_chars: Some(8),
@@ -375,12 +350,11 @@ mod tests {
             )
         );
 
-        assert_source_backed(&source, &fragments);
+        assert_source_backed(&text, &fragments);
     }
 
-    fn assert_source_backed(source: &super::TextSource, fragments: &[super::ExtractedEntity]) {
-        for (index, entity) in fragments.iter().enumerate() {
-            assert_eq!(entity.index, index);
+    fn assert_source_backed(text: &str, fragments: &[super::ExtractedEntity]) {
+        for entity in fragments {
             let Content::Text(content) = &entity.content else {
                 panic!("text entity expected");
             };
@@ -388,17 +362,13 @@ mod tests {
                 panic!("text range expected");
             };
             assert_eq!(
-                crate::utils::slice_text(
-                    &source.text,
-                    range.start_byte_offset(),
-                    range.end_byte_offset()
-                )
-                .expect("source range"),
+                crate::utils::slice_text(text, range.start_byte_offset(), range.end_byte_offset())
+                    .expect("source range"),
                 content
             );
             let mut covered = vec![false; content.len()];
             for fragment in &entity.fragments {
-                let (start, end) = match fragment.range {
+                let (start, end) = match fragment {
                     Range::Full => (0, content.len()),
                     Range::Byte(local) => (
                         usize::try_from(local.start_offset()).expect("fragment start"),
@@ -424,8 +394,8 @@ mod tests {
 
     #[test]
     fn falls_back_without_headings_and_validates_options() {
-        let source = test_source(FileFormat::Markdown, "README.md", "plain markdown");
-        let fragments = extract(&source, ChunkOptions::default()).expect("fallback");
+        let text = "plain markdown";
+        let fragments = extract(text, ChunkOptions::default()).expect("fallback");
         assert_eq!(fragments.len(), 1);
         assert_eq!(
             test_content(&fragments[0]),
@@ -435,7 +405,7 @@ mod tests {
 
         assert!(
             extract(
-                &source,
+                text,
                 ChunkOptions {
                     max_chunk_chars: Some(0),
                     chunk_overlap_chars: None,
@@ -445,7 +415,7 @@ mod tests {
         );
         assert!(
             extract(
-                &source,
+                text,
                 ChunkOptions {
                     max_chunk_chars: Some(10),
                     chunk_overlap_chars: Some(10),
@@ -456,12 +426,11 @@ mod tests {
     }
 
     #[test]
-    fn ignores_non_markdown_sources() {
-        let source = test_source(FileFormat::Text, "README.txt", "# Heading");
-        assert!(
-            extract(&source, ChunkOptions::default())
-                .expect("non-markdown")
-                .is_empty()
-        );
+    fn plain_text_with_a_heading_uses_plain_text_extraction() {
+        let source = test_source(&[FileFormat::Text], "README.txt", "# Heading");
+        let entities = crate::extraction::extract(source, ChunkOptions::default()).expect("text");
+        assert_eq!(entities.len(), 1);
+        assert_eq!(entities[0].content, Content::Text("# Heading".to_owned()));
+        assert!(entities[0].metadata.is_none());
     }
 }

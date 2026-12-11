@@ -12,6 +12,7 @@ use tree_sitter::Node;
 use crate::domain::{FileFormat, GraphEdgeKind};
 use crate::utils::collapse_whitespace;
 
+use super::super::csharp_preprocessor;
 use super::vocabulary::{
     CALLEE_FIELDS, COMMON_CALL_TYPES, HeritageVocabulary, heritage_vocabulary_for,
     import_vocabulary_for,
@@ -539,7 +540,7 @@ fn visit_for_calls(
     context: &mut WalkContext,
     boundary: Option<&dyn Fn(Node<'_>) -> bool>,
 ) {
-    if format == FileFormat::CSharp && super::super::csharp::activity(node, source) != Some(true) {
+    if format == FileFormat::CSharp && csharp_preprocessor::activity(node, source) != Some(true) {
         return;
     }
     // A call node still descends below: `outer(inner())` and `factory().run()`
@@ -918,7 +919,7 @@ fn csharp_binding_activity(
     context: &mut WalkContext,
 ) -> Option<bool> {
     let activity = if format == FileFormat::CSharp {
-        super::super::csharp::activity(node, source)
+        csharp_preprocessor::activity(node, source)
     } else {
         Some(true)
     };
@@ -4460,7 +4461,7 @@ fn csharp_using_alias_specifier(node: Node<'_>, source: &[u8], scope: &[String])
         .find(|child| Some(*child) != name_node && !child.kind().ends_with("comment"))?;
     // An alias in a configuration-dependent branch still hides the name, but
     // cannot establish a target without that configuration.
-    let target = (super::super::csharp::activity(node, source) == Some(true))
+    let target = (csharp_preprocessor::activity(node, source) == Some(true))
         .then(|| csharp_type_name(target_node, source))
         .flatten()
         .unwrap_or_else(|| "?".to_owned());

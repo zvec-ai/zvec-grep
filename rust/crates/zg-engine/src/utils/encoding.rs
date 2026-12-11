@@ -16,34 +16,42 @@ pub(crate) enum DecodeFailure {
     MalformedBom,
 }
 
-/// Decodes a known text format for indexing. Format sniffing remains strict.
+/// Decodes a known text format for indexing, reusing the input buffer in place
+/// for ordinary UTF-8. Format sniffing remains strict.
 ///
 /// # Errors
 /// Returns [`DecodeFailure`] when the bytes hold no text: binary content, or a
 /// BOM that does not match the encoding it declares.
-pub(crate) fn decode_index_text<'a>(
+pub(crate) fn decode_index_text(
     formats: &[FileFormat],
-    bytes: &'a [u8],
-) -> Result<Cow<'a, str>, DecodeFailure> {
-    if has_bom(bytes) {
-        return decode_text(bytes, true).ok_or(DecodeFailure::MalformedBom);
+    bytes: Vec<u8>,
+) -> Result<String, DecodeFailure> {
+    if has_bom(&bytes) {
+        return decode_text(&bytes, true)
+            .map(Cow::into_owned)
+            .ok_or(DecodeFailure::MalformedBom);
     }
-    let declared = declared_encoding(formats, bytes);
+    let declared = declared_encoding(formats, &bytes);
     // Python honours its cookie even when the bytes happen to be valid UTF-8.
     if formats.contains(&FileFormat::Python) && declared == Some(Declared::Latin1) {
-        return Ok(Cow::Owned(decode_latin_one(bytes)));
+        return Ok(decode_latin_one(&bytes));
     }
-    if let Some(text) = decode_text(bytes, true) {
-        return Ok(text);
+    match String::from_utf8(bytes) {
+        Ok(text) => Ok(text),
+        Err(error) => {
+            let bytes = error.into_bytes();
+            if looks_binary(&bytes) {
+                return Err(DecodeFailure::Binary);
+            }
+            Ok(match declared {
+                Some(Declared::Latin1) => decode_latin_one(&bytes),
+                Some(Declared::Other(encoding)) => {
+                    encoding.decode_without_bom_handling(&bytes).0.into_owned()
+                }
+                None => String::from_utf8_lossy(&bytes).into_owned(),
+            })
+        }
     }
-    if looks_binary(bytes) {
-        return Err(DecodeFailure::Binary);
-    }
-    Ok(match declared {
-        Some(Declared::Latin1) => Cow::Owned(decode_latin_one(bytes)),
-        Some(Declared::Other(encoding)) => encoding.decode_without_bom_handling(bytes).0,
-        None => String::from_utf8_lossy(bytes),
-    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -425,8 +433,20 @@ fn decode_utf32(bytes: &[u8], little_endian: bool, complete: bool) -> Option<Str
 
 #[cfg(test)]
 mod tests {
-    use super::{DecodeFailure, decode_index_text};
+    use super::DecodeFailure;
     use crate::domain::FileFormat;
+
+    fn decode_index_text(formats: &[FileFormat], bytes: &[u8]) -> Result<String, DecodeFailure> {
+        super::decode_index_text(formats, bytes.to_vec())
+    }
+
+    #[test]
+    fn utf8_without_bom_reuses_the_input_buffer_without_copying() {
+        let bytes = b"fn main() { println!(\"hello\"); }\n".to_vec();
+        let ptr = bytes.as_ptr();
+        let text = super::decode_index_text(&[FileFormat::Rust], bytes).expect("UTF-8");
+        assert_eq!(text.as_ptr(), ptr);
+    }
 
     #[test]
     fn python_latin_one_cookie_preserves_legacy_characters() {
