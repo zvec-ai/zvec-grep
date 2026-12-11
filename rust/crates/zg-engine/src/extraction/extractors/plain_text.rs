@@ -112,7 +112,8 @@ fn chunk_text(text: &str, max_chars: usize, overlap_chars: usize) -> Vec<TextChu
         if end_index >= lines.len() {
             break;
         }
-        start_index = compute_next_start_line(&lines, start_index, end_index, overlap_chars);
+        start_index =
+            compute_next_start_line(&lines, start_index, end_index, max_chars, overlap_chars);
     }
 
     chunks
@@ -156,6 +157,7 @@ fn compute_next_start_line(
     lines: &[&str],
     start_index: usize,
     end_index: usize,
+    max_chars: usize,
     overlap_chars: usize,
 ) -> usize {
     if overlap_chars == 0 {
@@ -171,6 +173,15 @@ fn compute_next_start_line(
         overlap_count += utf16_len(lines[index]) + 1;
         overlap_lines += 1;
     }
+
+    // The next chunk must still have room for the line after the overlap,
+    // otherwise it stops at `end_index` again and only repeats emitted lines.
+    let next_line_length = utf16_len(lines[end_index]) + 1;
+    while overlap_lines > 0 && overlap_count + next_line_length > max_chars {
+        overlap_count -= utf16_len(lines[end_index - overlap_lines]) + 1;
+        overlap_lines -= 1;
+    }
+
     let next_start = end_index - overlap_lines;
     if next_start > start_index {
         next_start
@@ -375,5 +386,98 @@ mod tests {
                 .expect("blank extraction")
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn overlap_never_emits_a_chunk_contained_in_the_previous_one() {
+        let prefix = ["a".repeat(10), "b".repeat(40), "c".repeat(40)];
+        let options = ChunkOptions {
+            max_chunk_chars: Some(100),
+            chunk_overlap_chars: Some(54),
+        };
+
+        for next in ["d".repeat(80), "d".repeat(150), "😀".repeat(40)] {
+            let text = [prefix[0].as_str(), &prefix[1], &prefix[2], &next].join("\n");
+            let chunks = extract(&text, options).expect("text extraction");
+            assert!(chunks.len() >= 2);
+            let ranges: Vec<TextRange> = chunks
+                .iter()
+                .map(|chunk| match *chunk.source_range() {
+                    Range::Text(range) => range,
+                    _ => panic!("text range expected"),
+                })
+                .collect();
+            for pair in ranges.windows(2) {
+                assert!(
+                    pair[1].end_byte_offset() > pair[0].end_byte_offset(),
+                    "chunk {:?} repeats {:?}",
+                    pair[1],
+                    pair[0],
+                );
+            }
+            assert_eq!(
+                ranges.last().expect("non-empty chunks").end_byte_offset(),
+                text.len()
+            );
+        }
+
+        // Drops only enough overlap lines from the front to fit the next line.
+        let partial_text = [prefix[0].as_str(), &prefix[1], &prefix[2], &"d".repeat(50)].join("\n");
+        let partial = extract(&partial_text, options).expect("partial overlap");
+        let line_spans: Vec<(usize, usize)> = partial
+            .iter()
+            .map(|chunk| match *chunk.source_range() {
+                Range::Text(range) => (range.start_line(), range.end_line()),
+                _ => panic!("text range expected"),
+            })
+            .collect();
+        assert_eq!(line_spans, vec![(1, 3), (3, 4)]);
+
+        // Preserves full overlap when the following line already fits.
+        let full_overlap_text = [
+            "a".repeat(30),
+            "b".repeat(30),
+            "c".repeat(20),
+            "d".repeat(20),
+            "e".repeat(40),
+        ]
+        .join("\n");
+        let full_overlap = extract(
+            &full_overlap_text,
+            ChunkOptions {
+                max_chunk_chars: Some(100),
+                chunk_overlap_chars: Some(40),
+            },
+        )
+        .expect("full overlap");
+        let full_spans: Vec<(usize, usize)> = full_overlap
+            .iter()
+            .map(|chunk| match *chunk.source_range() {
+                Range::Text(range) => (range.start_line(), range.end_line()),
+                _ => panic!("text range expected"),
+            })
+            .collect();
+        assert_eq!(full_spans, vec![(1, 3), (2, 4), (3, 5)]);
+
+        // Default budget (3600 / 540): twelve 290-char lines followed by a 3300-char line
+        // drops one overlap line (582 + 3301 > 3600) and keeps the last (291 + 3301 <= 3600).
+        // A 3310-char line cannot fit any overlap line and starts directly on line 13.
+        for (tail_len, expected) in [
+            (3_300, vec![(1, 12), (12, 13)]),
+            (3_310, vec![(1, 12), (13, 13)]),
+        ] {
+            let mut default_lines: Vec<String> = (0..12).map(|_| "x".repeat(290)).collect();
+            default_lines.push("y".repeat(tail_len));
+            let default_text = default_lines.join("\n");
+            let default_chunks = extract(&default_text, ChunkOptions::default()).expect("default");
+            let default_spans: Vec<(usize, usize)> = default_chunks
+                .iter()
+                .map(|chunk| match *chunk.source_range() {
+                    Range::Text(range) => (range.start_line(), range.end_line()),
+                    _ => panic!("text range expected"),
+                })
+                .collect();
+            assert_eq!(default_spans, expected);
+        }
     }
 }
