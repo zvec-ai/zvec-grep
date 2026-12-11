@@ -1,3 +1,4 @@
+use std::sync::{Arc, OnceLock};
 use zg_engine::api::index::embedding::{
     EmbeddingAnalysis, EmbeddingScene, EmbeddingSelection, EmbeddingSelectionSource,
 };
@@ -63,25 +64,36 @@ pub(crate) fn selection_lines(selection: &EmbeddingSelection) -> Vec<String> {
 #[derive(Default)]
 pub(crate) struct SelectionDisplay {
     shown: Option<EmbeddingSelection>,
+    pub(crate) shown_warning: Arc<OnceLock<Arc<str>>>,
 }
 
 impl SelectionDisplay {
     pub(crate) fn lines(
         &mut self,
         progress: &zg_engine::api::index::progress::IndexProgress,
+        color: bool,
     ) -> Vec<String> {
-        let Some(selection) = progress
+        let mut lines = Vec::new();
+        if let Some(selection) = progress
             .embedding
             .as_ref()
             .and_then(|value| value.selection.as_ref())
-        else {
-            return Vec::new();
-        };
-        if self.shown.as_ref() == Some(selection) {
-            return Vec::new();
+            && self.shown.as_ref() != Some(selection)
+        {
+            self.shown = Some(selection.clone());
+            lines = selection_lines(selection);
         }
-        self.shown = Some(selection.clone());
-        selection_lines(selection)
+        if let Some(warning) = &progress.setup_warning
+            && self.shown_warning.set(Arc::clone(warning)).is_ok()
+        {
+            let theme = crate::theme::StatusTheme { color };
+            lines.push(format!(
+                "{} {}",
+                theme.warning("Warning:"),
+                crate::theme::clean(warning)
+            ));
+        }
+        lines
     }
 }
 

@@ -215,7 +215,7 @@ pub struct FtsArgs {
     pub lang: Option<String>,
     #[arg(long = "fts-tokenizer", value_name = "NAME")]
     pub tokenizer: Option<String>,
-    /// Ordered comma-separated filters; an empty string disables all filters.
+    /// Ordered comma-separated filters; an empty string clears the base list.
     #[arg(long = "fts-filter", value_name = "FILTERS")]
     pub filters: Option<String>,
     /// JSON object replacing all extra analysis parameters; {} clears them.
@@ -703,6 +703,9 @@ pub use zg_engine::api::relationships::Direction;
 pub struct IndexArgs {
     #[command(flatten)]
     pub fts: FtsArgs,
+    /// Keep the requested filters unchanged even in code-dominant workspaces.
+    #[arg(long)]
+    pub no_auto_code_filter: bool,
     /// Persist graph indexing; changing an existing index requires --rebuild.
     #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
     pub graph: Option<bool>,
@@ -1756,6 +1759,7 @@ fn index_plan(mut args: IndexArgs, current_dir: &Path) -> Result<CliPlan, CliErr
     if args.drop {
         if args.rebuild
             || args.graph.is_some()
+            || args.no_auto_code_filter
             || args.reset_paths
             || args.embedding.is_some()
             || !args.fts.is_empty()
@@ -1811,6 +1815,7 @@ fn index_plan(mut args: IndexArgs, current_dir: &Path) -> Result<CliPlan, CliErr
             rebuild: args.rebuild,
             graph_indexing: args.graph,
             fts: args.fts.into_update()?,
+            auto_code_filter: args.no_auto_code_filter.then_some(false),
             reset_paths: args.reset_paths,
             scan,
             embedding,
@@ -3432,6 +3437,7 @@ mod tests {
                 "--fts-tokenizer",
                 "native-tokenizer",
                 "--index",
+                "--no-auto-code-filter",
                 "--mode",
                 mode,
                 "--fts-filter",
@@ -3453,13 +3459,16 @@ mod tests {
                 serde_json::to_value(&request.fts).expect("FTS update"),
                 serde_json::json!({"tokenizer":"native-tokenizer","filters":[],"extraParams":{}})
             );
+            assert_eq!(request.auto_code_filter, Some(false));
         }
-        let cli = Cli::try_parse_from(["zg", "--index", "--drop", "--fts-filter", ""])
-            .expect("drop syntax");
-        assert!(
-            cli.into_plan(std::env::current_dir().expect("working directory"))
-                .is_err()
-        );
+        for flags in [vec!["--fts-filter", ""], vec!["--no-auto-code-filter"]] {
+            let cli = Cli::try_parse_from([vec!["zg", "--index", "--drop"], flags].concat())
+                .expect("drop syntax");
+            assert!(
+                cli.into_plan(std::env::current_dir().expect("working directory"))
+                    .is_err()
+            );
+        }
         for query in [vec!["query"], vec!["--rg", "query"]] {
             for (option, value) in [
                 ("--fts-lang", "ru"),

@@ -14,11 +14,8 @@ use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use zg_host_native::{
     DiscoveredFile, HostError, HostErrorSite, ReadBatchRequest, RootSpec, ScanRequest,
-    SourceFile as HostSource, TaskControl, WorkspaceScannerPort,
+    ScanSnapshot, SourceFile as HostSource, TaskControl, WorkspaceScannerPort,
 };
-
-#[cfg(test)]
-use zg_host_native::ScanSnapshot;
 
 use crate::{
     EngineError, ErrorSite,
@@ -145,8 +142,22 @@ struct IndexOperationState<'a> {
     model_prepared: bool,
 }
 
-pub(crate) async fn index_workspace(
+#[cfg(test)]
+pub(super) async fn index_workspace(
     context: &IndexingContext<'_>,
+) -> Result<IndexResult, EngineError> {
+    index_workspace_with_snapshot(context, None).await
+}
+
+/// Discovery reused from workspace analysis still belongs to the first scan.
+pub(super) struct TimedScan {
+    pub snapshot: ScanSnapshot,
+    pub elapsed: Duration,
+}
+
+pub(super) async fn index_workspace_with_snapshot(
+    context: &IndexingContext<'_>,
+    snapshot: Option<TimedScan>,
 ) -> Result<IndexResult, EngineError> {
     validate_context(context)?;
     let mut operation = IndexOperationState {
@@ -155,8 +166,16 @@ pub(crate) async fn index_workspace(
         model_prepared: false,
     };
     let started = Instant::now();
+    let (snapshot, discovery_time) = match snapshot {
+        Some(scan) => {
+            // Classification below records the file count for each pass.
+            operation.timings.record("index_scan", scan.elapsed, 0);
+            (Some(scan.snapshot), scan.elapsed)
+        }
+        None => (None, Duration::ZERO),
+    };
 
-    let first = run_index_pass(context, &mut operation, None, &[]).await?;
+    let first = run_index_pass(context, &mut operation, snapshot, None, &[]).await?;
     let mut passes = vec![first];
     if passes[0].stats.files_failed > 0 {
         let succeeded = passes[0].stats.files_indexed;
@@ -164,7 +183,6 @@ pub(crate) async fn index_workspace(
         report(
             context,
             IndexProgress {
-                phase: IndexProgressPhase::Scanning,
                 files_total: Some(files_total),
                 files_indexed: Some(succeeded),
                 files_failed: Some(passes[0].stats.files_failed),
@@ -172,13 +190,14 @@ pub(crate) async fn index_workspace(
                     "retrying {} failed files",
                     passes[0].stats.files_failed
                 )),
-                embedding: None,
+                ..IndexProgress::scanning()
             },
         );
         passes.push(
             run_index_pass(
                 context,
                 &mut operation,
+                None,
                 Some(ProgressBase {
                     files_succeeded: succeeded,
                     files_total,
@@ -195,6 +214,7 @@ pub(crate) async fn index_workspace(
         context,
         IndexProgress {
             phase: IndexProgressPhase::Finalizing,
+            setup_warning: None,
             files_total: Some(final_pass.diff.pending_count()),
             files_indexed: Some(final_pass.stats.files_indexed + final_pass.stats.files_failed),
             files_failed: Some(final_pass.stats.files_failed),
@@ -210,31 +230,26 @@ pub(crate) async fn index_workspace(
         .timings
         .record("index_optimize", finalize_started.elapsed(), 1);
 
-    let mut result = build_index_result(&passes, started.elapsed(), operation.timings);
+    let mut result = build_index_result(
+        &passes,
+        started.elapsed() + discovery_time,
+        operation.timings,
+    );
     result.warnings = operation.extraction.into_warnings();
-    if result.files_failed > 0 {
-        report(
-            context,
-            IndexProgress {
-                phase: IndexProgressPhase::Done,
-                files_total: Some(final_pass.diff.pending_count()),
-                files_indexed: Some(final_pass.stats.files_indexed),
-                files_failed: Some(result.files_failed),
-                detail: Some("indexing completed with failed files".to_owned()),
-                embedding: None,
-            },
-        );
-        return Ok(result);
-    }
-
+    let detail = if result.files_failed > 0 {
+        "indexing completed with failed files"
+    } else {
+        DETAIL_INDEXING_COMPLETE
+    };
     report(
         context,
         IndexProgress {
             phase: IndexProgressPhase::Done,
+            setup_warning: None,
             files_total: Some(final_pass.diff.pending_count()),
             files_indexed: Some(final_pass.stats.files_indexed),
-            files_failed: Some(0),
-            detail: Some(DETAIL_INDEXING_COMPLETE.to_owned()),
+            files_failed: Some(result.files_failed),
+            detail: Some(detail.to_owned()),
             embedding: None,
         },
     );
@@ -416,6 +431,7 @@ impl ScannedFile {
 async fn run_index_pass(
     context: &IndexingContext<'_>,
     operation: &mut IndexOperationState<'_>,
+    snapshot: Option<ScanSnapshot>,
     progress_base: Option<ProgressBase>,
     retry_paths: &[PathBuf],
 ) -> Result<IndexPassResult, EngineError> {
@@ -423,10 +439,8 @@ async fn run_index_pass(
     report(
         context,
         IndexProgress {
-            phase: IndexProgressPhase::Scanning,
             files_total: progress_base.map(|base| base.files_total),
             files_indexed: progress_base.map(|base| base.files_succeeded),
-            files_failed: None,
             detail: Some(if progress_base.is_some() {
                 "scanning retry candidates".to_owned()
             } else if context.changes.is_empty() {
@@ -434,7 +448,7 @@ async fn run_index_pass(
             } else {
                 "scanning changed paths".to_owned()
             }),
-            embedding: None,
+            ..IndexProgress::scanning()
         },
     );
 
@@ -449,17 +463,20 @@ async fn run_index_pass(
     let existing = scope.filter_stored(root, &all_stored);
     let scan_started = Instant::now();
     let control = task_control(context.signal.clone());
-    let snapshot = context
-        .scanner
-        .discover(
-            &ScanRequest {
-                roots: vec![host_root(context.workspace)?],
-                scope_paths: scope.scan_paths(),
-            },
-            &control,
-        )
-        .await
-        .map_err(map_host_error)?;
+    let snapshot = match snapshot {
+        Some(snapshot) => snapshot,
+        None => context
+            .scanner
+            .discover(
+                &ScanRequest {
+                    roots: vec![host_root(context.workspace)?],
+                    scope_paths: scope.scan_paths(),
+                },
+                &control,
+            )
+            .await
+            .map_err(map_host_error)?,
+    };
     let (scanned, classification_skips) =
         classify_files(context.workspace, snapshot.files, &all_stored, &control).await?;
     let (mut skipped, mut skipped_counts) =
@@ -478,17 +495,15 @@ async fn run_index_pass(
     report(
         context,
         IndexProgress {
-            phase: IndexProgressPhase::Scanning,
             files_total: Some(progress_base.map_or(diff.candidates.len(), |base| base.files_total)),
             files_indexed: Some(progress_base.map_or(0, |base| base.files_succeeded)),
-            files_failed: None,
             detail: Some(format!(
                 "{} candidates, {} deleted, {} unchanged",
                 diff.candidates.len(),
                 diff.deleted.len(),
                 diff.unchanged
             )),
-            embedding: None,
+            ..IndexProgress::scanning()
         },
     );
 
@@ -2076,6 +2091,7 @@ fn report_embedding_progress(
     if let Some(reporter) = reporter {
         reporter.report(IndexProgress {
             phase: IndexProgressPhase::Indexing,
+            setup_warning: None,
             files_total: None,
             files_indexed: None,
             files_failed: None,
@@ -2097,6 +2113,7 @@ fn report_indexing(
         context,
         IndexProgress {
             phase: IndexProgressPhase::Indexing,
+            setup_warning: None,
             files_total: Some(progress_base.map_or(diff.pending_count(), |base| base.files_total)),
             files_indexed: Some(
                 progress_base.map_or(0, |base| base.files_succeeded)
@@ -3071,6 +3088,40 @@ mod tests {
         })
         .await
         .expect("index workspace");
+    }
+
+    #[tokio::test]
+    async fn reused_discovery_counts_toward_scan_and_total_time() {
+        let directory = tempdir().expect("workspace");
+        let scanner = RecordingScanner::new();
+        let result = index_workspace_with_snapshot(
+            &IndexingContext {
+                workspace: &workspace(directory.path()),
+                storage: &MemoryStorage::default(),
+                scanner: &scanner,
+                extractor: &crate::extraction::ExtractionService::default(),
+                embedding_models: &[&ConcurrentModel::new()],
+                embedding_concurrency: None,
+                on_progress: None,
+                signal: None,
+                changes: &[],
+            },
+            Some(TimedScan {
+                snapshot: ScanSnapshot::default(),
+                elapsed: Duration::from_secs(60),
+            }),
+        )
+        .await
+        .expect("index with precomputed discovery");
+        let scan = result
+            .timings
+            .iter()
+            .find(|entry| entry.name == "index_scan")
+            .expect("scan");
+        assert!(scanner.requests.lock().expect("requests").is_empty());
+        assert!(scan.duration_micros >= 60_000_000);
+        assert!(result.duration_micros >= scan.duration_micros);
+        assert_eq!(scan.count, Some(0));
     }
 
     #[derive(Clone)]

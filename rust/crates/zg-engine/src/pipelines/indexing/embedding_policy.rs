@@ -1,6 +1,6 @@
 //! Workspace-sensitive defaults without loading models or changing index state.
 
-use std::{collections::HashMap, path::Path};
+use std::{collections::HashMap, path::Path, time::Instant};
 
 use tokio_util::sync::CancellationToken;
 use zg_host_native::{NativeScanner, ScanRequest, TaskControl, WorkspaceScannerPort};
@@ -21,7 +21,7 @@ use crate::{
 };
 
 use super::{
-    pipeline::{default_file_size_limit, map_host_error, throw_if_cancelled},
+    pipeline::{TimedScan, default_file_size_limit, map_host_error, throw_if_cancelled},
     supports_text_indexing,
 };
 
@@ -101,6 +101,20 @@ pub(super) async fn select(
     existing: Option<&Workspace>,
     options: &IndexOptions,
 ) -> Result<EmbeddingSelection, EngineError> {
+    let (selection, _) =
+        select_for_index(&NativeScanner::default(), root, scan, existing, options).await?;
+    Ok(selection)
+}
+
+/// Share one workspace analysis across model selection and FTS. Discovery done
+/// under the writer lock can also supply the first indexing pass.
+pub(super) async fn select_for_index(
+    scanner: &dyn WorkspaceScannerPort,
+    root: &Path,
+    scan: &ScanRules,
+    existing: Option<&Workspace>,
+    options: &IndexOptions,
+) -> Result<(EmbeddingSelection, Option<TimedScan>), EngineError> {
     let configured = configured_selection(existing, options)?;
     if configured.as_ref().is_some_and(|selection| {
         options.embedding_default.is_some()
@@ -109,26 +123,28 @@ pub(super) async fn select(
                 EmbeddingSelectionSource::Explicit | EmbeddingSelectionSource::ExistingIndex
             )
     }) {
-        return Ok(configured.expect("resolved selection"));
+        return Ok((configured.expect("resolved selection"), None));
     }
-    let analysis = analyze(root, scan, options.signal.clone()).await?;
+    let (analysis, snapshot) = analyze(scanner, root, scan, options.signal.clone()).await?;
     let mut selection = configured.unwrap_or_else(|| EmbeddingSelection {
         model: analysis.recommended_model.clone(),
         source: EmbeddingSelectionSource::Automatic,
         analysis: None,
     });
     selection.analysis = Some(analysis);
-    Ok(selection)
+    Ok((selection, Some(snapshot)))
 }
 
-async fn analyze(
+pub(super) async fn analyze(
+    scanner: &dyn WorkspaceScannerPort,
     root: &Path,
     scan: &ScanRules,
     signal: Option<CancellationToken>,
-) -> Result<EmbeddingAnalysis, EngineError> {
+) -> Result<(EmbeddingAnalysis, TimedScan), EngineError> {
     throw_if_cancelled(signal.as_ref())?;
     let control = TaskControl::new(signal.clone().unwrap_or_default());
-    let snapshot = NativeScanner::default()
+    let started = Instant::now();
+    let snapshot = scanner
         .discover(
             &ScanRequest {
                 roots: vec![ScanPolicy::root_spec(root, scan)?],
@@ -138,12 +154,13 @@ async fn analyze(
         )
         .await
         .map_err(map_host_error)?;
+    let elapsed = started.elapsed();
     let scan = scan.clone();
     tokio::task::spawn_blocking(move || {
         let mut code = EmbeddingEvidence::default();
         let mut text = EmbeddingEvidence::default();
         let mut other_files = 0;
-        for file in snapshot.files {
+        for file in &snapshot.files {
             throw_if_cancelled(signal.as_ref())?;
             let Ok(formats) = FileFormat::from_path(&file.root.join(&file.relative_path)) else {
                 // The indexing pass still owns per-file error reporting and retries.
@@ -177,10 +194,13 @@ async fn analyze(
                 .saturating_add(file.size_bytes.min(FILE_WEIGHT_LIMIT));
         }
         throw_if_cancelled(signal.as_ref())?;
-        Ok(summarize(code, text, other_files))
+        Ok((
+            summarize(code, text, other_files),
+            TimedScan { snapshot, elapsed },
+        ))
     })
     .await
-    .map_err(|error| EngineError::internal(format!("embedding analysis worker failed: {error}")))?
+    .map_err(|error| EngineError::internal(format!("workspace analysis worker failed: {error}")))?
 }
 
 fn summarize(

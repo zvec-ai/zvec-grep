@@ -42,6 +42,6 @@ pub enum EmbeddingSelectionSource {
 pub struct EmbeddingSelection {
     pub model: String,
     pub source: EmbeddingSelectionSource,
-    /// Existing indexes and explicit model requests do not need a workspace analysis.
+    /// Shared with FTS when a build needs workspace-sensitive defaults.
     pub analysis: Option<EmbeddingAnalysis>,
 }
