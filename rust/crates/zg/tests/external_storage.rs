@@ -116,6 +116,48 @@ fn external_storage_is_registered_discovered_and_removed_on_drop() {
 }
 
 #[test]
+fn changing_default_storage_requires_drop() {
+    let f = Fixture::new();
+    let target = f.storage.path().join("index-home");
+    let manifest = f.root.path().join(".zvec-grep/manifest.json");
+    f.success(&["--index", "--mode", "direct"]);
+    let before = fs::read(&manifest).expect("default index manifest");
+    for rebuild in [false, true] {
+        let mut command = f.command(&[
+            "--index",
+            "--mode",
+            "direct",
+            "--index-dir",
+            target.to_str().expect("UTF-8 fixture path"),
+        ]);
+        if rebuild {
+            command.arg("--rebuild");
+        }
+        let output = command.output().expect("test fixture");
+        assert!(
+            !output.status.success(),
+            "existing default index must prevent relocation (rebuild={rebuild})"
+        );
+        assert!(String::from_utf8_lossy(&output.stderr).contains("Drop the existing index"));
+        assert_eq!(fs::read(&manifest).expect("default index manifest"), before);
+        assert!(!target.exists());
+        assert!(!f.config_path().exists());
+    }
+    f.success(&["--index", "--drop", "--mode", "direct"]);
+    f.index(&target);
+    assert!(!manifest.exists());
+    assert!(target.join("manifest.json").exists());
+    let root = fs::canonicalize(f.root.path()).expect("test fixture");
+    assert_eq!(
+        f.mapping()[root.to_str().expect("UTF-8 fixture path")],
+        fs::canonicalize(target)
+            .expect("test fixture")
+            .to_str()
+            .expect("UTF-8 fixture path")
+    );
+}
+
+#[test]
 fn changing_external_storage_requires_drop_and_unavailable_storage_never_falls_back() {
     let f = Fixture::new();
     let first = f.storage.path().join("first");

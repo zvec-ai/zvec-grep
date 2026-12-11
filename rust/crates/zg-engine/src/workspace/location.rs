@@ -212,13 +212,10 @@ pub(crate) fn candidate(root: &Path, explicit: Option<&Path>) -> EngineResult<Wo
         Some(path) => {
             let target = normalize_target(root, path)?;
             let config = crate::config::read()?;
-            if let Some(old) = configured(&config, root)
-                && old != target
-            {
-                check_relocation(&old)?;
-            }
-            let current = configured(&config, root).unwrap_or_else(|| root.join(".zvec-grep"));
+            let previous = configured(&config, root);
+            let current = previous.clone().unwrap_or_else(|| root.join(".zvec-grep"));
             if current != target {
+                check_relocation(root, previous.as_deref())?;
                 validate_target(root, &target, &config)?;
             }
             WorkspaceLayout::at(target)
@@ -227,8 +224,14 @@ pub(crate) fn candidate(root: &Path, explicit: Option<&Path>) -> EngineResult<Wo
     }
 }
 
-fn check_relocation(old: &Path) -> EngineResult<()> {
+fn check_relocation(root: &Path, registered: Option<&Path>) -> EngineResult<()> {
+    let default = root.join(".zvec-grep");
+    let old = registered.unwrap_or(&default);
     if !old.is_dir() {
+        // An unregistered default path may be absent or a cloud-sync placeholder file.
+        if registered.is_none() {
+            return Ok(());
+        }
         return Err(EngineError::not_found(format!(
             "Registered index directory '{}' is unavailable; restore it before changing storage",
             old.display()
@@ -418,9 +421,7 @@ pub fn prepare_index(options: &mut IndexOptions) -> EngineResult<()> {
                         "Workspace storage registration changed; retry",
                     ));
                 }
-                if let Some(old) = &previous {
-                    check_relocation(old)?;
-                }
+                check_relocation(&root, previous.as_deref())?;
                 validate_target(&root, &target, config)?;
                 fs::create_dir_all(&target)
                     .map_err(|e| EngineError::from_io("create index directory", &e))?;
