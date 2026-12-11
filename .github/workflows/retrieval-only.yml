@@ -468,7 +468,7 @@ jobs:
           retention-days: 14
 
   aacr:
-    name: AACR / search traces (seven enabled queries)
+    name: AACR / search traces
     env:
       RETRIEVAL_EMBEDDING: ${{ inputs.embedding }}
     needs: [authorize, package-candidate]

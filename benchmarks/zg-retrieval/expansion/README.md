@@ -38,8 +38,8 @@ runner and combined report free of repeated suite-specific constants.
   queries, qrels and target IDs. This is a ten-query pilot on the C-MTEB corpus
   subset, not a score on DuReader's original full 8.09-million-passage corpus.
 
-- **AACR search traces:** seven queries from four pinned PRs: six semantic
-  diagnostics and one exact-lookup control reported separately. See
+- **AACR search traces** use 10 queries from seven pinned PR snapshots, with
+  eight semantic diagnostics and two separately reported exact-lookup controls. See
   [inputs, source-review scope and reproduction](AACR.md).
 
 Each suite uses its own specified embedding model. The MCP requests use the
@@ -58,7 +58,7 @@ overall nDCG, while these pilots use a query average. Absolute scores across
 suites do not share a corpus or relevance definition.
 
 Indexed Entity and Fragment totals sum the independently built corpus indexes:
-six for BEIR, one for DuRetrieval, twenty for Quarry and four for AACR. Shared content across
+six for BEIR, one for DuRetrieval, twenty for Quarry and seven for AACR. Shared content across
 separate indexes is counted in each index; modes and repeated calls do not
 multiply counts. The JSON retains each index's counts. Missing counts remain
 N/A, including Fragment counts from older candidates that did not expose them.
@@ -111,11 +111,11 @@ capture or scoring rules.
 | BEIR | Original positive document qrels | Original SciFact evidence sentences where available, LLM-annotated evidence spans for NFCorpus and FiQA, and the paired ArguAna argument body |
 | DuRetrieval | Original positive passage qrels | LLM-annotated answer spans within the published passages |
 | Quarry | Unique paths of original positive units | Original function ranges on the pinned preimage, with indentation and separators outside the function excluded |
-| AACR | Sixteen semantic File targets; Q09 control separate | Twenty-three semantic Entity targets; Q09 is one separate two-span control target |
+| AACR | Reviewed semantic File targets. Q09 and Q213 are reported separately. | Reviewed semantic Entity targets. Q09 has one two-span target; Q213 has one function target. |
 
 AACR is scored with the same File and Entity rules as the other suites. Its
-six semantic queries feed the aggregate means; the Q09 exact-lookup control is
-excluded from them and reported separately.
+eight semantic queries feed the aggregate means. The exact-lookup controls
+Q09 and Q213 are reported separately.
 
 ZG's [Gold manifests](gold/) are assembled, annotated, and checked with LLM
 assistance against the pinned data above. Entity scores are diagnostic, not

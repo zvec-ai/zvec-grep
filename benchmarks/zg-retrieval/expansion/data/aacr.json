@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "suite": "aacr7",
+  "suite": "aacr",
   "model": "local/potion-code-16m-v2",
   "source": "Natural code-review searches from AACR; selected development diagnostics.",
   "repositories": [
@@ -27,6 +27,24 @@
       "commit": "e355340162f24705db5e48ea2cf0a867490ae001",
       "tree_oid": "5a882feb92dc191127acbb7dc2bcf5fdd8f56b70",
       "pr": "https://github.com/elastic/elasticsearch/pull/124403"
+    },
+    {
+      "repository": "gofr-dev/gofr",
+      "commit": "c1a26ade6db7da96622c9bdca7674ef7094c122f",
+      "tree_oid": "bfee6329009f7e8a44082af3447c5f49802c6903",
+      "pr": "https://github.com/gofr-dev/gofr/pull/1681"
+    },
+    {
+      "repository": "alibaba/spring-ai-alibaba",
+      "commit": "3555a95e7b888335d9f72e432eb4f9fb9640e8cd",
+      "tree_oid": "2673d315cc1b0008101fc7b09b998a7857622482",
+      "pr": "https://github.com/alibaba/spring-ai-alibaba/pull/869"
+    },
+    {
+      "repository": "mpv-player/mpv",
+      "commit": "0729afe8d7067f0e4d69000309ec6f3e24ac3926",
+      "tree_oid": "5dfaf3b103c7bba4e547ac01c42491f3afafcc74",
+      "pr": "https://github.com/mpv-player/mpv/pull/15828"
     }
   ],
   "index_selection": {
@@ -508,6 +526,99 @@
           "unit_key": "E01-F4",
           "path": "server/src/main/java/org/elasticsearch/action/support/SubscribableListener.java",
           "revision": "e355340162f24705db5e48ea2cf0a867490ae001"
+        }
+      ]
+    },
+    {
+      "id": "Q100",
+      "query": "GetOrDefault config implementation",
+      "query_sha256": "eb1ae22a92c983a3662be1d7618feea832fb5b9c4fb65dd315ab0ec71751c431",
+      "repository": "gofr-dev/gofr",
+      "revision": "c1a26ade6db7da96622c9bdca7674ef7094c122f",
+      "language": "Go",
+      "evaluation_role": "semantic",
+      "positive_units": [
+        {
+          "unit_key": "Q100/env-loader-get-or-default",
+          "path": "pkg/gofr/config/godotenv.go",
+          "revision": "c1a26ade6db7da96622c9bdca7674ef7094c122f"
+        }
+      ]
+    },
+    {
+      "id": "Q42",
+      "query": "setPropertiesFromEnv constructor tool calling properties",
+      "query_sha256": "d802a65271485f49dfa5ce32675d6065e3869aaf9397d920205c73dc37d3ecc3",
+      "repository": "alibaba/spring-ai-alibaba",
+      "revision": "3555a95e7b888335d9f72e432eb4f9fb9640e8cd",
+      "language": "Java",
+      "evaluation_role": "semantic",
+      "positive_units": [
+        {
+          "unit_key": "Q42/set-properties-from-env",
+          "path": "community/tool-calls/spring-ai-alibaba-starter-tool-calling-common/src/main/java/com/alibaba/cloud/ai/toolcalling/common/CommonToolCallProperties.java",
+          "revision": "3555a95e7b888335d9f72e432eb4f9fb9640e8cd"
+        },
+        {
+          "unit_key": "Q42/alitranslate-constructor",
+          "path": "community/tool-calls/spring-ai-alibaba-starter-tool-calling-alitranslate/src/main/java/com/alibaba/cloud/ai/toolcalling/alitranslate/AliTranslateProperties.java",
+          "revision": "3555a95e7b888335d9f72e432eb4f9fb9640e8cd"
+        },
+        {
+          "unit_key": "Q42/baidumap-constructor",
+          "path": "community/tool-calls/spring-ai-alibaba-starter-tool-calling-baidumap/src/main/java/com/alibaba/cloud/ai/toolcalling/baidumap/BaiDuMapProperties.java",
+          "revision": "3555a95e7b888335d9f72e432eb4f9fb9640e8cd"
+        },
+        {
+          "unit_key": "Q42/baidutranslate-constructor",
+          "path": "community/tool-calls/spring-ai-alibaba-starter-tool-calling-baidutranslate/src/main/java/com/alibaba/cloud/ai/toolcalling/baidutranslate/BaiduTranslateProperties.java",
+          "revision": "3555a95e7b888335d9f72e432eb4f9fb9640e8cd"
+        },
+        {
+          "unit_key": "Q42/bingsearch-constructor",
+          "path": "community/tool-calls/spring-ai-alibaba-starter-tool-calling-bingsearch/src/main/java/com/alibaba/cloud/ai/toolcalling/bingsearch/BingSearchProperties.java",
+          "revision": "3555a95e7b888335d9f72e432eb4f9fb9640e8cd"
+        },
+        {
+          "unit_key": "Q42/googletranslate-constructor",
+          "path": "community/tool-calls/spring-ai-alibaba-starter-tool-calling-googletranslate/src/main/java/com/alibaba/cloud/ai/toolcalling/googletranslate/GoogleTranslateProperties.java",
+          "revision": "3555a95e7b888335d9f72e432eb4f9fb9640e8cd"
+        },
+        {
+          "unit_key": "Q42/kuaidi100-constructor",
+          "path": "community/tool-calls/spring-ai-alibaba-starter-tool-calling-kuaidi100/src/main/java/com/alibaba/cloud/ai/toolcalling/kuaidi100/Kuaidi100Properties.java",
+          "revision": "3555a95e7b888335d9f72e432eb4f9fb9640e8cd"
+        },
+        {
+          "unit_key": "Q42/microsofttranslate-constructor",
+          "path": "community/tool-calls/spring-ai-alibaba-starter-tool-calling-microsofttranslate/src/main/java/com/alibaba/cloud/ai/toolcalling/microsofttranslate/MicroSoftTranslateProperties.java",
+          "revision": "3555a95e7b888335d9f72e432eb4f9fb9640e8cd"
+        },
+        {
+          "unit_key": "Q42/weather-constructor",
+          "path": "community/tool-calls/spring-ai-alibaba-starter-tool-calling-weather/src/main/java/com/alibaba/cloud/ai/toolcalling/weather/WeatherProperties.java",
+          "revision": "3555a95e7b888335d9f72e432eb4f9fb9640e8cd"
+        },
+        {
+          "unit_key": "Q42/youdaotranslate-constructor",
+          "path": "community/tool-calls/spring-ai-alibaba-starter-tool-calling-youdaotranslate/src/main/java/com/alibaba/cloud/ai/toolcalling/youdaotranslate/YoudaoTranslateProperties.java",
+          "revision": "3555a95e7b888335d9f72e432eb4f9fb9640e8cd"
+        }
+      ]
+    },
+    {
+      "id": "Q213",
+      "query": "mp_load_builtin_scripts implementation",
+      "query_sha256": "f2524c160f09656e163bb3028cf082de7ee0473b621e30ed9b6cc4ffce23ef90",
+      "repository": "mpv-player/mpv",
+      "revision": "0729afe8d7067f0e4d69000309ec6f3e24ac3926",
+      "language": "C",
+      "evaluation_role": "lookup_control",
+      "positive_units": [
+        {
+          "unit_key": "Q213/mp-load-builtin-scripts",
+          "path": "player/scripting.c",
+          "revision": "0729afe8d7067f0e4d69000309ec6f3e24ac3926"
         }
       ]
     }
