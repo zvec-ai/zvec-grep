@@ -3258,3 +3258,70 @@ async fn csharp_captured_parameter_shadows_members_when_the_outer_method_is_over
     })
     .await;
 }
+
+#[tokio::test]
+async fn csharp_dotted_member_queries_can_omit_the_namespace() {
+    check_case(Case {
+        name: "C# short member queries",
+        files: vec![
+            SourceFile {
+                path: "Address.cs",
+                source: "namespace Api.Net; public class Address { public static void Copy() {} }",
+            },
+            SourceFile {
+                path: "Request.cs",
+                source: "namespace Api.Net; class Request { void Read() { Address.Copy(); } }",
+            },
+            SourceFile {
+                path: "Other.cs",
+                source: "namespace Other; class Address { public static void Copy() {} }",
+            },
+            SourceFile {
+                path: "native.cpp",
+                source: "namespace Other { struct Address { static void Copy() {} }; }",
+            },
+        ],
+        queries: vec![
+            Query {
+                operation: "callers",
+                symbol: "Address.Copy",
+                expected: json!([
+                    {"name":"Api.Net::Address::Copy","edges":[{"symbol":{"name":"Api.Net::Request::Read"}}]},
+                    {"name":"Other::Address::Copy","edges":[]}
+                ]),
+                ..Query::default()
+            },
+            Query {
+                operation: "callees",
+                symbol: "Request.Read",
+                expected: json!([{"name":"Api.Net::Request::Read","edges":[{"symbol":{"name":"Api.Net::Address::Copy"}}]}]),
+                ..Query::default()
+            },
+            Query {
+                operation: "callers",
+                symbol: "Address.Copy",
+                file: Some("Other.cs"),
+                expected: json!([{"name":"Other::Address::Copy","edges":[]}]),
+            },
+            Query {
+                operation: "callers",
+                symbol: "Api.Net.Address.Copy",
+                expected: json!([{"name":"Api.Net::Address::Copy","edges":[{"filePath":"Request.cs"}]}]),
+                ..Query::default()
+            },
+            Query {
+                operation: "callers",
+                symbol: "Wrong.Address.Copy",
+                expected: json!([]),
+                ..Query::default()
+            },
+            Query {
+                operation: "callers",
+                symbol: "Address::Copy",
+                expected: json!([]),
+                ..Query::default()
+            },
+        ],
+    })
+    .await;
+}
