@@ -34,11 +34,8 @@
 既可以由人在终端中搜索，也可以让 Agent 根据问题选择合适的本地检索方式。
 
 > [!IMPORTANT]
-> `main` 分支处于持续开发中，可能不稳定；开发期间索引格式可能会发生变化，
-> 但索引版本不会升级。建议用户使用
-> [release tag](https://github.com/zvec-ai/zvec-grep/releases)（或已发布的正式版）。
-> 如使用 `main` 分支，在更新 commit 或切换到正式版后，请运行
-> `zg --index --rebuild` 重建索引。
+> `main` 分支可能不稳定，开发期间索引格式可能变化但索引版本不会升级。
+> 建议使用 [release tag](https://github.com/zvec-ai/zvec-grep/releases)；若使用 `main`，更新 commit 或切换正式版后需运行 `zg --index --rebuild` 重建索引。
 
 <a id="tour"></a>
 
