@@ -69,6 +69,10 @@ windows-spawn = "0.1.0"
 zvec-rust = "=0.8.1"
 zvec-rust-build = "=0.8.1"
 
+[patch.crates-io]
+# Avoid copying the Unigram vocabulary while reading tokenizer metadata.
+model2vec-rs = { git = "https://github.com/zvec-ai/model2vec-rs.git", rev = "bf5483d44d883b90b7808fd1f73e81c214f0e0b0" }
+
 [workspace.lints.rust]
 unsafe_code = "forbid"
 
