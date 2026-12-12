@@ -24,7 +24,11 @@ import {
   rankedLocations,
   summarizeRepeatedQuality,
 } from "../metrics/repetitions.mjs";
-import { aacrModelArtifactManifest, prepareAacrRepository } from "./aacr.mjs";
+import {
+  aacrModelArtifactManifest,
+  prepareAacrRepository,
+  selectAacrShard,
+} from "./aacr.mjs";
 import { summarizeQaRetrieval } from "../metrics/entities.mjs";
 import { QA_ENTITY_METRICS, qaPercentCell } from "../reports/zg.mjs";
 import {
@@ -207,7 +211,7 @@ function formatNumber(value, places = 4) {
 const tableCell = (value) =>
   String(value).replaceAll("|", "\\|").replaceAll(/\r?\n/g, " ");
 
-function fillMissingRows(pilot, report) {
+export function fillMissingRows(pilot, report) {
   for (const task of pilot.lock.tasks) {
     const targets = targetsForTask(pilot, task);
     for (const mode of pilot.modes) {
@@ -230,7 +234,7 @@ function fillMissingRows(pilot, report) {
       }
       if (row.status === "pending") row.status = "failed";
       if (row.status === "failed" && row.calls.length < REPETITIONS)
-        row.reason =
+        row.reason ??=
           report.failures.find(
             (item) => item.task_id === task.id || item.task_id === "suite",
           )?.reason ?? "run stopped before this query";
@@ -386,7 +390,7 @@ export function markdownPilotReport(report) {
   return `${lines.join("\n")}\n`;
 }
 
-async function writeReport(output, report, pilot) {
+export async function writeReport(output, report, pilot) {
   report.summary = summarizePilotRows(
     report.rows,
     pilot.modes,
@@ -400,7 +404,8 @@ async function writeReport(output, report, pilot) {
       : "success";
   report.finished_at = new Date().toISOString();
   await writeJson(join(output, "report.json"), report);
-  await writeFile(join(output, "report.md"), markdownPilotReport(report));
+  if (!report.aacr_shard)
+    await writeFile(join(output, "report.md"), markdownPilotReport(report));
 }
 
 async function runGroup(pilot, group, candidate, options, report, mcp) {
@@ -751,33 +756,8 @@ async function runGroup(pilot, group, candidate, options, report, mcp) {
   }
 }
 
-export async function main(args = process.argv.slice(2)) {
-  const { values } = parseArgs({
-    args,
-    options: {
-      suite: { type: "string" },
-      package: { type: "string" },
-      output: { type: "string" },
-      "model-cache": { type: "string" },
-      "gold-stages": { type: "boolean", default: false },
-      "candidate-commit": { type: "string", default: "unrecorded" },
-    },
-  });
-  assert.ok(
-    values.suite && values.package && values.output,
-    "requires --suite, --package and --output",
-  );
-  const pilot = await loadPilot(values.suite);
-  const output = resolve(values.output);
-  await mkdir(output, { recursive: false });
-  const options = {
-    output,
-    goldStages: values["gold-stages"],
-    stageCaptures: new Map(),
-    modelCache: resolve(values["model-cache"] ?? join(output, "model-cache")),
-  };
-  await mkdir(options.modelCache, { recursive: true });
-  const report = {
+export function createPilotReport(pilot, candidateCommit, goldStages) {
+  return {
     schema_version: 3,
     protocol: PILOT_PROTOCOL,
     preview: PILOT_PREVIEW,
@@ -787,7 +767,7 @@ export async function main(args = process.argv.slice(2)) {
     suite: pilot.lock.suite,
     label: pilot.config.report.title,
     model: pilot.model,
-    candidate_commit: values["candidate-commit"],
+    candidate_commit: candidateCommit,
     environment: {
       platform: platform(),
       architecture: arch(),
@@ -798,7 +778,7 @@ export async function main(args = process.argv.slice(2)) {
     failures: [],
     index_seconds: {},
     ...(pilot.name === "aacr" ? { source_audits: {} } : {}),
-    ...(options.goldStages ? { gold_stage_source_offsets: {} } : {}),
+    ...(goldStages ? { gold_stage_source_offsets: {} } : {}),
     index_counts: summarizeIndexCounts(
       pilotCorpusIds(pilot).map((id) => ({
         id,
@@ -814,6 +794,71 @@ export async function main(args = process.argv.slice(2)) {
       })),
     ),
   };
+}
+
+export function pilotStageCalls(pilot, report, stageCaptures = new Map()) {
+  const calls = [];
+  for (const row of report.rows) {
+    const pair = pilotQaTargets(pilot.gold.tasks[row.task_id]);
+    for (let repetition = 1; repetition <= REPETITIONS; repetition++) {
+      const call = row.calls.find((item) => item.repetition === repetition);
+      const capture =
+        row.group_integrity === "verified" && call?.status === "success"
+          ? stageCaptures.get(`${row.task_id}/${row.mode}/${repetition}`)
+          : null;
+      calls.push(
+        scoreGoldStages({
+          capture,
+          pair,
+          items: call?.items ?? [],
+          taskId: row.task_id,
+          mode: row.mode,
+          repetition,
+          qualification: "diagnostic",
+          useBytes: true,
+          sourceOffsets: report.gold_stage_source_offsets?.[row.corpus_id],
+        }),
+      );
+    }
+  }
+  return calls;
+}
+
+export async function main(args = process.argv.slice(2)) {
+  const { values } = parseArgs({
+    args,
+    options: {
+      suite: { type: "string" },
+      package: { type: "string" },
+      output: { type: "string" },
+      "model-cache": { type: "string" },
+      "gold-stages": { type: "boolean", default: false },
+      "candidate-commit": { type: "string", default: "unrecorded" },
+      "aacr-shard": { type: "string" },
+    },
+  });
+  assert.ok(
+    values.suite && values.package && values.output,
+    "requires --suite, --package and --output",
+  );
+  const shard = values["aacr-shard"];
+  const suite = await loadPilot(values.suite);
+  const pilot = shard === undefined ? suite : selectAacrShard(suite, shard);
+  const output = resolve(values.output);
+  await mkdir(output, { recursive: false });
+  const options = {
+    output,
+    goldStages: values["gold-stages"],
+    stageCaptures: new Map(),
+    modelCache: resolve(values["model-cache"] ?? join(output, "model-cache")),
+  };
+  await mkdir(options.modelCache, { recursive: true });
+  const report = createPilotReport(
+    pilot,
+    values["candidate-commit"],
+    options.goldStages,
+  );
+  if (shard) report.aacr_shard = shard;
   try {
     const candidate = await packageCandidate(values.package, output);
     report.package = candidate.identity;
@@ -894,38 +939,17 @@ export async function main(args = process.argv.slice(2)) {
     report.failures.push({ task_id: "suite", reason: error.message });
     console.error(`${pilot.name}: ${error.stack}`);
   }
+  const directory = shard ? join(output, "merge") : output;
   fillMissingRows(pilot, report);
-  if (options.goldStages) {
-    const calls = [];
-    for (const row of report.rows) {
-      const pair = pilotQaTargets(pilot.gold.tasks[row.task_id]);
-      for (let repetition = 1; repetition <= REPETITIONS; repetition++) {
-        const call = row.calls.find((item) => item.repetition === repetition);
-        const capture =
-          row.group_integrity === "verified" && call?.status === "success"
-            ? options.stageCaptures.get(
-                `${row.task_id}/${row.mode}/${repetition}`,
-              )
-            : null;
-        calls.push(
-          scoreGoldStages({
-            capture,
-            pair,
-            items: call?.items ?? [],
-            taskId: row.task_id,
-            mode: row.mode,
-            repetition,
-            qualification: "diagnostic",
-            useBytes: true,
-            sourceOffsets: report.gold_stage_source_offsets[row.corpus_id],
-          }),
-        );
-      }
-    }
-    report.gold_stages = await writeGoldStages(output, calls);
-  }
-  await writeReport(output, report, pilot);
-  console.log(`Report: ${join(output, "report.md")}`);
+  if (options.goldStages)
+    report.gold_stages = await writeGoldStages(
+      directory,
+      pilotStageCalls(pilot, report, options.stageCaptures),
+    );
+  await writeReport(directory, report, pilot);
+  console.log(
+    `Report: ${join(directory, shard ? "report.json" : "report.md")}`,
+  );
   if (report.status !== "success") process.exitCode = 1;
 }
 

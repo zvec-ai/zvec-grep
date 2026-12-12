@@ -276,12 +276,22 @@ export async function buildCiSummary({
       ),
     );
   }
-  const requiredJobs = [
-    "authorize",
-    "quality-contract",
-    "package-candidate",
-    "sweqa",
-  ];
+  // Paired builds and contract checks run in the caller. The access job
+  // exposes both checked identities to its dependents. Older workflows
+  // report the two preparation jobs directly.
+  const prepared = jobResults.authorize?.outputs;
+  const requiredJobs = ["authorize", "sweqa"];
+  if (prepared?.["preparation-error"]) {
+    errors.push(prepared["preparation-error"]);
+  } else if (prepared?.["candidate-commit"]) {
+    if (
+      !/^[a-f0-9]{40}$/.test(candidateCommit) ||
+      !/^[a-f0-9]{40}$/.test(harnessCommit) ||
+      prepared["candidate-commit"] !== candidateCommit ||
+      prepared["harness-commit"] !== harnessCommit
+    )
+      errors.push("Preparation outputs do not match the candidate and harness");
+  } else requiredJobs.push("quality-contract", "package-candidate");
   if (Object.keys(jobResults).length)
     for (const job of requiredJobs)
       if (jobResults[job]?.result !== "success")

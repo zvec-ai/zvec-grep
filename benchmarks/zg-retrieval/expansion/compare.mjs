@@ -631,6 +631,10 @@ export async function main(args = process.argv.slice(2)) {
   try {
     for (const side of ["baseline", "candidate"]) checkIdentity(metadata[side]);
     const jobs = JSON.parse(env.RETRIEVAL_COMPARISON_JOBS ?? "{}");
+    const failedPreparation = ["quality-contract", "build-base", "build-head"]
+      .filter((job) => jobs[job] && jobs[job].result !== "success")
+      .map((job) => `${job}: ${jobs[job].result}`);
+    if (failedPreparation.length) throw new Error(failedPreparation.join(", "));
     if (Object.keys(jobs).length)
       for (const side of ["baseline", "candidate"])
         assert.equal(

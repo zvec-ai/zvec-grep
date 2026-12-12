@@ -1,0 +1,54 @@
+name: Warm retrieval Rust dependencies
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/retrieval-rust-cache.yml"
+      - ".github/actions/rust-candidate-package/action.yml"
+      - "rust/**/Cargo.toml"
+      - "rust/Cargo.lock"
+      - "rust/rust-toolchain.toml"
+      - "rust/.cargo/config.toml"
+  # Runner toolchain updates change the restore key even with a pinned Rust.
+  schedule:
+    - cron: "37 21 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  warm:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          path: candidate
+          persist-credentials: false
+      - name: Install the pinned Rust toolchain
+        working-directory: candidate/rust
+        run: rustup show active-toolchain
+      # rust-cache hashes member manifests but skips the virtual workspace root.
+      # A lookup-only miss still saves the new dependencies after a successful build.
+      - name: Check for cached retrieval CPU release dependencies
+        id: deps
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+        with:
+          lookup-only: true
+          shared-key: retrieval-cpu-release-v1-${{ hashFiles('candidate/rust/Cargo.toml') }}
+          workspaces: candidate/rust -> target/cpu
+          cache-bin: false
+          cache-workspace-crates: false
+          cache-directories: |
+            ~/.cargo/llama-cpp-sources/
+            ~/.cargo/llama-cpp-runtimes/
+            ~/.cache/pdfium-rs/
+      - name: Populate the Linux CPU target used by pack:local
+        if: steps.deps.outputs.cache-hit != 'true'
+        working-directory: candidate/rust
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/candidate/rust/target/cpu
+        run: cargo build --locked --release --package zg

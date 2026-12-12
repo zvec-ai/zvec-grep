@@ -17,6 +17,23 @@ const AACR_MODEL_FILES = [
 
 export const aacrCorpusId = (repo) => `${repo.repository}@${repo.commit}`;
 
+// Keep the original repository order when concatenating the two sets of rows.
+export const AACR_SHARDS = ["other", "elasticsearch"];
+
+export function selectAacrShard(pilot, shard) {
+  assert.equal(pilot.name, "aacr", "--aacr-shard requires --suite aacr");
+  assert.ok(AACR_SHARDS.includes(shard), "unknown AACR shard");
+  const selected = ({ repository }) =>
+    (repository === "elastic/elasticsearch") === (shard === "elasticsearch");
+  const lock = {
+    ...pilot.lock,
+    repositories: pilot.lock.repositories.filter(selected),
+    tasks: pilot.lock.tasks.filter(selected),
+  };
+  assert.ok(lock.repositories.length && lock.tasks.length, "empty AACR shard");
+  return { ...pilot, lock };
+}
+
 function ignoreMissingFile(error) {
   if (error.code !== "ENOENT") throw error;
 }

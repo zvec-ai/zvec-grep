@@ -31,8 +31,8 @@ import {
   summarizePilotRows,
 } from "./run.mjs";
 
-async function checkPilot(name, report, candidateCommit) {
-  const pilot = await loadPilot(name);
+export function checkPilot(pilot, report, candidateCommit) {
+  const { name } = pilot;
   if (!report)
     return {
       status: "unavailable",
@@ -276,7 +276,7 @@ export async function buildCombined({
     await Promise.all(
       PILOT_NAMES.map(async (name) => [
         name,
-        await checkPilot(name, pilotReports[name], candidateCommit),
+        checkPilot(await loadPilot(name), pilotReports[name], candidateCommit),
       ]),
     ),
   );

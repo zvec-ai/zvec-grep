@@ -41,14 +41,26 @@ runs:
       with:
         path: ${{ runner.temp }}/rust-package-cache
         key: ${{ inputs.cache_namespace }}-package-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.source.outputs.commit }}
-    # No Cargo build cache: callers run on pull_request events, so saved entries
-    # stay in PR-scoped caches that other PRs never restore while each one
-    # still costs about 400 MB of the repository cache quota.
     - name: Install the candidate's pinned Rust toolchain
       if: steps.rust-package-cache.outputs.cache-hit != 'true'
       shell: bash
       working-directory: candidate/rust
       run: rustup show active-toolchain
+    # Only retrieval-rust-cache.yml on main populates this cache. Never save
+    # hundreds of MB of release dependencies in each PR's private cache.
+    - name: Restore retrieval CPU release dependencies
+      if: inputs.cache_namespace == 'retrieval-rust' && steps.rust-package-cache.outputs.cache-hit != 'true'
+      uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+      with:
+        shared-key: retrieval-cpu-release-v1-${{ hashFiles('candidate/rust/Cargo.toml') }}
+        workspaces: candidate/rust -> target/cpu
+        cache-bin: false
+        cache-workspace-crates: false
+        cache-directories: |
+          ~/.cargo/llama-cpp-sources/
+          ~/.cargo/llama-cpp-runtimes/
+          ~/.cache/pdfium-rs/
+        save-if: "false"
     - name: Build and pack the selected Rust candidate
       if: steps.rust-package-cache.outputs.cache-hit != 'true'
       shell: bash

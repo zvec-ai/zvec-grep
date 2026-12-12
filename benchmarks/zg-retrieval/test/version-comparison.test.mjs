@@ -746,6 +746,49 @@ test("combined artifacts retain per-call trace sidecars and tolerate older artif
   assert.equal((await readComparisonInput(output)).traces.zg, null);
 });
 
+test("paired failure summary identifies preparation failures before reading artifacts", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "zg-prepare-failure-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const child = spawnSync(
+    process.execPath,
+    [
+      fileURLToPath(new URL("../expansion/compare.mjs", import.meta.url)),
+      "--baseline",
+      join(directory, "base"),
+      "--candidate",
+      join(directory, "head"),
+      "--output",
+      directory,
+    ],
+    {
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        RETRIEVAL_BASELINE_REPOSITORY: metadata.baseline.repository,
+        RETRIEVAL_BASELINE_COMMIT: baseSha,
+        RETRIEVAL_CANDIDATE_REPOSITORY: metadata.candidate.repository,
+        RETRIEVAL_CANDIDATE_COMMIT: headSha,
+        RETRIEVAL_COMPARISON_JOBS: JSON.stringify({
+          "quality-contract": { result: "failure" },
+          "build-base": { result: "success" },
+          "build-head": { result: "failure" },
+          baseline: { result: "failure" },
+          candidate: { result: "failure" },
+        }),
+      },
+    },
+  );
+  assert.equal(child.status, 1, child.stderr);
+  const summary = JSON.parse(
+    await readFile(join(directory, "summary.json"), "utf8"),
+  );
+  assert.equal(summary.status, "failed");
+  assert.deepEqual(summary.rows, []);
+  assert.deepEqual(summary.errors, [
+    "quality-contract: failure, build-head: failure",
+  ]);
+});
+
 test("rejected artifact identity cannot attribute stage evidence to the requested commits", async (t) => {
   const directory = await mkdtemp(join(tmpdir(), "zg-trace-identity-"));
   t.after(() => rm(directory, { recursive: true, force: true }));

@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { readFile, readdir } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 
 const repository = new URL("../../../", import.meta.url);
@@ -21,6 +25,14 @@ const action = await readFile(
 );
 const comparisonWorkflow = await readFile(
   new URL(".github/workflows/retrieval-comparison.yml", repository),
+  "utf8",
+);
+const contractWorkflow = await readFile(
+  new URL(".github/workflows/retrieval-contract.yml", repository),
+  "utf8",
+);
+const packageWorkflow = await readFile(
+  new URL(".github/workflows/retrieval-package.yml", repository),
   "utf8",
 );
 const rustAction = await readFile(
@@ -62,6 +74,8 @@ const jobs = Object.fromEntries(
     block(workflow, match[1], 2),
   ]),
 );
+const contractJob = block(contractWorkflow, "quality-contract", 2);
+const packageJob = block(packageWorkflow, "package-candidate", 2);
 function steps(job) {
   const starts = [...job.matchAll(/^ {6}- \S.*$/gm)];
   return starts.map((match, index) =>
@@ -114,19 +128,24 @@ test("Retrieval-only retains its reusable and manual candidate/embedding inputs"
     files.filter((file) => /^retrieval.*\.ya?ml$/.test(file)).sort(),
     [
       "retrieval-comparison.yml",
+      "retrieval-contract.yml",
       "retrieval-only.yml",
+      "retrieval-package.yml",
       "retrieval-pr-comment.yml",
       "retrieval-pr.yml",
+      "retrieval-rust-cache.yml",
     ],
   );
   assert.deepEqual(Object.keys(jobs), [
-    "authorize",
+    "preflight",
     "quality-contract",
     "package-candidate",
+    "authorize",
     "sweqa",
     "beir",
     "duretrieval",
     "quarry",
+    "aacr-shard",
     "aacr",
     "pdf",
     "results",
@@ -231,6 +250,10 @@ test("version comparison keeps artifact namespaces separate and uses local model
     /secrets:|secrets\.|: write|swe-qa-bench/,
   );
   const compare = block(comparisonWorkflow, "compare", 2);
+  assert.match(
+    compare,
+    /needs: \[quality-contract, build-base, build-head, baseline, candidate\]/,
+  );
   assert.match(compare, /if: always\(\) && !cancelled\(\)/);
   assert.match(compare, /name: retrieval-base-results/);
   assert.match(compare, /name: retrieval-head-results/);
@@ -258,17 +281,184 @@ test("version comparison keeps artifact namespaces separate and uses local model
   assert.match(workflow, /retrieval-results\/reports\//);
 });
 
-test("local embedding is the default and remote Qwen credentials stay scoped to execution", () => {
-  assert.match(jobs.authorize, /Check remote embedding configuration/);
-  assert.match(jobs.authorize, /if: inputs\.embedding == 'remote'/);
-  assert.match(jobs.authorize, /secrets\.QWEN_EMBEDDING_API_KEY/);
-  assert.match(jobs.authorize, /vars\.QWEN_EMBEDDING_ENDPOINT/);
+test("one shared contract runs alongside both builds and each side waits for its own package", () => {
+  const checks = block(comparisonWorkflow, "quality-contract", 2);
+  assert.match(
+    checks,
+    /uses: \.\/\.github\/workflows\/retrieval-contract\.yml/,
+  );
+  assert.doesNotMatch(checks, /needs:/);
+  for (const [side, label] of [
+    ["baseline", "base"],
+    ["candidate", "head"],
+  ]) {
+    const build = block(comparisonWorkflow, "build-" + label, 2);
+    assert.match(
+      build,
+      /uses: \.\/\.github\/workflows\/retrieval-package\.yml/,
+    );
+    assert.doesNotMatch(build, /needs:/);
+    assert.ok(build.includes("inputs." + side + "_ref"));
+    assert.ok(build.includes("inputs." + side + "_repository"));
+    assert.ok(build.includes("artifact_prefix: retrieval-" + label));
+    const run = block(comparisonWorkflow, side, 2);
+    assert.ok(run.includes("needs: [quality-contract, build-" + label + "]"));
+    assert.match(run, /if: .* !cancelled\(\)/);
+    assert.match(run, /contract_result: .*needs\.quality-contract\.result/);
+    assert.ok(run.includes("needs.build-" + label + ".result"));
+    assert.ok(
+      run.includes("needs.build-" + label + ".outputs.candidate-commit"),
+    );
+    assert.match(
+      run,
+      /validated_harness: .*needs\.quality-contract\.outputs\.harness-commit/,
+    );
+  }
+  for (const job of [jobs["package-candidate"], jobs["quality-contract"]]) {
+    assert.match(job, /needs: preflight/);
+    assert.doesNotMatch(job, /\bif:/);
+  }
+  assert.match(
+    jobs.preflight,
+    /!inputs\.contract_result && !inputs\.package_result && !inputs\.validated_harness && !inputs\.prepared_commit/,
+  );
+  assert.match(
+    jobs.authorize,
+    /needs: \[preflight, quality-contract, package-candidate\]/,
+  );
+  assert.match(
+    jobs.authorize,
+    /!cancelled\(\).*needs\.preflight\.result == 'success'.*needs\.preflight\.result == 'skipped'/,
+  );
+  assert.doesNotMatch(
+    block(workflow, "workflow_dispatch", 2),
+    /prepared_commit|validated_harness|contract_result|package_result/,
+  );
+  for (const template of [contractWorkflow, packageWorkflow]) {
+    assert.match(
+      template,
+      /RETRIEVAL_EMBEDDING: \$\{\{ inputs\.embedding \}\}/,
+    );
+    assert.match(block(template, "embedding", 6), /default: local/);
+    assert.doesNotMatch(template, /secrets\.|: write/);
+  }
+});
+
+test("failed preparation keeps diagnostics but cannot launch suites", (t) => {
+  const bind = steps(jobs.authorize).find((entry) =>
+    entry.includes("id: bind"),
+  );
+  assert.match(
+    bind,
+    /inputs\.contract_result \|\| needs\.quality-contract\.result/,
+  );
+  assert.match(
+    bind,
+    /inputs\.package_result \|\| needs\.package-candidate\.result/,
+  );
+  assert.match(
+    jobs.authorize,
+    /preparation-error: .*steps\.bind\.outputs\.error/,
+  );
+  assert.match(
+    jobs.results,
+    /always\(\) && needs\.authorize\.result == 'success'/,
+  );
   for (const suite of [
     "sweqa",
     "beir",
     "duretrieval",
     "quarry",
-    "aacr",
+    "aacr-shard",
+    "pdf",
+  ])
+    assert.match(
+      jobs[suite],
+      /if: .*needs\.authorize\.outputs\.candidate-commit/,
+    );
+
+  const temp = mkdtempSync(join(tmpdir(), "retrieval-bind-"));
+  t.after(() => rmSync(temp, { recursive: true, force: true }));
+  const harness = spawnSync("git", ["rev-parse", "HEAD"], {
+    encoding: "utf8",
+  }).stdout.trim();
+  assert.match(harness, /^[a-f0-9]{40}$/);
+  const candidate = "a".repeat(40);
+  let index = 0;
+  const run = (overrides) => {
+    const output = join(temp, String(index++));
+    const result = spawnSync(
+      "bash",
+      ["--noprofile", "--norc", "-e", "-c", bind.split("run: |\n")[1]],
+      {
+        encoding: "utf8",
+        env: {
+          PATH: process.env.PATH,
+          GITHUB_OUTPUT: output,
+          CONTRACT_RESULT: "success",
+          PACKAGE_RESULT: "success",
+          VALIDATED_HARNESS: harness,
+          PREPARED_COMMIT: candidate,
+          EXPECTED_COMMIT: candidate,
+          ...overrides,
+        },
+      },
+    );
+    assert.equal(result.status, 0, result.stderr);
+    return Object.fromEntries(
+      readFileSync(output, "utf8")
+        .trim()
+        .split("\n")
+        .map((line) => line.split("=")),
+    );
+  };
+  assert.deepEqual(run({}), { harness, candidate });
+  assert.deepEqual(run({ EXPECTED_COMMIT: "" }), { harness, candidate });
+  for (const [changes, reason] of [
+    [
+      { CONTRACT_RESULT: "failure", VALIDATED_HARNESS: "" },
+      /quality-contract: failure/,
+    ],
+    [{ PACKAGE_RESULT: "failure" }, /package-candidate: failure/],
+    [
+      { PACKAGE_RESULT: "skipped", PREPARED_COMMIT: "" },
+      /package-candidate: skipped/,
+    ],
+    [{ VALIDATED_HARNESS: "b".repeat(40) }, /harness/],
+    [{ PREPARED_COMMIT: "b".repeat(40) }, /package/],
+    [{ PREPARED_COMMIT: "", EXPECTED_COMMIT: "" }, /package/],
+  ]) {
+    const result = run(changes);
+    assert.equal(result.harness, harness);
+    assert.equal(result.candidate, undefined);
+    assert.match(result.error, reason);
+  }
+});
+
+test("local embedding is the default and remote Qwen credentials stay scoped to execution", () => {
+  const check = steps(jobs.preflight).find((step) =>
+    step.includes("Check remote embedding configuration"),
+  );
+  const verify = (key, endpoint) =>
+    spawnSync(
+      "bash",
+      ["--noprofile", "--norc", "-e", "-c", check.split("run: |\n")[1]],
+      {
+        env: { ZVEC_GREP_API_KEY: key, ZVEC_GREP_ENDPOINT: endpoint },
+      },
+    ).status;
+  assert.equal(verify("", "https://example.com"), 1);
+  assert.equal(verify("test", ""), 1);
+  assert.equal(verify("test", "https://example.com"), 0);
+  assert.match(jobs.preflight, /if: inputs\.embedding == 'remote'/);
+  assert.match(jobs.preflight, /secrets\.QWEN_EMBEDDING_API_KEY/);
+  assert.match(jobs.preflight, /vars\.QWEN_EMBEDDING_ENDPOINT/);
+  for (const suite of [
+    "sweqa",
+    "beir",
+    "duretrieval",
+    "quarry",
+    "aacr-shard",
     "pdf",
   ]) {
     assert.match(
@@ -293,7 +483,11 @@ test("local embedding is the default and remote Qwen credentials stay scoped to 
     jobs.results,
     /RETRIEVAL_EMBEDDING: \$\{\{ inputs\.embedding \}\}/,
   );
-  assert.doesNotMatch(jobs["quality-contract"], /RETRIEVAL_EMBEDDING/);
+  const overrides = steps(contractJob).filter((entry) =>
+    entry.includes("RETRIEVAL_EMBEDDING"),
+  );
+  assert.equal(overrides.length, 1);
+  assert.match(overrides[0], /RETRIEVAL_EMBEDDING: local\s+run: node --test/);
 });
 
 test("the six suites run in independent jobs using one candidate package", async () => {
@@ -317,8 +511,9 @@ test("the six suites run in independent jobs using one candidate package", async
     new Set(lock.repositories.map((repo) => repo.repository)).size,
     11,
   );
-  assert.equal(Object.keys(jobs).length, 10);
-  assert.doesNotMatch(workflow, /strategy:|fromJSON\(/);
+  assert.equal(Object.keys(jobs).length, 12);
+  for (const [name, job] of Object.entries(jobs))
+    if (name !== "aacr-shard") assert.doesNotMatch(job, /strategy:|fromJSON\(/);
   const runner = steps(jobs.sweqa).find((entry) =>
     entry.includes("node benchmarks/zg-retrieval/run.mjs"),
   );
@@ -332,26 +527,29 @@ test("the six suites run in independent jobs using one candidate package", async
     "beir",
     "duretrieval",
     "quarry",
-    "aacr",
+    "aacr-shard",
     "pdf",
   ]) {
     assert.match(jobs[suite], /inputs\.gold_stages && '--gold-stages'/);
-    assert.match(jobs[suite], /gold-stages\.json/);
+    assert.match(
+      jobs[suite === "aacr-shard" ? "aacr" : suite],
+      /gold-stages\.json/,
+    );
   }
   assert.doesNotMatch(runner, /--repository\b/);
-  assert.match(jobs["quality-contract"], /uses: actions\/setup-python@/);
-  assert.match(jobs.sweqa, /needs: \[authorize, package-candidate\]/);
+  assert.match(contractJob, /uses: actions\/setup-python@/);
+  assert.match(jobs.sweqa, /needs: authorize/);
   assert.match(jobs.sweqa, /ci-report\.mjs/);
   assert.match(jobs.sweqa, /name:.*-zg-report/);
   assert.match(jobs.sweqa, /\$GITHUB_STEP_SUMMARY/);
-  for (const suite of ["beir", "duretrieval", "quarry", "aacr"]) {
-    assert.match(jobs[suite], /needs: \[authorize, package-candidate\]/);
+  for (const suite of ["beir", "duretrieval", "quarry"]) {
+    assert.match(jobs[suite], /needs: authorize/);
     assert.match(jobs[suite], new RegExp(`--suite ${suite}`));
     assert.match(jobs[suite], new RegExp(`name:.*-${suite}-report`));
     assert.match(jobs[suite], /\$GITHUB_STEP_SUMMARY/);
   }
   assert.match(
-    jobs["quality-contract"],
+    contractJob,
     /node --test benchmarks\/zg-retrieval\/test\/\*\.test\.mjs/,
   );
   assert.match(jobs.duretrieval, /pyarrow|requirements-duretrieval\.txt/);
@@ -359,9 +557,36 @@ test("the six suites run in independent jobs using one candidate package", async
   assert.doesNotMatch(jobs.quarry, /pip install|python -m venv|SDK parity/);
 });
 
+test("AACR shards keep isolated evidence and feed one complete report even on failures", () => {
+  const shard = jobs["aacr-shard"];
+  assert.match(shard, /needs: authorize/);
+  assert.match(shard, /fail-fast: false/);
+  assert.match(shard, /shard: \[elasticsearch, other\]/);
+  assert.match(
+    shard,
+    /--suite aacr\s+\\\s+--aacr-shard "\$\{\{ matrix\.shard \}\}"/,
+  );
+  assert.match(shard, /-aacr-shard-\$\{\{ matrix\.shard \}\}/);
+  assert.match(shard, /\/aacr\/merge\//);
+  assert.match(shard, /!.*\/aacr\/evidence\/\*\*\/runtime-home\/\*\*/);
+  const merge = jobs.aacr;
+  assert.match(merge, /needs: \[authorize, aacr-shard\]/);
+  assert.match(merge, /!cancelled\(\).*needs\.aacr-shard\.result != 'skipped'/);
+  for (const name of ["elasticsearch", "other"]) {
+    assert.ok(merge.includes("-aacr-shard-" + name));
+    assert.ok(merge.includes("/aacr-input/" + name));
+  }
+  assert.match(merge, /merge-aacr\.mjs/);
+  assert.match(merge, /inputs\.gold_stages && '--gold-stages'/);
+  assert.match(merge, /test "\$\{\{ needs\.aacr-shard\.result \}\}" = success/);
+  assert.match(merge, /-aacr-report/);
+  assert.match(merge, /-aacr-evidence/);
+  assert.doesNotMatch(merge, /secrets\.|continue-on-error/);
+});
+
 test("PDF prepares frozen inputs and runs the same package without exposing credentials to preparation", () => {
   const entries = steps(jobs.pdf);
-  assert.match(jobs.pdf, /needs: \[authorize, package-candidate\]/);
+  assert.match(jobs.pdf, /needs: authorize/);
   const setup = entries.find((entry) =>
     entry.includes("actions/setup-python@"),
   );
@@ -401,7 +626,7 @@ test("PDF prepares frozen inputs and runs the same package without exposing cred
   assert.match(runner, /--model-cache "\$RUNNER_TEMP\/pdf-model-cache"/);
   assert.match(
     runner,
-    /--candidate-commit "\$\{\{ needs\.package-candidate\.outputs\.candidate-commit \}\}"/,
+    /--candidate-commit "\$\{\{ needs\.authorize\.outputs\.candidate-commit \}\}"/,
   );
   assert.doesNotMatch(
     runner,
@@ -426,11 +651,11 @@ test("PDF prepares frozen inputs and runs the same package without exposing cred
   );
   assert.doesNotMatch(sourceCache, /pdf-input|runtime-home|model-cache/);
   assert.match(
-    jobs["quality-contract"],
+    contractJob,
     /unittest discover -s benchmarks\/zg-retrieval\/pdf\/hr -p 'test_\*\.py'/,
   );
   assert.match(
-    jobs["quality-contract"],
+    contractJob,
     /unittest discover -s benchmarks\/zg-retrieval\/test -p 'test_pdf\*\.py'/,
   );
 });
@@ -465,7 +690,7 @@ test("trusted PDF records are hydrated before tests and reports without executin
     /inputs:|secrets\.|github\.event|download-artifact|continue-on-error|\.tgz|page-run|ci-run|--output|\.generated\/\*|restore-keys/,
   );
 
-  const quality = steps(jobs["quality-contract"]);
+  const quality = steps(contractJob);
   const hydrate = quality.findIndex((entry) =>
     entry.includes("--sources-only"),
   );
@@ -663,15 +888,16 @@ test("the selected workflow ref is frozen once for every downstream job", () => 
   assert.doesNotMatch(authorizeCheckout, /^ {10}ref:/m);
   assert.match(
     jobs.authorize,
-    /harness-commit: \$\{\{ steps\.harness\.outputs\.commit \}\}/,
+    /harness-commit: \$\{\{ steps\.bind\.outputs\.harness \}\}/,
   );
+  for (const job of [contractJob, packageJob])
+    assert.match(job, /ref: \$\{\{ github\.sha \}\}/);
   for (const name of [
-    "quality-contract",
-    "package-candidate",
     "sweqa",
     "beir",
     "duretrieval",
     "quarry",
+    "aacr-shard",
     "aacr",
     "pdf",
     "results",
@@ -684,10 +910,10 @@ test("the selected workflow ref is frozen once for every downstream job", () => 
 });
 
 test("the selected source is built from rust/ and exact-commit package caching bypasses recompilation", () => {
-  const job = jobs["package-candidate"];
+  const job = packageJob;
   assert.match(job, /uses: \.\/\.github\/actions\/rust-candidate-package/);
   assert.match(
-    job,
+    jobs["package-candidate"],
     /candidate_repository: \$\{\{ inputs\.candidate_repository \|\| \(inputs\.candidate_ref == 'main' && 'zvec-ai\/zvec-grep' \|\| github\.repository\) \}\}/,
   );
   assert.match(job, /candidate_ref: \$\{\{ inputs\.candidate_ref \}\}/);
@@ -703,9 +929,11 @@ test("the selected source is built from rust/ and exact-commit package caching b
   assert.match(rustAction, /ref: \$\{\{ inputs\.candidate_ref \}\}/);
   assert.match(rustAction, /path: candidate/);
   assert.match(rustAction, /working-directory: candidate\/rust/);
-  // PR-scoped Cargo caches are never restored by other PRs, so only the
-  // commit-bound package is cached.
-  assert.doesNotMatch(rustAction, /candidate\/rust\/target\//);
+  // Only the commit-bound package can be saved by PR jobs.
+  assert.match(
+    rustAction,
+    /Swatinem\/rust-cache@[a-f0-9]{40}[\s\S]*save-if: "false"/,
+  );
   assert.match(
     rustAction,
     /\$\{\{ inputs\.cache_namespace \}\}-package-v1-\$\{\{ runner\.os \}\}-\$\{\{ runner\.arch \}\}-\$\{\{ steps\.source\.outputs\.commit \}\}/,
@@ -725,21 +953,25 @@ test("the selected source is built from rust/ and exact-commit package caching b
     "beir",
     "duretrieval",
     "quarry",
-    "aacr",
+    "aacr-shard",
     "pdf",
   ]) {
     assert.match(jobs[suite], /Verify the candidate package identity/);
     assert.match(
       jobs[suite],
-      /--commit "\$\{\{ needs\.package-candidate\.outputs\.candidate-commit \}\}"/,
+      /--commit "\$\{\{ needs\.authorize\.outputs\.candidate-commit \}\}"/,
     );
   }
 });
 
 test("every independently rerunnable job checks benchmark access before doing work", () => {
-  assert.equal(Object.keys(jobs).length, 10);
+  assert.equal(Object.keys(jobs).length, 12);
   assert.ok(jobs.results && jobs.sweqa && jobs.authorize);
-  for (const [name, job] of Object.entries(jobs)) {
+  for (const [name, job] of Object.entries({
+    ...jobs,
+    "quality-contract": contractJob,
+    "package-candidate": packageJob,
+  })) {
     const entries = steps(job);
     assert.match(entries[0], /uses: actions\/checkout@/, `${name}: checkout`);
     assert.match(
@@ -778,17 +1010,7 @@ test("one final page combines all suite reports after successful or failed jobs"
       .split(",")
       .map((name) => name.trim())
       .filter(Boolean),
-    [
-      "authorize",
-      "quality-contract",
-      "package-candidate",
-      "sweqa",
-      "beir",
-      "duretrieval",
-      "quarry",
-      "aacr",
-      "pdf",
-    ],
+    ["authorize", "sweqa", "beir", "duretrieval", "quarry", "aacr", "pdf"],
   );
   const finalSteps = steps(jobs.results);
   const downloads = finalSteps.filter((entry) =>
@@ -804,6 +1026,7 @@ test("one final page combines all suite reports after successful or failed jobs"
   assert.match(downloads[5], /name:.*-pdf-report/);
   for (const download of downloads) {
     assert.match(download, /continue-on-error: true/);
+    assert.match(download, /needs\.authorize\.outputs\.candidate-commit != ''/);
     assert.match(
       download,
       /if:.*always\(\).*steps\.access\.outcome == 'success'/,

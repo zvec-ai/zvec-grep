@@ -1,0 +1,56 @@
+name: Retrieval package
+
+on:
+  workflow_call:
+    inputs:
+      candidate_ref:
+        type: string
+        required: true
+      candidate_repository:
+        type: string
+        required: true
+      artifact_prefix:
+        type: string
+        required: true
+      embedding:
+        type: string
+        default: local
+    outputs:
+      candidate-commit:
+        description: The commit bound to the verified package
+        value: ${{ jobs.package-candidate.outputs.candidate-commit }}
+
+permissions:
+  contents: read
+
+env:
+  RETRIEVAL_EMBEDDING: ${{ inputs.embedding }}
+
+jobs:
+  package-candidate:
+    name: build Rust retrieval candidate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    outputs:
+      candidate-commit: ${{ steps.rust-candidate.outputs.commit }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/retrieval-authorize
+        id: access
+      - name: Build and verify the selected Rust package
+        id: rust-candidate
+        uses: ./.github/actions/rust-candidate-package
+        with:
+          candidate_repository: ${{ inputs.candidate_repository }}
+          candidate_ref: ${{ inputs.candidate_ref }}
+          cache_namespace: retrieval-rust
+      - uses: actions/upload-artifact@v7
+        with:
+          name: package-${{ inputs.artifact_prefix }}-candidate
+          path: ${{ runner.temp }}/rust-package-cache/
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
