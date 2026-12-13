@@ -33,7 +33,10 @@ use super::{
 };
 
 const DEFAULT_LIMIT: usize = 7;
-const RRF_K: f64 = 60.0;
+const RRF_K: f64 = 35.0;
+const FTS_EXPANDED_WEIGHT: f64 = 0.50;
+const FTS_PROSE_MIN_WORDS: usize = 8;
+const FTS_PROSE_MIN_STOPWORDS: usize = 2;
 const RECALL_INITIAL_DEPTH: usize = 200;
 const RECALL_MAX_DEPTH: usize = 2_000;
 const RECALL_GROWTH_FACTOR: usize = 2;
@@ -423,7 +426,17 @@ fn collect_adaptive_recall(
         for route in &recall_routes {
             let hits = match route.route.mode {
                 SearchRouteMode::Fts => {
-                    storage.search_fts(&route.route.query, depth, route.filter.as_ref())?
+                    let primary =
+                        storage.search_fts(&route.route.query, depth, route.filter.as_ref())?;
+                    if !route.is_symbol_recall
+                        && let Some(refined) = refine_prose_fts_query(&route.route.query)
+                    {
+                        let expanded =
+                            storage.search_fts(&refined, depth, route.filter.as_ref())?;
+                        merge_fts_recall_hits(primary, expanded, depth)
+                    } else {
+                        primary
+                    }
                 }
                 SearchRouteMode::Vector => vectors
                     .get(route.vector_route_id.as_deref().unwrap_or(&route.route.id))
@@ -506,9 +519,17 @@ fn add_recall_hits(
     recall_route: &RecallRoute,
 ) -> Result<(), EngineError> {
     let route = &recall_route.route;
+    let mut seen_entities = HashMap::<EntityId, usize>::with_capacity(hits.len());
+    let mut next_entity_rank = 0_usize;
     // Increasing top-k can change its prefix, including which fragments appear there.
     for (index, hit) in hits.iter().enumerate() {
-        let rank = index + 1;
+        let fragment_rank = index + 1;
+        let entity_rank = *seen_entities
+            .entry(hit.entity_id.clone())
+            .or_insert_with(|| {
+                next_entity_rank += 1;
+                next_entity_rank
+            });
         let candidate = candidates
             .entry(hit.entity_id.clone())
             .or_insert_with(|| Candidate {
@@ -533,16 +554,16 @@ fn add_recall_hits(
                 && evidence.route_id == route.id
                 && evidence.hit.document_id == hit.document_id
         }) {
-            if rank < existing.rank {
+            if fragment_rank < existing.rank {
                 existing.hit = hit.clone();
-                existing.rank = rank;
+                existing.rank = fragment_rank;
             }
         } else {
             candidate.evidence.push(InternalEvidence {
                 hit: hit.clone(),
                 path: route.mode,
                 route_id: route.id.clone(),
-                rank,
+                rank: fragment_rank,
             });
         }
         add_or_update_recall(
@@ -552,7 +573,7 @@ fn add_recall_hits(
                 route_id: route.id.clone(),
                 query: route.query.clone(),
                 found: true,
-                rank: Some(rank),
+                rank: Some(entity_rank),
                 score: Some(hit.score),
                 forced: false,
                 reason: None,
@@ -560,6 +581,241 @@ fn add_recall_hits(
         );
     }
     Ok(())
+}
+
+fn merge_fts_recall_hits(
+    primary: Vec<StorageSearchHit>,
+    expanded: Vec<StorageSearchHit>,
+    depth: usize,
+) -> Vec<StorageSearchHit> {
+    if expanded.is_empty() {
+        return primary;
+    }
+    if primary.is_empty() {
+        return expanded;
+    }
+    let mut merged =
+        HashMap::<String, (StorageSearchHit, f64)>::with_capacity(primary.len() + expanded.len());
+    for (index, hit) in primary.into_iter().enumerate() {
+        let score = 1.0 / (RRF_K + rank_as_f64(index + 1));
+        merged.insert(hit.document_id.clone(), (hit, score));
+    }
+    for (index, hit) in expanded.into_iter().enumerate() {
+        let bonus = FTS_EXPANDED_WEIGHT / (RRF_K + rank_as_f64(index + 1));
+        merged
+            .entry(hit.document_id.clone())
+            .and_modify(|(_, score)| *score += bonus)
+            .or_insert((hit, bonus));
+    }
+    let mut out = merged
+        .into_values()
+        .map(|(mut hit, score)| {
+            hit.score = score;
+            hit
+        })
+        .collect::<Vec<_>>();
+    out.sort_by(|left, right| {
+        right
+            .score
+            .total_cmp(&left.score)
+            .then_with(|| left.document_id.cmp(&right.document_id))
+    });
+    out.truncate(depth);
+    out
+}
+
+/// For long English natural-language queries with stop-word dilution, build a
+/// cleaned and morphologically de-inflected auxiliary FTS query while leaving
+/// short keyword, symbol, and non-English queries untouched.
+fn refine_prose_fts_query(query: &str) -> Option<String> {
+    let raw_words = query
+        .split(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    ',' | ';' | '?' | '!' | '(' | ')' | '[' | ']' | '{' | '}' | '"' | '\'' | '`'
+                )
+        })
+        .map(|w| w.trim_matches(['.', ':']))
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>();
+    if raw_words.len() < FTS_PROSE_MIN_WORDS {
+        return None;
+    }
+    let mut kept = Vec::with_capacity(raw_words.len() * 2);
+    let mut seen = HashSet::<String>::new();
+    let mut stopword_count = 0_usize;
+    let mut content_count = 0_usize;
+    for &word in &raw_words {
+        let lower = word.to_ascii_lowercase();
+        let is_plain_ascii = word.bytes().all(|b| b.is_ascii_alphabetic());
+        if is_plain_ascii && is_fts_stopword(&lower) {
+            stopword_count += 1;
+            continue;
+        }
+        content_count += 1;
+        if seen.insert(lower.clone()) {
+            kept.push(word.to_owned());
+        }
+        if is_plain_ascii && word == lower && lower.len() >= 4 {
+            for stem in english_morphological_stems(&lower) {
+                if stem.len() >= 3 && seen.insert(stem.clone()) {
+                    kept.push(stem);
+                }
+            }
+        }
+    }
+    if stopword_count < FTS_PROSE_MIN_STOPWORDS || content_count < 3 || kept.is_empty() {
+        return None;
+    }
+    Some(kept.join(" "))
+}
+
+fn is_fts_stopword(word: &str) -> bool {
+    matches!(
+        word,
+        "a" | "an"
+            | "and"
+            | "are"
+            | "as"
+            | "at"
+            | "be"
+            | "between"
+            | "but"
+            | "by"
+            | "can"
+            | "could"
+            | "did"
+            | "do"
+            | "does"
+            | "each"
+            | "for"
+            | "from"
+            | "had"
+            | "has"
+            | "have"
+            | "how"
+            | "if"
+            | "in"
+            | "including"
+            | "into"
+            | "is"
+            | "it"
+            | "its"
+            | "may"
+            | "might"
+            | "must"
+            | "not"
+            | "of"
+            | "on"
+            | "onto"
+            | "or"
+            | "other"
+            | "should"
+            | "so"
+            | "such"
+            | "than"
+            | "that"
+            | "the"
+            | "their"
+            | "then"
+            | "there"
+            | "these"
+            | "they"
+            | "this"
+            | "those"
+            | "to"
+            | "was"
+            | "were"
+            | "what"
+            | "when"
+            | "where"
+            | "which"
+            | "while"
+            | "who"
+            | "why"
+            | "will"
+            | "with"
+            | "would"
+    )
+}
+
+fn english_morphological_stems(word: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let dedouble = |base: &str| -> Option<String> {
+        let bytes = base.as_bytes();
+        if bytes.len() >= 4
+            && bytes[bytes.len() - 1] == bytes[bytes.len() - 2]
+            && !matches!(
+                bytes[bytes.len() - 1],
+                b'a' | b'e' | b'i' | b'o' | b'u' | b's' | b'l'
+            )
+        {
+            Some(base[..base.len() - 1].to_owned())
+        } else {
+            None
+        }
+    };
+    if let Some(base) = word.strip_suffix("ies")
+        && base.len() >= 2
+    {
+        out.push(format!("{base}y"));
+        out.push(format!("{base}ie"));
+    } else if let Some(base) = word.strip_suffix("ation")
+        && base.len() >= 3
+    {
+        out.push(format!("{base}e"));
+        out.push(base.to_owned());
+        if let Some(d) = dedouble(base) {
+            out.push(d);
+        }
+    } else if let Some(base) = word.strip_suffix("ssion")
+        && base.len() >= 3
+    {
+        out.push(format!("{base}ss"));
+    } else if let Some(base) = word.strip_suffix("tion")
+        && base.len() >= 3
+    {
+        out.push(format!("{base}t"));
+        out.push(format!("{base}te"));
+    } else if let Some(base) = word.strip_suffix("ing")
+        && base.len() >= 3
+    {
+        out.push(base.to_owned());
+        out.push(format!("{base}e"));
+        if let Some(d) = dedouble(base) {
+            out.push(d);
+        }
+    } else if let Some(base) = word.strip_suffix("ied")
+        && base.len() >= 2
+    {
+        out.push(format!("{base}y"));
+    } else if let Some(base) = word.strip_suffix("ed")
+        && base.len() >= 3
+    {
+        out.push(base.to_owned());
+        out.push(format!("{base}e"));
+        if let Some(d) = dedouble(base) {
+            out.push(d);
+        }
+    } else if (word.ends_with("ses")
+        || word.ends_with("xes")
+        || word.ends_with("zes")
+        || word.ends_with("ches")
+        || word.ends_with("shes"))
+        && word.len() >= 5
+    {
+        out.push(word[..word.len() - 2].to_owned());
+        out.push(word[..word.len() - 1].to_owned());
+    } else if let Some(base) = word.strip_suffix('s')
+        && base.len() >= 3
+        && !word.ends_with("ss")
+        && !word.ends_with("us")
+        && !word.ends_with("is")
+    {
+        out.push(base.to_owned());
+    }
+    out
 }
 
 fn add_or_update_recall(recall: &mut Vec<SearchRecallTrace>, next: SearchRecallTrace) {
@@ -2668,6 +2924,57 @@ mod tests {
             .expect("entity"),
             file: file.clone(),
         }
+    }
+
+    #[test]
+    fn prose_fts_refinement_gates_on_long_english_prose_and_expands_stems() {
+        // Short keyword and CJK queries stay untouched.
+        assert_eq!(
+            super::refine_prose_fts_query("compressed chunk table"),
+            None
+        );
+        assert_eq!(super::refine_prose_fts_query("如何压缩数据表中的块"), None);
+
+        // Long English prose query strips stopwords and adds morphological stems.
+        let refined = super::refine_prose_fts_query(
+            "How does the storage engine handle caching and compression of incoming headers?",
+        )
+        .expect("long prose query should refine");
+        assert!(!refined.split_whitespace().any(|w| w == "the" || w == "and"));
+        assert!(refined.contains("caching"));
+        assert!(refined.contains("cache"));
+        assert!(refined.contains("compress"));
+        assert!(refined.contains("header"));
+    }
+
+    #[test]
+    fn distinct_entity_rank_prevents_fragment_crowding_from_penalizing_next_entity() {
+        let f1 = file(1, "src/a.rs", 100);
+        let f2 = file(2, "src/b.rs", 100);
+        let e1 = entity(&f1, "fn first() {}", Content::Code);
+        let e2 = entity(&f2, "fn second() {}", Content::Code);
+        let route = super::RecallRoute {
+            route: super::ResolvedSearchRoute {
+                id: "fts".to_owned(),
+                mode: SearchRouteMode::Fts,
+                query: "first second".to_owned(),
+            },
+            filter: None,
+            vector_route_id: None,
+            is_symbol_recall: false,
+        };
+        let hits = vec![
+            hit(&e1, 0, StorageSearchPath::Fts, 10.0).hit,
+            hit(&e1, 1, StorageSearchPath::Fts, 9.0).hit,
+            hit(&e1, 2, StorageSearchPath::Fts, 8.0).hit,
+            hit(&e2, 0, StorageSearchPath::Fts, 7.0).hit,
+        ];
+        let mut candidates = HashMap::new();
+        super::add_recall_hits(&mut candidates, &hits, &route).expect("add hits");
+        assert_eq!(candidates[e1.entity.id()].recall[0].rank, Some(1));
+        assert_eq!(candidates[e2.entity.id()].recall[0].rank, Some(2));
+        // Fragment-level evidence rank stays preserved (4th hit overall).
+        assert_eq!(candidates[e2.entity.id()].evidence[0].rank, 4);
     }
 
     fn hit(stored: &StoredEntity, ordinal: u32, path: StorageSearchPath, score: f64) -> FixtureHit {
