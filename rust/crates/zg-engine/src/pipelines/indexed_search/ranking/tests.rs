@@ -228,7 +228,7 @@ fn covered_hits_keep_their_original_shortlist_rank_and_score() {
         assert_eq!(covered.len(), 2);
         for (child, (name, rank, count, score)) in covered
             .iter()
-            .zip([("put", 4, 1, 0.8 / 1.5), ("remove", 5, 2, 0.7 / 2.0)])
+            .zip([("put", 4, 1, 0.8 / 1.2), ("remove", 5, 2, 0.7 / 1.4)])
         {
             assert_eq!((child.entity.id().as_str(), child.rank), (name, rank));
             assert_eq!(child.score, score);
@@ -263,7 +263,7 @@ fn covered_methods_keep_their_waivers_but_do_not_block_a_backfill() {
     let hits = vec![
         scored_symbol_at("first", 1, function, 10, 20, 1.0),
         scored_symbol_at("second", 2, function, 30, 40, 0.95),
-        scored_symbol_at("Cache", 3, SymbolType::Class, 0, 100, 0.9),
+        scored_symbol_at("Cache", 3, SymbolType::Class, 0, 100, 0.75),
         overload,
         hit("peer", 2, "peer.rs", 0.4, 5, None),
         hit("other", 3, "other.rs", 0.39, 6, None),
@@ -531,7 +531,7 @@ fn enclosing_class_ranks_with_its_strongest_covered_method_after_file_decay() {
     let ranking = trace.ranking.as_ref().expect("parent ranking");
     assert_eq!(ranking.static_score, 0.45);
     assert_eq!(ranking.nested_score, Some(0.90));
-    assert_eq!(ranking.diversity_factor, 1.0 / 1.5);
+    assert_eq!(ranking.diversity_factor, 1.0 / 1.2);
     assert_eq!(parent.score, 0.90 * ranking.diversity_factor);
     assert_eq!(ranking.score, parent.score);
 }
@@ -557,10 +557,10 @@ fn removed_methods_do_not_penalize_their_file_in_the_final_order() {
         symbol_at("parse", 1, SymbolType::Function, 10, 20),
         symbol_at("Parser", 2, SymbolType::Class, 0, 100),
         symbol_at("standalone", 3, SymbolType::Function, 100, 120),
-        hit("peer", 2, "other.py", 0.8, 4, None),
+        hit("peer", 2, "other.py", 0.85, 4, None),
         hit("tail", 3, "third.py", 0.55, 5, None),
     ];
-    // The shortlist is parse, peer, Parser, tail. Removing parse restores
+    // The shortlist is parse, Parser, peer, tail. Removing parse restores
     // Parser's full score and lets the backfilled standalone outrank tail.
     let out = run("behavior", hits, &QueryFilter::default(), 4);
     assert_eq!(
@@ -571,8 +571,8 @@ fn removed_methods_do_not_penalize_their_file_in_the_final_order() {
     );
     for (item, (rank, file_count, factor, score)) in out.iter().zip([
         (1, 0, 1.0, 1.0),
-        (2, 0, 1.0, 0.8),
-        (3, 1, 1.0 / 1.5, 1.0 / 1.5),
+        (2, 0, 1.0, 0.85),
+        (3, 1, 1.0 / 1.2, 1.0 / 1.2),
         (4, 0, 1.0, 0.55),
     ]) {
         let trace = item.trace.as_ref().expect("hit trace");
@@ -844,9 +844,9 @@ fn paths_use_components_and_do_not_stack_penalties() {
     }
     assert_eq!(
         Roles::from_path("vendor/tests/fixtures/foo.test.ts").factor(none),
-        0.60
+        0.55
     );
-    assert_eq!(Roles::from_path(r"src\__tests__\foo.ts").factor(none), 0.65);
+    assert_eq!(Roles::from_path(r"src\__tests__\foo.ts").factor(none), 0.55);
     assert_eq!(
         Roles::from_path("THIRD_PARTY/lib/index.ts").factor(none),
         0.60
@@ -888,12 +888,12 @@ fn explicit_test_intent_and_narrow_filters_restore_path_prior() {
     filter.globs.push("src/**".into());
     assert_eq!(
         roles.factor(Roles::overrides(&QueryFeatures::default(), &filter)),
-        0.65
+        0.55
     );
     filter.globs = vec!["!src/**".into()];
     assert_eq!(
         roles.factor(Roles::overrides(&QueryFeatures::default(), &filter)),
-        0.65
+        0.55
     );
 }
 
@@ -1270,7 +1270,7 @@ fn old_go_scopes_use_the_generic_receiver_from_the_method_signature() {
         metadata.signature = Some(signature.into());
         Some(metadata)
     };
-    for (target, expected) in [("Queue", 1.0), ("Item", 1.0 / 1.5)] {
+    for (target, expected) in [("Queue", 1.0), ("Item", 1.0 / 1.2)] {
         let routes = [target, "lookup"].map(|query| ResolvedSearchRoute {
             id: query.into(),
             mode: ContextRouteMode::Fts,
@@ -1450,9 +1450,9 @@ fn with_range(mut hit: SearchHit, start: u64, end: u64) -> SearchHit {
 fn java_method_waivers_respect_the_declared_package() {
     for (package, expected) in [
         (Some("example.java.util"), 1.0),
-        (Some("other.java.util"), 1.0 / 1.5),
-        (Some(""), 1.0 / 1.5),
-        (None, 1.0 / 1.5),
+        (Some("other.java.util"), 1.0 / 1.2),
+        (Some(""), 1.0 / 1.2),
+        (None, 1.0 / 1.2),
     ] {
         let method = |name| {
             let mut metadata = code(SymbolType::Function, name, Some("List"));
@@ -1554,7 +1554,7 @@ fn only_independent_anchored_functions_keep_their_scores() {
         assert!(r.file_count_at_selection >= 2);
         assert_eq!(
             r.diversity_factor,
-            1.0 / (1.0 + 0.5 * f64::from(r.file_count_at_selection))
+            1.0 / diversity_divisor(r.file_count_at_selection)
         );
     }
 }
@@ -1584,7 +1584,7 @@ fn unknown_selected_range_prevents_later_waivers() {
         .expect("ranking trace");
     assert_eq!(
         (r.file_count_at_selection, r.diversity_factor),
-        (1, 1.0 / 1.5)
+        (1, 1.0 / 1.2)
     );
 }
 
@@ -1718,4 +1718,169 @@ fn ranking_traces_default_omitted_evidence_fields() {
     assert_eq!(ranking.path_bonus, 0.0);
     assert_eq!(ranking.file_support_bonus, 0.0);
     assert_eq!(ranking.file_support_count, 0);
+}
+
+#[test]
+fn expanded_test_paths_and_integration_test_override() {
+    let none = Roles::default();
+    for test_path in [
+        "src/testcases/Foo.java",
+        "pkg/unittests/bar.py",
+        "pkg/Foo.Tests/Bar.cs",
+        "test/Vault.t.sol",
+        "src/RouterTest.java",
+        "src/TestRouter.java",
+        "src/RouterTests.cs",
+    ] {
+        assert_eq!(
+            Roles::from_path(test_path).factor(none),
+            0.55,
+            "{test_path}"
+        );
+    }
+    // Lowercase "test" prefix like Testing or testdata must not trigger CamelCase Test[A-Z]*.
+    assert_eq!(Roles::from_path("src/Testify.java").factor(none), 1.0);
+    assert_eq!(Roles::from_path("src/contest.rs").factor(none), 1.0);
+
+    let roles = Roles::from_path("tests/RouterTest.java");
+    let intent = QueryFeatures::new("integration tests for router");
+    assert_eq!(
+        roles.factor(Roles::overrides(&intent, &QueryFilter::default())),
+        1.0
+    );
+}
+
+#[test]
+fn lexical_matcher_matches_inflections_and_weights_rare_terms_higher() {
+    let query = QueryFeatures::new("how does compressed cache handle ethereum headers");
+    let common_a = fixture_hit(
+        "common_a",
+        1,
+        "src/a.rs",
+        0.8,
+        1,
+        Content::Code("fn cache_entry() { /* cache */ }".into()),
+        Some(code(SymbolType::Function, "cache_entry", None)),
+    );
+    let common_b = fixture_hit(
+        "common_b",
+        2,
+        "src/b.rs",
+        0.8,
+        2,
+        Content::Code("fn caching_layer() { /* cache */ }".into()),
+        Some(code(SymbolType::Function, "caching_layer", None)),
+    );
+    let rare = fixture_hit(
+        "rare",
+        3,
+        "src/c.rs",
+        0.8,
+        3,
+        Content::Code("fn compress_ethereum_header() { /* cache */ }".into()),
+        Some(code(SymbolType::Function, "compress_ethereum_header", None)),
+    );
+    let bonuses = compute_lexical_bonuses(&[common_a, common_b, rare], &query, 0.28);
+    assert!(bonuses[2] > bonuses[0]);
+    assert!(bonuses[2] > bonuses[1]);
+    assert!(bonuses[1] > 0.0, "inflection caching<->cache must match");
+}
+
+#[test]
+fn seed_reference_boost_promotes_cited_compact_symbol_and_skips_oversized() {
+    let seed = with_range(
+        fixture_hit(
+            "seed",
+            1,
+            "src/dispatcher.rs",
+            1.0,
+            1,
+            Content::Code(
+                "fn dispatch() { ConsensusState::verify(); HugeGodClass::run(); }".into(),
+            ),
+            Some(code(SymbolType::Function, "dispatch", None)),
+        ),
+        0,
+        80,
+    );
+    let cited = with_range(
+        fixture_hit(
+            "cited",
+            2,
+            "src/state.rs",
+            0.55,
+            5,
+            Content::Code("struct ConsensusState { height: u64 }".into()),
+            Some(code(SymbolType::Class, "ConsensusState", None)),
+        ),
+        0,
+        200,
+    );
+    let oversized = with_range(
+        fixture_hit(
+            "oversized",
+            3,
+            "src/god.rs",
+            0.55,
+            4,
+            Content::Code("struct HugeGodClass {}".into()),
+            Some(code(SymbolType::Class, "HugeGodClass", None)),
+        ),
+        0,
+        MAX_REF_TARGET_BYTES + 100,
+    );
+    let uncited = with_range(
+        fixture_hit(
+            "uncited",
+            4,
+            "src/other.rs",
+            0.60,
+            3,
+            Content::Code("struct UnrelatedHelper {}".into()),
+            Some(code(SymbolType::Class, "UnrelatedHelper", None)),
+        ),
+        0,
+        100,
+    );
+    let out = run(
+        "dispatch verification",
+        vec![seed, uncited, oversized, cited],
+        &QueryFilter::default(),
+        4,
+    );
+    let ids: Vec<_> = out.iter().map(|h| h.entity.id().as_str()).collect();
+    assert_eq!(ids[0], "seed", "seed must stay #1 due to 0.95*seed cap");
+    assert_eq!(
+        ids[1], "cited",
+        "cited compact symbol should outrank uncited and oversized"
+    );
+    let oversized_pos = ids
+        .iter()
+        .position(|&id| id == "oversized")
+        .expect("oversized");
+    let uncited_pos = ids.iter().position(|&id| id == "uncited").expect("uncited");
+    assert!(
+        oversized_pos > uncited_pos,
+        "oversized target must not receive ref boost"
+    );
+}
+
+#[test]
+fn piecewise_file_decay_softens_first_two_and_steepens_beyond_two() {
+    assert_eq!(diversity_divisor(0), 1.0);
+    assert_eq!(diversity_divisor(1), 1.2);
+    assert_eq!(diversity_divisor(2), 1.4);
+    assert!((diversity_divisor(3) - 1.85).abs() < 1e-12);
+    assert!((diversity_divisor(4) - 2.30).abs() < 1e-12);
+}
+
+#[test]
+fn enclosing_parent_is_protected_from_child_file_decay() {
+    let hits = vec![
+        scored_symbol_at("child_fn", 1, SymbolType::Function, 10, 30, 1.0),
+        hit("peer", 2, "other.py", 0.88, 2, None),
+        scored_symbol_at("ParentClass", 3, SymbolType::Class, 0, 100, 0.90),
+    ];
+    let out = run("behavior", hits, &QueryFilter::default(), 2);
+    assert_eq!(out[0].entity.id().as_str(), "ParentClass");
 }
