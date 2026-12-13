@@ -116,21 +116,21 @@ fn overlapping_python_fragments_preserve_the_entire_entity() {
     };
 
     let source = TextSource {
-        relative_path: SourcePath::new("example.py").expect("path"),
-        formats: vec![FileFormat::Python],
-        text: format!(
+        relative_path: std::path::Path::new("example.py"),
+        formats: &[FileFormat::Python],
+        text: &format!(
             "class Boundary:\n{}",
             "    def visit(self):\n        return self.attribute_name\n".repeat(80)
         ),
     };
-    let extraction = extract_for_indexing(&source, ChunkOptions::default()).expect("extraction");
+    let extraction = extract_for_indexing(source, ChunkOptions::default()).expect("extraction");
     let mut partial_starts = 0;
     for entity in extraction.fragments {
         let Content::Code(text) = entity.content else {
             continue;
         };
         for fragment in entity.fragments {
-            let Range::Byte(bytes) = fragment.range else {
+            let Range::Byte(bytes) = fragment else {
                 continue;
             };
             let start = usize::try_from(bytes.start_offset()).expect("start");

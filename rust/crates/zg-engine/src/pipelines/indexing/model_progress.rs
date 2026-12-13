@@ -27,6 +27,7 @@ pub(super) fn for_extraction(
         if resume {
             reporter.report(IndexProgress {
                 phase: IndexProgressPhase::Indexing,
+                setup_warning: None,
                 files_total: None,
                 files_indexed: None,
                 files_failed: None,
@@ -79,6 +80,7 @@ fn index_progress(progress: ModelProgress, concurrency: Option<usize>) -> IndexP
     };
     IndexProgress {
         phase: IndexProgressPhase::Indexing,
+        setup_warning: None,
         files_total: None,
         files_indexed: None,
         files_failed: None,
@@ -160,6 +162,7 @@ mod tests {
         });
         reporter.report(IndexProgress {
             phase: IndexProgressPhase::Indexing,
+            setup_warning: None,
             files_total: Some(2),
             files_indexed: Some(1),
             files_failed: Some(0),

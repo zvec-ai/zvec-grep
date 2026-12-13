@@ -353,10 +353,8 @@ mod tests {
                     "root": root.path(),
                     "embedding": "qwen/text-embedding-v4",
                     "endpoint": "https://embedding.example.test/v1",
-                    "globs": [
-                        {"pattern": "*.rs", "caseInsensitive": false},
-                        {"pattern": "!target/**", "caseInsensitive": false}
-                    ]
+                    "globs": [{"pattern":"*.rs"}, {"pattern":"!target/**"}],
+                    "ftsExtraParams": {"stemmer_lang": "english", "min_length": 2}
                 })
                 .as_object()
                 .expect("arguments")
@@ -387,10 +385,12 @@ mod tests {
                 }
                 let arguments = retry.arguments.as_mut().expect("arguments");
                 if reorder_nested {
-                    for rule in arguments["globs"].as_array_mut().expect("rules") {
-                        let fields = rule.as_object().expect("rule").clone();
-                        *rule = serde_json::Value::Object(fields.into_iter().rev().collect());
-                    }
+                    let params = arguments["ftsExtraParams"]
+                        .as_object()
+                        .expect("params")
+                        .clone();
+                    arguments["ftsExtraParams"] =
+                        serde_json::Value::Object(params.into_iter().rev().collect());
                 }
                 assert_ne!(
                     serde_json::to_vec(&arguments).expect("reordered JSON"),
@@ -398,16 +398,23 @@ mod tests {
                     "fixture must change serialized key order"
                 );
                 let mut changed_value = retry.clone();
-                changed_value.arguments.as_mut().expect("arguments")["globs"][0]
-                    ["caseInsensitive"] = true.into();
+                changed_value.arguments.as_mut().expect("arguments")["globs"][0]["pattern"] =
+                    "*.go".into();
                 let mut changed_array = retry.clone();
                 changed_array.arguments.as_mut().expect("arguments")["globs"]
                     .as_array_mut()
                     .expect("rules")
                     .reverse();
                 for changed in [changed_value, changed_array] {
-                    let error = client.call_tool_once(changed).await.expect_err("changed request");
-                    assert!(error.to_string().contains("Invalid or expired requestState"));
+                    let error = client
+                        .call_tool_once(changed)
+                        .await
+                        .expect_err("changed request");
+                    assert!(
+                        error
+                            .to_string()
+                            .contains("Invalid or expired requestState")
+                    );
                 }
                 let CallToolResponse::Complete(result) = client
                     .call_tool_once(retry)

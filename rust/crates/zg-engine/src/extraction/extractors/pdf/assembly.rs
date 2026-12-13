@@ -3,8 +3,7 @@
 use super::{PdfMarkdownSource, service::check};
 use crate::{
     EngineError,
-    domain::{FileFormat, PdfBlock, PdfRect, PdfSourceMap, PdfSourcePart, SourcePath},
-    extraction::TextSource,
+    domain::{PdfBlock, PdfRect, PdfSourceMap, PdfSourcePart},
 };
 use liteparse::{
     LiteParse, LiteParseConfig, OutputFormat, stages,
@@ -27,7 +26,6 @@ pub(super) fn parser() -> LiteParse {
 pub(super) fn finish(
     mut pages: Vec<Page>,
     outline: Vec<OutlineTarget>,
-    path: SourcePath,
     signal: &CancellationToken,
 ) -> Result<PdfMarkdownSource, EngineError> {
     check(signal)?;
@@ -117,11 +115,7 @@ pub(super) fn finish(
     }
     Ok(PdfMarkdownSource {
         warnings: Vec::new(),
-        text: TextSource {
-            relative_path: path,
-            formats: vec![FileFormat::Pdf],
-            text,
-        },
+        text,
         source_map,
     })
 }

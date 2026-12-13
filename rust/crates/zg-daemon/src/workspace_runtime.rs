@@ -87,6 +87,8 @@ struct CachedIndexStatus {
     /// Invalidating a snapshot does not repair the unfinished files it observed.
     needs_repair: bool,
     job: Option<(uuid::Uuid, JobState)>,
+    /// Watcher reconciliation can replace the active job before a client polls.
+    last_manual_job: Option<uuid::Uuid>,
 }
 
 impl CachedIndexStatus {
@@ -1082,6 +1084,14 @@ impl IndexOperationProvider for WorkspaceRuntimeManager {
             .map_err(WorkspaceRuntimeError::into_engine_error)
     }
 
+    fn index_warnings(&self, root: &Path) -> Option<(String, Vec<String>)> {
+        let canonical_root = std::fs::canonicalize(root).ok()?;
+        let runtime = lock(&self.inner.runtimes).get(&canonical_root).cloned()?;
+        let id = lock(&runtime.index_status).last_manual_job?;
+        let warnings = self.inner.scheduler.warnings(id);
+        (!warnings.is_empty()).then(|| (id.to_string(), warnings))
+    }
+
     fn runtime_snapshot(&self, root: &Path) -> Option<IndexRuntimeSnapshot> {
         let canonical_root = std::fs::canonicalize(root).ok()?;
         let runtime = lock(&self.inner.runtimes).get(&canonical_root).cloned()?;
@@ -1927,6 +1937,7 @@ mod tests {
         running.on_progress.expect("scheduler reporter").report(
             zg_engine::api::index::progress::IndexProgress {
                 phase: zg_engine::api::index::progress::IndexProgressPhase::Indexing,
+                setup_warning: None,
                 files_total: Some(7),
                 files_indexed: Some(2),
                 files_failed: Some(0),
@@ -2454,6 +2465,7 @@ mod tests {
                 ..ScanRulesUpdate::default()
             },
             fts: Some(fts),
+            auto_code_filter: Some(false),
             graph_indexing: Some(true),
             ..IndexOptions::default()
         }
@@ -2493,6 +2505,7 @@ mod tests {
             let calls = executor.calls.lock().expect("calls");
             assert_eq!(calls[1].embedding_concurrency, Some(8));
             assert_eq!(calls[1].fts.as_ref(), Some(&fts));
+            assert_eq!(calls[1].auto_code_filter, Some(false));
             let watched = &calls[2];
             assert_eq!(
                 watched,

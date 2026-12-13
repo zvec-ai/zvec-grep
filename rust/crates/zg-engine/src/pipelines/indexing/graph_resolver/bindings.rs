@@ -14,7 +14,7 @@
 #[cfg(test)]
 mod tests;
 use super::{
-    AliasBinding, ClassScope, Entry, HashSet, IndexStore, NameIndexEntry, Outcome, Resolution,
+    AliasBinding, Entry, HashSet, IndexStore, NameIndexEntry, Outcome, Resolution,
     ResolutionSnapshot, Rule, RuleCaches, StoredPendingRef, SymbolType, alias_target_file,
     bind_hierarchy_member, collect_base_scopes, declares_in, importing_dir, is_type_scope,
     member_resolution, shadows_import, visible_scopes,
@@ -888,7 +888,7 @@ pub(super) fn resolve(
         };
         owner = next;
     }
-    resolve_member(store, snapshot, stored, hits, &owner)
+    resolve_member(store, snapshot, stored, hits, &owner, caches)
 }
 
 fn resolve_member(
@@ -897,6 +897,7 @@ fn resolve_member(
     stored: &StoredPendingRef,
     hits: &[&NameIndexEntry],
     owner: &NameIndexEntry,
+    caches: &mut RuleCaches,
 ) -> crate::EngineResult<Option<Resolution>> {
     let own: Vec<_> = hits
         .iter()
@@ -922,14 +923,22 @@ fn resolve_member(
     if stored.language == "go" {
         return Ok(None);
     }
-    let root = ClassScope::at(
+    let root = caches.class_scope(
         snapshot,
         owner.qualified_name.clone(),
         Some(owner.file_id),
         &stored.language,
     );
     let mut scopes = vec![root.clone()];
-    let branched = collect_base_scopes(store, snapshot, &root, &mut scopes, &stored.language, 8)?;
+    let branched = collect_base_scopes(
+        store,
+        snapshot,
+        caches,
+        &root,
+        &mut scopes,
+        &stored.language,
+        8,
+    )?;
     let hierarchy_hits: Vec<_> = hits
         .iter()
         .filter(|hit| {

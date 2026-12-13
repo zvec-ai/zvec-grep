@@ -245,6 +245,7 @@ async fn stream_index(
         let _guard = signal.clone().drop_guard();
         let initial = zg_engine::api::index::progress::IndexProgress {
             phase: zg_engine::api::index::progress::IndexProgressPhase::Indexing,
+            setup_warning: None,
             files_total: None,
             files_indexed: None,
             files_failed: None,

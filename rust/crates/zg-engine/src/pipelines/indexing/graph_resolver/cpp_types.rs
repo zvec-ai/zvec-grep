@@ -375,6 +375,7 @@ fn member(
     owner: &NameIndexEntry,
     name: &str,
     arity: Option<usize>,
+    caches: &mut RuleCaches,
 ) -> crate::EngineResult<Option<NameIndexEntry>> {
     let Some(hits) = snapshot.lookup_candidates(name) else {
         return Ok(None);
@@ -392,7 +393,7 @@ fn member(
         entity: Some(owner.entity_id.clone()),
     };
     let mut scopes = vec![root.clone()];
-    let branched = collect_base_scopes(store, snapshot, &root, &mut scopes, "cpp", 8)?;
+    let branched = collect_base_scopes(store, snapshot, caches, &root, &mut scopes, "cpp", 8)?;
     let mut inherited = None;
     for scope in scopes {
         let declarations = hits
@@ -515,7 +516,7 @@ fn expression_type(
                 let Some(name) = function.child_by_field_name("field") else {
                     return Ok(None);
                 };
-                return match member(store, snapshot, owner, text(name), arity)? {
+                return match member(store, snapshot, owner, text(name), arity, caches)? {
                     Some(function) => {
                         return_type(store, snapshot, caches, &function, remaining - 1)
                     }
@@ -625,6 +626,7 @@ pub(super) fn resolve_receiver(
         owner,
         &stored.name_tail,
         stored.reference.arity,
+        caches,
     )?;
     Ok(Some(target.map_or(Outcome::Deferred, |hit| {
         Outcome::Resolved {

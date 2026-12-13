@@ -907,7 +907,7 @@ fn full_toolset_exposes_lifecycle_tools_and_runs_managed_rg() -> Result<(), Box<
             "name": "zvec_grep_search",
             "arguments": {
                 "root": workspace.path(),
-                "fts": "resident",
+                "fts": ["resident"],
                 "autoUpdate": false
             }
         }
@@ -933,7 +933,7 @@ fn full_toolset_exposes_lifecycle_tools_and_runs_managed_rg() -> Result<(), Box<
     let wait_search = json!({
         "jsonrpc": "2.0", "id": 8, "method": "tools/call",
         "params": { "name": "zvec_grep_search", "arguments": {
-            "root": workspace.path(), "fts": "freshnessbarrier",
+            "root": workspace.path(), "fts": ["freshnessbarrier"],
             "autoUpdate": false, "freshness": "wait_for_fresh"
         } }
     });
@@ -963,7 +963,7 @@ fn full_toolset_exposes_lifecycle_tools_and_runs_managed_rg() -> Result<(), Box<
     let background_search = json!({
         "jsonrpc": "2.0", "id": 9, "method": "tools/call",
         "params": { "name": "zvec_grep_search", "arguments": {
-            "root": workspace.path(), "fts": "freshnessbarrier"
+            "root": workspace.path(), "fts": ["freshnessbarrier"]
         } }
     });
     let response = post_json(port, Some(&session), &background_search.to_string())?;
@@ -1201,7 +1201,7 @@ fn search_uses_workspace_runtime(toolset: &str) -> Result<(), Box<dyn Error>> {
             &json!({
                 "jsonrpc": "2.0", "id": 2, "method": "tools/call",
                 "params": { "name": "zvec_grep_search", "arguments": {
-                    "root": root, "fts": query, "freshness": freshness,
+                    "root": root, "fts": [query], "freshness": freshness,
                     "autoUpdate": auto_update
                 } }
             })
@@ -1492,7 +1492,7 @@ fn direct_writes_retire_daemon_read_sessions() -> Result<(), Box<dyn Error>> {
             &json!({
                 "jsonrpc": "2.0", "id": 2, "method": "tools/call",
                 "params": { "name": "zvec_grep_search", "arguments": {
-                    "root": workspace.path(), "fts": query, "autoUpdate": false
+                    "root": workspace.path(), "fts": [query], "autoUpdate": false
                 } }
             })
             .to_string(),
@@ -1640,7 +1640,7 @@ fn indexed_fragment_coordinates_survive_direct_server_and_mcp() -> Result<(), Bo
         let reply = bridge.request(&json!({
             "jsonrpc": "2.0", "id": 2, "method": "tools/call",
             "params": { "name": "zvec_grep_search", "arguments": {
-                "root": workspace.path(), "fts": "linenumberprobe", "autoUpdate": false, "preview": preview
+                "root": workspace.path(), "fts": ["linenumberprobe"], "autoUpdate": false, "preview": preview
             } }
         }))?;
         assert_eq!(reply["result"]["isError"], false, "{reply}");

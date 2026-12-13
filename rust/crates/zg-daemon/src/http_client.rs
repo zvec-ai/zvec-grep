@@ -433,6 +433,7 @@ mod tests {
             stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n").await.expect("response headers");
             let progress = IndexStreamEvent::Progress(IndexProgress {
                 phase: IndexProgressPhase::Indexing,
+                setup_warning: None,
                 files_total: Some(9),
                 files_indexed: Some(2),
                 files_failed: None,
