@@ -38,7 +38,7 @@ use crate::{
     },
     extraction::{
         ExtractedEntity, ExtractionOperation, ExtractionRequest, ExtractionService,
-        vector_content_for_fragment,
+        vector_content_for_fragment_with_path,
     },
     file_selection::ScanPolicy,
     models::{
@@ -1178,7 +1178,11 @@ async fn prepare_candidate(
             ))
         })
         .collect::<Result<HashMap<_, _>, EngineError>>()?;
-    let mut fragments = prepare_fragments(&bound.entities, chunk_options.max_chunk_chars)?;
+    let mut fragments = prepare_fragments(
+        &bound.entities,
+        file.relative_path().as_path(),
+        chunk_options.max_chunk_chars,
+    )?;
     for fragment in &mut fragments {
         fragment.model = owners[&fragment.entity_id].clone();
     }
@@ -1265,11 +1269,13 @@ fn model_for_content<'a>(
 
 fn prepare_fragments(
     entities: &[Entity],
+    relative_path: &Path,
     max_chars: Option<usize>,
 ) -> Result<Vec<PreparedFragment>, EngineError> {
     entities
         .iter()
         .flat_map(|entity| {
+            let code_path = (entity.content().kind() == ContentKind::Code).then_some(relative_path);
             entity.fragments().iter().map(move |fragment| {
                 let content = match (fragment.range.clone(), entity.content()) {
                     (Range::Full, content) => Cow::Borrowed(content),
@@ -1294,10 +1300,11 @@ fn prepare_fragments(
                     model: String::new(),
                     entity_id: entity.id().clone(),
                     fragment_id: fragment.id.clone(),
-                    fts_text: lexical_text(&content, entity.metadata()),
-                    embedding_content: vector_content_for_fragment(
+                    fts_text: lexical_text(&content, entity.metadata(), code_path),
+                    embedding_content: vector_content_for_fragment_with_path(
                         &content,
                         entity.metadata(),
+                        code_path,
                         max_chars,
                     ),
                 })
@@ -1306,8 +1313,19 @@ fn prepare_fragments(
         .collect()
 }
 
-fn lexical_text(content: &Content, metadata: Option<&EntityMetadata>) -> String {
+fn lexical_text(
+    content: &Content,
+    metadata: Option<&EntityMetadata>,
+    code_path: Option<&Path>,
+) -> String {
     let mut output = String::new();
+    if let Some(path) = code_path {
+        let normalized = path.to_string_lossy().replace('\\', "/");
+        if !normalized.trim().is_empty() {
+            output.push_str(normalized.trim());
+            output.push('\n');
+        }
+    }
     if let Some(metadata) = metadata {
         match metadata {
             EntityMetadata::Code(code) => {
@@ -2712,8 +2730,12 @@ mod tests {
                 panic!("code content expected");
             };
             assert!(!content.contains("recallneedle"));
-            let prepared =
-                prepare_fragments(&bound.entities, options.max_chunk_chars).expect("index inputs");
+            let prepared = prepare_fragments(
+                &bound.entities,
+                source.relative_path,
+                options.max_chunk_chars,
+            )
+            .expect("index inputs");
             assert!(!prepared.is_empty());
             for item in prepared {
                 assert!(item.fts_text.contains("recallneedle"), "{format:?}");
@@ -2771,8 +2793,12 @@ mod tests {
                 );
             }
         }
-        let prepared =
-            prepare_fragments(&bound.entities, options.max_chunk_chars).expect("embedding inputs");
+        let prepared = prepare_fragments(
+            &bound.entities,
+            source.relative_path,
+            options.max_chunk_chars,
+        )
+        .expect("embedding inputs");
         assert_eq!(
             prepared.len(),
             bound
@@ -3416,7 +3442,8 @@ mod tests {
         )
         .expect("entity");
         let entities = vec![entity];
-        let mut fragments = prepare_fragments(&entities, None).expect("prepare both projections");
+        let mut fragments = prepare_fragments(&entities, Path::new("README.md"), None)
+            .expect("prepare both projections");
         for (fragment, body) in fragments.iter_mut().zip(bodies) {
             assert_eq!(fragment.fts_text, format!("Heading\nParent\n{body}\n"));
             let [Content::Text(embedding)] = fragment.embedding_content.as_slice() else {

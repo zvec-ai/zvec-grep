@@ -23,7 +23,9 @@ pub(crate) use types::ExtractionOutput;
 pub(crate) use types::TextSource;
 
 // Embedding inputs.
+#[cfg(test)]
 pub(crate) use embedding_input::vector_content_for_fragment;
+pub(crate) use embedding_input::vector_content_for_fragment_with_path;
 
 // Code outlines.
 pub(crate) use extractors::code::code_outline;
@@ -35,7 +37,7 @@ pub(crate) use extractors::code::graph::PYTHON_UNBOUND_TYPE;
 pub(crate) use extractors::code::graph::PartitionedGraph;
 
 // Helpers shared by the format-specific extractors.
-use embedding_input::chunk_options_for_metadata;
+use embedding_input::{chunk_options_for_metadata, chunk_options_for_metadata_with_path};
 
 // Test support.
 #[cfg(test)]

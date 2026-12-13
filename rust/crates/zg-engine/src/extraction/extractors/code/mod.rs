@@ -29,8 +29,8 @@ use self::graph::{
 };
 use super::plain_text::extract_plain_text_entities;
 use crate::extraction::{
-    ChunkOptions, ExtractedEntity, ExtractionOutput, TextSource, chunk_options_for_metadata,
-    chunking::text_fragments,
+    ChunkOptions, ExtractedEntity, ExtractionOutput, TextSource,
+    chunk_options_for_metadata_with_path, chunking::text_fragments,
 };
 
 const DEFAULT_CODE_CHUNK_CHARS: usize = 3_600;
@@ -1029,8 +1029,12 @@ fn append_entity(
     output: &mut Vec<ExtractedEntity>,
 ) {
     let metadata = code_entity_metadata(entity);
-    let (content_max, content_overlap) =
-        chunk_options_for_metadata(max_chars, overlap_chars, Some(&metadata));
+    let (content_max, content_overlap) = chunk_options_for_metadata_with_path(
+        max_chars,
+        overlap_chars,
+        Some(&metadata),
+        Some(source.relative_path),
+    );
     let range = TextRange::from_coordinates(
         entity.node.start_byte(),
         entity.end_node.end_byte(),
@@ -1140,6 +1144,12 @@ fn append_code_gaps(
         return;
     }
 
+    let (gap_max, gap_overlap) = chunk_options_for_metadata_with_path(
+        max_chars,
+        overlap_chars,
+        None,
+        Some(source.relative_path),
+    );
     let line_offsets = line_byte_offsets(source.text);
     for (start, end) in gaps {
         let gap = &source.text[start..end];
@@ -1148,7 +1158,7 @@ fn append_code_gaps(
             continue;
         }
         let text_start = start + (gap.len() - gap.trim_start().len());
-        let chunks = extract_plain_text_entities(text, max_chars, overlap_chars);
+        let chunks = extract_plain_text_entities(text, gap_max, gap_overlap);
         let remapped = remap_script_block_entities(source, chunks, &line_offsets, text_start);
         output.extend(remapped);
     }
