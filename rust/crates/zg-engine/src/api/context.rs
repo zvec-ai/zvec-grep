@@ -376,8 +376,18 @@ pub mod result {
 
     #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
     pub struct SearchFusionTrace {
+        /// Emission position after fusion and any sibling expansion.
+        /// Sibling expansion rewrites this for the hits it reorders, so on
+        /// an expanded result it is not the plain fused rank.
         pub rank: usize,
+        /// Fused score. Sibling expansion rewrites this for promoted hits
+        /// (interpolated to their promoted position), so scores are
+        /// comparable across hits only on unexpanded results.
         pub score: f64,
+        /// True when sibling expansion promoted this hit into the head
+        /// window of the fused cut; hits keeping their plain fused ordering
+        /// carry `false`.
+        #[serde(default)]
         pub forced: bool,
     }
 

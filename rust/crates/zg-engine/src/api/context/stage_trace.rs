@@ -26,6 +26,9 @@ pub(crate) struct CandidateStages {
     pub(crate) recall: BTreeMap<String, usize>,
     pub(crate) merged: bool,
     pub(crate) rrf_rank: Option<usize>,
+    /// Position in the loaded list. Sibling expansion may reorder the list
+    /// between fusion and loading, so on expanded results this can differ
+    /// from `rrf_rank`.
     pub(crate) loaded_rrf_rank: Option<usize>,
     pub(crate) loaded_range: Option<StageRange>,
     pub(crate) static_rank: Option<usize>,

@@ -6,6 +6,8 @@ pub(super) mod path_filter;
 mod pipeline;
 mod ranking;
 pub(crate) mod service;
+mod shape;
+mod sibling;
 mod stage_trace;
 pub(crate) mod storage;
 
