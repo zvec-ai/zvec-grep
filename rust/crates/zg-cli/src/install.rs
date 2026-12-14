@@ -2176,6 +2176,13 @@ fn read_if_exists(path: &Path) -> Result<String, io::Error> {
 
 fn atomic_write(path: &Path, content: &str) -> Result<(), InstallError> {
     let target = resolve_atomic_target(path, &mut HashSet::new())?;
+    let mut temporary = stage_atomic_write(&target, content)?;
+    fs::rename(&temporary, target)?;
+    temporary.disable_cleanup(true);
+    Ok(())
+}
+
+fn stage_atomic_write(target: &Path, content: &str) -> io::Result<tempfile::TempPath> {
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -2185,21 +2192,17 @@ fn atomic_write(path: &Path, content: &str) -> Result<(), InstallError> {
         std::process::id(),
         Uuid::new_v4()
     ));
-    let result = (|| -> Result<(), io::Error> {
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        let mut file = options.open(&temporary)?;
-        file.write_all(content.as_bytes())?;
-        file.sync_all()?;
-        if let Ok(metadata) = fs::metadata(&target) {
-            fs::set_permissions(&temporary, metadata.permissions())?;
-        }
-        fs::rename(&temporary, &target)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary);
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)?;
+    let temporary = tempfile::TempPath::try_from_path(temporary)?;
+    file.write_all(content.as_bytes())?;
+    file.sync_all()?;
+    if let Ok(metadata) = fs::metadata(target) {
+        file.set_permissions(metadata.permissions())?;
     }
-    result.map_err(InstallError::Io)
+    Ok(temporary)
 }
 
 fn resolve_atomic_target(
