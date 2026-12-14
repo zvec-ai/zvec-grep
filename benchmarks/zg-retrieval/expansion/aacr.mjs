@@ -6,6 +6,7 @@ import { prepareCorpus } from "../core/corpus.mjs";
 import { REMOTE_EMBEDDING_MODEL } from "../core/embedding.mjs";
 import { fileHash, objectHash, run, sha256 } from "../core/io.mjs";
 import { indexSelectionArguments } from "../engines/zg/run.mjs";
+import { AACR_LOOKUP_CONTROLS } from "./config.mjs";
 
 const SHA256 = /^[a-f0-9]{64}$/;
 const EMPTY_MODEL_MANIFEST_SHA256 = objectHash([]);
@@ -54,13 +55,16 @@ export async function aacrModelArtifactManifest(cache) {
 }
 
 export function validateAacrLock(lock) {
-  assert.equal(lock.suite, "aacr7");
+  assert.equal(lock.suite, "aacr");
   assert.deepEqual(
     lock.tasks.map((t) => t.id),
-    ["Q02", "Q03", "Q04", "Q05", "Q07", "Q09", "E01"],
+    ["Q02", "Q03", "Q04", "Q05", "Q07", "Q09", "E01", "Q100", "Q42", "Q213"],
   );
-  assert.equal(lock.repositories.length, 4);
-  assert.equal(new Set(lock.repositories.map(aacrCorpusId)).size, 4);
+  assert.equal(lock.repositories.length, 7);
+  assert.equal(
+    new Set(lock.repositories.map(aacrCorpusId)).size,
+    lock.repositories.length,
+  );
   for (const repo of lock.repositories) {
     assert.match(repo.repository, /^[\w.-]+\/[\w.-]+$/);
     assert.match(repo.commit, /^[a-f0-9]{40}$/);
@@ -75,7 +79,7 @@ export function validateAacrLock(lock) {
     );
     assert.equal(
       task.evaluation_role ?? "semantic",
-      task.id === "Q09" ? "lookup_control" : "semantic",
+      AACR_LOOKUP_CONTROLS.includes(task.id) ? "lookup_control" : "semantic",
     );
   }
   assert.equal(lock.index_selection.content, "code");

@@ -17,6 +17,7 @@ import { summarizeIndexCounts } from "../../benchmarks/zg-retrieval/core/index-c
 import { summarizeIndexSettings } from "../../benchmarks/zg-retrieval/core/index-settings.mjs";
 import { pilotCorpusIds } from "../../benchmarks/zg-retrieval/expansion/datasets.mjs";
 import {
+  AACR_LOOKUP_CONTROLS,
   PILOT_FILE_RECALL_METRICS,
   PILOT_QA_SCORING,
   PILOT_SUITES,
@@ -70,6 +71,10 @@ const models = {
   ...Object.fromEntries(
     Object.entries(PILOT_SUITES).map(([name, config]) => [name, config.model]),
   ),
+};
+const aacrScope = {
+  run_queries: PILOT_SUITES.aacr.taskCount,
+  semantic_queries: PILOT_SUITES.aacr.taskCount - AACR_LOOKUP_CONTROLS.length,
 };
 const readTrustedJson = async (path) =>
   JSON.parse(await readFile(new URL(path, import.meta.url), "utf8"));
@@ -155,18 +160,27 @@ const report = {
     })),
   ),
 };
-addPilotQa(report, "aacr", 6);
+addPilotQa(report, "aacr", aacrScope.semantic_queries);
+
+function addAacrLookupControls(value) {
+  const rows = value.rows.filter((row) => row.suite === "aacr");
+  for (const row of rows) {
+    const [lookup_control, ...additional_lookup_controls] =
+      AACR_LOOKUP_CONTROLS.map((task_id) => ({
+        task_id,
+        baseline: { file_recall_at_10: 1, entity_recall_at_10: 1 },
+        candidate: { file_recall_at_10: 1, entity_recall_at_10: 1 },
+      }));
+    Object.assign(row, { lookup_control, additional_lookup_controls });
+  }
+  return rows;
+}
 
 function sixSuiteReport(profile = "small") {
   const value = structuredClone(report);
   value.schema_version = 3;
-  value.aacr_scope = { run_queries: 7, semantic_queries: 6 };
-  for (const row of value.rows.filter((row) => row.suite === "aacr"))
-    row.lookup_control = {
-      task_id: "Q09",
-      baseline: { file_recall_at_10: 1, entity_recall_at_10: 1 },
-      candidate: { file_recall_at_10: 1, entity_recall_at_10: 1 },
-    };
+  value.aacr_scope = { ...aacrScope };
+  addAacrLookupControls(value);
   value.pdf_identity = pdfComparisonIdentity(pdfReport(undefined, 1, profile));
   for (const mode of ["hybrid", "fts", "vector"])
     value.rows.push({
@@ -245,6 +259,8 @@ test("current pinned workflow requires all eighteen rows and validates PDF ident
   await publish(x);
   assert.match(x.messages()[0][1].body, /✅ Complete/);
   assert.match(x.messages()[0][1].body, /ViDoRe v3 HR · PDF/);
+  for (const taskId of ["Q09", "Q213"])
+    assert.ok(x.messages()[0][1].body.includes(`| ${taskId} | hybrid |`));
   assert.match(x.messages()[0][1].body, /Page nDCG@10/);
   assert.match(
     x.messages()[0][1].body,
@@ -704,9 +720,9 @@ test("AACR Entity diagnostics exclude the lookup control on either side", () => 
     const invalid = structuredClone(report);
     const group = invalid.rows.find((row) => row.suite === "aacr")
       .entity_diagnostic[side];
-    group.entity.metric_task_counts.recall_at_10 = 7;
+    group.entity.metric_task_counts.recall_at_10 = aacrScope.run_queries;
     assert.throws(() => validateComparison(invalid, request), /scored count/);
-    group.eligible_tasks = 7;
+    group.eligible_tasks = aacrScope.run_queries;
     assert.throws(() => validateComparison(invalid, request), /eligible count/);
   }
 });
@@ -720,7 +736,7 @@ test("schema 1 rejects schema 2 fields even when only one is present", async (t)
     baseline: { file_recall_at_10: 1, entity_recall_at_10: 1 },
     candidate: { file_recall_at_10: 0, entity_recall_at_10: 0 },
   };
-  invalid.aacr_scope = { run_queries: 7, semantic_queries: 6 };
+  invalid.aacr_scope = { ...aacrScope };
   await x.write("comparison/summary.json", invalid);
   await publish(x);
   assert.match(x.comments[0].body, /Failed \/ incomplete/);
@@ -731,43 +747,53 @@ test("schema 1 rejects schema 2 fields even when only one is present", async (t)
   assert.throws(() => validateComparison(invalid, request), /aacr_scope/);
 });
 
-test("schema 2 publishes separate Q09 scores and requires both sides in every mode", async (t) => {
+test("schema 2 publishes each lookup control and requires both sides in every mode", async (t) => {
   const x = await fixture(t);
   const updated = structuredClone(report);
   updated.schema_version = 2;
-  updated.aacr_scope = { run_queries: 7, semantic_queries: 6 };
-  const controls = updated.rows.filter((row) => row.suite === "aacr");
-  for (const row of controls)
-    row.lookup_control = {
-      task_id: "Q09",
-      baseline: { file_recall_at_10: 1, entity_recall_at_10: 1 },
-      candidate: { file_recall_at_10: 0, entity_recall_at_10: null },
+  updated.aacr_scope = { ...aacrScope };
+  const controls = addAacrLookupControls(updated);
+  for (const row of controls) {
+    row.lookup_control.candidate = {
+      file_recall_at_10: 0,
+      entity_recall_at_10: null,
     };
+  }
   await x.write("comparison/summary.json", updated);
   await publish(x);
   const { body } = x.messages()[0][1];
   assert.match(body, /✅ Complete/);
-  assert.match(
-    body,
-    /7 queries run per mode\. The semantic means cover 6 queries/,
+  assert.ok(
+    body.includes(
+      `${aacrScope.run_queries} queries run per mode. The semantic means cover ${aacrScope.semantic_queries} queries`,
+    ),
   );
   for (const row of controls) {
     assert.ok(
-      body.includes(`| ${row.mode} | 100.00% | 0.00% | 100.00% | N/A |`),
+      body.includes(`| Q09 | ${row.mode} | 100.00% | 0.00% | 100.00% | N/A |`),
     );
-    for (const side of ["baseline", "candidate"]) {
-      const scores = row.lookup_control[side];
-      delete row.lookup_control[side];
-      assert.throws(() => validateComparison(updated, request));
-      row.lookup_control[side] = scores;
-    }
+    assert.ok(
+      body.includes(
+        `| Q213 | ${row.mode} | 100.00% | 100.00% | 100.00% | 100.00% |`,
+      ),
+    );
+    for (const control of [
+      row.lookup_control,
+      ...row.additional_lookup_controls,
+    ])
+      for (const side of ["baseline", "candidate"]) {
+        const scores = control[side];
+        delete control[side];
+        assert.throws(() => validateComparison(updated, request));
+        control[side] = scores;
+      }
   }
-  updated.aacr_scope.semantic_queries = 7;
+  updated.aacr_scope.semantic_queries = aacrScope.run_queries;
   assert.throws(
     () => validateComparison(updated, request),
     /Invalid AACR query counts/,
   );
-  updated.aacr_scope.semantic_queries = 6;
+  updated.aacr_scope.semantic_queries = aacrScope.semantic_queries;
   controls[0].lookup_control.candidate.entity_recall_at_10 = 1.1;
   assert.throws(
     () => validateComparison(updated, request),
@@ -949,7 +975,7 @@ test("the publisher requires every frozen corpus ID while retaining unknown coun
   };
   assert.deepEqual(
     Object.values(corpusIds).map((ids) => ids.length),
-    [11, 6, 1, 20, 4],
+    [11, 6, 1, 20, 7],
   );
   for (const suite of Object.keys(models)) {
     for (const side of ["baseline", "candidate"]) {
