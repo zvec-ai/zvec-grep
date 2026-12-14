@@ -105,6 +105,16 @@ fn external_storage_is_registered_discovered_and_removed_on_drop() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+    let status = String::from_utf8(output.stdout).expect("UTF-8 status");
+    let reported_index_dir = status
+        .lines()
+        .find_map(|line| line.strip_prefix("  Index dir   "))
+        .expect("Index dir status field");
+    assert_eq!(
+        fs::canonicalize(reported_index_dir).expect("reported index dir"),
+        target,
+        "{status}"
+    );
     f.success(&["--index", "--drop", "--mode", "direct"]);
     assert!(f.mapping().is_null());
     let config: Value = serde_json::from_slice(&fs::read(f.config_path()).expect("test fixture"))

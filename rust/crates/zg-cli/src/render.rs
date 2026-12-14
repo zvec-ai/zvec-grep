@@ -757,7 +757,7 @@ See zg --help environment for precedence and Server-mode scope.";
 const STATUS_HELP: &str = r"Usage:
   zg --status [root] [--mode <direct|server|auto>] [--check-ready]
 
-Shows Coverage, Embedding, FTS, and Storage for the nearest workspace.
+Shows Coverage, Embedding, FTS, and Index dir for the nearest workspace.
 Coverage includes the file counts and any non-ready state; unavailable
 statistics are shown as Unavailable with the current state.
 
