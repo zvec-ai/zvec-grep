@@ -406,9 +406,18 @@ struct AltContentFrame {
     branch_selected: bool,
 }
 
+/// Inherited ISO/IEC 29500-3 Markup Compatibility state for parsing sub-fragments
+/// (`oMathPara`, `oMath`, `txbxContent`, footnotes/endnotes) independently.
+#[derive(Debug, Clone, Default)]
+pub struct McSnapshot {
+    pub ignorable_uris: HashSet<String>,
+    pub process_content: HashSet<(String, String)>,
+}
+
 /// Tracks live `xmlns` bindings (for OMML extraction) and ISO/IEC 29500-3 Markup Compatibility.
 #[derive(Debug, Default)]
 pub struct XmlContext {
+    base_mc: McSnapshot,
     scopes: Vec<ElemScope>,
     alt_frames: Vec<AltContentFrame>,
     skip_until_depth: Option<usize>,
@@ -423,6 +432,29 @@ pub enum McAction {
 }
 
 impl XmlContext {
+    /// Construct a fresh [`XmlContext`] seeded with inherited Markup Compatibility declarations.
+    #[must_use]
+    pub fn with_mc_snapshot(base_mc: McSnapshot) -> Self {
+        Self {
+            base_mc,
+            scopes: Vec::new(),
+            alt_frames: Vec::new(),
+            skip_until_depth: None,
+        }
+    }
+
+    /// Snapshot currently active `mc:Ignorable` and `mc:ProcessContent` sets.
+    #[must_use]
+    pub fn mc_snapshot(&self) -> McSnapshot {
+        self.scopes.last().map_or_else(
+            || self.base_mc.clone(),
+            |s| McSnapshot {
+                ignorable_uris: s.ignorable_uris.clone(),
+                process_content: s.process_content.clone(),
+            },
+        )
+    }
+
     /// Current element nesting depth (number of open `Start` elements).
     #[must_use]
     pub fn depth(&self) -> usize {
@@ -508,16 +540,14 @@ impl XmlContext {
             }
         }
 
-        let mut ignorable_uris = self
-            .scopes
-            .last()
-            .map(|s| s.ignorable_uris.clone())
-            .unwrap_or_default();
-        let mut process_content = self
-            .scopes
-            .last()
-            .map(|s| s.process_content.clone())
-            .unwrap_or_default();
+        let mut ignorable_uris = self.scopes.last().map_or_else(
+            || self.base_mc.ignorable_uris.clone(),
+            |s| s.ignorable_uris.clone(),
+        );
+        let mut process_content = self.scopes.last().map_or_else(
+            || self.base_mc.process_content.clone(),
+            |s| s.process_content.clone(),
+        );
 
         self.scopes.push(ElemScope {
             ns_decls,

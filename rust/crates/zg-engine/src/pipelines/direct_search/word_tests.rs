@@ -141,11 +141,7 @@ fn build_indexed_word_workspace() -> tempfile::TempDir {
             level: Some(2),
             scope: Some("Deployment".to_owned()),
             unit_kind: WordUnitKind::Section,
-            retrieval_only: false,
-            table_id: None,
-            logical_header_rows: None,
-            attached_media: Vec::new(),
-            pagination_status: None,
+            ..WordMetadata::default()
         })),
         vec![frag.clone()],
     )
@@ -193,15 +189,9 @@ fn build_indexed_word_workspace() -> tempfile::TempDir {
         proxy_range,
         proxy_content,
         Some(EntityMetadata::Word(WordMetadata {
-            heading: None,
-            level: None,
-            scope: None,
             unit_kind: WordUnitKind::Media,
             retrieval_only: true,
-            table_id: None,
-            logical_header_rows: None,
-            attached_media: Vec::new(),
-            pagination_status: None,
+            ..WordMetadata::default()
         })),
         vec![proxy_frag.clone()],
     )

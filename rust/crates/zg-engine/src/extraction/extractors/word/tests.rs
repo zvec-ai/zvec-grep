@@ -11,6 +11,7 @@ use zg_ooxml::{LatexRustFormulaRenderer, WordDocument};
 use zip::ZipWriter;
 use zip::write::SimpleFileOptions;
 
+use super::service::WordPrepareOutcome;
 use super::*;
 use crate::domain::{
     FileDerivedStatus, SourcePath, WordPageCompleteness, WordPageLocatorMethod,
@@ -147,15 +148,19 @@ async fn headings_preamble_and_untitled_body_fallback_work_end_to_end() {
         Arc::new(DisabledWordPaginator),
         Arc::new(LatexRustFormulaRenderer::new()),
     );
-    let prepared = svc
+    let WordPrepareOutcome::Prepared(prepared) = svc
         .prepare(
             &SourcePath::new("deploy.docx").expect("path"),
             bytes,
             false,
+            None,
             CancellationToken::new(),
         )
         .await
-        .expect("prepare");
+        .expect("prepare")
+    else {
+        panic!("expected prepared");
+    };
     let out = extract_word(&prepared, ChunkOptions::default(), false).expect("extract");
     assert_eq!(out.fragments.len(), 3, "preamble + 2 heading sections");
     match out.fragments[2].metadata.as_ref() {
@@ -177,15 +182,19 @@ async fn headings_preamble_and_untitled_body_fallback_work_end_to_end() {
   </w:body>
 </w:document>"#;
     let untitled_bytes = build_docx(untitled_xml, None, None, &[]);
-    let prepared_u = svc
+    let WordPrepareOutcome::Prepared(prepared_u) = svc
         .prepare(
             &SourcePath::new("notes.docx").expect("path"),
             untitled_bytes,
             false,
+            None,
             CancellationToken::new(),
         )
         .await
-        .expect("prepare untitled");
+        .expect("prepare untitled")
+    else {
+        panic!("expected prepared untitled");
+    };
     let out_u =
         extract_word(&prepared_u, ChunkOptions::default(), false).expect("extract untitled");
     assert!(
@@ -231,15 +240,19 @@ async fn table_logical_header_uses_vector_prefix_without_duplicating_canonical_t
         Arc::new(DisabledWordPaginator),
         Arc::new(LatexRustFormulaRenderer::new()),
     );
-    let prepared = svc
+    let WordPrepareOutcome::Prepared(prepared) = svc
         .prepare(
             &SourcePath::new("sla.docx").expect("path"),
             bytes,
             false,
+            None,
             CancellationToken::new(),
         )
         .await
-        .expect("prepare");
+        .expect("prepare")
+    else {
+        panic!("expected prepared sla");
+    };
     // Force multi-fragment chunking inside the table.
     let out = extract_word(
         &prepared,
@@ -305,15 +318,19 @@ async fn image_only_doc_yields_zero_entities_in_text_workspace_and_mediaref_in_m
         Arc::new(DisabledWordPaginator),
         Arc::new(LatexRustFormulaRenderer::new()),
     );
-    let prepared = svc
+    let WordPrepareOutcome::Prepared(prepared) = svc
         .prepare(
             &SourcePath::new("scan.docx").expect("path"),
             bytes,
             false,
+            None,
             CancellationToken::new(),
         )
         .await
-        .expect("prepare");
+        .expect("prepare")
+    else {
+        panic!("expected prepared scan");
+    };
 
     // T22: pure-text workspace -> 0 retrieval entities, file-level occurrence & blob preserved!
     let text_out = extract_word(&prepared, ChunkOptions::default(), false).expect("text-only");
@@ -338,8 +355,8 @@ async fn display_formula_renders_offline_png_and_supports_text_and_multimodal_mo
   <w:body>
     <w:p><w:r><w:t>Energy equivalence derivation:</w:t></w:r></w:p>
     <w:p><m:oMathPara><m:oMath>
-      <m:r><m:t>E=mc</m:t></m:r>
-      <m:sSup><m:e><m:r><m:t>2</m:t></m:r></m:e><m:sup><m:r><m:t></m:t></m:r></m:sup></m:sSup>
+      <m:r><m:t>E=m</m:t></m:r>
+      <m:sSup><m:e><m:r><m:t>c</m:t></m:r></m:e><m:sup><m:r><m:t>2</m:t></m:r></m:sup></m:sSup>
     </m:oMath></m:oMathPara></w:p>
   </w:body>
 </w:document>"#;
@@ -348,15 +365,19 @@ async fn display_formula_renders_offline_png_and_supports_text_and_multimodal_mo
         Arc::new(DisabledWordPaginator),
         Arc::new(LatexRustFormulaRenderer::new()),
     );
-    let prepared = svc
+    let WordPrepareOutcome::Prepared(prepared) = svc
         .prepare(
             &SourcePath::new("physics.docx").expect("path"),
             bytes,
             false,
+            None,
             CancellationToken::new(),
         )
         .await
-        .expect("prepare");
+        .expect("prepare")
+    else {
+        panic!("expected prepared physics");
+    };
 
     let text_out = extract_word(&prepared, ChunkOptions::default(), false).expect("extract");
     assert_eq!(text_out.media_occurrences.len(), 1);
@@ -423,6 +444,7 @@ async fn pagination_two_layer_guard_and_per_doc_timeout_isolation() {
             formats: &fmts,
             bytes: bytes.clone(),
             multimodal_enabled: false,
+            max_raw_file_bytes: None,
             signal: CancellationToken::new(),
             on_progress: None,
         })
@@ -445,6 +467,7 @@ async fn pagination_two_layer_guard_and_per_doc_timeout_isolation() {
             formats: &fmts,
             bytes,
             multimodal_enabled: false,
+            max_raw_file_bytes: None,
             signal: CancellationToken::new(),
             on_progress: None,
         })
@@ -570,4 +593,186 @@ async fn inline_bracket_disabled_by_default_and_rejects_hidden_or_textbox_media(
     if let Some(hidden_loc) = res_on.media_locations.get("doc_occ:1") {
         assert!(matches!(hidden_loc, LocalPageLocation::Unavailable { .. }));
     }
+}
+
+#[tokio::test]
+async fn d13_footnote_associates_with_citing_chapter_and_preserves_hyperlinks() {
+    let mut chapters = String::from(
+        r#"<w:p><w:pPr><w:outlineLvl w:val="0"/></w:pPr><w:r><w:t>Chapter 1</w:t></w:r></w:p>
+           <w:p><w:hyperlink r:id="rIdLink"><w:r><w:t>Spec Link</w:t></w:r></w:hyperlink><w:r><w:t> cites note</w:t><w:footnoteReference w:id="1"/></w:r></w:p>"#,
+    );
+    for idx in 2..=10 {
+        use std::fmt::Write as _;
+        let _ = write!(
+            chapters,
+            r#"<w:p><w:pPr><w:outlineLvl w:val="0"/></w:pPr><w:r><w:t>Chapter {idx}</w:t></w:r></w:p>
+               <w:p><w:r><w:t>Body text of chapter {idx}.</w:t></w:r></w:p>"#
+        );
+    }
+    let doc_xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+            xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <w:body>{chapters}</w:body>
+</w:document>"#
+    );
+    let rels = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rIdLink" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://spec.example.com/" TargetMode="External"/>
+  <Relationship Id="rIdFn" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footnotes" Target="footnotes.xml"/>
+</Relationships>"#;
+    let fn_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:footnote w:id="1" w:type="normal">
+    <w:p><w:r><w:t>Footnote cited from chapter one.</w:t></w:r></w:p>
+  </w:footnote>
+</w:footnotes>"#;
+    let bytes = build_docx(
+        &doc_xml,
+        None,
+        Some(rels),
+        &[("word/footnotes.xml", fn_xml.as_bytes())],
+    );
+    let svc = WordExtractionService::with_ports(
+        Arc::new(DisabledWordPaginator),
+        Arc::new(LatexRustFormulaRenderer::new()),
+    );
+    let WordPrepareOutcome::Prepared(prepared) = svc
+        .prepare(
+            &SourcePath::new("ten_chapters.docx").expect("path"),
+            bytes,
+            false,
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("prepare")
+    else {
+        panic!("expected prepared");
+    };
+    let out = extract_word(&prepared, ChunkOptions::default(), false).expect("extract");
+
+    // Chapter 1 must preserve hyperlink AND note citation offset; Chapter 10 must NOT swallow footnote!
+    let ch1 = out
+        .fragments
+        .iter()
+        .find(|e| matches!(&e.metadata, Some(EntityMetadata::Word(w)) if w.heading.as_deref() == Some("Chapter 1") && w.unit_kind == WordUnitKind::Section))
+        .expect("chapter 1");
+    let Some(EntityMetadata::Word(ch1_meta)) = ch1.metadata.as_ref() else {
+        unreachable!();
+    };
+    assert_eq!(ch1_meta.hyperlinks.len(), 1);
+    assert_eq!(ch1_meta.hyperlinks[0].url, "https://spec.example.com/");
+    assert_eq!(ch1_meta.note_citations.len(), 1);
+    assert_eq!(ch1_meta.note_citations[0].note_id, 1);
+
+    let ch10 = out
+        .fragments
+        .iter()
+        .find(|e| matches!(&e.metadata, Some(EntityMetadata::Word(w)) if w.heading.as_deref() == Some("Chapter 10")))
+        .expect("chapter 10");
+    if let Content::Text(ref t) = ch10.content {
+        assert!(!t.contains("Footnote cited from chapter one"));
+    }
+
+    let fn_entity = out
+        .fragments
+        .iter()
+        .find(|e| matches!(&e.metadata, Some(EntityMetadata::Word(w)) if w.unit_kind == WordUnitKind::Footnote))
+        .expect("footnote entity");
+    let Some(EntityMetadata::Word(fn_meta)) = fn_entity.metadata.as_ref() else {
+        unreachable!();
+    };
+    assert_eq!(fn_meta.heading.as_deref(), Some("Chapter 1"));
+    assert_eq!(fn_meta.note_id, Some(1));
+}
+
+#[tokio::test]
+async fn d21_d25_encrypted_docx_skips_cleanly_max_filesize_propagates_and_captioned_tiny_img_kept() {
+    let svc = WordExtractionService::with_ports(
+        Arc::new(DisabledWordPaginator),
+        Arc::new(LatexRustFormulaRenderer::new()),
+    );
+    // D21: Legacy CFB/encrypted container returns `WordPrepareOutcome::Skipped`, NOT `Err`!
+    let mut cfb = vec![0u8; 1024];
+    cfb[..8].copy_from_slice(&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]);
+    let outcome = svc
+        .prepare(
+            &SourcePath::new("legacy.docx").expect("path"),
+            cfb,
+            false,
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("skipped cleanly");
+    assert!(matches!(outcome, WordPrepareOutcome::Skipped { .. }));
+
+    // D21: Explicit `max_raw_file_bytes` override propagates into `OoxmlLimits`.
+    let tiny_doc = build_docx(
+        r#"<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Hello</w:t></w:r></w:p></w:body></w:document>"#,
+        None,
+        None,
+        &[],
+    );
+    let err = svc
+        .prepare(
+            &SourcePath::new("over.docx").expect("path"),
+            tiny_doc.clone(),
+            false,
+            Some(10),
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("explicit max_raw_file_bytes=10 must enforce cap");
+    assert!(err.message().contains("raw_file_bytes"));
+
+    // D25: 3x3 narrow color bar WITH adjacent Figure caption is preserved, not dropped as spacer!
+    let mut bar = image::RgbaImage::new(3, 3);
+    for p in bar.pixels_mut() {
+        *p = image::Rgba([10, 120, 200, 255]);
+    }
+    let mut bar_png = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(bar)
+        .write_to(&mut bar_png, image::ImageFormat::Png)
+        .expect("png");
+    let doc_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+            xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+            xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
+            xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+            xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture">
+  <w:body>
+    <w:p><w:r><w:drawing><wp:inline><wp:docPr id="1" name="ColorBar"/>
+      <a:graphic><a:graphicData><pic:pic><pic:blipFill><a:blip r:embed="rIdBar"/></pic:blipFill></pic:pic></a:graphicData></a:graphic>
+    </wp:inline></w:drawing></w:r></w:p>
+    <w:p><w:r><w:t>Figure 1: Status color legend bar</w:t></w:r></w:p>
+  </w:body>
+</w:document>"#;
+    let rels = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rIdBar" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/bar.png"/>
+</Relationships>"#;
+    let bar_doc = build_docx(
+        doc_xml,
+        None,
+        Some(rels),
+        &[("word/media/bar.png", &bar_png.into_inner())],
+    );
+    let WordPrepareOutcome::Prepared(prepared) = svc
+        .prepare(
+            &SourcePath::new("legend.docx").expect("path"),
+            bar_doc,
+            true,
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("prepare bar")
+    else {
+        panic!("expected prepared");
+    };
+    let out = extract_word(&prepared, ChunkOptions::default(), true).expect("extract bar");
+    assert_eq!(out.media_occurrences.len(), 1);
+    assert_eq!(out.media_occurrences[0].render_status, MediaRenderStatus::Ready);
 }

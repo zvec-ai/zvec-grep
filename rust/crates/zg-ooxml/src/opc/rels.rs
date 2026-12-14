@@ -300,6 +300,7 @@ const fn hex_nibble(b: u8) -> Option<u8> {
 }
 
 /// Parse an OPC `.rels` XML document, charging cumulative relationship count against `rel_count`/`max_rels`.
+/// Records diagnostics for duplicate `Id` entries instead of silently overwriting earlier entries (D23).
 pub fn parse_relationships(
     owner_part: &str,
     rels_part: &str,
@@ -307,6 +308,7 @@ pub fn parse_relationships(
     budget: &mut XmlBudget,
     rel_count: &mut usize,
     max_rels: usize,
+    diagnostics: &mut Vec<String>,
 ) -> Result<PartRelationships> {
     let mut reader = new_ns_reader(xml);
     let mut rels = PartRelationships::empty(owner_part);
@@ -349,18 +351,22 @@ pub fn parse_relationships(
                         TargetMode::Internal
                     };
                     if !id.is_empty() && !target.is_empty() {
-                        if !rels.by_id.contains_key(id) {
+                        if rels.by_id.contains_key(id) {
+                            diagnostics.push(format!(
+                                "duplicate relationship Id '{id}' in '{rels_part}'; keeping first declaration"
+                            ));
+                        } else {
                             rels.order.push(id.to_owned());
+                            rels.by_id.insert(
+                                id.to_owned(),
+                                Relationship {
+                                    id: id.to_owned(),
+                                    kind: RelKind::from_uri(rel_type),
+                                    target: target.to_owned(),
+                                    target_mode,
+                                },
+                            );
                         }
-                        rels.by_id.insert(
-                            id.to_owned(),
-                            Relationship {
-                                id: id.to_owned(),
-                                kind: RelKind::from_uri(rel_type),
-                                target: target.to_owned(),
-                                target_mode,
-                            },
-                        );
                     }
                 }
             }

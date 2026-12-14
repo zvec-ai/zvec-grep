@@ -44,6 +44,7 @@ pub struct OpcPackage<'a> {
 
 impl<'a> OpcPackage<'a> {
     /// Open and validate an OPC package from raw bytes under `limits`.
+    #[allow(clippy::too_many_lines)]
     pub fn from_bytes(bytes: &'a [u8], limits: OoxmlLimits, xml_budget: &mut XmlBudget) -> Result<Self> {
         if (bytes.len() as u64) > limits.max_raw_file_bytes {
             return Err(OoxmlError::BudgetExceeded {
@@ -91,6 +92,14 @@ impl<'a> OpcPackage<'a> {
                     "duplicate normalized ZIP entry name '{raw_name}'"
                 )));
             }
+            // Verify local file header consistency against central directory (D23).
+            verify_local_file_header_consistency(
+                bytes,
+                entry.header_start(),
+                &raw_name,
+                entry.compressed_size(),
+                entry.size(),
+            )?;
             if !entry.is_dir() {
                 let len = entry.compressed_size();
                 if len > 0 {
@@ -144,6 +153,7 @@ impl<'a> OpcPackage<'a> {
             .ok_or_else(|| OoxmlError::MissingPart("_rels/.rels".to_owned()))?;
         let mut rel_count = pkg.rel_count;
         let max_rels = pkg.limits.max_relationships;
+        let mut rel_diags = Vec::new();
         pkg.root_rels = parse_relationships(
             "",
             "_rels/.rels",
@@ -151,8 +161,10 @@ impl<'a> OpcPackage<'a> {
             xml_budget,
             &mut rel_count,
             max_rels,
+            &mut rel_diags,
         )?;
         pkg.rel_count = rel_count;
+        pkg.diagnostics.extend(rel_diags);
 
         Ok(pkg)
     }
@@ -214,6 +226,7 @@ impl<'a> OpcPackage<'a> {
         };
         let mut rel_count = self.rel_count;
         let max_rels = self.limits.max_relationships;
+        let mut rel_diags = Vec::new();
         let rels = parse_relationships(
             owner_part,
             &rels_part,
@@ -221,8 +234,10 @@ impl<'a> OpcPackage<'a> {
             xml_budget,
             &mut rel_count,
             max_rels,
+            &mut rel_diags,
         )?;
         self.rel_count = rel_count;
+        self.diagnostics.extend(rel_diags);
         Ok(rels)
     }
 
@@ -284,28 +299,41 @@ impl<'a> OpcPackage<'a> {
         let initial_cap = usize::try_from(declared_size.min(hard_cap).min(4 * 1024 * 1024))
             .unwrap_or(4 * 1024 * 1024);
         let mut buf = Vec::with_capacity(initial_cap);
-        let mut limited = (&mut entry).take(hard_cap.saturating_add(1));
-        limited
-            .read_to_end(&mut buf)
-            .map_err(|err| OoxmlError::InvalidZip(format!("failed reading '{part_path}': {err}")))?;
+        // Account actual decompressed output incrementally on EVERY chunk read—including failed
+        // or budget-exceeding reads—so repeated media read failures cannot evade cumulative
+        // decompression work limits (D23).
+        let mut chunk = [0u8; 16 * 1024];
+        loop {
+            let n = match entry.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(err) => {
+                    return Err(OoxmlError::InvalidZip(format!(
+                        "failed reading '{part_path}': {err}"
+                    )));
+                }
+            };
+            let n_u64 = n as u64;
+            self.total_decompressed = self.total_decompressed.saturating_add(n_u64);
+            let next_part_len = (buf.len() as u64).saturating_add(n_u64);
+            if next_part_len > max_part_bytes {
+                return Err(OoxmlError::BudgetExceeded {
+                    kind: "single_part_decompressed_bytes",
+                    limit: max_part_bytes,
+                    observed: next_part_len,
+                });
+            }
+            if self.total_decompressed > self.limits.max_total_decompressed_bytes {
+                return Err(OoxmlError::BudgetExceeded {
+                    kind: "total_decompressed_bytes",
+                    limit: self.limits.max_total_decompressed_bytes,
+                    observed: self.total_decompressed,
+                });
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        }
 
         let actual = buf.len() as u64;
-        if actual > max_part_bytes {
-            return Err(OoxmlError::BudgetExceeded {
-                kind: "single_part_decompressed_bytes",
-                limit: max_part_bytes,
-                observed: actual,
-            });
-        }
-        if self.total_decompressed.saturating_add(actual) > self.limits.max_total_decompressed_bytes
-        {
-            return Err(OoxmlError::BudgetExceeded {
-                kind: "total_decompressed_bytes",
-                limit: self.limits.max_total_decompressed_bytes,
-                observed: self.total_decompressed.saturating_add(actual),
-            });
-        }
-        self.total_decompressed = self.total_decompressed.saturating_add(actual);
 
         // Evaluate part-level compression ratio diagnostics / optional strict rejection.
         let denom = compressed_size.max(1);
@@ -333,6 +361,64 @@ impl<'a> OpcPackage<'a> {
 
         Ok(Some(buf))
     }
+}
+
+/// Validate local file header consistency against the central directory entry (D23).
+fn verify_local_file_header_consistency(
+    bytes: &[u8],
+    header_start: u64,
+    cd_name: &str,
+    cd_compressed_size: u64,
+    cd_uncompressed_size: u64,
+) -> Result<()> {
+    const LFH_SIG: [u8; 4] = [0x50, 0x4B, 0x03, 0x04];
+    let off = usize::try_from(header_start)
+        .map_err(|_| OoxmlError::InvalidZip(format!("local header offset overflow for '{cd_name}'")))?;
+    if off.saturating_add(30) > bytes.len() || bytes[off..off + 4] != LFH_SIG {
+        return Err(OoxmlError::InvalidZip(format!(
+            "invalid local file header signature for '{cd_name}'"
+        )));
+    }
+    let flags = u16::from_le_bytes([bytes[off + 6], bytes[off + 7]]);
+    let local_comp = u32::from_le_bytes([
+        bytes[off + 18],
+        bytes[off + 19],
+        bytes[off + 20],
+        bytes[off + 21],
+    ]);
+    let local_uncomp = u32::from_le_bytes([
+        bytes[off + 22],
+        bytes[off + 23],
+        bytes[off + 24],
+        bytes[off + 25],
+    ]);
+    let fname_len = usize::from(u16::from_le_bytes([bytes[off + 26], bytes[off + 27]]));
+    let name_end = off.saturating_add(30).saturating_add(fname_len);
+    if name_end > bytes.len() {
+        return Err(OoxmlError::InvalidZip(format!(
+            "local file header filename extends past archive EOF for '{cd_name}'"
+        )));
+    }
+    let local_name = &bytes[off + 30..name_end];
+    if local_name != cd_name.as_bytes() {
+        return Err(OoxmlError::InvalidZip(format!(
+            "local file header filename disagrees with central directory for '{cd_name}'"
+        )));
+    }
+    // When data descriptor bit 3 is clear and sizes are non-ZIP64 sentinels, require exact agreement.
+    if (flags & 0x0008) == 0 {
+        if local_comp != u32::MAX && u64::from(local_comp) != cd_compressed_size {
+            return Err(OoxmlError::InvalidZip(format!(
+                "local header compressed size ({local_comp}) disagrees with central directory ({cd_compressed_size}) for '{cd_name}'"
+            )));
+        }
+        if local_uncomp != u32::MAX && u64::from(local_uncomp) != cd_uncompressed_size {
+            return Err(OoxmlError::InvalidZip(format!(
+                "local header uncompressed size ({local_uncomp}) disagrees with central directory ({cd_uncompressed_size}) for '{cd_name}'"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Pre-check ZIP EOCD / ZIP64 EOCD central directory size and entry count **before**

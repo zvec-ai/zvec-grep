@@ -43,7 +43,9 @@ pub use metadata::SymbolType;
 // Visibility has no consumers yet.
 #[allow(unused_imports)]
 pub use metadata::Visibility;
-pub use metadata::{WordAttachedMedia, WordMetadata, WordUnitKind};
+pub use metadata::{
+    WordAttachedMedia, WordEntityHyperlink, WordMetadata, WordNoteCitation, WordUnitKind,
+};
 
 // Shared graph contracts for extraction and persistence.
 pub use graph::Direction;

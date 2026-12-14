@@ -24,8 +24,9 @@ use zg_ooxml::{WordBlock, WordFormulaBlock, WordMediaAnchor, WordParagraph};
 use crate::EngineError;
 use crate::domain::{
     Content, EntityMetadata, EntitySourceMap, LocalPageLocation, MediaEntityRef,
-    MediaOccurrence, MediaRenderStatus, Range, WordAttachedMedia, WordFieldOrigin, WordMediaKind,
-    WordMetadata, WordRange, WordSourceMap, WordSourcePart, WordUnitKind,
+    MediaOccurrence, MediaRenderStatus, Range, WordAttachedMedia, WordEntityHyperlink,
+    WordFieldOrigin, WordMediaKind, WordMetadata, WordNoteCitation, WordRange, WordSourceMap,
+    WordSourcePart, WordUnitKind,
 };
 use crate::extraction::chunking::text_fragments;
 use crate::extraction::sectioning::{Heading, split_sections};
@@ -52,10 +53,26 @@ struct AssembledWordDoc {
     headings: Vec<Heading>,
     /// Table body spans inside `text` that have a logical header row prefix for vector fragments.
     table_header_spans: Vec<(ByteSpan<usize>, String, u32, u32)>,
+    /// Preserved external hyperlinks positioned in main document `text` (D13).
+    hyperlinks: Vec<WordEntityHyperlink>,
+    /// Preserved footnote/endnote citation sites positioned in main document `text` (D13).
+    note_citations: Vec<WordNoteCitation>,
+    /// Separately assembled footnotes and endnotes with independent provenance (D13).
+    notes: Vec<AssembledWordNote>,
     /// Media occurrences positioned at their anchor byte offset inside `text` (when anchored in text).
     occurrences: Vec<PositionedOccurrence>,
     /// Deduplicated binary blobs to write to `.zvec-grep/index/blobs/<ab>/<sha256>`.
     blobs: Vec<ExtractedBlob>,
+}
+
+struct AssembledWordNote {
+    note_id: i64,
+    is_endnote: bool,
+    text: String,
+    parts: Vec<WordSourcePart>,
+    hyperlinks: Vec<WordEntityHyperlink>,
+    /// Indices into `AssembledWordDoc::occurrences` belonging to this note.
+    occurrence_indices: Vec<(usize, Option<usize>)>,
 }
 
 struct PositionedOccurrence {
@@ -65,6 +82,8 @@ struct PositionedOccurrence {
     /// Optional caption text discovered from an adjacent paragraph (e.g. `Figure 1:` / `图 1`).
     nearby_context: Option<String>,
 }
+
+type CitingSectionInfo = (Option<String>, Option<usize>, Option<String>);
 
 /// Extract searchable entities, lossless [`WordSourceMap`]s, file-level [`MediaOccurrence`]s,
 /// and content-addressed [`ExtractedBlob`]s from a prepared Word document.
@@ -79,6 +98,9 @@ pub(crate) fn extract(
 
     let mut entities: Vec<ExtractedEntity> = Vec::new();
     let mut unit_ordinal = 0u32;
+    // Map `(is_endnote, note_id) -> citing section (heading, level, scope)` so footnotes/endnotes
+    // are associated with their citing section rather than the trailing chapter (D13).
+    let mut note_citing_section: HashMap<(bool, i64), CitingSectionInfo> = HashMap::new();
 
     if !assembled.text.trim().is_empty() {
         type WordSectionUnit = (
@@ -163,6 +185,32 @@ pub(crate) fn extract(
                 (None, None)
             };
 
+            let section_hyperlinks: Vec<WordEntityHyperlink> = assembled
+                .hyperlinks
+                .iter()
+                .filter(|h| h.start >= trimmed_span.start && h.end <= trimmed_span.end)
+                .map(|h| WordEntityHyperlink {
+                    start: h.start.saturating_sub(trimmed_span.start),
+                    end: h.end.saturating_sub(trimmed_span.start),
+                    url: h.url.clone(),
+                })
+                .collect();
+            let section_note_citations: Vec<WordNoteCitation> = assembled
+                .note_citations
+                .iter()
+                .filter(|c| c.byte_offset >= trimmed_span.start && c.byte_offset <= trimmed_span.end)
+                .map(|c| {
+                    note_citing_section
+                        .entry((c.is_endnote, c.note_id))
+                        .or_insert_with(|| (heading.clone(), level, scope.clone()));
+                    WordNoteCitation {
+                        note_id: c.note_id,
+                        is_endnote: c.is_endnote,
+                        byte_offset: c.byte_offset.saturating_sub(trimmed_span.start),
+                    }
+                })
+                .collect();
+
             let metadata = EntityMetadata::Word(WordMetadata {
                 heading,
                 level,
@@ -172,6 +220,9 @@ pub(crate) fn extract(
                 table_id,
                 logical_header_rows,
                 attached_media,
+                hyperlinks: section_hyperlinks,
+                note_citations: section_note_citations,
+                note_id: None,
                 pagination_status: Some(source.pagination.document_status.clone()),
             });
 
@@ -213,6 +264,90 @@ pub(crate) fn extract(
                 fragments,
             });
         }
+    }
+
+    // --- Independent Footnote / Endnote Entities associated with citing section (D13) ---
+    for note in &assembled.notes {
+        let trimmed_span = trim_byte_span(&note.text, 0..note.text.len());
+        if trimmed_span.start >= trimmed_span.end {
+            continue;
+        }
+        let note_text = note.text[trimmed_span.clone()].to_owned();
+        if note_text.trim().is_empty() {
+            continue;
+        }
+        let local_parts = rebase_parts(&note.parts, &trimmed_span, &note_text);
+        if local_parts.is_empty() {
+            continue;
+        }
+        let source_map = WordSourceMap {
+            document_start: 0,
+            text_len: note_text.len(),
+            document_pagination: source.pagination.document_status.clone(),
+            parts: local_parts,
+        };
+        source_map.validate(&note_text)?;
+
+        let (heading, level, scope) = note_citing_section
+            .get(&(note.is_endnote, note.note_id))
+            .cloned()
+            .unwrap_or((None, None, None));
+
+        let mut attached_media = Vec::new();
+        for &(occ_idx, local_off_raw) in &note.occurrence_indices {
+            if let Some(pos_occ) = assembled.occurrences.get_mut(occ_idx) {
+                let local_off = local_off_raw
+                    .map(|off| off.saturating_sub(trimmed_span.start).min(note_text.len()));
+                pos_occ.occurrence.context_span_refs.push(0..note_text.len());
+                attached_media.push(to_attached_media(&pos_occ.occurrence, local_off));
+            }
+        }
+        let note_hyperlinks: Vec<WordEntityHyperlink> = note
+            .hyperlinks
+            .iter()
+            .filter(|h| h.start >= trimmed_span.start && h.end <= trimmed_span.end)
+            .map(|h| WordEntityHyperlink {
+                start: h.start.saturating_sub(trimmed_span.start),
+                end: h.end.saturating_sub(trimmed_span.start),
+                url: h.url.clone(),
+            })
+            .collect();
+
+        let unit_kind = if note.is_endnote {
+            WordUnitKind::Endnote
+        } else {
+            WordUnitKind::Footnote
+        };
+        let metadata = EntityMetadata::Word(WordMetadata {
+            heading,
+            level,
+            scope,
+            unit_kind,
+            retrieval_only: false,
+            table_id: None,
+            logical_header_rows: None,
+            attached_media,
+            hyperlinks: note_hyperlinks,
+            note_citations: Vec::new(),
+            note_id: Some(note.note_id),
+            pagination_status: Some(source.pagination.document_status.clone()),
+        });
+        let (content_max, content_overlap) =
+            chunk_options_for_metadata(max_chars, overlap_chars, Some(&metadata));
+        let fragments = text_fragments(&note_text, content_max, content_overlap);
+        let pages = source_map.locate(0..note_text.len())?.into_aggregate();
+        let range = Range::Word(Arc::new(WordRange {
+            unit_ordinal,
+            pages,
+        }));
+        unit_ordinal = unit_ordinal.saturating_add(1);
+        entities.push(ExtractedEntity {
+            source_range: range,
+            source_map: Some(EntitySourceMap::Word(Arc::new(source_map))),
+            content: Content::Text(note_text),
+            metadata: Some(metadata),
+            fragments,
+        });
     }
 
     // --- Media & Formula Entities (v2.2 §5.2 four-layer representation) ---
@@ -258,15 +393,10 @@ pub(crate) fn extract(
                     source_map: None,
                     content: Content::MediaRef(media_ref),
                     metadata: Some(EntityMetadata::Word(WordMetadata {
-                        heading: None,
-                        level: None,
-                        scope: None,
                         unit_kind,
-                        retrieval_only: false,
-                        table_id: None,
-                        logical_header_rows: None,
                         attached_media: vec![to_attached_media(occ, None)],
                         pagination_status: Some(source.pagination.document_status.clone()),
+                        ..WordMetadata::default()
                     })),
                     fragments: vec![ExtractedFragment::from_range(Range::Full)],
                 });
@@ -350,15 +480,11 @@ fn emit_text_media_proxy(
         source_map: Some(EntitySourceMap::Word(Arc::new(source_map))),
         content: Content::Text(proxy_text),
         metadata: Some(EntityMetadata::Word(WordMetadata {
-            heading: None,
-            level: None,
-            scope: None,
             unit_kind: WordUnitKind::MediaProxy,
             retrieval_only: true, // Skipped by `--rg` literal search per T13!
-            table_id: None,
-            logical_header_rows: None,
             attached_media: vec![to_attached_media(occ, None)],
             pagination_status: Some(pagination_status.clone()),
+            ..WordMetadata::default()
         })),
         fragments: vec![ExtractedFragment {
             range: Range::Full,
@@ -442,30 +568,78 @@ fn assemble_document(source: &WordPreparedSource) -> AssembledWordDoc {
     let mut parts: Vec<WordSourcePart> = Vec::new();
     let mut headings: Vec<Heading> = Vec::new();
     let mut table_header_spans: Vec<(ByteSpan<usize>, String, u32, u32)> = Vec::new();
+    let mut hyperlinks: Vec<WordEntityHyperlink> = Vec::new();
+    let mut note_citations: Vec<WordNoteCitation> = Vec::new();
     let mut occurrences: Vec<PositionedOccurrence> = Vec::new();
     let mut blobs: Vec<ExtractedBlob> = Vec::new();
     let mut seen_blob_shas: HashSet<String> = HashSet::new();
     let mut next_block_id = 1u32;
 
-    let mut ctx = AssembleCtx {
-        source,
-        text: &mut text,
-        parts: &mut parts,
-        headings: &mut headings,
-        table_header_spans: &mut table_header_spans,
-        occurrences: &mut occurrences,
-        blobs: &mut blobs,
-        seen_blob_shas: &mut seen_blob_shas,
-        next_block_id: &mut next_block_id,
-    };
-
-    visit_top_blocks(&source.document.blocks, false, WordFieldOrigin::Body, &mut ctx);
-
-    for note in &source.document.footnotes {
-        visit_top_blocks(&note.blocks, true, WordFieldOrigin::Footnote, &mut ctx);
+    {
+        let mut ctx = AssembleCtx {
+            source,
+            text: &mut text,
+            parts: &mut parts,
+            headings: &mut headings,
+            table_header_spans: &mut table_header_spans,
+            hyperlinks: &mut hyperlinks,
+            note_citations: &mut note_citations,
+            occurrences: &mut occurrences,
+            blobs: &mut blobs,
+            seen_blob_shas: &mut seen_blob_shas,
+            next_block_id: &mut next_block_id,
+        };
+        visit_top_blocks(&source.document.blocks, false, WordFieldOrigin::Body, &mut ctx);
     }
-    for note in &source.document.endnotes {
-        visit_top_blocks(&note.blocks, true, WordFieldOrigin::Endnote, &mut ctx);
+
+    // Assemble each footnote and endnote into its own buffer (keeping `next_block_id` strictly in sync
+    // with `paginator.rs`!) so notes associate with their citing section rather than trailing chapter (D13).
+    let mut notes: Vec<AssembledWordNote> = Vec::new();
+    for (is_endnote, origin, note_list) in [
+        (false, WordFieldOrigin::Footnote, &source.document.footnotes),
+        (true, WordFieldOrigin::Endnote, &source.document.endnotes),
+    ] {
+        for note in note_list {
+            let mut note_text = String::new();
+            let mut note_parts = Vec::new();
+            let mut note_headings = Vec::new();
+            let mut note_table_headers = Vec::new();
+            let mut note_hyperlinks = Vec::new();
+            let mut note_cites = Vec::new();
+            let occ_start = occurrences.len();
+            {
+                let mut note_ctx = AssembleCtx {
+                    source,
+                    text: &mut note_text,
+                    parts: &mut note_parts,
+                    headings: &mut note_headings,
+                    table_header_spans: &mut note_table_headers,
+                    hyperlinks: &mut note_hyperlinks,
+                    note_citations: &mut note_cites,
+                    occurrences: &mut occurrences,
+                    blobs: &mut blobs,
+                    seen_blob_shas: &mut seen_blob_shas,
+                    next_block_id: &mut next_block_id,
+                };
+                visit_top_blocks(&note.blocks, true, origin, &mut note_ctx);
+            }
+            // Note-scoped occurrences carry note-local byte offsets, NOT main body offsets!
+            let mut occ_indices = Vec::new();
+            for (idx, pos_occ) in occurrences.iter_mut().enumerate().skip(occ_start) {
+                let local_off = pos_occ.doc_byte_offset.take();
+                occ_indices.push((idx, local_off));
+            }
+            if !note_text.trim().is_empty() {
+                notes.push(AssembledWordNote {
+                    note_id: note.id,
+                    is_endnote,
+                    text: note_text,
+                    parts: note_parts,
+                    hyperlinks: note_hyperlinks,
+                    occurrence_indices: occ_indices,
+                });
+            }
+        }
     }
 
     AssembledWordDoc {
@@ -473,6 +647,9 @@ fn assemble_document(source: &WordPreparedSource) -> AssembledWordDoc {
         parts,
         headings,
         table_header_spans,
+        hyperlinks,
+        note_citations,
+        notes,
         occurrences,
         blobs,
     }
@@ -484,6 +661,8 @@ struct AssembleCtx<'a> {
     parts: &'a mut Vec<WordSourcePart>,
     headings: &'a mut Vec<Heading>,
     table_header_spans: &'a mut Vec<(ByteSpan<usize>, String, u32, u32)>,
+    hyperlinks: &'a mut Vec<WordEntityHyperlink>,
+    note_citations: &'a mut Vec<WordNoteCitation>,
     occurrences: &'a mut Vec<PositionedOccurrence>,
     blobs: &'a mut Vec<ExtractedBlob>,
     seen_blob_shas: &'a mut HashSet<String>,
@@ -582,8 +761,24 @@ fn emit_paragraph(
     default_origin: WordFieldOrigin,
     ctx: &mut AssembleCtx<'_>,
 ) -> Option<usize> {
+    let leading_trim = p.text.len().saturating_sub(p.text.trim_start().len());
     let trimmed = p.text.trim();
     if trimmed.is_empty() {
+        let cite_off = ctx.text.len();
+        for fn_ref in &p.footnote_refs {
+            ctx.note_citations.push(WordNoteCitation {
+                note_id: fn_ref.id,
+                is_endnote: false,
+                byte_offset: cite_off,
+            });
+        }
+        for en_ref in &p.endnote_refs {
+            ctx.note_citations.push(WordNoteCitation {
+                note_id: en_ref.id,
+                is_endnote: true,
+                byte_offset: cite_off,
+            });
+        }
         return (!ctx.text.is_empty()).then_some(ctx.text.len());
     }
 
@@ -594,8 +789,56 @@ fn emit_paragraph(
         ctx.text.push_str(marker);
         ctx.text.push(' ');
     }
+    let body_text_start = ctx.text.len();
     ctx.text.push_str(trimmed);
     let end = ctx.text.len();
+
+    // Preserve hyperlinks and footnote/endnote citation offsets adjusted for trim + list prefix (D13).
+    for link in &p.hyperlinks {
+        let adj_start = body_text_start
+            + link
+                .text_range
+                .0
+                .saturating_sub(leading_trim)
+                .min(trimmed.len());
+        let adj_end = body_text_start
+            + link
+                .text_range
+                .1
+                .saturating_sub(leading_trim)
+                .min(trimmed.len());
+        if adj_end > adj_start {
+            ctx.hyperlinks.push(WordEntityHyperlink {
+                start: adj_start,
+                end: adj_end,
+                url: link.url.clone(),
+            });
+        }
+    }
+    for fn_ref in &p.footnote_refs {
+        let adj = body_text_start
+            + fn_ref
+                .para_byte_offset
+                .saturating_sub(leading_trim)
+                .min(trimmed.len());
+        ctx.note_citations.push(WordNoteCitation {
+            note_id: fn_ref.id,
+            is_endnote: false,
+            byte_offset: adj,
+        });
+    }
+    for en_ref in &p.endnote_refs {
+        let adj = body_text_start
+            + en_ref
+                .para_byte_offset
+                .saturating_sub(leading_trim)
+                .min(trimmed.len());
+        ctx.note_citations.push(WordNoteCitation {
+            note_id: en_ref.id,
+            is_endnote: true,
+            byte_offset: adj,
+        });
+    }
 
     let origin = if !in_subcontainer && p.heading_level.is_some() {
         WordFieldOrigin::Heading
@@ -794,12 +1037,16 @@ fn register_image_anchor(
             ),
         };
 
-    // Skip obvious decorative 1–4px spacer images completely if they have no alt text or caption.
-    if matches!(
-        ctx.source.normalized_images.get(&anchor.part_path),
-        Some(Err(zg_ooxml::media::ImageSkipReason::DecorativeSpacer { .. }))
-    ) && anchor.alt_text.is_none()
+    // Skip explicitly decorative images or 1–4px spacers ONLY when they lack alt text, title,
+    // AND nearby caption (D25).
+    if (anchor.decorative
+        || matches!(
+            ctx.source.normalized_images.get(&anchor.part_path),
+            Some(Err(zg_ooxml::media::ImageSkipReason::DecorativeSpacer { .. }))
+        ))
+        && anchor.alt_text.is_none()
         && anchor.title.is_none()
+        && nearby_caption.is_none()
     {
         return;
     }

@@ -64,6 +64,7 @@ fn request<'a>(
         formats,
         bytes: bytes.to_vec(),
         multimodal_enabled: false,
+        max_raw_file_bytes: None,
         signal: CancellationToken::new(),
         on_progress: None,
     }
@@ -216,6 +217,7 @@ async fn image_preparation_and_extraction_preserve_bytes_without_copying() {
             formats,
             bytes,
             multimodal_enabled: false,
+            max_raw_file_bytes: None,
             signal: CancellationToken::new(),
             on_progress: None,
         })

@@ -14,7 +14,12 @@ use crate::docx::WordFormulaBlock;
 use crate::media::sha256_hex;
 
 /// Version string stamped into `MediaOccurrence` and file-level derivation fingerprints.
-pub const FORMULA_RENDERER_VERSION: &str = "latex-rust-2.1.1-stix2-v1";
+pub const FORMULA_RENDERER_VERSION: &str = "latex-rust-2.1.1-stix2-v2";
+
+/// Complexity and output bounds for deterministic offline formula rendering (D06).
+pub const MAX_FORMULA_LATEX_BYTES: usize = 8_192;
+pub const MAX_FORMULA_EQUATIONS: usize = 64;
+pub const MAX_FORMULA_IMAGE_DIM: u32 = 8_192;
 
 /// Rendered formula PNG artifact ready for content-addressed blob persistence.
 #[derive(Debug, Clone)]
@@ -32,6 +37,9 @@ pub struct RenderedFormulaPng {
 pub enum FormulaRenderFailure {
     UnsupportedOmmlConstruct(String),
     EmptyEquation,
+    ComplexityExceeded(String),
+    MissingGlyph(char),
+    BlankOutput,
     RenderError(String),
     ExceedsMaxBytes { byte_len: usize, limit: usize },
 }
@@ -107,6 +115,12 @@ impl FormulaRendererPort for LatexRustFormulaRenderer {
         if formula.latex_equations.is_empty() {
             return Err(FormulaRenderFailure::EmptyEquation);
         }
+        if formula.latex_equations.len() > MAX_FORMULA_EQUATIONS {
+            return Err(FormulaRenderFailure::ComplexityExceeded(format!(
+                "equation count {} exceeds limit {MAX_FORMULA_EQUATIONS}",
+                formula.latex_equations.len()
+            )));
+        }
 
         // Combine multi-equation `oMathPara` cleanly via aligned block if > 1 equation.
         let combined_latex = if formula.latex_equations.len() == 1 {
@@ -117,6 +131,12 @@ impl FormulaRendererPort for LatexRustFormulaRenderer {
                 formula.latex_equations.join(" \\\\ ")
             )
         };
+        if combined_latex.len() > MAX_FORMULA_LATEX_BYTES {
+            return Err(FormulaRenderFailure::ComplexityExceeded(format!(
+                "LaTeX length {} exceeds limit {MAX_FORMULA_LATEX_BYTES}",
+                combined_latex.len()
+            )));
+        }
 
         render_latex_to_png(&combined_latex, self.font_size_pt, self.dpi, max_bytes)
     }
@@ -134,6 +154,7 @@ fn render_latex_to_png(
     }
 
     let font = cached_math_font()?;
+    verify_latex_glyph_coverage(trimmed, font)?;
     let opts = PngOptions {
         font_size_pt: Dim::from_i64(font_size_pt),
         dpi: Dim::from_i64(dpi),
@@ -157,17 +178,31 @@ fn render_latex_to_png(
         });
     }
 
-    let (width, height) = image::ImageReader::with_format(
+    let decoded = image::ImageReader::with_format(
         std::io::Cursor::new(&png_bytes),
         image::ImageFormat::Png,
     )
-    .into_dimensions()
+    .decode()
     .map_err(|err| FormulaRenderFailure::RenderError(format!("invalid PNG output: {err}")))?;
+    let (width, height) = (decoded.width(), decoded.height());
 
     if width == 0 || height == 0 {
         return Err(FormulaRenderFailure::RenderError(
             "rendered PNG has zero dimensions".to_owned(),
         ));
+    }
+    if width > MAX_FORMULA_IMAGE_DIM || height > MAX_FORMULA_IMAGE_DIM {
+        return Err(FormulaRenderFailure::ComplexityExceeded(format!(
+            "rendered PNG dimensions {width}x{height} exceed {MAX_FORMULA_IMAGE_DIM}"
+        )));
+    }
+    // Reject blank / all-white outputs (D06 quality gate).
+    let rgb = decoded.to_rgb8();
+    let has_ink = rgb
+        .pixels()
+        .any(|p| p[0] < 248 || p[1] < 248 || p[2] < 248);
+    if !has_ink {
+        return Err(FormulaRenderFailure::BlankOutput);
     }
 
     Ok(RenderedFormulaPng {
@@ -178,4 +213,36 @@ fn render_latex_to_png(
         bytes: png_bytes,
         renderer_version: FORMULA_RENDERER_VERSION,
     })
+}
+
+/// Verify that literal characters in `latex` (outside `\command` control sequences and TeX syntax)
+/// actually exist in the embedded STIX Two Math font so missing glyphs (e.g. CJK prose inside an
+/// equation) trigger local degradation rather than tofu/blank PNGs (D06).
+fn verify_latex_glyph_coverage(
+    latex: &str,
+    font: &MathFont,
+) -> std::result::Result<(), FormulaRenderFailure> {
+    let mut chars = latex.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            // Skip TeX control sequence (`\alpha`, `\{`, `\\`, etc.).
+            if let Some(&next) = chars.peek() {
+                if next.is_ascii_alphabetic() {
+                    while chars.peek().is_some_and(char::is_ascii_alphabetic) {
+                        let _ = chars.next();
+                    }
+                } else {
+                    let _ = chars.next();
+                }
+            }
+            continue;
+        }
+        if ch.is_whitespace() || matches!(ch, '{' | '}' | '^' | '_' | '&' | '[' | ']') {
+            continue;
+        }
+        if font.glyph(ch).is_err() {
+            return Err(FormulaRenderFailure::MissingGlyph(ch));
+        }
+    }
+    Ok(())
 }

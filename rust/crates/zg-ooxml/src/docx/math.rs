@@ -1,14 +1,15 @@
 //! OMML (`<m:oMathPara>` and `<m:oMath>`) standalone XML normalization,
 //! readable native linearization (non-OCR), and LaTeX conversion with quality gating.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::BuildHasher;
 
 use quick_xml::events::Event;
 
 use crate::error::Result;
 use crate::xml::{
-    OoxmlNs, XmlBudget, attr_val, decode_text_event, new_ns_reader, next_resolved_event, read_attrs,
+    McAction, McSnapshot, OoxmlNs, XmlBudget, XmlContext, attr_val, decode_text_event,
+    new_ns_reader, next_resolved_event, parse_on_off_attr, read_attrs,
 };
 
 /// Result of parsing a standalone OMML fragment (`<m:oMathPara>` or `<m:oMath>`).
@@ -30,6 +31,9 @@ pub struct ParsedOmml {
 
 /// Inject active ancestor `xmlns` bindings onto the root element of an OMML XML slice
 /// so it can be parsed independently without pinning the parent document XML.
+///
+/// Parses the opening tag's actual XML attributes via `quick-xml` (instead of substring matching)
+/// so whitespace around `=` and local rebindings are handled accurately (D24).
 #[must_use]
 pub fn make_standalone_omml<S: BuildHasher>(
     raw_slice: &str,
@@ -47,6 +51,9 @@ pub fn make_standalone_omml<S: BuildHasher>(
         head
     };
 
+    // Inspect already-declared xmlns prefixes on the root opening tag using quick-xml.
+    let declared_prefixes = extract_root_xmlns_prefixes(&trimmed[..=gt_idx]);
+
     // Sort prefixes deterministically for reproducible XML/fingerprints.
     let mut keys: Vec<&String> = active_xmlns.keys().collect();
     keys.sort();
@@ -56,15 +63,15 @@ pub fn make_standalone_omml<S: BuildHasher>(
         let Some(uri) = active_xmlns.get(prefix) else {
             continue;
         };
-        let decl_pat = if prefix.is_empty() {
-            "xmlns=".to_owned()
-        } else {
-            format!("xmlns:{prefix}=")
-        };
-        if !head_base.contains(&decl_pat) {
+        if !declared_prefixes.contains(prefix.as_str()) {
             injected.push(' ');
-            injected.push_str(&decl_pat);
-            injected.push('"');
+            if prefix.is_empty() {
+                injected.push_str("xmlns=\"");
+            } else {
+                injected.push_str("xmlns:");
+                injected.push_str(prefix);
+                injected.push_str("=\"");
+            }
             injected.push_str(&escape_attr(uri));
             injected.push('"');
         }
@@ -78,6 +85,23 @@ pub fn make_standalone_omml<S: BuildHasher>(
     }
     out.push_str(tail);
     out
+}
+
+fn extract_root_xmlns_prefixes(open_tag: &str) -> HashSet<String> {
+    let mut declared = HashSet::new();
+    let mut reader = quick_xml::Reader::from_str(open_tag);
+    reader.config_mut().check_end_names = false;
+    if let Ok(Event::Start(e) | Event::Empty(e)) = reader.read_event() {
+        for attr in e.attributes().flatten() {
+            let key = attr.key.as_ref();
+            if key == "xmlns" {
+                declared.insert(String::new());
+            } else if let Some(prefix) = key.strip_prefix("xmlns:") {
+                declared.insert(prefix.to_owned());
+            }
+        }
+    }
+    declared
 }
 
 fn find_opening_tag_end(s: &str) -> Option<usize> {
@@ -120,6 +144,12 @@ enum MathNode {
         base: Vec<MathNode>,
         sub: Vec<MathNode>,
         sup: Vec<MathNode>,
+    },
+    /// Pre-scripts (`<m:sPre>`, e.g. nuclide notation `{}_{92}^{235}U`) kept distinct from post-scripts (D06).
+    PreSubSup {
+        sub: Vec<MathNode>,
+        sup: Vec<MathNode>,
+        base: Vec<MathNode>,
     },
     Rad {
         deg: Vec<MathNode>,
@@ -189,6 +219,12 @@ fn convert_omml_children(frames: &[OmmlFrame], unsupported: &mut Option<String>)
     out
 }
 
+fn set_unsupported(slot: &mut Option<String>, reason: impl Into<String>) {
+    if slot.is_none() {
+        *slot = Some(reason.into());
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 fn convert_omml_frame(f: &OmmlFrame, out: &mut Vec<MathNode>, unsupported: &mut Option<String>) {
     match f.tag.as_str() {
@@ -197,8 +233,7 @@ fn convert_omml_frame(f: &OmmlFrame, out: &mut Vec<MathNode>, unsupported: &mut 
                 out.push(MathNode::Text(f.text.clone()));
             }
         }
-        "r" | "e" | "num" | "den" | "sup" | "sub" | "deg" | "fName" | "lim" | "box"
-        | "borderBox" | "groupChr" | "phant" => {
+        "r" | "e" | "num" | "den" | "sup" | "sub" | "deg" | "fName" | "lim" | "box" => {
             out.extend(convert_omml_children(&f.children, unsupported));
         }
         "f" => {
@@ -208,6 +243,9 @@ fn convert_omml_frame(f: &OmmlFrame, out: &mut Vec<MathNode>, unsupported: &mut 
             let den = omml_child(f, "den")
                 .map(|c| convert_omml_children(&c.children, unsupported))
                 .unwrap_or_default();
+            if num.is_empty() || den.is_empty() {
+                set_unsupported(unsupported, "OMML fraction <m:f> missing numerator or denominator");
+            }
             out.push(MathNode::Frac { num, den });
         }
         "sSup" => {
@@ -217,6 +255,9 @@ fn convert_omml_frame(f: &OmmlFrame, out: &mut Vec<MathNode>, unsupported: &mut 
             let sup = omml_child(f, "sup")
                 .map(|c| convert_omml_children(&c.children, unsupported))
                 .unwrap_or_default();
+            if base.is_empty() || sup.is_empty() {
+                set_unsupported(unsupported, "OMML superscript <m:sSup> missing base or exponent");
+            }
             out.push(MathNode::Sup { base, sup });
         }
         "sSub" => {
@@ -226,6 +267,9 @@ fn convert_omml_frame(f: &OmmlFrame, out: &mut Vec<MathNode>, unsupported: &mut 
             let sub = omml_child(f, "sub")
                 .map(|c| convert_omml_children(&c.children, unsupported))
                 .unwrap_or_default();
+            if base.is_empty() || sub.is_empty() {
+                set_unsupported(unsupported, "OMML subscript <m:sSub> missing base or subscript");
+            }
             out.push(MathNode::Sub { base, sub });
         }
         "sSubSup" => {
@@ -238,6 +282,9 @@ fn convert_omml_frame(f: &OmmlFrame, out: &mut Vec<MathNode>, unsupported: &mut 
             let sup = omml_child(f, "sup")
                 .map(|c| convert_omml_children(&c.children, unsupported))
                 .unwrap_or_default();
+            if base.is_empty() || (sub.is_empty() && sup.is_empty()) {
+                set_unsupported(unsupported, "OMML <m:sSubSup> missing base or scripts");
+            }
             out.push(MathNode::SubSup { base, sub, sup });
         }
         "sPre" => {
@@ -250,7 +297,10 @@ fn convert_omml_frame(f: &OmmlFrame, out: &mut Vec<MathNode>, unsupported: &mut 
             let base = omml_child(f, "e")
                 .map(|c| convert_omml_children(&c.children, unsupported))
                 .unwrap_or_default();
-            out.push(MathNode::SubSup { base, sub, sup });
+            if base.is_empty() || (sub.is_empty() && sup.is_empty()) {
+                set_unsupported(unsupported, "OMML pre-script <m:sPre> missing base or scripts");
+            }
+            out.push(MathNode::PreSubSup { sub, sup, base });
         }
         "rad" => {
             let deg = omml_child(f, "deg")
@@ -259,18 +309,33 @@ fn convert_omml_frame(f: &OmmlFrame, out: &mut Vec<MathNode>, unsupported: &mut 
             let base = omml_child(f, "e")
                 .map(|c| convert_omml_children(&c.children, unsupported))
                 .unwrap_or_default();
+            if base.is_empty() {
+                set_unsupported(unsupported, "OMML radical <m:rad> missing radicand");
+            }
             out.push(MathNode::Rad { deg, base });
         }
         "d" => {
             let beg = omml_prop_val(f, "dPr", "begChr").unwrap_or("(").to_owned();
             let end = omml_prop_val(f, "dPr", "endChr").unwrap_or(")").to_owned();
             let sep = omml_prop_val(f, "dPr", "sepChr").unwrap_or("|").to_owned();
-            let items = f
+            if latex_delim(&beg).is_none() {
+                set_unsupported(unsupported, format!("unsupported OMML opening delimiter '{beg}'"));
+            }
+            if latex_delim(&end).is_none() {
+                set_unsupported(unsupported, format!("unsupported OMML closing delimiter '{end}'"));
+            }
+            let items: Vec<Vec<MathNode>> = f
                 .children
                 .iter()
                 .filter(|c| c.tag == "e")
                 .map(|e| convert_omml_children(&e.children, unsupported))
                 .collect();
+            if items.len() > 1 && latex_delim(&sep).is_none() {
+                set_unsupported(unsupported, format!("unsupported OMML separator delimiter '{sep}'"));
+            }
+            if items.is_empty() {
+                set_unsupported(unsupported, "OMML delimiter <m:d> has no operand");
+            }
             out.push(MathNode::Delim {
                 beg,
                 end,
@@ -280,6 +345,9 @@ fn convert_omml_frame(f: &OmmlFrame, out: &mut Vec<MathNode>, unsupported: &mut 
         }
         "nary" => {
             let chr = omml_prop_val(f, "naryPr", "chr").unwrap_or("∫").to_owned();
+            if latex_nary(&chr).is_none() {
+                set_unsupported(unsupported, format!("unsupported OMML n-ary operator '{chr}'"));
+            }
             let sub = omml_child(f, "sub")
                 .map(|c| convert_omml_children(&c.children, unsupported))
                 .unwrap_or_default();
@@ -289,6 +357,9 @@ fn convert_omml_frame(f: &OmmlFrame, out: &mut Vec<MathNode>, unsupported: &mut 
             let base = omml_child(f, "e")
                 .map(|c| convert_omml_children(&c.children, unsupported))
                 .unwrap_or_default();
+            if base.is_empty() {
+                set_unsupported(unsupported, "OMML n-ary <m:nary> missing operand");
+            }
             out.push(MathNode::Nary {
                 chr,
                 sub,
@@ -303,15 +374,24 @@ fn convert_omml_frame(f: &OmmlFrame, out: &mut Vec<MathNode>, unsupported: &mut 
             let base = omml_child(f, "e")
                 .map(|c| convert_omml_children(&c.children, unsupported))
                 .unwrap_or_default();
+            if name.is_empty() || base.is_empty() {
+                set_unsupported(unsupported, "OMML function <m:func> missing name or argument");
+            }
             out.push(MathNode::Func { name, base });
         }
         "acc" => {
             let chr = omml_prop_val(f, "accPr", "chr")
                 .unwrap_or("\u{0302}")
                 .to_owned();
+            if latex_acc(&chr).is_none() {
+                set_unsupported(unsupported, format!("unsupported OMML accent '{chr}'"));
+            }
             let base = omml_child(f, "e")
                 .map(|c| convert_omml_children(&c.children, unsupported))
                 .unwrap_or_default();
+            if base.is_empty() {
+                set_unsupported(unsupported, "OMML accent <m:acc> missing base");
+            }
             out.push(MathNode::Acc { chr, base });
         }
         "bar" => {
@@ -319,6 +399,9 @@ fn convert_omml_frame(f: &OmmlFrame, out: &mut Vec<MathNode>, unsupported: &mut 
             let base = omml_child(f, "e")
                 .map(|c| convert_omml_children(&c.children, unsupported))
                 .unwrap_or_default();
+            if base.is_empty() {
+                set_unsupported(unsupported, "OMML bar <m:bar> missing base");
+            }
             out.push(MathNode::Bar { pos_top, base });
         }
         "limLow" | "limUpp" => {
@@ -329,10 +412,13 @@ fn convert_omml_frame(f: &OmmlFrame, out: &mut Vec<MathNode>, unsupported: &mut 
             let lim = omml_child(f, "lim")
                 .map(|c| convert_omml_children(&c.children, unsupported))
                 .unwrap_or_default();
+            if base.is_empty() || lim.is_empty() {
+                set_unsupported(unsupported, format!("OMML <m:{}> missing base or limit", f.tag));
+            }
             out.push(MathNode::Lim { is_upp, base, lim });
         }
         "m" => {
-            let rows = f
+            let rows: Vec<Vec<Vec<MathNode>>> = f
                 .children
                 .iter()
                 .filter(|c| c.tag == "mr")
@@ -344,25 +430,28 @@ fn convert_omml_frame(f: &OmmlFrame, out: &mut Vec<MathNode>, unsupported: &mut 
                         .collect()
                 })
                 .collect();
+            if rows.is_empty() || rows.iter().all(Vec::is_empty) {
+                set_unsupported(unsupported, "OMML matrix <m:m> has no rows or cells");
+            }
             out.push(MathNode::Matrix { rows });
         }
         "eqArr" => {
-            let rows = f
+            let rows: Vec<Vec<MathNode>> = f
                 .children
                 .iter()
                 .filter(|c| c.tag == "e")
                 .map(|row| convert_omml_children(&row.children, unsupported))
                 .collect();
+            if rows.is_empty() {
+                set_unsupported(unsupported, "OMML equation array <m:eqArr> has no rows");
+            }
             out.push(MathNode::EqArr { rows });
         }
         "rPr" | "fPr" | "sSupPr" | "sSubPr" | "sSubSupPr" | "sPrePr" | "radPr" | "dPr"
         | "naryPr" | "funcPr" | "accPr" | "barPr" | "limLowPr" | "limUppPr" | "mPr"
-        | "eqArrPr" | "oMathParaPr" | "ctrlPr" | "argPr" | "boxPr" | "borderBoxPr"
-        | "groupChrPr" | "phantPr" => {}
+        | "eqArrPr" | "oMathParaPr" | "ctrlPr" | "argPr" | "boxPr" => {}
         other => {
-            if unsupported.is_none() {
-                *unsupported = Some(format!("unsupported OMML element <{other}>"));
-            }
+            set_unsupported(unsupported, format!("unsupported OMML element <{other}>"));
             out.extend(convert_omml_children(&f.children, unsupported));
         }
     }
@@ -382,26 +471,88 @@ fn collect_omml_equations(
     }
 }
 
-/// Parse a standalone OMML XML fragment (`<m:oMathPara>` or `<m:oMath>`).
+/// Parse a standalone OMML XML fragment (`<m:oMathPara>` or `<m:oMath>`) using default MC context.
 pub fn parse_omml_fragment(
     standalone_xml: &str,
     part: &str,
     budget: &mut XmlBudget,
 ) -> Result<ParsedOmml> {
+    parse_omml_fragment_with_mc(standalone_xml, part, budget, McSnapshot::default())
+}
+
+/// Parse a standalone OMML XML fragment enforcing ISO/IEC 29500-3 Markup Compatibility,
+/// content revision filtering (`w:del`/`w:moveFrom`/`*PrChange` skipped; `w:ins`/`w:moveTo`
+/// unwrapped), and `<w:rPr>/<w:vanish/>` run suppression (D10).
+#[allow(clippy::too_many_lines)]
+pub fn parse_omml_fragment_with_mc(
+    standalone_xml: &str,
+    part: &str,
+    budget: &mut XmlBudget,
+    mc_snapshot: McSnapshot,
+) -> Result<ParsedOmml> {
     let mut reader = new_ns_reader(standalone_xml);
+    let mut ctx = XmlContext::with_mc_snapshot(mc_snapshot);
     let mut equations: Vec<Vec<MathNode>> = Vec::new();
     let mut unsupported: Option<String> = None;
 
-    let mut stack: Vec<OmmlFrame> = Vec::new();
+    // Each pushed frame tracks its XML depth in `ctx` so transparent wrappers (`w:ins`, `mc:Choice`, etc.)
+    // do not misalign frame popping.
+    let mut stack: Vec<(usize, bool, OmmlFrame)> = Vec::new(); // (xml_depth, vanished_run, frame)
     let mut root_frames: Vec<OmmlFrame> = Vec::new();
+    let mut skip_subtree_depth: Option<usize> = None;
 
     loop {
         let (ns, ev) = next_resolved_event(&mut reader, part, budget)?;
         match ev {
             Event::Start(ref e) | Event::Empty(ref e) => {
                 let is_empty = matches!(ev, Event::Empty(_));
-                budget.check_depth(stack.len() + 1)?;
+                let action = ctx.on_element(&reader, e, is_empty, part, budget)?;
+                let cur_depth = if is_empty { ctx.depth() + 1 } else { ctx.depth() };
+                if action != McAction::Process || skip_subtree_depth.is_some() {
+                    continue;
+                }
                 let local = e.local_name().as_ref().to_owned();
+                // Enforce effective-view revision & visibility inside OMML (D10):
+                if ns == OoxmlNs::Word {
+                    if matches!(
+                        local.as_str(),
+                        "del"
+                            | "moveFrom"
+                            | "delText"
+                            | "rPrChange"
+                            | "pPrChange"
+                            | "tblPrChange"
+                            | "trPrChange"
+                            | "tcPrChange"
+                            | "sectPrChange"
+                            | "object"
+                    ) {
+                        if !is_empty {
+                            skip_subtree_depth = Some(cur_depth);
+                        }
+                        continue;
+                    }
+                    // Transparent revision insertion wrappers: keep children without creating bogus OMML nodes.
+                    if matches!(local.as_str(), "ins" | "moveTo") {
+                        continue;
+                    }
+                    // Detect `<w:rPr>/<w:vanish/>` on enclosing `<m:r>` run.
+                    if local == "vanish"
+                        && stack
+                            .last()
+                            .is_some_and(|(_, _, f)| f.tag == "rPr")
+                    {
+                        let xml_attrs = read_attrs(&reader, e, part, budget)?;
+                        let is_vanished = parse_on_off_attr(&xml_attrs, OoxmlNs::Word, "val");
+                        if let Some((_, run_vanished, _)) =
+                            stack.iter_mut().rev().find(|(_, _, f)| f.tag == "r")
+                        {
+                            *run_vanished = is_vanished;
+                        }
+                        continue;
+                    }
+                }
+
                 let xml_attrs = read_attrs(&reader, e, part, budget)?;
                 let mut attrs = HashMap::new();
                 if let Some(v) = attr_val(&xml_attrs, OoxmlNs::Math, "val", true) {
@@ -422,26 +573,53 @@ pub fn parse_omml_fragment(
                     text: String::new(),
                 };
                 if is_empty {
-                    if let Some(parent) = stack.last_mut() {
+                    if let Some((_, _, parent)) = stack.last_mut() {
                         parent.children.push(frame);
                     } else {
                         root_frames.push(frame);
                     }
                 } else {
-                    stack.push(frame);
+                    stack.push((cur_depth, false, frame));
                 }
             }
             Event::Text(_) | Event::CData(_) | Event::GeneralRef(_) => {
+                if ctx.is_skipping() || skip_subtree_depth.is_some() {
+                    continue;
+                }
+                let run_is_vanished = stack
+                    .iter()
+                    .rev()
+                    .find(|(_, _, f)| f.tag == "r")
+                    .is_some_and(|(_, v, _)| *v);
+                if run_is_vanished {
+                    continue;
+                }
                 if let Some(s) = decode_text_event(&ev, part)?
-                    && let Some(top) = stack.last_mut()
+                    && let Some((_, _, top)) = stack.last_mut()
                     && top.tag == "t"
                 {
                     top.text.push_str(&s);
                 }
             }
             Event::End(_) => {
-                if let Some(done) = stack.pop() {
-                    if let Some(parent) = stack.last_mut() {
+                let ending_depth = ctx.depth();
+                let active = ctx.on_end();
+                if let Some(skip_d) = skip_subtree_depth {
+                    if ending_depth <= skip_d {
+                        skip_subtree_depth = None;
+                    }
+                    continue;
+                }
+                if !active {
+                    continue;
+                }
+                if stack.last().is_some_and(|(d, _, _)| *d == ending_depth)
+                    && let Some((_, vanished, done)) = stack.pop()
+                {
+                    if done.tag == "r" && vanished {
+                        continue;
+                    }
+                    if let Some((_, _, parent)) = stack.last_mut() {
                         parent.children.push(done);
                     } else {
                         root_frames.push(done);
@@ -516,6 +694,19 @@ fn render_linear_seq(nodes: &[MathNode], out: &mut String) {
                     render_linear_seq(sup, out);
                     out.push(')');
                 }
+            }
+            MathNode::PreSubSup { sub, sup, base } => {
+                if !sub.is_empty() {
+                    out.push_str("_(");
+                    render_linear_seq(sub, out);
+                    out.push(')');
+                }
+                if !sup.is_empty() {
+                    out.push_str("^(");
+                    render_linear_seq(sup, out);
+                    out.push(')');
+                }
+                render_linear_seq(base, out);
             }
             MathNode::Rad { deg, base } => {
                 if deg.is_empty() {
@@ -646,6 +837,22 @@ fn render_latex_seq(nodes: &[MathNode], out: &mut String) {
                     out.push('}');
                 }
             }
+            MathNode::PreSubSup { sub, sup, base } => {
+                out.push_str("{}");
+                if !sub.is_empty() {
+                    out.push_str("_{");
+                    render_latex_seq(sub, out);
+                    out.push('}');
+                }
+                if !sup.is_empty() {
+                    out.push_str("^{");
+                    render_latex_seq(sup, out);
+                    out.push('}');
+                }
+                out.push('{');
+                render_latex_seq(base, out);
+                out.push('}');
+            }
             MathNode::Rad { deg, base } => {
                 out.push_str("\\sqrt");
                 if !deg.is_empty() {
@@ -664,15 +871,15 @@ fn render_latex_seq(nodes: &[MathNode], out: &mut String) {
                 items,
             } => {
                 out.push_str("\\left");
-                out.push_str(latex_delim(beg));
+                out.push_str(latex_delim(beg).unwrap_or("."));
                 for (i, item) in items.iter().enumerate() {
                     if i > 0 {
-                        out.push_str(latex_delim(sep));
+                        out.push_str(latex_delim(sep).unwrap_or("|"));
                     }
                     render_latex_seq(item, out);
                 }
                 out.push_str("\\right");
-                out.push_str(latex_delim(end));
+                out.push_str(latex_delim(end).unwrap_or("."));
             }
             MathNode::Nary {
                 chr,
@@ -680,7 +887,7 @@ fn render_latex_seq(nodes: &[MathNode], out: &mut String) {
                 sup,
                 base,
             } => {
-                out.push_str(latex_nary(chr));
+                out.push_str(latex_nary(chr).unwrap_or("\\int"));
                 if !sub.is_empty() {
                     out.push_str("_{");
                     render_latex_seq(sub, out);
@@ -714,14 +921,7 @@ fn render_latex_seq(nodes: &[MathNode], out: &mut String) {
                 render_latex_seq(base, out);
             }
             MathNode::Acc { chr, base } => {
-                let cmd = match chr.as_str() {
-                    "\u{0303}" | "~" => "\\tilde",
-                    "\u{0304}" | "¯" => "\\bar",
-                    "\u{20D7}" | "→" => "\\vec",
-                    "\u{0307}" => "\\dot",
-                    "\u{0308}" => "\\ddot",
-                    _ => "\\hat",
-                };
+                let cmd = latex_acc(chr).unwrap_or("\\hat");
                 out.push_str(cmd);
                 out.push('{');
                 render_latex_seq(base, out);
@@ -771,33 +971,62 @@ fn render_latex_seq(nodes: &[MathNode], out: &mut String) {
     }
 }
 
-fn latex_delim(d: &str) -> &str {
+fn latex_delim(d: &str) -> Option<&'static str> {
     match d {
-        "" => ".",
-        "{" => "\\{",
-        "}" => "\\}",
-        "‖" => "\\|",
-        "⟨" => "\\langle",
-        "⟩" => "\\rangle",
-        "⌈" => "\\lceil",
-        "⌉" => "\\rceil",
-        "⌊" => "\\lfloor",
-        "⌋" => "\\rfloor",
-        other => other,
+        "" => Some("."),
+        "(" => Some("("),
+        ")" => Some(")"),
+        "[" => Some("["),
+        "]" => Some("]"),
+        "{" => Some("\\{"),
+        "}" => Some("\\}"),
+        "|" => Some("|"),
+        "‖" => Some("\\|"),
+        "⟨" => Some("\\langle"),
+        "⟩" => Some("\\rangle"),
+        "⌈" => Some("\\lceil"),
+        "⌉" => Some("\\rceil"),
+        "⌊" => Some("\\lfloor"),
+        "⌋" => Some("\\rfloor"),
+        "/" => Some("/"),
+        "\\" => Some("\\backslash"),
+        _ => None,
     }
 }
 
-fn latex_nary(c: &str) -> &str {
+fn latex_nary(c: &str) -> Option<&'static str> {
     match c {
-        "∑" => "\\sum",
-        "∏" => "\\prod",
-        "∐" => "\\coprod",
-        "∬" => "\\iint",
-        "∭" => "\\iiint",
-        "∮" => "\\oint",
-        "⋃" => "\\bigcup",
-        "⋂" => "\\bigcap",
-        _ => "\\int",
+        "∫" => Some("\\int"),
+        "∬" => Some("\\iint"),
+        "∭" => Some("\\iiint"),
+        "∮" => Some("\\oint"),
+        "∑" => Some("\\sum"),
+        "∏" => Some("\\prod"),
+        "∐" => Some("\\coprod"),
+        "⋃" => Some("\\bigcup"),
+        "⋂" => Some("\\bigcap"),
+        "⋁" => Some("\\bigvee"),
+        "⋀" => Some("\\bigwedge"),
+        "⨁" => Some("\\bigoplus"),
+        "⨂" => Some("\\bigotimes"),
+        "⨀" => Some("\\bigodot"),
+        _ => None,
+    }
+}
+
+fn latex_acc(c: &str) -> Option<&'static str> {
+    match c {
+        "\u{0302}" | "^" | "ˆ" => Some("\\hat"),
+        "\u{0303}" | "~" | "˜" => Some("\\tilde"),
+        "\u{0304}" | "¯" => Some("\\bar"),
+        "\u{20D7}" | "→" => Some("\\vec"),
+        "\u{0307}" | "˙" => Some("\\dot"),
+        "\u{0308}" | "¨" => Some("\\ddot"),
+        "\u{030C}" | "ˇ" => Some("\\check"),
+        "\u{0306}" | "˘" => Some("\\breve"),
+        "\u{0301}" | "´" => Some("\\acute"),
+        "\u{0300}" | "`" => Some("\\grave"),
+        _ => None,
     }
 }
 

@@ -10,6 +10,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::docx::WordBlock;
+use crate::error::{OoxmlError, Result};
 
 /// Vertical merge marker parsed from `<w:tcPr>/<w:vMerge>`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,14 +84,17 @@ pub struct WordTable {
     pub rows: Vec<WordTableRow>,
 }
 
-/// Resolve raw rows into a fully coordinated [`WordTable`].
-#[must_use]
+/// Resolve raw rows into a fully coordinated [`WordTable`], enforcing `max_logical_cols`
+/// BEFORE resizing column merge state so pathological `gridBefore`/`gridSpan` cannot allocate
+/// unbounded vectors (D07).
+#[allow(clippy::too_many_lines)]
 pub fn finalize_table(
     table_id: u32,
     declared_grid_cols: u32,
     parent_cell: Option<(u32, u32, u32)>,
     raw_rows: Vec<RawTableRow>,
-) -> WordTable {
+    max_table_cells: usize,
+) -> Result<WordTable> {
     // 1. Drop `<w:trPr>/<w:del/>` rows.
     let active_rows: Vec<RawTableRow> = raw_rows.into_iter().filter(|r| !r.is_deleted).collect();
 
@@ -113,6 +117,13 @@ pub fn finalize_table(
         };
 
         let mut col_cursor = raw_row.grid_before;
+        if usize::try_from(col_cursor).unwrap_or(usize::MAX) > max_table_cells {
+            return Err(OoxmlError::BudgetExceeded {
+                kind: "table_cells",
+                limit: max_table_cells as u64,
+                observed: u64::from(col_cursor),
+            });
+        }
         let mut resolved_cells: Vec<WordTableCell> = Vec::with_capacity(raw_row.cells.len());
 
         // Clear vMerge slots skipped by `gridBefore`.
@@ -127,6 +138,13 @@ pub fn finalize_table(
             let col_start = col_cursor;
             let col_end = col_cursor.saturating_add(span);
             let col_end_usize = usize::try_from(col_end).unwrap_or(usize::MAX);
+            if col_end_usize > max_table_cells {
+                return Err(OoxmlError::BudgetExceeded {
+                    kind: "table_cells",
+                    limit: max_table_cells as u64,
+                    observed: u64::from(col_end),
+                });
+            }
             if active_vmerge.len() < col_end_usize {
                 active_vmerge.resize(col_end_usize, None);
             }
@@ -203,11 +221,11 @@ pub fn finalize_table(
         });
     }
 
-    WordTable {
+    Ok(WordTable {
         table_id,
         col_count,
         logical_header_rows,
         parent_cell,
         rows,
-    }
+    })
 }

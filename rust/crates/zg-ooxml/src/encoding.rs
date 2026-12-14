@@ -98,7 +98,14 @@ fn detect_bom(raw: &[u8]) -> (Option<&'static Encoding>, &[u8]) {
 }
 
 fn sniff_declared_encoding(payload: &[u8], rough_encoding: &'static Encoding) -> Option<String> {
-    let prefix_len = payload.len().min(512);
+    // Scan up to 64 KiB for the XML declaration prolog (closes D24: handles long whitespace/prolog
+    // beyond 512 bytes and parses attributes cleanly without substring collisions).
+    let max_scan = payload.len().min(64 * 1024);
+    let prefix_len = if rough_encoding == UTF_16LE || rough_encoding == UTF_16BE {
+        max_scan & !1
+    } else {
+        max_scan
+    };
     let prefix_str = if rough_encoding == UTF_8 {
         String::from_utf8_lossy(&payload[..prefix_len]).into_owned()
     } else {
@@ -106,21 +113,38 @@ fn sniff_declared_encoding(payload: &[u8], rough_encoding: &'static Encoding) ->
         cow.into_owned()
     };
     let trimmed = prefix_str.trim_start();
-    if !trimmed.starts_with("<?xml") {
+    let rest = trimmed.strip_prefix("<?xml")?;
+    // Next character after `<?xml` must be XML whitespace (not `<?xml-stylesheet` etc.).
+    if !rest.chars().next().is_some_and(char::is_whitespace) {
         return None;
     }
-    let end = trimmed.find("?>")?;
-    let decl = &trimmed[..end];
-    let enc_idx = decl.find("encoding")?;
-    let after = decl[enc_idx + "encoding".len()..].trim_start();
-    let after = after.strip_prefix('=')?.trim_start();
-    let quote = after.bytes().next()?;
-    if quote != b'"' && quote != b'\'' {
-        return None;
+    let end = rest.find("?>")?;
+    let mut cursor = &rest[..end];
+    // Tokenize XML declaration pseudo-attributes: `name = "val"` or `name = 'val'`.
+    loop {
+        cursor = cursor.trim_start();
+        if cursor.is_empty() {
+            return None;
+        }
+        let name_end = cursor
+            .find(|c: char| c.is_whitespace() || c == '=')
+            .unwrap_or(cursor.len());
+        let name = &cursor[..name_end];
+        cursor = cursor[name_end..].trim_start();
+        let after_eq = cursor.strip_prefix('=')?;
+        cursor = after_eq.trim_start();
+        let quote = cursor.chars().next()?;
+        if quote != '"' && quote != '\'' {
+            return None;
+        }
+        let quoted_body = &cursor[quote.len_utf8()..];
+        let close = quoted_body.find(quote)?;
+        let value = &quoted_body[..close];
+        if name == "encoding" {
+            return Some(value.trim().to_owned());
+        }
+        cursor = &quoted_body[close + quote.len_utf8()..];
     }
-    let rest = &after[1..];
-    let close = rest.find(char::from(quote))?;
-    Some(rest[..close].trim().to_owned())
 }
 
 fn resolve_ascii_compatible_declaration(

@@ -1234,6 +1234,7 @@ async fn extract_candidate(
             formats,
             bytes,
             multimodal_enabled,
+            max_raw_file_bytes: context.workspace.scan().max_file_size_bytes(),
             signal: control.cancellation.clone(),
             on_progress: context
                 .on_progress

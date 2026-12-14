@@ -658,11 +658,7 @@ mod tests {
             level: Some(2),
             scope: Some("Deployment".to_owned()),
             unit_kind: WordUnitKind::Section,
-            retrieval_only: false,
-            table_id: None,
-            logical_header_rows: None,
-            attached_media: Vec::new(),
-            pagination_status: None,
+            ..WordMetadata::default()
         };
         let (entity, frags) = make_word_entity(
             &text,
@@ -749,11 +745,7 @@ mod tests {
             level: Some(1),
             scope: None,
             unit_kind: WordUnitKind::Section,
-            retrieval_only: false,
-            table_id: None,
-            logical_header_rows: None,
-            attached_media: Vec::new(),
-            pagination_status: None,
+            ..WordMetadata::default()
         };
         let frag0_range = Range::Byte(ByteRange::new(0, p8.len() as u64).expect("r0"));
         let frag1_range =
@@ -922,7 +914,7 @@ mod tests {
                 render_status: crate::domain::MediaRenderStatus::Ready,
                 anchor_byte_offset: Some(heading.len()),
             }],
-            pagination_status: None,
+            ..WordMetadata::default()
         };
         let (entity, frags) = make_word_entity(
             &text,

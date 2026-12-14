@@ -8,12 +8,14 @@ use std::path::Path;
 
 use super::FileFormat;
 
-/// Exact Phase-1 `.docx` extension spellings shared with [`FileFormat::Word`] in the format
-/// catalog and `pipelines::indexed_search::format_filter`.
-///
-/// Keeping admission and format-filter compilation on the same extension list guarantees
-/// that every indexed `.docx` is also matched by `-t word` / `includedFormats: ["word"]`.
-pub(crate) const PHASE1_DOCX_EXTENSIONS: &[&str] = &["docx", "DOCX", "Docx"];
+/// All 16 ASCII case permutations of `.docx`, matching [`FileFormat::Word`] in the format
+/// catalog and `pipelines::indexed_search::format_filter` so case-insensitive `.docx` admission
+/// (`mixed.dOcX`, etc.) is 100% consistent across scanner, watcher, `--rg`, and `-t word` (D21).
+#[cfg(test)]
+pub(crate) const PHASE1_DOCX_EXTENSIONS: &[&str] = &[
+    "docx", "docX", "doCx", "doCX", "dOcx", "dOcX", "dOCx", "dOCX", "Docx", "DocX", "DoCx",
+    "DoCX", "DOcx", "DOcX", "DOCx", "DOCX",
+];
 
 /// Default maximum raw file size for Word `.docx` files (64 MiB override per v2.2 §2.2).
 pub(crate) const DEFAULT_WORD_MAX_FILE_SIZE_BYTES: u64 = 64 * 1024 * 1024;
@@ -37,8 +39,8 @@ pub(crate) fn is_office_temp_lock_name(file_name: &OsStr) -> bool {
         })
 }
 
-/// Returns `true` if `path` has a Phase-1 `.docx` extension (matching [`PHASE1_DOCX_EXTENSIONS`])
-/// and is NOT an Office temporary lock file (`~$*.docx`).
+/// Returns `true` if `path` has a case-insensitive Phase-1 `.docx` extension
+/// and is NOT an Office temporary lock file (`~$*.docx`) (D21).
 #[must_use]
 pub(crate) fn is_phase1_supported_docx_path(path: &Path) -> bool {
     let Some(file_name) = path.file_name() else {
@@ -49,7 +51,7 @@ pub(crate) fn is_phase1_supported_docx_path(path: &Path) -> bool {
     }
     path.extension()
         .and_then(OsStr::to_str)
-        .is_some_and(|ext| PHASE1_DOCX_EXTENSIONS.contains(&ext))
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("docx"))
 }
 
 /// Returns `true` if `path` + `formats` represents a supported Word document for Phase-1
@@ -83,6 +85,12 @@ mod tests {
             assert!(formats.contains(&FileFormat::Word), "{sample} -> {formats:?}");
             assert!(is_supported_word_source(Path::new(&sample), &formats));
         }
+        // Case-insensitive mixed spellings like `mixed.dOcX` MUST be admitted consistently (D21).
+        assert!(is_phase1_supported_docx_path(Path::new("mixed.dOcX")));
+        let mixed_formats = FileFormat::from_file_name(OsStr::new("mixed.dOcX"));
+        assert!(mixed_formats.contains(&FileFormat::Word));
+        assert!(is_supported_word_source(Path::new("mixed.dOcX"), &mixed_formats));
+
         for rejected in [
             "~$report.docx",
             "dir/~$REPORT.DOCX",
@@ -92,7 +100,6 @@ mod tests {
             "template.dotm",
             "old.dot",
             ".docx",
-            "mixed.dOcX",
         ] {
             assert!(
                 !is_phase1_supported_docx_path(Path::new(rejected)),

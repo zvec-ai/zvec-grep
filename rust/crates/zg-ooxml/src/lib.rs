@@ -18,7 +18,7 @@ pub mod xml;
 
 pub use docx::{
     CoreProperties, DocxParseOutput, MediaPlacement, WordBlock, WordDocument, WordFormulaBlock,
-    WordHyperlink, WordMediaAnchor, WordNote, WordParagraph, parse_docx,
+    WordHyperlink, WordMediaAnchor, WordNote, WordNoteRef, WordParagraph, parse_docx,
 };
 pub use error::{OoxmlError, Result};
 pub use formula::{
@@ -26,5 +26,8 @@ pub use formula::{
     RenderedFormulaPng,
 };
 pub use limits::OoxmlLimits;
-pub use media::{ImageSkipReason, NormalizedImage, normalize_embedded_image, render_preview_image};
+pub use media::{
+    ImageSkipReason, NormalizedImage, normalize_embedded_image,
+    normalize_embedded_image_with_options, render_preview_image,
+};
 pub use opc::OpcPackage;

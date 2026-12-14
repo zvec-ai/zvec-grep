@@ -115,6 +115,7 @@ impl ExtractionOperation<'_> {
             formats,
             bytes,
             multimodal_enabled,
+            max_raw_file_bytes,
             signal,
             on_progress,
         } = request;
@@ -138,9 +139,8 @@ impl ExtractionOperation<'_> {
                 .await
                 .map(Some),
             SourceKind::Word => self
-                .prepare_word(path, bytes, multimodal_enabled, signal)
-                .await
-                .map(Some),
+                .prepare_word(path, bytes, multimodal_enabled, max_raw_file_bytes, signal)
+                .await,
         }
     }
 
@@ -188,19 +188,29 @@ impl ExtractionOperation<'_> {
         path: &SourcePath,
         bytes: Vec<u8>,
         multimodal_enabled: bool,
+        max_raw_file_bytes: Option<u64>,
         signal: CancellationToken,
-    ) -> Result<PreparedSource, EngineError> {
+    ) -> Result<Option<PreparedSource>, EngineError> {
+        use crate::extraction::extractors::word::service::WordPrepareOutcome;
         // Per-document Word extraction failures (encrypted, corrupt, oversized, layout timeout)
         // NEVER insert into `self.failed`, preserving sibling documents in the same operation (T28).
-        let mut word = self
+        match self
             .service
             .word
-            .prepare(path, bytes, multimodal_enabled, signal)
-            .await?;
-        for warning in std::mem::take(&mut word.warnings) {
-            self.record_warning(warning);
+            .prepare(path, bytes, multimodal_enabled, max_raw_file_bytes, signal)
+            .await?
+        {
+            WordPrepareOutcome::Prepared(mut word) => {
+                for warning in std::mem::take(&mut word.warnings) {
+                    self.record_warning(warning);
+                }
+                Ok(Some(PreparedSource::Word(word)))
+            }
+            WordPrepareOutcome::Skipped { warning } => {
+                self.record_warning(warning);
+                Ok(None)
+            }
         }
-        Ok(PreparedSource::Word(Box::new(word)))
     }
 
     fn record_warning(&mut self, warning: String) {
@@ -215,6 +225,7 @@ pub(crate) struct ExtractionRequest<'a> {
     pub formats: &'a [FileFormat],
     pub bytes: Vec<u8>,
     pub multimodal_enabled: bool,
+    pub max_raw_file_bytes: Option<u64>,
     pub signal: CancellationToken,
     pub on_progress: Option<Arc<dyn Fn(ModelProgress) + Send + Sync>>,
 }

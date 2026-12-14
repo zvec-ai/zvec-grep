@@ -70,12 +70,20 @@ pub struct WordParagraph {
     pub hyperlinks: Vec<WordHyperlink>,
     /// Inline or anchored media attachments referenced inside this paragraph.
     pub media: Vec<WordMediaAnchor>,
-    /// Footnote IDs cited in this paragraph (supports `id=0` and negative IDs).
-    pub footnote_refs: Vec<i64>,
-    /// Endnote IDs cited in this paragraph.
-    pub endnote_refs: Vec<i64>,
+    /// Footnote citations in this paragraph with exact byte offset in [`WordParagraph::text`] (D13).
+    pub footnote_refs: Vec<WordNoteRef>,
+    /// Endnote citations in this paragraph with exact byte offset in [`WordParagraph::text`] (D13).
+    pub endnote_refs: Vec<WordNoteRef>,
     /// True when the paragraph originated inside a table cell, footnote, endnote, or textbox.
     pub in_subcontainer: bool,
+}
+
+/// Citation of a footnote or endnote inside a paragraph with exact source offset (D13).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WordNoteRef {
+    pub id: i64,
+    /// Byte offset inside the owning [`WordParagraph::text`] where this note is cited.
+    pub para_byte_offset: usize,
 }
 
 /// External hyperlink metadata separated from canonical visible paragraph text.

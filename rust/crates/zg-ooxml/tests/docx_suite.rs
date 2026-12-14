@@ -240,6 +240,7 @@ fn f02_f16_revisions_deleted_pilcrow_merge_and_cross_paragraph_toc_fields() {
         <w:r><w:t>SecondHalf</w:t></w:r>
       </w:p>
       <w:p>
+        <w:r><w:t>Before TOC </w:t></w:r>
         <w:r><w:fldChar w:fldCharType="begin"/></w:r>
         <w:r><w:instrText> TOC \o "1-3" </w:instrText></w:r>
         <w:r><w:fldChar w:fldCharType="separate"/></w:r>
@@ -250,6 +251,7 @@ fn f02_f16_revisions_deleted_pilcrow_merge_and_cross_paragraph_toc_fields() {
         <w:pPr><w:outlineLvl w:val="0"/></w:pPr>
         <w:r><w:t>TOC Entry Two</w:t></w:r>
         <w:r><w:fldChar w:fldCharType="end"/></w:r>
+        <w:r><w:t>After TOC</w:t></w:r>
       </w:p>
       <w:sdt>
         <w:sdtPr><w:docPartObj><w:docPartGallery w:val="Table of Contents"/></w:docPartObj></w:sdtPr>
@@ -271,21 +273,19 @@ fn f02_f16_revisions_deleted_pilcrow_merge_and_cross_paragraph_toc_fields() {
         })
         .collect();
 
-    assert_eq!(paras.len(), 4);
-    // Deleted pilcrow merges paragraph 1 + 2; deleted text excluded, inserted kept.
+    // Deleted pilcrow merges paragraph 1 + 2; dynamic TOC entries (fldChar + SDT) are suppressed
+    // while non-TOC prose BEFORE and AFTER the dynamic TOC field is preserved (D11)!
+    assert_eq!(paras.len(), 3);
     assert_eq!(paras[0].text, "FirstHalf INSERTED SecondHalf");
     assert!(!paras[0].text.contains("DELETED_CONTENT"));
-    // Cross-paragraph TOC field excludes instrText and marks both entries as TOC (not real headings).
-    assert_eq!(paras[1].text, "TOC Entry One");
-    assert!(paras[1].is_toc);
-    assert_eq!(paras[1].heading_level, None);
-    assert_eq!(paras[2].text, "TOC Entry Two");
-    assert!(paras[2].is_toc);
-    assert_eq!(paras[2].heading_level, None);
-    // SDT Table of Contents marked as TOC and not promoted to heading.
-    assert_eq!(paras[3].text, "SDT TOC Entry");
-    assert!(paras[3].is_toc);
-    assert_eq!(paras[3].heading_level, None);
+    assert_eq!(paras[1].text, "Before TOC ");
+    assert!(!paras[1].text.contains("TOC Entry One"));
+    assert_eq!(paras[2].text, "After TOC");
+    assert!(!paras[2].text.contains("TOC Entry Two"));
+    assert!(
+        paras.iter().all(|p| !p.text.contains("SDT TOC Entry")),
+        "SDT TOC result must not leak into canonical text"
+    );
 }
 
 #[test]
@@ -522,7 +522,9 @@ fn f05_f19_f25_footnotes_rid_collision_negative_id_and_multi_equation_omml_png()
         other => panic!("expected paragraph, got {other:?}"),
     };
     assert_eq!(main_p.hyperlinks[0].url, "https://main.example.com/");
-    assert_eq!(main_p.footnote_refs, vec![0, -5]);
+    let fn_ids: Vec<i64> = main_p.footnote_refs.iter().map(|r| r.id).collect();
+    assert_eq!(fn_ids, vec![0, -5]);
+    assert_eq!(main_p.footnote_refs[0].para_byte_offset, "MainLink".len());
 
     assert_eq!(out.document.footnotes.len(), 2);
     assert_eq!(out.document.footnotes[0].id, 0);
@@ -770,6 +772,338 @@ fn f07_f10_f11_f12_f22_f23_security_budgets_and_cfb_discrimination() {
     ns_map.insert("m".to_owned(), M_NS.to_owned());
     let standalone = zg_ooxml::docx::math::make_standalone_omml("<m:oMath/>", &ns_map);
     assert!(standalone.contains(M_NS));
+}
+
+#[test]
+fn d05_character_style_even_toggle_chain_keeps_hidden_paragraph_hidden() {
+    let styles = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:styles xmlns:w="{W_NS}">
+  <w:style w:type="paragraph" w:styleId="HiddenPara">
+    <w:rPr><w:vanish/></w:rPr>
+  </w:style>
+  <w:style w:type="character" w:styleId="CharToggleA">
+    <w:rPr><w:vanish/></w:rPr>
+  </w:style>
+  <w:style w:type="character" w:styleId="CharToggleB">
+    <w:basedOn w:val="CharToggleA"/>
+    <w:rPr><w:vanish/></w:rPr>
+  </w:style>
+  <w:style w:type="character" w:styleId="CharForceOff">
+    <w:rPr><w:vanish w:val="0"/></w:rPr>
+  </w:style>
+  <w:style w:type="character" w:styleId="CharOffThenToggle">
+    <w:basedOn w:val="CharForceOff"/>
+    <w:rPr><w:vanish/></w:rPr>
+  </w:style>
+  <w:style w:type="character" w:styleId="CycleA">
+    <w:basedOn w:val="CycleB"/>
+    <w:rPr><w:vanish/></w:rPr>
+  </w:style>
+  <w:style w:type="character" w:styleId="CycleB">
+    <w:basedOn w:val="CycleA"/>
+    <w:rPr><w:vanish/></w:rPr>
+  </w:style>
+</w:styles>"#
+    );
+    let body = r#"
+      <w:p>
+        <w:pPr><w:pStyle w:val="HiddenPara"/></w:pPr>
+        <w:r><w:t>BASE_HIDDEN</w:t></w:r>
+        <w:r><w:rPr><w:rStyle w:val="CharToggleA"/></w:rPr><w:t>ONCE_VISIBLE</w:t></w:r>
+        <w:r><w:rPr><w:rStyle w:val="CharToggleB"/></w:rPr><w:t>TWICE_STAYS_HIDDEN</w:t></w:r>
+        <w:r><w:rPr><w:rStyle w:val="CharForceOff"/></w:rPr><w:t> FORCED_VISIBLE</w:t></w:r>
+        <w:r><w:rPr><w:rStyle w:val="CharOffThenToggle"/></w:rPr><w:t>OFF_THEN_ON_HIDDEN</w:t></w:r>
+        <w:r><w:rPr><w:rStyle w:val="CycleA"/></w:rPr><w:t>CYCLE_EVEN_HIDDEN</w:t></w:r>
+        <w:r><w:rPr><w:rStyle w:val="CharToggleB"/><w:vanish w:val="0"/></w:rPr><w:t> DIRECT_OFF</w:t></w:r>
+      </w:p>
+    "#;
+    let bytes = make_docx(body, Some(&styles), None, None, "", &[]);
+    let out = parse_docx(&bytes, &OoxmlLimits::default()).expect("parse docx");
+    let WordBlock::Paragraph(p) = &out.document.blocks[0] else {
+        panic!("expected paragraph");
+    };
+    assert_eq!(p.text, "ONCE_VISIBLE FORCED_VISIBLE DIRECT_OFF");
+    assert!(!p.text.contains("BASE_HIDDEN"));
+    assert!(!p.text.contains("TWICE_STAYS_HIDDEN"));
+    assert!(!p.text.contains("OFF_THEN_ON_HIDDEN"));
+    assert!(!p.text.contains("CYCLE_EVEN_HIDDEN"));
+}
+
+#[test]
+fn d06_d10_d25_omml_prescript_strict_whitelists_mc_revisions_and_standalone_omath() {
+    let renderer = LatexRustFormulaRenderer::new();
+    let body = format!(
+        r#"
+      <w:p><m:oMathPara><m:oMath>
+        <m:sPre><m:sub><m:r><m:t>92</m:t></m:r></m:sub><m:sup><m:r><m:t>235</m:t></m:r></m:sup><m:e><m:r><m:t>U</m:t></m:r></m:e></m:sPre>
+      </m:oMath></m:oMathPara></w:p>
+      <w:p><m:oMathPara><m:oMath>
+        <m:nary><m:naryPr><m:chr m:val="⋁"/></m:naryPr><m:e><m:r><m:t>x</m:t></m:r></m:e></m:nary>
+      </m:oMath></m:oMathPara></w:p>
+      <w:p><m:oMathPara><m:oMath>
+        <m:nary><m:naryPr><m:chr m:val="⨌"/></m:naryPr><m:e><m:r><m:t>x</m:t></m:r></m:e></m:nary>
+      </m:oMath></m:oMathPara></w:p>
+      <w:p><m:oMathPara><m:oMath>
+        <m:sSup><m:e><m:r><m:t>x</m:t></m:r></m:e><m:sup/></m:sSup>
+      </m:oMath></m:oMathPara></w:p>
+      <w:p><m:oMathPara><m:oMath>
+        <m:r><m:t>x+中文</m:t></m:r>
+      </m:oMath></m:oMathPara></w:p>
+      <w:p><m:oMathPara><m:oMath xmlns:mc="{MC_NS}" xmlns:x="urn:unsupported">
+        <mc:AlternateContent>
+          <mc:Choice Requires="x"><m:r><m:t>WRONG_CHOICE</m:t></m:r></mc:Choice>
+          <mc:Fallback><m:r><m:t>a+b</m:t></m:r></mc:Fallback>
+        </mc:AlternateContent>
+        <w:del w:id="1"><m:r><m:t>+DELETED</m:t></m:r></w:del>
+        <m:r><w:rPr><w:vanish/></w:rPr><m:t>+VANISHED</m:t></m:r>
+      </m:oMath></m:oMathPara></w:p>
+      <w:p>
+        <m:oMath><m:r><m:t>a=b+c</m:t></m:r></m:oMath>
+        <w:r><w:tab/></w:r>
+        <w:fldSimple w:instr=" SEQ Equation \* ARABIC "><w:r><w:t>12</w:t></w:r></w:fldSimple>
+      </w:p>
+    "#
+    );
+    let bytes = make_docx(&body, None, None, None, "", &[]);
+    let out = parse_docx(&bytes, &OoxmlLimits::default()).expect("parse docx");
+    let formulas: Vec<_> = out
+        .document
+        .blocks
+        .iter()
+        .filter_map(|b| match b {
+            WordBlock::Formula(f) => Some(f),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(formulas.len(), 7, "6 oMathPara + 1 promoted standalone oMath");
+
+    // 1. PreSubSup kept distinct from post-script (D06) and renders PNG cleanly!
+    assert_eq!(formulas[0].linear_text, "_(92)^(235)U");
+    assert_eq!(formulas[0].latex_equations[0], "{}_{92}^{235}{U}");
+    assert!(!formulas[0].has_unsupported_construct);
+    assert!(renderer.render_formula(formulas[0], 1024 * 1024).is_ok());
+
+    // 2. `⋁` maps to `\bigvee`, NEVER silently `\int` (D06)!
+    assert!(formulas[1].latex_equations[0].contains("\\bigvee"));
+    assert!(!formulas[1].latex_equations[0].contains("\\int"));
+
+    // 3. Unknown n-ary operator sets `has_unsupported_construct` and refuses PNG rendering (D06)!
+    assert!(formulas[2].has_unsupported_construct);
+    assert!(matches!(
+        renderer.render_formula(formulas[2], 1024 * 1024),
+        Err(zg_ooxml::FormulaRenderFailure::UnsupportedOmmlConstruct(_))
+    ));
+
+    // 4. Empty superscript operand sets `has_unsupported_construct` and refuses rendering (D06)!
+    assert!(formulas[3].has_unsupported_construct);
+    assert!(matches!(
+        renderer.render_formula(formulas[3], 1024 * 1024),
+        Err(zg_ooxml::FormulaRenderFailure::UnsupportedOmmlConstruct(_))
+    ));
+
+    // 5. Missing glyph (CJK inside STIX Two Math) is rejected cleanly (D06)!
+    assert!(matches!(
+        renderer.render_formula(formulas[4], 1024 * 1024),
+        Err(zg_ooxml::FormulaRenderFailure::MissingGlyph('中'))
+    ));
+
+    // 6. MC Choice, w:del, and vanished run inside OMML are excluded from effective view (D10)!
+    assert_eq!(formulas[5].linear_text, "a+b");
+    assert!(!formulas[5].linear_text.contains("WRONG_CHOICE"));
+    assert!(!formulas[5].linear_text.contains("DELETED"));
+    assert!(!formulas[5].linear_text.contains("VANISHED"));
+
+    // 7. Standalone `<m:oMath>` with SEQ label `12` promoted to display `WordBlock::Formula` (D25)!
+    assert_eq!(formulas[6].linear_text, "a=b+c");
+    assert_eq!(formulas[6].label.as_deref(), Some("12"));
+    assert!(renderer.render_formula(formulas[6], 1024 * 1024).is_ok());
+}
+
+#[test]
+fn d07_d12_logical_table_cell_budget_deleted_row_isolation_and_per_numid_counters() {
+    // D07: 1 physical `<w:tc>` spanning 3 logical columns MUST exceed `max_table_cells = 2`!
+    let span_body = r#"
+      <w:tbl>
+        <w:tr>
+          <w:tc><w:tcPr><w:gridSpan w:val="3"/></w:tcPr><w:p><w:r><w:t>Wide</w:t></w:r></w:p></w:tc>
+        </w:tr>
+      </w:tbl>
+    "#;
+    let span_bytes = make_docx(span_body, None, None, None, "", &[]);
+    let tight = OoxmlLimits {
+        max_table_cells: 2,
+        ..OoxmlLimits::default()
+    };
+    assert!(matches!(
+        parse_docx(&span_bytes, &tight),
+        Err(OoxmlError::BudgetExceeded {
+            kind: "table_cells",
+            limit: 2,
+            observed: 3,
+        })
+    ));
+
+    // D12: Deleted table row must NOT advance list numbering or consume media occurrence/registration;
+    // AND two independent numIds sharing one abstractNumId without override keep separate counters!
+    let numbering = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:numbering xmlns:w="{W_NS}">
+  <w:abstractNum w:abstractNumId="1">
+    <w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/></w:lvl>
+  </w:abstractNum>
+  <w:num w:numId="10"><w:abstractNumId w:val="1"/></w:num>
+  <w:num w:numId="11"><w:abstractNumId w:val="1"/></w:num>
+</w:numbering>"#
+    );
+    let png = tiny_png(16, 16);
+    let rels = r#"<Relationship Id="rIdDelImg" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/del.png"/>"#;
+    let body = format!(
+        r#"
+      <w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="10"/></w:numPr></w:pPr><w:r><w:t>List10 First</w:t></w:r></w:p>
+      <w:tbl>
+        <w:tr>
+          <w:trPr><w:del w:id="99"/></w:trPr>
+          <w:tc>
+            <w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="10"/></w:numPr></w:pPr>
+              <w:r><w:t>Deleted Row Item</w:t></w:r>
+              <w:r><w:drawing xmlns:wp="{WP_NS}" xmlns:a="{A_NS}"><wp:inline><wp:docPr id="1" name="Del"/><a:graphic><a:graphicData><a:blip r:embed="rIdDelImg"/></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>
+            </w:p>
+          </w:tc>
+        </w:tr>
+        <w:tr>
+          <w:tc>
+            <w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="10"/></w:numPr></w:pPr><w:r><w:t>List10 Second</w:t></w:r></w:p>
+          </w:tc>
+        </w:tr>
+      </w:tbl>
+      <w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="11"/></w:numPr></w:pPr><w:r><w:t>List11 Independent First</w:t></w:r></w:p>
+    "#
+    );
+    let bytes = make_docx(
+        &body,
+        None,
+        Some(&numbering),
+        None,
+        rels,
+        &[("word/media/del.png", &png)],
+    );
+    let out = parse_docx(&bytes, &OoxmlLimits::default()).expect("parse docx");
+    assert!(
+        out.document.referenced_media_parts.is_empty(),
+        "deleted table row must not register media parts"
+    );
+    let WordBlock::Paragraph(p1) = &out.document.blocks[0] else {
+        panic!("p1");
+    };
+    assert_eq!(p1.list_marker.as_deref(), Some("1."));
+    let WordBlock::Table(tbl) = &out.document.blocks[1] else {
+        panic!("tbl");
+    };
+    assert_eq!(tbl.rows.len(), 1);
+    let WordBlock::Paragraph(p2) = &tbl.rows[0].cells[0].blocks[0] else {
+        panic!("p2");
+    };
+    assert_eq!(
+        p2.list_marker.as_deref(),
+        Some("2."),
+        "deleted row must NOT advance numbering to 3."
+    );
+    let WordBlock::Paragraph(p3) = &out.document.blocks[2] else {
+        panic!("p3");
+    };
+    assert_eq!(
+        p3.list_marker.as_deref(),
+        Some("1."),
+        "independent numId 11 must start at 1. even with shared abstractNumId"
+    );
+}
+
+#[test]
+fn d13_d23_d24_footnote_local_xmlns_empty_doc_long_prolog_duplicate_rid_and_lfh_mismatch() {
+    // D13: Footnote declaring `xmlns:r` locally on `<w:footnote>` preserves it!
+    let fn_xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:footnotes xmlns:w="{W_NS}">
+  <w:footnote w:id="7" w:type="normal" xmlns:r="{R_NS}">
+    <w:p><w:hyperlink r:id="rId1"><w:r><w:t>LocalNsLink</w:t></w:r></w:hyperlink></w:p>
+  </w:footnote>
+</w:footnotes>"#
+    );
+    let fn_rels = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://first.example.com/" TargetMode="External"/>
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://duplicate.example.com/" TargetMode="External"/>
+</Relationships>"#;
+    let body = r#"<w:p><w:r><w:t>Cite</w:t><w:footnoteReference w:id="7"/></w:r></w:p>"#;
+    let rels = r#"<Relationship Id="rIdFn" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footnotes" Target="footnotes.xml"/>"#;
+    let bytes = make_docx(
+        body,
+        None,
+        None,
+        Some(&fn_xml),
+        rels,
+        &[("word/_rels/footnotes.xml.rels", fn_rels.as_bytes())],
+    );
+    let out = parse_docx(&bytes, &OoxmlLimits::default()).expect("parse");
+    let WordBlock::Paragraph(fn_p) = &out.document.footnotes[0].blocks[0] else {
+        panic!("fn para");
+    };
+    assert_eq!(fn_p.hyperlinks[0].url, "https://first.example.com/");
+    assert!(
+        out.document
+            .diagnostics
+            .iter()
+            .any(|d| d.contains("duplicate relationship Id 'rId1'")),
+        "D23: duplicate rId must emit diagnostic and keep first entry"
+    );
+
+    // D24: Empty main document XML must be rejected (seen_root enforced at EOF).
+    let empty_doc = build_zip(&[
+        (
+            "[Content_Types].xml",
+            br#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#.as_slice(),
+        ),
+        (
+            "_rels/.rels",
+            br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#.as_slice(),
+        ),
+        ("word/document.xml", b"".as_slice()),
+    ]);
+    assert!(matches!(
+        parse_docx(&empty_doc, &OoxmlLimits::default()),
+        Err(OoxmlError::XmlError { .. })
+    ));
+
+    // D24: XML declaration preceded by >512 bytes of whitespace is still detected!
+    let mut padded = vec![b' '; 600];
+    padded.extend_from_slice(br#"<?xml version="1.0" encoding="gbk"?><root/>"#);
+    let dec = zg_ooxml::encoding::decode_xml_bytes(&padded, "test.xml", 1024 * 1024)
+        .expect("decode padded gbk prolog");
+    assert!(dec.diagnostic.is_some());
+
+    // D24: `make_standalone_omml` handles spaces around `=` without duplicate xmlns:m attribute!
+    let mut ns_map = HashMap::new();
+    ns_map.insert("m".to_owned(), M_NS.to_owned());
+    let standalone = zg_ooxml::docx::math::make_standalone_omml(
+        &format!(r#"<m:oMath xmlns:m = "{M_NS}"><m:r><m:t>x</m:t></m:r></m:oMath>"#),
+        &ns_map,
+    );
+    assert_eq!(standalone.matches("xmlns:m").count(), 1);
+
+    // D23: Local file header filename mismatch against central directory must be rejected!
+    let mut tampered = make_docx("<w:p><w:r><w:t>ok</w:t></w:r></w:p>", None, None, None, "", &[]);
+    // Patch the first occurrence of `word/document.xml` (inside the local file header) to `word/documenX.xml`.
+    let needle = b"word/document.xml";
+    let first_pos = tampered
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .expect("lfh filename");
+    tampered[first_pos + needle.len() - 5] = b'X';
+    assert!(matches!(
+        parse_docx(&tampered, &OoxmlLimits::default()),
+        Err(OoxmlError::InvalidZip(_))
+    ));
 }
 
 /// Build a valid minimal v3 (512-byte sector) OLE2/CFB container with directory entries

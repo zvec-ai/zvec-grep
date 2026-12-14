@@ -78,6 +78,52 @@ pub struct StyleSheet {
     max_depth: usize,
 }
 
+/// Endomorphism over `bool` representing OOXML ECMA-376 §17.7.3 toggle-property composition
+/// across a character-style inheritance chain before applying to a base paragraph visibility state.
+///
+/// Crucially distinguishes:
+/// - `Identity`: zero or even number of toggles with no explicit `false` override (`x -> x`)
+/// - `Toggle`: odd number of toggles with no explicit `false` override (`x -> !x`)
+/// - `ForceFalse`: explicitly cleared to `false` (`x -> false`)
+/// - `ForceTrue`: cleared to `false` then toggled odd number of times (`x -> true`)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ToggleTransform {
+    #[default]
+    Identity,
+    Toggle,
+    ForceFalse,
+    ForceTrue,
+}
+
+impl ToggleTransform {
+    /// Compose this transform with the next style layer's toggle setting (`Some(true)` = toggle,
+    /// `Some(false)` = explicit off, `None` = unchanged).
+    #[must_use]
+    pub const fn compose(self, incoming: Option<bool>) -> Self {
+        match incoming {
+            None => self,
+            Some(false) => Self::ForceFalse,
+            Some(true) => match self {
+                Self::Identity => Self::Toggle,
+                Self::Toggle => Self::Identity,
+                Self::ForceFalse => Self::ForceTrue,
+                Self::ForceTrue => Self::ForceFalse,
+            },
+        }
+    }
+
+    /// Apply this character-style transform to the resolved base paragraph `vanish` state.
+    #[must_use]
+    pub const fn apply(self, base: bool) -> bool {
+        match self {
+            Self::Identity => base,
+            Self::Toggle => !base,
+            Self::ForceFalse => false,
+            Self::ForceTrue => true,
+        }
+    }
+}
+
 impl StyleSheet {
     /// Parse `word/styles.xml`.
     #[allow(clippy::too_many_lines)]
@@ -375,11 +421,14 @@ impl StyleSheet {
         eff
     }
 
-    /// Resolve effective character-style `vanish` toggle (`Option<bool>`: `Some(true)` means toggle/on,
-    /// `Some(false)` means explicitly off, `None` means neutral).
+    /// Resolve effective character-style `vanish` toggle transform (`ToggleTransform`),
+    /// preserving exact identity vs toggle vs force-off vs force-on semantics across arbitrary
+    /// `basedOn` chains (ECMA-376 §17.7.3 / D05 / T29).
     #[must_use]
-    pub fn resolve_character_vanish(&self, r_style_id: Option<&str>) -> Option<bool> {
-        let mut cur_id = r_style_id?;
+    pub fn resolve_character_vanish(&self, r_style_id: Option<&str>) -> ToggleTransform {
+        let Some(mut cur_id) = r_style_id else {
+            return ToggleTransform::Identity;
+        };
         let mut chain: Vec<&StyleDef> = Vec::new();
         let mut visited: HashSet<&str> = HashSet::new();
         for _ in 0..self.max_depth {
@@ -398,16 +447,11 @@ impl StyleSheet {
                 None => break,
             }
         }
-        let mut state: Option<bool> = None;
+        let mut transform = ToggleTransform::Identity;
         for st in chain.iter().rev() {
-            if let Some(v) = st.vanish {
-                state = Some(match state {
-                    None => v,
-                    Some(prev) => apply_toggle(prev, v),
-                });
-            }
+            transform = transform.compose(st.vanish);
         }
-        state
+        transform
     }
 
     /// Resolve final effective heading level (1..=9) for a paragraph given its resolved style
@@ -437,18 +481,15 @@ impl StyleSheet {
 
     /// Resolve final effective `vanish` visibility for a run per OOXML toggle-property semantics:
     /// 1. Base from `docDefaults` + paragraph style chain (`para_vanish`)
-    /// 2. Character style toggle (`char_style_vanish`, if any)
+    /// 2. Character style toggle transform (`char_style_vanish`)
     /// 3. Direct run `<w:vanish>` (`Some(false)` explicitly forces visible; `Some(true)` forces hidden).
     #[must_use]
-    pub fn resolve_run_vanish(
+    pub const fn resolve_run_vanish(
         para_vanish: bool,
-        char_style_vanish: Option<bool>,
+        char_style_vanish: ToggleTransform,
         direct_run_vanish: Option<bool>,
     ) -> bool {
-        let after_char = match char_style_vanish {
-            None => para_vanish,
-            Some(v) => apply_toggle(para_vanish, v),
-        };
+        let after_char = char_style_vanish.apply(para_vanish);
         match direct_run_vanish {
             None => after_char,
             // Direct run `<w:vanish w:val="0"/>` explicitly overrides to false; `<w:vanish/>` forces true.

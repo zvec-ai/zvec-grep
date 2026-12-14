@@ -46,10 +46,23 @@ pub enum ImageSkipReason {
 }
 
 /// Normalize raw embedded image bytes from an OOXML package part into a validated, bounded raster image.
+/// Rejects `<= 4px` images as decorative spacers unless the caller passes `allow_tiny_semantic = true`
+/// via [`normalize_embedded_image_with_options`] (D25).
 pub fn normalize_embedded_image(
     raw_bytes: &[u8],
     part_path: &str,
     max_image_bytes: usize,
+) -> std::result::Result<NormalizedImage, ImageSkipReason> {
+    normalize_embedded_image_with_options(raw_bytes, part_path, max_image_bytes, false)
+}
+
+/// Normalize raw embedded image bytes with explicit control over tiny (`<= 4px`) images
+/// that carry semantic metadata (alt text, title, or adjacent caption) (D25).
+pub fn normalize_embedded_image_with_options(
+    raw_bytes: &[u8],
+    part_path: &str,
+    max_image_bytes: usize,
+    allow_tiny_semantic: bool,
 ) -> std::result::Result<NormalizedImage, ImageSkipReason> {
     let ext = part_path
         .rsplit_once('.')
@@ -89,7 +102,12 @@ pub fn normalize_embedded_image(
         .into_dimensions()
         .map_err(|err| ImageSkipReason::DecodeError(err.to_string()))?;
 
-    if width <= MIN_MEANINGFUL_DIM || height <= MIN_MEANINGFUL_DIM {
+    if width == 0 || height == 0 {
+        return Err(ImageSkipReason::DecodeError(
+            "image has zero dimensions".to_owned(),
+        ));
+    }
+    if !allow_tiny_semantic && (width <= MIN_MEANINGFUL_DIM || height <= MIN_MEANINGFUL_DIM) {
         return Err(ImageSkipReason::DecorativeSpacer { width, height });
     }
     if u64::from(width).saturating_mul(u64::from(height)) > MAX_DECODED_PIXELS {

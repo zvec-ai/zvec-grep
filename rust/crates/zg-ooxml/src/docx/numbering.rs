@@ -246,12 +246,12 @@ impl NumberingDefs {
     }
 }
 
-/// Stateful per-document list counter honoring `startOverride` and `lvlRestart`.
-#[derive(Debug, Default)]
+/// Stateful per-document list counter honoring per-`numId` isolation, `startOverride`, and `lvlRestart`.
+#[derive(Debug, Default, Clone)]
 pub struct NumberingTracker {
-    /// Keyed by `(abstract_num_id, num_id)` when `startOverride` is present, else `abstract_num_id`
-    /// (per OOXML: separate `numId`s with `startOverride` keep independent restarted counters).
-    counters: HashMap<(i64, i64), [Option<i64>; 9]>,
+    /// Keyed strictly by `num_id` so independent `<w:num>` instances sharing one `abstractNumId`
+    /// never bleed counters into each other (D12).
+    counters: HashMap<i64, [Option<i64>; 9]>,
 }
 
 impl NumberingTracker {
@@ -261,18 +261,10 @@ impl NumberingTracker {
         if num_id <= 0 || ilvl >= 9 {
             return None;
         }
-        let num = defs.nums.get(&num_id)?;
-        let abs_id = num.abstract_num_id;
+        let _num = defs.nums.get(&num_id)?;
         let level_def = defs.resolve_level(num_id, ilvl)?;
 
-        // Key by `(abs_id, num_id)` when this `num` has overrides so `startOverride` doesn't collide
-        // with another `num` referencing the same `abstractNum`; otherwise share `(abs_id, 0)`.
-        let key = if num.overrides.is_empty() {
-            (abs_id, 0)
-        } else {
-            (abs_id, num_id)
-        };
-        let arr = self.counters.entry(key).or_insert([None; 9]);
+        let arr = self.counters.entry(num_id).or_insert([None; 9]);
 
         // Advance current level.
         let next_val = match arr[usize::from(ilvl)] {

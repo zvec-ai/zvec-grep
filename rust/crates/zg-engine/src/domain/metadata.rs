@@ -325,6 +325,22 @@ pub struct WordAttachedMedia {
     pub anchor_byte_offset: Option<usize>,
 }
 
+/// External hyperlink metadata preserved on a Word entity (D13).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct WordEntityHyperlink {
+    pub start: usize,
+    pub end: usize,
+    pub url: String,
+}
+
+/// Footnote or endnote citation site inside a Word section/body entity (D13).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct WordNoteCitation {
+    pub note_id: i64,
+    pub is_endnote: bool,
+    pub byte_offset: usize,
+}
+
 /// Structural metadata stored alongside a Word (`.docx`) entity.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct WordMetadata {
@@ -344,6 +360,12 @@ pub struct WordMetadata {
     pub logical_header_rows: Option<u32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attached_media: Vec<WordAttachedMedia>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hyperlinks: Vec<WordEntityHyperlink>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub note_citations: Vec<WordNoteCitation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note_id: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pagination_status: Option<WordDocumentPaginationStatus>,
 }
