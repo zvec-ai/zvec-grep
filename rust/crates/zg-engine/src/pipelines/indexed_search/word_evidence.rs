@@ -10,7 +10,7 @@ use crate::{
         result::{ContentRange, ContextRetrievalEvidence},
     },
     domain::{
-        Content, EntityMetadata, PageLocateAggregate, Range, WordPageCompleteness,
+        Content, EntityMetadata, FtsConfig, PageLocateAggregate, Range, WordPageCompleteness,
         WordPageUnavailableReason,
     },
 };
@@ -37,6 +37,7 @@ pub(super) struct WordHitEvidenceSummary {
 pub(super) fn build_word_hit_evidence(
     hit: &SearchHit,
     fallback_group_id: &str,
+    fts_config: Option<&FtsConfig>,
 ) -> EngineResult<WordHitEvidenceSummary> {
     let mut retrieval_evidence = Vec::with_capacity(hit.evidence.len());
     let mut all_match_ranges: Vec<ContentRange> = Vec::new();
@@ -54,7 +55,8 @@ pub(super) fn build_word_hit_evidence(
             .original_group_id
             .clone()
             .unwrap_or_else(|| fallback_group_id.to_owned());
-        let (entry, ev_agg, span_bounds) = evaluate_single_evidence(hit, ev, original_query_group_id)?;
+        let (entry, ev_agg, span_bounds) =
+            evaluate_single_evidence(hit, ev, original_query_group_id, fts_config)?;
         for mr in &entry.match_ranges {
             all_match_ranges.push(mr.clone());
         }
@@ -107,6 +109,7 @@ fn evaluate_single_evidence(
     hit: &SearchHit,
     ev: &SearchEvidence,
     original_query_group_id: String,
+    fts_config: Option<&FtsConfig>,
 ) -> EngineResult<EvaluatedEvidence> {
     let entity = &hit.entity;
     let field_origin = ev.fragment.field_origin;
@@ -196,7 +199,10 @@ fn evaluate_single_evidence(
 
     // 3. Vector route OR non-verbatim field OR retrieval-only proxy -> coarse evidence ONLY (T05).
     if ev.path == ContextRouteMode::Vector || is_retrieval_only_entity || is_non_verbatim_field {
-        let coarse_agg = map.locate(frag_start..frag_end)?.into_aggregate().into_coarse_only();
+        let coarse_agg = map
+            .locate_in_text(text, frag_start..frag_end)?
+            .into_aggregate()
+            .into_coarse_only();
         let entry = ContextRetrievalEvidence {
             original_query_group_id,
             route_id: ev.route_id.clone(),
@@ -216,17 +222,23 @@ fn evaluate_single_evidence(
         return Ok((entry, Some(coarse_agg), Some(doc_bounds)));
     }
 
-    // 4. FTS route on verbatim Word text: attempt candidate-level exact UTF-8 re-verification.
+    // 4. FTS route on verbatim Word text: analyzer-aligned exact UTF-8 re-verification (D03).
     let frag_slice = crate::utils::slice_text(text, frag_start, frag_end)?;
-    if let Some(verified_spans) = locate_verified_fts_spans(frag_slice, frag_start, &ev.query) {
+    if let Some(verified_spans) =
+        locate_verified_fts_spans(frag_slice, frag_start, &ev.query, fts_config)
+    {
         let mut agg: Option<PageLocateAggregate> = None;
         let mut match_ranges = Vec::with_capacity(verified_spans.len());
         let mut span_min = usize::MAX;
         let mut span_max = 0usize;
         for span in verified_spans {
+            let outcome = map.locate_for_match_in_text(text, span.clone())?;
+            if matches!(outcome, crate::domain::WordLocateOutcome::NoTextEvidence) {
+                continue;
+            }
+            let span_agg = outcome.into_aggregate();
             span_min = span_min.min(map.document_start + span.start);
             span_max = span_max.max(map.document_start + span.end);
-            let span_agg = map.locate_for_match(span.clone())?.into_aggregate();
             match_ranges.push(ContentRange::Word {
                 verified_pages: span_agg.verified_pages.clone(),
                 coarse_evidence_pages: span_agg.coarse_evidence_pages.clone(),
@@ -240,32 +252,31 @@ fn evaluate_single_evidence(
                 None => agg = Some(span_agg),
             }
         }
-        let final_agg = agg.unwrap_or_else(|| PageLocateAggregate {
-            verified_pages: Vec::new(),
-            coarse_evidence_pages: Vec::new(),
-            completeness: WordPageCompleteness::Unavailable,
-            unavailable_reasons: vec![WordPageUnavailableReason::NoTextEvidence],
-        });
-        let entry = ContextRetrievalEvidence {
-            original_query_group_id,
-            route_id: ev.route_id.clone(),
-            route_mode: ev.path,
-            query: ev.query.clone(),
-            fragment_id: ev.fragment.id.as_str().to_owned(),
-            occurrence_id: None,
-            field_origin,
-            match_ranges,
-            matched_pages: final_agg.verified_pages.clone(),
-            evidence_pages: final_agg.coarse_evidence_pages.clone(),
-            completeness: Some(final_agg.completeness),
-            unavailable_reasons: final_agg.unavailable_reasons.clone(),
-        };
-        let bounds = (span_min <= span_max).then_some((span_min, span_max));
-        return Ok((entry, Some(final_agg), bounds));
+        if let Some(final_agg) = agg {
+            let entry = ContextRetrievalEvidence {
+                original_query_group_id,
+                route_id: ev.route_id.clone(),
+                route_mode: ev.path,
+                query: ev.query.clone(),
+                fragment_id: ev.fragment.id.as_str().to_owned(),
+                occurrence_id: None,
+                field_origin,
+                match_ranges,
+                matched_pages: final_agg.verified_pages.clone(),
+                evidence_pages: final_agg.coarse_evidence_pages.clone(),
+                completeness: Some(final_agg.completeness),
+                unavailable_reasons: final_agg.unavailable_reasons.clone(),
+            };
+            let bounds = (span_min <= span_max).then_some((span_min, span_max));
+            return Ok((entry, Some(final_agg), bounds));
+        }
     }
 
-    // 5. Conservative fallback when FTS terms cannot be reliably re-verified in exact UTF-8 (T04④).
-    let coarse_agg = map.locate(frag_start..frag_end)?.into_aggregate().into_coarse_only();
+    // 5. Conservative fallback when FTS terms cannot be reliably re-verified in exact UTF-8 (T04④ / D03).
+    let coarse_agg = map
+        .locate_in_text(text, frag_start..frag_end)?
+        .into_aggregate()
+        .into_coarse_only();
     let entry = ContextRetrievalEvidence {
         original_query_group_id,
         route_id: ev.route_id.clone(),
@@ -311,20 +322,21 @@ fn fragment_byte_span(range: &Range, text_len: usize) -> EngineResult<(usize, us
     }
 }
 
-/// Candidate-level exact UTF-8 span verifier for FTS queries.
+/// Analyzer-aligned candidate-level exact UTF-8 span verifier for FTS queries (D03).
 ///
-/// Returns `Some(spans)` ONLY when:
-/// 1. The query uses plain terms (no wildcards/boolean/proximity operators that could diverge
-///    from literal UTF-8 occurrence semantics);
-/// 2. At least one non-empty term exists; and
-/// 3. Every extracted query term has at least one exact match inside `frag_slice` (recording ALL
-///    occurrences so multi-page repetitions return all pages rather than picking one arbitrarily).
-///
-/// Otherwise returns `None`, signaling conservative downgrade to `coarse_evidence_pages`.
+/// Honors the workspace's actual [`FtsConfig`] (tokenizer and filters):
+/// - Case-sensitive when `"lowercase"` is NOT in `fts_config.filters` (`"Rust"` does NOT match `"rust"`!).
+/// - Conservatively returns `None` (downgrading to `coarse_evidence_pages`) whenever the configured
+///   analyzer uses stemming (`"stemmer"`), code-identifier splitting (`"code"`), non-mirrorable
+///   tokenizers (`"jieba"` for non-ASCII CJK segmentation, or unknown tokenizers/filters), or
+///   FTS query operators (`*`, `?`, `~`, boolean operators) whose offsets cannot be deterministically
+///   reproduced verbatim.
+#[allow(clippy::too_many_lines)]
 pub(super) fn locate_verified_fts_spans(
     frag_slice: &str,
     base_offset: usize,
     query: &str,
+    fts_config: Option<&FtsConfig>,
 ) -> Option<Vec<ByteSpan<usize>>> {
     let trimmed = query.trim();
     if trimmed.is_empty() {
@@ -338,26 +350,85 @@ pub(super) fn locate_verified_fts_spans(
         return None;
     }
 
+    let default_cfg = FtsConfig::default();
+    let cfg = fts_config.unwrap_or(&default_cfg);
+    let tokenizer = cfg.tokenizer.as_str();
+    if !matches!(tokenizer, "standard" | "whitespace" | "default" | "jieba") {
+        return None;
+    }
+
+    // Only allow verbatim re-verification when every configured filter can be mirrored
+    // deterministically with exact UTF-8 byte offsets (no stemmer / code / unknown filters — D03).
+    let mut case_insensitive = false;
+    for filter in &cfg.filters {
+        match filter.as_str() {
+            "lowercase" => case_insensitive = true,
+            _ => return None,
+        }
+    }
+
     let terms = extract_verifiable_terms(trimmed)?;
     if terms.is_empty() {
         return None;
     }
 
-    let folded_ascii = fold_ascii_lowercase(frag_slice);
+    // Under `jieba` tokenizer, non-ASCII/CJK compound segmentation cannot be mirrored by naive
+    // substring search (may false-match inside longer compound words); downgrade conservatively!
+    if tokenizer == "jieba" && terms.iter().any(|t| !t.is_ascii()) {
+        return None;
+    }
+
+    let haystack = if case_insensitive {
+        fold_ascii_lowercase(frag_slice)
+    } else {
+        frag_slice.to_owned()
+    };
     let mut spans: Vec<ByteSpan<usize>> = Vec::new();
 
     for term in &terms {
         let mut found_term = false;
         if term.is_ascii() {
-            let needle = term.to_ascii_lowercase();
+            let needle = if case_insensitive {
+                term.to_ascii_lowercase()
+            } else {
+                term.clone()
+            };
             let mut search_from = 0usize;
-            while let Some(pos) = folded_ascii[search_from..].find(&needle) {
+            while let Some(pos) = haystack[search_from..].find(&needle) {
                 let abs_start = search_from + pos;
                 let abs_end = abs_start + needle.len();
-                let left_ok = abs_start == 0
-                    || !frag_slice.as_bytes()[abs_start - 1].is_ascii_alphanumeric();
-                let right_ok = abs_end == frag_slice.len()
-                    || !frag_slice.as_bytes()[abs_end].is_ascii_alphanumeric();
+                let left_ok = match tokenizer {
+                    "whitespace" => {
+                        abs_start == 0
+                            || frag_slice[..abs_start]
+                                .chars()
+                                .next_back()
+                                .is_some_and(char::is_whitespace)
+                    }
+                    _ => {
+                        abs_start == 0
+                            || !frag_slice[..abs_start]
+                                .chars()
+                                .next_back()
+                                .is_some_and(|c| c.is_alphanumeric() || c == '_')
+                    }
+                };
+                let right_ok = match tokenizer {
+                    "whitespace" => {
+                        abs_end == frag_slice.len()
+                            || frag_slice[abs_end..]
+                                .chars()
+                                .next()
+                                .is_some_and(char::is_whitespace)
+                    }
+                    _ => {
+                        abs_end == frag_slice.len()
+                            || !frag_slice[abs_end..]
+                                .chars()
+                                .next()
+                                .is_some_and(|c| c.is_alphanumeric() || c == '_')
+                    }
+                };
                 if left_ok && right_ok {
                     found_term = true;
                     spans.push((base_offset + abs_start)..(base_offset + abs_end));
@@ -368,12 +439,36 @@ pub(super) fn locate_verified_fts_spans(
                 }
             }
         } else {
-            let needle = fold_ascii_lowercase(term);
+            // Non-ASCII term under standard/whitespace tokenizer: require exact word boundaries
+            // (reject matches embedded inside a longer non-ASCII word — D03) and reject non-ASCII
+            // case-folding ambiguity when case_insensitive is enabled.
+            if case_insensitive && term.chars().any(|c| !c.is_ascii() && c.is_alphabetic() && (c.is_uppercase() || c.is_lowercase())) {
+                return None;
+            }
+            let needle = if case_insensitive {
+                fold_ascii_lowercase(term)
+            } else {
+                term.clone()
+            };
             let mut search_from = 0usize;
-            while let Some(pos) = folded_ascii[search_from..].find(&needle) {
+            while let Some(pos) = haystack[search_from..].find(&needle) {
                 let abs_start = search_from + pos;
                 let abs_end = abs_start + needle.len();
-                if frag_slice.is_char_boundary(abs_start) && frag_slice.is_char_boundary(abs_end) {
+                let left_ok = abs_start == 0
+                    || !frag_slice[..abs_start]
+                        .chars()
+                        .next_back()
+                        .is_some_and(char::is_alphanumeric);
+                let right_ok = abs_end == frag_slice.len()
+                    || !frag_slice[abs_end..]
+                        .chars()
+                        .next()
+                        .is_some_and(char::is_alphanumeric);
+                if frag_slice.is_char_boundary(abs_start)
+                    && frag_slice.is_char_boundary(abs_end)
+                    && left_ok
+                    && right_ok
+                {
                     found_term = true;
                     spans.push((base_offset + abs_start)..(base_offset + abs_end));
                 }
@@ -384,8 +479,8 @@ pub(super) fn locate_verified_fts_spans(
             }
         }
         if !found_term {
-            // At least one query term matched only via stemming/segmentation/OR outside this
-            // exact UTF-8 slice -> do NOT fabricate partial matched_pages.
+            // At least one query term matched outside exact verbatim boundaries (e.g. heading/scope
+            // injection or non-verbatim analyzer expansion) -> downgrade conservatively!
             return None;
         }
     }
@@ -684,7 +779,7 @@ mod tests {
                 matched_by: MatchedBy::Fts,
                 trace: None,
             };
-            build_word_hit_evidence(&hit, "Q1").expect("evidence")
+            build_word_hit_evidence(&hit, "Q1", None).expect("evidence")
         };
 
         // (1) Keyword only on page 9 -> matched_pages = [9]
@@ -795,7 +890,7 @@ mod tests {
             trace: None,
         };
 
-        let summary = build_word_hit_evidence(&hit, "Q1").expect("summary");
+        let summary = build_word_hit_evidence(&hit, "Q1", None).expect("summary");
         assert_eq!(summary.retrieval_evidence.len(), 3);
         assert_eq!(summary.retrieval_evidence[0].original_query_group_id, "Q1");
         assert_eq!(summary.retrieval_evidence[0].route_id, "fts");
@@ -860,7 +955,7 @@ mod tests {
             matched_by: MatchedBy::Vector,
             trace: None,
         };
-        let media_summary = build_word_hit_evidence(&media_hit, "Q1").expect("media summary");
+        let media_summary = build_word_hit_evidence(&media_hit, "Q1", None).expect("media summary");
         assert!(media_summary.retrieval_evidence[0].matched_pages.is_empty());
         assert_eq!(media_summary.retrieval_evidence[0].evidence_pages, vec![10]);
         assert_eq!(
@@ -941,7 +1036,7 @@ mod tests {
             trace: None,
         };
         assert_eq!(
-            build_word_hit_evidence(&hit_heading, "Q1")
+            build_word_hit_evidence(&hit_heading, "Q1", None)
                 .expect("heading")
                 .retrieval_evidence[0]
                 .matched_pages,
@@ -966,7 +1061,7 @@ mod tests {
             trace: None,
         };
         assert_eq!(
-            build_word_hit_evidence(&hit_caption, "Q1")
+            build_word_hit_evidence(&hit_caption, "Q1", None)
                 .expect("caption")
                 .retrieval_evidence[0]
                 .matched_pages,
@@ -977,6 +1072,276 @@ mod tests {
             unreachable!();
         };
         assert_eq!(w.attached_media[0].location, verified(7));
+    }
+
+    #[test]
+    fn d03_fts_reverification_honors_case_sensitivity_stemmer_and_jieba() {
+        let p8 = "Rust compiler guarantees memory safety.\n";
+        let p9 = "rust ecosystem tooling overview.\n";
+        let text = format!("{p8}{p9}");
+        let parts = vec![
+            WordSourcePart {
+                range: 0..p8.len(),
+                block_id: 1,
+                origin: WordFieldOrigin::Body,
+                location: verified(8),
+            },
+            WordSourcePart {
+                range: p8.len()..text.len(),
+                block_id: 2,
+                origin: WordFieldOrigin::Body,
+                location: verified(9),
+            },
+        ];
+        let (entity, frags) = make_word_entity(
+            &text,
+            parts,
+            WordMetadata::default(),
+            vec![(Range::Full, Some(WordFieldOrigin::Body))],
+        );
+        let hit = SearchHit {
+            entity,
+            file: dummy_file("lang.docx"),
+            evidence: vec![SearchEvidence {
+                fragment: frags[0].clone(),
+                path: ContextRouteMode::Fts,
+                route_id: "fts".to_owned(),
+                query: "Rust".to_owned(),
+                original_group_id: Some("Q1".to_owned()),
+            }],
+            nested_excerpt: None,
+            covered_hits: Vec::new(),
+            rank: 1,
+            score: 1.0,
+            matched_by: MatchedBy::Fts,
+            trace: None,
+        };
+
+        // 1. Case-sensitive FTS (`filters: []`): "Rust" MUST match ONLY page 8, NOT page 9 ("rust")!
+        let case_sensitive = FtsConfig {
+            tokenizer: "standard".into(),
+            filters: Vec::new(),
+            extra_params: serde_json::Map::new(),
+        };
+        let cs = build_word_hit_evidence(&hit, "Q1", Some(&case_sensitive)).expect("case-sensitive");
+        assert_eq!(cs.retrieval_evidence[0].matched_pages, vec![8]);
+
+        // 2. Lowercase FTS (`filters: ["lowercase"]`): "Rust" matches both pages [8, 9].
+        let default_cfg = FtsConfig::default();
+        let ci = build_word_hit_evidence(&hit, "Q1", Some(&default_cfg)).expect("case-insensitive");
+        assert_eq!(ci.retrieval_evidence[0].matched_pages, vec![8, 9]);
+
+        // 3. Stemmer FTS (`filters: ["lowercase", "stemmer"]`): conservatively downgrades to coarse evidence!
+        let stemmer_cfg = FtsConfig {
+            tokenizer: "standard".into(),
+            filters: vec!["lowercase".into(), "stemmer".into()],
+            extra_params: serde_json::Map::new(),
+        };
+        let stemmed = build_word_hit_evidence(&hit, "Q1", Some(&stemmer_cfg)).expect("stemmed");
+        assert!(stemmed.retrieval_evidence[0].matched_pages.is_empty());
+        assert_eq!(stemmed.retrieval_evidence[0].evidence_pages, vec![8, 9]);
+
+        // 4. Jieba FTS on non-ASCII/CJK query conservatively downgrades instead of raw substring match!
+        let jieba_cfg = FtsConfig::jieba_lowercase();
+        assert!(locate_verified_fts_spans("灰度发布回滚策略", 0, "发布", Some(&jieba_cfg)).is_none());
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn t04_end_to_end_real_docx_cross_page_and_missing_middle_evidence() {
+        use std::collections::HashMap;
+        use std::io::Write;
+
+        use crate::extraction::{
+            ChunkOptions, WordPreparedSource, align_document_with_page_texts, extract_word,
+        };
+
+        // Build a real minimal DOCX containing a cross-page paragraph (spanning pages 1 & 2)
+        // and a paragraph whose middle keyword is missing from PDF page 3 (D01 anti-example).
+        let doc_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:pPr><w:outlineLvl w:val="0"/></w:pPr>
+      <w:r><w:t>Deployment Rollback Guide</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:r><w:t>Alpha canary metrics stay healthy during initial rollout. Beta rollback switches traffic back immediately.</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:r><w:t>ABCDEFGHIJKLMNOP MissingMiddleKeyword QRSTUVWXYZabcdef</w:t></w:r>
+    </w:p>
+  </w:body>
+</w:document>"#;
+        let content_types = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+</Types>"#;
+        let root_rels = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>"#;
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut cursor);
+            let opts = zip::write::SimpleFileOptions::default();
+            zip.start_file("[Content_Types].xml", opts).expect("ct");
+            zip.write_all(content_types.as_bytes()).expect("ct bytes");
+            zip.start_file("_rels/.rels", opts).expect("rels");
+            zip.write_all(root_rels.as_bytes()).expect("rels bytes");
+            zip.start_file("word/document.xml", opts).expect("doc");
+            zip.write_all(doc_xml.as_bytes()).expect("doc bytes");
+            zip.finish().expect("finish");
+        }
+        let docx_bytes = cursor.into_inner();
+        let parsed = zg_ooxml::parse_docx(&docx_bytes, &zg_ooxml::OoxmlLimits::default())
+            .expect("parse real docx");
+
+        let pdf_pages = vec![
+            "Deployment Rollback Guide\nAlpha canary metrics stay healthy during initial rollout."
+                .to_owned(),
+            "Beta rollback switches traffic back immediately.".to_owned(),
+            "ABCDEFGHIJKLMNOP QRSTUVWXYZabcdef".to_owned(),
+        ];
+        let pagination =
+            align_document_with_page_texts(&parsed.document, &pdf_pages, "mock-pdf:v1", false);
+        let prepared = WordPreparedSource {
+            document: parsed.document,
+            pagination,
+            normalized_images: HashMap::new(),
+            rendered_formulas: HashMap::new(),
+            derivation_fingerprint: "word-test:v1".to_owned(),
+            derived_status: crate::domain::FileDerivedStatus::Complete,
+            warnings: Vec::new(),
+        };
+        let out = extract_word(&prepared, ChunkOptions::default(), false).expect("extract real docx");
+        assert_eq!(out.fragments.len(), 1);
+        let extracted = &out.fragments[0];
+        let file = dummy_file("rollback.docx");
+        let id = EntityId::new_with_entity_source_map(
+            file.id(),
+            &extracted.content,
+            &extracted.source_range,
+            extracted.source_map.as_ref(),
+        )
+        .expect("entity id");
+        let ent_frags: Vec<EntityFragment> = extracted
+            .fragments
+            .iter()
+            .enumerate()
+            .map(|(i, f)| EntityFragment {
+                id: FragmentId::new(&id, u32::try_from(i).expect("idx")),
+                range: f.range.clone(),
+                field_origin: f.field_origin,
+                vector_prefix: f.vector_prefix.clone(),
+                embedding_truncated: false,
+            })
+            .collect();
+        let frag = ent_frags[0].clone();
+        let entity = Entity::new(
+            id,
+            file.id(),
+            extracted.source_range.clone(),
+            extracted.content.clone(),
+            extracted.metadata.clone(),
+            ent_frags,
+        )
+        .expect("entity")
+        .with_source_map(extracted.source_map.clone())
+        .expect("source map");
+
+        // 1. Cross-page paragraph hit on "switches" MUST pinpoint ONLY exact page 2 (never page 1),
+        //    while "canary" pinpoints ONLY page 1, and "rollback" (heading p.1 + body p.2) hits [1, 2]!
+        let hit_p2 = SearchHit {
+            entity: entity.clone(),
+            file: file.clone(),
+            evidence: vec![SearchEvidence {
+                fragment: frag.clone(),
+                path: ContextRouteMode::Fts,
+                route_id: "fts".to_owned(),
+                query: "switches".to_owned(),
+                original_group_id: Some("Q1".to_owned()),
+            }],
+            nested_excerpt: None,
+            covered_hits: Vec::new(),
+            rank: 1,
+            score: 1.0,
+            matched_by: MatchedBy::Fts,
+            trace: None,
+        };
+        let ev_p2 =
+            build_word_hit_evidence(&hit_p2, "Q1", Some(&FtsConfig::default())).expect("ev p2");
+        assert_eq!(ev_p2.retrieval_evidence[0].matched_pages, vec![2]);
+
+        let hit_p1 = SearchHit {
+            entity: entity.clone(),
+            file: file.clone(),
+            evidence: vec![SearchEvidence {
+                fragment: frag.clone(),
+                path: ContextRouteMode::Fts,
+                route_id: "fts".to_owned(),
+                query: "canary".to_owned(),
+                original_group_id: Some("Q1".to_owned()),
+            }],
+            nested_excerpt: None,
+            covered_hits: Vec::new(),
+            rank: 1,
+            score: 1.0,
+            matched_by: MatchedBy::Fts,
+            trace: None,
+        };
+        let ev_p1 =
+            build_word_hit_evidence(&hit_p1, "Q1", Some(&FtsConfig::default())).expect("ev p1");
+        assert_eq!(ev_p1.retrieval_evidence[0].matched_pages, vec![1]);
+
+        let hit_both = SearchHit {
+            entity: entity.clone(),
+            file: file.clone(),
+            evidence: vec![SearchEvidence {
+                fragment: frag.clone(),
+                path: ContextRouteMode::Fts,
+                route_id: "fts".to_owned(),
+                query: "rollback".to_owned(),
+                original_group_id: Some("Q1".to_owned()),
+            }],
+            nested_excerpt: None,
+            covered_hits: Vec::new(),
+            rank: 1,
+            score: 1.0,
+            matched_by: MatchedBy::Fts,
+            trace: None,
+        };
+        let ev_both =
+            build_word_hit_evidence(&hit_both, "Q1", Some(&FtsConfig::default())).expect("ev both");
+        assert_eq!(ev_both.retrieval_evidence[0].matched_pages, vec![1, 2]);
+
+        // 2. D01 anti-example: "MissingMiddleKeyword" has NO PDF proof -> MUST yield NO exact page!
+        let hit_missing = SearchHit {
+            entity,
+            file,
+            evidence: vec![SearchEvidence {
+                fragment: frag,
+                path: ContextRouteMode::Fts,
+                route_id: "fts".to_owned(),
+                query: "MissingMiddleKeyword".to_owned(),
+                original_group_id: Some("Q1".to_owned()),
+            }],
+            nested_excerpt: None,
+            covered_hits: Vec::new(),
+            rank: 1,
+            score: 1.0,
+            matched_by: MatchedBy::Fts,
+            trace: None,
+        };
+        let ev_missing = build_word_hit_evidence(&hit_missing, "Q1", Some(&FtsConfig::default()))
+            .expect("ev missing");
+        assert!(
+            ev_missing.retrieval_evidence[0].matched_pages.is_empty(),
+            "D01/T04: unaligned middle keyword must never receive exact page 3: {:?}",
+            ev_missing.retrieval_evidence[0]
+        );
     }
 }
 

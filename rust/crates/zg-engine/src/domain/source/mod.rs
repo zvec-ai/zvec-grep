@@ -31,8 +31,8 @@ pub(crate) use range::Range;
 pub(crate) use range::TextRange;
 pub use word::{
     FileDerivedStatus, LocalPageLocation, MediaEntityRef, MediaOccurrence, MediaRenderStatus,
-    PageLocateAggregate, WordDocumentPaginationStatus, WordFieldOrigin, WordMediaKind,
-    WordPageCompleteness, WordPageLocatorMethod, WordPageUnavailableReason,
+    PageLocateAggregate, WordDocumentPaginationStatus, WordFieldOrigin, WordLocateOutcome,
+    WordMediaKind, WordPageCompleteness, WordPageLocatorMethod, WordPageUnavailableReason,
 };
 pub(crate) use word::{WordRange, WordSourceMap, WordSourcePart};
 

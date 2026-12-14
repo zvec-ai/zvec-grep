@@ -530,6 +530,7 @@ async fn pagination_two_layer_guard_and_per_doc_timeout_isolation() {
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn inline_bracket_disabled_by_default_and_rejects_hidden_or_textbox_media() {
     let png = sample_png_bytes();
     let doc_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -576,10 +577,30 @@ async fn inline_bracket_disabled_by_default_and_rejects_hidden_or_textbox_media(
             .all(|loc| matches!(loc, LocalPageLocation::Unavailable { .. }))
     );
 
-    // Enabled: hidden media (T19) is STILL rejected by the 8-condition whitelist; visible inline
-    // gets VerifiedSpan([1]) with InlineBracket locator method!
-    let res_on = align_document_with_page_texts(&parsed.document, &pages, "mock-pdf:v1", true);
-    let visible = res_on
+    // D09: Text-only PDF page strings provide NO rendered object-survival proof, so EVEN WHEN
+    // `enable_inline_bracket = true`, both images MUST stay Unavailable!
+    let res_on_no_proof = align_document_with_page_texts(&parsed.document, &pages, "mock-pdf:v1", true);
+    assert!(
+        res_on_no_proof
+            .media_locations
+            .values()
+            .all(|loc| matches!(loc, LocalPageLocation::Unavailable { .. })),
+        "D09: text-only PDF alignment must never grant InlineBracket without object survival proof"
+    );
+
+    // When an explicit backend proof confirms `doc_occ:0` (and even `doc_occ:1`) survived on p.1,
+    // `doc_occ:0` passes all 8 conditions while hidden `doc_occ:1` is STILL rejected (T19)!
+    let mut proof = RenderedMediaProof::default();
+    proof.surviving_inline_pages.insert("doc_occ:0".to_owned(), 1);
+    proof.surviving_inline_pages.insert("doc_occ:1".to_owned(), 1);
+    let res_proved = align_document_with_page_texts_and_media_proof(
+        &parsed.document,
+        &pages,
+        "mock-uno:v1",
+        true,
+        Some(&proof),
+    );
+    let visible = res_proved
         .media_locations
         .get("doc_occ:0")
         .expect("visible");
@@ -590,9 +611,195 @@ async fn inline_bracket_disabled_by_default_and_rejects_hidden_or_textbox_media(
             method: WordPageLocatorMethod::InlineBracket
         } if pages.as_slice() == [1]
     ));
-    if let Some(hidden_loc) = res_on.media_locations.get("doc_occ:1") {
+    if let Some(hidden_loc) = res_proved.media_locations.get("doc_occ:1") {
         assert!(matches!(hidden_loc, LocalPageLocation::Unavailable { .. }));
     }
+
+    // D09 Condition 7: Explicit `<w:br w:type="page"/>` (`\u{000C}`) between left text and image
+    // MUST block InlineBracket even WITH object survival proof!
+    let br_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+            xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+            xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
+            xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+            xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture">
+  <w:body>
+    <w:p>
+      <w:r><w:t>Before explicit break</w:t><w:br w:type="page"/></w:r>
+      <w:r><w:drawing><wp:inline><wp:docPr id="1" name="AfterBreak"/>
+        <a:graphic><a:graphicData><pic:pic><pic:blipFill><a:blip r:embed="rIdImg"/></pic:blipFill></pic:pic></a:graphicData></a:graphic>
+      </wp:inline></w:drawing></w:r>
+      <w:r><w:t>After explicit break</w:t></w:r>
+    </w:p>
+  </w:body>
+</w:document>"#;
+    let br_bytes = build_docx(br_xml, None, Some(rels), &[("word/media/img1.png", &png)]);
+    let br_parsed = zg_ooxml::parse_docx(&br_bytes, &zg_ooxml::OoxmlLimits::default()).expect("parse br");
+    let br_pages = vec!["Before explicit break After explicit break".to_owned()];
+    let mut br_proof = RenderedMediaProof::default();
+    br_proof.surviving_inline_pages.insert("doc_occ:0".to_owned(), 1);
+    let br_res = align_document_with_page_texts_and_media_proof(
+        &br_parsed.document,
+        &br_pages,
+        "mock-uno:v1",
+        true,
+        Some(&br_proof),
+    );
+    assert!(matches!(
+        br_res.media_locations.get("doc_occ:0"),
+        Some(LocalPageLocation::Unavailable { .. })
+    ));
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn d01_d02_d04_d08_no_false_exact_pages_cross_page_split_table_formula_exclusion_and_default_off() {
+    // D08: Default LibreOfficePdfPaginator is conservatively disabled until M0 sandbox verification!
+    let default_pag = LibreOfficePdfPaginator::new(LibreOfficePaginatorConfig {
+        enabled: false,
+        ..LibreOfficePaginatorConfig::default()
+    });
+    let doc_stub = build_docx(
+        r#"<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Stub</w:t></w:r></w:p></w:body></w:document>"#,
+        None,
+        None,
+        &[],
+    );
+    let stub_parsed = zg_ooxml::parse_docx(&doc_stub, &zg_ooxml::OoxmlLimits::default()).expect("stub");
+    let pag_off = default_pag
+        .paginate(
+            &SourcePath::new("stub.docx").expect("p"),
+            &doc_stub,
+            &stub_parsed.document,
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(matches!(
+        pag_off.document_status,
+        crate::domain::WordDocumentPaginationStatus::Unavailable {
+            reason: WordPageUnavailableReason::PaginationDisabled,
+            ..
+        }
+    ));
+
+    // D01 anti-example + D02 cross-page split + D04 table cell formula & synthetic pipe exclusion!
+    let doc_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+            xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math">
+  <w:body>
+    <w:p><w:pPr><w:outlineLvl w:val="0"/></w:pPr><w:r><w:t>Deployment Runbook</w:t></w:r></w:p>
+    <w:p><w:r><w:t>ABCDEFGHIJKLMNOP MissingMiddleKeyword QRSTUVWXYZabcdef</w:t></w:r></w:p>
+    <w:p><w:r><w:t>First paragraph half remains on page eight. Second paragraph half continues onto page nine.</w:t></w:r></w:p>
+    <w:tbl>
+      <w:tr>
+        <w:tc>
+          <w:p><w:r><w:t>Table prose stays on page nine</w:t></w:r></w:p>
+          <w:p><m:oMathPara><m:oMath><m:r><m:t>TableFormulaSecret=42</m:t></m:r></m:oMath></m:oMathPara></w:p>
+        </w:tc>
+        <w:tc><w:p><w:r><w:t>Second cell on page ten</w:t></w:r></w:p></w:tc>
+      </w:tr>
+    </w:tbl>
+  </w:body>
+</w:document>"#;
+    let bytes = build_docx(doc_xml, None, None, &[]);
+    let mut pages = vec![String::new(); 10];
+    pages[2] = "Deployment Runbook\nABCDEFGHIJKLMNOP QRSTUVWXYZabcdef".to_owned();
+    pages[7] = "First paragraph half remains on page eight.".to_owned();
+    pages[8] = "Second paragraph half continues onto page nine.\nTable prose stays on page nine".to_owned();
+    pages[9] = "Second cell on page ten".to_owned();
+
+    let svc = WordExtractionService::with_ports(
+        Arc::new(MockPageTextPaginator {
+            pages,
+            enable_inline_bracket: false,
+            fail_on_call: None,
+            calls: AtomicUsize::new(0),
+        }),
+        Arc::new(LatexRustFormulaRenderer::new()),
+    );
+    let WordPrepareOutcome::Prepared(prepared) = svc
+        .prepare(
+            &SourcePath::new("runbook.docx").expect("path"),
+            bytes,
+            false,
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("prepare")
+    else {
+        panic!("expected prepared");
+    };
+    let out = extract_word(&prepared, ChunkOptions::default(), false).expect("extract");
+    let section = &out.fragments[0];
+    let Content::Text(ref text) = section.content else {
+        panic!("expected section text");
+    };
+    let Some(EntitySourceMap::Word(ref map)) = section.source_map else {
+        panic!("expected source map");
+    };
+
+    // D01: MissingMiddleKeyword MUST NOT inherit page 3 from head/tail probes!
+    let miss_off = text.find("MissingMiddleKeyword").expect("missing keyword");
+    let miss_loc = map
+        .locate_for_match_in_text(text, miss_off..miss_off + "MissingMiddleKeyword".len())
+        .expect("locate missing")
+        .into_aggregate();
+    assert!(
+        miss_loc.verified_pages.is_empty(),
+        "D01: text absent from PDF must NEVER get verified page 3, got {miss_loc:?}"
+    );
+    assert_eq!(miss_loc.completeness, WordPageCompleteness::Unavailable);
+
+    // D01: Verified head probe still gets exact page [3]!
+    let head_off = text.find("ABCDEFGHIJKLMNOP").expect("head");
+    let head_loc = map
+        .locate_for_match_in_text(text, head_off..head_off + "ABCDEFGHIJKLMNOP".len())
+        .expect("locate head")
+        .into_aggregate();
+    assert_eq!(head_loc.verified_pages, vec![3]);
+
+    // D02 T04 end-to-end: Cross-page paragraph splits cleanly -> hitting ONLY page 9 yields exact [9]!
+    let p9_off = text.find("continues onto page nine").expect("p9");
+    let p9_loc = map
+        .locate_for_match_in_text(text, p9_off..p9_off + "continues onto page nine".len())
+        .expect("locate p9")
+        .into_aggregate();
+    assert_eq!(p9_loc.verified_pages, vec![9]);
+    assert!(p9_loc.coarse_evidence_pages.is_empty());
+
+    // D04: Block formula inside table cell NEVER leaks into canonical section text (only into proxy entity)!
+    assert!(
+        !text.contains("TableFormulaSecret"),
+        "D04: block formula inside table cell must NOT enter canonical TableCell text"
+    );
+    assert!(
+        out.fragments
+            .iter()
+            .any(|e| matches!(&e.metadata, Some(EntityMetadata::Word(w)) if w.retrieval_only)),
+        "D04: formula must live in independent retrieval-only proxy/media entity"
+    );
+    // D04: Per-cell alignment gives cell 1 exact [9] and cell 2 exact [10], while synthetic `|` yields NoTextEvidence!
+    let c1_off = text.find("Table prose stays on page nine").expect("c1");
+    let c1_loc = map
+        .locate_for_match_in_text(text, c1_off..c1_off + "Table prose stays on page nine".len())
+        .expect("c1 loc")
+        .into_aggregate();
+    assert_eq!(c1_loc.verified_pages, vec![9]);
+
+    let c2_off = text.find("Second cell on page ten").expect("c2");
+    let c2_loc = map
+        .locate_for_match_in_text(text, c2_off..c2_off + "Second cell on page ten".len())
+        .expect("c2 loc")
+        .into_aggregate();
+    assert_eq!(c2_loc.verified_pages, vec![10]);
+
+    let pipe_off = text.find("| Table prose").expect("pipe");
+    assert_eq!(
+        map.locate_for_match_in_text(text, pipe_off..pipe_off + 1)
+            .expect("pipe loc"),
+        crate::domain::WordLocateOutcome::NoTextEvidence
+    );
 }
 
 #[tokio::test]

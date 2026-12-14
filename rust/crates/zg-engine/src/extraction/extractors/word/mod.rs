@@ -38,7 +38,9 @@ use crate::utils::utf16_len;
 
 #[cfg(test)]
 pub(crate) use paginator::{
-    DisabledWordPaginator, WordPaginationResult, WordPaginatorPort, align_document_with_page_texts,
+    DisabledWordPaginator, LibreOfficePaginatorConfig, LibreOfficePdfPaginator, RenderedMediaProof,
+    WordPaginationResult, WordPaginatorPort, align_document_with_page_texts,
+    align_document_with_page_texts_and_media_proof,
 };
 pub(crate) use service::{WordExtractionPort, WordExtractionService, WordPreparedSource};
 
@@ -729,10 +731,7 @@ fn visit_top_blocks(
                 }
             }
             WordBlock::Table(table) => {
-                let bid = *ctx.next_block_id;
-                *ctx.next_block_id = ctx.next_block_id.saturating_add(1);
-                let loc = ctx.source.pagination.location_for_block(bid);
-                emit_table(table, bid, &loc, ctx);
+                emit_table(table, ctx);
             }
             WordBlock::Formula(formula) => {
                 let bid = *ctx.next_block_id;
@@ -753,6 +752,7 @@ fn visit_top_blocks(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn emit_paragraph(
     p: &WordParagraph,
     block_id: u32,
@@ -848,12 +848,17 @@ fn emit_paragraph(
         default_origin
     };
 
-    ctx.parts.push(WordSourcePart {
-        range: start..end,
+    emit_paragraph_subspan_parts(
         block_id,
+        location,
         origin,
-        location: location.clone(),
-    });
+        start,
+        body_text_start,
+        leading_trim,
+        trimmed.len(),
+        end,
+        ctx,
+    );
 
     if !in_subcontainer
         && let Some(level) = p.heading_level
@@ -870,62 +875,208 @@ fn emit_paragraph(
     Some(start)
 }
 
-fn emit_table(
-    table: &WordTable,
+#[allow(clippy::too_many_arguments)]
+fn emit_paragraph_subspan_parts(
     block_id: u32,
-    location: &LocalPageLocation,
+    fallback_location: &LocalPageLocation,
+    origin: WordFieldOrigin,
+    start: usize,
+    body_text_start: usize,
+    leading_trim: usize,
+    trimmed_len: usize,
+    end: usize,
     ctx: &mut AssembleCtx<'_>,
 ) {
-    let mut rendered_rows: Vec<(String, bool)> = Vec::new();
-    let mut cell_media: Vec<WordMediaAnchor> = Vec::new();
-    let mut cell_formulas: Vec<WordFormulaBlock> = Vec::new();
+    let Some(subspans) = ctx.source.pagination.subspans_for_block(block_id) else {
+        ctx.parts.push(WordSourcePart {
+            range: start..end,
+            block_id,
+            origin,
+            location: fallback_location.clone(),
+        });
+        return;
+    };
+    if subspans.is_empty() {
+        ctx.parts.push(WordSourcePart {
+            range: start..end,
+            block_id,
+            origin,
+            location: fallback_location.clone(),
+        });
+        return;
+    }
 
+    let trim_end = leading_trim + trimmed_len;
+    let mut emitted_any = false;
+    if body_text_start > start {
+        let marker_loc = subspans
+            .first()
+            .map_or_else(|| fallback_location.clone(), |s| s.location.clone());
+        ctx.parts.push(WordSourcePart {
+            range: start..body_text_start,
+            block_id,
+            origin,
+            location: marker_loc,
+        });
+        emitted_any = true;
+    }
+
+    let mut cursor = body_text_start;
+    for sub in subspans {
+        let s = sub.raw_range.start.max(leading_trim);
+        let e = sub.raw_range.end.min(trim_end);
+        if s >= e {
+            continue;
+        }
+        let doc_s = (body_text_start + (s - leading_trim)).max(cursor);
+        let doc_e = (body_text_start + (e - leading_trim)).min(end);
+        if doc_s >= doc_e {
+            continue;
+        }
+        if doc_s > cursor && !ctx.text[cursor..doc_s].trim().is_empty() {
+            ctx.parts.push(WordSourcePart {
+                range: cursor..doc_s,
+                block_id,
+                origin,
+                location: LocalPageLocation::Unavailable {
+                    reason: crate::domain::WordPageUnavailableReason::LocalAlignmentFailed,
+                },
+            });
+        }
+        ctx.parts.push(WordSourcePart {
+            range: doc_s..doc_e,
+            block_id,
+            origin,
+            location: sub.location.clone(),
+        });
+        emitted_any = true;
+        cursor = doc_e;
+    }
+    if cursor < end && !ctx.text[cursor..end].trim().is_empty() {
+        ctx.parts.push(WordSourcePart {
+            range: cursor..end,
+            block_id,
+            origin,
+            location: LocalPageLocation::Unavailable {
+                reason: crate::domain::WordPageUnavailableReason::LocalAlignmentFailed,
+            },
+        });
+        emitted_any = true;
+    }
+    if !emitted_any {
+        ctx.parts.push(WordSourcePart {
+            range: start..end,
+            block_id,
+            origin,
+            location: fallback_location.clone(),
+        });
+    }
+}
+
+struct CellSegment {
+    text: String,
+    block_id: u32,
+    location: LocalPageLocation,
+    is_space: bool,
+}
+
+#[derive(Default)]
+struct CollectedCell {
+    segments: Vec<CellSegment>,
+    media: Vec<WordMediaAnchor>,
+    formulas: Vec<WordFormulaBlock>,
+    hyperlinks: Vec<(usize, usize, String)>,
+    note_citations: Vec<(i64, bool, usize)>,
+}
+
+impl CollectedCell {
+    fn has_visible_text(&self) -> bool {
+        self.segments
+            .iter()
+            .any(|seg| !seg.is_space && !seg.text.trim().is_empty())
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn emit_table(table: &WordTable, ctx: &mut AssembleCtx<'_>) {
+    // Collect per-cell segments in exact block-ID lockstep with `paginator::collect_block_alignment_units`.
+    // Block formulas inside cells are NEVER concatenated into canonical cell text (D04).
+    let mut collected_rows: Vec<(bool, Vec<CollectedCell>)> = Vec::with_capacity(table.rows.len());
     for row in &table.rows {
-        let mut cells_text = Vec::new();
+        let mut cells = Vec::new();
         for cell in &row.cells {
             if cell.merged_master.is_some() {
                 continue;
             }
-            let cell_str = flatten_cell_blocks(&cell.blocks, &mut cell_media, &mut cell_formulas);
-            cells_text.push(cell_str.replace('|', "\\|"));
+            let mut collected = CollectedCell::default();
+            collect_cell_segments(&cell.blocks, ctx.source, ctx.next_block_id, &mut collected);
+            cells.push(collected);
         }
-        if cells_text.iter().any(|c| !c.trim().is_empty()) {
-            let line = format!("| {} |", cells_text.join(" | "));
-            rendered_rows.push((line, row.is_logical_header));
-        }
+        collected_rows.push((row.is_logical_header, cells));
     }
 
-    if rendered_rows.is_empty() {
-        for anchor in &cell_media {
-            if !anchor.hidden {
-                register_image_anchor(anchor, None, None, ctx);
+    let any_visible_row = collected_rows
+        .iter()
+        .any(|(_, cells)| cells.iter().any(CollectedCell::has_visible_text));
+
+    if !any_visible_row {
+        let fallback_offset = (!ctx.text.is_empty()).then_some(ctx.text.len());
+        for (_, cells) in &collected_rows {
+            for cell in cells {
+                register_cell_attachments(cell, fallback_offset, ctx);
             }
-        }
-        for formula in &cell_formulas {
-            register_formula_occurrence(formula, None, None, ctx);
         }
         return;
     }
 
     let _ = ctx.append_block_separator();
     let table_start = ctx.text.len();
-
     let mut header_lines = Vec::new();
-    for (idx, (line, is_header)) in rendered_rows.iter().enumerate() {
-        if idx > 0 {
+    let mut emitted_row_count = 0usize;
+
+    for (is_header, cells) in &collected_rows {
+        let row_has_text = cells.iter().any(CollectedCell::has_visible_text);
+        if !row_has_text {
+            let off = Some(ctx.text.len());
+            for cell in cells {
+                register_cell_attachments(cell, off, ctx);
+            }
+            continue;
+        }
+        if emitted_row_count > 0 {
             ctx.text.push('\n');
         }
+        emitted_row_count += 1;
         let row_start = ctx.text.len();
-        ctx.text.push_str(line);
+
+        // Framing pipes are marked `WordFieldOrigin::SyntheticSeparator` so they never fabricate
+        // verbatim text hits or borrow real cell page numbers (D04).
+        push_synthetic_separator("| ", ctx);
+        for (ci, cell) in cells.iter().enumerate() {
+            if ci > 0 {
+                push_synthetic_separator(" | ", ctx);
+            }
+            let cell_doc_start = ctx.text.len();
+            for seg in &cell.segments {
+                let s = ctx.text.len();
+                ctx.text.push_str(&seg.text);
+                let e = ctx.text.len();
+                if !seg.is_space && !seg.text.trim().is_empty() {
+                    ctx.parts.push(WordSourcePart {
+                        range: s..e,
+                        block_id: seg.block_id,
+                        origin: WordFieldOrigin::TableCell,
+                        location: seg.location.clone(),
+                    });
+                }
+            }
+            register_cell_attachments(cell, Some(cell_doc_start), ctx);
+        }
+        push_synthetic_separator(" |", ctx);
         let row_end = ctx.text.len();
-        ctx.parts.push(WordSourcePart {
-            range: row_start..row_end,
-            block_id,
-            origin: WordFieldOrigin::TableCell,
-            location: location.clone(),
-        });
+
         if *is_header {
-            header_lines.push(line.clone());
+            header_lines.push(ctx.text[row_start..row_end].to_owned());
         }
     }
     let table_end = ctx.text.len();
@@ -938,61 +1089,196 @@ fn emit_table(
             table.logical_header_rows,
         ));
     }
+}
 
-    for anchor in &cell_media {
-        if !anchor.hidden {
-            register_image_anchor(anchor, Some(table_start), None, ctx);
+fn push_synthetic_separator(sep: &str, ctx: &mut AssembleCtx<'_>) {
+    let start = ctx.text.len();
+    ctx.text.push_str(sep);
+    let end = ctx.text.len();
+    ctx.parts.push(WordSourcePart {
+        range: start..end,
+        block_id: 0,
+        origin: WordFieldOrigin::SyntheticSeparator,
+        location: LocalPageLocation::Unavailable {
+            reason: crate::domain::WordPageUnavailableReason::NoTextEvidence,
+        },
+    });
+}
+
+fn register_cell_attachments(
+    cell: &CollectedCell,
+    cell_doc_start: Option<usize>,
+    ctx: &mut AssembleCtx<'_>,
+) {
+    let base = cell_doc_start.unwrap_or(0);
+    for (s, e, url) in &cell.hyperlinks {
+        if cell_doc_start.is_some() && e > s {
+            ctx.hyperlinks.push(WordEntityHyperlink {
+                start: base + *s,
+                end: base + *e,
+                url: url.clone(),
+            });
         }
     }
-    for formula in &cell_formulas {
-        register_formula_occurrence(formula, Some(table_start), None, ctx);
+    for &(note_id, is_endnote, rel_off) in &cell.note_citations {
+        ctx.note_citations.push(WordNoteCitation {
+            note_id,
+            is_endnote,
+            byte_offset: base + rel_off,
+        });
+    }
+    for anchor in &cell.media {
+        if !anchor.hidden {
+            register_image_anchor(anchor, cell_doc_start, None, ctx);
+        }
+    }
+    for formula in &cell.formulas {
+        register_formula_occurrence(formula, cell_doc_start, None, ctx);
     }
 }
 
-fn flatten_cell_blocks(
+#[allow(clippy::too_many_lines)]
+fn collect_cell_segments(
     blocks: &[WordBlock],
-    media_out: &mut Vec<WordMediaAnchor>,
-    formula_out: &mut Vec<WordFormulaBlock>,
-) -> String {
-    let mut parts = Vec::new();
+    source: &WordPreparedSource,
+    next_block_id: &mut u32,
+    out: &mut CollectedCell,
+) {
     for b in blocks {
         match b {
             WordBlock::Paragraph(p) => {
-                let t = p.text.trim();
-                if !t.is_empty() {
-                    parts.push(t.replace('\n', " "));
+                let bid = *next_block_id;
+                *next_block_id = next_block_id.saturating_add(1);
+                let leading_trim = p.text.len().saturating_sub(p.text.trim_start().len());
+                let trimmed = p.text.trim();
+                let cell_byte_before: usize = out.segments.iter().map(|s| s.text.len()).sum();
+                if !trimmed.is_empty() {
+                    if out.has_visible_text() {
+                        out.segments.push(CellSegment {
+                            text: " ".to_owned(),
+                            block_id: bid,
+                            location: LocalPageLocation::Unavailable {
+                                reason: crate::domain::WordPageUnavailableReason::NoTextEvidence,
+                            },
+                            is_space: true,
+                        });
+                    }
+                    let para_rel_start: usize = out.segments.iter().map(|s| s.text.len()).sum();
+                    let trim_end = leading_trim + trimmed.len();
+                    let fallback = source.pagination.location_for_block(bid);
+                    if let Some(subspans) = source.pagination.subspans_for_block(bid)
+                        && !subspans.is_empty()
+                    {
+                        let mut cursor = leading_trim;
+                        for sub in subspans {
+                            let s = sub.raw_range.start.max(leading_trim).max(cursor);
+                            let e = sub.raw_range.end.min(trim_end);
+                            if s >= e {
+                                continue;
+                            }
+                            if s > cursor {
+                                let gap_text = sanitize_cell_text(&p.text[cursor..s]);
+                                let is_space = gap_text.trim().is_empty();
+                                out.segments.push(CellSegment {
+                                    text: gap_text,
+                                    block_id: bid,
+                                    location: LocalPageLocation::Unavailable {
+                                        reason: crate::domain::WordPageUnavailableReason::LocalAlignmentFailed,
+                                    },
+                                    is_space,
+                                });
+                            }
+                            let seg_text = sanitize_cell_text(&p.text[s..e]);
+                            let is_space = seg_text.trim().is_empty();
+                            out.segments.push(CellSegment {
+                                text: seg_text,
+                                block_id: bid,
+                                location: sub.location.clone(),
+                                is_space,
+                            });
+                            cursor = e;
+                        }
+                        if cursor < trim_end {
+                            let tail = sanitize_cell_text(&p.text[cursor..trim_end]);
+                            let is_space = tail.trim().is_empty();
+                            out.segments.push(CellSegment {
+                                text: tail,
+                                block_id: bid,
+                                location: LocalPageLocation::Unavailable {
+                                    reason: crate::domain::WordPageUnavailableReason::LocalAlignmentFailed,
+                                },
+                                is_space,
+                            });
+                        }
+                    } else {
+                        out.segments.push(CellSegment {
+                            text: sanitize_cell_text(trimmed),
+                            block_id: bid,
+                            location: fallback,
+                            is_space: false,
+                        });
+                    }
+                    for link in &p.hyperlinks {
+                        let s = para_rel_start
+                            + link
+                                .text_range
+                                .0
+                                .saturating_sub(leading_trim)
+                                .min(trimmed.len());
+                        let e = para_rel_start
+                            + link
+                                .text_range
+                                .1
+                                .saturating_sub(leading_trim)
+                                .min(trimmed.len());
+                        if e > s {
+                            out.hyperlinks.push((s, e, link.url.clone()));
+                        }
+                    }
                 }
-                media_out.extend(p.media.iter().cloned());
+                for fn_ref in &p.footnote_refs {
+                    out.note_citations.push((fn_ref.id, false, cell_byte_before));
+                }
+                for en_ref in &p.endnote_refs {
+                    out.note_citations.push((en_ref.id, true, cell_byte_before));
+                }
+                out.media.extend(p.media.iter().cloned());
             }
             WordBlock::Table(nested) => {
                 for r in &nested.rows {
-                    let row_cells: Vec<String> = r
-                        .cells
-                        .iter()
-                        .filter(|c| c.merged_master.is_none())
-                        .map(|c| flatten_cell_blocks(&c.blocks, media_out, formula_out))
-                        .filter(|s| !s.is_empty())
-                        .collect();
-                    if !row_cells.is_empty() {
-                        parts.push(row_cells.join("; "));
+                    let mut first_cell = true;
+                    for c in &r.cells {
+                        if c.merged_master.is_none() {
+                            if !first_cell && out.has_visible_text() {
+                                out.segments.push(CellSegment {
+                                    text: "; ".to_owned(),
+                                    block_id: 0,
+                                    location: LocalPageLocation::Unavailable {
+                                        reason: crate::domain::WordPageUnavailableReason::NoTextEvidence,
+                                    },
+                                    is_space: true,
+                                });
+                            }
+                            first_cell = false;
+                            collect_cell_segments(&c.blocks, source, next_block_id, out);
+                        }
                     }
                 }
             }
             WordBlock::Formula(f) => {
-                if !f.linear_text.trim().is_empty() {
-                    parts.push(f.linear_text.trim().to_owned());
-                }
-                formula_out.push(f.clone());
+                *next_block_id = next_block_id.saturating_add(1);
+                // Display formulas inside cells NEVER enter canonical cell text (D04)!
+                out.formulas.push(f.clone());
             }
             WordBlock::TextBox { blocks: inner, .. } => {
-                let inner_s = flatten_cell_blocks(inner, media_out, formula_out);
-                if !inner_s.is_empty() {
-                    parts.push(inner_s);
-                }
+                collect_cell_segments(inner, source, next_block_id, out);
             }
         }
     }
-    parts.join(" ")
+}
+
+fn sanitize_cell_text(s: &str) -> String {
+    s.replace(['\n', '\r', '\u{000C}'], " ")
 }
 
 fn register_image_anchor(

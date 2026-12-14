@@ -315,7 +315,11 @@ fn context_item_from_hit(
     let is_word = matches!(hit.entity.source_range(), Range::Word(_))
         || matches!(hit.entity.metadata(), Some(EntityMetadata::Word(_)));
     let (excerpt_range, match_ranges, retrieval_evidence) = if is_word {
-        let word_ev = super::word_evidence::build_word_hit_evidence(hit, &group.id)?;
+        let fts_config = workspace
+            .and_then(|w| w.index().descriptor())
+            .map(crate::domain::IndexDescriptor::fts);
+        let word_ev =
+            super::word_evidence::build_word_hit_evidence(hit, &group.id, fts_config.as_ref())?;
         (
             hit.nested_excerpt
                 .clone()

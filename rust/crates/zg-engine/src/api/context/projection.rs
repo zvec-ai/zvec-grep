@@ -34,7 +34,7 @@ impl ContentRange {
                 let map = entity.word_source_map().ok_or_else(|| {
                     EngineError::invalid_argument("Word text selection requires a source map")
                 })?;
-                let agg = map.locate(span.clone())?.into_aggregate();
+                let agg = map.locate_in_text(text, span.clone())?.into_aggregate();
                 Ok(Self::Word {
                     verified_pages: agg.verified_pages,
                     coarse_evidence_pages: agg.coarse_evidence_pages,
@@ -76,7 +76,9 @@ impl ContentRange {
             let map = entity.word_source_map().ok_or_else(|| {
                 EngineError::invalid_argument("Word text selection requires a source map")
             })?;
-            let agg = map.locate_for_match(span.clone())?.into_aggregate();
+            let agg = map
+                .locate_for_match_in_text(text, span.clone())?
+                .into_aggregate();
             return Ok(Self::Word {
                 verified_pages: agg.verified_pages,
                 coarse_evidence_pages: agg.coarse_evidence_pages,
@@ -107,7 +109,7 @@ impl ContentRange {
         for span in spans {
             start = start.min(span.start);
             end = end.max(span.end);
-            match Self::project_text(entity, span)? {
+            match Self::project_match_text(entity, span)? {
                 Self::Pdf {
                     pages: selected, ..
                 } => {
@@ -134,7 +136,7 @@ impl ContentRange {
                 _ => {}
             }
         }
-        let mut range = Self::project_text(entity, start..end)?;
+        let mut range = Self::project_match_text(entity, start..end)?;
         if let Self::Pdf {
             pages: selected, ..
         } = &mut range

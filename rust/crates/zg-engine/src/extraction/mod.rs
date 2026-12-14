@@ -53,6 +53,8 @@ pub(crate) use extractors::extract_pdf;
 #[cfg(test)]
 pub(crate) use extractors::extract_word;
 #[cfg(test)]
+pub(crate) use extractors::word::{WordPreparedSource, align_document_with_page_texts};
+#[cfg(test)]
 pub(crate) use extractors::pdf::{PdfExtractionError, PdfExtractionPort, PdfMarkdownSource};
 #[cfg(test)]
 pub(crate) use tests::{extract_for_indexing, extract_without_graph};

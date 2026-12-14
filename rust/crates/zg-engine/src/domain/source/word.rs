@@ -155,9 +155,8 @@ impl PageLocateAggregate {
             return Self::unavailable(WordPageUnavailableReason::NoTextEvidence);
         }
 
-        // Pages already verified exact do not need to be duplicated in coarse_evidence_pages.
-        coarse.retain(|p| !verified.contains(p));
-
+        // Preserve `verified_pages` and `coarse_evidence_pages` as independent lossless dimensions
+        // even when a page appears in both (v2.2 §4.3 / D02).
         let completeness = if !any_unavailable {
             WordPageCompleteness::Complete
         } else if !verified.is_empty() || !coarse.is_empty() {
@@ -200,14 +199,14 @@ impl PageLocateAggregate {
         }
     }
 
-    /// Merge another lossless aggregate into `self`.
+    /// Merge another lossless aggregate into `self`, keeping `verified_pages` and
+    /// `coarse_evidence_pages` as independent lossless dimensions (D02).
     pub fn merge(&mut self, other: &Self) {
         let mut verified: BTreeSet<u32> = self.verified_pages.iter().copied().collect();
         verified.extend(other.verified_pages.iter().copied());
 
         let mut coarse: BTreeSet<u32> = self.coarse_evidence_pages.iter().copied().collect();
         coarse.extend(other.coarse_evidence_pages.iter().copied());
-        coarse.retain(|p| !verified.contains(p));
 
         for reason in &other.unavailable_reasons {
             push_unique_reason(&mut self.unavailable_reasons, *reason);
@@ -290,6 +289,9 @@ pub enum WordFieldOrigin {
     TextBox,
     FormulaLinear,
     AltText,
+    /// Synthetic framing emitted during table serialization (`| `, ` | `, ` |`);
+    /// never counts as verbatim document text (D04).
+    SyntheticSeparator,
 }
 
 impl WordFieldOrigin {
@@ -350,27 +352,21 @@ pub(crate) struct WordSourceMap {
 
 impl WordSourceMap {
     /// Resolve an entity-local UTF-8 byte span into a lossless [`WordLocateOutcome`].
+    ///
+    /// Proper sub-spans of a multi-page atomic `VerifiedSpan` are conservatively downgraded to
+    /// `CoarseEvidenceOnly` (D02). Call [`Self::locate_in_text`] whenever entity text is available
+    /// so intra-paragraph whitespace selections also yield `NoTextEvidence`.
     pub(crate) fn locate(&self, range: Range<usize>) -> EngineResult<WordLocateOutcome> {
-        if range.start > range.end || range.end > self.text_len {
-            return Err(EngineError::invalid_argument(
-                "invalid Word source selection",
-            ));
-        }
-        if range.start == range.end {
-            return Ok(WordLocateOutcome::NoTextEvidence);
-        }
-        let overlapping: Vec<&LocalPageLocation> = self
-            .parts
-            .iter()
-            .filter(|part| part.range.start < range.end && range.start < part.range.end)
-            .map(|part| &part.location)
-            .collect();
-        if overlapping.is_empty() {
-            return Ok(WordLocateOutcome::NoTextEvidence);
-        }
-        Ok(WordLocateOutcome::Located(
-            PageLocateAggregate::from_locations(overlapping),
-        ))
+        self.locate_internal(None, range, false)
+    }
+
+    /// Resolve an entity-local UTF-8 byte span with entity text for whitespace-only detection (D02).
+    pub(crate) fn locate_in_text(
+        &self,
+        text: &str,
+        range: Range<usize>,
+    ) -> EngineResult<WordLocateOutcome> {
+        self.locate_internal(Some(text), range, false)
     }
 
     /// Resolve a set of entity-local UTF-8 spans without filling gaps between windows.
@@ -391,10 +387,30 @@ impl WordSourceMap {
         Ok(combined.map_or(WordLocateOutcome::NoTextEvidence, WordLocateOutcome::Located))
     }
 
-    /// Locate a span while respecting semantic [`WordFieldOrigin`]: spans overlapping
-    /// ONLY non-verbatim origins (`FormulaLinear` / `AltText`) are downgraded to coarse
-    /// evidence pages so they never produce fake verbatim text hit pages (v2.2 §7.1).
+    /// Locate a lexical/FTS match span while respecting semantic [`WordFieldOrigin`]:
+    /// - `SyntheticSeparator` produces `NoTextEvidence` (D04).
+    /// - `FormulaLinear` / `AltText` downgrade to coarse evidence pages (v2.2 §7.1).
+    /// - Proper sub-spans of multi-page atomic `VerifiedSpan` downgrade to `CoarseEvidenceOnly` (D02).
+    #[cfg(test)]
     pub(crate) fn locate_for_match(&self, range: Range<usize>) -> EngineResult<WordLocateOutcome> {
+        self.locate_internal(None, range, true)
+    }
+
+    /// Text-aware variant of [`Self::locate_for_match`] catching intra-paragraph whitespace selections (D02).
+    pub(crate) fn locate_for_match_in_text(
+        &self,
+        text: &str,
+        range: Range<usize>,
+    ) -> EngineResult<WordLocateOutcome> {
+        self.locate_internal(Some(text), range, true)
+    }
+
+    fn locate_internal(
+        &self,
+        text: Option<&str>,
+        range: Range<usize>,
+        for_match: bool,
+    ) -> EngineResult<WordLocateOutcome> {
         if range.start > range.end || range.end > self.text_len {
             return Err(EngineError::invalid_argument(
                 "invalid Word source selection",
@@ -403,20 +419,54 @@ impl WordSourceMap {
         if range.start == range.end {
             return Ok(WordLocateOutcome::NoTextEvidence);
         }
-        let overlapping: Vec<&WordSourcePart> = self
-            .parts
-            .iter()
-            .filter(|part| part.range.start < range.end && range.start < part.range.end)
-            .collect();
-        if overlapping.is_empty() {
-            return Ok(WordLocateOutcome::NoTextEvidence);
+        if let Some(full_text) = text {
+            if full_text.len() != self.text_len
+                || !full_text.is_char_boundary(range.start)
+                || !full_text.is_char_boundary(range.end)
+            {
+                return Err(EngineError::invalid_argument(
+                    "invalid Word source text selection",
+                ));
+            }
+            if full_text[range.clone()].trim().is_empty() {
+                return Ok(WordLocateOutcome::NoTextEvidence);
+            }
         }
         let mut combined: Option<PageLocateAggregate> = None;
-        for part in overlapping {
-            let agg = if part.origin.allows_verbatim_matched_pages() {
-                part.location.to_aggregate()
+        for part in &self.parts {
+            if part.range.start >= range.end || range.start >= part.range.end {
+                continue;
+            }
+            // Skip synthetic table framing separators so they neither fabricate matched pages nor
+            // pollute unavailability reasons of neighboring real cells (D04).
+            if part.origin == WordFieldOrigin::SyntheticSeparator {
+                continue;
+            }
+            if let Some(full_text) = text {
+                let ov_start = range.start.max(part.range.start);
+                let ov_end = range.end.min(part.range.end);
+                if ov_start >= ov_end || full_text[ov_start..ov_end].trim().is_empty() {
+                    continue;
+                }
+            }
+            let covers_full_part = range.start <= part.range.start && range.end >= part.range.end;
+            let effective_loc = match &part.location {
+                // Proper sub-span hitting an atomic multi-page VerifiedSpan cannot prove which
+                // single page the sub-span landed on -> downgrade to CoarseEvidenceOnly (D02)!
+                LocalPageLocation::VerifiedSpan { pages, .. }
+                    if pages.len() > 1 && !covers_full_part =>
+                {
+                    LocalPageLocation::CoarseEvidenceOnly {
+                        pages: pages.clone(),
+                        reason: WordPageUnavailableReason::LocalAlignmentFailed,
+                    }
+                }
+                other => other.clone(),
+            };
+            let agg = if for_match && !part.origin.allows_verbatim_matched_pages() {
+                effective_loc.to_aggregate().into_coarse_only()
             } else {
-                part.location.to_aggregate().into_coarse_only()
+                effective_loc.to_aggregate()
             };
             match combined.as_mut() {
                 Some(existing) => existing.merge(&agg),
@@ -710,5 +760,74 @@ mod tests {
                 unavailable_reasons: vec![],
             })
         );
+    }
+
+    #[test]
+    fn d02_proper_subspan_intra_para_whitespace_and_same_page_overlap_are_lossless() {
+        let text = "word1   word2 tail";
+        let map = WordSourceMap {
+            document_start: 0,
+            text_len: text.len(),
+            document_pagination: WordDocumentPaginationStatus::Verified {
+                page_count: 10,
+                backend: "mock".to_owned(),
+            },
+            parts: vec![
+                WordSourcePart {
+                    range: 0..13, // "word1   word2" as atomic 2-page VerifiedSpan([8, 9])
+                    block_id: 1,
+                    origin: WordFieldOrigin::Body,
+                    location: LocalPageLocation::VerifiedSpan {
+                        pages: vec![8, 9],
+                        method: WordPageLocatorMethod::DirectLayout,
+                    },
+                },
+                WordSourcePart {
+                    range: 14..18, // "tail" on verified [8]
+                    block_id: 2,
+                    origin: WordFieldOrigin::Body,
+                    location: LocalPageLocation::VerifiedSpan {
+                        pages: vec![8],
+                        method: WordPageLocatorMethod::DirectLayout,
+                    },
+                },
+            ],
+        };
+        map.validate(text).expect("valid map");
+
+        // 1. Intra-paragraph whitespace slice ("   " at 5..8) -> NoTextEvidence!
+        assert_eq!(
+            map.locate_in_text(text, 5..8).expect("whitespace"),
+            WordLocateOutcome::NoTextEvidence
+        );
+
+        // 2. Proper sub-span ("word1" at 0..5) hitting multi-page VerifiedSpan([8, 9]) -> CoarseEvidenceOnly!
+        assert_eq!(
+            map.locate_in_text(text, 0..5).expect("subspan"),
+            WordLocateOutcome::Located(PageLocateAggregate {
+                verified_pages: vec![],
+                coarse_evidence_pages: vec![8, 9],
+                completeness: WordPageCompleteness::Complete,
+                unavailable_reasons: vec![WordPageUnavailableReason::LocalAlignmentFailed],
+            })
+        );
+
+        // 3. Full coverage of atomic part (0..13) preserves VerifiedSpan([8, 9]).
+        assert_eq!(
+            map.locate_in_text(text, 0..13).expect("full part"),
+            WordLocateOutcome::Located(PageLocateAggregate {
+                verified_pages: vec![8, 9],
+                coarse_evidence_pages: vec![],
+                completeness: WordPageCompleteness::Complete,
+                unavailable_reasons: vec![],
+            })
+        );
+
+        // 4. Merging verified [8] + coarse [8, 9] preserves page 8 in BOTH independent dimensions!
+        let mut agg = map.locate_in_text(text, 14..18).expect("p8").into_aggregate();
+        let coarse = map.locate_in_text(text, 0..5).expect("coarse").into_aggregate();
+        agg.merge(&coarse);
+        assert_eq!(agg.verified_pages, vec![8]);
+        assert_eq!(agg.coarse_evidence_pages, vec![8, 9]);
     }
 }
