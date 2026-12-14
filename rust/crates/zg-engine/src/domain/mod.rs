@@ -19,6 +19,7 @@ pub use content::ImageContent;
 pub(crate) use entity::Entity;
 pub(crate) use entity::EntityFragment;
 pub(crate) use entity::EntityId;
+pub(crate) use entity::EntitySourceMap;
 pub(crate) use entity::FragmentId;
 pub(crate) use entity::content_has_value;
 
@@ -42,6 +43,7 @@ pub use metadata::SymbolType;
 // Visibility has no consumers yet.
 #[allow(unused_imports)]
 pub use metadata::Visibility;
+pub use metadata::{WordAttachedMedia, WordMetadata, WordUnitKind};
 
 // Shared graph contracts for extraction and persistence.
 pub use graph::Direction;
@@ -61,6 +63,7 @@ pub(crate) use model::EmbeddingModelInfo;
 
 // Sources.
 pub(crate) use source::ByteRange;
+pub(crate) use source::DEFAULT_WORD_MAX_FILE_SIZE_BYTES;
 pub(crate) use source::DirectoryId;
 pub(crate) use source::DirectoryRecord;
 pub use source::FileCategory;
@@ -74,6 +77,15 @@ pub(crate) use source::Range;
 pub(crate) use source::SourcePath;
 pub(crate) use source::TextRange;
 pub(crate) use source::{PdfBlock, PdfRange, PdfSourceMap, PdfSourcePart};
+pub use source::{
+    FileDerivedStatus, LocalPageLocation, MediaEntityRef, MediaOccurrence, MediaRenderStatus,
+    PageLocateAggregate, WordDocumentPaginationStatus, WordFieldOrigin, WordMediaKind,
+    WordPageCompleteness, WordPageLocatorMethod, WordPageUnavailableReason,
+};
+pub(crate) use source::{
+    WordRange, WordSourceMap, WordSourcePart, is_office_temp_lock_name,
+    is_phase1_supported_docx_path, is_supported_word_source, requires_extracted_search_path,
+};
 // Consumed by the cross-file reference resolver.
 pub(crate) use source::{formats_for_path, reference_compatible_with};
 

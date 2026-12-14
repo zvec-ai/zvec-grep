@@ -173,7 +173,11 @@ async fn multimodal_request_preserves_content_and_rejects_unsupported_inputs() {
     );
     assert_eq!(
         http.requests.lock().expect("requests lock")[0].0["input"]["contents"][1]["image"],
-        "AQID"
+        "data:image/png;base64,AQID"
+    );
+    assert_eq!(
+        http.requests.lock().expect("requests lock")[0].0["parameters"]["enable_fusion"],
+        false
     );
 
     for content in [
@@ -477,4 +481,88 @@ fn requires_api_key_and_keeps_catalog_endpoint() {
     .err()
     .expect("missing API key");
     assert_eq!(error.code(), crate::EngineError::PERMISSION_DENIED);
+}
+
+#[tokio::test]
+async fn t09_multimodal_splits_batches_by_image_count_and_serialized_byte_budget() {
+    struct MultiBatchHttp {
+        requests: Mutex<Vec<Value>>,
+    }
+
+    #[async_trait]
+    impl QwenHttpClient for MultiBatchHttp {
+        async fn post(&self, request: QwenHttpRequest) -> Result<QwenHttpResponse, ModelError> {
+            let count = request.body["input"]["contents"]
+                .as_array()
+                .expect("contents array")
+                .len();
+            self.requests.lock().expect("lock").push(request.body);
+            let embeddings = (0..count)
+                .map(|idx| {
+                    json!({
+                        "index": idx,
+                        "embedding": [1.0, f32::from(u16::try_from(idx).unwrap_or(u16::MAX))]
+                    })
+                })
+                .collect::<Vec<_>>();
+            Ok(QwenHttpResponse {
+                status: 200,
+                retry_after: None,
+                body: serde_json::to_vec(&json!({ "output": { "embeddings": embeddings } }))
+                    .expect("json"),
+            })
+        }
+    }
+
+    let http = Arc::new(MultiBatchHttp {
+        requests: Mutex::new(Vec::new()),
+    });
+    let mut cfg = config("multimodal", "qwen3-vl-embedding", 2);
+    cfg.max_batch_size = 20;
+    cfg.max_image_bytes = Some(4096);
+    let model = QwenEmbeddingModel::with_http(cfg, options(), http.clone()).expect("model");
+
+    // 12 images + 2 texts -> must split into 2 HTTP requests (each <= 10 images) with Data URI & enable_fusion=false!
+    let mut inputs = Vec::new();
+    inputs.push(vec![Content::Text("intro".to_owned())]);
+    for i in 0..12u8 {
+        inputs.push(vec![Content::Image(
+            ImageContent::new(vec![i; 16], FileFormat::Png).expect("img"),
+        )]);
+    }
+    inputs.push(vec![Content::Text("outro".to_owned())]);
+
+    let result = model
+        .embed(&inputs, EmbeddingOptions::default())
+        .await
+        .expect("12-image multimodal embed");
+    assert_eq!(result.vectors.len(), 14);
+    let reqs = http.requests.lock().expect("lock");
+    assert_eq!(reqs.len(), 2, "T09: 12 images must split into 2 sub-batches");
+    for req in reqs.iter() {
+        assert_eq!(req["parameters"]["enable_fusion"], false);
+        let contents = req["input"]["contents"].as_array().expect("contents");
+        let img_count = contents.iter().filter(|c| c.get("image").is_some()).count();
+        assert!(img_count <= MAX_MULTIMODAL_IMAGES);
+        for item in contents {
+            if let Some(uri) = item.get("image").and_then(Value::as_str) {
+                assert!(uri.starts_with("data:image/png;base64,"), "{uri}");
+            }
+        }
+    }
+
+    // Verify 3D byte-budget splitting directly (small byte ceiling forces split even for 3 images).
+    let three_images: Vec<Vec<Content>> = (0..3)
+        .map(|i| {
+            vec![Content::Image(
+                ImageContent::new(vec![i; 900], FileFormat::Jpeg).expect("img"),
+            )]
+        })
+        .collect();
+    let split = split_multimodal_batches(&three_images, 20, 10, 2_000).expect("split");
+    assert_eq!(
+        split.len(),
+        3,
+        "T09: serialized Base64 byte limit must split batches even below image-count cap"
+    );
 }

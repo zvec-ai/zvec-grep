@@ -23,6 +23,39 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// Data categories covered by a remote workspace authorization grant (v2.2 §7.3 / T24).
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthorizationDataScope {
+    TextCode,
+    DocumentMedia,
+}
+
+fn default_legacy_data_scopes() -> Vec<AuthorizationDataScope> {
+    vec![AuthorizationDataScope::TextCode]
+}
+
+fn is_legacy_text_only_scopes(scopes: &[AuthorizationDataScope]) -> bool {
+    scopes == [AuthorizationDataScope::TextCode]
+}
+
+/// Required data scopes for indexing/refreshing workspace content with `model`.
+#[must_use]
+pub fn required_data_scopes_for_model(model: &str) -> Vec<AuthorizationDataScope> {
+    if matches!(remote_model_is_text(model), Ok(false)) {
+        vec![
+            AuthorizationDataScope::TextCode,
+            AuthorizationDataScope::DocumentMedia,
+        ]
+    } else {
+        vec![AuthorizationDataScope::TextCode]
+    }
+}
+
+fn scopes_cover(granted: &[AuthorizationDataScope], required: &[AuthorizationDataScope]) -> bool {
+    required.iter().all(|req| granted.contains(req))
+}
+
 /// Resolved workspace and destination disclosed before an index operation.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct IndexAuthorization {
@@ -31,6 +64,8 @@ pub struct IndexAuthorization {
     pub model: String,
     pub endpoint: String,
     pub endpoint_host: String,
+    #[serde(default = "default_legacy_data_scopes")]
+    pub data_scopes: Vec<AuthorizationDataScope>,
 }
 
 /// Workspace consent matching the current environment, without terminal presentation details.
@@ -47,6 +82,7 @@ pub struct AuthorizationGrantStatus {
     pub model: String,
     pub endpoint: String,
     pub endpoint_host: String,
+    pub data_scopes: Vec<AuthorizationDataScope>,
 }
 
 /// Resolves required consent without loading models, writing state, or sending data.
@@ -77,15 +113,27 @@ fn authorizations_for_manifest(
     root: &Path,
     existing: Option<&Workspace>,
 ) -> Result<Vec<IndexAuthorization>, EngineError> {
-    Ok(authorization_for_manifest(options, root, existing)?
-        .into_iter()
-        .collect())
+    authorizations_for_manifest_with_scopes(options, root, existing, None)
+}
+
+fn authorizations_for_manifest_with_scopes(
+    options: &crate::api::index::IndexOptions,
+    root: &Path,
+    existing: Option<&Workspace>,
+    override_scopes: Option<&[AuthorizationDataScope]>,
+) -> Result<Vec<IndexAuthorization>, EngineError> {
+    Ok(
+        authorization_for_manifest(options, root, existing, override_scopes)?
+            .into_iter()
+            .collect(),
+    )
 }
 
 fn authorization_for_manifest(
     options: &crate::api::index::IndexOptions,
     workspace_root: &Path,
     existing: Option<&Workspace>,
+    override_scopes: Option<&[AuthorizationDataScope]>,
 ) -> Result<Option<IndexAuthorization>, EngineError> {
     let Some(selection) =
         crate::pipelines::indexing::embedding_policy::configured_selection(existing, options)?
@@ -121,11 +169,21 @@ fn authorization_for_manifest(
             .or_else(|| saved.and_then(|runtime| runtime.endpoint.as_deref())),
     )?;
     let root = fs::canonicalize(workspace_root).map_err(io)?;
-    if approved_destination(&root, &model, &endpoint, &options.authorized_remote)
-        || read_grants(&root)?
-            .iter()
-            .any(|g| g.model == model && g.endpoint == endpoint)
-    {
+    let required_scopes = override_scopes.map_or_else(
+        || required_data_scopes_for_model(&model),
+        <[AuthorizationDataScope]>::to_vec,
+    );
+    if approved_destination_for_scopes(
+        &root,
+        &model,
+        &endpoint,
+        &options.authorized_remote,
+        &required_scopes,
+    ) || read_grants(&root)?.iter().any(|g| {
+        g.model == model
+            && g.endpoint == endpoint
+            && scopes_cover(&g.data_scopes, &required_scopes)
+    }) {
         return Ok(None);
     }
     let url = reqwest::Url::parse(&endpoint)
@@ -138,6 +196,7 @@ fn authorization_for_manifest(
         model,
         endpoint,
         endpoint_host,
+        data_scopes: required_scopes,
     }))
 }
 
@@ -165,6 +224,35 @@ pub fn query_authorization(
     Ok(query_authorizations(options)?.into_iter().next())
 }
 
+/// Resolve the effective refresh policy for a search request across direct, daemon, and MCP paths,
+/// enforcing pure-FTS offline semantics (v2.2 §7.3(2), T25).
+///
+/// # Errors
+/// Returns an error if the request is malformed or explicitly requests refresh on a remote
+/// workspace during a pure-FTS query.
+pub fn resolve_search_refresh_policy(
+    options: &crate::api::context::ContextOptions,
+    default_auto_policy: crate::api::context::options::RefreshPolicy,
+) -> Result<crate::api::context::options::RefreshPolicy, EngineError> {
+    if options.rg {
+        return Ok(crate::api::context::options::RefreshPolicy::Off);
+    }
+    let request = crate::pipelines::indexed_search::context::normalize_context_request(options)?;
+    let uses_vectors = request.uses_vectors();
+    let is_remote = resolve_directory(options.root.as_deref())
+        .ok()
+        .and_then(|root| find_nearest_workspace(&root).ok().flatten())
+        .and_then(|(root, layout)| read_workspace_manifest(&root, &layout).ok().flatten())
+        .and_then(|manifest| {
+            manifest
+                .index()
+                .descriptor()
+                .map(crate::domain::IndexDescriptor::has_remote_embedding)
+        })
+        .unwrap_or(false);
+    options.effective_refresh_policy(uses_vectors, is_remote, default_auto_policy)
+}
+
 /// Resolve the query and optional refresh destination before sending data.
 /// # Errors
 /// Returns invalid request, workspace or consent errors.
@@ -177,9 +265,6 @@ pub fn query_authorizations(
     }
     let request = crate::pipelines::indexed_search::context::normalize_context_request(options)?;
     let query_text = request.uses_vectors();
-    let workspace_content = options
-        .refresh
-        .map_or(options.auto_update, |refresh| refresh != RefreshPolicy::Off);
     let root = resolve_directory(options.root.as_deref())?;
     let Some((root, layout)) = find_nearest_workspace(&root)? else {
         return Ok(Vec::new());
@@ -187,9 +272,13 @@ pub fn query_authorizations(
     let Some(manifest) = read_workspace_manifest(&root, &layout)? else {
         return Ok(Vec::new());
     };
-    if manifest.index().descriptor().is_none() {
+    let Some(descriptor) = manifest.index().descriptor() else {
         return Ok(Vec::new());
-    }
+    };
+    let is_remote = descriptor.has_remote_embedding();
+    let effective_refresh =
+        options.effective_refresh_policy(query_text, is_remote, RefreshPolicy::Wait)?;
+    let workspace_content = effective_refresh != RefreshPolicy::Off;
     if options.allow_remote || (!query_text && !workspace_content) {
         return Ok(Vec::new());
     }
@@ -201,7 +290,8 @@ pub fn query_authorizations(
         if !enabled {
             continue;
         }
-        let targets = authorizations_for_manifest(
+        let override_scopes = sends_query.then_some(&[AuthorizationDataScope::TextCode][..]);
+        let targets = authorizations_for_manifest_with_scopes(
             &crate::api::index::IndexOptions {
                 root: Some(root.clone()),
                 endpoint,
@@ -210,9 +300,19 @@ pub fn query_authorizations(
             },
             &root,
             Some(&manifest),
+            override_scopes,
         )?;
         for target in targets {
-            if let Some(previous) = authorizations.iter_mut().find(|item| item.target == target) {
+            if let Some(previous) = authorizations.iter_mut().find(|item| {
+                item.target.root == target.root
+                    && item.target.model == target.model
+                    && item.target.endpoint == target.endpoint
+            }) {
+                for scope in &target.data_scopes {
+                    if !previous.target.data_scopes.contains(scope) {
+                        previous.target.data_scopes.push(*scope);
+                    }
+                }
                 previous.query_text |= sends_query;
                 previous.workspace_content |= !sends_query;
             } else {
@@ -234,6 +334,11 @@ pub fn query_authorizations(
 pub fn grant_index(target: &IndexAuthorization) -> Result<(), EngineError> {
     let root = fs::canonicalize(&target.root).map_err(io)?;
     let endpoint = remote_endpoint(&target.model, Some(&target.endpoint))?;
+    let data_scopes = if target.data_scopes.is_empty() {
+        default_legacy_data_scopes()
+    } else {
+        target.data_scopes.clone()
+    };
     persist_grant(Grant {
         version: 1,
         root,
@@ -242,6 +347,7 @@ pub fn grant_index(target: &IndexAuthorization) -> Result<(), EngineError> {
         scope: "workspace".into(),
         model: target.model.clone(),
         endpoint,
+        data_scopes,
     })
 }
 
@@ -256,6 +362,11 @@ struct Grant {
     scope: String,
     model: String,
     endpoint: String,
+    #[serde(
+        default = "default_legacy_data_scopes",
+        skip_serializing_if = "is_legacy_text_only_scopes"
+    )]
+    data_scopes: Vec<AuthorizationDataScope>,
 }
 
 fn authorization_username() -> Result<String, EngineError> {
@@ -416,6 +527,7 @@ pub fn grant(
                 .and_then(|runtime| runtime.endpoint.as_deref())
         }),
     )?;
+    let data_scopes = required_data_scopes_for_model(&model);
     let grant = Grant {
         version: 1,
         root: root.clone(),
@@ -424,12 +536,13 @@ pub fn grant(
         scope: "workspace".into(),
         model,
         endpoint,
+        data_scopes,
     };
     persist_grant(grant)?;
     status(&root)
 }
 
-fn persist_grant(grant: Grant) -> Result<(), EngineError> {
+fn persist_grant(mut grant: Grant) -> Result<(), EngineError> {
     let layout = WorkspaceLayout::new(&grant.root)?;
     ensure_directory(layout.storage_dir())?;
     let _lock = crate::workspace::lock::try_acquire_file_lock(
@@ -438,6 +551,16 @@ fn persist_grant(grant: Grant) -> Result<(), EngineError> {
         "authorization.grant",
     )?;
     let mut grants = read_grants(&grant.root)?;
+    for previous in grants
+        .iter()
+        .filter(|previous| previous.model == grant.model && previous.endpoint == grant.endpoint)
+    {
+        for scope in &previous.data_scopes {
+            if !grant.data_scopes.contains(scope) {
+                grant.data_scopes.push(*scope);
+            }
+        }
+    }
     grants.retain(|previous| previous.model != grant.model || previous.endpoint != grant.endpoint);
     grants.push(grant);
     let bytes = serde_json::to_vec_pretty(&grants).map_err(json)?;
@@ -496,6 +619,7 @@ pub fn status_snapshot(root: &Path) -> Result<AuthorizationStatus, EngineError> 
                 model: grant.model,
                 endpoint: grant.endpoint,
                 endpoint_host,
+                data_scopes: grant.data_scopes,
             }
         })
         .collect();
@@ -581,15 +705,19 @@ pub fn revoke_all(root: &Path) -> Result<Option<usize>, EngineError> {
     Ok(count)
 }
 
-fn approved_destination(
+fn approved_destination_for_scopes(
     root: &Path,
     model: &str,
     endpoint: &str,
     targets: &[IndexAuthorization],
+    required_scopes: &[AuthorizationDataScope],
 ) -> bool {
-    targets
-        .iter()
-        .any(|target| target.root == root && target.model == model && target.endpoint == endpoint)
+    targets.iter().any(|target| {
+        target.root == root
+            && target.model == model
+            && target.endpoint == endpoint
+            && scopes_cover(&target.data_scopes, required_scopes)
+    })
 }
 
 pub(crate) fn require_with_targets(
@@ -599,33 +727,59 @@ pub(crate) fn require_with_targets(
     once: bool,
     targets: &[IndexAuthorization],
 ) -> Result<(), EngineError> {
-    let root = fs::canonicalize(root).map_err(io)?;
-    require(
-        &root,
+    require_with_targets_and_scopes(
+        root,
         model,
         endpoint,
-        once || approved_destination(&root, model, endpoint, targets),
+        once,
+        targets,
+        &[AuthorizationDataScope::TextCode],
     )
 }
 
-pub(crate) fn require(
+pub(crate) fn require_with_targets_and_scopes(
     root: &Path,
     model: &str,
     endpoint: &str,
     once: bool,
+    targets: &[IndexAuthorization],
+    required_scopes: &[AuthorizationDataScope],
+) -> Result<(), EngineError> {
+    let root = fs::canonicalize(root).map_err(io)?;
+    require_with_scopes(
+        &root,
+        model,
+        endpoint,
+        once || approved_destination_for_scopes(&root, model, endpoint, targets, required_scopes),
+        required_scopes,
+    )
+}
+
+pub(crate) fn require_with_scopes(
+    root: &Path,
+    model: &str,
+    endpoint: &str,
+    once: bool,
+    required_scopes: &[AuthorizationDataScope],
 ) -> Result<(), EngineError> {
     if once {
         return Ok(());
     }
     let root = fs::canonicalize(root).map_err(io)?;
-    if read_grants(&root)?
-        .iter()
-        .any(|g| g.model == model && g.endpoint == endpoint)
-    {
+    if read_grants(&root)?.iter().any(|g| {
+        g.model == model
+            && g.endpoint == endpoint
+            && scopes_cover(&g.data_scopes, required_scopes)
+    }) {
         return Ok(());
     }
+    let media_hint = if required_scopes.contains(&AuthorizationDataScope::DocumentMedia) {
+        " (including document_media data scope for embedded images and formulas)"
+    } else {
+        ""
+    };
     Err(EngineError::permission_denied(format!(
-        "Remote embedding authorization required for {model} at {endpoint}. Run zg --auth grant \"{}\" --capability embedding --scope workspace --embedding {model} --endpoint \"{endpoint}\", or pass --allow-remote for this command only.",
+        "Remote embedding authorization{media_hint} required for {model} at {endpoint}. Run zg --auth grant \"{}\" --capability embedding --scope workspace --embedding {model} --endpoint \"{endpoint}\", or pass --allow-remote for this command only.",
         root.display()
     )))
 }
@@ -711,6 +865,7 @@ mod tests {
                     scope: "workspace".into(),
                     model: "qwen/text-embedding-v4".into(),
                     endpoint: "https://example.test/embeddings".into(),
+                    data_scopes: default_legacy_data_scopes(),
                 })
                 .expect_err("reject writing alias")
                 .message()
@@ -773,6 +928,7 @@ mod tests {
             scope: "workspace".into(),
             model: "qwen/text-embedding-v4".into(),
             endpoint: "https://parent.test/embeddings".into(),
+            data_scopes: default_legacy_data_scopes(),
         })
         .expect("parent grant");
         fs::write(root.join(".zvec-grep/manifest.json"), b"{}").expect("parent workspace marker");
@@ -1536,6 +1692,180 @@ mod tests {
         assert!(
             !child.join(".zvec-grep").exists(),
             "preflight does not create child state"
+        );
+    }
+
+    #[test]
+    fn t24_legacy_text_grant_and_onetime_text_grant_require_document_media_consent_for_multimodal() {
+        let dir = tempfile::tempdir().expect("ws");
+        let root = fs::canonicalize(dir.path()).expect("canon");
+        let layout = WorkspaceLayout::new(&root).expect("layout");
+        ensure_directory(layout.storage_dir()).expect("dir");
+        let username = authorization_username().expect("user");
+        let endpoint = "https://example.test/multimodal";
+        let model = "qwen/qwen3-vl-embedding";
+
+        // Write a legacy v1 authorization.json WITHOUT `data_scopes` (must deserialize as [TextCode] only!).
+        let legacy_json = serde_json::json!([{
+            "version": 1,
+            "root": root,
+            "username": username,
+            "capability": "embedding",
+            "scope": "workspace",
+            "model": model,
+            "endpoint": endpoint,
+        }]);
+        fs::write(
+            layout.authorization_path(),
+            serde_json::to_vec_pretty(&legacy_json).expect("json"),
+        )
+        .expect("write legacy");
+
+        let grants = read_grants(&root).expect("read");
+        assert_eq!(grants.len(), 1);
+        assert_eq!(grants[0].data_scopes, vec![AuthorizationDataScope::TextCode]);
+
+        // Text-only scope passes, but DocumentMedia scope MUST fail (T24: zero image upload)!
+        let required = required_data_scopes_for_model(model);
+        assert!(required.contains(&AuthorizationDataScope::DocumentMedia));
+        require_with_targets_and_scopes(
+            &root,
+            model,
+            endpoint,
+            false,
+            &[],
+            &[AuthorizationDataScope::TextCode],
+        )
+        .expect("legacy text grant stays valid for text");
+        let err = require_with_targets_and_scopes(&root, model, endpoint, false, &[], &required)
+            .expect_err("legacy text grant must not cover document_media");
+        assert_eq!(err.code(), EngineError::PERMISSION_DENIED);
+        assert!(err.message().contains("document_media"));
+
+        // One-time target with only TextCode also MUST NOT authorize DocumentMedia (C4)!
+        let text_only_target = IndexAuthorization {
+            root: root.clone(),
+            workspace_roots: vec![root.clone()],
+            model: model.to_owned(),
+            endpoint: endpoint.to_owned(),
+            endpoint_host: "example.test".to_owned(),
+            data_scopes: vec![AuthorizationDataScope::TextCode],
+        };
+        assert!(
+            require_with_targets_and_scopes(
+                &root,
+                model,
+                endpoint,
+                false,
+                &[text_only_target],
+                &required
+            )
+            .is_err()
+        );
+
+        // Once explicitly granted with DocumentMedia, both one-time and persistent grants pass!
+        let media_target = IndexAuthorization {
+            root: root.clone(),
+            workspace_roots: vec![root.clone()],
+            model: model.to_owned(),
+            endpoint: endpoint.to_owned(),
+            endpoint_host: "example.test".to_owned(),
+            data_scopes: required.clone(),
+        };
+        require_with_targets_and_scopes(
+            &root,
+            model,
+            endpoint,
+            false,
+            std::slice::from_ref(&media_target),
+            &required,
+        )
+            .expect("one-time media target passes");
+        grant_index(&media_target).expect("persist media grant");
+        require_with_targets_and_scopes(&root, model, endpoint, false, &[], &required)
+            .expect("persistent media grant passes");
+    }
+
+    #[test]
+    fn t25_pure_fts_offline_defaults_to_refresh_off_and_rejects_explicit_refresh() {
+        use crate::api::context::{
+            ContextOptions,
+            options::{ContextRoute, ContextRouteMode, RefreshPolicy},
+        };
+
+        // Pure FTS with default omitted `auto_update: true` -> forced RefreshPolicy::Off (both local & remote)!
+        let pure_fts = ContextOptions {
+            routes: vec![ContextRoute {
+                mode: ContextRouteMode::Fts,
+                query: "rollback".to_owned(),
+            }],
+            ..ContextOptions::default()
+        };
+        assert_eq!(
+            pure_fts
+                .effective_refresh_policy(false, true, RefreshPolicy::Wait)
+                .expect("offline remote"),
+            RefreshPolicy::Off
+        );
+        assert_eq!(
+            pure_fts
+                .effective_refresh_policy(false, false, RefreshPolicy::Background)
+                .expect("offline local"),
+            RefreshPolicy::Off
+        );
+
+        // Pure FTS on remote workspace with explicit `refresh: Some(Wait)` -> INVALID_ARGUMENT!
+        let conflict_refresh = ContextOptions {
+            routes: vec![ContextRoute {
+                mode: ContextRouteMode::Fts,
+                query: "rollback".to_owned(),
+            }],
+            refresh: Some(RefreshPolicy::Wait),
+            ..ContextOptions::default()
+        };
+        assert_eq!(
+            conflict_refresh
+                .effective_refresh_policy(false, true, RefreshPolicy::Wait)
+                .expect_err("conflict")
+                .code(),
+            EngineError::INVALID_ARGUMENT
+        );
+        // Explicit local refresh remains allowed when workspace uses a local model (zero remote ops).
+        assert_eq!(
+            conflict_refresh
+                .effective_refresh_policy(false, false, RefreshPolicy::Wait)
+                .expect("local explicit"),
+            RefreshPolicy::Wait
+        );
+
+        // Pure FTS on remote workspace with explicit `auto_update_explicit: true, auto_update: true` -> INVALID_ARGUMENT!
+        let conflict_auto = ContextOptions {
+            routes: vec![ContextRoute {
+                mode: ContextRouteMode::Fts,
+                query: "rollback".to_owned(),
+            }],
+            auto_update: true,
+            auto_update_explicit: true,
+            ..ContextOptions::default()
+        };
+        assert_eq!(
+            conflict_auto
+                .effective_refresh_policy(false, true, RefreshPolicy::Background)
+                .expect_err("conflict")
+                .code(),
+            EngineError::INVALID_ARGUMENT
+        );
+
+        // Vector query with default `auto_update: true` -> RefreshPolicy::Wait as before!
+        let hybrid = ContextOptions {
+            query: Some("rollback".to_owned()),
+            ..ContextOptions::default()
+        };
+        assert_eq!(
+            hybrid
+                .effective_refresh_policy(true, true, RefreshPolicy::Wait)
+                .expect("hybrid"),
+            RefreshPolicy::Wait
         );
     }
 }

@@ -8,13 +8,14 @@ pub(crate) enum Range {
     Byte(ByteRange),
     Text(TextRange),
     Pdf(std::sync::Arc<super::PdfRange>),
+    Word(std::sync::Arc<super::WordRange>),
 }
 
 impl Range {
     /// Half-open offsets in this range's own coordinate space.
     pub(crate) fn byte_offsets(&self) -> Option<(u64, u64)> {
         match self {
-            Self::Full | Self::Pdf(_) => None,
+            Self::Full | Self::Pdf(_) | Self::Word(_) => None,
             Self::Byte(range) => Some((range.start_offset(), range.end_offset())),
             Self::Text(range) => Some((
                 u64::try_from(range.start_byte_offset()).ok()?,

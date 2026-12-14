@@ -31,14 +31,15 @@ use crate::{
         info::result::IndexStats,
     },
     domain::{
-        Content, ContentKind, Entity, EntityFragment, EntityId, EntityMetadata, FileCategory,
-        FileFormat, FileGraphResult, FileId, FileIndexStatus, FileRecord, FileSnapshot, FragmentId,
-        IndexDescriptor, Range, SourcePath, Workspace, content_has_value,
+        Content, ContentKind, DEFAULT_WORD_MAX_FILE_SIZE_BYTES, Entity, EntityFragment, EntityId,
+        EntityMetadata, FileCategory, FileDerivedStatus, FileFormat, FileGraphResult, FileId,
+        FileIndexStatus, FileRecord, FileSnapshot, FragmentId, ImageContent, IndexDescriptor,
+        Range, SourcePath, Workspace, content_has_value, is_phase1_supported_docx_path,
         model::{EmbeddingModelInfo, EmbeddingPurpose, EmbeddingResult},
     },
     extraction::{
-        ExtractedEntity, ExtractionOperation, ExtractionRequest, ExtractionService,
-        vector_content_for_fragment,
+        ExtractedBlob, ExtractedEntity, ExtractionOperation, ExtractionRequest, ExtractionService,
+        bind_occurrence_section_ids, vector_content_for_fragment_with_prefix,
     },
     file_selection::ScanPolicy,
     models::{
@@ -294,10 +295,11 @@ pub(super) async fn workspace_index_status_from_files(
         .map_err(map_host_error)?;
     let stored_files = stored_files.await?;
     let (discovered_files, _) =
-        classify_files(workspace, snapshot.files, &stored_files, &control).await?;
-    let mut diff = compute_diff(discovered_files, &stored_files);
+        classify_files_with_fingerprint(workspace, snapshot.files, &stored_files, None, &control)
+            .await?;
+    let mut diff = compute_diff_with_fingerprint(discovered_files, &stored_files, None);
     if detailed {
-        resolve_status_modifications(scanner, &control, &mut diff).await?;
+        resolve_status_modifications(scanner, &control, None, &mut diff).await?;
     }
 
     // A skipped path owes nothing: it was read, holds no text, and only its
@@ -428,6 +430,7 @@ impl ScannedFile {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 async fn run_index_pass(
     context: &IndexingContext<'_>,
     operation: &mut IndexOperationState<'_>,
@@ -477,8 +480,17 @@ async fn run_index_pass(
             .await
             .map_err(map_host_error)?,
     };
-    let (scanned, classification_skips) =
-        classify_files(context.workspace, snapshot.files, &all_stored, &control).await?;
+    let expected_word_fp = operation
+        .extraction
+        .word_capability_fingerprint(workspace_supports_image_embedding(context));
+    let (scanned, classification_skips) = classify_files_with_fingerprint(
+        context.workspace,
+        snapshot.files,
+        &all_stored,
+        Some(expected_word_fp.as_str()),
+        &control,
+    )
+    .await?;
     let (mut skipped, mut skipped_counts) =
         collect_skips(&snapshot.diagnostics, classification_skips);
     let mut scanned = scope.filter_scanned(root, scanned);
@@ -488,7 +500,8 @@ async fn run_index_pass(
         .record("index_scan", scan_started.elapsed(), scanned.len());
 
     let diff_started = Instant::now();
-    let mut diff = compute_diff(scanned, &existing);
+    let mut diff =
+        compute_diff_with_fingerprint(scanned, &existing, Some(expected_word_fp.as_str()));
     operation
         .timings
         .record("index_diff", diff_started.elapsed(), diff.files_scanned);
@@ -573,7 +586,16 @@ fn resolve_scanned_identities(
     Ok(())
 }
 
+#[cfg(test)]
 fn compute_diff(scanned: Vec<ScannedFile>, existing_files: &[FileRecord]) -> DiffPlan {
+    compute_diff_with_fingerprint(scanned, existing_files, None)
+}
+
+fn compute_diff_with_fingerprint(
+    scanned: Vec<ScannedFile>,
+    existing_files: &[FileRecord],
+    expected_word_fingerprint: Option<&str>,
+) -> DiffPlan {
     let mut existing_by_path = existing_files
         .iter()
         .cloned()
@@ -593,10 +615,10 @@ fn compute_diff(scanned: Vec<ScannedFile>, existing_files: &[FileRecord]) -> Dif
             }
             None => CandidateKind::Added,
             // A skipped file answers for the bytes it read, exactly like a
-            // published one: identical bytes mean there is nothing to redo.
+            // published one: identical bytes and current derivation mean nothing to redo.
             Some(existing)
                 if scanned.detection_error.is_none()
-                    && file_is_unchanged(existing, &scanned.discovered) =>
+                    && file_is_unchanged(existing, &scanned.discovered, expected_word_fingerprint) =>
             {
                 plan.unchanged += 1;
                 continue;
@@ -617,13 +639,33 @@ fn compute_diff(scanned: Vec<ScannedFile>, existing_files: &[FileRecord]) -> Dif
     plan
 }
 
-fn file_is_unchanged(existing: &FileRecord, discovered: &DiscoveredFile) -> bool {
+fn file_derivation_is_current(
+    existing: &FileRecord,
+    expected_word_fingerprint: Option<&str>,
+) -> bool {
+    if existing.derived_status() == Some(FileDerivedStatus::TransientDegraded) {
+        return false;
+    }
+    if is_phase1_supported_docx_path(existing.relative_path().as_path())
+        && let Some(expected) = expected_word_fingerprint
+    {
+        return existing.derivation_fingerprint() == Some(expected);
+    }
+    true
+}
+
+fn file_is_unchanged(
+    existing: &FileRecord,
+    discovered: &DiscoveredFile,
+    expected_word_fingerprint: Option<&str>,
+) -> bool {
     let status = existing.index_status();
     (status.is_indexed() || status.is_skipped())
         && existing.snapshot().modified_epoch_ms.is_some()
         && existing.snapshot().size_bytes == discovered.size_bytes
         && existing.snapshot().modified_epoch_ms == discovered.modified_epoch_ms
         && existing.snapshot().content_hash.is_some()
+        && file_derivation_is_current(existing, expected_word_fingerprint)
 }
 
 impl DiffPlan {
@@ -644,6 +686,7 @@ impl DiffPlan {
 async fn resolve_status_modifications(
     scanner: &dyn WorkspaceScannerPort,
     control: &TaskControl,
+    expected_word_fingerprint: Option<&str>,
     diff: &mut DiffPlan,
 ) -> Result<(), EngineError> {
     let mut same_content = 0;
@@ -665,6 +708,7 @@ async fn resolve_status_modifications(
         if candidate.existing.as_ref().is_some_and(|existing| {
             existing.snapshot().size_bytes == candidate.scanned.discovered.size_bytes
                 && existing.snapshot().content_hash.as_deref() == Some(hash.as_str())
+                && file_derivation_is_current(existing, expected_word_fingerprint)
         }) {
             same_content += 1;
         }
@@ -688,6 +732,8 @@ struct PreparedFile {
     entities: Vec<Entity>,
     fragments: Vec<PreparedFragment>,
     graph: FileGraphResult,
+    #[allow(dead_code)]
+    media_blobs: Vec<ExtractedBlob>,
 }
 
 enum PreparedCandidate {
@@ -828,7 +874,14 @@ async fn index_candidates_inner<'context>(
 
         if prepared.fragments.is_empty() {
             let commit_started = Instant::now();
-            let detail = commit_file(context.storage, prepared, Vec::new(), &mut stats)?;
+            let detail = commit_file(
+                Some(context.workspace.layout()),
+                context.storage,
+                prepared,
+                Vec::new(),
+                &[],
+                &mut stats,
+            )?;
             operation
                 .timings
                 .record("index_commit", commit_started.elapsed(), 1);
@@ -905,6 +958,27 @@ async fn index_candidates_inner<'context>(
         )?;
     }
     throw_if_cancelled(context.signal.as_ref())?;
+    // Deferred blob GC: preserve every blob referenced by published files, pending staged/backup
+    // generations, and never touch active in-flight files (T15 / T27).
+    if let Some(storage_dir) = context.storage.storage_dir() {
+        let blob_store = crate::storage::blobs::BlobStore::new(storage_dir);
+        if blob_store.blobs_dir().exists()
+            && let Ok(published) = context.storage.list_files()
+        {
+            let layout = context.workspace.layout();
+            let pending_dirs: Vec<&Path> = [layout.staged_index_dir(), layout.backup_index_dir()]
+                .into_iter()
+                .filter(|dir| *dir != storage_dir && dir.exists())
+                .collect();
+            let live = crate::storage::blobs::collect_live_blob_hashes(
+                &published,
+                std::iter::empty(),
+                std::iter::empty(),
+                &pending_dirs,
+            );
+            let _ = blob_store.sweep_orphans(&live);
+        }
+    }
     Ok(stats)
 }
 
@@ -989,9 +1063,20 @@ fn apply_embedding_files(
     for outcome in outcomes {
         throw_if_cancelled(context.signal.as_ref())?;
         match outcome {
-            EmbeddedFileOutcome::Success { file, vectors } => {
+            EmbeddedFileOutcome::Success {
+                file,
+                vectors,
+                truncated,
+            } => {
                 let commit_started = Instant::now();
-                let detail = commit_file(context.storage, file, vectors, stats)?;
+                let detail = commit_file(
+                    Some(context.workspace.layout()),
+                    context.storage,
+                    file,
+                    vectors,
+                    &truncated,
+                    stats,
+                )?;
                 timings.record("index_commit", commit_started.elapsed(), 1);
                 report_indexing(context, stats, diff, progress_base, Some(detail), None);
             }
@@ -1018,9 +1103,11 @@ fn apply_embedding_files(
 }
 
 fn commit_file(
+    workspace_layout: Option<&crate::domain::WorkspaceLayout>,
     storage: &dyn IndexStorage,
-    file: PreparedFile,
+    mut file: PreparedFile,
     vectors: Vec<Vec<f32>>,
+    truncated: &[usize],
     stats: &mut IndexWriteStats,
 ) -> Result<String, EngineError> {
     if file.fragments.len() != vectors.len() {
@@ -1029,6 +1116,41 @@ fn commit_file(
             file.fragments.len(),
             vectors.len()
         )));
+    }
+    // Persist model input truncation evidence onto owning EntityFragments (v2.2 §6.1).
+    if !truncated.is_empty() {
+        let truncated_ids: std::collections::HashSet<&str> = truncated
+            .iter()
+            .filter_map(|&idx| file.fragments.get(idx))
+            .map(|f| f.fragment_id.as_str())
+            .collect();
+        for entity in &mut file.entities {
+            if entity
+                .fragments()
+                .iter()
+                .any(|f| truncated_ids.contains(f.id.as_str()))
+            {
+                let mut updated = entity.fragments().to_vec();
+                for frag in &mut updated {
+                    if truncated_ids.contains(frag.id.as_str()) {
+                        frag.embedding_truncated = true;
+                    }
+                }
+                entity.set_fragments(updated)?;
+            }
+        }
+    }
+    // Write-Before-Publish: atomically write content-addressed blobs before committing file records (T27).
+    if !file.media_blobs.is_empty()
+        && let Some(storage_dir) = storage.storage_dir()
+    {
+        let blob_store = crate::storage::blobs::BlobStore::new(storage_dir);
+        for blob in &file.media_blobs {
+            blob_store.write_blob(&blob.sha256, &blob.bytes)?;
+        }
+        if let Some(layout) = workspace_layout {
+            let _ = crate::storage::media_handle::load_or_create_media_key(layout);
+        }
     }
     let public_entities = file.entities.len();
     let entries = file
@@ -1065,10 +1187,19 @@ fn commit_file(
 /// notice that its bytes are binary content, which no source index can carry.
 enum CandidateExtraction {
     Extracted {
-        extracted: crate::extraction::ExtractionOutput,
+        extracted: Box<crate::extraction::ExtractionOutput>,
         chunk_options: crate::extraction::ChunkOptions,
     },
     Skipped,
+}
+
+fn workspace_supports_image_embedding(context: &IndexingContext<'_>) -> bool {
+    context
+        .workspace
+        .index()
+        .descriptor()
+        .and_then(|descriptor| descriptor.embedding_model_for(ContentKind::Image))
+        .is_some()
 }
 
 async fn extract_candidate(
@@ -1079,11 +1210,13 @@ async fn extract_candidate(
     formats: &[FileFormat],
     bytes: Vec<u8>,
 ) -> Result<CandidateExtraction, EngineError> {
+    let multimodal_enabled = workspace_supports_image_embedding(context);
     let Some(source) = extraction
         .prepare(ExtractionRequest {
             path,
             formats,
             bytes,
+            multimodal_enabled,
             signal: control.cancellation.clone(),
             on_progress: context
                 .on_progress
@@ -1104,7 +1237,7 @@ async fn extract_candidate(
         .descriptor()
         .is_some_and(IndexDescriptor::graph);
     Ok(CandidateExtraction::Extracted {
-        extracted: source.extract(path, formats, options, graph)?,
+        extracted: Box::new(source.extract(path, formats, options, graph, multimodal_enabled)?),
         chunk_options: options,
     })
 }
@@ -1124,20 +1257,23 @@ async fn prepare_candidate(
         modified_epoch_ms: file.snapshot().modified_epoch_ms,
         content_hash: Some(sha256_hex(&source.bytes)),
     })?;
+    let expected_word_fp =
+        extraction.word_capability_fingerprint(workspace_supports_image_embedding(context));
     if candidate.kind == CandidateKind::Modified
         && candidate.existing.as_ref().is_some_and(|existing| {
             existing.snapshot().size_bytes == file.snapshot().size_bytes
                 && existing.snapshot().content_hash == file.snapshot().content_hash
+                && file_derivation_is_current(existing, Some(expected_word_fp.as_str()))
         })
     {
-        file.set_index_status(
-            candidate
-                .existing
-                .as_ref()
-                .expect("unchanged indexed file")
-                .index_status()
-                .clone(),
-        )?;
+        let prev = candidate
+            .existing
+            .as_ref()
+            .expect("unchanged indexed file");
+        file.set_index_status(prev.index_status().clone())?;
+        file.set_derivation_fingerprint(prev.derivation_fingerprint().map(str::to_owned));
+        file.set_derived_status(prev.derived_status());
+        file.set_media_occurrences(prev.media_occurrences().to_vec());
         return Ok(PreparedCandidate::Unchanged(file));
     }
 
@@ -1146,7 +1282,7 @@ async fn prepare_candidate(
         .formats
         .as_ref()
         .ok_or_else(|| EngineError::internal("index candidate must have a detected format"))?;
-    let (extracted, chunk_options) = match extract_candidate(
+    let (mut extracted, chunk_options) = match extract_candidate(
         context,
         extraction,
         control,
@@ -1159,12 +1295,17 @@ async fn prepare_candidate(
         CandidateExtraction::Extracted {
             extracted,
             chunk_options,
-        } => (extracted, chunk_options),
+        } => (*extracted, chunk_options),
         CandidateExtraction::Skipped => {
             return Ok(skipped_candidate(file));
         }
     };
     let bound = bind_indexed_entities(&file, extracted.fragments)?;
+    bind_occurrence_section_ids(&bound.entities, &mut extracted.media_occurrences);
+    file.set_derivation_fingerprint(extracted.derivation_fingerprint);
+    file.set_derived_status(extracted.derived_status);
+    file.set_media_occurrences(extracted.media_occurrences);
+
     let owners = bound
         .entities
         .iter()
@@ -1205,6 +1346,7 @@ async fn prepare_candidate(
         entities: bound.entities,
         fragments,
         graph,
+        media_blobs: extracted.media_blobs,
     })))
 }
 
@@ -1233,12 +1375,6 @@ fn model_for_content<'a>(
     context: &'a IndexingContext<'_>,
     kind: ContentKind,
 ) -> Result<&'a dyn IndexEmbeddingRuntime, EngineError> {
-    if !matches!(kind, ContentKind::Text | ContentKind::Code) {
-        return Err(EngineError::unsupported(format!(
-            "cannot embed {kind} content: this index stores text and code vectors only",
-            kind = kind.as_str(),
-        )));
-    }
     let index =
         context.workspace.index().descriptor().ok_or_else(|| {
             EngineError::invalid_argument("indexing requires an enabled workspace")
@@ -1295,9 +1431,10 @@ fn prepare_fragments(
                     entity_id: entity.id().clone(),
                     fragment_id: fragment.id.clone(),
                     fts_text: lexical_text(&content, entity.metadata()),
-                    embedding_content: vector_content_for_fragment(
+                    embedding_content: vector_content_for_fragment_with_prefix(
                         &content,
                         entity.metadata(),
+                        fragment.vector_prefix.as_deref(),
                         max_chars,
                     ),
                 })
@@ -1330,6 +1467,12 @@ fn lexical_text(content: &Content, metadata: Option<&EntityMetadata>) -> String 
                     output.push('\n');
                 }
             }
+            EntityMetadata::Word(word) => {
+                for value in [&word.heading, &word.scope].into_iter().flatten() {
+                    output.push_str(value);
+                    output.push('\n');
+                }
+            }
         }
     }
     append_contents(&mut output, std::slice::from_ref(content));
@@ -1344,6 +1487,17 @@ fn append_contents(output: &mut String, contents: &[Content]) {
                 output.push_str("[image:");
                 output.push_str(image.format().as_str());
                 output.push(']');
+            }
+            Content::MediaRef(media) => {
+                if let Some(ref proxy) = media.proxy_text
+                    && !proxy.trim().is_empty()
+                {
+                    output.push_str(proxy.trim());
+                } else {
+                    output.push_str("[media:");
+                    output.push_str(&media.mime);
+                    output.push(']');
+                }
             }
         }
         output.push('\n');
@@ -1411,23 +1565,26 @@ pub(super) fn bind_entities(
             ordinals.push(None);
             continue;
         }
-        let id = EntityId::new_with_source_map(
+        let id = EntityId::new_with_entity_source_map(
             file_id,
             &entity.content,
             &entity.source_range,
-            entity.source_map.as_deref(),
+            entity.source_map.as_ref(),
         )?;
         let fragments = entity
             .fragments
             .into_iter()
             .enumerate()
-            .map(|(ordinal, range)| {
+            .map(|(ordinal, fragment)| {
                 let ordinal = u32::try_from(ordinal).map_err(|_| {
                     EngineError::invalid_argument("fragment ordinal exceeds u32 limits")
                 })?;
                 Ok(EntityFragment {
                     id: FragmentId::new(&id, ordinal),
-                    range,
+                    range: fragment.range,
+                    field_origin: fragment.field_origin,
+                    vector_prefix: fragment.vector_prefix,
+                    embedding_truncated: false,
                 })
             })
             .collect::<Result<Vec<_>, EngineError>>()?;
@@ -1522,11 +1679,76 @@ enum EmbeddedFileOutcome {
     Success {
         file: PreparedFile,
         vectors: Vec<Vec<f32>>,
+        truncated: Vec<usize>,
     },
     Failed {
         file: PreparedFile,
         reason: String,
     },
+}
+
+fn mime_to_image_format(mime: &str) -> FileFormat {
+    match mime.to_ascii_lowercase().as_str() {
+        "image/jpeg" | "image/jpg" => FileFormat::Jpeg,
+        "image/webp" => FileFormat::Webp,
+        _ => FileFormat::Png,
+    }
+}
+
+/// Layer 4 (v2.2 §5.1): transiently materialize `Content::MediaRef` into `Content::Image`
+/// from in-memory `media_blobs` ONLY for the duration of an embedding batch call.
+fn materialize_content_list(
+    raw: &[Content],
+    blob_map: &HashMap<&str, &[u8]>,
+) -> Result<Vec<Content>, ModelError> {
+    let mut out = Vec::with_capacity(raw.len());
+    for item in raw {
+        match item {
+            Content::MediaRef(media_ref) => {
+                let bytes = blob_map
+                    .get(media_ref.blob_sha256.as_str())
+                    .ok_or_else(|| {
+                        ModelError::new(
+                            EngineError::NOT_FOUND,
+                            format!(
+                                "media blob {} missing during runtime embedding materialization",
+                                media_ref.blob_sha256
+                            ),
+                            None,
+                        )
+                    })?;
+                let img = ImageContent::new(bytes.to_vec(), mime_to_image_format(&media_ref.mime))
+                    .map_err(|err| {
+                        ModelError::new(
+                            EngineError::INVALID_ARGUMENT,
+                            format!("invalid image bytes for media blob {}: {err}", media_ref.blob_sha256),
+                            None,
+                        )
+                    })?;
+                out.push(Content::Image(img));
+            }
+            other => out.push(other.clone()),
+        }
+    }
+    Ok(out)
+}
+
+fn build_blob_map(files: &[PreparedFile]) -> HashMap<&str, &[u8]> {
+    let mut map = HashMap::new();
+    for file in files {
+        for blob in &file.media_blobs {
+            map.insert(blob.sha256.as_str(), blob.bytes.as_slice());
+        }
+    }
+    map
+}
+
+fn file_has_media_ref(file: &PreparedFile) -> bool {
+    file.fragments.iter().any(|frag| {
+        frag.embedding_content
+            .iter()
+            .any(|c| matches!(c, Content::MediaRef(_)))
+    })
 }
 
 async fn embed_prepared_files(
@@ -1539,72 +1761,51 @@ async fn embed_prepared_files(
     let started = Instant::now();
     if files.len() == 1 && files[0].fragments.len() > model.info().model().max_batch_size() {
         let file = files.into_iter().next().expect("one prepared file");
-        let outcome = match embed_file(
-            &file.fragments,
-            model,
-            &scheduler,
-            signal.as_ref(),
-            progress,
-        )
-        .await
-        {
-            Ok(embedding) => EmbeddedFileOutcome::Success {
-                file,
-                vectors: embedding.vectors,
-            },
-            Err(error) if error.should_fail_fast() => return Err(error),
-            Err(error) => EmbeddedFileOutcome::Failed {
-                file,
-                reason: model_error_text(&error),
-            },
-        };
+        let outcome =
+            embed_single_file_with_isolation(file, model, &scheduler, signal.as_ref(), progress)
+                .await?;
         return Ok(EmbeddingBatchOutcome {
             outcomes: vec![outcome],
             duration: started.elapsed(),
         });
     }
-    let contents = files
-        .iter()
-        .flat_map(|file| {
-            file.fragments
-                .iter()
-                .map(|fragment| fragment.embedding_content.clone())
-        })
-        .collect::<Vec<_>>();
+    let materialized = {
+        let blob_map = build_blob_map(&files);
+        files
+            .iter()
+            .flat_map(|file| file.fragments.iter())
+            .map(|fragment| materialize_content_list(&fragment.embedding_content, &blob_map))
+            .collect::<Result<Vec<_>, _>>()
+    };
     report_embedding_progress(progress.as_ref(), &scheduler, describe_files(&files));
-    let result = embed_with_retry(
-        model,
-        &contents,
-        &scheduler,
-        signal.as_ref(),
-        progress.clone(),
-    )
-    .await;
+    let result = match materialized {
+        Ok(contents) => {
+            embed_with_retry(
+                model,
+                &contents,
+                &scheduler,
+                signal.as_ref(),
+                progress.clone(),
+            )
+            .await
+        }
+        Err(err) => Err(err),
+    };
     let outcomes = match result {
         Ok(embedding) => split_embedding(files, embedding),
         Err(error) if error.should_fail_fast() => return Err(error),
         Err(_) => {
             let mut outcomes = Vec::with_capacity(files.len());
             for file in files {
-                match embed_file(
-                    &file.fragments,
+                let outcome = embed_single_file_with_isolation(
+                    file,
                     model,
                     &scheduler,
                     signal.as_ref(),
                     progress.clone(),
                 )
-                .await
-                {
-                    Ok(embedding) => outcomes.push(EmbeddedFileOutcome::Success {
-                        file,
-                        vectors: embedding.vectors,
-                    }),
-                    Err(error) if error.should_fail_fast() => return Err(error),
-                    Err(error) => outcomes.push(EmbeddedFileOutcome::Failed {
-                        file,
-                        reason: model_error_text(&error),
-                    }),
-                }
+                .await?;
+                outcomes.push(outcome);
             }
             outcomes
         }
@@ -1613,6 +1814,171 @@ async fn embed_prepared_files(
         outcomes,
         duration: started.elapsed(),
     })
+}
+
+/// Embed one file with per-fragment content-level isolation & rebuild for Word media (v2.2 §5.4 / T11).
+#[allow(clippy::too_many_lines)]
+async fn embed_single_file_with_isolation(
+    mut file: PreparedFile,
+    model: &dyn IndexEmbeddingRuntime,
+    scheduler: &EmbeddingScheduler,
+    signal: Option<&CancellationToken>,
+    progress: Option<IndexProgressReporter>,
+) -> Result<EmbeddedFileOutcome, ModelError> {
+    match embed_file(&file.fragments, &file.media_blobs, model, scheduler, signal, progress.clone()).await {
+        Ok(embedding) => Ok(EmbeddedFileOutcome::Success {
+            file,
+            vectors: embedding.vectors,
+            truncated: embedding.truncated,
+        }),
+        Err(error) if error.should_fail_fast() => Err(error),
+        Err(error) if !file_has_media_ref(&file) => Ok(EmbeddedFileOutcome::Failed {
+            file,
+            reason: model_error_text(&error),
+        }),
+        Err(_) => {
+            // Content-level failure on a document with media fragments: isolate per fragment
+            // and rebuild aligned `(entities, fragments, vectors, truncated)` by `FragmentId` (T11)!
+            let blob_map: HashMap<String, Vec<u8>> = file
+                .media_blobs
+                .iter()
+                .map(|b| (b.sha256.clone(), b.bytes.clone()))
+                .collect();
+            let blob_refs: HashMap<&str, &[u8]> = blob_map
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_slice()))
+                .collect();
+
+            let mut kept_fragments = Vec::with_capacity(file.fragments.len());
+            let mut kept_vectors = Vec::with_capacity(file.fragments.len());
+            let mut kept_truncated = Vec::new();
+            let mut dropped_entity_ids: std::collections::HashSet<EntityId> =
+                std::collections::HashSet::new();
+
+            for frag in file.fragments {
+                let media_ref = frag.embedding_content.iter().find_map(|c| {
+                    if let Content::MediaRef(m) = c {
+                        Some(m.clone())
+                    } else {
+                        None
+                    }
+                });
+                let mat_result = materialize_content_list(&frag.embedding_content, &blob_refs);
+                let embed_res = match mat_result {
+                    Ok(content) => {
+                        embed_with_retry(
+                            model,
+                            std::slice::from_ref(&content),
+                            scheduler,
+                            signal,
+                            progress.clone(),
+                        )
+                        .await
+                    }
+                    Err(e) => Err(e),
+                };
+                match embed_res {
+                    Ok(emb) => {
+                        if let Some(vec) = emb.vectors.into_iter().next() {
+                            let new_idx = kept_fragments.len();
+                            if !emb.truncated.is_empty() {
+                                kept_truncated.push(new_idx);
+                            }
+                            kept_fragments.push(frag);
+                            kept_vectors.push(vec);
+                        }
+                    }
+                    Err(err) if err.should_fail_fast() => return Err(err),
+                    Err(err) => {
+                        if let Some(mref) = media_ref {
+                            // Step 1: Try same-model text proxy fallback if native proxy text exists.
+                            let fallback = if let Some(proxy) = mref
+                                .proxy_text
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                let text_input = vec![Content::Text(proxy.to_owned())];
+                                embed_with_retry(
+                                    model,
+                                    std::slice::from_ref(&text_input),
+                                    scheduler,
+                                    signal,
+                                    progress.clone(),
+                                )
+                                .await
+                            } else {
+                                Err(err)
+                            };
+                            match fallback {
+                                Ok(emb) => {
+                                    if let Some(vec) = emb.vectors.into_iter().next() {
+                                        let new_idx = kept_fragments.len();
+                                        if !emb.truncated.is_empty() {
+                                            kept_truncated.push(new_idx);
+                                        }
+                                        kept_fragments.push(frag);
+                                        kept_vectors.push(vec);
+                                    }
+                                }
+                                Err(fb_err) if fb_err.should_fail_fast() => return Err(fb_err),
+                                Err(_) => {
+                                    // Step 2: Drop this media entity/fragment; keep file-level MediaOccurrence!
+                                    dropped_entity_ids.insert(frag.entity_id);
+                                }
+                            }
+                        } else {
+                            // Core text fragment failed even in isolation -> fail the file cleanly.
+                            file.fragments = kept_fragments;
+                            return Ok(EmbeddedFileOutcome::Failed {
+                                file,
+                                reason: model_error_text(&err),
+                            });
+                        }
+                    }
+                }
+            }
+
+            if dropped_entity_ids.is_empty() {
+                file.fragments = kept_fragments;
+            } else {
+                file.entities
+                    .retain(|e| !dropped_entity_ids.contains(e.id()));
+                let kept_ids: std::collections::HashSet<&EntityId> =
+                    file.entities.iter().map(Entity::id).collect();
+                let mut rebuilt_frags = Vec::with_capacity(kept_fragments.len());
+                let mut rebuilt_vecs = Vec::with_capacity(kept_vectors.len());
+                let mut rebuilt_trunc = Vec::new();
+                let trunc_set: std::collections::HashSet<usize> =
+                    kept_truncated.into_iter().collect();
+                for (old_idx, (frag, vec)) in kept_fragments
+                    .into_iter()
+                    .zip(kept_vectors)
+                    .enumerate()
+                {
+                    if kept_ids.contains(&frag.entity_id) {
+                        let new_idx = rebuilt_frags.len();
+                        if trunc_set.contains(&old_idx) {
+                            rebuilt_trunc.push(new_idx);
+                        }
+                        rebuilt_frags.push(frag);
+                        rebuilt_vecs.push(vec);
+                    }
+                }
+                file.fragments = rebuilt_frags;
+                kept_vectors = rebuilt_vecs;
+                kept_truncated = rebuilt_trunc;
+                file.file
+                    .set_derived_status(Some(FileDerivedStatus::PermanentPartial));
+            }
+
+            Ok(EmbeddedFileOutcome::Success {
+                file,
+                vectors: kept_vectors,
+                truncated: kept_truncated,
+            })
+        }
+    }
 }
 
 fn split_embedding(
@@ -1635,14 +2001,21 @@ fn split_embedding(
     }
 
     let mut vectors = embedding.vectors.into_iter();
+    let trunc_set: std::collections::HashSet<usize> = embedding.truncated.into_iter().collect();
+    let mut offset = 0usize;
     files
         .into_iter()
         .map(|file| {
             let count = file.fragments.len();
             let file_vectors = vectors.by_ref().take(count).collect::<Vec<_>>();
+            let file_truncated = (0..count)
+                .filter(|local_idx| trunc_set.contains(&(offset + local_idx)))
+                .collect::<Vec<_>>();
+            offset += count;
             EmbeddedFileOutcome::Success {
                 file,
                 vectors: file_vectors,
+                truncated: file_truncated,
             }
         })
         .collect()
@@ -1650,18 +2023,28 @@ fn split_embedding(
 
 async fn embed_file(
     fragments: &[PreparedFragment],
+    media_blobs: &[ExtractedBlob],
     model: &dyn IndexEmbeddingRuntime,
     scheduler: &EmbeddingScheduler,
     signal: Option<&CancellationToken>,
     progress: Option<IndexProgressReporter>,
 ) -> Result<EmbeddingResult, ModelError> {
+    let blob_map: HashMap<&str, &[u8]> = media_blobs
+        .iter()
+        .map(|b| (b.sha256.as_str(), b.bytes.as_slice()))
+        .collect();
     let maximum = model.info().model().max_batch_size();
     let batch_signal = signal.map_or_else(CancellationToken::new, CancellationToken::child_token);
     let mut running = FuturesUnordered::new();
-    for (batch_index, fragments) in fragments.chunks(maximum).enumerate() {
+    for (batch_index, chunk) in fragments.chunks(maximum).enumerate() {
+        let materialized = chunk
+            .iter()
+            .map(|frag| materialize_content_list(&frag.embedding_content, &blob_map))
+            .collect::<Result<Vec<_>, _>>()?;
         running.push(embed_fragment_batch(
             batch_index * maximum,
-            fragments,
+            chunk,
+            materialized,
             model,
             scheduler,
             Some(&batch_signal),
@@ -1713,25 +2096,22 @@ struct FragmentBatchResult {
 async fn embed_fragment_batch(
     start: usize,
     fragments: &[PreparedFragment],
+    contents: Vec<Vec<Content>>,
     model: &dyn IndexEmbeddingRuntime,
     scheduler: &EmbeddingScheduler,
     signal: Option<&CancellationToken>,
     progress: Option<IndexProgressReporter>,
 ) -> Result<FragmentBatchResult, ModelError> {
-    let contents = fragments
-        .iter()
-        .map(|fragment| fragment.embedding_content.clone())
-        .collect::<Vec<_>>();
     match embed_with_retry(model, &contents, scheduler, signal, progress.clone()).await {
         Ok(embedding) => Ok(FragmentBatchResult { start, embedding }),
         Err(error) if fragments.len() == 1 || error.should_fail_fast() => Err(error),
         Err(_) => {
             let mut vectors = Vec::with_capacity(fragments.len());
             let mut truncated = Vec::new();
-            for (index, fragment) in fragments.iter().enumerate() {
+            for (index, (fragment, content)) in fragments.iter().zip(contents.iter()).enumerate() {
                 let embedding = embed_with_retry(
                     model,
-                    std::slice::from_ref(&fragment.embedding_content),
+                    std::slice::from_ref(content),
                     scheduler,
                     signal,
                     progress.clone(),
@@ -2191,18 +2571,37 @@ fn host_root(workspace: &Workspace) -> Result<RootSpec, EngineError> {
     ScanPolicy::root_spec(workspace.source_root(), workspace.scan())
 }
 
+#[cfg(test)]
 async fn classify_files(
     workspace: &Workspace,
     files: Vec<DiscoveredFile>,
     stored: &[FileRecord],
     control: &TaskControl,
 ) -> Result<(Vec<ScannedFile>, Vec<SkippedFile>), EngineError> {
+    classify_files_with_fingerprint(workspace, files, stored, None, control).await
+}
+
+async fn classify_files_with_fingerprint(
+    workspace: &Workspace,
+    files: Vec<DiscoveredFile>,
+    stored: &[FileRecord],
+    expected_word_fingerprint: Option<&str>,
+    control: &TaskControl,
+) -> Result<(Vec<ScannedFile>, Vec<SkippedFile>), EngineError> {
     let workspace = workspace.clone();
     let stored = stored.to_vec();
+    let expected_word_fingerprint = expected_word_fingerprint.map(str::to_owned);
     let signal = control.cancellation.clone();
     tokio::task::spawn_blocking(move || {
         let mut skipped = Vec::new();
-        let files = scanned_files(&workspace, files, &stored, &mut skipped, &signal)?;
+        let files = scanned_files(
+            &workspace,
+            files,
+            &stored,
+            expected_word_fingerprint.as_deref(),
+            &mut skipped,
+            &signal,
+        )?;
         Ok((files, skipped))
     })
     .await
@@ -2213,6 +2612,7 @@ fn scanned_files(
     workspace: &Workspace,
     files: Vec<DiscoveredFile>,
     stored: &[FileRecord],
+    expected_word_fingerprint: Option<&str>,
     skipped: &mut Vec<SkippedFile>,
     signal: &CancellationToken,
 ) -> Result<Vec<ScannedFile>, EngineError> {
@@ -2242,7 +2642,7 @@ fn scanned_files(
         if discovered.size_bytes <= known_limit
             && existing
                 .get(&relative_path)
-                .is_some_and(|file| file_is_unchanged(file, &discovered))
+                .is_some_and(|file| file_is_unchanged(file, &discovered, expected_word_fingerprint))
         {
             scanned.push(ScannedFile {
                 id,
@@ -2268,7 +2668,7 @@ fn scanned_files(
         };
         let explicit_maximum = workspace.scan().max_file_size_bytes();
         let maximum = explicit_maximum.unwrap_or_else(|| default_file_size_limit(&formats));
-        let reason = if !supports_text_indexing(&formats) {
+        let reason = if !supports_text_indexing(relative_path.as_path(), &formats) {
             Some(if FileCategory::Binary.matches_any(&formats) {
                 SkippedFileReason::Binary
             } else {
@@ -2304,6 +2704,8 @@ fn scanned_files(
 pub(super) fn default_file_size_limit(formats: &[FileFormat]) -> u64 {
     if FileCategory::Image.matches_any(formats) {
         10 * 1024 * 1024
+    } else if formats.contains(&FileFormat::Word) {
+        DEFAULT_WORD_MAX_FILE_SIZE_BYTES
     } else if FileCategory::Data.matches_any(formats) {
         16 * 1024 * 1024
     } else if FileCategory::Code.matches_any(formats) {
@@ -2642,7 +3044,8 @@ impl TimingCollector {
 #[cfg(test)]
 mod tests {
     use crate::extraction::{
-        PdfExtractionError, PdfExtractionPort, PdfMarkdownSource, TextSource, extract_for_indexing,
+        ExtractedFragment, PdfExtractionError, PdfExtractionPort, PdfMarkdownSource, TextSource,
+        extract_for_indexing,
     };
     use std::collections::HashSet;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -2805,14 +3208,14 @@ mod tests {
             source_range: Range::Full,
             content: Content::Code("  \n".into()),
             metadata: None,
-            fragments: vec![Range::Full],
+            fragments: vec![ExtractedFragment::from_range(Range::Full)],
             source_map: None,
         };
         let kept = ExtractedEntity {
             source_range: Range::Full,
             content: Content::Code("fn kept() {}".into()),
             metadata: None,
-            fragments: vec![Range::Full],
+            fragments: vec![ExtractedFragment::from_range(Range::Full)],
             source_map: None,
         };
         let bound = bind_entities(file_id, vec![blank, kept]).expect("blank entity is not fatal");
@@ -3404,14 +3807,14 @@ mod tests {
                 level: Some(2),
             })),
             vec![
-                EntityFragment {
-                    id: FragmentId::new(&entity_id, 0),
-                    range: Range::Byte(ByteRange::new(0, 11).expect("first range")),
-                },
-                EntityFragment {
-                    id: FragmentId::new(&entity_id, 1),
-                    range: Range::Byte(ByteRange::new(11, 18).expect("second range")),
-                },
+                EntityFragment::simple(
+                    FragmentId::new(&entity_id, 0),
+                    Range::Byte(ByteRange::new(0, 11).expect("first range")),
+                ),
+                EntityFragment::simple(
+                    FragmentId::new(&entity_id, 1),
+                    Range::Byte(ByteRange::new(11, 18).expect("second range")),
+                ),
             ],
         )
         .expect("entity");
@@ -3456,12 +3859,15 @@ mod tests {
             entities,
             fragments,
             graph: graph.clone(),
+            media_blobs: Vec::new(),
         };
         let vectors = vec![vec![1.0, 0.0], vec![0.0, 1.0]];
         commit_file(
+            None,
             &storage,
             prepared,
             vectors.clone(),
+            &[],
             &mut IndexWriteStats::default(),
         )
         .expect("commit prepared fragments");
@@ -4428,7 +4834,7 @@ mod tests {
             prepared_fragment("first fragment", 0),
             prepared_fragment("second fragment", 1),
         ];
-        let operation = embed_file(&fragments, &model, &scheduler, None, None);
+        let operation = embed_file(&fragments, &[], &model, &scheduler, None, None);
         tokio::pin!(operation);
 
         loop {
@@ -5648,5 +6054,323 @@ mod tests {
         assert_eq!(invalid.code(), EngineError::INVALID_ARGUMENT);
         let changed = map_host_error(HostError::source_changed("source changed while reading"));
         assert_eq!(changed.code(), EngineError::RESOURCE_BUSY);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn t11_single_media_embedding_failure_rebuilds_aligned_projections_without_shifting() {
+        use crate::domain::{
+            MediaEntityRef, WordMediaKind, WordPageCompleteness, WordRange,
+            model::{EmbeddingMetric, ModelInfo},
+        };
+
+        struct FailingImageModel {
+            info: EmbeddingModelInfo,
+            bad_byte: u8,
+        }
+
+        #[async_trait]
+        impl IndexEmbeddingRuntime for FailingImageModel {
+            fn info(&self) -> &EmbeddingModelInfo {
+                &self.info
+            }
+
+            fn concurrency_defaults(&self) -> EmbeddingConcurrencyDefaults {
+                EmbeddingConcurrencyDefaults {
+                    initial: 1,
+                    maximum: 2,
+                }
+            }
+
+            async fn prepare(
+                &self,
+                _options: EmbeddingPrepareOptions,
+                _on_progress: Option<IndexProgressReporter>,
+            ) -> Result<(), ModelError> {
+                Ok(())
+            }
+
+            async fn embed(
+                &self,
+                inputs: &[Vec<Content>],
+                _options: EmbeddingOptions,
+                _on_progress: Option<IndexProgressReporter>,
+            ) -> Result<EmbeddingResult, ModelError> {
+                let mut vectors = Vec::with_capacity(inputs.len());
+                for input in inputs {
+                    match input.as_slice() {
+                        [Content::Image(img)] if img.data().first() == Some(&self.bad_byte) => {
+                            return Err(ModelError::new(
+                                EngineError::INVALID_ARGUMENT,
+                                "simulated bad image payload",
+                                None,
+                            ));
+                        }
+                        [Content::Image(img)] => {
+                            vectors.push(vec![f32::from(img.data()[0]), 1.0]);
+                        }
+                        [Content::Text(t)] => {
+                            let tag = t
+                                .strip_prefix("frag-")
+                                .and_then(|s| s.parse::<f32>().ok())
+                                .unwrap_or(99.0);
+                            vectors.push(vec![tag, 0.0]);
+                        }
+                        _ => vectors.push(vec![0.0, 0.0]),
+                    }
+                }
+                Ok(EmbeddingResult {
+                    vectors,
+                    truncated: Vec::new(),
+                })
+            }
+        }
+
+        let model = FailingImageModel {
+            info: EmbeddingModelInfo::new(
+                ModelInfo::new(
+                    "fixture",
+                    "t11-mm",
+                    [ContentKind::Text, ContentKind::Image],
+                    16,
+                )
+                .expect("model"),
+                2,
+                EmbeddingMetric::Cosine,
+                None,
+                Some(4096),
+            )
+            .expect("info"),
+            bad_byte: 3,
+        };
+
+        let file_id = FileId::new(1);
+        let file = FileRecord::new(
+            file_id,
+            SourcePath::new("mixed.docx").expect("path"),
+            FileSnapshot {
+                size_bytes: 100,
+                modified_epoch_ms: Some(1),
+                content_hash: Some(sha256_hex(b"mixed")),
+            },
+            FileIndexStatus::NotIndexed,
+        )
+        .expect("file");
+
+        let mut entities = Vec::new();
+        let mut fragments = Vec::new();
+        let mut media_blobs = Vec::new();
+
+        for i in 0..10u8 {
+            if i == 3 || i == 7 {
+                let bytes = vec![i; 16];
+                let sha = sha256_hex(&bytes);
+                media_blobs.push(ExtractedBlob {
+                    sha256: sha.clone(),
+                    bytes,
+                });
+                let mref = MediaEntityRef {
+                    occurrence_id: format!("doc_occ:{i}"),
+                    kind: WordMediaKind::Image,
+                    blob_sha256: sha,
+                    mime: "image/png".to_owned(),
+                    width: 16,
+                    height: 16,
+                    byte_size: 16,
+                    proxy_text: None, // Force drop on bad_byte=3; keep healthy i=7!
+                };
+                let content = Content::MediaRef(mref.clone());
+                let range = Range::Word(Arc::new(WordRange {
+                    unit_ordinal: u32::from(i),
+                    pages: crate::domain::PageLocateAggregate {
+                        verified_pages: Vec::new(),
+                        coarse_evidence_pages: Vec::new(),
+                        completeness: WordPageCompleteness::Unavailable,
+                        unavailable_reasons: Vec::new(),
+                    },
+                }));
+                let eid = EntityId::new(file_id, &content, &range).expect("eid");
+                let frag = EntityFragment::simple(FragmentId::new(&eid, 0), Range::Full);
+                let entity =
+                    Entity::new(eid.clone(), file_id, range, content.clone(), None, vec![frag.clone()])
+                        .expect("entity");
+                entities.push(entity);
+                fragments.push(PreparedFragment {
+                    model: "fixture/t11-mm".to_owned(),
+                    entity_id: eid,
+                    fragment_id: frag.id,
+                    fts_text: String::new(),
+                    embedding_content: vec![content],
+                });
+            } else {
+                let text = format!("frag-{i}");
+                let content = Content::Text(text.clone());
+                let range = Range::Byte(
+                    crate::domain::ByteRange::new(u64::from(i), u64::from(i) + 1).expect("br"),
+                );
+                let eid = EntityId::new(file_id, &content, &range).expect("eid");
+                let frag = EntityFragment::simple(FragmentId::new(&eid, 0), Range::Full);
+                let entity =
+                    Entity::new(eid.clone(), file_id, range, content.clone(), None, vec![frag.clone()])
+                        .expect("entity");
+                entities.push(entity);
+                fragments.push(PreparedFragment {
+                    model: "fixture/t11-mm".to_owned(),
+                    entity_id: eid,
+                    fragment_id: frag.id,
+                    fts_text: text,
+                    embedding_content: vec![content],
+                });
+            }
+        }
+
+        let prepared = PreparedFile {
+            file,
+            entities,
+            fragments,
+            graph: FileGraphResult::default(),
+            media_blobs,
+        };
+        let scheduler = Arc::new(EmbeddingScheduler::new(
+            resolve_embedding_policy(Some(1), model.concurrency_defaults()).expect("policy"),
+        ));
+        let outcome =
+            embed_single_file_with_isolation(prepared, &model, &scheduler, None, None)
+                .await
+                .expect("isolated outcome");
+        match outcome {
+            EmbeddedFileOutcome::Success {
+                file,
+                vectors,
+                ..
+            } => {
+                // Fragment #3 dropped; 9 healthy fragments remain strictly aligned with their exact vectors!
+                assert_eq!(file.entities.len(), 9);
+                assert_eq!(file.fragments.len(), 9);
+                assert_eq!(vectors.len(), 9);
+                assert_eq!(
+                    file.file.derived_status(),
+                    Some(FileDerivedStatus::PermanentPartial)
+                );
+                // Verify fragment #7 (healthy image) got [7.0, 1.0] and fragment #9 got [9.0, 0.0]!
+                let vec_for_7 = file
+                    .fragments
+                    .iter()
+                    .zip(&vectors)
+                    .find(|(f, _)| {
+                        matches!(
+                            f.embedding_content.as_slice(),
+                            [Content::MediaRef(m)] if m.occurrence_id == "doc_occ:7"
+                        )
+                    })
+                    .map(|(_, v)| v.clone());
+                assert_eq!(vec_for_7, Some(vec![7.0, 1.0]));
+                let vec_for_9 = file
+                    .fragments
+                    .iter()
+                    .zip(&vectors)
+                    .find(|(f, _)| f.fts_text == "frag-9")
+                    .map(|(_, v)| v.clone());
+                assert_eq!(vec_for_9, Some(vec![9.0, 0.0]));
+            }
+            EmbeddedFileOutcome::Failed { reason, .. } => {
+                panic!("T11 must not fail entire file for single media failure: {reason}");
+            }
+        }
+    }
+
+    #[test]
+    fn t14_derivation_fingerprint_penetrates_all_short_circuit_paths() {
+        let mut record = FileRecord::new(
+            FileId::new(1),
+            SourcePath::new("guide.docx").expect("path"),
+            FileSnapshot {
+                size_bytes: 1024,
+                modified_epoch_ms: Some(1_700_000_000_000),
+                content_hash: Some("deadbeef".into()),
+            },
+            FileIndexStatus::Indexed {
+                indexed_epoch_ms: 1_700_000_000_001,
+                entity_count: 1,
+            },
+        )
+        .expect("record");
+        record.set_derivation_fingerprint(Some("word:v1:paginator=none".into()));
+        record.set_derived_status(Some(FileDerivedStatus::Complete));
+
+        let discovered = DiscoveredFile {
+            root: std::path::PathBuf::from("/tmp"),
+            relative_path: std::path::PathBuf::from("guide.docx"),
+            size_bytes: 1024,
+            modified_epoch_ms: Some(1_700_000_000_000),
+            source_fingerprint: String::new(),
+        };
+        let scanned = ScannedFile {
+            id: Some(FileId::new(1)),
+            relative_path: SourcePath::new("guide.docx").expect("path"),
+            formats: Some(vec![FileFormat::Word]),
+            discovered: discovered.clone(),
+            detection_error: None,
+        };
+
+        // Same size, same mtime, same fingerprint -> unchanged!
+        assert!(file_is_unchanged(
+            &record,
+            &discovered,
+            Some("word:v1:paginator=none")
+        ));
+
+        // 1. Fingerprint upgrade (e.g., LibreOffice installed!) -> NOT unchanged despite identical size/mtime!
+        assert!(!file_is_unchanged(
+            &record,
+            &discovered,
+            Some("word:v1:paginator=soffice:24.8")
+        ));
+        let plan = compute_diff_with_fingerprint(
+            vec![scanned],
+            &[record.clone()],
+            Some("word:v1:paginator=soffice:24.8"),
+        );
+        assert_eq!(plan.modified, 1);
+        assert_eq!(plan.unchanged, 0);
+        assert_eq!(plan.candidates.len(), 1);
+        assert_eq!(plan.candidates[0].kind, CandidateKind::Modified);
+
+        // 2. TransientDegraded (e.g., paginator timeout on prior run) -> MUST retry even with same fingerprint!
+        let mut degraded = record.clone();
+        degraded.set_derived_status(Some(FileDerivedStatus::TransientDegraded));
+        assert!(!file_is_unchanged(
+            &degraded,
+            &discovered,
+            Some("word:v1:paginator=none")
+        ));
+
+        // 3. Non-docx file is NOT invalidated by a Word derivation fingerprint change!
+        let md_record = FileRecord::new(
+            FileId::new(2),
+            SourcePath::new("notes.md").expect("path"),
+            FileSnapshot {
+                size_bytes: 100,
+                modified_epoch_ms: Some(1_700_000_000_000),
+                content_hash: Some("cafebabe".into()),
+            },
+            FileIndexStatus::Indexed {
+                indexed_epoch_ms: 1_700_000_000_001,
+                entity_count: 1,
+            },
+        )
+        .expect("md record");
+        let md_discovered = DiscoveredFile {
+            root: std::path::PathBuf::from("/tmp"),
+            relative_path: std::path::PathBuf::from("notes.md"),
+            size_bytes: 100,
+            modified_epoch_ms: Some(1_700_000_000_000),
+            source_fingerprint: String::new(),
+        };
+        assert!(file_is_unchanged(
+            &md_record,
+            &md_discovered,
+            Some("word:v1:paginator=soffice:24.8")
+        ));
     }
 }

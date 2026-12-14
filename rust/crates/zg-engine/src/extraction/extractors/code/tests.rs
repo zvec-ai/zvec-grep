@@ -401,13 +401,13 @@ fn assert_source_backed(source: &super::TextSource, entity: &super::ExtractedEnt
     );
     let mut covered = vec![false; content.len()];
     for fragment in &entity.fragments {
-        let (start, end) = match fragment {
+        let (start, end) = match &fragment.range {
             Range::Full => (0, content.len()),
             Range::Byte(local) => (
                 usize::try_from(local.start_offset()).expect("fragment start"),
                 usize::try_from(local.end_offset()).expect("fragment end"),
             ),
-            Range::Text(_) | Range::Pdf(_) => {
+            Range::Text(_) | Range::Pdf(_) | Range::Word(_) => {
                 panic!("fragments store byte offsets without text coordinates")
             }
         };
@@ -873,7 +873,9 @@ fn plain_chunks(fragments: &[ExtractedEntity]) -> Vec<String> {
         .filter(|fragment| test_metadata(fragment).is_none())
         .map(|fragment| match test_content(fragment) {
             Content::Code(text) | Content::Text(text) => text,
-            content @ Content::Image(_) => panic!("unexpected content {content:?}"),
+            content @ (Content::Image(_) | Content::MediaRef(_)) => {
+                panic!("unexpected content {content:?}")
+            }
         })
         .collect()
 }
@@ -2619,7 +2621,7 @@ fn long_entities_preserve_headers_delimiters_and_large_whitespace_gaps() {
             let Content::Code(text) = &entity.content else {
                 panic!("text entity expected");
             };
-            let Range::Byte(range) = fragment else {
+            let Range::Byte(range) = &fragment.range else {
                 panic!("chunked entity expected");
             };
             let start = usize::try_from(range.start_offset()).expect("fragment start");
@@ -2766,7 +2768,7 @@ fn unicode_windows_are_source_backed_and_character_bounded() {
             let Content::Code(text) = &entity.content else {
                 panic!("text entity expected");
             };
-            let Range::Byte(range) = fragment else {
+            let Range::Byte(range) = &fragment.range else {
                 panic!("chunked entity expected");
             };
             let start = usize::try_from(range.start_offset()).expect("fragment start");

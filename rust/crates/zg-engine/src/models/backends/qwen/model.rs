@@ -17,6 +17,8 @@ use crate::models::{
 
 const REMOTE_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_MULTIMODAL_IMAGES: usize = 10;
+/// Serialized JSON request byte ceiling for Qwen3-VL multimodal batches (v2.2 §5.3 / T09).
+const MAX_MULTIMODAL_REQUEST_BYTES: usize = 8 * 1024 * 1024;
 
 pub(crate) struct QwenEmbeddingModel {
     entry: QwenConfig,
@@ -128,67 +130,84 @@ impl QwenEmbeddingModel {
         trace_headers: Option<EmbeddingTraceHeaders>,
     ) -> Result<EmbeddingResult, ModelError> {
         validate_multimodal_inputs(self.entry, inputs)?;
-        let request_contents = inputs
-            .iter()
-            .map(|input| match input.as_slice() {
-                [Content::Text(text) | Content::Code(text)] => Ok(json!({ "text": text })),
-                [Content::Image(image)] => Ok(json!({ "image": bytes_to_base64(image.data()) })),
-                _ => Err(ModelError::unsupported(
-                    "Qwen multimodal embedding requires one text or image content per input",
-                )),
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let request = json!({
-            "model": self.entry.model,
-            "input": { "contents": request_contents },
-            "parameters": { "dimension": self.info.dimension() },
-        });
-        let response = self.send(request, signal, trace_headers).await?;
-        let body = parse_response_body(&response, self.entry)?;
-        if !response.success() {
-            return Err(provider_error(self.entry, &response, &body));
-        }
-        let items = body
-            .get("output")
-            .and_then(|output| output.get("embeddings"))
-            .and_then(Value::as_array)
-            .ok_or_else(|| {
-                ModelError::new(
-                    crate::EngineError::INTERNAL,
-                    "Qwen3 VL embedding response did not include embeddings",
-                    Some(format!("model={}", self.entry.reference)),
-                )
-            })?;
-        let mut vectors = vec![None; inputs.len()];
-        for (fallback_index, item) in items.iter().enumerate() {
-            let object = item.as_object().ok_or_else(|| {
-                ModelError::new(
-                    crate::EngineError::INTERNAL,
-                    "Qwen3 VL embedding response included an invalid embedding item",
-                    Some(format!(
-                        "model={} index={fallback_index}",
-                        self.entry.reference
-                    )),
-                )
-            })?;
-            let raw_index = object
-                .get("index")
-                .and_then(json_integer)
-                .or_else(|| object.get("text_index").and_then(json_integer))
-                .unwrap_or_else(|| i64::try_from(fallback_index).unwrap_or(i64::MAX));
-            let index = usize::try_from(raw_index)
-                .map_err(|_| multimodal_index_out_of_range(self.entry, raw_index, inputs.len()))?;
-            if index >= inputs.len() {
-                return Err(multimodal_index_out_of_range(
-                    self.entry,
-                    index,
-                    inputs.len(),
-                ));
+        let batches = split_multimodal_batches(
+            inputs,
+            self.entry.max_batch_size,
+            MAX_MULTIMODAL_IMAGES,
+            MAX_MULTIMODAL_REQUEST_BYTES,
+        )?;
+        let mut all_vectors = Vec::with_capacity(inputs.len());
+        for batch_indices in batches {
+            let mut request_contents = Vec::with_capacity(batch_indices.len());
+            for &idx in &batch_indices {
+                let item = match inputs[idx].as_slice() {
+                    [Content::Text(text) | Content::Code(text)] => json!({ "text": text }),
+                    [Content::Image(image)] => json!({
+                        "image": image_to_data_uri(image.format(), image.data())
+                    }),
+                    _ => {
+                        return Err(ModelError::unsupported(
+                            "Qwen multimodal embedding requires one text or image content per input",
+                        ));
+                    }
+                };
+                request_contents.push(item);
             }
-            vectors[index] = Some(parse_vector(object.get("embedding"), self.entry, index)?);
+            let request = json!({
+                "model": self.entry.model,
+                "input": { "contents": request_contents },
+                "parameters": {
+                    "dimension": self.info.dimension(),
+                    "enable_fusion": false,
+                },
+            });
+            let response = self
+                .send(request, signal.clone(), trace_headers.clone())
+                .await?;
+            let body = parse_response_body(&response, self.entry)?;
+            if !response.success() {
+                return Err(provider_error(self.entry, &response, &body));
+            }
+            let items = body
+                .get("output")
+                .and_then(|output| output.get("embeddings"))
+                .and_then(Value::as_array)
+                .ok_or_else(|| {
+                    ModelError::new(
+                        crate::EngineError::INTERNAL,
+                        "Qwen3 VL embedding response did not include embeddings",
+                        Some(format!("model={}", self.entry.reference)),
+                    )
+                })?;
+            let batch_len = batch_indices.len();
+            let mut vectors = vec![None; batch_len];
+            for (fallback_index, item) in items.iter().enumerate() {
+                let object = item.as_object().ok_or_else(|| {
+                    ModelError::new(
+                        crate::EngineError::INTERNAL,
+                        "Qwen3 VL embedding response included an invalid embedding item",
+                        Some(format!(
+                            "model={} index={fallback_index}",
+                            self.entry.reference
+                        )),
+                    )
+                })?;
+                let raw_index = object
+                    .get("index")
+                    .and_then(json_integer)
+                    .or_else(|| object.get("text_index").and_then(json_integer))
+                    .unwrap_or_else(|| i64::try_from(fallback_index).unwrap_or(i64::MAX));
+                let index = usize::try_from(raw_index)
+                    .map_err(|_| multimodal_index_out_of_range(self.entry, raw_index, batch_len))?;
+                if index >= batch_len {
+                    return Err(multimodal_index_out_of_range(self.entry, index, batch_len));
+                }
+                vectors[index] = Some(parse_vector(object.get("embedding"), self.entry, index)?);
+            }
+            all_vectors.extend(collect_vectors(vectors, self.entry)?);
         }
         Ok(EmbeddingResult {
-            vectors: collect_vectors(vectors, self.entry)?,
+            vectors: all_vectors,
             truncated: Vec::new(),
         })
     }
@@ -733,7 +752,6 @@ fn validate_multimodal_inputs(
     entry: QwenConfig,
     inputs: &[Vec<Content>],
 ) -> Result<(), ModelError> {
-    let mut image_count = 0;
     for (index, input) in inputs.iter().enumerate() {
         let [content] = input.as_slice() else {
             return Err(ModelError::new(
@@ -745,7 +763,6 @@ fn validate_multimodal_inputs(
         let Content::Image(image) = content else {
             continue;
         };
-        image_count += 1;
         if !matches!(
             image.format(),
             FileFormat::Jpeg | FileFormat::Png | FileFormat::Webp
@@ -761,17 +778,68 @@ fn validate_multimodal_inputs(
             ));
         }
     }
-    if image_count > MAX_MULTIMODAL_IMAGES {
-        return Err(ModelError::new(
-            crate::EngineError::INVALID_ARGUMENT,
-            "Qwen3 VL embedding image count exceeds model limit",
-            Some(format!(
-                "model={} imageCount={image_count} maxImageCount={MAX_MULTIMODAL_IMAGES}",
-                entry.model
-            )),
-        ));
-    }
     Ok(())
+}
+
+/// Partition multimodal inputs across three dimensions:
+/// 1. `max_items` (`max_batch_size`),
+/// 2. `max_images` (`MAX_MULTIMODAL_IMAGES = 10`),
+/// 3. `max_request_bytes` (actual serialized JSON payload including Base64 4/3 expansion,
+///    Data URI prefix, and JSON envelope overhead).
+fn split_multimodal_batches(
+    inputs: &[Vec<Content>],
+    max_items: usize,
+    max_images: usize,
+    max_request_bytes: usize,
+) -> Result<Vec<Vec<usize>>, ModelError> {
+    const ENVELOPE_OVERHEAD: usize = 256;
+    let mut batches: Vec<Vec<usize>> = Vec::new();
+    let mut current: Vec<usize> = Vec::new();
+    let mut cur_images = 0usize;
+    let mut cur_bytes = ENVELOPE_OVERHEAD;
+
+    for (idx, input) in inputs.iter().enumerate() {
+        let (is_image, item_bytes) = match input.as_slice() {
+            [Content::Text(t) | Content::Code(t)] => (false, t.len().saturating_add(32)),
+            [Content::Image(img)] => {
+                let b64_len = img.data().len().div_ceil(3).saturating_mul(4);
+                // Data URI prefix + JSON key/quotes overhead.
+                (true, b64_len.saturating_add(64))
+            }
+            _ => {
+                return Err(ModelError::unsupported(
+                    "Qwen multimodal embedding requires one text or image content per input",
+                ));
+            }
+        };
+        let would_overflow = !current.is_empty()
+            && (current.len() >= max_items.max(1)
+                || (is_image && cur_images >= max_images.max(1))
+                || cur_bytes.saturating_add(item_bytes) > max_request_bytes);
+        if would_overflow {
+            batches.push(std::mem::take(&mut current));
+            cur_images = 0;
+            cur_bytes = ENVELOPE_OVERHEAD;
+        }
+        current.push(idx);
+        if is_image {
+            cur_images += 1;
+        }
+        cur_bytes = cur_bytes.saturating_add(item_bytes);
+    }
+    if !current.is_empty() {
+        batches.push(current);
+    }
+    Ok(batches)
+}
+
+fn image_to_data_uri(format: FileFormat, bytes: &[u8]) -> String {
+    let mime = match format {
+        FileFormat::Jpeg => "image/jpeg",
+        FileFormat::Webp => "image/webp",
+        _ => "image/png",
+    };
+    format!("data:{mime};base64,{}", bytes_to_base64(bytes))
 }
 
 fn bytes_to_base64(bytes: &[u8]) -> String {

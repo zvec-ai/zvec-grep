@@ -4,6 +4,8 @@ mod extracted;
 #[cfg(test)]
 mod pdf_tests;
 mod structure;
+#[cfg(test)]
+mod word_tests;
 
 use std::{
     path::{Path, PathBuf},
@@ -78,6 +80,7 @@ impl DirectSearchService {
             .await
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn context_with_selected_files(
         &self,
         options: ContextOptions,
@@ -136,6 +139,19 @@ impl DirectSearchService {
             &self.writers,
         )
         .await?;
+        if !request.options.matching.text {
+            for path in &extracted.raw_paths {
+                if crate::domain::is_phase1_supported_docx_path(path) {
+                    if !extracted.unavailable.contains(path) {
+                        extracted.unavailable.push(path.clone());
+                    }
+                    extracted.warnings.push(format!(
+                        "Skipped unindexed Word document {}: index the workspace first, or pass -a/--text to search raw bytes.",
+                        path.display()
+                    ));
+                }
+            }
+        }
         self.include_raw_fallback(&root, &request, &extracted.raw_paths, &mut reply)
             .await?;
         limit_matches(&mut reply, &mut extracted.matches, request.limit);
@@ -181,7 +197,17 @@ impl DirectSearchService {
         paths: &[PathBuf],
         reply: &mut LexicalSearchReply,
     ) -> EngineResult<()> {
-        if paths.is_empty() {
+        // Per v2.2 §7.2 (T06): unindexed `.docx` files are never raw-byte grepped unless `-a`/`--text`.
+        let fallback_paths: Vec<PathBuf> = if request.options.matching.text {
+            paths.to_vec()
+        } else {
+            paths
+                .iter()
+                .filter(|path| !crate::domain::is_phase1_supported_docx_path(path))
+                .cloned()
+                .collect()
+        };
+        if fallback_paths.is_empty() {
             return Ok(());
         }
         // These files passed the original walker filters. Reuse the ordinary
@@ -191,7 +217,7 @@ impl DirectSearchService {
             .search(
                 root,
                 &LexicalSearchRequest {
-                    paths: paths.to_vec(),
+                    paths: fallback_paths,
                     paths_selected: true,
                     defer_extracted_sources: false,
                     ..request.clone()
@@ -449,6 +475,9 @@ fn context_item(enriched: EnrichedLexicalMatch, use_entity_ranges: bool) -> Cont
         outline: None,
         content_windows: Vec::new(),
         pdf_boxes: Vec::new(),
+        media: Vec::new(),
+        retrieval_evidence: Vec::new(),
+        embedding_truncated: false,
         content_role: Some(ContextContentRole::Source),
         status: ContextItemStatus::Fresh,
         score: None,

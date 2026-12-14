@@ -208,7 +208,7 @@ fn collect_structural_fragments(entities: Vec<ExtractedEntity>) -> StructuralSou
         let line_offsets = line_byte_offsets(content);
         for fragment in entity.fragments {
             let (Range::Text(source_range), Range::Byte(local_range)) =
-                (entity.source_range.clone(), fragment)
+                (entity.source_range.clone(), fragment.range)
             else {
                 continue;
             };
@@ -290,6 +290,7 @@ fn metadata_specificity(metadata: Option<&EntityMetadata>) -> u8 {
         Some(EntityMetadata::Markdown(MarkdownMetadata { heading, .. })) => {
             u8::from(heading.is_some())
         }
+        Some(EntityMetadata::Word(word)) => u8::from(word.heading.is_some()),
         None => 0,
     }
 }

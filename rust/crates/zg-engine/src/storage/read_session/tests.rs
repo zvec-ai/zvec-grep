@@ -163,10 +163,7 @@ fn write_unclosed_text(
         Range::Full,
         content,
         None,
-        vec![EntityFragment {
-            id: fragment_id.clone(),
-            range: Range::Full,
-        }],
+        vec![EntityFragment::simple(fragment_id.clone(), Range::Full)],
     )
     .expect("valid entity");
     storage

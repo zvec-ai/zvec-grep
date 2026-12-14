@@ -1,6 +1,6 @@
 use crate::{EngineError, EngineResult};
 
-use super::{FileCategory, FileFormat};
+use super::{FileCategory, FileFormat, MediaEntityRef};
 
 #[derive(
     Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize,
@@ -36,6 +36,8 @@ pub enum Content {
     Text(String),
     Code(String),
     Image(ImageContent),
+    /// Content-addressed external media blob reference (zero inline image bytes).
+    MediaRef(MediaEntityRef),
 }
 
 impl Content {
@@ -44,7 +46,7 @@ impl Content {
         match self {
             Self::Text(_) => ContentKind::Text,
             Self::Code(_) => ContentKind::Code,
-            Self::Image(_) => ContentKind::Image,
+            Self::Image(_) | Self::MediaRef(_) => ContentKind::Image,
         }
     }
 
@@ -54,6 +56,7 @@ impl Content {
             Self::Text(text) => crate::utils::sha256_parts([b"text", text.as_bytes()]),
             Self::Code(text) => crate::utils::sha256_parts([b"code", text.as_bytes()]),
             Self::Image(image) => image.fingerprint(),
+            Self::MediaRef(media) => media.fingerprint(),
         }
     }
 }

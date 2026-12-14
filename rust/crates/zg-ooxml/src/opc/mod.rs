@@ -1,0 +1,456 @@
+//! Bounded, reusable OPC (Open Packaging Conventions) ZIP reader shared across DOCX / PPTX / XLSX.
+//!
+//! Enforces:
+//! - Raw file byte cap (`max_raw_file_bytes`, default 64 MiB).
+//! - Pre-check of OLE2/CFB signatures distinguishing real encrypted OOXML (`EncryptionInfo` + `EncryptedPackage`)
+//!   from legacy CFB containers.
+//! - Pre-scan of the ZIP EOCD / ZIP64 EOCD central-directory size (`≤ 8 MiB`) and entry count (`≤ 4,096`)
+//!   **before** `zip::ZipArchive::new` allocates any entry table.
+//! - Strict ZIP entry path hygiene (rejects `..`, leading `/`, `\`, Windows drive prefixes, duplicate
+//!   case-insensitive normalized paths, and overlapping local data ranges).
+//! - Per-XML part decompression limit (`≤ 32 MiB`), transcoded UTF-8 limit (`≤ 64 MiB`), cumulative
+//!   actual decompressed byte budget (`≤ 256 MiB`), compression-ratio diagnostics (`>8 MiB & >100x`),
+//!   and on-demand lazy media reading.
+
+pub mod cfb;
+pub mod content_types;
+pub mod rels;
+
+use std::collections::HashMap;
+use std::io::{Cursor, Read};
+
+use zip::ZipArchive;
+
+use crate::encoding::{DecodedXml, decode_xml_bytes};
+use crate::error::{OoxmlError, Result};
+use crate::limits::OoxmlLimits;
+use crate::opc::cfb::{CfbKind, classify_cfb};
+use crate::opc::content_types::{ContentTypes, parse_content_types};
+use crate::opc::rels::{PartRelationships, parse_relationships, rels_path_for_part};
+use crate::xml::XmlBudget;
+
+/// Bounded read-only OPC container over an in-memory OOXML package.
+pub struct OpcPackage<'a> {
+    archive: ZipArchive<Cursor<&'a [u8]>>,
+    /// Case-insensitive normalized part path (no leading `/`) -> ZIP entry index.
+    entries: HashMap<String, usize>,
+    limits: OoxmlLimits,
+    total_decompressed: u64,
+    rel_count: usize,
+    diagnostics: Vec<String>,
+    content_types: ContentTypes,
+    root_rels: PartRelationships,
+}
+
+impl<'a> OpcPackage<'a> {
+    /// Open and validate an OPC package from raw bytes under `limits`.
+    pub fn from_bytes(bytes: &'a [u8], limits: OoxmlLimits, xml_budget: &mut XmlBudget) -> Result<Self> {
+        if (bytes.len() as u64) > limits.max_raw_file_bytes {
+            return Err(OoxmlError::BudgetExceeded {
+                kind: "raw_file_bytes",
+                limit: limits.max_raw_file_bytes,
+                observed: bytes.len() as u64,
+            });
+        }
+
+        // 1. Distinguish genuine encrypted OOXML vs legacy CFB before attempting ZIP open.
+        match classify_cfb(bytes) {
+            CfbKind::EncryptedOoxml => return Err(OoxmlError::EncryptedOoxml),
+            CfbKind::LegacyOrPlainCfb => return Err(OoxmlError::LegacyCfb),
+            CfbKind::NotCfb => {}
+        }
+
+        // 2. Pre-check ZIP EOCD / ZIP64 EOCD entry count and central directory byte size BEFORE ZipArchive::new().
+        precheck_zip_central_directory(bytes, &limits)?;
+
+        // 3. Open ZIP archive and validate all entry names, uniqueness, and non-overlapping byte spans.
+        let mut archive = ZipArchive::new(Cursor::new(bytes))
+            .map_err(|err| OoxmlError::InvalidZip(err.to_string()))?;
+
+        if archive.len() > limits.max_zip_entries {
+            return Err(OoxmlError::BudgetExceeded {
+                kind: "zip_entries",
+                limit: limits.max_zip_entries as u64,
+                observed: archive.len() as u64,
+            });
+        }
+
+        let mut entries = HashMap::with_capacity(archive.len());
+        let mut data_ranges: Vec<(u64, u64)> = Vec::with_capacity(archive.len());
+
+        for i in 0..archive.len() {
+            let entry = archive
+                .by_index_raw(i)
+                .map_err(|err| OoxmlError::InvalidZip(err.to_string()))?;
+            let raw_name = entry
+                .name()
+                .map_err(|err| OoxmlError::InvalidZip(err.to_string()))?;
+            let normalized = validate_zip_entry_name(&raw_name)?;
+            if entries.insert(normalized, i).is_some() {
+                return Err(OoxmlError::InvalidZip(format!(
+                    "duplicate normalized ZIP entry name '{raw_name}'"
+                )));
+            }
+            if !entry.is_dir() {
+                let len = entry.compressed_size();
+                if len > 0 {
+                    let start = entry.data_start().ok_or_else(|| {
+                        OoxmlError::InvalidZip(format!(
+                            "missing local header data start for entry '{raw_name}'"
+                        ))
+                    })?;
+                    let end = start.checked_add(len).ok_or_else(|| {
+                        OoxmlError::InvalidZip(format!("integer overflow in entry '{raw_name}'"))
+                    })?;
+                    if end > bytes.len() as u64 {
+                        return Err(OoxmlError::InvalidZip(format!(
+                            "entry '{raw_name}' extends beyond archive EOF"
+                        )));
+                    }
+                    data_ranges.push((start, end));
+                }
+            }
+        }
+
+        // Reject overlapping compressed entry ranges (classic ZIP-bomb / parser-differential vector).
+        data_ranges.sort_unstable_by_key(|&(start, _)| start);
+        for pair in data_ranges.windows(2) {
+            if pair[1].0 < pair[0].1 {
+                return Err(OoxmlError::InvalidZip(
+                    "overlapping ZIP entry data ranges detected".to_owned(),
+                ));
+            }
+        }
+
+        let mut pkg = Self {
+            archive,
+            entries,
+            limits,
+            total_decompressed: 0,
+            rel_count: 0,
+            diagnostics: Vec::new(),
+            content_types: ContentTypes::default(),
+            root_rels: PartRelationships::empty(""),
+        };
+
+        // 4. Parse mandatory `[Content_Types].xml` and `_rels/.rels`.
+        let ct_xml = pkg
+            .read_xml_part("[Content_Types].xml")?
+            .ok_or_else(|| OoxmlError::MissingPart("[Content_Types].xml".to_owned()))?;
+        pkg.content_types = parse_content_types(&ct_xml.text, xml_budget)?;
+
+        let root_rels_xml = pkg
+            .read_xml_part("_rels/.rels")?
+            .ok_or_else(|| OoxmlError::MissingPart("_rels/.rels".to_owned()))?;
+        let mut rel_count = pkg.rel_count;
+        let max_rels = pkg.limits.max_relationships;
+        pkg.root_rels = parse_relationships(
+            "",
+            "_rels/.rels",
+            &root_rels_xml.text,
+            xml_budget,
+            &mut rel_count,
+            max_rels,
+        )?;
+        pkg.rel_count = rel_count;
+
+        Ok(pkg)
+    }
+
+    /// Access parsed `[Content_Types].xml`.
+    #[must_use]
+    pub const fn content_types(&self) -> &ContentTypes {
+        &self.content_types
+    }
+
+    /// Access parsed root `_rels/.rels`.
+    #[must_use]
+    pub const fn root_relationships(&self) -> &PartRelationships {
+        &self.root_rels
+    }
+
+    /// Access accumulated container/encoding/ratio diagnostics.
+    #[must_use]
+    pub fn diagnostics(&self) -> &[String] {
+        &self.diagnostics
+    }
+
+    /// Total actual decompressed bytes consumed so far across XML and media reads.
+    #[must_use]
+    pub const fn total_decompressed_bytes(&self) -> u64 {
+        self.total_decompressed
+    }
+
+    /// Returns `true` if the package contains `part_path` (case-insensitive).
+    #[must_use]
+    pub fn has_part(&self, part_path: &str) -> bool {
+        let key = part_path.trim_start_matches('/').to_ascii_lowercase();
+        self.entries.contains_key(&key)
+    }
+
+    /// Read and transcode an XML part into a bounded UTF-8 [`DecodedXml`].
+    /// Returns `Ok(None)` if the part does not exist.
+    pub fn read_xml_part(&mut self, part_path: &str) -> Result<Option<DecodedXml>> {
+        let max_part = self.limits.max_single_xml_bytes;
+        let Some(raw) = self.read_part_bytes_bounded(part_path, max_part)? else {
+            return Ok(None);
+        };
+        let decoded = decode_xml_bytes(&raw, part_path, self.limits.max_transcoded_utf8_bytes)?;
+        if let Some(ref diag) = decoded.diagnostic {
+            self.diagnostics.push(diag.clone());
+        }
+        Ok(Some(decoded))
+    }
+
+    /// Read and parse the `.rels` file owned by `owner_part`. Returns empty table if absent.
+    pub fn read_part_relationships(
+        &mut self,
+        owner_part: &str,
+        xml_budget: &mut XmlBudget,
+    ) -> Result<PartRelationships> {
+        let rels_part = rels_path_for_part(owner_part);
+        let Some(decoded) = self.read_xml_part(&rels_part)? else {
+            return Ok(PartRelationships::empty(owner_part));
+        };
+        let mut rel_count = self.rel_count;
+        let max_rels = self.limits.max_relationships;
+        let rels = parse_relationships(
+            owner_part,
+            &rels_part,
+            &decoded.text,
+            xml_budget,
+            &mut rel_count,
+            max_rels,
+        )?;
+        self.rel_count = rel_count;
+        Ok(rels)
+    }
+
+    /// On-demand bounded read of a binary/media part (e.g. `word/media/image1.png`).
+    /// Never called eagerly during text extraction unless media bytes are actually needed.
+    pub fn read_media_part(
+        &mut self,
+        part_path: &str,
+        max_media_bytes: u64,
+    ) -> Result<Option<Vec<u8>>> {
+        self.read_part_bytes_bounded(part_path, max_media_bytes)
+    }
+
+    /// Inspect declared uncompressed size of a part without inflating it.
+    pub fn part_declared_size(&mut self, part_path: &str) -> Result<Option<u64>> {
+        let key = part_path.trim_start_matches('/').to_ascii_lowercase();
+        let Some(&idx) = self.entries.get(&key) else {
+            return Ok(None);
+        };
+        let entry = self
+            .archive
+            .by_index_raw(idx)
+            .map_err(|err| OoxmlError::InvalidZip(err.to_string()))?;
+        Ok(Some(entry.size()))
+    }
+
+    fn read_part_bytes_bounded(
+        &mut self,
+        part_path: &str,
+        max_part_bytes: u64,
+    ) -> Result<Option<Vec<u8>>> {
+        let key = part_path.trim_start_matches('/').to_ascii_lowercase();
+        let Some(&idx) = self.entries.get(&key) else {
+            return Ok(None);
+        };
+
+        let mut entry = self
+            .archive
+            .by_index(idx)
+            .map_err(|err| OoxmlError::InvalidZip(err.to_string()))?;
+
+        let declared_size = entry.size();
+        let compressed_size = entry.compressed_size();
+
+        if declared_size > max_part_bytes {
+            return Err(OoxmlError::BudgetExceeded {
+                kind: "single_part_decompressed_bytes",
+                limit: max_part_bytes,
+                observed: declared_size,
+            });
+        }
+
+        let remaining_total = self
+            .limits
+            .max_total_decompressed_bytes
+            .saturating_sub(self.total_decompressed);
+        let hard_cap = max_part_bytes.min(remaining_total);
+
+        let initial_cap = usize::try_from(declared_size.min(hard_cap).min(4 * 1024 * 1024))
+            .unwrap_or(4 * 1024 * 1024);
+        let mut buf = Vec::with_capacity(initial_cap);
+        let mut limited = (&mut entry).take(hard_cap.saturating_add(1));
+        limited
+            .read_to_end(&mut buf)
+            .map_err(|err| OoxmlError::InvalidZip(format!("failed reading '{part_path}': {err}")))?;
+
+        let actual = buf.len() as u64;
+        if actual > max_part_bytes {
+            return Err(OoxmlError::BudgetExceeded {
+                kind: "single_part_decompressed_bytes",
+                limit: max_part_bytes,
+                observed: actual,
+            });
+        }
+        if self.total_decompressed.saturating_add(actual) > self.limits.max_total_decompressed_bytes
+        {
+            return Err(OoxmlError::BudgetExceeded {
+                kind: "total_decompressed_bytes",
+                limit: self.limits.max_total_decompressed_bytes,
+                observed: self.total_decompressed.saturating_add(actual),
+            });
+        }
+        self.total_decompressed = self.total_decompressed.saturating_add(actual);
+
+        // Evaluate part-level compression ratio diagnostics / optional strict rejection.
+        let denom = compressed_size.max(1);
+        let ratio = actual / denom;
+        if actual >= self.limits.ratio_strict_min_bytes
+            && ratio >= self.limits.ratio_strict_threshold
+        {
+            if self.limits.reject_extreme_ratio {
+                return Err(OoxmlError::BudgetExceeded {
+                    kind: "compression_ratio",
+                    limit: self.limits.ratio_strict_threshold,
+                    observed: ratio,
+                });
+            }
+            self.diagnostics.push(format!(
+                "extreme compression ratio ({ratio}x, {actual}B / {compressed_size}B) in '{part_path}'"
+            ));
+        } else if actual >= self.limits.ratio_diagnostic_min_bytes
+            && ratio >= self.limits.ratio_diagnostic_threshold
+        {
+            self.diagnostics.push(format!(
+                "high compression ratio ({ratio}x, {actual}B / {compressed_size}B) in '{part_path}'"
+            ));
+        }
+
+        Ok(Some(buf))
+    }
+}
+
+/// Pre-check ZIP EOCD / ZIP64 EOCD central directory size and entry count **before**
+/// `zip::ZipArchive::new` allocates any metadata index.
+fn precheck_zip_central_directory(bytes: &[u8], limits: &OoxmlLimits) -> Result<()> {
+    const EOCD_SIG: [u8; 4] = [0x50, 0x4B, 0x05, 0x06];
+    const ZIP64_LOCATOR_SIG: [u8; 4] = [0x50, 0x4B, 0x06, 0x07];
+    const ZIP64_EOCD_SIG: [u8; 4] = [0x50, 0x4B, 0x06, 0x06];
+
+    if bytes.len() < 22 {
+        return Err(OoxmlError::InvalidZip("file shorter than ZIP EOCD".to_owned()));
+    }
+    let search_start = bytes.len().saturating_sub(22 + 65_535);
+    let mut eocd_pos = None;
+    for pos in (search_start..=bytes.len() - 22).rev() {
+        if bytes[pos..pos + 4] == EOCD_SIG {
+            let comment_len = usize::from(u16::from_le_bytes([bytes[pos + 20], bytes[pos + 21]]));
+            if pos + 22 + comment_len == bytes.len() {
+                eocd_pos = Some(pos);
+                break;
+            }
+        }
+    }
+    let Some(pos) = eocd_pos else {
+        return Err(OoxmlError::InvalidZip("ZIP EOCD record not found".to_owned()));
+    };
+
+    let entries16 = u16::from_le_bytes([bytes[pos + 10], bytes[pos + 11]]);
+    let cd_size32 = u32::from_le_bytes([
+        bytes[pos + 12],
+        bytes[pos + 13],
+        bytes[pos + 14],
+        bytes[pos + 15],
+    ]);
+
+    let (entries, cd_size): (u64, u64) = if (entries16 == u16::MAX || cd_size32 == u32::MAX)
+        && pos >= 20
+        && bytes[pos - 20..pos - 16] == ZIP64_LOCATOR_SIG
+    {
+        let loc = pos - 20;
+        let z64_off = usize::try_from(u64::from_le_bytes([
+            bytes[loc + 8],
+            bytes[loc + 9],
+            bytes[loc + 10],
+            bytes[loc + 11],
+            bytes[loc + 12],
+            bytes[loc + 13],
+            bytes[loc + 14],
+            bytes[loc + 15],
+        ]))
+        .map_err(|_| OoxmlError::InvalidZip("ZIP64 EOCD offset overflow".to_owned()))?;
+        if z64_off + 56 > bytes.len() || bytes[z64_off..z64_off + 4] != ZIP64_EOCD_SIG {
+            return Err(OoxmlError::InvalidZip("invalid ZIP64 EOCD record".to_owned()));
+        }
+        let e = u64::from_le_bytes([
+            bytes[z64_off + 32],
+            bytes[z64_off + 33],
+            bytes[z64_off + 34],
+            bytes[z64_off + 35],
+            bytes[z64_off + 36],
+            bytes[z64_off + 37],
+            bytes[z64_off + 38],
+            bytes[z64_off + 39],
+        ]);
+        let s = u64::from_le_bytes([
+            bytes[z64_off + 40],
+            bytes[z64_off + 41],
+            bytes[z64_off + 42],
+            bytes[z64_off + 43],
+            bytes[z64_off + 44],
+            bytes[z64_off + 45],
+            bytes[z64_off + 46],
+            bytes[z64_off + 47],
+        ]);
+        (e, s)
+    } else {
+        (u64::from(entries16), u64::from(cd_size32))
+    };
+
+    if cd_size > limits.max_central_directory_bytes {
+        return Err(OoxmlError::BudgetExceeded {
+            kind: "zip_central_directory_bytes",
+            limit: limits.max_central_directory_bytes,
+            observed: cd_size,
+        });
+    }
+    if entries > limits.max_zip_entries as u64 {
+        return Err(OoxmlError::BudgetExceeded {
+            kind: "zip_entries",
+            limit: limits.max_zip_entries as u64,
+            observed: entries,
+        });
+    }
+    Ok(())
+}
+
+/// Validate one ZIP entry name against path traversal, absolute paths, and Windows separators.
+/// Returns the lowercase normalized key for duplicate-entry detection.
+fn validate_zip_entry_name(name: &str) -> Result<String> {
+    if name.is_empty()
+        || name.starts_with('/')
+        || name.contains('\\')
+        || name.contains('\0')
+        || (name.len() >= 2 && name.as_bytes()[0].is_ascii_alphabetic() && name.as_bytes()[1] == b':')
+    {
+        return Err(OoxmlError::UnsafePath {
+            context: "zip_entry_name",
+            path: name.to_owned(),
+        });
+    }
+    let trimmed = name.trim_end_matches('/');
+    for seg in trimmed.split('/') {
+        if seg == ".." || seg == "." || seg.is_empty() {
+            return Err(OoxmlError::UnsafePath {
+                context: "zip_entry_name",
+                path: name.to_owned(),
+            });
+        }
+    }
+    Ok(trimmed.to_ascii_lowercase())
+}

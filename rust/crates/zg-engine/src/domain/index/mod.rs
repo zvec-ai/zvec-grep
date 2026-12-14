@@ -97,6 +97,15 @@ impl IndexDescriptor {
         &self.embedding_routes
     }
 
+    /// True when the workspace's configured embedding descriptor uses a remote provider.
+    pub(crate) fn has_remote_embedding(&self) -> bool {
+        self.default_embedding_model.model().provider() != "local"
+            || self
+                .embedding_routes
+                .values()
+                .any(|model| model.model().provider() != "local")
+    }
+
     pub(crate) fn embedding_model_for(&self, kind: ContentKind) -> Option<&EmbeddingModelInfo> {
         if let Some(embedding) = self.embedding_routes.get(&kind) {
             return Some(embedding);

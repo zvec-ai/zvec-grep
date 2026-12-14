@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use crate::{
     EngineError,
-    domain::{Content, PdfSourceMap, PdfSourcePart, Range},
+    domain::{Content, EntitySourceMap, PdfSourceMap, PdfSourcePart, Range},
     extraction::{
         ChunkOptions, ExtractedEntity,
         source_map::{SegmentSourceMap, SourceMap, SourcePart},
@@ -76,7 +76,7 @@ pub(crate) fn extract(
         };
         map.validate(text)?;
         entity.source_range = Range::Pdf(map.locate(0..text.len())?.into());
-        entity.source_map = Some(Arc::new(map));
+        entity.source_map = Some(EntitySourceMap::Pdf(Arc::new(map)));
     }
     Ok(entities)
 }

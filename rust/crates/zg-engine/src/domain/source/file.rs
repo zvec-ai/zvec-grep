@@ -3,6 +3,7 @@ use std::fmt;
 use crate::{EngineError, EngineResult};
 
 use super::path::SourcePath;
+use super::word::{FileDerivedStatus, MediaOccurrence};
 
 /// A file relative to the workspace root.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -11,6 +12,12 @@ pub(crate) struct FileRecord {
     relative_path: SourcePath,
     snapshot: FileSnapshot,
     index_status: FileIndexStatus,
+    /// File-level derivation fingerprint (parser/paginator/formula-renderer/model capability).
+    derivation_fingerprint: Option<String>,
+    /// File-level derivation completeness status (`Complete`, `TransientDegraded`, `PermanentPartial`).
+    derived_status: Option<FileDerivedStatus>,
+    /// File-level media occurrences (persisted even when zero retrieval entities exist per T22).
+    media_occurrences: Vec<MediaOccurrence>,
 }
 
 impl FileRecord {
@@ -27,7 +34,34 @@ impl FileRecord {
             relative_path,
             snapshot,
             index_status,
+            derivation_fingerprint: None,
+            derived_status: None,
+            media_occurrences: Vec::new(),
         })
+    }
+
+    pub(crate) fn derivation_fingerprint(&self) -> Option<&str> {
+        self.derivation_fingerprint.as_deref()
+    }
+
+    pub(crate) fn set_derivation_fingerprint(&mut self, fingerprint: Option<String>) {
+        self.derivation_fingerprint = fingerprint;
+    }
+
+    pub(crate) fn derived_status(&self) -> Option<FileDerivedStatus> {
+        self.derived_status
+    }
+
+    pub(crate) fn set_derived_status(&mut self, status: Option<FileDerivedStatus>) {
+        self.derived_status = status;
+    }
+
+    pub(crate) fn media_occurrences(&self) -> &[MediaOccurrence] {
+        &self.media_occurrences
+    }
+
+    pub(crate) fn set_media_occurrences(&mut self, occurrences: Vec<MediaOccurrence>) {
+        self.media_occurrences = occurrences;
     }
 
     pub(crate) fn id(&self) -> FileId {

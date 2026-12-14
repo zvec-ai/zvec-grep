@@ -77,10 +77,7 @@ fn fixture_hit(
     metadata: Option<CodeMetadata>,
 ) -> SearchHit {
     let id = EntityId::from_string(id.to_owned());
-    let fragment = EntityFragment {
-        id: FragmentId::new(&id, 0),
-        range: Range::Full,
-    };
+    let fragment = EntityFragment::simple(FragmentId::new(&id, 0), Range::Full);
     SearchHit {
         entity: Entity::new(
             id,
@@ -134,6 +131,7 @@ fn run(query: &str, hits: Vec<SearchHit>, filter: &QueryFilter, limit: usize) ->
             id: "fts".into(),
             mode: ContextRouteMode::Fts,
             query: query.into(),
+            original_group_id: None,
         }],
         filter,
         1.0,
@@ -207,6 +205,7 @@ fn covered_hits_keep_their_original_shortlist_rank_and_score() {
         id: "fts".into(),
         mode: ContextRouteMode::Fts,
         query: "behavior".into(),
+        original_group_id: None,
     };
     for retain_covered_hits in [false, true] {
         let out = rank(
@@ -274,6 +273,7 @@ fn covered_methods_keep_their_waivers_but_do_not_block_a_backfill() {
             id: "fts".into(),
             mode: ContextRouteMode::Fts,
             query: "methods in `example.py`".into(),
+            original_group_id: None,
         }],
         &QueryFilter::default(),
         1.0,
@@ -327,13 +327,13 @@ fn enclosing_preview_preserves_the_best_nested_evidence_in_source_coordinates() 
         let metadata = Some(code(kind, name, None));
         let mut hit = hit(name, 1, "sample.py", 1.0, rank, metadata);
         let id = hit.entity.id().clone();
-        let fragment = EntityFragment {
-            id: FragmentId::new(&id, 0),
-            range: matched.map_or(Range::Full, |matched| {
+        let fragment = EntityFragment::simple(
+            FragmentId::new(&id, 0),
+            matched.map_or(Range::Full, |matched| {
                 let start = body.find(matched).expect("fixture fragment") as u64;
                 Range::Byte(ByteRange::new(start, start + matched.len() as u64).expect("fragment"))
             }),
-        };
+        );
         hit.entity = Entity::new(
             id,
             hit.file.id(),
@@ -343,7 +343,7 @@ fn enclosing_preview_preserves_the_best_nested_evidence_in_source_coordinates() 
             vec![fragment.clone()],
         )
         .expect("fixture entity");
-        hit.evidence = vec![SearchEvidence { fragment }];
+        hit.evidence = vec![SearchEvidence::simple(fragment)];
         hit
     };
     let matched = "decrypt(ciphertext)";
@@ -665,6 +665,7 @@ fn fused_literal_routes_keep_the_requested_methods() {
         id: query.into(),
         mode: ContextRouteMode::Fts,
         query: query.into(),
+        original_group_id: None,
     });
     let hits = vec![
         symbol_at("Widget", 1, SymbolType::Class, 0, 100),
@@ -1275,6 +1276,7 @@ fn old_go_scopes_use_the_generic_receiver_from_the_method_signature() {
             id: query.into(),
             mode: ContextRouteMode::Fts,
             query: query.into(),
+            original_group_id: None,
         });
         let path = "collections.go";
         let selection = GroupSelection {
@@ -1589,6 +1591,7 @@ fn unknown_selected_range_prevents_later_waivers() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn file_support_requires_independent_definitions_and_is_bounded() {
     let mut candidates = vec![
         hit(
@@ -1632,6 +1635,7 @@ fn file_support_requires_independent_definitions_and_is_bounded() {
         id: "fts".into(),
         mode: ContextRouteMode::Fts,
         query: "parse request body".into(),
+        original_group_id: None,
     }];
     let policy = Policy {
         support_weight: 0.15,

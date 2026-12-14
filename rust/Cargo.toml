@@ -25,6 +25,7 @@ bytes = "1.12.1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 clap = { version = "4.5.47", features = ["derive", "env"] }
 crossterm = { version = "0.27", default-features = false, features = ["events", "windows"] }
+encoding_rs = "0.8.35"
 futures = "0.3.34"
 globset = "0.4.19"
 grep = "0.4.1"
@@ -33,11 +34,14 @@ http-body-util = "0.1.5"
 hyper = { version = "1.11.0", features = ["client", "http1"] }
 hyper-util = { version = "0.1.20", features = ["tokio"] }
 ignore = "0.4.33"
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp", "tiff"] }
 jsonschema = { version = "0.60", default-features = false }
+latex-rust = { version = "2.1.1", features = ["png"] }
 notify = "8.2.0"
 # Keep the published binding's safety fixes while loading the separately pinned
 # ORT 1.21.0 runtime through API 21; do not enable automatic runtime downloads.
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["api-21", "load-dynamic", "std"] }
+quick-xml = "0.42.0"
 rmcp = { version = "3.1.4", features = ["macros", "schemars", "server", "transport-streamable-http-server"] }
 same-file = "1.0.6"
 schemars = "1"
@@ -67,6 +71,7 @@ tree-sitter-typescript = "0.23.2"
 uuid = { version = "1.18.1", features = ["serde", "v4"] }
 unicode-width = { version = "0.2.3", default-features = false }
 windows-spawn = "0.1.0"
+zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 zvec-rust = "=0.9.0"
 zvec-rust-build = "=0.9.0"
 

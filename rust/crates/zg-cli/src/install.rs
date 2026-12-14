@@ -40,6 +40,7 @@ const SEARCH_PERMISSION: &str = "mcp__zvec_grep__zvec_grep_search";
 const RG_PERMISSION: &str = "mcp__zvec_grep__zvec_grep_rg";
 const CALLERS_PERMISSION: &str = "mcp__zvec_grep__zvec_grep_callers";
 const CALLEES_PERMISSION: &str = "mcp__zvec_grep__zvec_grep_callees";
+const READ_MEDIA_PERMISSION: &str = "mcp__zvec_grep__zvec_grep_read_media";
 // Persisted ownership markers stay stable across CLI grammar migrations.
 const QODER_DESCRIPTION: &str = "Managed by zg install";
 const QODER_OWNERSHIP_PREFIX: &str = "Managed by zg install; managed permissions=";
@@ -2960,6 +2961,7 @@ fn update_qoder_cli(path: &Path, options: &AgentOptions) -> Result<(), InstallEr
         "zvec_grep_rg",
         "zvec_grep_callers",
         "zvec_grep_callees",
+        "zvec_grep_read_media",
     ] {
         if !always.iter().any(|value| value == tool) {
             always.push(tool.to_owned());
@@ -3075,6 +3077,7 @@ fn qoder_owned_permissions(server: &Value) -> BTreeSet<String> {
             "zvec_grep_rg" => Some(RG_PERMISSION.to_owned()),
             "zvec_grep_callers" => Some(CALLERS_PERMISSION.to_owned()),
             "zvec_grep_callees" => Some(CALLEES_PERMISSION.to_owned()),
+            "zvec_grep_read_media" => Some(READ_MEDIA_PERMISSION.to_owned()),
             _ => None,
         })
         .collect()
@@ -3086,6 +3089,7 @@ fn qoder_description(owned: &BTreeSet<String>) -> String {
         (RG_PERMISSION, "zvec_grep_rg"),
         (CALLERS_PERMISSION, "zvec_grep_callers"),
         (CALLEES_PERMISSION, "zvec_grep_callees"),
+        (READ_MEDIA_PERMISSION, "zvec_grep_read_media"),
     ]
     .into_iter()
     .filter(|(permission, _)| owned.contains(*permission))

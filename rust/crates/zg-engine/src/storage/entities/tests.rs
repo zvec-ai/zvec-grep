@@ -32,10 +32,7 @@ fn entity(file_id: u32, metadata: bool) -> Entity {
                 exported_as: Vec::new(),
             })
         }),
-        vec![EntityFragment {
-            id: FragmentId::new(&id, 0),
-            range: Range::Full,
-        }],
+        vec![EntityFragment::simple(FragmentId::new(&id, 0), Range::Full)],
     )
     .expect("entity")
 }
@@ -124,10 +121,10 @@ fn canonical_columns_reject_mismatched_identity_and_corrupt_metadata() {
 fn indexed_entity(id: &str, file_id: u32) -> Doc {
     let mut entity = entity(file_id, false);
     let id = EntityId::from_string(id.to_owned());
-    let fragments = vec![EntityFragment {
-        id: FragmentId::new(&id, 0),
-        range: entity.fragments()[0].range.clone(),
-    }];
+    let fragments = vec![EntityFragment::simple(
+        FragmentId::new(&id, 0),
+        entity.fragments()[0].range.clone(),
+    )];
     entity = Entity::new(
         id,
         entity.file_id(),

@@ -932,12 +932,14 @@ fn acquire_model(
     let (http_descriptor, endpoint) = if let Some(http) = http {
         let endpoint = http.endpoint.expect("resolved HTTP endpoint");
         let root = resolve_directory(options.root.as_deref())?;
-        crate::authorization::require_with_targets(
+        let required_scopes = crate::authorization::required_data_scopes_for_model(&reference);
+        crate::authorization::require_with_targets_and_scopes(
             &root,
             &reference,
             &endpoint,
             options.allow_remote,
             &options.authorized_remote,
+            &required_scopes,
         )?;
         (http.http, Some(endpoint))
     } else {
@@ -953,12 +955,14 @@ fn acquire_model(
         } else {
             let endpoint = crate::authorization::remote_endpoint(&reference, endpoint.as_deref())?;
             let root = resolve_directory(options.root.as_deref())?;
-            crate::authorization::require_with_targets(
+            let required_scopes = crate::authorization::required_data_scopes_for_model(&reference);
+            crate::authorization::require_with_targets_and_scopes(
                 &root,
                 &reference,
                 &endpoint,
                 options.allow_remote,
                 &options.authorized_remote,
+                &required_scopes,
             )?;
             Some(endpoint)
         };

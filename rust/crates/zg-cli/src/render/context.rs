@@ -134,7 +134,7 @@ fn write_items(
             .container
             .as_ref()
             .map_or(&item.range, |container| &container.range);
-        let suffix = if matches!(range, ContentRange::Pdf { .. }) {
+        let suffix = if matches!(range, ContentRange::Pdf { .. } | ContentRange::Word { .. }) {
             String::new()
         } else {
             format!(":{}", range_label(range))
@@ -156,6 +156,7 @@ fn write_items(
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 pub(super) fn write_item_preview(
     writer: &mut impl Write,
     item: &ContextItem,
@@ -170,17 +171,39 @@ pub(super) fn write_item_preview(
     }
     let outline = outline_lines(item, options.preview);
     let source = source_lines(item, options.preview, highlighter);
-    if let ContentRange::Pdf { pages, .. } = &item.range {
-        writeln!(
-            writer,
-            "{} {}",
-            theme.metadata_label("pages:"),
-            pages
-                .iter()
-                .map(u32::to_string)
-                .collect::<Vec<_>>()
-                .join(",")
-        )?;
+    match &item.range {
+        ContentRange::Pdf { pages, .. } => {
+            writeln!(
+                writer,
+                "{} {}",
+                theme.metadata_label("pages:"),
+                pages
+                    .iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            )?;
+        }
+        ContentRange::Word {
+            verified_pages,
+            coarse_evidence_pages,
+            completeness,
+            unavailable_reasons,
+            ..
+        } => {
+            writeln!(
+                writer,
+                "{} {}",
+                theme.metadata_label("pages:"),
+                super::compact::format_word_pages(
+                    verified_pages,
+                    coarse_evidence_pages,
+                    *completeness,
+                    unavailable_reasons
+                )
+            )?;
+        }
+        _ => {}
     }
     match &item.metadata {
         Some(EntityMetadata::Code(code)) => {
@@ -216,7 +239,22 @@ pub(super) fn write_item_preview(
                 writeln!(writer, "{} {scope}", theme.metadata_label("scope:"))?;
             }
         }
+        Some(EntityMetadata::Word(word)) => {
+            if let Some(section) = super::compact::format_word_section(
+                word.scope.as_deref(),
+                word.heading.as_deref(),
+            ) {
+                writeln!(writer, "{} {section}", theme.metadata_label("section:"))?;
+            }
+        }
         Some(EntityMetadata::Markdown(_)) | None => {}
+    }
+    if item.embedding_truncated {
+        writeln!(
+            writer,
+            "{} embedding_input_truncated",
+            theme.metadata_label("note:")
+        )?;
     }
     if !outline.is_empty() {
         writeln!(writer, "{}", theme.metadata_label("outline:"))?;
@@ -322,6 +360,7 @@ fn write_detail(
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 fn write_detail_items(
     writer: &mut impl Write,
     items: &[ContextItem],
@@ -368,31 +407,56 @@ fn write_detail_items(
                 ContextItemStatus::Fresh => "fresh",
                 ContextItemStatus::PossiblyStale => "possibly_stale",
             };
-            if let ContentRange::Pdf { pages, .. } = &item.range {
-                writeln!(
-                    writer,
-                    "  {} {}",
-                    theme.metadata_label("Pages:"),
-                    pages
-                        .iter()
-                        .map(u32::to_string)
-                        .collect::<Vec<_>>()
-                        .join(",")
-                )?;
-                if options.workspace_status != crate::WorkspaceStatus::Hidden {
-                    writeln!(writer, "  {} {status}", theme.metadata_label("Status:"))?;
+            match &item.range {
+                ContentRange::Pdf { pages, .. } => {
+                    writeln!(
+                        writer,
+                        "  {} {}",
+                        theme.metadata_label("Pages:"),
+                        pages
+                            .iter()
+                            .map(u32::to_string)
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    )?;
+                    if options.workspace_status != crate::WorkspaceStatus::Hidden {
+                        writeln!(writer, "  {} {status}", theme.metadata_label("Status:"))?;
+                    }
                 }
-            } else {
-                write!(
-                    writer,
-                    "  {} {}",
-                    theme.metadata_label("Range:"),
-                    range_label(&item.range)
-                )?;
-                if options.workspace_status != crate::WorkspaceStatus::Hidden {
-                    write!(writer, "  {} {status}", theme.metadata_label("Status:"))?;
+                ContentRange::Word {
+                    verified_pages,
+                    coarse_evidence_pages,
+                    completeness,
+                    unavailable_reasons,
+                    ..
+                } => {
+                    writeln!(
+                        writer,
+                        "  {} {}",
+                        theme.metadata_label("Pages:"),
+                        super::compact::format_word_pages(
+                            verified_pages,
+                            coarse_evidence_pages,
+                            *completeness,
+                            unavailable_reasons
+                        )
+                    )?;
+                    if options.workspace_status != crate::WorkspaceStatus::Hidden {
+                        writeln!(writer, "  {} {status}", theme.metadata_label("Status:"))?;
+                    }
                 }
-                writeln!(writer)?;
+                _ => {
+                    write!(
+                        writer,
+                        "  {} {}",
+                        theme.metadata_label("Range:"),
+                        range_label(&item.range)
+                    )?;
+                    if options.workspace_status != crate::WorkspaceStatus::Hidden {
+                        write!(writer, "  {} {status}", theme.metadata_label("Status:"))?;
+                    }
+                    writeln!(writer)?;
+                }
             }
             if let Some(range) = matched_range(item) {
                 writeln!(
@@ -506,6 +570,21 @@ fn metadata_lines(item: &ContextItem, theme: StatusTheme) -> Vec<String> {
                 lines.push(format!("{} {scope}", theme.metadata_label("Scope:")));
             }
         }
+        Some(EntityMetadata::Word(word)) => {
+            lines.push(format!("{} word", theme.metadata_label("Kind:")));
+            if let Some(heading) = &word.heading {
+                lines.push(format!("{} {heading}", theme.metadata_label("Heading:")));
+            }
+            if let Some(level) = word.level {
+                lines.push(format!(
+                    "{} {level}",
+                    theme.metadata_label("Heading level:")
+                ));
+            }
+            if let Some(scope) = &word.scope {
+                lines.push(format!("{} {scope}", theme.metadata_label("Scope:")));
+            }
+        }
         None => {}
     }
     lines
@@ -523,6 +602,10 @@ fn summary(item: &ContextItem) -> String {
             .heading
             .as_ref()
             .map_or_else(|| "markdown".into(), |heading| format!("heading {heading}")),
+        Some(EntityMetadata::Word(word)) => word
+            .heading
+            .as_ref()
+            .map_or_else(|| "word".into(), |heading| format!("section {heading}")),
         None => enum_label(item.kind),
     }
 }
@@ -614,6 +697,21 @@ fn range_label(range: &ContentRange) -> String {
                     .map(u32::to_string)
                     .collect::<Vec<_>>()
                     .join(",")
+            ),
+            ContentRange::Word {
+                verified_pages,
+                coarse_evidence_pages,
+                completeness,
+                unavailable_reasons,
+                ..
+            } => format!(
+                "pages:{}",
+                super::compact::format_word_pages(
+                    verified_pages,
+                    coarse_evidence_pages,
+                    *completeness,
+                    unavailable_reasons
+                )
             ),
             _ => "file".into(),
         },

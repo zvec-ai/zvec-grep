@@ -137,6 +137,13 @@ impl ScanPolicy {
         {
             return Ok(false);
         }
+        if !directory
+            && path
+                .file_name()
+                .is_some_and(crate::domain::is_office_temp_lock_name)
+        {
+            return Ok(false);
+        }
         if let Ancestors::Unchecked = ancestors {
             for parent in relative
                 .parent()
@@ -587,7 +594,8 @@ const DEFAULT_IGNORED_DIRECTORY_NAMES: [&str; 36] = [
     "translations",
 ];
 
-const DEFAULT_IGNORED_FILE_PATTERNS: [&str; 23] = [
+const DEFAULT_IGNORED_FILE_PATTERNS: [&str; 24] = [
+    "~$*",
     "*.lock",
     "*.lockb",
     "*-lock.json",

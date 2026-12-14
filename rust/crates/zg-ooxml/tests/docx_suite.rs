@@ -1,0 +1,817 @@
+//! Comprehensive M0 verification suite for `zg-ooxml`.
+//!
+//! Covers adversarial OOXML, Word semantics, Markup Compatibility, multi-encoding,
+//! resource/security budgets, CFB encrypted-vs-legacy detection, image normalization,
+//! and offline `latex-rust` OMML->PNG formula rendering.
+
+use std::collections::HashMap;
+use std::io::{Cursor, Write as _};
+
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipWriter};
+
+use zg_ooxml::docx::math::parse_omml_fragment;
+use zg_ooxml::formula::{FormulaRendererPort, LatexRustFormulaRenderer};
+use zg_ooxml::media::{ImageSkipReason, normalize_embedded_image, render_preview_image};
+use zg_ooxml::xml::XmlBudget;
+use zg_ooxml::{MediaPlacement, OoxmlError, OoxmlLimits, WordBlock, parse_docx};
+
+const W_NS: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+const R_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+const M_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/math";
+const WP_NS: &str = "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing";
+const A_NS: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
+const PIC_NS: &str = "http://schemas.openxmlformats.org/drawingml/2006/picture";
+const MC_NS: &str = "http://schemas.openxmlformats.org/markup-compatibility/2006";
+const WPS_NS: &str = "http://schemas.microsoft.com/office/word/2010/wordprocessingShape";
+const V_NS: &str = "urn:schemas-microsoft-com:vml";
+const O_NS: &str = "urn:schemas-microsoft-com:office:office";
+const ADEC_NS: &str = "http://schemas.microsoft.com/office/drawing/2017/decorative";
+
+fn build_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut buf = Cursor::new(Vec::new());
+    {
+        let mut zw = ZipWriter::new(&mut buf);
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        for (name, data) in entries {
+            zw.start_file(*name, opts).expect("start zip entry");
+            zw.write_all(data).expect("write zip entry");
+        }
+        zw.finish().expect("finish zip");
+    }
+    buf.into_inner()
+}
+
+fn minimal_content_types(main_part: &str, main_ct: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Default Extension="png" ContentType="image/png"/>
+  <Override PartName="/{main_part}" ContentType="{main_ct}"/>
+</Types>"#
+    )
+}
+
+fn minimal_root_rels(main_part: &str, strict: bool) -> String {
+    let rel_type = if strict {
+        "http://purl.oclc.org/ooxml/officeDocument/relationships/officeDocument"
+    } else {
+        "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument"
+    };
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="{rel_type}" Target="{main_part}"/>
+</Relationships>"#
+    )
+}
+
+fn make_docx(
+    body_xml: &str,
+    styles_xml: Option<&str>,
+    numbering_xml: Option<&str>,
+    footnotes_xml: Option<&str>,
+    extra_rels: &str,
+    extra_parts: &[(&str, &[u8])],
+) -> Vec<u8> {
+    let ct = minimal_content_types(
+        "word/document.xml",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml",
+    );
+    let root_rels = minimal_root_rels("word/document.xml", false);
+    let mut doc_rels = String::from(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+    );
+    if styles_xml.is_some() {
+        doc_rels.push_str(
+            r#"<Relationship Id="rIdStyles" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>"#,
+        );
+    }
+    if numbering_xml.is_some() {
+        doc_rels.push_str(
+            r#"<Relationship Id="rIdNum" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering" Target="numbering.xml"/>"#,
+        );
+    }
+    if footnotes_xml.is_some() {
+        doc_rels.push_str(
+            r#"<Relationship Id="rIdFn" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footnotes" Target="footnotes.xml"/>"#,
+        );
+    }
+    doc_rels.push_str(extra_rels);
+    doc_rels.push_str("</Relationships>");
+
+    let doc_xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="{W_NS}" xmlns:r="{R_NS}" xmlns:m="{M_NS}" xmlns:wp="{WP_NS}" xmlns:a="{A_NS}" xmlns:pic="{PIC_NS}" xmlns:mc="{MC_NS}" xmlns:wps="{WPS_NS}" xmlns:v="{V_NS}" xmlns:o="{O_NS}" xmlns:adec="{ADEC_NS}">
+  <w:body>{body_xml}</w:body>
+</w:document>"#
+    );
+
+    let mut entries: Vec<(&str, &[u8])> = vec![
+        ("[Content_Types].xml", ct.as_bytes()),
+        ("_rels/.rels", root_rels.as_bytes()),
+        ("word/_rels/document.xml.rels", doc_rels.as_bytes()),
+        ("word/document.xml", doc_xml.as_bytes()),
+    ];
+    if let Some(s) = styles_xml {
+        entries.push(("word/styles.xml", s.as_bytes()));
+    }
+    if let Some(n) = numbering_xml {
+        entries.push(("word/numbering.xml", n.as_bytes()));
+    }
+    if let Some(f) = footnotes_xml {
+        entries.push(("word/footnotes.xml", f.as_bytes()));
+    }
+    entries.extend_from_slice(extra_parts);
+    build_zip(&entries)
+}
+
+fn tiny_png(width: u32, height: u32) -> Vec<u8> {
+    let img = image::RgbaImage::from_pixel(width, height, image::Rgba([40, 120, 200, 255]));
+    let mut out = Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(img)
+        .write_to(&mut out, image::ImageFormat::Png)
+        .expect("encode png");
+    out.into_inner()
+}
+
+#[test]
+fn f01_f17_style_inheritance_outline_lvl_9_toggle_vanish_and_cycle() {
+    let styles = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:styles xmlns:w="{W_NS}">
+  <w:style w:type="paragraph" w:default="1" w:styleId="Normal">
+    <w:name w:val="Normal"/>
+    <w:pPr><w:outlineLvl w:val="2"/></w:pPr>
+  </w:style>
+  <w:style w:type="paragraph" w:styleId="RootNoBasedOn">
+    <w:name w:val="RootNoBasedOn"/>
+  </w:style>
+  <w:style w:type="paragraph" w:styleId="Heading1">
+    <w:name w:val="heading 1"/>
+    <w:pPr><w:outlineLvl w:val="0"/></w:pPr>
+  </w:style>
+  <w:style w:type="paragraph" w:styleId="SubNotHeading">
+    <w:basedOn w:val="Heading1"/>
+    <w:pPr><w:outlineLvl w:val="9"/></w:pPr>
+  </w:style>
+  <w:style w:type="paragraph" w:styleId="HiddenPara">
+    <w:rPr><w:vanish/></w:rPr>
+  </w:style>
+  <w:style w:type="paragraph" w:styleId="HiddenToggleOff">
+    <w:basedOn w:val="HiddenPara"/>
+    <w:rPr><w:vanish/></w:rPr>
+  </w:style>
+  <w:style w:type="paragraph" w:styleId="CycleA">
+    <w:basedOn w:val="CycleB"/>
+  </w:style>
+  <w:style w:type="paragraph" w:styleId="CycleB">
+    <w:basedOn w:val="CycleA"/>
+  </w:style>
+  <w:style w:type="character" w:styleId="CharVanish">
+    <w:rPr><w:vanish/></w:rPr>
+  </w:style>
+</w:styles>"#
+    );
+
+    let body = r#"
+      <w:p><w:r><w:t>NoStyleInheritsDefault</w:t></w:r></w:p>
+      <w:p><w:pPr><w:pStyle w:val="RootNoBasedOn"/></w:pPr><w:r><w:t>RootIsBodyNotHeading</w:t></w:r></w:p>
+      <w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Chapter One</w:t></w:r></w:p>
+      <w:p><w:pPr><w:pStyle w:val="SubNotHeading"/></w:pPr><w:r><w:t>ExplicitBodyVia9</w:t></w:r></w:p>
+      <w:p><w:pPr><w:pStyle w:val="Heading1"/><w:outlineLvl w:val="9"/></w:pPr><w:r><w:t>DirectOverride9</w:t></w:r></w:p>
+      <w:p><w:pPr><w:pStyle w:val="HiddenPara"/></w:pPr>
+        <w:r><w:t>SHOULD_BE_HIDDEN</w:t></w:r>
+        <w:r><w:rPr><w:vanish w:val="0"/></w:rPr><w:t>RESTORED_VISIBLE</w:t></w:r>
+        <w:r><w:rPr><w:rStyle w:val="CharVanish"/></w:rPr><w:t>TOGGLED_VISIBLE_BY_CHAR</w:t></w:r>
+      </w:p>
+      <w:p><w:pPr><w:pStyle w:val="HiddenToggleOff"/></w:pPr><w:r><w:t>TOGGLED_BY_STYLE</w:t></w:r></w:p>
+      <w:p><w:r><w:rPr><w:webHidden/></w:rPr><w:t>WEB_HIDDEN_KEPT</w:t></w:r></w:p>
+      <w:p><w:pPr><w:pStyle w:val="CycleA"/></w:pPr><w:r><w:t>CYCLE_SAFE</w:t></w:r></w:p>
+    "#;
+
+    let bytes = make_docx(body, Some(&styles), None, None, "", &[]);
+    let out = parse_docx(&bytes, &OoxmlLimits::default()).expect("parse docx");
+
+    let paras: Vec<_> = out
+        .document
+        .blocks
+        .iter()
+        .filter_map(|b| match b {
+            WordBlock::Paragraph(p) => Some(p),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(paras.len(), 9);
+    // Paragraph missing pStyle inherits default paragraph style (outlineLvl=2 -> heading level 3).
+    assert_eq!(paras[0].heading_level, Some(3));
+    // Paragraph with style lacking basedOn is a root -> never inherits Normal's outlineLvl!
+    assert_eq!(paras[1].heading_level, None);
+    // Heading1 -> level 1.
+    assert_eq!(paras[2].heading_level, Some(1));
+    // SubNotHeading sets outlineLvl=9 -> terminates heading inheritance & name fallback.
+    assert_eq!(paras[3].heading_level, None);
+    // Direct outlineLvl=9 on Heading1 -> forces body text.
+    assert_eq!(paras[4].heading_level, None);
+    // Toggle vanish resolution.
+    assert!(!paras[5].text.contains("SHOULD_BE_HIDDEN"));
+    assert!(paras[5].text.contains("RESTORED_VISIBLE"));
+    assert!(paras[5].text.contains("TOGGLED_VISIBLE_BY_CHAR"));
+    assert_eq!(paras[6].text, "TOGGLED_BY_STYLE");
+    // webHidden is preserved in paged print view.
+    assert_eq!(paras[7].text, "WEB_HIDDEN_KEPT");
+    // Style cycle does not hang or crash.
+    assert_eq!(paras[8].text, "CYCLE_SAFE");
+}
+
+#[test]
+fn f02_f16_revisions_deleted_pilcrow_merge_and_cross_paragraph_toc_fields() {
+    let body = r#"
+      <w:p>
+        <w:pPr><w:rPr><w:del w:id="1" w:author="a"/></w:rPr></w:pPr>
+        <w:r><w:t>FirstHalf </w:t></w:r>
+        <w:del w:id="2"><w:r><w:delText>DELETED_CONTENT</w:delText></w:r></w:del>
+        <w:ins w:id="3"><w:r><w:t>INSERTED </w:t></w:r></w:ins>
+      </w:p>
+      <w:p>
+        <w:r><w:t>SecondHalf</w:t></w:r>
+      </w:p>
+      <w:p>
+        <w:r><w:fldChar w:fldCharType="begin"/></w:r>
+        <w:r><w:instrText> TOC \o "1-3" </w:instrText></w:r>
+        <w:r><w:fldChar w:fldCharType="separate"/></w:r>
+        <w:pPr><w:outlineLvl w:val="0"/></w:pPr>
+        <w:r><w:t>TOC Entry One</w:t></w:r>
+      </w:p>
+      <w:p>
+        <w:pPr><w:outlineLvl w:val="0"/></w:pPr>
+        <w:r><w:t>TOC Entry Two</w:t></w:r>
+        <w:r><w:fldChar w:fldCharType="end"/></w:r>
+      </w:p>
+      <w:sdt>
+        <w:sdtPr><w:docPartObj><w:docPartGallery w:val="Table of Contents"/></w:docPartObj></w:sdtPr>
+        <w:sdtContent>
+          <w:p><w:pPr><w:outlineLvl w:val="0"/></w:pPr><w:r><w:t>SDT TOC Entry</w:t></w:r></w:p>
+        </w:sdtContent>
+      </w:sdt>
+    "#;
+
+    let bytes = make_docx(body, None, None, None, "", &[]);
+    let out = parse_docx(&bytes, &OoxmlLimits::default()).expect("parse docx");
+    let paras: Vec<_> = out
+        .document
+        .blocks
+        .iter()
+        .filter_map(|b| match b {
+            WordBlock::Paragraph(p) => Some(p),
+            _ => None,
+        })
+        .collect();
+
+    assert_eq!(paras.len(), 4);
+    // Deleted pilcrow merges paragraph 1 + 2; deleted text excluded, inserted kept.
+    assert_eq!(paras[0].text, "FirstHalf INSERTED SecondHalf");
+    assert!(!paras[0].text.contains("DELETED_CONTENT"));
+    // Cross-paragraph TOC field excludes instrText and marks both entries as TOC (not real headings).
+    assert_eq!(paras[1].text, "TOC Entry One");
+    assert!(paras[1].is_toc);
+    assert_eq!(paras[1].heading_level, None);
+    assert_eq!(paras[2].text, "TOC Entry Two");
+    assert!(paras[2].is_toc);
+    assert_eq!(paras[2].heading_level, None);
+    // SDT Table of Contents marked as TOC and not promoted to heading.
+    assert_eq!(paras[3].text, "SDT TOC Entry");
+    assert!(paras[3].is_toc);
+    assert_eq!(paras[3].heading_level, None);
+}
+
+#[test]
+fn f03_f18_tables_grid_before_after_vmerge_deleted_row_and_numbering_lvl_restart() {
+    let numbering = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:numbering xmlns:w="{W_NS}">
+  <w:abstractNum w:abstractNumId="1">
+    <w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/></w:lvl>
+    <w:lvl w:ilvl="1"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1.%2"/><w:lvlRestart w:val="0"/></w:lvl>
+  </w:abstractNum>
+  <w:num w:numId="10"><w:abstractNumId w:val="1"/></w:num>
+  <w:num w:numId="20">
+    <w:abstractNumId w:val="1"/>
+    <w:lvlOverride w:ilvl="0"><w:startOverride w:val="5"/></w:lvlOverride>
+  </w:num>
+</w:numbering>"#
+    );
+
+    let body = r#"
+      <w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="10"/></w:numPr></w:pPr><w:r><w:t>Item A</w:t></w:r></w:p>
+      <w:p><w:pPr><w:numPr><w:ilvl w:val="1"/><w:numId w:val="10"/></w:numPr></w:pPr><w:r><w:t>Sub 1</w:t></w:r></w:p>
+      <w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="10"/></w:numPr></w:pPr><w:r><w:t>Item B</w:t></w:r></w:p>
+      <w:p><w:pPr><w:numPr><w:ilvl w:val="1"/><w:numId w:val="10"/></w:numPr></w:pPr><w:r><w:t>Sub 2 NoRestart</w:t></w:r></w:p>
+      <w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="20"/></w:numPr></w:pPr><w:r><w:t>Override Five</w:t></w:r></w:p>
+      <w:tbl>
+        <w:tblGrid><w:gridCol w:w="1000"/><w:gridCol w:w="1000"/><w:gridCol w:w="1000"/></w:tblGrid>
+        <w:tr>
+          <w:trPr><w:tblHeader/></w:trPr>
+          <w:tc><w:p><w:r><w:t>Col1</w:t></w:r></w:p></w:tc>
+          <w:tc><w:tcPr><w:gridSpan w:val="2"/></w:tcPr><w:p><w:r><w:t>Col23</w:t></w:r></w:p></w:tc>
+        </w:tr>
+        <w:tr>
+          <w:trPr><w:del w:id="99"/></w:trPr>
+          <w:tc><w:p><w:r><w:t>DELETED_ROW</w:t></w:r></w:p></w:tc>
+        </w:tr>
+        <w:tr>
+          <w:tc><w:tcPr><w:vMerge w:val="restart"/></w:tcPr><w:p><w:r><w:t>MergedVert</w:t></w:r></w:p></w:tc>
+          <w:tc><w:p><w:r><w:t>R1C1</w:t></w:r></w:p></w:tc>
+          <w:tc><w:p><w:r><w:t>R1C2</w:t></w:r></w:p></w:tc>
+        </w:tr>
+        <w:tr>
+          <w:trPr><w:gridBefore w:val="0"/><w:gridAfter w:val="1"/></w:trPr>
+          <w:tc><w:tcPr><w:vMerge/></w:tcPr><w:p/></w:tc>
+          <w:tc><w:p><w:r><w:t>R2C1</w:t></w:r></w:p></w:tc>
+        </w:tr>
+      </w:tbl>
+    "#;
+
+    let bytes = make_docx(body, None, Some(&numbering), None, "", &[]);
+    let out = parse_docx(&bytes, &OoxmlLimits::default()).expect("parse docx");
+
+    // Check numbering: lvlRestart=0 keeps sub-level incrementing (1.1 -> 2.2), startOverride starts at 5.
+    let markers: Vec<_> = out
+        .document
+        .blocks
+        .iter()
+        .filter_map(|b| match b {
+            WordBlock::Paragraph(p) => p.list_marker.clone(),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(markers, vec!["1.", "1.1", "2.", "2.2", "5."]);
+
+    // Check table grid resolution.
+    let table = out
+        .document
+        .blocks
+        .iter()
+        .find_map(|b| match b {
+            WordBlock::Table(t) => Some(t),
+            _ => None,
+        })
+        .expect("table present");
+    assert_eq!(table.col_count, 3);
+    assert_eq!(table.logical_header_rows, 1);
+    assert_eq!(table.rows.len(), 3); // Deleted row excluded!
+    assert_eq!(table.rows[0].cells[1].col_span, 2);
+    assert_eq!(table.rows[1].cells[0].row_span, 2);
+    assert_eq!(table.rows[2].cells.len(), 2);
+    assert_eq!(table.rows[2].cells[0].merged_master, Some((1, 0)));
+    assert_eq!(table.rows[2].cells[1].col_index, 1);
+    match &table.rows[2].cells[1].blocks[0] {
+        WordBlock::Paragraph(p) => assert_eq!(p.text, "R2C1"),
+        other => panic!("expected cell paragraph, got {other:?}"),
+    }
+}
+
+#[test]
+fn f04_f21_drawings_hidden_ole_exclusion_and_textbox() {
+    let png = tiny_png(32, 32);
+    let extra_rels = r#"
+      <Relationship Id="rImgVis" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/vis.png"/>
+      <Relationship Id="rImgHid" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/hid.png"/>
+      <Relationship Id="rImgOle" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/ole_preview.png"/>
+    "#;
+    let body = r#"
+      <w:p>
+        <w:r><w:t>Before </w:t></w:r>
+        <w:r>
+          <w:drawing>
+            <wp:inline>
+              <wp:docPr id="1" name="Pic1" descr="System Architecture" title="Arch"/>
+              <a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture">
+                <pic:pic><pic:blipFill><a:blip r:embed="rImgVis"/></pic:blipFill></pic:pic>
+              </a:graphicData></a:graphic>
+            </wp:inline>
+          </w:drawing>
+        </w:r>
+        <w:r>
+          <w:drawing>
+            <wp:anchor>
+              <wp:docPr id="2" name="HidPic" hidden="1" descr="ShouldBeHidden"/>
+              <a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture">
+                <pic:pic><pic:blipFill><a:blip r:embed="rImgHid"/></pic:blipFill></pic:pic>
+              </a:graphicData></a:graphic>
+            </wp:anchor>
+          </w:drawing>
+        </w:r>
+        <w:r>
+          <w:object>
+            <v:shape><v:imagedata r:id="rImgOle"/></v:shape>
+            <o:OLEObject Type="Embed" ProgID="Excel.Sheet.12"/>
+          </w:object>
+        </w:r>
+        <w:r>
+          <w:drawing>
+            <wp:anchor>
+              <wp:docPr id="3" name="Box"/>
+              <a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape">
+                <wps:wsp><wps:txbx><w:txbxContent>
+                  <w:p><w:pPr><w:outlineLvl w:val="0"/></w:pPr><w:r><w:t>TextBoxNote</w:t></w:r></w:p>
+                </w:txbxContent></wps:txbx></wps:wsp>
+              </a:graphicData></a:graphic>
+            </wp:anchor>
+          </w:drawing>
+        </w:r>
+        <w:r><w:t> After</w:t></w:r>
+      </w:p>
+    "#;
+
+    let bytes = make_docx(
+        body,
+        None,
+        None,
+        None,
+        extra_rels,
+        &[
+            ("word/media/vis.png", &png),
+            ("word/media/hid.png", &png),
+            ("word/media/ole_preview.png", &png),
+        ],
+    );
+    let out = parse_docx(&bytes, &OoxmlLimits::default()).expect("parse docx");
+    // Only non-hidden, non-OLE image enters referenced_media_parts!
+    assert_eq!(out.document.referenced_media_parts, vec!["word/media/vis.png"]);
+
+    let para = match &out.document.blocks[0] {
+        WordBlock::Paragraph(p) => p,
+        other => panic!("expected paragraph, got {other:?}"),
+    };
+    assert_eq!(para.media.len(), 2); // vis + hid (OLE excluded completely!)
+    assert_eq!(para.media[0].placement, MediaPlacement::Inline);
+    assert!(!para.media[0].hidden);
+    assert_eq!(para.media[0].alt_text.as_deref(), Some("System Architecture"));
+    assert_eq!(para.media[0].title.as_deref(), Some("Arch"));
+    assert_eq!(para.media[1].placement, MediaPlacement::FloatingAnchor);
+    assert!(para.media[1].hidden);
+
+    // Textbox emitted separately, floating=true, heading inside textbox NOT promoted!
+    match &out.document.blocks[1] {
+        WordBlock::TextBox {
+            blocks,
+            is_floating,
+        } => {
+            assert!(*is_floating);
+            match &blocks[0] {
+                WordBlock::Paragraph(tp) => {
+                    assert_eq!(tp.text, "TextBoxNote");
+                    assert_eq!(tp.heading_level, None);
+                }
+                other => panic!("expected textbox paragraph, got {other:?}"),
+            }
+        }
+        other => panic!("expected textbox, got {other:?}"),
+    }
+}
+
+#[test]
+fn f05_f19_f25_footnotes_rid_collision_negative_id_and_multi_equation_omml_png() {
+    let footnotes = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:footnotes xmlns:w="{W_NS}" xmlns:r="{R_NS}">
+  <w:footnote w:type="separator" w:id="-1"><w:p><w:r><w:t>SEP_SKIP</w:t></w:r></w:p></w:footnote>
+  <w:footnote w:id="0"><w:p><w:hyperlink r:id="rId1"><w:r><w:t>ZeroNoteLink</w:t></w:r></w:hyperlink></w:p></w:footnote>
+  <w:footnote w:type="normal" w:id="-5"><w:p><w:r><w:t>NegativeNormalNote</w:t></w:r></w:p></w:footnote>
+</w:footnotes>"#
+    );
+    let fn_rels = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://footnote.example.com/" TargetMode="External"/>
+</Relationships>"#;
+    let doc_extra_rels = r#"
+      <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://main.example.com/" TargetMode="External"/>
+    "#;
+    let body = r#"
+      <w:p>
+        <w:hyperlink r:id="rId1"><w:r><w:t>MainLink</w:t></w:r></w:hyperlink>
+        <w:r><w:footnoteReference w:id="0"/></w:r>
+        <w:r><w:footnoteReference w:id="-5"/></w:r>
+      </w:p>
+      <w:p>
+        <m:oMathPara>
+          <m:oMath><m:f><m:num><m:r><m:t>a</m:t></m:r></m:num><m:den><m:r><m:t>b</m:t></m:r></m:den></m:f></m:oMath>
+          <m:oMath><m:sSup><m:e><m:r><m:t>x</m:t></m:r></m:e><m:sup><m:r><m:t>2</m:t></m:r></m:sup></m:sSup></m:oMath>
+        </m:oMathPara>
+        <w:r><w:t>(1.1)</w:t></w:r>
+      </w:p>
+    "#;
+
+    let bytes = make_docx(
+        body,
+        None,
+        None,
+        Some(&footnotes),
+        doc_extra_rels,
+        &[("word/_rels/footnotes.xml.rels", fn_rels.as_bytes())],
+    );
+    let out = parse_docx(&bytes, &OoxmlLimits::default()).expect("parse docx");
+
+    // Verify per-part rId1 isolation (main != footnote).
+    let main_p = match &out.document.blocks[0] {
+        WordBlock::Paragraph(p) => p,
+        other => panic!("expected paragraph, got {other:?}"),
+    };
+    assert_eq!(main_p.hyperlinks[0].url, "https://main.example.com/");
+    assert_eq!(main_p.footnote_refs, vec![0, -5]);
+
+    assert_eq!(out.document.footnotes.len(), 2);
+    assert_eq!(out.document.footnotes[0].id, 0);
+    assert_eq!(out.document.footnotes[1].id, -5);
+    let fn_p = match &out.document.footnotes[0].blocks[0] {
+        WordBlock::Paragraph(p) => p,
+        other => panic!("expected fn paragraph, got {other:?}"),
+    };
+    assert_eq!(fn_p.hyperlinks[0].url, "https://footnote.example.com/");
+
+    // Verify multi-equation oMathPara is standalone-parseable (inherited xmlns) and renders offline PNG!
+    let formula = match &out.document.blocks[1] {
+        WordBlock::Formula(f) => f,
+        other => panic!("expected formula block, got {other:?}"),
+    };
+    assert_eq!(formula.equation_count, 2);
+    assert_eq!(formula.label.as_deref(), Some("(1.1)"));
+    assert!(!formula.has_unsupported_construct);
+    assert_eq!(formula.latex_equations, vec!["\\frac{a}{b}", "{x}^{2}"]);
+
+    // Standalone OMML must re-parse cleanly without the parent document XML!
+    let mut re_budget = XmlBudget::new(&OoxmlLimits::default());
+    let reparsed =
+        parse_omml_fragment(&formula.omml_xml, "standalone_omml", &mut re_budget).expect("reparse");
+    assert_eq!(reparsed.equation_count, 2);
+
+    // Offline `latex-rust` PNG rendering check!
+    let formula_renderer = LatexRustFormulaRenderer::new();
+    let png_out = formula_renderer
+        .render_formula(formula, 2 * 1024 * 1024)
+        .expect("render formula PNG");
+    assert!(png_out.bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+    assert!(png_out.width > 10 && png_out.height > 10);
+    assert_eq!(png_out.mime, "image/png");
+}
+
+#[test]
+fn f06_f14_strict_ooxml_custom_path_and_prefix_rebinding() {
+    let ct = minimal_content_types(
+        "word/main.xml",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml",
+    );
+    let root_rels = minimal_root_rels("word/main.xml", true);
+    let doc_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<foo:document xmlns:foo="http://purl.oclc.org/ooxml/wordprocessingml/main"
+              xmlns:bar="http://purl.oclc.org/ooxml/officeDocument/math">
+  <foo:body>
+    <foo:p>
+      <foo:pPr><foo:outlineLvl foo:val="0"/></foo:pPr>
+      <foo:r><foo:t>Strict Heading</foo:t></foo:r>
+    </foo:p>
+    <foo:p>
+      <foo:r><foo:t>Inline math: </foo:t></foo:r>
+      <bar:oMath><bar:r><bar:t>E=mc^2</bar:t></bar:r></bar:oMath>
+    </foo:p>
+  </foo:body>
+</foo:document>"#;
+
+    let bytes = build_zip(&[
+        ("[Content_Types].xml", ct.as_bytes()),
+        ("_rels/.rels", root_rels.as_bytes()),
+        ("word/main.xml", doc_xml.as_bytes()),
+    ]);
+    let out = parse_docx(&bytes, &OoxmlLimits::default()).expect("parse strict docx");
+    assert_eq!(out.document.main_part_path, "word/main.xml");
+    match &out.document.blocks[0] {
+        WordBlock::Paragraph(p) => {
+            assert_eq!(p.text, "Strict Heading");
+            assert_eq!(p.heading_level, Some(1));
+        }
+        other => panic!("expected heading, got {other:?}"),
+    }
+    match &out.document.blocks[1] {
+        WordBlock::Paragraph(p) => assert_eq!(p.text, "Inline math: E=mc^2"),
+        other => panic!("expected math para, got {other:?}"),
+    }
+}
+
+#[test]
+fn f13_f15_multi_encoding_and_markup_compatibility() {
+    // 1. UTF-16LE with BOM XML document.
+    let utf8_doc = format!(
+        r#"<?xml version="1.0" encoding="UTF-16"?><w:document xmlns:w="{W_NS}"><w:body><w:p><w:r><w:t>UTF16 中文 OK</w:t></w:r></w:p></w:body></w:document>"#
+    );
+    let mut utf16le = vec![0xFFu8, 0xFEu8];
+    for u in utf8_doc.encode_utf16() {
+        utf16le.extend_from_slice(&u.to_le_bytes());
+    }
+    let ct = minimal_content_types(
+        "word/document.xml",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml",
+    );
+    let root_rels = minimal_root_rels("word/document.xml", false);
+    let bytes = build_zip(&[
+        ("[Content_Types].xml", ct.as_bytes()),
+        ("_rels/.rels", root_rels.as_bytes()),
+        ("word/document.xml", &utf16le),
+    ]);
+    let out = parse_docx(&bytes, &OoxmlLimits::default()).expect("parse utf16le docx");
+    match &out.document.blocks[0] {
+        WordBlock::Paragraph(p) => assert_eq!(p.text, "UTF16 中文 OK"),
+        other => panic!("expected paragraph, got {other:?}"),
+    }
+
+    // 2. ISO/IEC 29500-3 Markup Compatibility: unknown Choice -> Fallback; mc:Ignorable + mc:ProcessContent.
+    let mc_body = r#"
+      <w:p xmlns:unk="http://example.com/unknown-ext" mc:Ignorable="unk" mc:ProcessContent="unk:unwrapMe">
+        <mc:AlternateContent>
+          <mc:Choice Requires="unk"><w:r><w:t>WRONG_CHOICE</w:t></w:r></mc:Choice>
+          <mc:Fallback><w:r><w:t>RIGHT_FALLBACK </w:t></w:r></mc:Fallback>
+        </mc:AlternateContent>
+        <unk:dropMe><w:r><w:t>SHOULD_DROP</w:t></w:r></unk:dropMe>
+        <unk:unwrapMe><w:r><w:t>UNWRAPPED_OK</w:t></w:r></unk:unwrapMe>
+      </w:p>
+    "#;
+    let mc_bytes = make_docx(mc_body, None, None, None, "", &[]);
+    let mc_out = parse_docx(&mc_bytes, &OoxmlLimits::default()).expect("parse mc docx");
+    match &mc_out.document.blocks[0] {
+        WordBlock::Paragraph(p) => assert_eq!(p.text, "RIGHT_FALLBACK UNWRAPPED_OK"),
+        other => panic!("expected paragraph, got {other:?}"),
+    }
+
+    // 3. mc:MustUnderstand with unsupported prefix must fail fast!
+    let must_understand_body = r#"<w:p xmlns:unk="http://example.com/unknown-ext" mc:MustUnderstand="unk"><w:r><w:t>Fail</w:t></w:r></w:p>"#;
+    let must_understand_bytes = make_docx(must_understand_body, None, None, None, "", &[]);
+    assert!(matches!(
+        parse_docx(&must_understand_bytes, &OoxmlLimits::default()),
+        Err(OoxmlError::XmlError { .. })
+    ));
+}
+
+#[test]
+fn f07_f10_f11_f12_f22_f23_security_budgets_and_cfb_discrimination() {
+    // 1. Macro-enabled `.docm` Content Type rejected.
+    let docm_ct = minimal_content_types(
+        "word/document.xml",
+        "application/vnd.ms-word.document.macroEnabled.main+xml",
+    );
+    let root_rels = minimal_root_rels("word/document.xml", false);
+    let docm_bytes = build_zip(&[
+        ("[Content_Types].xml", docm_ct.as_bytes()),
+        ("_rels/.rels", root_rels.as_bytes()),
+        ("word/document.xml", b"<w:document/>"),
+    ]);
+    assert!(matches!(
+        parse_docx(&docm_bytes, &OoxmlLimits::default()),
+        Err(OoxmlError::UnsupportedContentType(_))
+    ));
+
+    // 2. XML depth budget enforced cleanly (iterative, no stack overflow).
+    let mut deep_xml = format!(
+        r#"<?xml version="1.0"?><w:document xmlns:w="{W_NS}"><w:body>"#
+    );
+    for _ in 0..300 {
+        deep_xml.push_str("<w:sdt><w:sdtContent>");
+    }
+    deep_xml.push_str("<w:p><w:r><w:t>deep</w:t></w:r></w:p>");
+    for _ in 0..300 {
+        deep_xml.push_str("</w:sdtContent></w:sdt>");
+    }
+    deep_xml.push_str("</w:body></w:document>");
+    let ct = minimal_content_types(
+        "word/document.xml",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml",
+    );
+    let deep_bytes = build_zip(&[
+        ("[Content_Types].xml", ct.as_bytes()),
+        ("_rels/.rels", root_rels.as_bytes()),
+        ("word/document.xml", deep_xml.as_bytes()),
+    ]);
+    assert!(matches!(
+        parse_docx(&deep_bytes, &OoxmlLimits::default()),
+        Err(OoxmlError::BudgetExceeded {
+            kind: "xml_depth",
+            ..
+        })
+    ));
+
+    // 3. DOCTYPE rejected.
+    let xxe_doc = format!(
+        r#"<?xml version="1.0"?><!DOCTYPE foo [<!ENTITY xxe "pwn">]><w:document xmlns:w="{W_NS}"><w:body/></w:document>"#
+    );
+    let xxe_bytes = build_zip(&[
+        ("[Content_Types].xml", ct.as_bytes()),
+        ("_rels/.rels", root_rels.as_bytes()),
+        ("word/document.xml", xxe_doc.as_bytes()),
+    ]);
+    assert!(matches!(
+        parse_docx(&xxe_bytes, &OoxmlLimits::default()),
+        Err(OoxmlError::XmlError { .. })
+    ));
+
+    // 4. ZIP entry path traversal rejected.
+    let evil_zip = build_zip(&[
+        ("[Content_Types].xml", ct.as_bytes()),
+        ("_rels/.rels", root_rels.as_bytes()),
+        ("../evil.xml", b"<x/>"),
+    ]);
+    assert!(matches!(
+        parse_docx(&evil_zip, &OoxmlLimits::default()),
+        Err(OoxmlError::UnsafePath { .. })
+    ));
+
+    // 5. OPC relationship out-of-root dot-segment climb rejected while valid `../media/ok.png` succeeds.
+    let bad_rel = r#"<Relationship Id="rBad" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../../outside.png"/>"#;
+    let body_bad_rel = r#"<w:p><w:r><w:drawing><wp:inline><wp:docPr id="1" name="x"/><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:blipFill><a:blip r:embed="rBad"/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>"#;
+    let bad_rel_bytes = make_docx(body_bad_rel, None, None, None, bad_rel, &[]);
+    assert!(matches!(
+        parse_docx(&bad_rel_bytes, &OoxmlLimits::default()),
+        Err(OoxmlError::UnsafePath { .. })
+    ));
+
+    // 6. CFB magic bytes without EncryptionInfo/EncryptedPackage -> LegacyCfb;
+    //    real minimal CFB containing EncryptionInfo + EncryptedPackage -> EncryptedOoxml.
+    let mut plain_cfb = vec![0u8; 1024];
+    plain_cfb[..8].copy_from_slice(&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]);
+    assert!(matches!(
+        parse_docx(&plain_cfb, &OoxmlLimits::default()),
+        Err(OoxmlError::LegacyCfb)
+    ));
+
+    let enc_cfb = build_minimal_encrypted_ooxml_cfb();
+    assert!(matches!(
+        parse_docx(&enc_cfb, &OoxmlLimits::default()),
+        Err(OoxmlError::EncryptedOoxml)
+    ));
+
+    // 7. Image normalization skips ≤4px spacer and normalizes real PNG + preview rendition.
+    let spacer = tiny_png(2, 2);
+    assert!(matches!(
+        normalize_embedded_image(&spacer, "word/media/spacer.png", 1024 * 1024),
+        Err(ImageSkipReason::DecorativeSpacer { .. })
+    ));
+    let real_img = tiny_png(64, 48);
+    let norm =
+        normalize_embedded_image(&real_img, "word/media/real.png", 1024 * 1024).expect("normalize");
+    assert_eq!(norm.width, 64);
+    assert_eq!(norm.height, 48);
+    let (_preview_bytes, pw, ph, downscaled) =
+        render_preview_image(&norm.bytes, 1024 * 1024, 32).expect("preview");
+    assert!(pw <= 32 && ph <= 32 && downscaled);
+
+    // 8. Check HashMap unused import warning avoidance: verify make_standalone_omml with HashMap.
+    let mut ns_map = HashMap::new();
+    ns_map.insert("m".to_owned(), M_NS.to_owned());
+    let standalone = zg_ooxml::docx::math::make_standalone_omml("<m:oMath/>", &ns_map);
+    assert!(standalone.contains(M_NS));
+}
+
+/// Build a valid minimal v3 (512-byte sector) OLE2/CFB container with directory entries
+/// `Root Entry`, `EncryptionInfo`, and `EncryptedPackage`.
+fn build_minimal_encrypted_ooxml_cfb() -> Vec<u8> {
+    // Header (512B) + Sector 0 (FAT, 512B) + Sector 1 (Directory, 512B) = 1536 bytes.
+    let mut buf = vec![0u8; 1536];
+    // CFB signature
+    buf[0..8].copy_from_slice(&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]);
+    // Minor/Major version 3.62, byte order little-endian, sector shift 9 (512B)
+    buf[24..26].copy_from_slice(&0x003Eu16.to_le_bytes());
+    buf[26..28].copy_from_slice(&0x0003u16.to_le_bytes());
+    buf[28..30].copy_from_slice(&0xFFFEu16.to_le_bytes());
+    buf[30..32].copy_from_slice(&9u16.to_le_bytes());
+    // First directory sector = 1
+    buf[48..52].copy_from_slice(&1u32.to_le_bytes());
+    // DIFAT[0] = sector 0 (FAT), remaining DIFAT = FREESECT (0xFFFFFFFF)
+    buf[76..80].copy_from_slice(&0u32.to_le_bytes());
+    for i in 1..109 {
+        let off = 76 + i * 4;
+        buf[off..off + 4].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+    }
+    // Sector 0 (FAT): entry 0 = FATSECT (0xFFFFFFFD), entry 1 = ENDOFCHAIN (0xFFFFFFFE)
+    let fat = &mut buf[512..1024];
+    fat[0..4].copy_from_slice(&0xFFFF_FFFDu32.to_le_bytes());
+    fat[4..8].copy_from_slice(&0xFFFF_FFFEu32.to_le_bytes());
+    for i in 2..128 {
+        fat[i * 4..i * 4 + 4].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+    }
+    // Sector 1 (Directory): 3 entries of 128 bytes each.
+    let write_dir_entry = |slot: &mut [u8], name: &str, obj_type: u8| {
+        let mut utf16: Vec<u16> = name.encode_utf16().collect();
+        utf16.push(0);
+        for (idx, u) in utf16.iter().enumerate() {
+            slot[idx * 2..idx * 2 + 2].copy_from_slice(&u.to_le_bytes());
+        }
+        let byte_len = u16::try_from(utf16.len() * 2).expect("name len");
+        slot[64..66].copy_from_slice(&byte_len.to_le_bytes());
+        slot[66] = obj_type;
+    };
+    write_dir_entry(&mut buf[1024..1152], "Root Entry", 5);
+    write_dir_entry(&mut buf[1152..1280], "EncryptionInfo", 2);
+    write_dir_entry(&mut buf[1280..1408], "EncryptedPackage", 2);
+    buf
+}

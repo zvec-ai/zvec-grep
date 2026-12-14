@@ -229,10 +229,7 @@ pub(super) fn write_symbols(
             );
             let id = EntityId::new(file_id, &content, &source_range).expect("entity identity");
             let fragments = (0..2)
-                .map(|ordinal| EntityFragment {
-                    id: FragmentId::new(&id, ordinal),
-                    range: Range::Full,
-                })
+                .map(|ordinal| EntityFragment::simple(FragmentId::new(&id, ordinal), Range::Full))
                 .collect();
             Entity::new(
                 id,
@@ -277,7 +274,7 @@ pub(super) fn write_symbols(
                 vector: vec![1.0, 0.0, 0.0],
                 fts_text: match entity.content() {
                     Content::Text(text) | Content::Code(text) => text.clone(),
-                    Content::Image(_) => unreachable!("text fixture"),
+                    Content::Image(_) | Content::MediaRef(_) => unreachable!("text fixture"),
                 },
             })
         })

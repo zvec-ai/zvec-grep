@@ -43,6 +43,8 @@ const RECALL_MIN_TARGET_CANDIDATES: usize = 50;
 #[derive(Clone, Debug)]
 pub(crate) struct SearchPlan {
     pub routes: Vec<SearchRoute>,
+    /// Optional pre-fuse query-group IDs aligned with `routes` (preserves group identity under `--fuse`).
+    pub route_group_ids: Vec<String>,
     pub limit: Option<usize>,
     pub retain_covered_hits: bool,
     pub trace: bool,
@@ -64,11 +66,29 @@ pub(crate) struct ResolvedSearchRoute {
     pub id: String,
     pub mode: SearchRouteMode,
     pub query: String,
+    pub original_group_id: Option<String>,
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct SearchEvidence {
     pub fragment: EntityFragment,
+    pub path: SearchRouteMode,
+    pub route_id: String,
+    pub query: String,
+    pub original_group_id: Option<String>,
+}
+
+impl SearchEvidence {
+    #[cfg(test)]
+    pub(crate) fn simple(fragment: EntityFragment) -> Self {
+        Self {
+            fragment,
+            path: SearchRouteMode::Fts,
+            route_id: "fts".to_owned(),
+            query: String::new(),
+            original_group_id: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -179,6 +199,8 @@ struct InternalEvidence {
     hit: StorageSearchHit,
     path: SearchRouteMode,
     route_id: String,
+    query: String,
+    original_group_id: Option<String>,
     rank: usize,
 }
 
@@ -212,7 +234,7 @@ async fn search_with_stage_trace(
     }
     let total_started = Instant::now();
     let plan_started = Instant::now();
-    let routes = resolve_routes(&plan.routes)?;
+    let routes = resolve_routes(&plan.routes, &plan.route_group_ids)?;
     validate_modified_range(&plan)?;
     let selection = plan.group_selection();
     let limit = selection.limit;
@@ -312,7 +334,10 @@ async fn search_with_stage_trace(
     })
 }
 
-fn resolve_routes(routes: &[SearchRoute]) -> Result<Vec<ResolvedSearchRoute>, EngineError> {
+fn resolve_routes(
+    routes: &[SearchRoute],
+    route_group_ids: &[String],
+) -> Result<Vec<ResolvedSearchRoute>, EngineError> {
     if routes.is_empty() {
         return Err(EngineError::invalid_argument(
             "search plan requires at least one route",
@@ -343,6 +368,7 @@ fn resolve_routes(routes: &[SearchRoute]) -> Result<Vec<ResolvedSearchRoute>, En
                 },
                 mode: route.mode,
                 query: query.to_owned(),
+                original_group_id: route_group_ids.get(index).cloned(),
             })
         })
         .collect()
@@ -445,11 +471,33 @@ fn collect_adaptive_recall(
             }
             add_recall_hits(candidates, &hits, route)?;
         }
-        if candidates.len() >= target || !saturated || depth >= RECALL_MAX_DEPTH {
+        if effective_candidate_count(candidates, limit) >= target
+            || !saturated
+            || depth >= RECALL_MAX_DEPTH
+        {
             return Ok(());
         }
         depth = (depth * RECALL_GROWTH_FACTOR).min(RECALL_MAX_DEPTH);
     }
+}
+
+/// Count effective candidates for adaptive recall stopping (v2.2 §7.1 / T23).
+///
+/// Caps each file's contribution to `per_file_cap` so a single Word chapter containing 100
+/// media/formula entities sharing the same heading cannot prematurely satisfy `target` and
+/// starve relevant hits in other documents.
+fn effective_candidate_count(candidates: &HashMap<EntityId, Candidate>, limit: usize) -> usize {
+    let per_file_cap = limit.max(4);
+    let mut per_file: HashMap<FileId, usize> = HashMap::new();
+    let mut total = 0usize;
+    for candidate in candidates.values() {
+        let count = per_file.entry(candidate.file_id).or_default();
+        if *count < per_file_cap {
+            *count += 1;
+            total += 1;
+        }
+    }
+    total
 }
 
 fn build_recall_routes(
@@ -490,6 +538,7 @@ fn build_recall_routes(
                     id: format!("{logical_id}.prefer-symbol"),
                     mode: SearchRouteMode::Fts,
                     query: route.query.clone(),
+                    original_group_id: route.original_group_id.clone(),
                 },
                 filter: Some(symbol_filter),
                 vector_route_id: None,
@@ -542,6 +591,8 @@ fn add_recall_hits(
                 hit: hit.clone(),
                 path: route.mode,
                 route_id: route.id.clone(),
+                query: route.query.clone(),
+                original_group_id: route.original_group_id.clone(),
                 rank,
             });
         }
@@ -675,6 +726,10 @@ fn candidate_to_hit(
         }
         loaded_evidence.push(SearchEvidence {
             fragment: fragment.clone(),
+            path: evidence.path,
+            route_id: evidence.route_id,
+            query: evidence.query,
+            original_group_id: evidence.original_group_id,
         });
     }
     if loaded_evidence.is_empty() {
@@ -1118,9 +1173,11 @@ mod tests {
                         .chain(&self.vector)
                         .filter(|found| found.hit.entity_id == hit.entity_id)
                         .filter(|found| seen.insert(found.hit.document_id.clone()))
-                        .map(|found| EntityFragment {
-                            id: FragmentId::from_string(found.hit.document_id.clone()),
-                            range: Range::Full,
+                        .map(|found| {
+                            EntityFragment::simple(
+                                FragmentId::from_string(found.hit.document_id.clone()),
+                                Range::Full,
+                            )
                         })
                         .collect();
                     stored.entity = Entity::new(
@@ -1519,6 +1576,7 @@ mod tests {
                 id: id.to_owned(),
                 mode: SearchRouteMode::Fts,
                 query: query.to_owned(),
+                original_group_id: None,
             },
             filter: None,
             vector_route_id: None,
@@ -1742,6 +1800,8 @@ mod tests {
                         hit: hit.hit.clone(),
                         path: SearchRouteMode::Fts,
                         route_id: "fts".to_owned(),
+                        query: String::new(),
+                        original_group_id: None,
                         rank: rank + 1,
                     })
                     .collect(),
@@ -2590,6 +2650,77 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn t23_adaptive_recall_expands_past_single_file_formula_spam_to_reach_other_docs() {
+        // File 1 has 210 formula entities filling the entire initial recall depth (200);
+        // File 2 has a relevant hit at index 210. Adaptive recall MUST NOT stop at depth=200
+        // because File 1's effective candidate contribution is capped (T23)!
+        let spam_file = file(1, "formulas.docx", 100);
+        let other_file = file(2, "target.docx", 100);
+        let mut storage = pushdown_storage();
+        storage.files = vec![spam_file.clone(), other_file.clone()];
+        let mut fts_hits = Vec::new();
+        for i in 0..210u32 {
+            let content = Content::Text(format!("formula item {i}"));
+            let range = Range::Byte(
+                crate::domain::ByteRange::new(u64::from(i), u64::from(i) + 1).expect("range"),
+            );
+            let id = EntityId::new(spam_file.id(), &content, &range).expect("id");
+            let frag = EntityFragment::simple(FragmentId::new(&id, 0), Range::Full);
+            let entity = Entity::new(id, spam_file.id(), range, content, None, vec![frag])
+                .expect("entity");
+            let stored = StoredEntity {
+                entity,
+                file: spam_file.clone(),
+            };
+            fts_hits.push(hit(
+                &stored,
+                0,
+                StorageSearchPath::Fts,
+                1.0 - f64::from(i) * 0.001,
+            ));
+            storage
+                .entities
+                .insert(stored.entity.id().as_str().to_owned(), stored);
+        }
+        let target_content = Content::Text("distinct relevant document hit".to_owned());
+        let target_range = Range::Full;
+        let target_id =
+            EntityId::new(other_file.id(), &target_content, &target_range).expect("id");
+        let target_frag = EntityFragment::simple(FragmentId::new(&target_id, 0), Range::Full);
+        let target_entity = Entity::new(
+            target_id.clone(),
+            other_file.id(),
+            target_range,
+            target_content,
+            None,
+            vec![target_frag],
+        )
+        .expect("entity");
+        let target_stored = StoredEntity {
+            entity: target_entity,
+            file: other_file,
+        };
+        fts_hits.push(hit(&target_stored, 0, StorageSearchPath::Fts, 0.5));
+        storage
+            .entities
+            .insert(target_stored.entity.id().as_str().to_owned(), target_stored);
+        storage.fts.insert("formula".to_owned(), fts_hits);
+
+        let mut request = plan(vec![SearchRoute {
+            mode: SearchRouteMode::Fts,
+            query: "formula".to_owned(),
+        }]);
+        request.limit = Some(300);
+        let res = search_workspace_index(Path::new("/workspace"), request, &storage, &[])
+            .await
+            .expect("search");
+        assert!(
+            res.hits.iter().any(|h| h.entity.id() == &target_id),
+            "T23: adaptive recall must expand past 200 single-file entities to reach target.docx"
+        );
+    }
+
     fn glob_rules(patterns: &[&str]) -> Vec<GlobRule> {
         patterns
             .iter()
@@ -2603,6 +2734,7 @@ mod tests {
     fn plan(routes: Vec<SearchRoute>) -> SearchPlan {
         SearchPlan {
             routes,
+            route_group_ids: Vec::new(),
             limit: Some(10),
             retain_covered_hits: false,
             trace: true,
@@ -2652,10 +2784,7 @@ mod tests {
         );
         let content = content_kind(text.to_owned());
         let id = EntityId::new(file.id(), &content, &source_range).expect("entity id");
-        let fragment = EntityFragment {
-            id: FragmentId::new(&id, 0),
-            range: Range::Full,
-        };
+        let fragment = EntityFragment::simple(FragmentId::new(&id, 0), Range::Full);
         StoredEntity {
             entity: Entity::new(
                 id,
@@ -2680,10 +2809,7 @@ mod tests {
                 path,
                 score,
             },
-            fragment: EntityFragment {
-                id: fragment_id,
-                range: Range::Full,
-            },
+            fragment: EntityFragment::simple(fragment_id, Range::Full),
         }
     }
 }

@@ -42,6 +42,8 @@ pub(super) struct EntityMatches {
     pub hits: Vec<LexicalMatch>,
     path: PathBuf,
     status: ContextItemStatus,
+    file: crate::domain::FileRecord,
+    workspace: Option<std::sync::Arc<crate::domain::Workspace>>,
     entity: Entity,
 }
 
@@ -134,9 +136,13 @@ async fn search_workspace(
     .await?;
     let (root, paths, request) = (root.to_path_buf(), paths.to_vec(), request.clone());
     tokio::task::spawn_blocking(move || {
-        let run = |storage: &IndexStore| search_store(storage, &root, &paths, &request);
+        let run = |storage: &IndexStore, workspace: Option<&std::sync::Arc<crate::domain::Workspace>>| {
+            search_store(storage, &root, workspace, &paths, &request)
+        };
         let _lock = match source {
-            ReadSource::Writer { lease, .. } => return run(&lease.session.storage),
+            ReadSource::Writer { lease, .. } => {
+                return run(&lease.session.storage, Some(&lease.session.workspace));
+            }
             ReadSource::Read(lock) => lock,
         };
         let Some(workspace) = read_workspace_manifest(&root, &layout)?
@@ -148,7 +154,8 @@ async fn search_workspace(
             });
         };
         let lease = ReadSessionLease::for_workspace(&workspace, None)?;
-        let result = run(lease.storage());
+        let ws_arc = std::sync::Arc::new(workspace);
+        let result = run(lease.storage(), Some(&ws_arc));
         let close = lease.close();
         let result = result?;
         close?;
@@ -161,6 +168,7 @@ async fn search_workspace(
 fn search_store(
     storage: &IndexStore,
     root: &Path,
+    workspace: Option<&std::sync::Arc<crate::domain::Workspace>>,
     paths: &[PathBuf],
     request: &LexicalSearchRequest,
 ) -> EngineResult<SearchResult> {
@@ -199,6 +207,13 @@ fn search_store(
         entities.sort_by_key(|entity| entity.source_byte_offsets().map(|(start, _)| start));
         let mut state = ExtractedFileState::default();
         for entity in entities {
+            // Skip retrieval-only Word proxy entities (alt_text / OMML linear) during `--rg` (T13).
+            if matches!(
+                entity.metadata(),
+                Some(crate::domain::EntityMetadata::Word(word)) if word.retrieval_only
+            ) {
+                continue;
+            }
             if let Content::Text(text) | Content::Code(text) = entity.content() {
                 let source_start = entity
                     .source_byte_offsets()
@@ -212,6 +227,8 @@ fn search_store(
                         hits,
                         path: path.clone(),
                         status,
+                        file: file.clone(),
+                        workspace: workspace.cloned(),
                         entity,
                     });
                 }
@@ -235,12 +252,15 @@ pub(super) fn context_items(
         .collect()
 }
 
+#[allow(clippy::too_many_lines)]
 fn context_item(
     request: &LexicalSearchRequest,
     matches: EntityMatches,
 ) -> EngineResult<ContextItem> {
     let EntityMatches {
         entity,
+        file,
+        workspace,
         hits,
         path,
         relative_path,
@@ -295,6 +315,12 @@ fn context_item(
     } else {
         selection.clone()
     };
+    let word_metadata = match entity.metadata() {
+        Some(meta @ crate::domain::EntityMetadata::Word(_)) => Some(meta.clone()),
+        _ => None,
+    };
+    let word_media =
+        crate::api::media::context_media_for_entity(workspace.as_deref(), &file, &entity);
     Ok(ContextItem {
         kind: ContextItemKind::LexicalMatch,
         rank: 0,
@@ -306,20 +332,28 @@ fn context_item(
         match_ranges: hits
             .iter()
             .flat_map(|item| item.match_ranges.iter())
-            .map(|r| project(r.start_byte_offset()..r.end_byte_offset()))
+            .map(|r| {
+                ContentRange::project_match_text(
+                    &entity,
+                    r.start_byte_offset()..r.end_byte_offset(),
+                )
+            })
             .collect::<EngineResult<_>>()?,
         content_windows: windows
             .into_iter()
             .map(project)
             .collect::<EngineResult<_>>()?,
         pdf_boxes: crate::api::context::result::PdfBox::from_entity(&entity),
+        media: word_media,
+        retrieval_evidence: Vec::new(),
+        embedding_truncated: false,
         content: text[start..end].to_owned(),
         outline: None,
         content_role: Some(ContextContentRole::Source),
         status,
         score: None,
         matched_by: MatchedBy::Lexical,
-        metadata: None,
+        metadata: word_metadata,
         entity_id: Some(entity.id().as_str().to_owned()),
         container: None,
         trace: None,

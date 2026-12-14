@@ -279,6 +279,7 @@ fn may_initialize_metal(plan: &CliPlan) -> bool {
         )
         | CliPlan::Files { .. }
         | CliPlan::Relationships { .. }
+        | CliPlan::ReadMedia { .. }
         | CliPlan::Status { .. }
         | CliPlan::Auth(_)
         | CliPlan::Config(_)
@@ -319,12 +320,19 @@ async fn execute_plan(plan: CliPlan) -> Result<ExitCode, Box<dyn Error>> {
             home,
             request,
         } => execute_relationships(direction, mode, home.as_deref(), request, color).await,
+        CliPlan::ReadMedia {
+            mode,
+            home,
+            request,
+            output,
+        } => execute_read_media(mode, home.as_deref(), request, output.as_deref()).await,
         CliPlan::Query {
             mode,
             home,
             request,
             path_lookup,
             prompt_for_missing_index,
+            export_media,
             output,
         } => {
             Box::pin(execute_request(
@@ -333,6 +341,7 @@ async fn execute_plan(plan: CliPlan) -> Result<ExitCode, Box<dyn Error>> {
                 *request,
                 path_lookup,
                 prompt_for_missing_index,
+                export_media.as_deref(),
                 output,
             ))
             .await
@@ -649,12 +658,133 @@ async fn execute_relationships(
     Ok(())
 }
 
+async fn execute_read_media(
+    mode: ClientMode,
+    home: Option<&Path>,
+    request: zg_engine::api::media::ReadMediaOptions,
+    output: Option<&Path>,
+) -> Result<(), Box<dyn Error>> {
+    let media = fetch_media(mode, home, request).await?;
+    let mut stdout = zg_cli::stdout();
+    if let Some(dest) = output {
+        if let Some(parent) = dest.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(dest, &media.bytes)?;
+        writeln!(
+            stdout,
+            "Saved {} ({}, {}x{}, {} bytes, resized={}) -> {}",
+            media.occurrence_id,
+            media.mime,
+            media.width,
+            media.height,
+            media.byte_size,
+            media.resized,
+            dest.display()
+        )?;
+    } else {
+        writeln!(
+            stdout,
+            "file: {}\noccurrence: {}\nmime: {}\ndimensions: {}x{}\nbytes: {}\nresized: {}",
+            media.relative_path.display(),
+            media.occurrence_id,
+            media.mime,
+            media.width,
+            media.height,
+            media.byte_size,
+            media.resized
+        )?;
+    }
+    Ok(())
+}
+
+async fn fetch_media(
+    mode: ClientMode,
+    home: Option<&Path>,
+    request: zg_engine::api::media::ReadMediaOptions,
+) -> Result<zg_engine::api::media::ReadMediaResult, Box<dyn Error>> {
+    if use_server(mode, home).await? {
+        let home = zg_daemon::resolve_home(home.map(Path::to_owned))?;
+        let reply = zg_daemon::execute_command(&home, DaemonCommand::ReadMedia(request)).await?;
+        let DaemonReply::ReadMedia(result) = reply else {
+            return Err(protocol_mismatch("read_media"));
+        };
+        Ok(*result)
+    } else {
+        let engine = ZvecGrep::new();
+        let result = engine.read_media(request).await;
+        engine.close();
+        Ok(result?)
+    }
+}
+
+async fn export_result_media(
+    result: &zg_engine::api::context::ContextResult,
+    export_dir: &Path,
+    server: bool,
+    home: Option<&Path>,
+) -> Result<(), Box<dyn Error>> {
+    std::fs::create_dir_all(export_dir)?;
+    let mut seen_shas = std::collections::HashSet::new();
+    let mut exported = 0usize;
+    let mode = if server {
+        ClientMode::Server
+    } else {
+        ClientMode::Direct
+    };
+    let mut stderr = io::stderr().lock();
+    for item in &result.items {
+        for media in &item.media {
+            let Some(handle) = media.handle.as_deref() else {
+                continue;
+            };
+            if let Some(sha) = media.blob_sha256.as_deref()
+                && !seen_shas.insert(sha.to_owned())
+            {
+                continue;
+            }
+            let fetched = fetch_media(
+                mode,
+                home,
+                zg_engine::api::media::ReadMediaOptions {
+                    root: Some(result.root.clone()),
+                    handle: handle.to_owned(),
+                    rendition: zg_engine::api::media::MediaRendition::Persisted,
+                    max_bytes: None,
+                    max_dimension: None,
+                },
+            )
+            .await?;
+            let ext = match fetched.mime.as_str() {
+                "image/jpeg" => "jpg",
+                "image/webp" => "webp",
+                _ => "png",
+            };
+            exported += 1;
+            let safe_occ = fetched.occurrence_id.replace(':', "_");
+            let dest = export_dir.join(format!("{exported:02}_{safe_occ}.{ext}"));
+            std::fs::write(&dest, &fetched.bytes)?;
+            writeln!(
+                stderr,
+                "exported media #{exported}: {} ({}) -> {}",
+                fetched.occurrence_id,
+                fetched.relative_path.display(),
+                dest.display()
+            )?;
+        }
+    }
+    Ok(())
+}
+
 async fn execute_request(
     mode: ClientMode,
     home: Option<&Path>,
     mut request: ContextOptions,
     path_lookup: bool,
     prompt_for_missing_index: bool,
+    export_media: Option<&Path>,
     output: zg_cli::OutputOptions,
 ) -> Result<(), Box<dyn Error>> {
     if path_lookup {
@@ -687,12 +817,12 @@ async fn execute_request(
         if mode == ClientMode::Server {
             debug!("managed --rg remains local in server mode");
         }
-        return execute_direct_context(request, output).await;
+        return execute_direct_context(request, export_media, output).await;
     }
     let server = use_server(mode, home).await?;
     zg_cli::finalize_refresh(&mut request, server);
     authorize_query(&mut request, server, home).await?;
-    match execute_context(request.clone(), server, home, output).await {
+    match execute_context(request.clone(), server, home, export_media, output).await {
         Err(error) if is_engine_error(error.as_ref(), EngineError::NOT_FOUND) => {
             // Probing first would block searches that can borrow an active writer.
             if !ensure_query_index(&mut request, server, home, prompt_for_missing_index, output)
@@ -701,7 +831,7 @@ async fn execute_request(
                 return Err(error);
             }
             authorize_query(&mut request, server, home).await?;
-            execute_context(request, server, home, output).await
+            execute_context(request, server, home, export_media, output).await
         }
         result => result,
     }
@@ -733,11 +863,12 @@ async fn execute_context(
     request: ContextOptions,
     server: bool,
     home: Option<&Path>,
+    export_media: Option<&Path>,
     output: zg_cli::OutputOptions,
 ) -> Result<(), Box<dyn Error>> {
     if server {
-        let home = zg_daemon::resolve_home(home.map(Path::to_owned))?;
-        let reply = zg_daemon::execute_command(&home, DaemonCommand::Context(request)).await?;
+        let home_dir = zg_daemon::resolve_home(home.map(Path::to_owned))?;
+        let reply = zg_daemon::execute_command(&home_dir, DaemonCommand::Context(request)).await?;
         let DaemonReply::Context(reply) = reply else {
             return Err(protocol_mismatch("context"));
         };
@@ -748,6 +879,9 @@ async fn execute_context(
             output,
             zg_cli::stdout_supports_ansi(),
         )?;
+        if let Some(dir) = export_media {
+            export_result_media(result, dir, true, home).await?;
+        }
         if output.workspace_status == zg_cli::WorkspaceStatus::Check {
             // The daemon reports watcher and hit evidence. Cached scan counts may predate this read.
             writeln!(
@@ -765,7 +899,7 @@ async fn execute_context(
         let _ = write_stage_traces(result);
         return Ok(());
     }
-    execute_direct_context(request, output).await
+    execute_direct_context(request, export_media, output).await
 }
 
 async fn ensure_query_index(
@@ -1115,6 +1249,7 @@ async fn grant_authorization(
 
 async fn execute_direct_context(
     mut request: ContextOptions,
+    export_media: Option<&Path>,
     output: zg_cli::OutputOptions,
 ) -> Result<(), Box<dyn Error>> {
     // A short-lived direct process cannot retain a background refresh job.
@@ -1131,6 +1266,9 @@ async fn execute_direct_context(
         zg_cli::stdout_supports_ansi(),
     )?;
     stdout.flush()?;
+    if let Some(dir) = export_media {
+        export_result_media(&result, dir, false, None).await?;
+    }
     zg_cli::write_context_status_with_options(
         io::stderr().lock(),
         &result,

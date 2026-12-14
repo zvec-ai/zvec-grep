@@ -3,24 +3,42 @@
 //! are available.
 use super::{
     ChunkOptions, ExtractionOutput, TextSource,
-    extractors::pdf::{PdfExtractionPort, PdfExtractionService, PdfMarkdownSource},
+    extractors::{
+        pdf::{PdfExtractionPort, PdfExtractionService, PdfMarkdownSource},
+        word::{WordExtractionPort, WordExtractionService, WordPreparedSource},
+    },
 };
 use crate::{
     EngineError, ErrorReport,
-    domain::{FileCategory, FileFormat, ImageContent, SourcePath, model::ModelProgress},
+    domain::{
+        FileCategory, FileFormat, ImageContent, SourcePath, is_supported_word_source,
+        model::ModelProgress,
+    },
     models::{LayoutModelConfig, ModelRuntimeManager},
     utils::{DecodeFailure, decode_index_text},
 };
-use std::{collections::HashMap, path::PathBuf, sync::Arc};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 use tokio_util::sync::CancellationToken;
 
-/// Whether file preparation supports the detected formats.
+/// Whether file preparation supports the detected formats (legacy format-only check).
+#[cfg(test)]
 pub(crate) fn supports(formats: &[FileFormat]) -> bool {
     source_kind(formats).is_some()
 }
 
+/// Unified `SourceCapability` check considering both filename/extension and detected formats.
+/// Enforces Phase-1 `.docx` admission and `~$*.docx` exclusion consistently across all paths.
+pub(crate) fn supports_path(path: &Path, formats: &[FileFormat]) -> bool {
+    source_kind_for_path(path, formats).is_some()
+}
+
 pub(crate) struct ExtractionService {
     pdf: Box<dyn PdfExtractionPort>,
+    word: Box<dyn WordExtractionPort>,
 }
 
 impl ExtractionService {
@@ -30,6 +48,7 @@ impl ExtractionService {
                 models,
                 LayoutModelConfig { cache_dir },
             )),
+            word: Box::new(WordExtractionService::new()),
         }
     }
 
@@ -41,9 +60,27 @@ impl ExtractionService {
         }
     }
 
+    pub(crate) fn word_capability_fingerprint(&self, multimodal_enabled: bool) -> String {
+        self.word.capability_fingerprint(multimodal_enabled)
+    }
+
     #[cfg(test)]
     pub(crate) fn with_pdf(pdf: impl PdfExtractionPort + 'static) -> Self {
-        Self { pdf: Box::new(pdf) }
+        Self {
+            pdf: Box::new(pdf),
+            word: Box::new(WordExtractionService::new()),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_word(word: impl WordExtractionPort + 'static) -> Self {
+        Self {
+            pdf: Box::new(PdfExtractionService::new(
+                ModelRuntimeManager::new(),
+                LayoutModelConfig { cache_dir: None },
+            )),
+            word: Box::new(word),
+        }
     }
 }
 
@@ -63,6 +100,10 @@ pub(crate) struct ExtractionOperation<'a> {
 }
 
 impl ExtractionOperation<'_> {
+    pub(crate) fn word_capability_fingerprint(&self, multimodal_enabled: bool) -> String {
+        self.service.word_capability_fingerprint(multimodal_enabled)
+    }
+
     /// Prepares a source for extraction. Returns `Ok(None)` for binary content
     /// at a text-typed path or for an empty image of a supported format.
     pub(crate) async fn prepare(
@@ -73,13 +114,14 @@ impl ExtractionOperation<'_> {
             path,
             formats,
             bytes,
+            multimodal_enabled,
             signal,
             on_progress,
         } = request;
         if signal.is_cancelled() {
             return Err(EngineError::cancelled("Source extraction cancelled"));
         }
-        let Some(kind) = source_kind(formats) else {
+        let Some(kind) = source_kind_for_path(path.as_path(), formats) else {
             return Err(EngineError::unsupported(format!(
                 "cannot index {}: unsupported source",
                 path.display()
@@ -93,6 +135,10 @@ impl ExtractionOperation<'_> {
             SourceKind::Image(format) => prepare_image(format, bytes),
             SourceKind::Pdf => self
                 .prepare_pdf(path, bytes, signal, on_progress)
+                .await
+                .map(Some),
+            SourceKind::Word => self
+                .prepare_word(path, bytes, multimodal_enabled, signal)
                 .await
                 .map(Some),
         }
@@ -137,6 +183,26 @@ impl ExtractionOperation<'_> {
         Ok(PreparedSource::Pdf(pdf))
     }
 
+    async fn prepare_word(
+        &mut self,
+        path: &SourcePath,
+        bytes: Vec<u8>,
+        multimodal_enabled: bool,
+        signal: CancellationToken,
+    ) -> Result<PreparedSource, EngineError> {
+        // Per-document Word extraction failures (encrypted, corrupt, oversized, layout timeout)
+        // NEVER insert into `self.failed`, preserving sibling documents in the same operation (T28).
+        let mut word = self
+            .service
+            .word
+            .prepare(path, bytes, multimodal_enabled, signal)
+            .await?;
+        for warning in std::mem::take(&mut word.warnings) {
+            self.record_warning(warning);
+        }
+        Ok(PreparedSource::Word(Box::new(word)))
+    }
+
     fn record_warning(&mut self, warning: String) {
         if !self.warnings.contains(&warning) {
             self.warnings.push(warning);
@@ -148,6 +214,7 @@ pub(crate) struct ExtractionRequest<'a> {
     pub path: &'a SourcePath,
     pub formats: &'a [FileFormat],
     pub bytes: Vec<u8>,
+    pub multimodal_enabled: bool,
     pub signal: CancellationToken,
     pub on_progress: Option<Arc<dyn Fn(ModelProgress) + Send + Sync>>,
 }
@@ -155,6 +222,7 @@ pub(crate) struct ExtractionRequest<'a> {
 pub(crate) enum PreparedSource {
     Text(String),
     Pdf(PdfMarkdownSource),
+    Word(Box<WordPreparedSource>),
     Image(ImageContent),
 }
 
@@ -163,7 +231,7 @@ impl PreparedSource {
         match self {
             Self::Text(text) => Some(text),
             Self::Pdf(pdf) => Some(&pdf.text),
-            Self::Image(_) => None,
+            Self::Word(_) | Self::Image(_) => None,
         }
     }
 
@@ -174,6 +242,7 @@ impl PreparedSource {
         formats: &[FileFormat],
         options: ChunkOptions,
         collect_graph: bool,
+        multimodal_enabled: bool,
     ) -> Result<ExtractionOutput, EngineError> {
         match self {
             Self::Text(text) => super::extractors::extract_text(
@@ -185,14 +254,17 @@ impl PreparedSource {
                 options,
                 collect_graph,
             ),
-            Self::Pdf(pdf) => Ok(ExtractionOutput {
-                fragments: super::extractors::extract_pdf(&pdf, options)?,
-                graph: None,
-            }),
-            Self::Image(image) => Ok(ExtractionOutput {
-                fragments: super::extractors::extract_image(image),
-                graph: None,
-            }),
+            Self::Pdf(pdf) => Ok(ExtractionOutput::simple(
+                super::extractors::extract_pdf(&pdf, options)?,
+                None,
+            )),
+            Self::Word(word) => {
+                super::extractors::extract_word(&word, options, multimodal_enabled)
+            }
+            Self::Image(image) => Ok(ExtractionOutput::simple(
+                super::extractors::extract_image(image),
+                None,
+            )),
         }
     }
 }
@@ -228,12 +300,16 @@ fn prepare_image(
 enum SourceKind {
     Text,
     Pdf,
+    Word,
     Image(FileFormat),
 }
 
 fn source_kind(formats: &[FileFormat]) -> Option<SourceKind> {
     if formats.contains(&FileFormat::Pdf) {
         return Some(SourceKind::Pdf);
+    }
+    if formats.contains(&FileFormat::Word) {
+        return Some(SourceKind::Word);
     }
     if FileCategory::Image.matches_any(formats) {
         return formats
@@ -250,6 +326,13 @@ fn source_kind(formats: &[FileFormat]) -> Option<SourceKind> {
     } else {
         None
     }
+}
+
+fn source_kind_for_path(path: &Path, formats: &[FileFormat]) -> Option<SourceKind> {
+    if formats.contains(&FileFormat::Word) {
+        return is_supported_word_source(path, formats).then_some(SourceKind::Word);
+    }
+    source_kind(formats)
 }
 
 fn is_supported_image(format: FileFormat) -> bool {

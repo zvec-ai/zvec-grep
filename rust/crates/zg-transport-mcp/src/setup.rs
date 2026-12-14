@@ -591,19 +591,29 @@ fn form(phase: &Phase, version: Option<&ProtocolVersion>) -> (String, Value) {
                 json!({"type": "object", "properties": properties, "required": ["model"]}),
             )
         }
-        Phase::Authorization { target, .. } => (
-            format!(
-                "Allow remote embedding? Workspace: {}. Model: {}. Destination: {}. Sends selected workspace files. API charges may apply. Allow once covers this background build only; a later query requires its own authorization. Workspace approval also authorizes later matching queries and refreshes. No workspace content has been sent. Cancel to exit.",
-                zg_cli::output_path(&target.root).display(),
-                target.model,
-                target.endpoint
-            ),
-            json!({"type": "object", "properties": {"decision": choice_property("Remote embedding authorization", &[
-                json!({"const": "allow_once", "title": "Allow once"}),
-                json!({"const": "allow_workspace", "title": "Allow for this workspace"}),
-                json!({"const": "back", "title": "Back to model selection"})
-            ], None, version)}, "required": ["decision"]}),
-        ),
+        Phase::Authorization { target, .. } => {
+            let scope_detail = if target
+                .data_scopes
+                .contains(&authorization::AuthorizationDataScope::DocumentMedia)
+            {
+                "Sends selected workspace files, including embedded document images and rendered formulas (document_media)."
+            } else {
+                "Sends selected workspace files."
+            };
+            (
+                format!(
+                    "Allow remote embedding? Workspace: {}. Model: {}. Destination: {}. {scope_detail} API charges may apply. Allow once covers this background build only; a later query requires its own authorization. Workspace approval also authorizes later matching queries and refreshes. No workspace content has been sent. Cancel to exit.",
+                    zg_cli::output_path(&target.root).display(),
+                    target.model,
+                    target.endpoint
+                ),
+                json!({"type": "object", "properties": {"decision": choice_property("Remote embedding authorization", &[
+                    json!({"const": "allow_once", "title": "Allow once"}),
+                    json!({"const": "allow_workspace", "title": "Allow for this workspace"}),
+                    json!({"const": "back", "title": "Back to model selection"})
+                ], None, version)}, "required": ["decision"]}),
+            )
+        }
     }
 }
 

@@ -163,6 +163,12 @@ fn write_current_text(
                 crate::render::write_pdf_rg_preview(writer, item, theme.color)?;
                 continue;
             }
+            if options.preview != crate::PreviewMode::Detail
+                && matches!(item.range, ContentRange::Word { .. })
+            {
+                crate::render::write_word_rg_preview(writer, item, theme.color)?;
+                continue;
+            }
             if options.preview == crate::PreviewMode::Detail {
                 write_detail_item(writer, item, theme)?;
                 writeln!(writer, "  {}", theme.metadata_label("Source:"))?;
@@ -199,6 +205,10 @@ fn write_detail_item(
             || "markdown".to_owned(),
             |heading| format!("heading {heading}"),
         ),
+        Some(EntityMetadata::Word(word)) => word.heading.as_ref().map_or_else(
+            || "word".to_owned(),
+            |heading| format!("section {heading}"),
+        ),
         None => match item.kind {
             ContextItemKind::LexicalMatch => "lexical_match".to_owned(),
             ContextItemKind::IndexedEntity => "indexed_entity".to_owned(),
@@ -214,7 +224,7 @@ fn write_detail_item(
         ContextItemStatus::Fresh => "fresh",
         ContextItemStatus::PossiblyStale => "possibly_stale",
     };
-    let range = if matches!(item.range, ContentRange::Pdf { .. }) {
+    let range = if matches!(item.range, ContentRange::Pdf { .. } | ContentRange::Word { .. }) {
         item.excerpt_range.as_ref().unwrap_or(&item.range)
     } else {
         &item.range
@@ -262,6 +272,22 @@ fn write_detail_item(
                 )?;
             }
             if let Some(scope) = &markdown.scope {
+                writeln!(writer, "  {} {scope}", theme.metadata_label("Scope:"))?;
+            }
+        }
+        Some(EntityMetadata::Word(word)) => {
+            writeln!(writer, "  {} word", theme.metadata_label("Kind:"))?;
+            if let Some(heading) = &word.heading {
+                writeln!(writer, "  {} {heading}", theme.metadata_label("Heading:"))?;
+            }
+            if let Some(level) = word.level {
+                writeln!(
+                    writer,
+                    "  {} {level}",
+                    theme.metadata_label("Heading level:")
+                )?;
+            }
+            if let Some(scope) = &word.scope {
                 writeln!(writer, "  {} {scope}", theme.metadata_label("Scope:"))?;
             }
         }
@@ -337,6 +363,14 @@ fn structural_label(item: &ContextItem) -> Option<String> {
                 .map_or_else(|| heading.clone(), |scope| format!("{scope} > {heading}"));
             Some(format!("heading {qualified}"))
         }
+        EntityMetadata::Word(word) => {
+            let heading = word.heading.as_ref()?;
+            let qualified = word
+                .scope
+                .as_ref()
+                .map_or_else(|| heading.clone(), |scope| format!("{scope} > {heading}"));
+            Some(format!("section {qualified}"))
+        }
     }
 }
 
@@ -375,6 +409,21 @@ fn range_label(range: &ContentRange) -> String {
                 .map(u32::to_string)
                 .collect::<Vec<_>>()
                 .join(",")
+        ),
+        ContentRange::Word {
+            verified_pages,
+            coarse_evidence_pages,
+            completeness,
+            unavailable_reasons,
+            ..
+        } => format!(
+            "pages:{}",
+            crate::render::compact::format_word_pages(
+                verified_pages,
+                coarse_evidence_pages,
+                *completeness,
+                unavailable_reasons
+            )
         ),
     }
 }
@@ -498,6 +547,9 @@ mod tests {
                 query_groups: vec![],
                 selection_reason: None,
                 coverage_group: None,
+                media: Vec::new(),
+                retrieval_evidence: Vec::new(),
+                embedding_truncated: false,
             }],
             group_results: vec![],
             diagnostics: ContextDiagnostics::default(),

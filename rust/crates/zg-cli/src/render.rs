@@ -1,7 +1,8 @@
-mod compact;
+pub(crate) mod compact;
 mod context;
 mod relationships;
 
+pub use compact::{format_unavailable_reasons, format_word_pages, format_word_section};
 pub use relationships::write_relationships;
 
 #[cfg(test)]
@@ -167,6 +168,10 @@ fn write_rg_context_result(
             write_pdf_rg_preview(&mut writer, item, color)?;
             continue;
         }
+        if matches!(item.range, ContentRange::Word { .. }) {
+            write_word_rg_preview(&mut writer, item, color)?;
+            continue;
+        }
         let content = item.content.trim_end();
         let content = if color {
             highlight_ranges(content, lexical_content_ranges(item))
@@ -203,6 +208,71 @@ pub(crate) fn write_pdf_rg_preview(
             .collect::<Vec<_>>()
             .join(",")
     )?;
+    if item.status == zg_engine::api::context::result::ContextItemStatus::PossiblyStale {
+        writeln!(writer, "  status: possibly_stale")?;
+    }
+    for (index, (window, content)) in item.visible_content().enumerate() {
+        let start = window.start;
+        let end = window.end;
+        if index > 0 {
+            writeln!(writer, "    …")?;
+        }
+        let content = content.trim_end();
+        let content = if color {
+            highlight_ranges(
+                content,
+                lexical_content_ranges(item).filter_map(|(a, b)| {
+                    let a = a.max(start);
+                    let b = b.min(end);
+                    (a < b).then_some((a.saturating_sub(start), b.saturating_sub(start)))
+                }),
+            )
+        } else {
+            content.into()
+        };
+        for line in content.lines() {
+            writeln!(writer, "    {line}")?;
+        }
+    }
+    Ok(())
+}
+
+/// Writes one Word (`.docx`) lexical entity's section, pages, and selected context windows (T06 / T17).
+///
+/// # Errors
+/// Returns the underlying writer error.
+pub(crate) fn write_word_rg_preview(
+    writer: &mut impl Write,
+    item: &ContextItem,
+    color: bool,
+) -> io::Result<()> {
+    if let Some(zg_engine::api::context::result::EntityMetadata::Word(word)) = &item.metadata
+        && let Some(section) = compact::format_word_section(
+            word.scope.as_deref(),
+            word.heading.as_deref(),
+        )
+    {
+        writeln!(writer, "  section: {section}")?;
+    }
+    if let ContentRange::Word {
+        verified_pages,
+        coarse_evidence_pages,
+        completeness,
+        unavailable_reasons,
+        ..
+    } = item.excerpt_range.as_ref().unwrap_or(&item.range)
+    {
+        writeln!(
+            writer,
+            "  pages: {}",
+            compact::format_word_pages(
+                verified_pages,
+                coarse_evidence_pages,
+                *completeness,
+                unavailable_reasons
+            )
+        )?;
+    }
     if item.status == zg_engine::api::context::result::ContextItemStatus::PossiblyStale {
         writeln!(writer, "  status: possibly_stale")?;
     }
@@ -1031,12 +1101,13 @@ Documents and data:
   rst       .rst
   text      .txt
   toml      .toml
+  word      .docx (native headings, tables, formulas, images; no OCR)
   xml       .xml
   yaml      .yaml, .yml
-  Markdown and PDF preserve heading structure; other formats use text chunks.
-  PDF results include physical page numbers. Scanned pages require a text layer.
+  Markdown, PDF, and Word preserve heading structure; other formats use text chunks.
+  PDF and Word results include verified physical page numbers when layout is available.
 
-Images and other non-text content are not indexed in this version.
+Images outside Word documents and other non-text binary content are not indexed in this version.
 
 Other text:
   Unknown non-binary extensions and extensionless files use text chunks.
@@ -1046,7 +1117,7 @@ Skipped binary types:
   ---------  ----------------------------------------------------------
   Archives   .zip, .tar, .gz, .bz2, .xz, .7z, .rar
   Compiled   .exe, .dll, .dylib, .so, .a, .o, .obj, .wasm, .class, .jar
-  Documents  .doc, .docx, .ppt, .pptx, .xls, .xlsx
+  Documents  .doc, .docm, .dotx, .dotm, .ppt, .pptx, .xls, .xlsx
   Media      .mp3, .mp4, .mov, .avi, .mkv
   Databases  .db, .sqlite
   Files detected as binary by content are also skipped.
@@ -1057,6 +1128,7 @@ Indexing rules:
   -----  --------
   Code   1 MiB
   Text   256 MiB
+  Word   64 MiB
   Data   16 MiB
   Image  10 MiB
   Empty files are skipped. Use --max-filesize to override the size limit.
@@ -1217,6 +1289,9 @@ mod output_tests {
             query_groups: vec![],
             selection_reason: None,
             coverage_group: None,
+            media: Vec::new(),
+            retrieval_evidence: Vec::new(),
+            embedding_truncated: false,
         }
     }
 
@@ -1837,5 +1912,156 @@ mod output_tests {
             let rendered = String::from_utf8(buffer).expect("UTF-8");
             assert_eq!(rendered.lines().next(), Some(expected));
         }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn t06_t17_word_short_preview_marks_top_truncation_media_and_rg_windows() {
+        use zg_engine::api::context::result::{
+            ContextMediaItem, LocalPageLocation, MediaRenderStatus, WordMediaKind, WordMetadata,
+            WordPageCompleteness, WordPageLocatorMethod, WordPageUnavailableReason, WordUnitKind,
+        };
+
+        // T17: Short preview where match is near the bottom (top truncated, bottom not truncated),
+        // with long single line, embedding_truncated, and omitted media handle.
+        let mut lines: Vec<String> = (1..=14).map(|i| format!("Paragraph {i} body text.")).collect();
+        lines[11] = format!("{}needle_target{}", "a".repeat(220), "z".repeat(220));
+        let content = lines.join("\n");
+        let needle_off = content.find("needle_target").expect("needle");
+
+        let mut item = indexed_item();
+        item.relative_path = "guide.docx".into();
+        item.range = ContentRange::Word {
+            verified_pages: vec![8, 9, 10],
+            coarse_evidence_pages: Vec::new(),
+            completeness: WordPageCompleteness::Complete,
+            unavailable_reasons: Vec::new(),
+            start_byte_offset: 0,
+            end_byte_offset: content.len(),
+        };
+        item.content_range = item.range.clone();
+        item.excerpt_range = Some(ContentRange::Word {
+            verified_pages: vec![9],
+            coarse_evidence_pages: vec![10],
+            completeness: WordPageCompleteness::Incomplete,
+            unavailable_reasons: vec![WordPageUnavailableReason::LocalAlignmentFailed],
+            start_byte_offset: needle_off,
+            end_byte_offset: needle_off + "needle_target".len(),
+        });
+        item.metadata = Some(EntityMetadata::Word(WordMetadata {
+            unit_kind: WordUnitKind::Section,
+            heading: Some("Rollback".into()),
+            level: Some(3),
+            scope: Some("Deployment::Canary".into()),
+            ..WordMetadata::default()
+        }));
+        item.content = content;
+        item.embedding_truncated = true;
+        item.media = vec![ContextMediaItem {
+            occurrence_id: "occ-formula-1".into(),
+            kind: WordMediaKind::Formula,
+            blob_sha256: Some("b".repeat(64)),
+            mime: Some("image/png".into()),
+            width: Some(240),
+            height: Some(60),
+            byte_size: Some(2048),
+            alt_text: None,
+            title: None,
+            caption: Some("Eq (1)".into()),
+            formula_linear: Some("x^2 + y^2 = r^2".into()),
+            formula_label: Some("(1)".into()),
+            render_status: MediaRenderStatus::Ready,
+            location: LocalPageLocation::VerifiedSpan {
+                pages: vec![9],
+                method: WordPageLocatorMethod::DirectLayout,
+            },
+            handle: Some("zgmv1.signed.handle".into()),
+        }];
+
+        let mut buf = Vec::new();
+        write_item_preview(
+            &mut buf,
+            &item,
+            OutputOptions {
+                preview: PreviewMode::Short,
+                color: crate::ColorMode::Never,
+                ..OutputOptions::default()
+            },
+            &QueryHighlighter::default(),
+            crate::theme::StatusTheme::new(crate::ColorMode::Never, false),
+        )
+        .expect("render word short preview");
+        let rendered = String::from_utf8(buf).expect("UTF-8");
+        assert!(rendered.contains("section: Deployment → Canary → Rollback"), "{rendered}");
+        assert!(rendered.contains("pages: 8,9,10"), "{rendered}");
+        assert!(rendered.contains("matched_pages: 9"), "{rendered}");
+        assert!(rendered.contains("evidence_pages: 10"), "{rendered}");
+        assert!(rendered.contains("note: embedding_input_truncated"), "{rendered}");
+        assert!(rendered.contains("\n  …\n"), "top truncation marker missing: {rendered}");
+        assert!(rendered.contains("..."), "single-line truncation missing: {rendered}");
+        assert!(rendered.contains("needle_target"), "{rendered}");
+        assert!(
+            rendered.contains("handle=zgmv1.signed.handle (media payload omitted; use --media or zvec_grep_read_media)"),
+            "{rendered}"
+        );
+
+        // T06: Word `--rg` non-contiguous windows at page 2 and page 9 must omit gap text.
+        let mut rg_res = indexed_result();
+        rg_res.source = ContextSource::Rg;
+        rg_res.coverage = ContextCoverage::RgExhaustive;
+        let rg_content = "page two match\nSECRET_GAP_TEXT_OMITTED\npage nine match\n";
+        let mut rg_item = indexed_item();
+        rg_item.kind = ContextItemKind::LexicalMatch;
+        rg_item.relative_path = "plan.docx".into();
+        rg_item.content = rg_content.into();
+        rg_item.metadata = item.metadata.clone();
+        rg_item.range = ContentRange::Word {
+            verified_pages: vec![2, 9],
+            coarse_evidence_pages: Vec::new(),
+            completeness: WordPageCompleteness::Complete,
+            unavailable_reasons: Vec::new(),
+            start_byte_offset: 0,
+            end_byte_offset: rg_content.len(),
+        };
+        rg_item.content_range = rg_item.range.clone();
+        rg_item.content_windows = vec![
+            ContentRange::Word {
+                verified_pages: vec![2],
+                coarse_evidence_pages: Vec::new(),
+                completeness: WordPageCompleteness::Complete,
+                unavailable_reasons: Vec::new(),
+                start_byte_offset: 0,
+                end_byte_offset: 15,
+            },
+            ContentRange::Word {
+                verified_pages: vec![9],
+                coarse_evidence_pages: Vec::new(),
+                completeness: WordPageCompleteness::Complete,
+                unavailable_reasons: Vec::new(),
+                start_byte_offset: 39,
+                end_byte_offset: rg_content.len(),
+            },
+        ];
+        rg_res.items = vec![rg_item];
+
+        let mut rg_buf = Vec::new();
+        write_context_with_options(
+            &mut rg_buf,
+            &rg_res,
+            OutputOptions {
+                preview: PreviewMode::Short,
+                color: crate::ColorMode::Never,
+                ..OutputOptions::default()
+            },
+            false,
+        )
+        .expect("render word rg");
+        let rg_out = String::from_utf8(rg_buf).expect("UTF-8");
+        assert!(rg_out.contains("section: Deployment → Canary → Rollback"), "{rg_out}");
+        assert!(rg_out.contains("pages: 2,9"), "{rg_out}");
+        assert!(rg_out.contains("page two match"), "{rg_out}");
+        assert!(rg_out.contains("page nine match"), "{rg_out}");
+        assert!(rg_out.contains("…"), "{rg_out}");
+        assert!(!rg_out.contains("SECRET_GAP_TEXT_OMITTED"), "gap text leaked: {rg_out}");
     }
 }

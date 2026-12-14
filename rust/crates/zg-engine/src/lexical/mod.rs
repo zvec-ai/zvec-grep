@@ -477,6 +477,7 @@ fn build_matcher(
     })
 }
 
+#[allow(clippy::too_many_lines)]
 fn build_walker(
     root: &Path,
     request: &LexicalSearchRequest,
@@ -508,7 +509,18 @@ fn build_walker(
             .path()
             .strip_prefix(&filter_root)
             .unwrap_or_else(|_| entry.path());
-        !is_hard_ignored_path(path)
+        if is_hard_ignored_path(path) {
+            return false;
+        }
+        if !entry.file_type().is_some_and(|ft| ft.is_dir())
+            && entry
+                .path()
+                .file_name()
+                .is_some_and(crate::domain::is_office_temp_lock_name)
+        {
+            return false;
+        }
+        true
     });
 
     let options = &request.options.matching;
@@ -628,9 +640,8 @@ fn collect_extracted_source(
 ) -> Result<bool, EngineError> {
     if !request.defer_extracted_sources
         || !path.file_name().is_some_and(|name| {
-            crate::domain::FileFormat::from_file_name(name)
-                .iter()
-                .any(|format| format.requires_extracted_search())
+            let formats = crate::domain::FileFormat::from_file_name(name);
+            crate::domain::requires_extracted_search_path(path, &formats)
         })
     {
         return Ok(false);

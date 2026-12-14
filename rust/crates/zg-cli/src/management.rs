@@ -656,6 +656,7 @@ mod tests {
                 model: "qwen/text-embedding-v4".into(),
                 endpoint: "https://provider.test:8443/v1/embeddings".into(),
                 endpoint_host: "provider.test:8443".into(),
+                data_scopes: vec![zg_engine::authorization::AuthorizationDataScope::TextCode],
             }],
         };
         let mut bytes = Vec::new();

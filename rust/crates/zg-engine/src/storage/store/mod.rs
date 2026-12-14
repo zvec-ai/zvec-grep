@@ -68,6 +68,7 @@ struct StoreState {
 
 pub(crate) struct IndexStore {
     shared: Mutex<Option<Arc<SharedStore>>>,
+    storage_dir: PathBuf,
     read_only: bool,
 }
 
@@ -162,11 +163,17 @@ fn validate_write_options(options: &WorkspaceIndexStorageOptions) -> EngineResul
 }
 
 impl IndexStore {
+    /// Absolute canonical directory backing this store (index dir or staged build dir).
+    pub(crate) fn storage_dir(&self) -> &Path {
+        &self.storage_dir
+    }
+
     /// Whether indexing can persist extracted graphs in this store.
     pub(crate) fn graph_enabled(&self) -> bool {
         self.read(|state| Ok(state.graph.is_ok())).unwrap_or(false)
     }
 
+    #[allow(clippy::too_many_lines)]
     pub(crate) fn open(options: WorkspaceIndexStorageOptions) -> EngineResult<Self> {
         let graph_enabled = options.graph_enabled();
         validate_write_options(&options)?;
@@ -194,6 +201,7 @@ impl IndexStore {
             if read_only && shared.read_only && graph_enabled == shared.graph_enabled {
                 return Ok(Self {
                     shared: Mutex::new(Some(shared)),
+                    storage_dir: path,
                     read_only,
                 });
             }
@@ -266,10 +274,11 @@ impl IndexStore {
             graph_enabled,
             _lock: lock,
         });
-        registry.insert(path, Arc::downgrade(&shared));
+        registry.insert(path.clone(), Arc::downgrade(&shared));
         tracing::debug!(read_only, "opened index storage");
         Ok(Self {
             shared: Mutex::new(Some(shared)),
+            storage_dir: path,
             read_only,
         })
     }

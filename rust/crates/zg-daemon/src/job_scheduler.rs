@@ -2411,6 +2411,7 @@ mod tests {
             model: "qwen/text-embedding-v4".into(),
             endpoint: "https://a.test/embeddings".into(),
             endpoint_host: "a.test".into(),
+            data_scopes: vec![zg_engine::authorization::AuthorizationDataScope::TextCode],
         };
         let mut pending = Some(IndexOptions::default());
         super::merge_options(

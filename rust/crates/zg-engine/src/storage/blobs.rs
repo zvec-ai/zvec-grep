@@ -1,0 +1,357 @@
+//! Content-addressed immutable blob store for normalized embedded Word images
+//! and offline-rendered display formula PNGs (v2.2 §5.1, §6.3, T15, T27).
+//!
+//! Layout: `<index_dir>/blobs/<ab>/<sha256>` where `<ab>` is the first 2 hex chars.
+//! - Writes are strictly Write-Before-Publish using atomic write + directory sync.
+//! - Reads verify `sha256(bytes) == expected_sha256` and surface `Missing` vs `Corrupted`
+//!   without interrupting text search.
+//! - Deferred mark-and-sweep GC preserves every blob referenced by:
+//!   1. Published files' `media_occurrences`,
+//!   2. In-flight file replacements,
+//!   3. Active read-session snapshots,
+//!   4. Pending staged/backup index generations.
+
+use std::{
+    collections::HashSet,
+    fs,
+    path::{Path, PathBuf},
+};
+
+use crate::{
+    EngineError, EngineResult,
+    domain::FileRecord,
+    utils::{atomic_write, ensure_directory, reject_symlink, sha256_hex},
+};
+
+/// Result of reading a content-addressed blob.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum BlobReadError {
+    InvalidHash,
+    Missing,
+    Corrupted {
+        expected: String,
+        actual: String,
+    },
+    Io(String),
+}
+
+/// Statistics produced by one deferred mark-and-sweep blob GC pass.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct BlobGcStats {
+    pub scanned: usize,
+    pub retained: usize,
+    pub removed: usize,
+}
+
+/// Content-addressed immutable blob store rooted at `<index_dir>/blobs`.
+#[derive(Clone, Debug)]
+pub(crate) struct BlobStore {
+    root: PathBuf,
+}
+
+impl BlobStore {
+    #[must_use]
+    pub(crate) fn new(index_dir: &Path) -> Self {
+        Self {
+            root: index_dir.join("blobs"),
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn blobs_dir(&self) -> &Path {
+        &self.root
+    }
+
+    /// Return the shard path `<blobs>/<ab>/<sha256>` after validating `sha256`.
+    pub(crate) fn blob_path(&self, sha256: &str) -> Result<PathBuf, BlobReadError> {
+        if !is_valid_sha256_hex(sha256) {
+            return Err(BlobReadError::InvalidHash);
+        }
+        Ok(self.root.join(&sha256[..2]).join(sha256))
+    }
+
+    /// Atomically persist `bytes` at `<blobs>/<ab>/<sha256>` (Write-Before-Publish).
+    ///
+    /// If an identical intact blob already exists at that address, this is a zero-write no-op.
+    pub(crate) fn write_blob(&self, sha256: &str, bytes: &[u8]) -> EngineResult<()> {
+        if !is_valid_sha256_hex(sha256) {
+            return Err(EngineError::invalid_argument(format!(
+                "invalid blob sha256 digest: {sha256:?}"
+            )));
+        }
+        let actual = sha256_hex(bytes);
+        if actual != sha256 {
+            return Err(EngineError::internal(format!(
+                "blob sha256 mismatch before write: expected {sha256}, computed {actual}"
+            )));
+        }
+        let shard = self.root.join(&sha256[..2]);
+        let path = shard.join(sha256);
+        if path.is_file() {
+            // Fast path: verify existing file length before trusting dedup hit; if intact, skip.
+            if let Ok(existing) = fs::read(&path)
+                && sha256_hex(&existing) == sha256
+            {
+                return Ok(());
+            }
+        }
+        ensure_directory(&self.root)?;
+        ensure_directory(&shard)?;
+        atomic_write(&path, bytes)
+    }
+
+    /// Read and integrity-verify a blob by its expected SHA-256 digest.
+    pub(crate) fn read_blob(&self, sha256: &str) -> Result<Vec<u8>, BlobReadError> {
+        let path = self.blob_path(sha256)?;
+        if let Err(err) = reject_symlink(&path) {
+            return Err(BlobReadError::Io(err.to_string()));
+        }
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Err(BlobReadError::Missing);
+            }
+            Err(err) => return Err(BlobReadError::Io(err.to_string())),
+        };
+        let actual = sha256_hex(&bytes);
+        if actual != sha256 {
+            return Err(BlobReadError::Corrupted {
+                expected: sha256.to_owned(),
+                actual,
+            });
+        }
+        Ok(bytes)
+    }
+
+    /// Sweep orphaned blobs not present in `live_hashes`.
+    ///
+    /// Callers MUST ensure `live_hashes` is the union of all 4 live-set sources:
+    /// 1. Published files' `media_occurrences`,
+    /// 2. In-flight file replacements,
+    /// 3. Active read-session snapshots,
+    /// 4. Pending staged/backup index generations.
+    pub(crate) fn sweep_orphans(&self, live_hashes: &HashSet<String>) -> EngineResult<BlobGcStats> {
+        let mut stats = BlobGcStats::default();
+        if !self.root.exists() {
+            return Ok(stats);
+        }
+        let shards = fs::read_dir(&self.root).map_err(|err| {
+            EngineError::from_io(
+                format!("read blob directory {}", self.root.display()),
+                &err,
+            )
+        })?;
+        for shard_entry in shards {
+            let shard_entry = shard_entry.map_err(|err| {
+                EngineError::from_io("iterate blob shard directory", &err)
+            })?;
+            let shard_path = shard_entry.path();
+            if !shard_path.is_dir() {
+                continue;
+            }
+            let files = fs::read_dir(&shard_path).map_err(|err| {
+                EngineError::from_io(
+                    format!("read blob shard {}", shard_path.display()),
+                    &err,
+                )
+            })?;
+            for entry in files {
+                let entry = entry.map_err(|err| {
+                    EngineError::from_io("iterate blob shard entry", &err)
+                })?;
+                let path = entry.path();
+                if !path.is_file() {
+                    continue;
+                }
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if !is_valid_sha256_hex(name) {
+                    // Never delete unrelated or temporary files.
+                    continue;
+                }
+                stats.scanned += 1;
+                if live_hashes.contains(name) {
+                    stats.retained += 1;
+                } else {
+                    match fs::remove_file(&path) {
+                        Ok(()) => stats.removed += 1,
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(err) => {
+                            return Err(EngineError::from_io(
+                                format!("remove orphan blob {}", path.display()),
+                                &err,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(stats)
+    }
+}
+
+/// Collect every live blob SHA-256 referenced by `files`, `in_flight_hashes`,
+/// `active_snapshot_hashes`, and any blobs still residing in `pending_generation_dirs`.
+pub(crate) fn collect_live_blob_hashes<'a>(
+    published_files: impl IntoIterator<Item = &'a FileRecord>,
+    in_flight_hashes: impl IntoIterator<Item = &'a str>,
+    active_snapshot_hashes: impl IntoIterator<Item = &'a str>,
+    pending_generation_dirs: &[&Path],
+) -> HashSet<String> {
+    let mut live = HashSet::new();
+    for file in published_files {
+        for occ in file.media_occurrences() {
+            if let Some(ref sha) = occ.blob_sha256 {
+                live.insert(sha.clone());
+            }
+        }
+    }
+    for sha in in_flight_hashes {
+        live.insert(sha.to_owned());
+    }
+    for sha in active_snapshot_hashes {
+        live.insert(sha.to_owned());
+    }
+    // Preserve hashes present in any staged or backup index generation until publication resolves.
+    for gen_dir in pending_generation_dirs {
+        let blobs = gen_dir.join("blobs");
+        if let Ok(shards) = fs::read_dir(&blobs) {
+            for shard in shards.flatten() {
+                if let Ok(entries) = fs::read_dir(shard.path()) {
+                    for entry in entries.flatten() {
+                        if let Some(name) = entry.file_name().to_str()
+                            && is_valid_sha256_hex(name)
+                        {
+                            live.insert(name.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    live
+}
+
+#[must_use]
+pub(crate) fn is_valid_sha256_hex(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::{
+        FileId, FileIndexStatus, FileSnapshot, LocalPageLocation, MediaOccurrence,
+        MediaRenderStatus, SourcePath, WordMediaKind, WordPageUnavailableReason,
+    };
+
+    fn file_with_blob(id: u32, name: &str, sha: &str) -> FileRecord {
+        let mut record = FileRecord::new(
+            FileId::new(id),
+            SourcePath::new(name).expect("path"),
+            FileSnapshot {
+                size_bytes: 100,
+                modified_epoch_ms: Some(0),
+                content_hash: Some(sha256_hex(name.as_bytes())),
+            },
+            FileIndexStatus::Indexed {
+                indexed_epoch_ms: 0,
+                entity_count: 0,
+            },
+        )
+        .expect("file");
+        record.set_media_occurrences(vec![MediaOccurrence {
+            occurrence_id: "doc_occ:0".to_owned(),
+            kind: WordMediaKind::Image,
+            blob_sha256: Some(sha.to_owned()),
+            mime: Some("image/png".to_owned()),
+            width: Some(16),
+            height: Some(16),
+            byte_size: Some(10),
+            alt_text: None,
+            title: None,
+            caption: None,
+            formula_linear: None,
+            formula_label: None,
+            section_entity_id: None,
+            context_span_refs: Vec::new(),
+            location: LocalPageLocation::Unavailable {
+                reason: WordPageUnavailableReason::PaginationDisabled,
+            },
+            render_status: MediaRenderStatus::Ready,
+            source_part: None,
+        }]);
+        record
+    }
+
+    #[test]
+    fn t27_write_before_publish_detects_corruption_and_sweeps_crash_orphans() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = BlobStore::new(dir.path());
+
+        let live_bytes = b"png-bytes-live";
+        let live_sha = sha256_hex(live_bytes);
+        let orphan_bytes = b"png-bytes-crashed-before-commit";
+        let orphan_sha = sha256_hex(orphan_bytes);
+
+        store.write_blob(&live_sha, live_bytes).expect("write live");
+        store
+            .write_blob(&orphan_sha, orphan_bytes)
+            .expect("write orphan");
+        assert_eq!(store.read_blob(&live_sha).expect("read"), live_bytes);
+
+        // Published files reference only live_sha (simulating process crash before orphan committed).
+        let f1 = file_with_blob(1, "a.docx", &live_sha);
+        let live = collect_live_blob_hashes([&f1], [], [], &[]);
+        let stats = store.sweep_orphans(&live).expect("gc");
+        assert_eq!(stats.scanned, 2);
+        assert_eq!(stats.retained, 1);
+        assert_eq!(stats.removed, 1);
+        assert_eq!(store.read_blob(&live_sha).expect("still live"), live_bytes);
+        assert_eq!(store.read_blob(&orphan_sha), Err(BlobReadError::Missing));
+
+        // Corrupt the live blob on disk -> read_blob MUST detect Corrupted instead of returning bad bytes!
+        let path = store.blob_path(&live_sha).expect("path");
+        fs::write(&path, b"corrupted!").expect("corrupt");
+        assert!(matches!(
+            store.read_blob(&live_sha),
+            Err(BlobReadError::Corrupted { .. })
+        ));
+    }
+
+    #[test]
+    fn t15_shared_blob_and_active_snapshot_survive_gc_until_all_refs_drop() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = BlobStore::new(dir.path());
+
+        let shared_bytes = b"shared-diagram-png";
+        let shared_sha = sha256_hex(shared_bytes);
+        let snap_bytes = b"snapshot-held-formula";
+        let snap_sha = sha256_hex(snap_bytes);
+
+        store.write_blob(&shared_sha, shared_bytes).expect("shared");
+        store.write_blob(&snap_sha, snap_bytes).expect("snap");
+
+        // File A deleted; File B still references shared_sha; an active read snapshot still holds snap_sha.
+        let file_b = file_with_blob(2, "b.docx", &shared_sha);
+        let live = collect_live_blob_hashes([&file_b], [], [snap_sha.as_str()], &[]);
+        let stats = store.sweep_orphans(&live).expect("gc");
+        assert_eq!(stats.retained, 2);
+        assert_eq!(stats.removed, 0);
+
+        // Once the active snapshot closes, snap_sha is cleanly reclaimed while shared_sha stays!
+        let live2 = collect_live_blob_hashes([&file_b], [], [], &[]);
+        let stats2 = store.sweep_orphans(&live2).expect("gc2");
+        assert_eq!(stats2.retained, 1);
+        assert_eq!(stats2.removed, 1);
+        assert_eq!(
+            store.read_blob(&shared_sha).expect("shared intact"),
+            shared_bytes
+        );
+        assert_eq!(store.read_blob(&snap_sha), Err(BlobReadError::Missing));
+    }
+}

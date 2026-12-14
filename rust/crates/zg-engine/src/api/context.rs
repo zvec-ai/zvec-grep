@@ -70,6 +70,10 @@ pub mod options {
         /// Explicit refresh policy; absent preserves the legacy auto-update behavior.
         #[serde(default)]
         pub refresh: Option<RefreshPolicy>,
+        /// True when the caller explicitly passed `auto_update` (distinguishes omitted default
+        /// `auto_update: true` from an explicit opt-in conflicting with pure-FTS offline mode, T25).
+        #[serde(default)]
+        pub auto_update_explicit: bool,
         /// Compare the workspace with the queried index and report drift in the result.
         /// In-process only. Resident callers track indexing status separately.
         #[serde(skip)]
@@ -122,6 +126,47 @@ pub mod options {
     }
 
     impl ContextOptions {
+        /// Resolve effective refresh policy while enforcing pure-FTS offline mode (v2.2 §7.3 / T25).
+        ///
+        /// Pure FTS queries (no vector route) default to `RefreshPolicy::Off` with zero implicit
+        /// refresh or remote calls. On remote workspaces, explicit refresh/auto-update parameters
+        /// conflict with offline pure-FTS execution and return `INVALID_ARGUMENT`.
+        ///
+        /// # Errors
+        /// Returns `INVALID_ARGUMENT` when a pure FTS query on a remote workspace explicitly
+        /// requests refresh/auto-update.
+        pub fn effective_refresh_policy(
+            &self,
+            uses_vectors: bool,
+            is_remote_workspace: bool,
+            default_auto_policy: RefreshPolicy,
+        ) -> crate::EngineResult<RefreshPolicy> {
+            if !uses_vectors {
+                let explicit_refresh = match self.refresh {
+                    Some(RefreshPolicy::Wait) => true,
+                    Some(RefreshPolicy::Background) => {
+                        default_auto_policy == RefreshPolicy::Background
+                            || (self.auto_update_explicit && self.auto_update)
+                    }
+                    _ => self.auto_update_explicit && self.auto_update,
+                };
+                if explicit_refresh {
+                    if is_remote_workspace && !self.allow_remote {
+                        return Err(crate::EngineError::invalid_argument(
+                            "pure FTS queries on remote workspaces run offline and conflict with explicit refresh/auto-update; omit refresh/auto-update or include a vector route",
+                        ));
+                    }
+                    return Ok(self.refresh.unwrap_or(default_auto_policy));
+                }
+                return Ok(RefreshPolicy::Off);
+            }
+            Ok(self.refresh.unwrap_or(if self.auto_update {
+                default_auto_policy
+            } else {
+                RefreshPolicy::Off
+            }))
+        }
+
         pub(crate) fn validate_file_selection(&self) -> crate::EngineResult<()> {
             if self.rg {
                 if self.filter != QueryFilter::default() {
@@ -163,6 +208,7 @@ pub mod options {
                 root: None,
                 limit: None,
                 auto_update: true,
+                auto_update_explicit: false,
                 refresh: None,
                 inspect_index_status: false,
                 trace: false,
@@ -308,7 +354,12 @@ pub mod options {
 
 /// Values returned by [`crate::ZvecGrep::context`].
 pub mod result {
-    pub use crate::domain::{CodeMetadata, EntityMetadata, MarkdownMetadata};
+    pub use crate::domain::{
+        CodeMetadata, EntityMetadata, LocalPageLocation, MarkdownMetadata, MediaRenderStatus,
+        PageLocateAggregate, WordAttachedMedia, WordDocumentPaginationStatus, WordFieldOrigin,
+        WordMediaKind, WordMetadata, WordPageCompleteness, WordPageLocatorMethod,
+        WordPageUnavailableReason, WordUnitKind,
+    };
 
     use std::path::PathBuf;
 
@@ -542,6 +593,15 @@ pub mod result {
         /// Entity block geometry for detailed PDF presentation.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pub pdf_boxes: Vec<PdfBox>,
+        /// Resolved media attachments associated with this item (e.g. Word figures & display formulas).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub media: Vec<ContextMediaItem>,
+        /// Per-route structured retrieval evidence preserving verified vs coarse page provenance.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub retrieval_evidence: Vec<ContextRetrievalEvidence>,
+        /// True when any retrieved fragment had its embedding input truncated by the model.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        pub embedding_truncated: bool,
         /// Complete stored entity for indexed hits; context window for lexical matches.
         pub content: String,
         /// Optional structural context supplied with the retrieved source.
@@ -560,6 +620,64 @@ pub mod result {
         pub query_groups: Vec<ContextQueryGroupMatch>,
         pub selection_reason: Option<ContextSelectionReason>,
         pub coverage_group: Option<String>,
+    }
+
+    /// Media item attached to a [`ContextItem`] (decoupled from blob bytes; carries handle for on-demand reads).
+    #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+    pub struct ContextMediaItem {
+        pub occurrence_id: String,
+        pub kind: WordMediaKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub handle: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub blob_sha256: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub mime: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub width: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub height: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub byte_size: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub alt_text: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub caption: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub formula_linear: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub formula_label: Option<String>,
+        pub location: LocalPageLocation,
+        pub render_status: MediaRenderStatus,
+    }
+
+    /// Per-route structured retrieval evidence attached to a [`ContextItem`] (v2.2 §7.1).
+    ///
+    /// Preserves pre-fuse query-group identity, route identity, field origin, and lossless
+    /// separation between verbatim verified `matched_pages` and coarse/semantic `evidence_pages`.
+    #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+    pub struct ContextRetrievalEvidence {
+        pub original_query_group_id: String,
+        pub route_id: String,
+        pub route_mode: super::options::ContextRouteMode,
+        pub query: String,
+        pub fragment_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub occurrence_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub field_origin: Option<WordFieldOrigin>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub match_ranges: Vec<ContentRange>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub matched_pages: Vec<u32>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub evidence_pages: Vec<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub completeness: Option<WordPageCompleteness>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub unavailable_reasons: Vec<WordPageUnavailableReason>,
     }
 
     #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -682,6 +800,19 @@ pub mod result {
             start_byte_offset: usize,
             end_byte_offset: usize,
         },
+        /// Physical/logical Word (`.docx`) page provenance with lossless separation between
+        /// verified exact pages, coarse evidence pages, and unavailable reasons.
+        Word {
+            #[serde(default, skip_serializing_if = "Vec::is_empty")]
+            verified_pages: Vec<u32>,
+            #[serde(default, skip_serializing_if = "Vec::is_empty")]
+            coarse_evidence_pages: Vec<u32>,
+            completeness: WordPageCompleteness,
+            #[serde(default, skip_serializing_if = "Vec::is_empty")]
+            unavailable_reasons: Vec<WordPageUnavailableReason>,
+            start_byte_offset: usize,
+            end_byte_offset: usize,
+        },
         /// Half-open UTF-8 byte offsets and columns; endpoint lines are one-based.
         Text {
             start_line: usize,
@@ -712,7 +843,7 @@ pub mod result {
                     start_offset,
                     end_offset,
                 } => (start_offset, end_offset),
-                Self::File | Self::Pdf { .. } => return None,
+                Self::File | Self::Pdf { .. } | Self::Word { .. } => return None,
             };
             (start < end).then_some((start, end))
         }
@@ -736,6 +867,9 @@ pub mod result {
                 }
                 | Self::Pdf {
                     start_byte_offset, ..
+                }
+                | Self::Word {
+                    start_byte_offset, ..
                 } => Some(*start_byte_offset),
                 Self::Byte { start_offset, .. } => usize::try_from(*start_offset).ok(),
                 Self::File => None,
@@ -750,6 +884,9 @@ pub mod result {
                 }
                 | Self::Pdf {
                     end_byte_offset, ..
+                }
+                | Self::Word {
+                    end_byte_offset, ..
                 } => Some(*end_byte_offset),
                 Self::Byte { end_offset, .. } => usize::try_from(*end_offset).ok(),
                 Self::File => None,
@@ -761,7 +898,7 @@ pub mod result {
         pub fn start_line(&self) -> Option<usize> {
             match self {
                 Self::Text { start_line, .. } => Some(*start_line),
-                Self::File | Self::Byte { .. } | Self::Pdf { .. } => None,
+                Self::File | Self::Byte { .. } | Self::Pdf { .. } | Self::Word { .. } => None,
             }
         }
 
@@ -779,7 +916,7 @@ pub mod result {
                 } => Some(end_line.saturating_sub(usize::from(
                     *end_byte_column == 0 && start_byte_offset < end_byte_offset,
                 ))),
-                Self::File | Self::Byte { .. } | Self::Pdf { .. } => None,
+                Self::File | Self::Byte { .. } | Self::Pdf { .. } | Self::Word { .. } => None,
             }
         }
 
@@ -855,6 +992,18 @@ impl result::ContentRange {
             *start_byte_offset = map.markdown_start;
             *end_byte_offset = map.markdown_start + map.text_len;
         }
+        if let (
+            Self::Word {
+                start_byte_offset,
+                end_byte_offset,
+                ..
+            },
+            Some(map),
+        ) = (&mut range, entity.word_source_map())
+        {
+            *start_byte_offset = map.document_start;
+            *end_byte_offset = map.document_start + map.text_len;
+        }
         range
     }
 }
@@ -866,6 +1015,14 @@ impl From<crate::domain::Range> for result::ContentRange {
             Range::Full => Self::File,
             Range::Pdf(location) => Self::Pdf {
                 pages: location.page_numbers(),
+                start_byte_offset: 0,
+                end_byte_offset: 0,
+            },
+            Range::Word(location) => Self::Word {
+                verified_pages: location.pages.verified_pages.clone(),
+                coarse_evidence_pages: location.pages.coarse_evidence_pages.clone(),
+                completeness: location.pages.completeness,
+                unavailable_reasons: location.pages.unavailable_reasons.clone(),
                 start_byte_offset: 0,
                 end_byte_offset: 0,
             },

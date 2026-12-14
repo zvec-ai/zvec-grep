@@ -534,3 +534,63 @@ async fn public_tool_preview_matches_cli_without_changing_retrieval() {
         }
     }).await.expect("tool tests terminate");
 }
+
+#[test]
+fn t30_freshness_stays_fresh_when_word_extraction_warnings_exist() {
+    use zg_engine::api::context::result::{
+        ContentRange, ContextMediaItem, LocalPageLocation, MediaRenderStatus, WordMediaKind,
+        WordPageCompleteness, WordPageUnavailableReason,
+    };
+
+    let mut reply: ContextResult =
+        serde_json::from_value(fixtures().remove(0).result).expect("result");
+    reply.freshness = Some("fresh".into());
+    reply.background_refresh = None;
+    reply.indexing = None;
+    reply.items.truncate(1);
+    let item = &mut reply.items[0];
+    item.relative_path = "report.docx".into();
+    item.range = ContentRange::Word {
+        verified_pages: Vec::new(),
+        coarse_evidence_pages: Vec::new(),
+        completeness: WordPageCompleteness::Unavailable,
+        unavailable_reasons: vec![WordPageUnavailableReason::LayoutEngineUnavailable],
+        start_byte_offset: 0,
+        end_byte_offset: item.content.len(),
+    };
+    item.content_range = item.range.clone();
+    item.excerpt_range = None;
+    item.media.push(ContextMediaItem {
+        occurrence_id: "occ-broken-eq".into(),
+        kind: WordMediaKind::Formula,
+        blob_sha256: None,
+        mime: None,
+        width: None,
+        height: None,
+        byte_size: None,
+        alt_text: None,
+        title: None,
+        caption: None,
+        formula_linear: Some("a/0".into()),
+        formula_label: None,
+        render_status: MediaRenderStatus::Failed {
+            reason: "unsupported macro".into(),
+        },
+        location: LocalPageLocation::Unavailable {
+            reason: WordPageUnavailableReason::LayoutEngineUnavailable,
+        },
+        handle: None,
+    });
+
+    let formatted = format_search_result(&reply, SearchPreview::Short);
+    assert!(
+        formatted.starts_with("freshness: fresh\n"),
+        "extraction/pagination warnings must NOT mark a fresh index as possibly_stale: {formatted}"
+    );
+    assert!(
+        formatted.contains("extraction_warnings:"),
+        "extraction warnings must be rendered in an independent block: {formatted}"
+    );
+    assert!(formatted.contains("layout_engine_unavailable"), "{formatted}");
+    assert!(formatted.contains("unsupported macro"), "{formatted}");
+}

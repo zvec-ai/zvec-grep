@@ -2,22 +2,31 @@ use std::borrow::Cow;
 
 use serde::{Deserialize, Serialize};
 
+use super::{
+    LocalPageLocation, MediaRenderStatus, WordDocumentPaginationStatus, WordMediaKind,
+};
+
 // Keep variants in alphabetical order.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum EntityMetadata {
     Code(CodeMetadata),
     Markdown(MarkdownMetadata),
+    Word(WordMetadata),
 }
 
 impl EntityMetadata {
     /// Returns the metadata fields stored separately in the underlying storage
     /// and available for query filtering across all entity kinds.
     pub(crate) fn index_schema() -> impl Iterator<Item = IndexField> {
-        [CodeMetadata::INDEX_FIELDS, MarkdownMetadata::INDEX_FIELDS]
-            .into_iter()
-            .flatten()
-            .copied()
+        [
+            CodeMetadata::INDEX_FIELDS,
+            MarkdownMetadata::INDEX_FIELDS,
+            WordMetadata::INDEX_FIELDS,
+        ]
+        .into_iter()
+        .flatten()
+        .copied()
     }
 }
 
@@ -264,6 +273,97 @@ pub struct MarkdownMetadata {
 }
 
 impl IndexedMetadata for MarkdownMetadata {
+    const INDEX_FIELDS: &'static [IndexField] = &[];
+}
+
+// --- Word ---
+
+/// Structural unit kind for a Word (`.docx`) entity.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WordUnitKind {
+    #[default]
+    Section,
+    Body,
+    Table,
+    Formula,
+    Footnote,
+    Endnote,
+    MediaProxy,
+    Media,
+}
+
+/// Lightweight attachment reference stored on a Word section/body/proxy entity linking it
+/// to a persisted file-level [`super::MediaOccurrence`].
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct WordAttachedMedia {
+    pub occurrence_id: String,
+    pub kind: WordMediaKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blob_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub byte_size: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alt_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caption: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub formula_linear: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub formula_label: Option<String>,
+    pub location: LocalPageLocation,
+    pub render_status: MediaRenderStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor_byte_offset: Option<usize>,
+}
+
+/// Structural metadata stored alongside a Word (`.docx`) entity.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct WordMetadata {
+    pub heading: Option<String>,
+    pub level: Option<usize>,
+    /// Ancestor heading path joined by `::` (same convention as [`MarkdownMetadata::scope`]).
+    pub scope: Option<String>,
+    #[serde(default)]
+    pub unit_kind: WordUnitKind,
+    /// True for retrieval-only proxy entities (e.g. text-only formula/alt-text proxies) that
+    /// must be skipped by `--rg` literal search (v2.2 §7.2 / T13).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retrieval_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logical_header_rows: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attached_media: Vec<WordAttachedMedia>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pagination_status: Option<WordDocumentPaginationStatus>,
+}
+
+impl WordMetadata {
+    /// Formatted display breadcrumb (`scope -> heading` or just `heading` / `scope`).
+    #[must_use]
+    pub fn section_path(&self) -> Option<String> {
+        match (self.scope.as_deref(), self.heading.as_deref()) {
+            (Some(scope), Some(heading)) if !scope.is_empty() => {
+                Some(format!("{} → {heading}", scope.replace("::", " → ")))
+            }
+            (None | Some(""), Some(heading)) => Some(heading.to_owned()),
+            (Some(scope), None) if !scope.is_empty() => Some(scope.replace("::", " → ")),
+            _ => None,
+        }
+    }
+}
+
+impl IndexedMetadata for WordMetadata {
     const INDEX_FIELDS: &'static [IndexField] = &[];
 }
 

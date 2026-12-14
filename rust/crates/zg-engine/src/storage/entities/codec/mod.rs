@@ -1,5 +1,6 @@
 //! Canonical entity payloads: content is stored once, with fragment selectors.
 use std::borrow::Cow;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -7,8 +8,9 @@ use super::super::record::{decode, encode, invalid_record};
 use crate::{
     EngineError, EngineResult,
     domain::{
-        ByteRange, Content, Entity, EntityFragment, EntityId, EntityMetadata, FileFormat, FileId,
-        FragmentId, ImageContent, PdfRange, PdfSourceMap, Range, TextRange,
+        ByteRange, Content, Entity, EntityFragment, EntityId, EntityMetadata, EntitySourceMap,
+        FileFormat, FileId, FragmentId, ImageContent, MediaEntityRef, PdfRange, PdfSourceMap,
+        Range, TextRange, WordFieldOrigin, WordRange, WordSourceMap,
     },
 };
 
@@ -31,7 +33,9 @@ struct EntityRecord<'a> {
     file_id: u32,
     source_range: RangeRecord,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    source_map: Option<std::sync::Arc<PdfSourceMap>>,
+    source_map: Option<Arc<PdfSourceMap>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    word_source_map: Option<Arc<WordSourceMap>>,
     content: ContentRecord<'a>,
     fragments: Vec<FragmentRecord<'a>>,
 }
@@ -41,15 +45,27 @@ struct EntityRecord<'a> {
 struct FragmentRecord<'a> {
     id: Cow<'a, str>,
     range: RangeRecord,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    field_origin: Option<WordFieldOrigin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    vector_prefix: Option<Cow<'a, str>>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    embedding_truncated: bool,
 }
 
 impl<'a> From<&'a Entity> for EntityRecord<'a> {
     fn from(entity: &'a Entity) -> Self {
+        let (source_map, word_source_map) = match entity.entity_source_map() {
+            Some(EntitySourceMap::Pdf(pdf)) => (Some(Arc::clone(pdf)), None),
+            Some(EntitySourceMap::Word(word)) => (None, Some(Arc::clone(word))),
+            None => (None, None),
+        };
         Self {
             id: entity.id().as_str().into(),
             file_id: entity.file_id().get(),
             source_range: entity.source_range().into(),
-            source_map: entity.source_map().cloned(),
+            source_map,
+            word_source_map,
             content: encode_content(entity.content()),
             fragments: entity
                 .fragments()
@@ -57,6 +73,9 @@ impl<'a> From<&'a Entity> for EntityRecord<'a> {
                 .map(|fragment| FragmentRecord {
                     id: fragment.id.as_str().into(),
                     range: fragment.range.clone().into(),
+                    field_origin: fragment.field_origin,
+                    vector_prefix: fragment.vector_prefix.as_deref().map(Cow::Borrowed),
+                    embedding_truncated: fragment.embedding_truncated,
                 })
                 .collect(),
         }
@@ -65,6 +84,16 @@ impl<'a> From<&'a Entity> for EntityRecord<'a> {
 
 impl EntityRecord<'_> {
     fn into_entity(self, metadata: Option<&EntityMetadata>) -> EngineResult<Entity> {
+        let source_map = match (self.source_map, self.word_source_map) {
+            (Some(_), Some(_)) => {
+                return Err(EngineError::invalid_argument(
+                    "entity cannot carry both PDF and Word source maps",
+                ));
+            }
+            (Some(pdf), None) => Some(EntitySourceMap::Pdf(pdf)),
+            (None, Some(word)) => Some(EntitySourceMap::Word(word)),
+            (None, None) => None,
+        };
         Entity::new(
             EntityId::from_string(self.id.into_owned()),
             FileId::new(self.file_id),
@@ -77,11 +106,14 @@ impl EntityRecord<'_> {
                     Ok(EntityFragment {
                         id: FragmentId::from_string(fragment.id.into_owned()),
                         range: fragment.range.try_into()?,
+                        field_origin: fragment.field_origin,
+                        vector_prefix: fragment.vector_prefix.map(Cow::into_owned),
+                        embedding_truncated: fragment.embedding_truncated,
                     })
                 })
                 .collect::<EngineResult<_>>()?,
         )?
-        .with_source_map(self.source_map)
+        .with_source_map(source_map)
     }
 }
 
@@ -95,6 +127,7 @@ enum ContentRecord<'a> {
         #[serde(with = "image_bytes")]
         data: Cow<'a, [u8]>,
     },
+    MediaRef(Cow<'a, MediaEntityRef>),
 }
 
 mod image_bytes {
@@ -119,14 +152,21 @@ fn encode_content(content: &Content) -> ContentRecord<'_> {
             format: image.format(),
             data: image.data().into(),
         },
+        Content::MediaRef(media) => ContentRecord::MediaRef(Cow::Borrowed(media)),
     }
 }
+
 fn decode_content(content: ContentRecord<'_>) -> EngineResult<Content> {
     Ok(match content {
         ContentRecord::Text(text) => Content::Text(text.into_owned()),
         ContentRecord::Code(text) => Content::Code(text.into_owned()),
         ContentRecord::Image { format, data } => {
             Content::Image(ImageContent::new(data.into_owned(), format)?)
+        }
+        ContentRecord::MediaRef(media) => {
+            let media = media.into_owned();
+            media.validate()?;
+            Content::MediaRef(media)
         }
     })
 }
@@ -136,7 +176,10 @@ fn decode_content(content: ContentRecord<'_>) -> EngineResult<Content> {
 enum RangeRecord {
     Full,
     Pdf {
-        location: std::sync::Arc<PdfRange>,
+        location: Arc<PdfRange>,
+    },
+    Word {
+        location: Arc<WordRange>,
     },
     Text {
         start_line: usize,
@@ -157,6 +200,7 @@ impl From<Range> for RangeRecord {
         match range {
             Range::Full => Self::Full,
             Range::Pdf(location) => Self::Pdf { location },
+            Range::Word(location) => Self::Word { location },
             Range::Text(range) => Self::Text {
                 start_line: range.start_line(),
                 end_line: range.end_line(),
@@ -182,6 +226,10 @@ impl TryFrom<RangeRecord> for Range {
             RangeRecord::Pdf { location } => {
                 location.validate()?;
                 Self::Pdf(location)
+            }
+            RangeRecord::Word { location } => {
+                location.validate()?;
+                Self::Word(location)
             }
             RangeRecord::Text {
                 start_line,

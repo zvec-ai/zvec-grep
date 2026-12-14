@@ -338,6 +338,13 @@ async fn execute_command(
         DaemonCommand::Callees(request) => {
             execute_relationships(&state, Direction::Out, request, DaemonReply::Callees).await
         }
+        DaemonCommand::ReadMedia(request) => engine_execution(
+            state
+                .engine
+                .read_media(request)
+                .await
+                .map(|reply| DaemonReply::ReadMedia(Box::new(reply))),
+        ),
         DaemonCommand::Index(request) => match state.runtimes.submit_index(request, true).await {
             Ok(submitted) if submitted.job.state == JobState::Succeeded => {
                 submitted.result.map_or_else(

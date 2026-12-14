@@ -35,6 +35,7 @@ use super::{
     pipeline::{RequestEmbeddingRuntime, SearchEmbeddingRuntime},
 };
 
+#[allow(clippy::too_many_lines)]
 pub(crate) async fn context(
     indexing: &WorkspaceIndexService,
     models: &ModelRuntimeManager,
@@ -60,10 +61,23 @@ pub(crate) async fn context(
             "no workspace manifest was found",
         ));
     };
-    if !refresh_completed
-        && options.refresh.map_or(options.auto_update, |policy| {
-            policy == crate::api::context::options::RefreshPolicy::Wait
+    let is_remote = read_workspace_manifest(&source_root, &layout)
+        .ok()
+        .flatten()
+        .and_then(|manifest| {
+            manifest
+                .index()
+                .descriptor()
+                .map(IndexDescriptor::has_remote_embedding)
         })
+        .unwrap_or(false);
+    let effective_refresh = options.effective_refresh_policy(
+        request.uses_vectors(),
+        is_remote,
+        crate::api::context::options::RefreshPolicy::Wait,
+    )?;
+    if !refresh_completed
+        && effective_refresh == crate::api::context::options::RefreshPolicy::Wait
         && indexing
             .workspace_needs_refresh(&source_root, &layout, &wait, options.signal.clone())
             .await?
@@ -73,9 +87,7 @@ pub(crate) async fn context(
             .await?;
     }
     let wait = LockWait::new(options.signal.as_ref(), options.lock_timeout_ms)?;
-    let allows_writer = options.refresh.map_or(!options.auto_update, |policy| {
-        policy != crate::api::context::options::RefreshPolicy::Wait
-    });
+    let allows_writer = effective_refresh != crate::api::context::options::RefreshPolicy::Wait;
     let lock = match acquire_read_source(
         &source_root,
         &layout,

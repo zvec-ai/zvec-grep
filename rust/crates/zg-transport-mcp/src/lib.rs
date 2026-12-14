@@ -21,6 +21,7 @@ use std::{
 };
 
 use async_trait::async_trait;
+use base64::Engine as _;
 use chrono::{DateTime, Local, NaiveDate, TimeZone};
 use rmcp::{
     ErrorData, RoleServer, ServerHandler,
@@ -57,6 +58,7 @@ use zg_engine::{
             InfoOptions, InfoResult,
             result::{IndexCompatibility, InfoSource, WorkspaceIndexPolicy},
         },
+        media::{MediaRendition, ReadMediaOptions, ReadMediaResult},
         relationships::{
             Direction, MAX_RELATIONSHIP_EDGES, MAX_RELATIONSHIP_SYMBOL_CHARS, MAX_SYMBOL_MATCHES,
             RelationshipOptions, RelationshipResult,
@@ -65,13 +67,19 @@ use zg_engine::{
 };
 
 pub const AGENT_TOOL_NAME: &str = "zvec_grep_search";
-pub const AGENT_TOOL_NAMES: [&str; 3] = ["zvec_grep_callees", "zvec_grep_callers", AGENT_TOOL_NAME];
-pub const FULL_TOOL_NAMES: [&str; 8] = [
+pub const AGENT_TOOL_NAMES: [&str; 4] = [
+    "zvec_grep_callees",
+    "zvec_grep_callers",
+    "zvec_grep_read_media",
+    AGENT_TOOL_NAME,
+];
+pub const FULL_TOOL_NAMES: [&str; 9] = [
     "zvec_grep_callees",
     "zvec_grep_callers",
     "zvec_grep_index",
     "zvec_grep_index_drop",
     "zvec_grep_index_status",
+    "zvec_grep_read_media",
     "zvec_grep_rg",
     "zvec_grep_search",
     "zvec_grep_server_status",
@@ -106,6 +114,7 @@ pub const AGENT_INSTRUCTIONS: &str = concat!(
     workspace_evidence_rules!(),
     search_routing_rules!("native Grep or rg", "Read, Grep, or rg"),
     "- For workspaces indexed with graph support, use zvec_grep_callers or zvec_grep_callees for known symbols. Empty results do not prove absence. Enable graph indexing only with user authorization: zg --index --graph (add --rebuild for an existing index).\n",
+    "- Use zvec_grep_read_media with a signed handle returned by zvec_grep_search to inspect omitted or full document images and rendered formulas on demand.\n",
     "- Every workspace operation requires an absolute root path visible to the daemon.\n",
     "- Respect declined or cancelled index setup; do not repeat it without a renewed user request.\n",
     "- Use returned search evidence without a status preflight.\n",
@@ -118,6 +127,7 @@ pub const FULL_INSTRUCTIONS: &str = concat!(
     workspace_evidence_rules!(),
     search_routing_rules!("zvec_grep_rg", "Read or zvec_grep_rg"),
     "- For workspaces indexed with graph support, use zvec_grep_callers or zvec_grep_callees for known symbols. Empty results do not prove absence. Enable graph indexing only with user authorization: zg --index --graph (add --rebuild for an existing index).\n",
+    "- Use zvec_grep_read_media with a signed handle returned by zvec_grep_search to inspect omitted or full document images and rendered formulas on demand.\n",
     "- Every workspace operation requires an absolute root path visible to the daemon.\n",
     "- Respect declined or cancelled index setup; do not repeat it without a renewed user request.\n",
     "- Use the zvec_grep_* tools directly for workspace search, status, indexing, deletion, and exhaustive lexical search.\n",
@@ -158,6 +168,10 @@ const MAX_QUERY_CHARS: usize = 4_000;
 const MAX_PATH_FILTERS: usize = 128;
 const MAX_PATH_CHARS: usize = 1_024;
 const MAX_SEARCH_LIMIT: usize = 50;
+const MAX_SEARCH_ATTACHED_IMAGES: usize = 3;
+const MAX_SEARCH_SINGLE_IMAGE_BYTES: usize = 512 * 1024;
+const MAX_SEARCH_TOTAL_IMAGE_BYTES: usize = 1_500_000;
+const SEARCH_PREVIEW_MAX_DIMENSION: u32 = 1_280;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -531,7 +545,11 @@ impl ZvecGrepMcpServer {
         .await;
 
         Ok(match result {
-            Ok(reply) => search_result_to_tool_result(&reply, preview).into(),
+            Ok(reply) => {
+                search_result_with_media_to_tool_result(&self.engine, &reply, preview)
+                    .await
+                    .into()
+            }
             Err(error) if error.code() == EngineError::NOT_FOUND => {
                 return self
                     .setup_state
@@ -629,8 +647,32 @@ impl ZvecGrepMcpServer {
     }
 
     #[tool(
+        name = "zvec_grep_read_media",
+        description = "Read an indexed document image or rendered formula by its signed handle returned from zvec_grep_search. Strictly read-only: never refreshes the index, loads embedding models, or makes remote calls. Defaults to rendition: \"preview\" (budget-controlled readable PNG); pass rendition: \"persisted\" for the persisted normalized blob within transport limits.",
+        annotations(
+            title = "Read indexed document media",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn zvec_grep_read_media(
+        &self,
+        Parameters(input): Parameters<ReadMediaInput>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let request = input
+            .into_request()
+            .map_err(|message| ErrorData::invalid_params(message, None))?;
+        Ok(match self.engine.read_media(request).await {
+            Ok(media) => media_result_to_tool_result(&media),
+            Err(error) => error_result(&error),
+        })
+    }
+
+    #[tool(
         name = "zvec_grep_rg",
-        description = "Run exhaustive ripgrep across workspace material without an index. Pass a command starting with `rg`; it is parsed as arguments and never executed by a shell. Results are exhaustive unless a trailing `| head -N` explicitly bounds them.",
+        description = "Run exhaustive ripgrep across workspace material without an index. Pass a command starting with `rg`; it is parsed as arguments and never executed by a shell. Extracted document formats such as PDF and Word (`.docx`) require an index first unless `-a` or `--text` is explicitly passed. Results are exhaustive unless a trailing `| head -N` explicitly bounds them.",
         annotations(
             title = "Search with managed ripgrep",
             read_only_hint = true,
@@ -1022,8 +1064,33 @@ pub struct SearchInput {
     #[serde(default)]
     pub freshness: FreshnessInput,
     /// Allow eventual search to schedule a background index update.
-    #[serde(default = "default_auto_update")]
-    pub auto_update: bool,
+    /// Pure FTS queries run offline by default unless a vector route is included.
+    #[serde(default)]
+    #[schemars(extend("type" = "boolean"))]
+    pub auto_update: Option<bool>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(inline)]
+pub enum MediaRenditionInput {
+    #[default]
+    Preview,
+    Persisted,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ReadMediaInput {
+    /// Absolute workspace root visible to the daemon.
+    #[schemars(length(min = 1, max = 1024))]
+    pub root: String,
+    /// Signed media handle returned by `zvec_grep_search`.
+    #[schemars(length(min = 1, max = 2048))]
+    pub handle: String,
+    /// Requested rendition: "preview" (default, budget-controlled readable preview) or "persisted" (stored normalized blob within transport limits).
+    #[serde(default)]
+    pub rendition: MediaRenditionInput,
 }
 
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
@@ -1531,8 +1598,25 @@ pub enum TimeInput {
     Text(#[schemars(length(max = 128))] String),
 }
 
-const fn default_auto_update() -> bool {
-    true
+impl ReadMediaInput {
+    fn into_request(self) -> Result<ReadMediaOptions, String> {
+        let root = absolute_root(&self.root)?;
+        validate_text("handle", &self.handle, 1, 2_048)?;
+        let handle = self.handle.trim().to_owned();
+        if handle.is_empty() {
+            return Err("handle must not be empty".to_owned());
+        }
+        Ok(ReadMediaOptions {
+            root: Some(root),
+            handle,
+            rendition: match self.rendition {
+                MediaRenditionInput::Preview => MediaRendition::Preview,
+                MediaRenditionInput::Persisted => MediaRendition::Persisted,
+            },
+            max_bytes: None,
+            max_dimension: None,
+        })
+    }
 }
 
 fn normalize_globs(input: GlobListInput) -> Result<Vec<GlobRule>, String> {
@@ -1657,6 +1741,7 @@ impl RelationshipInput {
 }
 
 impl SearchInput {
+    #[allow(clippy::too_many_lines)]
     fn into_request(self) -> Result<ContextOptions, String> {
         let root = absolute_root(&self.root)?;
         if self.embedding_concurrency == Some(0) {
@@ -1680,6 +1765,7 @@ impl SearchInput {
             return Err("zvec_grep_search requires query, queries, fts, or vector".to_owned());
         }
 
+        let uses_vectors = !queries.is_empty() || !vector.is_empty();
         let routes = fts
             .into_iter()
             .map(|query| ContextRoute {
@@ -1691,8 +1777,24 @@ impl SearchInput {
                 query,
             }))
             .collect();
-        let auto_update =
-            self.auto_update || matches!(self.freshness, FreshnessInput::WaitForFresh);
+        let auto_update_explicit = self.auto_update.is_some();
+        let (auto_update, refresh) = if matches!(self.freshness, FreshnessInput::WaitForFresh) {
+            (true, Some(RefreshPolicy::Wait))
+        } else if let Some(explicit) = self.auto_update {
+            (
+                explicit,
+                Some(if explicit {
+                    RefreshPolicy::Background
+                } else {
+                    RefreshPolicy::Off
+                }),
+            )
+        } else if uses_vectors {
+            (true, Some(RefreshPolicy::Background))
+        } else {
+            // Pure FTS queries default to strictly offline execution (v2.2 §7.3(2), T25).
+            (false, Some(RefreshPolicy::Off))
+        };
 
         let request = ContextOptions {
             query: None,
@@ -1702,13 +1804,8 @@ impl SearchInput {
             fuse: self.fuse.unwrap_or(false),
             limit: self.limit,
             auto_update,
-            refresh: Some(if matches!(self.freshness, FreshnessInput::WaitForFresh) {
-                RefreshPolicy::Wait
-            } else if self.auto_update {
-                RefreshPolicy::Background
-            } else {
-                RefreshPolicy::Off
-            }),
+            auto_update_explicit,
+            refresh,
             trace: self.trace.unwrap_or(false),
             prefer_symbol: self.prefer_symbol.unwrap_or(false),
             filter: QueryFilter {
@@ -2587,6 +2684,199 @@ fn search_result_to_tool_result(reply: &ContextResult, preview: SearchPreview) -
     result
 }
 
+fn reply_has_media(reply: &ContextResult) -> bool {
+    reply.items.iter().any(|item| !item.media.is_empty())
+        || reply
+            .group_results
+            .iter()
+            .any(|group| group.items.iter().any(|item| !item.media.is_empty()))
+}
+
+fn format_media_location(location: &zg_engine::api::context::result::LocalPageLocation) -> String {
+    let agg = location.to_aggregate();
+    zg_cli::format_word_pages(
+        &agg.verified_pages,
+        &agg.coarse_evidence_pages,
+        agg.completeness,
+        &agg.unavailable_reasons,
+    )
+}
+
+fn media_result_to_tool_result(media: &ReadMediaResult) -> CallToolResult {
+    let kind = match media.kind {
+        zg_engine::api::context::result::WordMediaKind::Image => "image",
+        zg_engine::api::context::result::WordMediaKind::Formula => "formula",
+    };
+    let rendition = match media.rendition {
+        MediaRendition::Preview => "preview",
+        MediaRendition::Persisted => "persisted",
+    };
+    let mut lines = vec![
+        format!("path: {}", output_path(&media.relative_path).display()),
+        format!("occurrence: {}", media.occurrence_id),
+        format!("kind: {kind}"),
+        format!("pages: {}", format_media_location(&media.location)),
+        format!(
+            "rendition: {rendition} ({}x{}, {} bytes, resized: {})",
+            media.width, media.height, media.byte_size, media.resized
+        ),
+        format!("mime: {}", media.mime),
+    ];
+    if let Some(caption) = media.caption.as_deref().filter(|s| !s.is_empty()) {
+        lines.push(format!("caption: {caption}"));
+    }
+    if let Some(title) = media.title.as_deref().filter(|s| !s.is_empty()) {
+        lines.push(format!("title: {title}"));
+    }
+    if let Some(alt_text) = media.alt_text.as_deref().filter(|s| !s.is_empty()) {
+        lines.push(format!("alt_text: {alt_text}"));
+    }
+    if let Some(label) = media.formula_label.as_deref().filter(|s| !s.is_empty()) {
+        lines.push(format!("formula_label: {label}"));
+    }
+    if let Some(linear) = media.formula_linear.as_deref().filter(|s| !s.is_empty()) {
+        lines.push(format!("formula_linear: {linear}"));
+    }
+    let encoded = base64::engine::general_purpose::STANDARD.encode(&media.bytes);
+    CallToolResult::success(vec![
+        ContentBlock::text(lines.join("\n")),
+        ContentBlock::image(encoded, media.mime.clone()),
+    ])
+}
+
+#[allow(clippy::too_many_lines)]
+async fn search_result_with_media_to_tool_result(
+    engine: &ZvecGrep,
+    reply: &ContextResult,
+    preview: SearchPreview,
+) -> CallToolResult {
+    if !reply_has_media(reply) {
+        return search_result_to_tool_result(reply, preview);
+    }
+    let mut text = search_format::format_search_result(reply, preview);
+    let items: Vec<_> = if reply.group_results.is_empty() {
+        reply.items.iter().collect()
+    } else {
+        reply
+            .group_results
+            .iter()
+            .flat_map(|group| group.items.iter())
+            .collect()
+    };
+
+    let mut attached_by_blob: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    let mut omitted_blobs: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut image_blocks: Vec<ContentBlock> = Vec::new();
+    let mut media_notes: Vec<String> = Vec::new();
+    let mut total_attached_bytes: usize = 0;
+
+    for item in items {
+        for media in &item.media {
+            let Some(blob_sha256) = media.blob_sha256.as_deref() else {
+                continue;
+            };
+            if let Some(&idx) = attached_by_blob.get(blob_sha256) {
+                media_notes.push(format!(
+                    "  - [{}] {} ({}) -> attached image #{idx} (deduplicated)",
+                    media.occurrence_id,
+                    output_path(&item.relative_path).display(),
+                    format_media_location(&media.location),
+                ));
+                continue;
+            }
+            if omitted_blobs.contains(blob_sha256) {
+                continue;
+            }
+            let Some(handle) = media.handle.as_deref() else {
+                continue;
+            };
+            if image_blocks.len() >= MAX_SEARCH_ATTACHED_IMAGES {
+                omitted_blobs.insert(blob_sha256.to_owned());
+                media_notes.push(format!(
+                    "  - [{}] {} omitted (attachment count budget {MAX_SEARCH_ATTACHED_IMAGES} reached); call zvec_grep_read_media with handle={handle}",
+                    media.occurrence_id,
+                    output_path(&item.relative_path).display(),
+                ));
+                continue;
+            }
+            let read_opts = ReadMediaOptions {
+                root: Some(reply.root.clone()),
+                handle: handle.to_owned(),
+                rendition: MediaRendition::Preview,
+                max_bytes: Some(MAX_SEARCH_SINGLE_IMAGE_BYTES),
+                max_dimension: Some(SEARCH_PREVIEW_MAX_DIMENSION),
+            };
+            match engine.read_media(read_opts).await {
+                Ok(payload) => {
+                    let next_total = total_attached_bytes.saturating_add(payload.bytes.len());
+                    if payload.bytes.len() > MAX_SEARCH_SINGLE_IMAGE_BYTES
+                        || next_total > MAX_SEARCH_TOTAL_IMAGE_BYTES
+                    {
+                        omitted_blobs.insert(blob_sha256.to_owned());
+                        media_notes.push(format!(
+                            "  - [{}] {} omitted (response byte budget reached); call zvec_grep_read_media with handle={handle}",
+                            media.occurrence_id,
+                            output_path(&item.relative_path).display(),
+                        ));
+                    } else {
+                        total_attached_bytes = next_total;
+                        let idx = image_blocks.len() + 1;
+                        attached_by_blob.insert(blob_sha256.to_owned(), idx);
+                        let encoded =
+                            base64::engine::general_purpose::STANDARD.encode(&payload.bytes);
+                        image_blocks.push(ContentBlock::image(encoded, payload.mime.clone()));
+                        media_notes.push(format!(
+                            "  - #{idx} [{}] {} ({}x{}, {} bytes, resized: {}, pages: {}) handle={handle}",
+                            media.occurrence_id,
+                            output_path(&item.relative_path).display(),
+                            payload.width,
+                            payload.height,
+                            payload.byte_size,
+                            payload.resized,
+                            format_media_location(&media.location),
+                        ));
+                    }
+                }
+                Err(error) => {
+                    omitted_blobs.insert(blob_sha256.to_owned());
+                    media_notes.push(format!(
+                        "  - [{}] {} omitted ({}); call zvec_grep_read_media with handle={handle}",
+                        media.occurrence_id,
+                        output_path(&item.relative_path).display(),
+                        error.message(),
+                    ));
+                }
+            }
+        }
+    }
+
+    if !media_notes.is_empty() {
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str("\nattached_media:\n");
+        for note in media_notes {
+            text.push_str(&note);
+            text.push('\n');
+        }
+    }
+
+    let mut content = Vec::with_capacity(1 + image_blocks.len());
+    content.push(ContentBlock::text(text));
+    content.extend(image_blocks);
+    let mut result = CallToolResult::success(content);
+    if !reply.stage_traces.is_empty() {
+        let mut metadata = serde_json::Map::new();
+        metadata.insert(
+            "zg_stage_trace".to_owned(),
+            serde_json::json!(reply.stage_traces),
+        );
+        result.meta = Some(rmcp::model::MetaObject(metadata));
+    }
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use std::{
@@ -2665,7 +2955,7 @@ mod tests {
             modified_before: None,
             trace: Some(true),
             freshness: FreshnessInput::Eventual,
-            auto_update: true,
+            auto_update: None,
         }
     }
 
@@ -2869,7 +3159,7 @@ mod tests {
     fn wait_for_fresh_survives_request_mapping() {
         let mut search = input();
         search.freshness = FreshnessInput::WaitForFresh;
-        search.auto_update = false;
+        search.auto_update = Some(false);
         let request = search.into_request().expect("search input should map");
         let value = serde_json::to_value(request).expect("request should serialize");
         assert_eq!(value["refresh"], "wait");
@@ -3145,8 +3435,11 @@ mod tests {
         let server =
             ZvecGrepMcpServer::full_direct(Arc::new(ZvecGrep::new()), Arc::new(FixedStatus));
         for tool in server.listed_tools() {
-            if matches!(tool.name.as_ref(), "zvec_grep_search" | "zvec_grep_rg") {
-                assert!(tool.output_schema.is_none(), "{} returns text", tool.name);
+            if matches!(
+                tool.name.as_ref(),
+                "zvec_grep_search" | "zvec_grep_rg" | "zvec_grep_read_media"
+            ) {
+                assert!(tool.output_schema.is_none(), "{} returns text/media", tool.name);
             }
         }
     }
@@ -3159,6 +3452,7 @@ mod tests {
             let arguments = match tool.name.as_ref() {
                 "zvec_grep_search" => serde_json::json!({"root": test_root(), "query": "needle"}),
                 "zvec_grep_rg" => serde_json::json!({"root": test_root(), "command": "rg needle"}),
+                "zvec_grep_read_media" => serde_json::json!({"root": test_root(), "handle": "zgmv1.test.sig"}),
                 "zvec_grep_callers" | "zvec_grep_callees" => {
                     serde_json::json!({"root": test_root(), "symbol": "run"})
                 }
@@ -3394,6 +3688,7 @@ mod tests {
         let client = ().serve(client_io).await.expect("client");
         for name in super::AGENT_TOOL_NAMES
             .into_iter()
+            .filter(|name| *name != "zvec_grep_read_media")
             .chain(["zvec_grep_index"])
         {
             let tool = tools.iter().find(|tool| tool.name == name).expect("tool");
@@ -4321,5 +4616,366 @@ mod tests {
             debug: Some(true),
             wait: Some(true),
         }
+    }
+
+    fn make_solid_png(width: u32, height: u32, seed: u8) -> Vec<u8> {
+        let mut img = image::RgbaImage::new(width, height);
+        for (x, y, pixel) in img.enumerate_pixels_mut() {
+            let r = seed.wrapping_add((x % 251) as u8);
+            let g = seed.wrapping_mul(3).wrapping_add((y % 251) as u8);
+            let b = u8::try_from((x ^ y) & 0xff).unwrap_or(0);
+            *pixel = image::Rgba([r, g, b, 255]);
+        }
+        let mut bytes = Vec::new();
+        let dyn_img = image::DynamicImage::ImageRgba8(img);
+        dyn_img
+            .write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png)
+            .expect("encode png");
+        bytes
+    }
+
+    fn build_test_docx_with_four_images_and_formula(path: &Path) {
+        use std::io::Write as _;
+        let file = std::fs::File::create(path).expect("create docx");
+        let mut zip = zip::ZipWriter::new(file);
+        let opts = zip::write::SimpleFileOptions::default();
+
+        zip.start_file("[Content_Types].xml", opts).expect("ct");
+        zip.write_all(
+            br#"<?xml version="1.0" encoding="UTF-8"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Default Extension="png" ContentType="image/png"/>
+  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+</Types>"#,
+        )
+        .expect("write ct");
+
+        zip.start_file("_rels/.rels", opts).expect("rels");
+        zip.write_all(
+            br#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>"#,
+        )
+        .expect("write rels");
+
+        zip.start_file("word/_rels/document.xml.rels", opts).expect("doc rels");
+        zip.write_all(
+            br#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rIdImg1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/img1.png"/>
+  <Relationship Id="rIdImg2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/img2.png"/>
+  <Relationship Id="rIdImg3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/img3.png"/>
+  <Relationship Id="rIdImg4" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/img4.png"/>
+</Relationships>"#,
+        )
+        .expect("write doc rels");
+
+        // 4 distinct PNGs (plus an inline OMML block formula -> 5 total media occurrences in one section).
+        for (idx, seed) in [(1, 17u8), (2, 73u8), (3, 139u8), (4, 211u8)] {
+            zip.start_file(format!("word/media/img{idx}.png"), opts)
+                .expect("img");
+            zip.write_all(&make_solid_png(128, 96, seed)).expect("write img");
+        }
+
+        zip.start_file("word/document.xml", opts).expect("doc xml");
+        zip.write_all(
+            br#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+            xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+            xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
+            xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+            xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"
+            xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math">
+  <w:body>
+    <w:p>
+      <w:pPr><w:outlineLvl w:val="0"/></w:pPr>
+      <w:r><w:t>Canary Rollback Architecture</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:r><w:t>When canary deployment fails, execute rollback_procedure immediately to restore traffic stability.</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:r><w:drawing><wp:inline><wp:docPr id="1" name="Diagram 1" descr="Canary diagram one"/><a:graphic><a:graphicData><pic:pic><pic:blipFill><a:blip r:embed="rIdImg1"/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>
+    </w:p>
+    <w:p>
+      <w:r><w:drawing><wp:inline><wp:docPr id="2" name="Diagram 2" descr="Canary diagram two"/><a:graphic><a:graphicData><pic:pic><pic:blipFill><a:blip r:embed="rIdImg2"/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>
+    </w:p>
+    <w:p>
+      <w:r><w:drawing><wp:inline><wp:docPr id="3" name="Diagram 3" descr="Canary diagram three"/><a:graphic><a:graphicData><pic:pic><pic:blipFill><a:blip r:embed="rIdImg3"/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>
+    </w:p>
+    <w:p>
+      <w:r><w:drawing><wp:inline><wp:docPr id="4" name="Diagram 4" descr="Canary diagram four"/><a:graphic><a:graphicData><pic:pic><pic:blipFill><a:blip r:embed="rIdImg4"/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>
+    </w:p>
+    <w:p>
+      <m:oMathPara>
+        <m:oMath>
+          <m:r><m:t>E=mc^2</m:t></m:r>
+        </m:oMath>
+      </m:oMathPara>
+    </w:p>
+  </w:body>
+</w:document>"#,
+        )
+        .expect("write doc xml");
+        zip.finish().expect("finish zip");
+    }
+
+    async fn spawn_mock_qwen_embedding_server() -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock server");
+        let addr = listener.local_addr().expect("addr");
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let header_end = loop {
+                        let Ok(n) = stream.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let headers = String::from_utf8_lossy(&buf[..header_end]);
+                    let content_len = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < header_end + content_len {
+                        let Ok(n) = stream.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let body: serde_json::Value =
+                        serde_json::from_slice(&buf[header_end..]).unwrap_or_default();
+                    let count = body["input"]
+                        .as_array()
+                        .map_or(1, Vec::len);
+                    let mut emb = vec![0.0_f32; 1_024];
+                    emb[0] = 1.0;
+                    let data: Vec<_> = (0..count)
+                        .map(|index| serde_json::json!({"index": index, "embedding": emb}))
+                        .collect();
+                    let resp_body = serde_json::json!({"data": data}).to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        (format!("http://{addr}/v1/embeddings"), handle)
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn t16_t25_t26_end_to_end_docx_mcp_search_media_dedup_and_read_media() {
+        use rmcp::{ServiceExt, model::CallToolRequestParams};
+        use zg_engine::api::index::{
+            IndexOptions,
+            options::{Device, EmbeddingModelSpec},
+        };
+
+        let (endpoint, mock_task) = spawn_mock_qwen_embedding_server().await;
+        let dir = tempfile::tempdir().expect("workspace");
+        let root = dir.path().canonicalize().expect("canonical root");
+        build_test_docx_with_four_images_and_formula(&root.join("rollback.docx"));
+
+        let engine = Arc::new(ZvecGrep::new());
+        let indexed = engine
+            .index(IndexOptions {
+                root: Some(root.clone()),
+                embedding: Some(EmbeddingModelSpec {
+                    reference: "qwen/text-embedding-v4".into(),
+                    revision: None,
+                    cache_dir: None,
+                    endpoint: None,
+                    device: Device::Cpu,
+                }),
+                endpoint: Some(endpoint),
+                api_key: Some("test-key".into()),
+                allow_remote: true,
+                ..IndexOptions::default()
+            })
+            .await
+            .expect("index docx");
+        assert_eq!(indexed.files_added, 1, "docx must be indexed");
+
+        // Now stop the mock server so any unintended remote call during pure-FTS search or read_media fails!
+        mock_task.abort();
+        // Also touch a new file on disk to prove T25 pure FTS runs strictly offline without refresh!
+        std::fs::write(root.join("unindexed_dirty.txt"), "dirty content").expect("dirty");
+
+        let server = ZvecGrepMcpServer::agent_direct(Arc::clone(&engine));
+        let (server_io, client_io) = tokio::io::duplex(262_144);
+        let server_task = tokio::spawn(async move {
+            server
+                .serve(server_io)
+                .await
+                .expect("server")
+                .waiting()
+                .await
+        });
+        let client = ().serve(client_io).await.expect("client");
+
+        // T16 + T25: Multi-group pure-FTS search hitting the SAME section (with 4+ distinct media) twice!
+        // 1. Runs strictly offline (mock server is dead, dirty file on disk -> succeeds!).
+        // 2. Deduplicates blobs across both query groups and enforces MAX_SEARCH_ATTACHED_IMAGES (3)!
+        let mut search_req = CallToolRequestParams::new("zvec_grep_search");
+        search_req.arguments = serde_json::json!({
+            "root": root,
+            "fts": ["rollback_procedure", "Canary Rollback Architecture"]
+        })
+        .as_object()
+        .cloned();
+        let search_reply = client.call_tool(search_req).await.expect("mcp search");
+        assert_ne!(
+            search_reply.is_error,
+            Some(true),
+            "pure FTS search must succeed offline: {search_reply:?}"
+        );
+        let ContentBlock::Text(text_block) = &search_reply.content[0] else {
+            panic!("first block must be text");
+        };
+        assert!(
+            text_block.text.contains("Canary Rollback Architecture"),
+            "{}",
+            text_block.text
+        );
+        assert!(
+            text_block.text.contains("attached_media:"),
+            "must include attached_media summary: {}",
+            text_block.text
+        );
+        assert!(
+            text_block.text.contains("deduplicated"),
+            "second query group must deduplicate blobs: {}",
+            text_block.text
+        );
+        assert!(
+            text_block.text.contains("attachment count budget 3 reached"),
+            "4th+ distinct blob must be omitted by count budget: {}",
+            text_block.text
+        );
+        let attached_images: Vec<_> = search_reply
+            .content
+            .iter()
+            .filter(|b| matches!(b, ContentBlock::Image(_)))
+            .collect();
+        assert_eq!(
+            attached_images.len(),
+            super::MAX_SEARCH_ATTACHED_IMAGES,
+            "must attach at most 3 unique images across all query groups"
+        );
+
+        // Extract an omitted handle from the text output and fetch it via `zvec_grep_read_media`!
+        let omitted_handle = text_block
+            .text
+            .lines()
+            .find(|line| line.contains("attachment count budget") && line.contains("handle="))
+            .and_then(|line| line.split("handle=").nth(1))
+            .map(str::trim)
+            .expect("omitted media handle")
+            .to_owned();
+
+        // T16 + T26: Call `zvec_grep_read_media` (default preview rendition) on the omitted handle!
+        let mut read_req = CallToolRequestParams::new("zvec_grep_read_media");
+        read_req.arguments = serde_json::json!({
+            "root": root,
+            "handle": omitted_handle
+        })
+        .as_object()
+        .cloned();
+        let read_reply = client.call_tool(read_req).await.expect("read_media");
+        assert_ne!(read_reply.is_error, Some(true), "{read_reply:?}");
+        assert_eq!(read_reply.content.len(), 2, "must return [text, image]");
+        let ContentBlock::Text(meta_text) = &read_reply.content[0] else {
+            panic!("first block text");
+        };
+        assert!(meta_text.text.contains("path: rollback.docx"), "{}", meta_text.text);
+        assert!(meta_text.text.contains("rendition: preview"), "{}", meta_text.text);
+        assert!(matches!(read_reply.content[1], ContentBlock::Image(_)));
+
+        // Also verify `persisted` rendition works and a tampered handle returns `[media:unauthorized]`.
+        let mut persisted_req = CallToolRequestParams::new("zvec_grep_read_media");
+        persisted_req.arguments = serde_json::json!({
+            "root": root,
+            "handle": omitted_handle,
+            "rendition": "persisted"
+        })
+        .as_object()
+        .cloned();
+        let persisted_reply = client
+            .call_tool(persisted_req)
+            .await
+            .expect("read_media persisted");
+        assert_ne!(persisted_reply.is_error, Some(true));
+        let ContentBlock::Text(p_text) = &persisted_reply.content[0] else {
+            panic!("first block text");
+        };
+        assert!(p_text.text.contains("rendition: persisted"), "{}", p_text.text);
+
+        let mut bad_req = CallToolRequestParams::new("zvec_grep_read_media");
+        bad_req.arguments = serde_json::json!({
+            "root": root,
+            "handle": "zgmv1.tampered.handle"
+        })
+        .as_object()
+        .cloned();
+        let bad_reply = client.call_tool(bad_req).await.expect("bad handle");
+        assert_eq!(bad_reply.is_error, Some(true));
+        let ContentBlock::Text(err_text) = &bad_reply.content[0] else {
+            panic!("error text");
+        };
+        assert!(err_text.text.contains("[media:unauthorized]"), "{}", err_text.text);
+
+        // T25: Explicit `autoUpdate: true` on pure FTS against a remote workspace must return INVALID_ARGUMENT!
+        let mut conflict_req = CallToolRequestParams::new("zvec_grep_search");
+        conflict_req.arguments = serde_json::json!({
+            "root": root,
+            "fts": ["rollback_procedure"],
+            "autoUpdate": true
+        })
+        .as_object()
+        .cloned();
+        let conflict_reply = client.call_tool(conflict_req).await.expect("conflict");
+        assert_eq!(conflict_reply.is_error, Some(true));
+        let ContentBlock::Text(conflict_text) = &conflict_reply.content[0] else {
+            panic!("conflict text");
+        };
+        assert!(
+            conflict_text.text.contains("ZG.ENGINE.INVALID_ARGUMENT"),
+            "{}",
+            conflict_text.text
+        );
+
+        client.cancel().await.expect("close client");
+        server_task.await.expect("server").expect("stop");
+        engine.close();
     }
 }

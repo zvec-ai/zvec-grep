@@ -149,7 +149,9 @@ fn pdf_markdown_reuses_sections_and_preserves_nonconsecutive_physical_pages() {
     ]);
     let entities = extract(&source, ChunkOptions::default()).expect("extract");
     assert_eq!(entities.len(), 2);
-    let first = entities[0].source_map.as_ref().expect("PDF provenance");
+    let Some(crate::domain::EntitySourceMap::Pdf(first)) = entities[0].source_map.as_ref() else {
+        panic!("PDF provenance");
+    };
     assert_eq!(
         entities[0].source_range,
         Range::Pdf(first.locate(0..first.text_len).expect("location").into())
@@ -164,7 +166,9 @@ fn pdf_markdown_reuses_sections_and_preserves_nonconsecutive_physical_pages() {
     assert_eq!(first.parts.len(), 2);
     assert_eq!(first.parts[0].block.id, 1);
     assert_eq!(first.parts[1].block.id, 2);
-    let second = entities[1].source_map.as_ref().expect("PDF provenance");
+    let Some(crate::domain::EntitySourceMap::Pdf(second)) = entities[1].source_map.as_ref() else {
+        panic!("PDF provenance");
+    };
     assert_eq!(
         second
             .locate(0..second.text_len)
@@ -189,7 +193,9 @@ fn pdf_sections_in_one_block_keep_their_document_offsets_and_block_geometry() {
     let entities = extract(&source, ChunkOptions::default()).expect("extract");
     assert_eq!(entities.len(), 2);
     for (entity, offset) in entities.iter().zip([0, section.len() + 1]) {
-        let map = entity.source_map.as_ref().expect("PDF provenance");
+        let Some(crate::domain::EntitySourceMap::Pdf(map)) = entity.source_map.as_ref() else {
+            panic!("PDF provenance");
+        };
         assert_eq!(map.markdown_start, 100 + offset);
         assert_eq!(map.text_len, section.len());
         assert_eq!(map.parts.len(), 1);
@@ -217,7 +223,9 @@ fn pdf_markdown_fragments_retain_exact_utf8_source_mapping() {
     let Content::Text(text) = &entities[0].content else {
         panic!("text");
     };
-    let map = entities[0].source_map.as_ref().expect("source map");
+    let Some(crate::domain::EntitySourceMap::Pdf(map)) = entities[0].source_map.as_ref() else {
+        panic!("source map");
+    };
     let second_start = text.find("delta").expect("second page");
     assert_eq!(
         map.locate(second_start..text.len())
@@ -226,7 +234,7 @@ fn pdf_markdown_fragments_retain_exact_utf8_source_mapping() {
         [2]
     );
     for fragment in &entities[0].fragments {
-        let Range::Byte(range) = fragment else {
+        let Range::Byte(range) = &fragment.range else {
             continue;
         };
         let start = usize::try_from(range.start_offset()).expect("start");

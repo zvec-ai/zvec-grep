@@ -32,6 +32,7 @@ const BEFORE_FUNCTION_ANCHORS: Policy = Policy {
 
 #[test]
 #[ignore = "requires local fixed candidate snapshots"]
+#[allow(clippy::too_many_lines)]
 fn replay_rule_ablation() {
     let directory =
         std::path::PathBuf::from(std::env::var_os("ZG_RANK_REPLAY").expect("snapshot directory"));
@@ -107,6 +108,7 @@ fn replay_rule_ablation() {
             id: "fts".into(),
             mode: crate::api::context::options::ContextRouteMode::Fts,
             query: case.query.clone(),
+            original_group_id: None,
         }];
         for (name, policy) in variants {
             let hits = rank_with_policy(

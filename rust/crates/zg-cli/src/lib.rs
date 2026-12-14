@@ -28,7 +28,9 @@ pub use management::{
 pub use messages::{MessageKind, write_error_message, write_error_report, write_message};
 pub use paths::output_path;
 pub use progress::IndexProgressDisplay;
-pub use render::rg_warnings;
+pub use render::{
+    format_unavailable_reasons, format_word_pages, format_word_section, rg_warnings,
+};
 pub use setup::{
     IndexCancellation, ModelSelection, SetupAuthorizationDecision, prompt_setup_authorization,
     prompt_setup_credential,
@@ -51,8 +53,8 @@ use zg_engine::api::{
     context::{
         ContextOptions,
         options::{
-            ContextRoute, ContextRouteMode, FileCategory, FileFormat, QueryFilter, RgGlob,
-            SymbolType,
+            ContextRoute, ContextRouteMode, FileCategory, FileFormat, QueryFilter, RefreshPolicy,
+            RgGlob, SymbolType,
         },
     },
     files::FilesOptions,
@@ -107,6 +109,8 @@ pub enum CommandLine {
     Callers(RelationshipArgs),
     /// Show persisted outgoing call sites for a symbol.
     Callees(RelationshipArgs),
+    /// Read one indexed media resource (embedded image or formula PNG) by signed handle.
+    Media(MediaArgs),
     /// Build, rebuild, or drop the workspace index.
     Index(IndexArgs),
     /// Show workspace and index status.
@@ -128,6 +132,41 @@ pub enum CommandLine {
     Help(HelpArgs),
     /// Print the installed version.
     Version,
+}
+
+#[derive(Clone, Debug, Args)]
+pub struct MediaArgs {
+    /// Signed media handle returned by a prior search result.
+    pub handle: String,
+    /// Optional workspace root (defaults to current working directory).
+    #[arg(long)]
+    pub root: Option<PathBuf>,
+    /// Write the image bytes to this path instead of printing metadata only.
+    #[arg(short = 'o', long = "output", value_name = "PATH")]
+    pub output: Option<PathBuf>,
+    /// Rendition to fetch: controlled readable preview (default) or persisted normalized blob.
+    #[arg(long, value_enum, default_value = "preview")]
+    pub rendition: MediaRenditionArg,
+    #[arg(long)]
+    pub mode: Option<ClientMode>,
+    #[arg(long, env = "ZVEC_GREP_HOME")]
+    pub home: Option<PathBuf>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
+pub enum MediaRenditionArg {
+    #[default]
+    Preview,
+    Persisted,
+}
+
+impl From<MediaRenditionArg> for zg_engine::api::media::MediaRendition {
+    fn from(value: MediaRenditionArg) -> Self {
+        match value {
+            MediaRenditionArg::Preview => Self::Preview,
+            MediaRenditionArg::Persisted => Self::Persisted,
+        }
+    }
 }
 
 #[derive(Debug, Args)]
@@ -643,6 +682,9 @@ pub struct QueryArgs {
     pub device: Option<DeviceArg>,
     #[arg(long = "allow-remote")]
     pub allow_remote: bool,
+    /// Export hit media resources (Word figures & rendered display formulas) into a directory.
+    #[arg(long = "export-media", value_name = "DIR")]
+    pub export_media: Option<PathBuf>,
     #[command(flatten)]
     pub files: QueryFileArgs,
     #[arg(value_name = "QUERY", allow_hyphen_values = true)]
@@ -739,6 +781,9 @@ pub struct IndexArgs {
     pub embedding_concurrency: Option<usize>,
     #[arg(long = "allow-remote")]
     pub allow_remote: bool,
+    /// Export hit media resources (Word figures & rendered display formulas) into a directory.
+    #[arg(long = "export-media", value_name = "DIR")]
+    pub export_media: Option<PathBuf>,
     #[command(flatten)]
     pub files: ScanArgs,
     /// Include formats inferred from file names, using the same catalog as indexed queries.
@@ -838,7 +883,14 @@ pub enum CliPlan {
         path_lookup: bool,
         /// A missing index may lead to interactive model selection and a build.
         prompt_for_missing_index: bool,
+        export_media: Option<PathBuf>,
         output: OutputOptions,
+    },
+    ReadMedia {
+        mode: ClientMode,
+        home: Option<PathBuf>,
+        request: zg_engine::api::media::ReadMediaOptions,
+        output: Option<PathBuf>,
     },
     Index {
         mode: ClientMode,
@@ -1073,6 +1125,18 @@ impl Cli {
         match command {
             CommandLine::Callers(args) => relationship_plan(args, &current_dir, Direction::In),
             CommandLine::Callees(args) => relationship_plan(args, &current_dir, Direction::Out),
+            CommandLine::Media(args) => Ok(CliPlan::ReadMedia {
+                mode: resolve_client_mode(args.mode)?,
+                home: args.home,
+                request: zg_engine::api::media::ReadMediaOptions {
+                    root: Some(resolve_from(&current_dir, args.root.as_deref())),
+                    handle: args.handle,
+                    rendition: args.rendition.into(),
+                    max_bytes: None,
+                    max_dimension: None,
+                },
+                output: args.output.map(|p| resolve_from(&current_dir, Some(&p))),
+            }),
             CommandLine::Query(args) => query_plan(args, current_dir),
             CommandLine::Index(args) => index_plan(args, &current_dir),
             CommandLine::Status(args) => Ok(CliPlan::Status {
@@ -1116,6 +1180,7 @@ fn action_for_flag(value: &OsStr) -> Option<&'static str> {
         "--index" => Some("index"),
         "--callers" => Some("callers"),
         "--callees" => Some("callees"),
+        "--media" => Some("media"),
         "--status" => Some("status"),
         "--install" => Some("install"),
         "--standalone" => Some("standalone"),
@@ -1447,6 +1512,7 @@ fn query_option_with_value(value: &str) -> bool {
             | "--ignore-file"
             | "--max-depth"
             | "--max-filesize"
+            | "--export-media"
     )
 }
 
@@ -1614,6 +1680,7 @@ fn relationship_plan(
     })
 }
 
+#[allow(clippy::too_many_lines)]
 fn query_plan(mut args: QueryArgs, current_dir: PathBuf) -> Result<CliPlan, CliError> {
     let mode = resolve_query_mode(&args)?;
     validate_query(&args, mode)?;
@@ -1653,14 +1720,25 @@ fn query_plan(mut args: QueryArgs, current_dir: PathBuf) -> Result<CliPlan, CliE
         if queries.is_empty() && routes.is_empty() {
             return Err(CliError::MissingQuery);
         }
+        let pure_fts = queries.is_empty()
+            && !routes.is_empty()
+            && routes.iter().all(|r| r.mode == ContextRouteMode::Fts);
+        let refresh_policy = if pure_fts && args.refresh.is_none() {
+            // Pure FTS runs offline by default with zero implicit refresh (v2.2 §7.3 / T25).
+            RefreshPolicy::Off
+        } else {
+            context_refresh_policy(mode, args.refresh)
+        };
         ContextOptions {
             queries,
             routes,
             fuse: args.fuse,
             limit: args.limit,
-            refresh: Some(context_refresh_policy(mode, args.refresh)),
-            auto_update: !matches!(args.refresh, Some(RefreshMode::Off))
+            refresh: Some(refresh_policy),
+            auto_update: !pure_fts
+                && !matches!(args.refresh, Some(RefreshMode::Off))
                 && (mode != ClientMode::Direct || matches!(args.refresh, Some(RefreshMode::Wait))),
+            auto_update_explicit: false,
             trace: args.trace,
             prefer_symbol: args.prefer_symbol,
             filter: QueryFilter {
@@ -1706,12 +1784,16 @@ fn query_plan(mut args: QueryArgs, current_dir: PathBuf) -> Result<CliPlan, CliE
             null,
         });
     }
+    let export_media = args
+        .export_media
+        .map(|dir| resolve_from(request.root.as_deref().expect("query root"), Some(&dir)));
     Ok(CliPlan::Query {
         mode,
         home,
         request: Box::new(request),
         path_lookup,
         prompt_for_missing_index: std::io::stdin().is_terminal() && stderr_supports_ansi(),
+        export_media,
         output,
     })
 }

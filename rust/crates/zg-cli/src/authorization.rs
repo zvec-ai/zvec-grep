@@ -1,5 +1,5 @@
 use std::io::{self, BufRead, Write};
-use zg_engine::authorization::IndexAuthorization;
+use zg_engine::authorization::{AuthorizationDataScope, IndexAuthorization};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AuthorizationDecision {
@@ -38,9 +38,17 @@ pub fn prompt_index_authorization(
     } else {
         String::new()
     };
+    let media_line = if target
+        .data_scopes
+        .contains(&AuthorizationDataScope::DocumentMedia)
+    {
+        "\n  Data       text, code, and embedded document images/formulas (document_media)"
+    } else {
+        ""
+    };
     writeln!(
         output,
-        "Remote embedding authorization\n  Send selected workspace files?\n\n  Workspace  {roots}{extra}\n  Model      {}\n  Endpoint   {}\n  ! API charges may apply.\n\n  1. Allow once\n  2. Allow for this workspace\n  3. Cancel",
+        "Remote embedding authorization\n  Send selected workspace files?\n\n  Workspace  {roots}{extra}\n  Model      {}\n  Endpoint   {}{media_line}\n  ! API charges may apply.\n\n  1. Allow once\n  2. Allow for this workspace\n  3. Cancel",
         label(&target.model, 72),
         label(&target.endpoint_host, 72)
     )?;
@@ -86,9 +94,18 @@ pub fn prompt_query_authorization(
             .to_string_lossy(),
         32,
     );
+    let media_line = if workspace_content
+        && target
+            .data_scopes
+            .contains(&AuthorizationDataScope::DocumentMedia)
+    {
+        "\n  Data       text, code, and embedded document images/formulas (document_media)"
+    } else {
+        ""
+    };
     writeln!(
         output,
-        "Remote embedding authorization\n  Send {data}?\n\n  Workspace  {root}\n  Model      {}\n  Endpoint   {}\n  ! API charges may apply.\n\n  1. Allow once\n  2. Allow for this workspace\n  3. Use FTS only\n  4. Cancel",
+        "Remote embedding authorization\n  Send {data}?\n\n  Workspace  {root}\n  Model      {}\n  Endpoint   {}{media_line}\n  ! API charges may apply.\n\n  1. Allow once\n  2. Allow for this workspace\n  3. Use FTS only\n  4. Cancel",
         label(&target.model, 72),
         label(&target.endpoint_host, 72)
     )?;
@@ -193,6 +210,7 @@ mod tests {
             model: "qwen/text-embedding-v4".into(),
             endpoint: "https://dashscope.aliyuncs.com/embeddings".into(),
             endpoint_host: "dashscope.aliyuncs.com".into(),
+            data_scopes: vec![AuthorizationDataScope::TextCode],
         };
         for (answer, expected) in [
             ("1\n", QueryAuthorizationDecision::Once),
@@ -228,6 +246,7 @@ mod tests {
             model: "qwen/text-embedding-v4".into(),
             endpoint: "https://dashscope.aliyuncs.com/embeddings".into(),
             endpoint_host: "dashscope.aliyuncs.com".into(),
+            data_scopes: vec![AuthorizationDataScope::TextCode],
         };
         for (answer, expected) in [
             ("1\n", AuthorizationDecision::Once),
@@ -259,6 +278,7 @@ mod tests {
             model: "remote/\x1b[2Jmodel".into(),
             endpoint: "https://example.test/embeddings".into(),
             endpoint_host: "example.test\r\nfake prompt".into(),
+            data_scopes: vec![AuthorizationDataScope::TextCode],
         };
         let mut output = Vec::new();
         assert_eq!(

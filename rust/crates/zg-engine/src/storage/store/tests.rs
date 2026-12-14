@@ -812,10 +812,7 @@ fn fixture(
 
 fn fixture_entity(file_id: FileId, content: Content, metadata: Option<EntityMetadata>) -> Entity {
     let id = EntityId::new(file_id, &content, &Range::Full).expect("entity id");
-    let fragment = EntityFragment {
-        id: FragmentId::new(&id, 0),
-        range: Range::Full,
-    };
+    let fragment = EntityFragment::simple(FragmentId::new(&id, 0), Range::Full);
     Entity::new(id, file_id, Range::Full, content, metadata, vec![fragment]).expect("valid entity")
 }
 
@@ -1222,10 +1219,10 @@ fn invalid_file_states_and_owners_leave_storage_unchanged() {
         entry.entity.source_range(),
         entry.entity.content().clone(),
         entry.entity.metadata().cloned(),
-        vec![EntityFragment {
-            id: FragmentId::new(entry.entity.id(), 1),
-            range: Range::Full,
-        }],
+        vec![EntityFragment::simple(
+            FragmentId::new(entry.entity.id(), 1),
+            Range::Full,
+        )],
     )
     .expect("valid entity with duplicate ID");
     let mut duplicate_fragment = entry.clone();

@@ -59,15 +59,12 @@ async fn empty_search_engine(root: &Path) -> Arc<ZvecGrep> {
         .index(IndexOptions {
             root: Some(root.to_path_buf()),
             embedding: Some(EmbeddingModelSpec {
-                reference: "qwen/text-embedding-v4".into(),
+                reference: "local/potion-retrieval-32m".into(),
                 revision: None,
                 cache_dir: None,
                 endpoint: None,
                 device: Device::Cpu,
             }),
-            endpoint: Some("http://127.0.0.1:1/empty-index".into()),
-            api_key: Some("fixture-key".into()),
-            allow_remote: true,
             ..IndexOptions::default()
         })
         .await
@@ -1350,15 +1347,12 @@ async fn public_wait_reuses_reconciliation_without_engine_rescan() {
         .index(IndexOptions {
             root: Some(root.clone()),
             embedding: Some(EmbeddingModelSpec {
-                reference: "qwen/text-embedding-v4".into(),
+                reference: "local/potion-retrieval-32m".into(),
                 revision: None,
                 cache_dir: None,
                 endpoint: None,
                 device: zg_engine::api::index::options::Device::Cpu,
             }),
-            endpoint: Some("http://127.0.0.1:1/empty-index".into()),
-            api_key: Some("fixture-key".into()),
-            allow_remote: true,
             ..IndexOptions::default()
         })
         .await
@@ -1387,16 +1381,90 @@ async fn public_wait_reuses_reconciliation_without_engine_rescan() {
             .await
             .expect("reuse daemon proof");
         assert_eq!(reply.freshness.as_deref(), Some("fresh"));
+        assert!(reply.items.is_empty(), "resident Wait reuses watcher proof without disk rescan");
     }
     assert_eq!(executor.calls.lock().expect("calls").len(), 1);
-    assert_eq!(
-        engine
-            .context(request)
-            .await
-            .expect_err("direct Wait checks disk")
-            .code(),
-        EngineError::PERMISSION_DENIED
+    // Direct Wait scans disk and attempts to refresh the unreported probe.txt (either indexing
+    // it if the local model is cached, or failing during model load if offline without cache).
+    match engine.context(request).await {
+        Ok(direct) => assert_eq!(direct.items.len(), 1, "direct Wait refreshed probe.txt"),
+        Err(error) => assert_ne!(error.code(), EngineError::INVALID_ARGUMENT),
+    }
+    manager.shutdown_all().await.expect("shutdown");
+    engine.close();
+}
+
+#[tokio::test]
+async fn t25_daemon_pure_fts_on_remote_workspace_runs_offline_and_rejects_explicit_refresh() {
+    use zg_engine::api::index::options::EmbeddingModelSpec;
+    use zg_transport_mcp::IndexOperationProvider;
+
+    let workspace = tempdir().expect("workspace");
+    let root = workspace.path().canonicalize().expect("root");
+    let engine = zg_engine::ZvecGrep::new();
+    engine
+        .index(IndexOptions {
+            root: Some(root.clone()),
+            embedding: Some(EmbeddingModelSpec {
+                reference: "qwen/text-embedding-v4".into(),
+                revision: None,
+                cache_dir: None,
+                endpoint: None,
+                device: zg_engine::api::index::options::Device::Cpu,
+            }),
+            endpoint: Some("http://127.0.0.1:1/empty-index".into()),
+            api_key: Some("fixture-key".into()),
+            allow_remote: true,
+            ..IndexOptions::default()
+        })
+        .await
+        .expect("remote empty index");
+    // Add a dirty file that would trigger a remote refresh if pure FTS did not enforce offline.
+    std::fs::write(root.join("dirty.txt"), "dirty content").expect("dirty file");
+
+    let executor = Arc::new(RecordingExecutor::default());
+    let (manager, _sender) = fixture(executor.clone());
+
+    // 1. Default pure FTS (omitted refresh, default auto_update=true) -> RefreshPolicy::Off, zero refresh calls!
+    let default_fts = zg_engine::api::context::ContextOptions {
+        root: Some(root.clone()),
+        routes: vec![ContextRoute {
+            mode: ContextRouteMode::Fts,
+            query: "dirty".into(),
+        }],
+        ..Default::default()
+    };
+    let reply = manager
+        .search(&engine, default_fts)
+        .await
+        .expect("default pure FTS succeeds offline");
+    assert_eq!(reply.background_refresh.as_deref(), Some("off"));
+    assert!(
+        executor.calls.lock().expect("calls").is_empty(),
+        "pure FTS must not schedule any refresh on a remote workspace"
     );
+
+    // 2. Explicit Wait / Background on remote pure FTS -> INVALID_ARGUMENT and zero refresh calls!
+    for conflicting in [RefreshPolicy::Wait, RefreshPolicy::Background] {
+        let err = manager
+            .search(
+                &engine,
+                zg_engine::api::context::ContextOptions {
+                    root: Some(root.clone()),
+                    routes: vec![ContextRoute {
+                        mode: ContextRouteMode::Fts,
+                        query: "dirty".into(),
+                    }],
+                    refresh: Some(conflicting),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect_err("explicit refresh conflicts with pure-FTS offline mode on remote workspace");
+        assert_eq!(err.code(), EngineError::INVALID_ARGUMENT);
+    }
+    assert!(executor.calls.lock().expect("calls").is_empty());
+
     manager.shutdown_all().await.expect("shutdown");
     engine.close();
 }

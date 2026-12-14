@@ -1,0 +1,573 @@
+//! Unit tests for Word (`.docx`) extraction, pagination alignment, media projections,
+//! untitled fallback, table logical header prefixes, and per-document error isolation.
+
+use std::io::Write;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use async_trait::async_trait;
+use tokio_util::sync::CancellationToken;
+use zg_ooxml::{LatexRustFormulaRenderer, WordDocument};
+use zip::ZipWriter;
+use zip::write::SimpleFileOptions;
+
+use super::*;
+use crate::domain::{
+    FileDerivedStatus, SourcePath, WordPageCompleteness, WordPageLocatorMethod,
+    WordPageUnavailableReason,
+};
+use crate::extraction::{ChunkOptions, ExtractionRequest, ExtractionService, extract_word};
+
+/// Minimal valid 16x16 red PNG bytes generated on the fly for deterministic image tests.
+fn sample_png_bytes() -> Vec<u8> {
+    let mut img = image::RgbaImage::new(16, 16);
+    for p in img.pixels_mut() {
+        *p = image::Rgba([220, 40, 40, 255]);
+    }
+    let mut out = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(img)
+        .write_to(&mut out, image::ImageFormat::Png)
+        .expect("encode png");
+    out.into_inner()
+}
+
+fn build_docx(
+    document_xml: &str,
+    styles_xml: Option<&str>,
+    rels_xml: Option<&str>,
+    media: &[(&str, &[u8])],
+) -> Vec<u8> {
+    let mut buf = std::io::Cursor::new(Vec::new());
+    {
+        let mut zip = ZipWriter::new(&mut buf);
+        let opts = SimpleFileOptions::default();
+
+        let mut ct = String::from(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Default Extension="png" ContentType="image/png"/>
+  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>"#,
+        );
+        if styles_xml.is_some() {
+            ct.push_str(
+                r#"<Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>"#,
+            );
+        }
+        ct.push_str("</Types>");
+        zip.start_file("[Content_Types].xml", opts).expect("ct");
+        zip.write_all(ct.as_bytes()).expect("ct write");
+
+        zip.start_file("_rels/.rels", opts).expect("root rels");
+        zip.write_all(
+            br#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>"#,
+        )
+        .expect("root rels write");
+
+        zip.start_file("word/document.xml", opts).expect("doc");
+        zip.write_all(document_xml.as_bytes()).expect("doc write");
+
+        if let Some(styles) = styles_xml {
+            zip.start_file("word/styles.xml", opts).expect("styles");
+            zip.write_all(styles.as_bytes()).expect("styles write");
+        }
+        if let Some(rels) = rels_xml {
+            zip.start_file("word/_rels/document.xml.rels", opts)
+                .expect("doc rels");
+            zip.write_all(rels.as_bytes()).expect("doc rels write");
+        }
+        for (path, bytes) in media {
+            zip.start_file(*path, opts).expect("media");
+            zip.write_all(bytes).expect("media write");
+        }
+        zip.finish().expect("finish zip");
+    }
+    buf.into_inner()
+}
+
+struct MockPageTextPaginator {
+    pages: Vec<String>,
+    enable_inline_bracket: bool,
+    fail_on_call: Option<usize>,
+    calls: AtomicUsize,
+}
+
+#[async_trait]
+impl WordPaginatorPort for MockPageTextPaginator {
+    fn fingerprint_tag(&self) -> String {
+        format!("mock-paginator:v1:bracket={}", self.enable_inline_bracket)
+    }
+
+    async fn paginate(
+        &self,
+        _path: &SourcePath,
+        _docx_bytes: &[u8],
+        doc: &WordDocument,
+        _signal: CancellationToken,
+    ) -> WordPaginationResult {
+        let call_idx = self.calls.fetch_add(1, Ordering::SeqCst);
+        if self.fail_on_call == Some(call_idx) {
+            let mut res = WordPaginationResult::unavailable(
+                WordPageUnavailableReason::LayoutTimeout,
+                Some("simulated single-document pagination timeout".to_owned()),
+                true,
+            );
+            res.warnings
+                .push("simulated single-document pagination timeout".to_owned());
+            return res;
+        }
+        align_document_with_page_texts(doc, &self.pages, "mock-pdf:v1", self.enable_inline_bracket)
+    }
+}
+
+#[tokio::test]
+async fn headings_preamble_and_untitled_body_fallback_work_end_to_end() {
+    let styles = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:pPr><w:outlineLvl w:val="0"/></w:pPr></w:style>
+  <w:style w:type="paragraph" w:styleId="Heading2"><w:name w:val="heading 2"/><w:pPr><w:outlineLvl w:val="1"/></w:pPr></w:style>
+</w:styles>"#;
+    let doc_with_headings = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p><w:r><w:t>Executive preamble before any heading.</w:t></w:r></w:p>
+    <w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Deployment</w:t></w:r></w:p>
+    <w:p><w:r><w:t>Overview of rollout stages.</w:t></w:r></w:p>
+    <w:p><w:pPr><w:pStyle w:val="Heading2"/></w:pPr><w:r><w:t>Rollback</w:t></w:r></w:p>
+    <w:p><w:r><w:t>Run rollback script immediately on canary failure.</w:t></w:r></w:p>
+  </w:body>
+</w:document>"#;
+
+    let bytes = build_docx(doc_with_headings, Some(styles), None, &[]);
+    let svc = WordExtractionService::with_ports(
+        Arc::new(DisabledWordPaginator),
+        Arc::new(LatexRustFormulaRenderer::new()),
+    );
+    let prepared = svc
+        .prepare(
+            &SourcePath::new("deploy.docx").expect("path"),
+            bytes,
+            false,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("prepare");
+    let out = extract_word(&prepared, ChunkOptions::default(), false).expect("extract");
+    assert_eq!(out.fragments.len(), 3, "preamble + 2 heading sections");
+    match out.fragments[2].metadata.as_ref() {
+        Some(EntityMetadata::Word(w)) => {
+            assert_eq!(w.heading.as_deref(), Some("Rollback"));
+            assert_eq!(w.level, Some(2));
+            assert_eq!(w.scope.as_deref(), Some("Deployment"));
+            assert_eq!(w.unit_kind, WordUnitKind::Section);
+        }
+        other => panic!("unexpected metadata: {other:?}"),
+    }
+
+    // Untitled document fallback (R3-B1 / T10): MUST yield non-empty WordUnitKind::Body entities.
+    let untitled_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p><w:r><w:t>First plain paragraph with no headings anywhere.</w:t></w:r></w:p>
+    <w:p><w:r><w:t>Second plain paragraph describing rollback thresholds.</w:t></w:r></w:p>
+  </w:body>
+</w:document>"#;
+    let untitled_bytes = build_docx(untitled_xml, None, None, &[]);
+    let prepared_u = svc
+        .prepare(
+            &SourcePath::new("notes.docx").expect("path"),
+            untitled_bytes,
+            false,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("prepare untitled");
+    let out_u =
+        extract_word(&prepared_u, ChunkOptions::default(), false).expect("extract untitled");
+    assert!(
+        !out_u.fragments.is_empty(),
+        "untitled doc must never yield 0 entities"
+    );
+    match out_u.fragments[0].metadata.as_ref() {
+        Some(EntityMetadata::Word(w)) => {
+            assert_eq!(w.unit_kind, WordUnitKind::Body);
+            assert!(w.heading.is_none());
+        }
+        other => panic!("unexpected metadata: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn table_logical_header_uses_vector_prefix_without_duplicating_canonical_text() {
+    let mut rows_xml = String::from(
+        r"<w:tr><w:trPr><w:tblHeader/></w:trPr>
+           <w:tc><w:p><w:r><w:t>ServiceName</w:t></w:r></w:p></w:tc>
+           <w:tc><w:p><w:r><w:t>LatencyBudget</w:t></w:r></w:p></w:tc></w:tr>",
+    );
+    for idx in 0..30 {
+        use std::fmt::Write as _;
+        let _ = write!(
+            rows_xml,
+            r"<w:tr><w:tc><w:p><w:r><w:t>worker-service-{idx:02}</w:t></w:r></w:p></w:tc>
+               <w:tc><w:p><w:r><w:t>{}ms steady state budget for region cluster</w:t></w:r></w:p></w:tc></w:tr>",
+            idx * 10 + 5
+        );
+    }
+    let doc_xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p><w:pPr><w:outlineLvl w:val="0"/></w:pPr><w:r><w:t>SLA Matrix</w:t></w:r></w:p>
+    <w:tbl>{rows_xml}</w:tbl>
+  </w:body>
+</w:document>"#
+    );
+    let bytes = build_docx(&doc_xml, None, None, &[]);
+    let svc = WordExtractionService::with_ports(
+        Arc::new(DisabledWordPaginator),
+        Arc::new(LatexRustFormulaRenderer::new()),
+    );
+    let prepared = svc
+        .prepare(
+            &SourcePath::new("sla.docx").expect("path"),
+            bytes,
+            false,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("prepare");
+    // Force multi-fragment chunking inside the table.
+    let out = extract_word(
+        &prepared,
+        ChunkOptions {
+            max_chunk_chars: Some(400),
+            chunk_overlap_chars: Some(40),
+        },
+        false,
+    )
+    .expect("extract");
+
+    let text_entity = out
+        .fragments
+        .iter()
+        .find(|e| matches!(e.content, Content::Text(_)))
+        .expect("text entity");
+    let Content::Text(ref canonical) = text_entity.content else {
+        unreachable!();
+    };
+    // Canonical text contains the logical header ONCE (never duplicated into continuation rows).
+    assert_eq!(canonical.matches("ServiceName").count(), 1);
+    assert!(
+        text_entity.fragments.len() > 1,
+        "table should split into multiple fragments"
+    );
+    let continuation_with_prefix = text_entity
+        .fragments
+        .iter()
+        .skip(1)
+        .filter(|f| {
+            f.vector_prefix
+                .as_deref()
+                .is_some_and(|p| p.contains("ServiceName") && p.contains("LatencyBudget"))
+        })
+        .count();
+    assert!(
+        continuation_with_prefix >= 1,
+        "continuation fragments must carry logical header in vector_prefix"
+    );
+}
+
+#[tokio::test]
+async fn image_only_doc_yields_zero_entities_in_text_workspace_and_mediaref_in_multimodal() {
+    let png = sample_png_bytes();
+    let doc_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+            xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+            xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
+            xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+            xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture">
+  <w:body>
+    <w:p><w:r><w:drawing><wp:inline><wp:docPr id="1" name="Pic1"/>
+      <a:graphic><a:graphicData><pic:pic><pic:blipFill><a:blip r:embed="rIdImg"/></pic:blipFill></pic:pic></a:graphicData></a:graphic>
+    </wp:inline></w:drawing></w:r></w:p>
+  </w:body>
+</w:document>"#;
+    let rels = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rIdImg" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/img1.png"/>
+</Relationships>"#;
+    let bytes = build_docx(doc_xml, None, Some(rels), &[("word/media/img1.png", &png)]);
+    let svc = WordExtractionService::with_ports(
+        Arc::new(DisabledWordPaginator),
+        Arc::new(LatexRustFormulaRenderer::new()),
+    );
+    let prepared = svc
+        .prepare(
+            &SourcePath::new("scan.docx").expect("path"),
+            bytes,
+            false,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("prepare");
+
+    // T22: pure-text workspace -> 0 retrieval entities, file-level occurrence & blob preserved!
+    let text_out = extract_word(&prepared, ChunkOptions::default(), false).expect("text-only");
+    assert!(
+        text_out.fragments.is_empty(),
+        "T22: no empty entities in text-only workspace"
+    );
+    assert_eq!(text_out.media_occurrences.len(), 1);
+    assert_eq!(text_out.media_blobs.len(), 1);
+
+    // Multimodal workspace -> 1 Content::MediaRef entity (zero inline image bytes in entity!).
+    let mm_out = extract_word(&prepared, ChunkOptions::default(), true).expect("multimodal");
+    assert_eq!(mm_out.fragments.len(), 1);
+    assert!(matches!(mm_out.fragments[0].content, Content::MediaRef(_)));
+}
+
+#[tokio::test]
+async fn display_formula_renders_offline_png_and_supports_text_and_multimodal_modes() {
+    let doc_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+            xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math">
+  <w:body>
+    <w:p><w:r><w:t>Energy equivalence derivation:</w:t></w:r></w:p>
+    <w:p><m:oMathPara><m:oMath>
+      <m:r><m:t>E=mc</m:t></m:r>
+      <m:sSup><m:e><m:r><m:t>2</m:t></m:r></m:e><m:sup><m:r><m:t></m:t></m:r></m:sup></m:sSup>
+    </m:oMath></m:oMathPara></w:p>
+  </w:body>
+</w:document>"#;
+    let bytes = build_docx(doc_xml, None, None, &[]);
+    let svc = WordExtractionService::with_ports(
+        Arc::new(DisabledWordPaginator),
+        Arc::new(LatexRustFormulaRenderer::new()),
+    );
+    let prepared = svc
+        .prepare(
+            &SourcePath::new("physics.docx").expect("path"),
+            bytes,
+            false,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("prepare");
+
+    let text_out = extract_word(&prepared, ChunkOptions::default(), false).expect("extract");
+    assert_eq!(text_out.media_occurrences.len(), 1);
+    let occ = &text_out.media_occurrences[0];
+    assert_eq!(occ.kind, WordMediaKind::Formula);
+    assert_eq!(occ.render_status, MediaRenderStatus::Ready);
+    assert!(occ.blob_sha256.is_some());
+    assert!(!text_out.media_blobs.is_empty());
+    // Text-only workspace also emits a retrieval_only proxy entity for formula linear text.
+    let proxy = text_out
+        .fragments
+        .iter()
+        .find(|e| matches!(e.metadata, Some(EntityMetadata::Word(ref w)) if w.retrieval_only))
+        .expect("formula proxy entity");
+    assert!(
+        proxy
+            .fragments
+            .iter()
+            .all(|f| f.field_origin == Some(WordFieldOrigin::FormulaLinear))
+    );
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn pagination_two_layer_guard_and_per_doc_timeout_isolation() {
+    // T03 & T21: Heading on page 3, body aligned on page 8, unaligned paragraph stays Unavailable!
+    let doc_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p><w:pPr><w:outlineLvl w:val="0"/></w:pPr><w:r><w:t>Chapter Three Title</w:t></w:r></w:p>
+    <w:p><w:r><w:t>Unique canary rollback instruction on eighth page.</w:t></w:r></w:p>
+    <w:p><w:r><w:t>Paragraph completely missing from rendered pdf output.</w:t></w:r></w:p>
+  </w:body>
+</w:document>"#;
+    let bytes = build_docx(doc_xml, None, None, &[]);
+    let paginator = Arc::new(MockPageTextPaginator {
+        pages: vec![
+            "Cover".to_owned(),
+            "TOC".to_owned(),
+            "Chapter Three Title".to_owned(),
+            "Page 4".to_owned(),
+            "Page 5".to_owned(),
+            "Page 6".to_owned(),
+            "Page 7".to_owned(),
+            "Unique canary rollback instruction on eighth page.".to_owned(),
+        ],
+        enable_inline_bracket: false,
+        fail_on_call: Some(0), // First call simulates timeout (T28); second call succeeds!
+        calls: AtomicUsize::new(0),
+    });
+
+    let extraction = ExtractionService::with_word(WordExtractionService::with_ports(
+        paginator,
+        Arc::new(LatexRustFormulaRenderer::new()),
+    ));
+    let mut op = extraction.start_operation();
+
+    // First doc times out -> TransientDegraded + Unavailable, does NOT poison next doc (T28)!
+    let p1 = SourcePath::new("timeout.docx").expect("path");
+    let fmts = [crate::domain::FileFormat::Word];
+    let prepared1 = op
+        .prepare(ExtractionRequest {
+            path: &p1,
+            formats: &fmts,
+            bytes: bytes.clone(),
+            multimodal_enabled: false,
+            signal: CancellationToken::new(),
+            on_progress: None,
+        })
+        .await
+        .expect("timeout doc still prepares")
+        .expect("some prepared");
+    let first = prepared1
+        .extract(&p1, &fmts, ChunkOptions::default(), false, false)
+        .expect("extract 1");
+    assert!(matches!(
+        first.derived_status,
+        Some(FileDerivedStatus::TransientDegraded)
+    ));
+
+    // Second doc in the SAME operation paginates cleanly!
+    let p2 = SourcePath::new("healthy.docx").expect("path");
+    let prepared2 = op
+        .prepare(ExtractionRequest {
+            path: &p2,
+            formats: &fmts,
+            bytes,
+            multimodal_enabled: false,
+            signal: CancellationToken::new(),
+            on_progress: None,
+        })
+        .await
+        .expect("healthy doc prepares")
+        .expect("some prepared");
+    let second = prepared2
+        .extract(&p2, &fmts, ChunkOptions::default(), false, false)
+        .expect("extract 2");
+    assert_eq!(second.derived_status, Some(FileDerivedStatus::Complete));
+    let entity = &second.fragments[0];
+    let Some(EntitySourceMap::Word(ref map)) = entity.source_map else {
+        panic!("expected WordSourceMap");
+    };
+    let Content::Text(ref text) = entity.content else {
+        panic!("expected text");
+    };
+
+    // Heading -> page 3
+    let title_off = text.find("Chapter Three Title").expect("title");
+    let title_loc = map
+        .locate(title_off..title_off + "Chapter Three Title".len())
+        .expect("locate title")
+        .into_aggregate();
+    assert_eq!(title_loc.verified_pages, vec![3]);
+    assert_eq!(title_loc.completeness, WordPageCompleteness::Complete);
+
+    // Aligned paragraph -> page 8
+    let p8_off = text.find("Unique canary rollback").expect("p8");
+    let p8_loc = map
+        .locate(p8_off..p8_off + "Unique canary rollback".len())
+        .expect("locate p8")
+        .into_aggregate();
+    assert_eq!(p8_loc.verified_pages, vec![8]);
+
+    // T03: Unaligned paragraph -> Unavailable (NEVER inherits page 8 from doc coverage!)
+    let unaligned_off = text.find("completely missing").expect("unaligned");
+    let unaligned_loc = map
+        .locate(unaligned_off..unaligned_off + "completely missing".len())
+        .expect("locate unaligned")
+        .into_aggregate();
+    assert!(unaligned_loc.verified_pages.is_empty());
+    assert_eq!(unaligned_loc.completeness, WordPageCompleteness::Unavailable);
+    assert!(
+        unaligned_loc
+            .unavailable_reasons
+            .contains(&WordPageUnavailableReason::LocalAlignmentFailed)
+    );
+
+    // Multi-span locate_many (T04): verified [8] + unaligned -> Incomplete with verified=[8]!
+    let mixed = map
+        .locate_many([
+            p8_off..p8_off + "Unique canary".len(),
+            unaligned_off..unaligned_off + "completely missing".len(),
+        ])
+        .expect("locate many")
+        .into_aggregate();
+    assert_eq!(mixed.verified_pages, vec![8]);
+    assert_eq!(mixed.completeness, WordPageCompleteness::Incomplete);
+}
+
+#[tokio::test]
+async fn inline_bracket_disabled_by_default_and_rejects_hidden_or_textbox_media() {
+    let png = sample_png_bytes();
+    let doc_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+            xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+            xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
+            xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+            xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture">
+  <w:body>
+    <w:p>
+      <w:r><w:t>Before visible image</w:t></w:r>
+      <w:r><w:drawing><wp:inline><wp:docPr id="1" name="Visible"/>
+        <a:graphic><a:graphicData><pic:pic><pic:blipFill><a:blip r:embed="rIdImg"/></pic:blipFill></pic:pic></a:graphicData></a:graphic>
+      </wp:inline></w:drawing></w:r>
+      <w:r><w:t>After visible image</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:r><w:t>Before hidden image</w:t></w:r>
+      <w:r><w:drawing><wp:inline><wp:docPr id="2" name="Hidden" hidden="1"/>
+        <a:graphic><a:graphicData><pic:pic><pic:blipFill><a:blip r:embed="rIdImg"/></pic:blipFill></pic:pic></a:graphicData></a:graphic>
+      </wp:inline></w:drawing></w:r>
+      <w:r><w:t>After hidden image</w:t></w:r>
+    </w:p>
+  </w:body>
+</w:document>"#;
+    let rels = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rIdImg" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/img1.png"/>
+</Relationships>"#;
+    let bytes = build_docx(doc_xml, None, Some(rels), &[("word/media/img1.png", &png)]);
+    let parsed = zg_ooxml::parse_docx(&bytes, &zg_ooxml::OoxmlLimits::default()).expect("parse");
+
+    let pages = vec![
+        "Before visible image After visible image\nBefore hidden image After hidden image"
+            .to_owned(),
+    ];
+
+    // Disabled by default (v2.2 §4.2): both media stay Unavailable.
+    let res_off = align_document_with_page_texts(&parsed.document, &pages, "mock-pdf:v1", false);
+    assert!(
+        res_off
+            .media_locations
+            .values()
+            .all(|loc| matches!(loc, LocalPageLocation::Unavailable { .. }))
+    );
+
+    // Enabled: hidden media (T19) is STILL rejected by the 8-condition whitelist; visible inline
+    // gets VerifiedSpan([1]) with InlineBracket locator method!
+    let res_on = align_document_with_page_texts(&parsed.document, &pages, "mock-pdf:v1", true);
+    let visible = res_on
+        .media_locations
+        .get("doc_occ:0")
+        .expect("visible");
+    assert!(matches!(
+        visible,
+        LocalPageLocation::VerifiedSpan {
+            pages,
+            method: WordPageLocatorMethod::InlineBracket
+        } if pages.as_slice() == [1]
+    ));
+    if let Some(hidden_loc) = res_on.media_locations.get("doc_occ:1") {
+        assert!(matches!(hidden_loc, LocalPageLocation::Unavailable { .. }));
+    }
+}

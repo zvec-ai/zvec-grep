@@ -49,8 +49,10 @@ struct NormalizedContextGroup {
     query: String,
     role: ContextQueryGroupRole,
     routes: Vec<ContextRoute>,
+    route_group_ids: Vec<String>,
 }
 
+#[allow(clippy::too_many_lines)]
 pub(crate) fn normalize_context_request(
     options: &ContextOptions,
 ) -> Result<NormalizedContextRequest, EngineError> {
@@ -89,31 +91,39 @@ pub(crate) fn normalize_context_request(
     let mut groups = primary_queries
         .iter()
         .enumerate()
-        .map(|(index, query)| NormalizedContextGroup {
-            id: format!("Q{}", index + 1),
-            query: query.clone(),
-            role: ContextQueryGroupRole::Primary,
-            routes: vec![
-                ContextRoute {
-                    mode: ContextRouteMode::Fts,
-                    query: query.clone(),
-                },
-                ContextRoute {
-                    mode: ContextRouteMode::Vector,
-                    query: query.clone(),
-                },
-            ],
+        .map(|(index, query)| {
+            let id = format!("Q{}", index + 1);
+            NormalizedContextGroup {
+                route_group_ids: vec![id.clone(), id.clone()],
+                id,
+                query: query.clone(),
+                role: ContextQueryGroupRole::Primary,
+                routes: vec![
+                    ContextRoute {
+                        mode: ContextRouteMode::Fts,
+                        query: query.clone(),
+                    },
+                    ContextRoute {
+                        mode: ContextRouteMode::Vector,
+                        query: query.clone(),
+                    },
+                ],
+            }
         })
         .collect::<Vec<_>>();
     groups.extend(
         routes
             .into_iter()
             .enumerate()
-            .map(|(index, route)| NormalizedContextGroup {
-                id: format!("Q{}", primary_queries.len() + index + 1),
-                query: route.query.clone(),
-                role: ContextQueryGroupRole::Supplemental,
-                routes: vec![route],
+            .map(|(index, route)| {
+                let id = format!("Q{}", primary_queries.len() + index + 1);
+                NormalizedContextGroup {
+                    route_group_ids: vec![id.clone()],
+                    id,
+                    query: route.query.clone(),
+                    role: ContextQueryGroupRole::Supplemental,
+                    routes: vec![route],
+                }
             }),
     );
     let display_query = if primary_queries.is_empty() {
@@ -127,6 +137,14 @@ pub(crate) fn normalize_context_request(
     };
 
     if options.fuse {
+        let mut fused_routes = Vec::new();
+        let mut fused_group_ids = Vec::new();
+        for group in groups {
+            for (route, group_id) in group.routes.into_iter().zip(group.route_group_ids) {
+                fused_routes.push(route);
+                fused_group_ids.push(group_id);
+            }
+        }
         groups = vec![NormalizedContextGroup {
             id: "Q1".to_owned(),
             query: display_query.clone(),
@@ -135,7 +153,8 @@ pub(crate) fn normalize_context_request(
             } else {
                 ContextQueryGroupRole::Primary
             },
-            routes: groups.into_iter().flat_map(|group| group.routes).collect(),
+            routes: fused_routes,
+            route_group_ids: fused_group_ids,
         }];
     }
 
@@ -162,6 +181,7 @@ pub(crate) async fn context_from_index(
                 workspace.source_root(),
                 SearchPlan {
                     routes: group.routes.clone(),
+                    route_group_ids: group.route_group_ids.clone(),
                     limit: Some(limit),
                     trace: options.trace,
                     prefer_symbol: options.prefer_symbol,
@@ -193,7 +213,7 @@ fn build_context_result(
             search
                 .hits
                 .iter()
-                .map(|hit| context_item_from_hit(hit, workspace.source_root(), group))
+                .map(|hit| context_item_from_hit(hit, workspace.source_root(), Some(workspace), group))
                 .collect::<Result<Vec<_>, _>>()
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -201,7 +221,7 @@ fn build_context_result(
         &group_items,
         &searches,
         groups,
-        workspace.source_root(),
+        workspace,
         group_limit,
     )?;
     let timings = searches
@@ -288,18 +308,34 @@ fn context_group_limit(limit: Option<usize>, group_count: usize) -> usize {
 fn context_item_from_hit(
     hit: &SearchHit,
     workspace_root: &Path,
+    workspace: Option<&Workspace>,
     group: &NormalizedContextGroup,
 ) -> Result<ContextItem, EngineError> {
     let target = context_item_target(hit)?;
+    let is_word = matches!(hit.entity.source_range(), Range::Word(_))
+        || matches!(hit.entity.metadata(), Some(EntityMetadata::Word(_)));
+    let (excerpt_range, match_ranges, retrieval_evidence) = if is_word {
+        let word_ev = super::word_evidence::build_word_hit_evidence(hit, &group.id)?;
+        (
+            hit.nested_excerpt
+                .clone()
+                .or(word_ev.excerpt_range)
+                .or(target.excerpt_range),
+            word_ev.match_ranges,
+            word_ev.retrieval_evidence,
+        )
+    } else {
+        (target.excerpt_range, Vec::new(), Vec::new())
+    };
     Ok(ContextItem {
         kind: ContextItemKind::IndexedEntity,
         rank: hit.rank,
         absolute_path: workspace_root.join(hit.file.relative_path()),
         relative_path: hit.file.relative_path().to_path_buf(),
         range: ContentRange::from_entity(&hit.entity),
-        excerpt_range: target.excerpt_range,
+        excerpt_range,
         content_range: target.content_range,
-        match_ranges: Vec::new(),
+        match_ranges,
         content: target.content,
         outline: crate::extraction::code_outline(
             hit.file.relative_path().as_ref(),
@@ -308,6 +344,12 @@ fn context_item_from_hit(
         ),
         content_windows: Vec::new(),
         pdf_boxes: crate::api::context::result::PdfBox::from_entity(&hit.entity),
+        media: crate::api::media::context_media_for_entity(workspace, &hit.file, &hit.entity),
+        retrieval_evidence,
+        embedding_truncated: hit
+            .evidence
+            .iter()
+            .any(|ev| ev.fragment.embedding_truncated),
         content_role: Some(target.content_role),
         status: file_freshness_status(workspace_root, &hit.file),
         score: Some(hit.score),
@@ -334,9 +376,10 @@ fn merge_group_items(
     group_items: &[Vec<ContextItem>],
     searches: &[SearchPlanResult],
     groups: &[NormalizedContextGroup],
-    workspace_root: &Path,
+    workspace: &Workspace,
     group_limit: usize,
 ) -> Result<Vec<ContextItem>, EngineError> {
+    let workspace_root = workspace.source_root();
     let coverage_groups = groups
         .iter()
         .filter(|group| group.role == ContextQueryGroupRole::Primary)
@@ -393,7 +436,7 @@ fn merge_group_items(
             {
                 continue;
             }
-            recovered.push(context_item_from_hit(hit, workspace_root, group)?);
+            recovered.push(context_item_from_hit(hit, workspace_root, Some(workspace), group)?);
             selected_ids.insert(id);
             available -= 1;
         }
@@ -418,6 +461,25 @@ fn select_and_rank_context_items(
         {
             merge_query_group_matches(&mut existing.query_groups, &item.query_groups);
             existing.matched_by = merged_matched_by(&existing.query_groups);
+            super::word_evidence::merge_retrieval_evidence(
+                &mut existing.retrieval_evidence,
+                &item.retrieval_evidence,
+            );
+            super::word_evidence::merge_match_ranges(&mut existing.match_ranges, &item.match_ranges);
+            super::word_evidence::merge_excerpt_ranges(
+                &mut existing.excerpt_range,
+                item.excerpt_range.as_ref(),
+            );
+            for media in &item.media {
+                if !existing
+                    .media
+                    .iter()
+                    .any(|m| m.occurrence_id == media.occurrence_id)
+                {
+                    existing.media.push(media.clone());
+                }
+            }
+            existing.embedding_truncated |= item.embedding_truncated;
         } else {
             deduped.push(item);
         }
@@ -631,6 +693,12 @@ fn content_to_text(content: &Content) -> String {
             image.format().as_str(),
             image.data().len()
         ),
+        Content::MediaRef(media) => media.proxy_text.clone().unwrap_or_else(|| {
+            format!(
+                "[media:{} {}x{} bytes={}]",
+                media.mime, media.width, media.height, media.byte_size
+            )
+        }),
     }
 }
 
@@ -694,16 +762,16 @@ mod tests {
         let source_range = Range::Pdf(map.locate(0..map.text_len).expect("location").into());
         let file_id = FileId::new(1);
         let id = EntityId::new(file_id, &content, &source_range).expect("ID");
-        let fragment = EntityFragment {
-            id: FragmentId::new(&id, 0),
-            range: Range::Byte(
+        let fragment = EntityFragment::simple(
+            FragmentId::new(&id, 0),
+            Range::Byte(
                 ByteRange::new(
                     u64::try_from(split).expect("start"),
                     u64::try_from(text.len()).expect("end"),
                 )
                 .expect("range"),
             ),
-        };
+        );
         let hit = SearchHit {
             entity: Entity::new(
                 id,
@@ -727,7 +795,7 @@ mod tests {
                 FileIndexStatus::NotIndexed,
             )
             .expect("file"),
-            evidence: vec![SearchEvidence { fragment }],
+            evidence: vec![SearchEvidence::simple(fragment)],
             nested_excerpt: None,
             covered_hits: Vec::new(),
             rank: 1,
@@ -776,14 +844,8 @@ mod tests {
         );
         let content = Content::Text(source.into());
         let entity_id = EntityId::new(file_id, &content, &source_range).expect("entity id");
-        let fragment = EntityFragment {
-            id: FragmentId::new(&entity_id, 0),
-            range: fragment_range,
-        };
-        let full = EntityFragment {
-            id: FragmentId::new(&entity_id, 1),
-            range: Range::Full,
-        };
+        let fragment = EntityFragment::simple(FragmentId::new(&entity_id, 0), fragment_range);
+        let full = EntityFragment::simple(FragmentId::new(&entity_id, 1), Range::Full);
         let mut hit = SearchHit {
             entity: Entity::new(
                 entity_id,
@@ -806,8 +868,8 @@ mod tests {
             )
             .expect("file"),
             evidence: vec![
-                SearchEvidence { fragment },
-                SearchEvidence { fragment: full },
+                SearchEvidence::simple(fragment),
+                SearchEvidence::simple(full),
             ],
             nested_excerpt: None,
             covered_hits: Vec::new(),
@@ -830,9 +892,13 @@ mod tests {
             ..ContextOptions::default()
         })
         .expect("request");
-        let item =
-            super::context_item_from_hit(&hit, std::path::Path::new("."), &request.groups[0])
-                .expect("context item");
+        let item = super::context_item_from_hit(
+            &hit,
+            std::path::Path::new("."),
+            None,
+            &request.groups[0],
+        )
+        .expect("context item");
         assert_eq!(item.range, source_range.clone().into());
         assert_eq!(
             item.excerpt_range,
@@ -881,10 +947,10 @@ mod tests {
             let file_id = FileId::new(1);
             let id = EntityId::new(file_id, &extracted.content, &extracted.source_range)
                 .expect("entity ID");
-            let fragment = EntityFragment {
-                id: FragmentId::new(&id, 0),
-                range: extracted.fragments.last().expect("EOF fragment").clone(),
-            };
+            let fragment = EntityFragment::simple(
+                FragmentId::new(&id, 0),
+                extracted.fragments.last().expect("EOF fragment").range.clone(),
+            );
             let Range::Byte(bytes) = fragment.range else {
                 panic!("chunked source")
             };
@@ -909,7 +975,7 @@ mod tests {
                     FileIndexStatus::NotIndexed,
                 )
                 .expect("file"),
-                evidence: vec![SearchEvidence { fragment }],
+                evidence: vec![SearchEvidence::simple(fragment)],
                 nested_excerpt: None,
                 covered_hits: Vec::new(),
                 rank: 1,
@@ -983,10 +1049,7 @@ mod tests {
         );
         let content = Content::Text(content.to_owned());
         let id = EntityId::new(source.id(), &content, &source_range).expect("entity id");
-        let fragment = EntityFragment {
-            id: FragmentId::new(&id, 0),
-            range: Range::Full,
-        };
+        let fragment = EntityFragment::simple(FragmentId::new(&id, 0), Range::Full);
         let search = SearchPlanResult {
             routes: Vec::new(),
             stage_trace: None,
@@ -1339,6 +1402,9 @@ mod tests {
             outline: None,
             content_windows: Vec::new(),
             pdf_boxes: Vec::new(),
+            media: Vec::new(),
+            retrieval_evidence: Vec::new(),
+            embedding_truncated: false,
             content_role: Some(ContextContentRole::Source),
             status: ContextItemStatus::Fresh,
             score: Some(1.0),

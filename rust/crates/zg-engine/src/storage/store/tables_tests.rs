@@ -97,9 +97,11 @@ fn pdf_markdown_search_round_trip_keeps_pages_and_blocks() {
             .fragments
             .into_iter()
             .enumerate()
-            .map(|(ordinal, range)| EntityFragment {
-                id: FragmentId::new(&id, u32::try_from(ordinal).expect("ordinal")),
-                range,
+            .map(|(ordinal, fragment)| {
+                EntityFragment::simple(
+                    FragmentId::new(&id, u32::try_from(ordinal).expect("ordinal")),
+                    fragment.range,
+                )
             })
             .collect::<Vec<_>>();
         for fragment in &fragments {
@@ -265,14 +267,14 @@ fn metadata_fragments(
             exported_as: Vec::new(),
         })),
         vec![
-            EntityFragment {
-                id: FragmentId::new(&id, 0),
-                range: Range::Byte(ByteRange::new(0, 15).expect("ordered byte offsets")),
-            },
-            EntityFragment {
-                id: FragmentId::new(&id, 1),
-                range: Range::Byte(ByteRange::new(20, 40).expect("ordered byte offsets")),
-            },
+            EntityFragment::simple(
+                FragmentId::new(&id, 0),
+                Range::Byte(ByteRange::new(0, 15).expect("ordered byte offsets")),
+            ),
+            EntityFragment::simple(
+                FragmentId::new(&id, 1),
+                Range::Byte(ByteRange::new(20, 40).expect("ordered byte offsets")),
+            ),
         ],
     )
     .expect("valid entity");

@@ -118,10 +118,7 @@ fn write_fixture(root: &Path, texts: &[&[(u32, &str)]], names: &[&str], offsets:
                     range,
                     content,
                     None,
-                    vec![EntityFragment {
-                        id: fragment_id.clone(),
-                        range: Range::Full,
-                    }],
+                    vec![EntityFragment::simple(fragment_id.clone(), Range::Full)],
                 )
                 .expect("entity")
                 .with_source_map(Some(map))

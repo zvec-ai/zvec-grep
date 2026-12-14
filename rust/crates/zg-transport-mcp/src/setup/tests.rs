@@ -340,6 +340,7 @@ fn model_and_authorization_forms_follow_the_negotiated_protocol() {
             model: "qwen/text-embedding-v4".into(),
             endpoint: "https://embedding.example.test/v1".into(),
             endpoint_host: "embedding.example.test".into(),
+            data_scopes: vec![zg_engine::authorization::AuthorizationDataScope::TextCode],
         },
         model_form,
     };

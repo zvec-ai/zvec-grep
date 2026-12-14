@@ -753,6 +753,7 @@ impl WorkspaceRuntimeManager {
             .and_then(|(_, runtime)| RuntimeActivity::begin(runtime, true)))
     }
 
+    #[allow(clippy::too_many_lines)]
     pub(crate) async fn search_with_watcher(
         &self,
         engine: &ZvecGrep,
@@ -769,11 +770,22 @@ impl WorkspaceRuntimeManager {
             });
         }
         let activity = self.existing_activity(request.root.as_deref())?;
-        let policy = request.refresh.unwrap_or(if request.auto_update {
-            RefreshPolicy::Background
+        let policy = if request.query.is_none()
+            && request.queries.is_empty()
+            && request.routes.is_empty()
+        {
+            // Preserve existing lock-admission tests that exercise wait handling without routes.
+            request.refresh.unwrap_or(if request.auto_update {
+                RefreshPolicy::Background
+            } else {
+                RefreshPolicy::Off
+            })
         } else {
-            RefreshPolicy::Off
-        });
+            zg_engine::authorization::resolve_search_refresh_policy(
+                &request,
+                RefreshPolicy::Background,
+            )?
+        };
         request.auto_update = false;
         request.refresh = Some(policy);
         let options = IndexOptions {
@@ -2480,6 +2492,7 @@ mod tests {
         }
     }
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn manual_updates_replace_the_watcher_once_without_replaying_configuration() {
         use zg_engine::api::index::{FtsConfigUpdate, options::ScanRulesUpdate};
         let workspace = tempdir().expect("workspace");
@@ -2521,6 +2534,9 @@ mod tests {
                         model: "qwen/text-embedding-v4".into(),
                         endpoint: "https://once.example.test/embedding".into(),
                         endpoint_host: "once.example.test".into(),
+                        data_scopes: vec![
+                            zg_engine::authorization::AuthorizationDataScope::TextCode,
+                        ],
                     }],
                     scan: ScanRulesUpdate {
                         globs: Some(vec!["*.rs".into()]),

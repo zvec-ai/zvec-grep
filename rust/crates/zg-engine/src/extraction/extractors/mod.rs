@@ -5,9 +5,11 @@ mod image;
 mod markdown;
 pub(super) mod pdf;
 mod plain_text;
+pub(super) mod word;
 
 pub(super) use image::extract as extract_image;
 pub(crate) use pdf::extract as extract_pdf;
+pub(crate) use word::extract as extract_word;
 
 use super::{ChunkOptions, ExtractedEntity, ExtractionOutput, TextSource, types::validate_formats};
 use crate::{
@@ -37,10 +39,7 @@ pub(super) fn extract_text(
         } else {
             plain_text::extract(source.text, options)?
         };
-        ExtractionOutput {
-            fragments,
-            graph: None,
-        }
+        ExtractionOutput::simple(fragments, None)
     };
     for entity in &output.fragments {
         if let Range::Text(range) = &entity.source_range {

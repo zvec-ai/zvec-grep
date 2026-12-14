@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 async-trait.workspace = true
+base64 = "0.23.1"
 chrono.workspace = true
 http.workspace = true
 ignore.workspace = true
@@ -24,8 +25,10 @@ zg-cli = { path = "../zg-cli" }
 zg-engine = { path = "../zg-engine" }
 
 [dev-dependencies]
+image.workspace = true
 jsonschema.workspace = true
 tempfile.workspace = true
+zip.workspace = true
 zg-testkit = { path = "../zg-testkit" }
 rmcp = { workspace = true, features = ["client", "transport-io"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

@@ -1,10 +1,12 @@
 //! Persistent index tables and their coordinated lifecycle.
+pub(crate) mod blobs;
 mod directories;
 mod entities;
 mod files;
 mod fragments;
 mod fts_validation;
 pub(crate) mod graph;
+pub(crate) mod media_handle;
 mod path;
 pub(crate) mod read_session;
 mod record;

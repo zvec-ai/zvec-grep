@@ -87,10 +87,7 @@ fn snapshot(store: &IndexStore, path: impl Into<PathBuf>, symbols: &[&str]) -> S
                 Range::Full,
                 content,
                 None,
-                vec![EntityFragment {
-                    id: FragmentId::new(&entity_id, 0),
-                    range: Range::Full,
-                }],
+                vec![EntityFragment::simple(FragmentId::new(&entity_id, 0), Range::Full)],
             )
             .expect("fixture entity")
         })

@@ -40,9 +40,8 @@ fn candidates_are_complete_and_distinct_without_loading_source_bodies() {
         .map(|(index, entity)| {
             // A single definition can fill a whole native query batch with fragments.
             let fragments = (0..if index == 0 { 1024 } else { 1 })
-                .map(|ordinal| EntityFragment {
-                    id: FragmentId::new(entity.id(), ordinal),
-                    range: Range::Full,
+                .map(|ordinal| {
+                    EntityFragment::simple(FragmentId::new(entity.id(), ordinal), Range::Full)
                 })
                 .collect();
             Entity::new(

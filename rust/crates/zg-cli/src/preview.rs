@@ -37,47 +37,58 @@ pub fn source_preview(item: &ContextItem, max_lines: Option<usize>) -> SourcePre
 }
 
 pub(crate) fn pdf_excerpt_position(item: &ContextItem) -> Option<(usize, usize)> {
-    let ContentRange::Pdf {
-        start_byte_offset: origin,
-        ..
-    } = &item.content_range
-    else {
-        return None;
+    let origin = match &item.content_range {
+        ContentRange::Pdf {
+            start_byte_offset, ..
+        }
+        | ContentRange::Word {
+            start_byte_offset, ..
+        } => *start_byte_offset,
+        _ => return None,
     };
-    let ContentRange::Pdf {
-        start_byte_offset: matched,
-        ..
-    } = item.excerpt_range.as_ref()?
-    else {
-        return None;
+    let matched = match item.excerpt_range.as_ref()? {
+        ContentRange::Pdf {
+            start_byte_offset, ..
+        }
+        | ContentRange::Word {
+            start_byte_offset, ..
+        } => *start_byte_offset,
+        _ => return None,
     };
-    let prefix = item.content.get(..matched.checked_sub(*origin)?)?;
+    let prefix = item.content.get(..matched.checked_sub(origin)?)?;
     let line = prefix.bytes().filter(|byte| *byte == b'\n').count();
     let column = prefix.len() - prefix.rfind('\n').map_or(0, |index| index + 1);
     Some((line, column))
 }
 
 /// Match the complete boundary lines returned for Markdown fragments, while
-/// retaining the full PDF entity for full/detail presentation.
+/// retaining the full PDF/Word entity for full/detail presentation.
 pub(crate) fn pdf_excerpt_lines(item: &ContextItem) -> Option<Range<usize>> {
-    let ContentRange::Pdf {
-        start_byte_offset: origin,
-        ..
-    } = &item.content_range
-    else {
-        return None;
+    let origin = match &item.content_range {
+        ContentRange::Pdf {
+            start_byte_offset, ..
+        }
+        | ContentRange::Word {
+            start_byte_offset, ..
+        } => *start_byte_offset,
+        _ => return None,
     };
-    let ContentRange::Pdf {
-        start_byte_offset: start,
-        end_byte_offset: end,
-        ..
-    } = item.excerpt_range.as_ref()?
-    else {
-        return None;
+    let (start, end) = match item.excerpt_range.as_ref()? {
+        ContentRange::Pdf {
+            start_byte_offset,
+            end_byte_offset,
+            ..
+        }
+        | ContentRange::Word {
+            start_byte_offset,
+            end_byte_offset,
+            ..
+        } => (*start_byte_offset, *end_byte_offset),
+        _ => return None,
     };
     let excerpt = item
         .content
-        .get(start.checked_sub(*origin)?..end.checked_sub(*origin)?)?;
+        .get(start.checked_sub(origin)?..end.checked_sub(origin)?)?;
     let (first, _) = pdf_excerpt_position(item)?;
     let count = excerpt.bytes().filter(|byte| *byte == b'\n').count()
         + usize::from(!excerpt.is_empty() && !excerpt.ends_with('\n'));
@@ -154,7 +165,10 @@ fn bounded_source_line(
         ) if first.checked_add(offset) == Some(*start_line) => {
             start_byte_column.saturating_sub(if offset == 0 { *first_column } else { 0 })
         }
-        (Some(ContentRange::Pdf { .. }), ContentRange::Pdf { .. }) => pdf_excerpt_position(item)
+        (
+            Some(ContentRange::Pdf { .. } | ContentRange::Word { .. }),
+            ContentRange::Pdf { .. } | ContentRange::Word { .. },
+        ) => pdf_excerpt_position(item)
             .filter(|(line, _)| *line == offset)
             .map_or(0, |(_, column)| column),
         _ => 0,
