@@ -141,13 +141,22 @@ struct IndexOperationState<'a> {
     extraction: ExtractionOperation<'a>,
     timings: TimingCollector,
     model_prepared: bool,
+    remote_media_auth: Option<&'a crate::authorization::RemoteMediaAuthGate>,
 }
 
 #[cfg(test)]
 pub(super) async fn index_workspace(
     context: &IndexingContext<'_>,
 ) -> Result<IndexResult, EngineError> {
-    index_workspace_with_snapshot(context, None).await
+    index_workspace_with_snapshot_and_auth(context, None, None).await
+}
+
+#[cfg(test)]
+pub(super) async fn index_workspace_with_snapshot(
+    context: &IndexingContext<'_>,
+    snapshot: Option<TimedScan>,
+) -> Result<IndexResult, EngineError> {
+    index_workspace_with_snapshot_and_auth(context, snapshot, None).await
 }
 
 /// Discovery reused from workspace analysis still belongs to the first scan.
@@ -156,15 +165,17 @@ pub(super) struct TimedScan {
     pub elapsed: Duration,
 }
 
-pub(super) async fn index_workspace_with_snapshot(
+pub(super) async fn index_workspace_with_snapshot_and_auth(
     context: &IndexingContext<'_>,
     snapshot: Option<TimedScan>,
+    remote_media_auth: Option<&crate::authorization::RemoteMediaAuthGate>,
 ) -> Result<IndexResult, EngineError> {
     validate_context(context)?;
     let mut operation = IndexOperationState {
         extraction: context.extractor.start_operation(),
         timings: TimingCollector::default(),
         model_prepared: false,
+        remote_media_auth,
     };
     let started = Instant::now();
     let (snapshot, discovery_time) = match snapshot {
@@ -887,6 +898,12 @@ async fn index_candidates_inner<'context>(
                 .record("index_commit", commit_started.elapsed(), 1);
             report_indexing(context, &stats, diff, progress_base, Some(detail), None);
             continue;
+        }
+
+        if let Some(gate) = operation.remote_media_auth
+            && file_contains_visual_payload(&prepared)
+        {
+            gate.require_document_media()?;
         }
 
         if prepared.fragments.len() > max_batch_size {
@@ -1741,6 +1758,14 @@ fn build_blob_map(files: &[PreparedFile]) -> HashMap<&str, &[u8]> {
         }
     }
     map
+}
+
+fn file_contains_visual_payload(file: &PreparedFile) -> bool {
+    file.fragments.iter().any(|frag| {
+        frag.embedding_content
+            .iter()
+            .any(|c| matches!(c, Content::Image(_) | Content::MediaRef(_)))
+    })
 }
 
 fn file_has_media_ref(file: &PreparedFile) -> bool {
@@ -6372,5 +6397,215 @@ mod tests {
             &md_discovered,
             Some("word:v1:paginator=soffice:24.8")
         ));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn s02_t24_runtime_media_gate_blocks_image_upload_with_zero_remote_calls() {
+        use crate::authorization::{
+            AuthorizationDataScope, RemoteMediaAuthGate, grant, grant_with_scopes,
+        };
+        use crate::domain::model::{EmbeddingMetric, ModelInfo};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingMultimodalModel {
+            info: EmbeddingModelInfo,
+            calls: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl IndexEmbeddingRuntime for CountingMultimodalModel {
+            fn info(&self) -> &EmbeddingModelInfo {
+                &self.info
+            }
+            fn concurrency_defaults(&self) -> EmbeddingConcurrencyDefaults {
+                EmbeddingConcurrencyDefaults {
+                    initial: 1,
+                    maximum: 2,
+                }
+            }
+            async fn prepare(
+                &self,
+                _options: EmbeddingPrepareOptions,
+                _on_progress: Option<IndexProgressReporter>,
+            ) -> Result<(), ModelError> {
+                Ok(())
+            }
+            async fn embed(
+                &self,
+                inputs: &[Vec<Content>],
+                _options: EmbeddingOptions,
+                _on_progress: Option<IndexProgressReporter>,
+            ) -> Result<EmbeddingResult, ModelError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(EmbeddingResult {
+                    vectors: inputs
+                        .iter()
+                        .map(|_| vec![1.0_f32; self.info.dimension()])
+                        .collect(),
+                    truncated: Vec::new(),
+                })
+            }
+        }
+
+        let dir = tempdir().expect("ws");
+        let root = std::fs::canonicalize(dir.path()).expect("canon");
+        // Write a tiny valid 8x8 PNG so image extraction produces a Content::Image fragment.
+        let img = image::RgbaImage::from_pixel(8, 8, image::Rgba([20, 40, 60, 255]));
+        let mut png_bytes = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(
+                &mut std::io::Cursor::new(&mut png_bytes),
+                image::ImageFormat::Png,
+            )
+            .expect("encode png");
+        std::fs::write(root.join("notes.txt"), "plain text document").expect("write txt");
+
+        let model_ref = "qwen/qwen3-vl-embedding";
+        let endpoint = "https://example.test/multimodal";
+        let model = CountingMultimodalModel {
+            info: EmbeddingModelInfo::new(
+                ModelInfo::new(
+                    "qwen",
+                    "qwen3-vl-embedding",
+                    [ContentKind::Text, ContentKind::Image],
+                    16,
+                )
+                .expect("model info"),
+                4,
+                EmbeddingMetric::Cosine,
+                None,
+                Some(2_000_000),
+            )
+            .expect("info"),
+            calls: AtomicUsize::new(0),
+        };
+
+        // 1. Default `grant()` covers TextCode only -> text-only workspace indexes cleanly without premature media re-auth!
+        grant(&root, Some(model_ref), Some(endpoint)).expect("text-only grant");
+        let gate_no_media = RemoteMediaAuthGate::new(
+            root.clone(),
+            model_ref.to_owned(),
+            endpoint.to_owned(),
+            false,
+            Vec::new(),
+        );
+        let storage = MemoryStorage::default();
+        let ws = Workspace::new(
+            &root,
+            crate::domain::WorkspaceLayout::new(&root).expect("layout"),
+            crate::domain::ScanRules::default(),
+            crate::workspace::CURRENT_INDEX_VERSION,
+            Some(uuid::Uuid::new_v4().to_string()),
+            1,
+            1,
+            None,
+            crate::domain::IndexState::Enabled(Box::new(
+                IndexDescriptor::new(
+                    crate::domain::FtsConfig::default(),
+                    std::collections::BTreeMap::new(),
+                    std::collections::BTreeMap::new(),
+                    model.info.clone(),
+                    false,
+                )
+                .expect("descriptor"),
+            )),
+        )
+        .expect("workspace");
+        let scanner = RecordingScanner::new();
+        index_workspace_with_snapshot_and_auth(
+            &IndexingContext {
+                workspace: &ws,
+                storage: &storage,
+                scanner: &scanner,
+                extractor: &crate::extraction::ExtractionService::default(),
+                embedding_models: &[&model],
+                embedding_concurrency: None,
+                on_progress: None,
+                signal: None,
+                changes: &[],
+            },
+            None,
+            Some(&gate_no_media),
+        )
+        .await
+        .expect("text-only workspace succeeds with TextCode grant");
+        let calls_after_text = model.calls.load(Ordering::SeqCst);
+        assert_eq!(calls_after_text, 1);
+
+        // 2. Now add a `.docx` containing an embedded PNG (simulating watcher/incremental pickup
+        //    after a text-only grant): MUST fail with PERMISSION_DENIED and make ZERO remote embed calls!
+        let mut docx_buf = Vec::new();
+        {
+            use std::io::Write as _;
+            let mut z = zip::ZipWriter::new(std::io::Cursor::new(&mut docx_buf));
+            let opts = zip::write::SimpleFileOptions::default();
+            z.start_file("[Content_Types].xml", opts).expect("ct");
+            z.write_all(br#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="png" ContentType="image/png"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#).expect("w");
+            z.start_file("_rels/.rels", opts).expect("rels");
+            z.write_all(br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#).expect("w");
+            z.start_file("word/_rels/document.xml.rels", opts).expect("drels");
+            z.write_all(br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdImg" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/diagram.png"/></Relationships>"#).expect("w");
+            z.start_file("word/document.xml", opts).expect("doc");
+            z.write_all(br#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><w:body><w:p><w:r><w:t>Architecture diagram</w:t><w:drawing><wp:inline><wp:docPr id="1" name="Diagram"/><a:graphic><a:graphicData><a:blip r:embed="rIdImg"/></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p></w:body></w:document>"#).expect("w");
+            z.start_file("word/media/diagram.png", opts).expect("img");
+            z.write_all(&png_bytes).expect("w");
+            z.finish().expect("finish zip");
+        }
+        std::fs::write(root.join("architecture.docx"), &docx_buf).expect("write docx");
+        let err = index_workspace_with_snapshot_and_auth(
+            &IndexingContext {
+                workspace: &ws,
+                storage: &storage,
+                scanner: &scanner,
+                extractor: &crate::extraction::ExtractionService::default(),
+                embedding_models: &[&model],
+                embedding_concurrency: None,
+                on_progress: None,
+                signal: None,
+                changes: &[],
+            },
+            None,
+            Some(&gate_no_media),
+        )
+        .await
+        .expect_err("media upload must be blocked without DocumentMedia scope");
+        assert_eq!(err.code(), EngineError::PERMISSION_DENIED);
+        assert!(err.message().contains("document_media"));
+        assert_eq!(
+            model.calls.load(Ordering::SeqCst),
+            calls_after_text,
+            "ZERO remote image calls allowed without DocumentMedia consent"
+        );
+
+        // 3. After explicit `grant_with_scopes` covering DocumentMedia, indexing succeeds!
+        grant_with_scopes(
+            &root,
+            Some(model_ref),
+            Some(endpoint),
+            &[
+                AuthorizationDataScope::TextCode,
+                AuthorizationDataScope::DocumentMedia,
+            ],
+        )
+        .expect("media grant");
+        index_workspace_with_snapshot_and_auth(
+            &IndexingContext {
+                workspace: &ws,
+                storage: &storage,
+                scanner: &scanner,
+                extractor: &crate::extraction::ExtractionService::default(),
+                embedding_models: &[&model],
+                embedding_concurrency: None,
+                on_progress: None,
+                signal: None,
+                changes: &[],
+            },
+            None,
+            Some(&gate_no_media),
+        )
+        .await
+        .expect("image indexing succeeds after explicit DocumentMedia grant");
+        assert!(model.calls.load(Ordering::SeqCst) > calls_after_text);
     }
 }

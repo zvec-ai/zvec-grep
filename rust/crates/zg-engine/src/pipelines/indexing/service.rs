@@ -60,7 +60,7 @@ use super::{
     input_budget::embedding_input_budget,
     pipeline::{
         IndexEmbeddingRuntime, IndexingContext, TimedScan, get_workspace_index_status,
-        index_workspace_with_snapshot, workspace_index_status_from_files,
+        index_workspace_with_snapshot_and_auth, workspace_index_status_from_files,
     },
 };
 
@@ -394,8 +394,9 @@ impl WorkspaceIndexService {
                 }
             })
         });
+        let remote_media_auth = resolve_remote_media_auth_gate(workspace, options)?;
         // Keep the indexing future out of the stack frame of queries that refresh.
-        let result = Box::pin(index_workspace_with_snapshot(
+        let result = Box::pin(index_workspace_with_snapshot_and_auth(
             &IndexingContext {
                 workspace,
                 storage: &writer.session.storage,
@@ -408,6 +409,7 @@ impl WorkspaceIndexService {
                 changes: &options.changes,
             },
             snapshot,
+            remote_media_auth.as_ref(),
         ))
         .await;
         // Cross-file resolution runs once per pass, after every file snapshot is
@@ -889,6 +891,52 @@ fn acquire_index_models(
     })
 }
 
+fn resolve_remote_media_auth_gate(
+    workspace: &Workspace,
+    options: &IndexOptions,
+) -> Result<Option<crate::authorization::RemoteMediaAuthGate>, EngineError> {
+    let Some(descriptor) = workspace.index().descriptor() else {
+        return Ok(None);
+    };
+    let reference = descriptor.default_embedding_model().model().reference();
+    if reference.starts_with("local/") {
+        return Ok(None);
+    }
+    let config = crate::config::read()?;
+    let existing_runtime = descriptor.embedding_config(&reference);
+    let explicit_endpoint = options.endpoint.as_deref().or_else(|| {
+        options
+            .embedding
+            .as_ref()
+            .and_then(|embedding| embedding.endpoint.as_deref())
+    });
+    let endpoint = if let Some(http) = crate::config::resolve_http_model(
+        &config,
+        &reference,
+        existing_runtime,
+        explicit_endpoint,
+        options.rebuild,
+    )? {
+        http.endpoint.expect("resolved HTTP endpoint")
+    } else {
+        let ep = options.endpoint.clone().or_else(|| {
+            options
+                .embedding
+                .as_ref()
+                .and_then(|embedding| embedding.endpoint.clone())
+                .or_else(|| existing_runtime.and_then(|runtime| runtime.endpoint.clone()))
+        });
+        crate::authorization::remote_endpoint(&reference, ep.as_deref())?
+    };
+    Ok(Some(crate::authorization::RemoteMediaAuthGate::new(
+        workspace.source_root().to_path_buf(),
+        reference,
+        endpoint,
+        options.allow_remote_media,
+        options.authorized_remote.clone(),
+    )))
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "Keep model resolution, saved configuration, and consent in execution order"
@@ -932,14 +980,16 @@ fn acquire_model(
     let (http_descriptor, endpoint) = if let Some(http) = http {
         let endpoint = http.endpoint.expect("resolved HTTP endpoint");
         let root = resolve_directory(options.root.as_deref())?;
-        let required_scopes = crate::authorization::required_data_scopes_for_model(&reference);
+        // Require TextCode at model acquisition; DocumentMedia is additionally enforced by the
+        // preflight scope check AND the hard runtime gate before any image payload is uploaded (S02 / T24).
         crate::authorization::require_with_targets_and_scopes(
             &root,
             &reference,
             &endpoint,
             options.allow_remote,
+            options.allow_remote_media,
             &options.authorized_remote,
-            &required_scopes,
+            &[crate::authorization::AuthorizationDataScope::TextCode],
         )?;
         (http.http, Some(endpoint))
     } else {
@@ -955,14 +1005,14 @@ fn acquire_model(
         } else {
             let endpoint = crate::authorization::remote_endpoint(&reference, endpoint.as_deref())?;
             let root = resolve_directory(options.root.as_deref())?;
-            let required_scopes = crate::authorization::required_data_scopes_for_model(&reference);
             crate::authorization::require_with_targets_and_scopes(
                 &root,
                 &reference,
                 &endpoint,
                 options.allow_remote,
+                options.allow_remote_media,
                 &options.authorized_remote,
-                &required_scopes,
+                &[crate::authorization::AuthorizationDataScope::TextCode],
             )?;
             Some(endpoint)
         };

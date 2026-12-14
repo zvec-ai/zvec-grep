@@ -125,18 +125,25 @@ impl Fixture {
     }
 
     fn query(&self, policy: RefreshPolicy) -> ContextOptions {
-        ContextOptions {
+        let mut opts = ContextOptions {
             root: Some(self.root.path().to_path_buf()),
             auto_update: false,
             refresh: Some(policy),
             allow_remote: true,
             api_key: Some("local-test-key".into()),
-            routes: vec![ContextRoute {
+            ..ContextOptions::default()
+        };
+        if policy == RefreshPolicy::Off {
+            opts.routes = vec![ContextRoute {
                 mode: ContextRouteMode::Fts,
                 query: "orchard".into(),
-            }],
-            ..ContextOptions::default()
+            }];
+        } else {
+            // Pure FTS runs strictly offline (v2.2 §7.3 / S01 / T25); refresh Wait/Background
+            // concurrency paths are exercised with a hybrid query that includes a vector route.
+            opts.query = Some("orchard".into());
         }
+        opts
     }
 
     async fn wait_for_query(&self, reading: &mut JoinHandle<Result<ContextResult, EngineError>>) {
@@ -241,25 +248,45 @@ async fn fts_queries_borrow_writer_without_credentials_but_wait_does_not() -> Te
     let fixture = Fixture::new().await;
     let update = fixture.start_update(false).await;
     std::fs::remove_file(fixture.root.path().join(".zvec-grep/credentials.key"))?;
-    for policy in [RefreshPolicy::Off, RefreshPolicy::Background] {
-        let mut query = fixture.query(policy);
-        query.inspect_index_status = policy == RefreshPolicy::Off;
-        query.api_key = None;
-        query.allow_remote = false;
-        query.lock_timeout_ms = Some(100);
-        let result =
-            tokio::time::timeout(Duration::from_secs(2), fixture.engine.context(query)).await??;
-        assert_eq!(result.items[0].relative_path, PathBuf::from("anchor.txt"));
-        assert_eq!(
-            result.indexing.as_ref().map(|status| (
-                status.state.as_str(),
-                status.completed,
-                status.total,
-            )),
-            (policy == RefreshPolicy::Off).then_some(("running", Some(1), Some(2)))
-        );
-        assert!(!update.is_finished());
+    // Pure FTS with RefreshPolicy::Off borrows an active writer without credentials.
+    let mut fts_off = fixture.query(RefreshPolicy::Off);
+    fts_off.inspect_index_status = true;
+    fts_off.api_key = None;
+    fts_off.allow_remote = false;
+    fts_off.lock_timeout_ms = Some(100);
+    let result =
+        tokio::time::timeout(Duration::from_secs(2), fixture.engine.context(fts_off)).await??;
+    assert_eq!(result.items[0].relative_path, PathBuf::from("anchor.txt"));
+    assert_eq!(
+        result.indexing.as_ref().map(|status| (
+            status.state.as_str(),
+            status.completed,
+            status.total,
+        )),
+        Some(("running", Some(1), Some(2)))
+    );
+    assert!(!update.is_finished());
+
+    // Pure FTS with explicit Background/Wait is rejected offline with INVALID_ARGUMENT (S01 / T25).
+    for conflict in [RefreshPolicy::Background, RefreshPolicy::Wait] {
+        let mut fts_conflict = fixture.query(RefreshPolicy::Off);
+        fts_conflict.refresh = Some(conflict);
+        let err = fixture
+            .engine
+            .context(fts_conflict)
+            .await
+            .expect_err("pure FTS must reject explicit refresh");
+        assert_eq!(err.code(), EngineError::INVALID_ARGUMENT);
     }
+
+    // Hybrid query with RefreshPolicy::Background borrows the active writer.
+    let mut bg = fixture.query(RefreshPolicy::Background);
+    bg.lock_timeout_ms = Some(100);
+    let result = tokio::time::timeout(Duration::from_secs(2), fixture.engine.context(bg)).await??;
+    assert_eq!(result.items[0].relative_path, PathBuf::from("anchor.txt"));
+    assert_eq!(result.indexing, None);
+    assert!(!update.is_finished());
+
     let mut query = fixture.query(RefreshPolicy::Wait);
     query.lock_timeout_ms = Some(20);
     let error = fixture
@@ -272,7 +299,7 @@ async fn fts_queries_borrow_writer_without_credentials_but_wait_does_not() -> Te
     fixture.index_gate.release.add_permits(1);
     update.await??;
     let mut query = fixture.query(RefreshPolicy::Wait);
-    query.routes[0].query = "vineyard".into();
+    query.query = Some("vineyard".into());
     let result = fixture.engine.context(query).await?;
     assert_eq!(result.items[0].relative_path, PathBuf::from("changing.txt"));
     Ok(())

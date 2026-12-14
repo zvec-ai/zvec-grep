@@ -379,6 +379,16 @@ pub fn write_authorization_status(
             "Endpoint",
             std::slice::from_ref(&grant.endpoint_host),
         )?;
+        let scope_labels = grant
+            .data_scopes
+            .iter()
+            .map(|scope| match scope {
+                zg_engine::authorization::AuthorizationDataScope::TextCode => "text_code",
+                zg_engine::authorization::AuthorizationDataScope::DocumentMedia => "document_media",
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        write_status_field(&mut writer, theme, "Data", &[scope_labels])?;
     }
     writeln!(writer)?;
     writeln!(writer, "{}", StatusTheme::accent("Storage"))?;

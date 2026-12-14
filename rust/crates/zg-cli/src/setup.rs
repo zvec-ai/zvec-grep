@@ -642,10 +642,20 @@ pub fn prompt_setup_authorization(
             format!("  Endpoint   {}", target.endpoint),
             format!(
                 "  Sends      {}",
-                if query_after {
-                    "selected workspace files and query text"
-                } else {
-                    "selected workspace files"
+                {
+                    let includes_media = target
+                        .data_scopes
+                        .contains(&zg_engine::authorization::AuthorizationDataScope::DocumentMedia);
+                    match (query_after, includes_media) {
+                        (true, true) => {
+                            "selected workspace files, embedded images, rendered formula PNGs (document_media), and query text"
+                        }
+                        (false, true) => {
+                            "selected workspace files, embedded images, and rendered formula PNGs (document_media)"
+                        }
+                        (true, false) => "selected workspace files and query text",
+                        (false, false) => "selected workspace files",
+                    }
                 }
             ),
             "  ! API charges may apply.".into(),

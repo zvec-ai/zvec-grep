@@ -223,7 +223,7 @@ impl ClientHandler for Client {
 
 fn request(root: &Path) -> CallToolRequestParams {
     CallToolRequestParams::new("zvec_grep_search").with_arguments(
-        json!({"root": root, "fts": ["needle"]})
+        json!({"root": root, "query": "needle"})
             .as_object()
             .expect("arguments")
             .clone(),
@@ -570,7 +570,7 @@ async fn modern_setup_accepts_key_reordering_binds_arguments_and_rejects_replay(
             .arguments
             .as_mut()
             .expect("args")
-            .insert("fts".into(), json!(["changed"]));
+            .insert("query".into(), json!("changed"));
         assert!(client.call_tool_once(changed).await.is_err());
         let mut changed_value = retry.clone();
         changed_value.arguments.as_mut().expect("arguments")["globs"][0]["pattern"] =
@@ -883,4 +883,81 @@ async fn http_setup_selects_and_authorizes_without_generic_credentials() {
             .is_none()
     );
     engine.close();
+}
+
+#[tokio::test]
+async fn s01_t25_mcp_pure_fts_never_starts_setup_and_rejects_explicit_auto_update() {
+    let root = tempfile::tempdir().expect("workspace");
+    let jobs = Arc::new(Jobs::default());
+    let server = ZvecGrepMcpServer::build_with_index_operations(
+        Arc::new(ZvecGrep::new()),
+        McpToolset::Agent,
+        None,
+        jobs.clone(),
+    );
+    let (server_io, client_io) = tokio::io::duplex(65536);
+    let task = tokio::spawn(async move {
+        server
+            .serve(server_io)
+            .await
+            .expect("server")
+            .waiting()
+            .await
+    });
+    let client = Client {
+        version: ProtocolVersion::V_2026_07_28,
+        answers: Mutex::default(),
+        forms: true,
+    }
+    .serve(client_io)
+    .await
+    .expect("client");
+
+    // 1. Missing index + pure FTS (default omitted autoUpdate) -> NOT_FOUND guidance, NEVER InputRequired!
+    let fts_req = CallToolRequestParams::new("zvec_grep_search").with_arguments(
+        json!({"root": root.path(), "fts": ["needle"]})
+            .as_object()
+            .expect("args")
+            .clone(),
+    );
+    let CallToolResponse::Complete(result) = client
+        .call_tool_once(fts_req)
+        .await
+        .expect("pure fts response")
+    else {
+        panic!("pure FTS must never enter interactive index setup");
+    };
+    assert_eq!(result.is_error, Some(true));
+    assert!(
+        serde_json::to_string(&result)
+            .expect("json")
+            .contains("Pure FTS queries run offline")
+    );
+    assert!(jobs.0.lock().expect("jobs").is_empty());
+    assert!(!root.path().join(".zvec-grep").exists());
+
+    // 2. Pure FTS + explicit `autoUpdate: true` -> INVALID_ARGUMENT immediately!
+    let conflict_req = CallToolRequestParams::new("zvec_grep_search").with_arguments(
+        json!({"root": root.path(), "fts": ["needle"], "autoUpdate": true})
+            .as_object()
+            .expect("args")
+            .clone(),
+    );
+    let CallToolResponse::Complete(conflict_result) = client
+        .call_tool_once(conflict_req)
+        .await
+        .expect("conflict response")
+    else {
+        panic!("conflicting pure FTS must return error, never setup");
+    };
+    assert_eq!(conflict_result.is_error, Some(true));
+    assert!(
+        serde_json::to_string(&conflict_result)
+            .expect("json")
+            .contains("INVALID_ARGUMENT")
+    );
+    assert!(jobs.0.lock().expect("jobs").is_empty());
+
+    client.cancel().await.expect("close client");
+    task.await.expect("server task").expect("stop server");
 }

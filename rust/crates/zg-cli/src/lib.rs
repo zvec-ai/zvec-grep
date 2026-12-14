@@ -190,6 +190,10 @@ pub enum AuthAction {
         capability: String,
         #[arg(long, value_parser = ["workspace"], required = true)]
         scope: String,
+        /// Explicitly authorize uploading embedded document images and rendered formula PNGs
+        /// (`document_media`) in addition to `text_code`.
+        #[arg(long = "allow-media")]
+        allow_media: bool,
     },
     Status,
     Revoke,
@@ -682,6 +686,9 @@ pub struct QueryArgs {
     pub device: Option<DeviceArg>,
     #[arg(long = "allow-remote")]
     pub allow_remote: bool,
+    /// Explicitly allow uploading embedded document images and rendered formulas for this command.
+    #[arg(long = "allow-remote-media")]
+    pub allow_remote_media: bool,
     /// Export hit media resources (Word figures & rendered display formulas) into a directory.
     #[arg(long = "export-media", value_name = "DIR")]
     pub export_media: Option<PathBuf>,
@@ -781,6 +788,9 @@ pub struct IndexArgs {
     pub embedding_concurrency: Option<usize>,
     #[arg(long = "allow-remote")]
     pub allow_remote: bool,
+    /// Explicitly allow uploading embedded document images and rendered formulas for this command.
+    #[arg(long = "allow-remote-media")]
+    pub allow_remote_media: bool,
     /// Export hit media resources (Word figures & rendered display formulas) into a directory.
     #[arg(long = "export-media", value_name = "DIR")]
     pub export_media: Option<PathBuf>,
@@ -1553,6 +1563,11 @@ fn query_attached_option(value: &str) -> bool {
 /// Applies refresh semantics after automatic transport selection.
 pub fn finalize_refresh(request: &mut ContextOptions, server: bool) {
     use zg_engine::api::context::options::RefreshPolicy;
+    // Never mask explicit conflicting `--refresh background` on pure FTS in direct mode:
+    // both direct and server must reject it uniformly with INVALID_ARGUMENT (S01 / T25).
+    if request.is_pure_fts() {
+        return;
+    }
     if !server && request.refresh == Some(RefreshPolicy::Background) {
         request.refresh = Some(RefreshPolicy::Off);
         request.auto_update = false;
@@ -1723,9 +1738,14 @@ fn query_plan(mut args: QueryArgs, current_dir: PathBuf) -> Result<CliPlan, CliE
         let pure_fts = queries.is_empty()
             && !routes.is_empty()
             && routes.iter().all(|r| r.mode == ContextRouteMode::Fts);
-        let refresh_policy = if pure_fts && args.refresh.is_none() {
-            // Pure FTS runs offline by default with zero implicit refresh (v2.2 §7.3 / T25).
-            RefreshPolicy::Off
+        let refresh_policy = if pure_fts {
+            // Pure FTS runs strictly offline by default; preserve explicit Wait/Background
+            // verbatim (without direct-mode rewrite) so direct and server reject conflicts identically (S01 / T25).
+            match args.refresh {
+                None | Some(RefreshMode::Off) => RefreshPolicy::Off,
+                Some(RefreshMode::Wait) => RefreshPolicy::Wait,
+                Some(RefreshMode::Background) => RefreshPolicy::Background,
+            }
         } else {
             context_refresh_policy(mode, args.refresh)
         };
@@ -1751,6 +1771,7 @@ fn query_plan(mut args: QueryArgs, current_dir: PathBuf) -> Result<CliPlan, CliE
         }
     };
     request.allow_remote = args.allow_remote;
+    request.allow_remote_media = args.allow_remote_media;
     request.api_key = args.api_key;
     request.device = args.device.map(Into::into);
     request.model_cache = args
@@ -1851,6 +1872,7 @@ fn index_plan(mut args: IndexArgs, current_dir: &Path) -> Result<CliPlan, CliErr
             || args.endpoint.is_some()
             || args.embedding_concurrency.is_some()
             || args.allow_remote
+            || args.allow_remote_media
             || args.debug
             || !args.files.is_empty()
             || !args.file_types.is_empty()
@@ -1902,6 +1924,7 @@ fn index_plan(mut args: IndexArgs, current_dir: &Path) -> Result<CliPlan, CliErr
             scan,
             embedding,
             allow_remote: args.allow_remote,
+            allow_remote_media: args.allow_remote_media,
             api_key: args.api_key,
             endpoint: args.endpoint.clone(),
             device: args.device.map(Into::into),

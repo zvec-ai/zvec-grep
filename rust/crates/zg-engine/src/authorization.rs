@@ -39,7 +39,8 @@ fn is_legacy_text_only_scopes(scopes: &[AuthorizationDataScope]) -> bool {
     scopes == [AuthorizationDataScope::TextCode]
 }
 
-/// Required data scopes for indexing/refreshing workspace content with `model`.
+/// Required data scopes for indexing/refreshing workspace content with `model` when
+/// document media (embedded images / rendered formulas / standalone images) are present.
 #[must_use]
 pub fn required_data_scopes_for_model(model: &str) -> Vec<AuthorizationDataScope> {
     if matches!(remote_model_is_text(model), Ok(false)) {
@@ -52,8 +53,100 @@ pub fn required_data_scopes_for_model(model: &str) -> Vec<AuthorizationDataScope
     }
 }
 
+/// Returns `true` if `root` appears to contain any media-bearing candidate files
+/// (Phase-1 `.docx` or image files), bounded to keep preflight fast.
+fn workspace_contains_media_candidates(root: &Path) -> bool {
+    const MAX_PREFLIGHT_ENTRIES: usize = 8_192;
+    let walker = ignore::WalkBuilder::new(root)
+        .hidden(false)
+        .git_ignore(true)
+        .filter_entry(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_none_or(|name| name != ".git" && name != ".zvec-grep")
+        })
+        .build();
+    for (seen, entry) in walker.enumerate() {
+        if seen >= MAX_PREFLIGHT_ENTRIES {
+            break;
+        }
+        let Ok(entry) = entry else {
+            continue;
+        };
+        if !entry.file_type().is_some_and(|ft| ft.is_file()) {
+            continue;
+        }
+        let path = entry.path();
+        if crate::domain::is_phase1_supported_docx_path(path)
+            || crate::domain::FileFormat::from_path(path)
+                .is_ok_and(|fmts| crate::domain::FileCategory::Image.matches_any(&fmts))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Required data scopes for `root` with `model`: only demands `DocumentMedia` when BOTH
+/// the model supports images AND the workspace contains media-bearing files (S02).
+#[must_use]
+pub fn required_data_scopes_for_workspace(root: &Path, model: &str) -> Vec<AuthorizationDataScope> {
+    if matches!(remote_model_is_text(model), Ok(false)) && workspace_contains_media_candidates(root) {
+        vec![
+            AuthorizationDataScope::TextCode,
+            AuthorizationDataScope::DocumentMedia,
+        ]
+    } else {
+        vec![AuthorizationDataScope::TextCode]
+    }
+}
+
 fn scopes_cover(granted: &[AuthorizationDataScope], required: &[AuthorizationDataScope]) -> bool {
     required.iter().all(|req| granted.contains(req))
+}
+
+fn one_time_covers_scope(
+    scope: AuthorizationDataScope,
+    allow_remote_text: bool,
+    allow_remote_media: bool,
+) -> bool {
+    match scope {
+        AuthorizationDataScope::TextCode => allow_remote_text || allow_remote_media,
+        // Legacy `--allow-remote` NEVER authorizes `document_media` (v2.2 §7.3 / S02 / T24).
+        AuthorizationDataScope::DocumentMedia => allow_remote_media,
+    }
+}
+
+struct ScopeAuthCheck<'a> {
+    root: &'a Path,
+    model: &'a str,
+    endpoint: &'a str,
+    allow_remote_text: bool,
+    allow_remote_media: bool,
+    targets: &'a [IndexAuthorization],
+}
+
+fn all_scopes_authorized(
+    check: &ScopeAuthCheck<'_>,
+    grants: &[Grant],
+    required_scopes: &[AuthorizationDataScope],
+) -> bool {
+    required_scopes.iter().all(|&scope| {
+        one_time_covers_scope(scope, check.allow_remote_text, check.allow_remote_media)
+            || approved_destination_for_scopes(
+                check.root,
+                check.model,
+                check.endpoint,
+                check.targets,
+                &[scope],
+            )
+            || grants.iter().any(|g| {
+                g.model == check.model
+                    && g.endpoint == check.endpoint
+                    && g.data_scopes.contains(&scope)
+            })
+    })
 }
 
 /// Resolved workspace and destination disclosed before an index operation.
@@ -158,7 +251,7 @@ fn authorization_for_manifest(
         explicit_endpoint,
         options.rebuild,
     )?;
-    if options.allow_remote || model.starts_with("local/") {
+    if model.starts_with("local/") {
         return Ok(None);
     }
     let endpoint = remote_endpoint(
@@ -170,20 +263,22 @@ fn authorization_for_manifest(
     )?;
     let root = fs::canonicalize(workspace_root).map_err(io)?;
     let required_scopes = override_scopes.map_or_else(
-        || required_data_scopes_for_model(&model),
+        || required_data_scopes_for_workspace(&root, &model),
         <[AuthorizationDataScope]>::to_vec,
     );
-    if approved_destination_for_scopes(
-        &root,
-        &model,
-        &endpoint,
-        &options.authorized_remote,
+    let grants = read_grants(&root)?;
+    if all_scopes_authorized(
+        &ScopeAuthCheck {
+            root: &root,
+            model: &model,
+            endpoint: &endpoint,
+            allow_remote_text: options.allow_remote,
+            allow_remote_media: options.allow_remote_media,
+            targets: &options.authorized_remote,
+        },
+        &grants,
         &required_scopes,
-    ) || read_grants(&root)?.iter().any(|g| {
-        g.model == model
-            && g.endpoint == endpoint
-            && scopes_cover(&g.data_scopes, &required_scopes)
-    }) {
+    ) {
         return Ok(None);
     }
     let url = reqwest::Url::parse(&endpoint)
@@ -238,19 +333,7 @@ pub fn resolve_search_refresh_policy(
         return Ok(crate::api::context::options::RefreshPolicy::Off);
     }
     let request = crate::pipelines::indexed_search::context::normalize_context_request(options)?;
-    let uses_vectors = request.uses_vectors();
-    let is_remote = resolve_directory(options.root.as_deref())
-        .ok()
-        .and_then(|root| find_nearest_workspace(&root).ok().flatten())
-        .and_then(|(root, layout)| read_workspace_manifest(&root, &layout).ok().flatten())
-        .and_then(|manifest| {
-            manifest
-                .index()
-                .descriptor()
-                .map(crate::domain::IndexDescriptor::has_remote_embedding)
-        })
-        .unwrap_or(false);
-    options.effective_refresh_policy(uses_vectors, is_remote, default_auto_policy)
+    options.effective_refresh_policy(request.uses_vectors(), default_auto_policy)
 }
 
 /// Resolve the query and optional refresh destination before sending data.
@@ -265,6 +348,13 @@ pub fn query_authorizations(
     }
     let request = crate::pipelines::indexed_search::context::normalize_context_request(options)?;
     let query_text = request.uses_vectors();
+    // Enforce pure-FTS offline validation BEFORE workspace lookup so conflicting refresh
+    // parameters fail consistently even when no workspace index exists (S01 / T25).
+    let effective_refresh = options.effective_refresh_policy(query_text, RefreshPolicy::Wait)?;
+    let workspace_content = effective_refresh != RefreshPolicy::Off;
+    if !query_text && !workspace_content {
+        return Ok(Vec::new());
+    }
     let root = resolve_directory(options.root.as_deref())?;
     let Some((root, layout)) = find_nearest_workspace(&root)? else {
         return Ok(Vec::new());
@@ -272,16 +362,9 @@ pub fn query_authorizations(
     let Some(manifest) = read_workspace_manifest(&root, &layout)? else {
         return Ok(Vec::new());
     };
-    let Some(descriptor) = manifest.index().descriptor() else {
+    let Some(_descriptor) = manifest.index().descriptor() else {
         return Ok(Vec::new());
     };
-    let is_remote = descriptor.has_remote_embedding();
-    let effective_refresh =
-        options.effective_refresh_policy(query_text, is_remote, RefreshPolicy::Wait)?;
-    let workspace_content = effective_refresh != RefreshPolicy::Off;
-    if options.allow_remote || (!query_text && !workspace_content) {
-        return Ok(Vec::new());
-    }
     let mut authorizations: Vec<QueryAuthorization> = Vec::new();
     for (enabled, endpoint, sends_query) in [
         (query_text, options.endpoint.clone(), true),
@@ -295,6 +378,8 @@ pub fn query_authorizations(
             &crate::api::index::IndexOptions {
                 root: Some(root.clone()),
                 endpoint,
+                allow_remote: options.allow_remote,
+                allow_remote_media: options.allow_remote_media,
                 authorized_remote: options.authorized_remote.clone(),
                 ..crate::api::index::IndexOptions::default()
             },
@@ -484,7 +569,11 @@ pub(crate) fn canonical_remote_endpoint(
     Ok(url.to_string())
 }
 
-/// Persists explicit workspace consent without loading a model or contacting a provider.
+/// Persists explicit text/code workspace consent without loading a model or contacting a provider.
+///
+/// Grants `AuthorizationDataScope::TextCode` only; call [`grant_with_scopes`] (or CLI
+/// `zg --auth grant --allow-media`) to explicitly grant `DocumentMedia` for embedded images
+/// and rendered formula PNGs (v2.2 §7.3 / S02 / T24).
 ///
 /// # Errors
 /// Returns an error for invalid models, roots, an unknown username, or inaccessible consent.
@@ -492,6 +581,19 @@ pub fn grant(
     root: &Path,
     model: Option<&str>,
     endpoint: Option<&str>,
+) -> Result<String, EngineError> {
+    grant_with_scopes(root, model, endpoint, &[AuthorizationDataScope::TextCode])
+}
+
+/// Persists explicit workspace consent covering the specified `data_scopes`.
+///
+/// # Errors
+/// Returns an error for invalid models, roots, an unknown username, or inaccessible consent.
+pub fn grant_with_scopes(
+    root: &Path,
+    model: Option<&str>,
+    endpoint: Option<&str>,
+    data_scopes: &[AuthorizationDataScope],
 ) -> Result<String, EngineError> {
     let root = root_path(root)?;
     let layout = WorkspaceLayout::new(&root)?;
@@ -527,7 +629,14 @@ pub fn grant(
                 .and_then(|runtime| runtime.endpoint.as_deref())
         }),
     )?;
-    let data_scopes = required_data_scopes_for_model(&model);
+    let mut scopes = if data_scopes.is_empty() {
+        default_legacy_data_scopes()
+    } else {
+        data_scopes.to_vec()
+    };
+    if !scopes.contains(&AuthorizationDataScope::TextCode) {
+        scopes.insert(0, AuthorizationDataScope::TextCode);
+    }
     let grant = Grant {
         version: 1,
         root: root.clone(),
@@ -536,7 +645,7 @@ pub fn grant(
         scope: "workspace".into(),
         model,
         endpoint,
-        data_scopes,
+        data_scopes: scopes,
     };
     persist_grant(grant)?;
     status(&root)
@@ -644,12 +753,26 @@ pub fn status(root: &Path) -> Result<String, EngineError> {
             status.root.display()
         ));
     }
-    let destinations = status
-        .grants
-        .iter()
-        .map(|grant| format!("Model: {}\nEndpoint: {}", grant.model, grant.endpoint))
-        .collect::<Vec<_>>()
-        .join("\n");
+        let destinations = status
+            .grants
+            .iter()
+            .map(|grant| {
+                let scopes = grant
+                    .data_scopes
+                    .iter()
+                    .map(|s| match s {
+                        AuthorizationDataScope::TextCode => "text_code",
+                        AuthorizationDataScope::DocumentMedia => "document_media",
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!(
+                    "Model: {}\nEndpoint: {}\nData Scopes: {scopes}",
+                    grant.model, grant.endpoint
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
     Ok(format!(
         "Remote Embedding: authorized\nRoot: {}\nScope: workspace\n{destinations}",
         status.root.display()
@@ -720,18 +843,66 @@ fn approved_destination_for_scopes(
     })
 }
 
+/// Runtime hard gate checked immediately before any remote embedding batch uploads
+/// `Content::Image` or `Content::MediaRef` payloads (v2.2 §7.3 / S02 / T24).
+#[derive(Clone, Debug)]
+pub(crate) struct RemoteMediaAuthGate {
+    root: PathBuf,
+    model: String,
+    endpoint: String,
+    allow_remote_media: bool,
+    authorized_remote: Vec<IndexAuthorization>,
+}
+
+impl RemoteMediaAuthGate {
+    #[must_use]
+    pub(crate) fn new(
+        root: PathBuf,
+        model: String,
+        endpoint: String,
+        allow_remote_media: bool,
+        authorized_remote: Vec<IndexAuthorization>,
+    ) -> Self {
+        Self {
+            root,
+            model,
+            endpoint,
+            allow_remote_media,
+            authorized_remote,
+        }
+    }
+
+    /// Enforce `AuthorizationDataScope::DocumentMedia` before transmitting any image bytes.
+    /// Legacy `allow_remote` (text-only) is NEVER accepted here.
+    pub(crate) fn require_document_media(&self) -> Result<(), EngineError> {
+        require_with_targets_and_scopes(
+            &self.root,
+            &self.model,
+            &self.endpoint,
+            false,
+            self.allow_remote_media,
+            &self.authorized_remote,
+            &[
+                AuthorizationDataScope::TextCode,
+                AuthorizationDataScope::DocumentMedia,
+            ],
+        )
+    }
+}
+
 pub(crate) fn require_with_targets(
     root: &Path,
     model: &str,
     endpoint: &str,
-    once: bool,
+    allow_remote_text: bool,
     targets: &[IndexAuthorization],
 ) -> Result<(), EngineError> {
     require_with_targets_and_scopes(
         root,
         model,
         endpoint,
-        once,
+        allow_remote_text,
+        false,
         targets,
         &[AuthorizationDataScope::TextCode],
     )
@@ -741,46 +912,46 @@ pub(crate) fn require_with_targets_and_scopes(
     root: &Path,
     model: &str,
     endpoint: &str,
-    once: bool,
+    allow_remote_text: bool,
+    allow_remote_media: bool,
     targets: &[IndexAuthorization],
     required_scopes: &[AuthorizationDataScope],
 ) -> Result<(), EngineError> {
     let root = fs::canonicalize(root).map_err(io)?;
-    require_with_scopes(
-        &root,
-        model,
-        endpoint,
-        once || approved_destination_for_scopes(&root, model, endpoint, targets, required_scopes),
+    let grants = read_grants(&root)?;
+    if all_scopes_authorized(
+        &ScopeAuthCheck {
+            root: &root,
+            model,
+            endpoint,
+            allow_remote_text,
+            allow_remote_media,
+            targets,
+        },
+        &grants,
         required_scopes,
-    )
-}
-
-pub(crate) fn require_with_scopes(
-    root: &Path,
-    model: &str,
-    endpoint: &str,
-    once: bool,
-    required_scopes: &[AuthorizationDataScope],
-) -> Result<(), EngineError> {
-    if once {
+    ) {
         return Ok(());
     }
-    let root = fs::canonicalize(root).map_err(io)?;
-    if read_grants(&root)?.iter().any(|g| {
-        g.model == model
-            && g.endpoint == endpoint
-            && scopes_cover(&g.data_scopes, required_scopes)
-    }) {
-        return Ok(());
-    }
-    let media_hint = if required_scopes.contains(&AuthorizationDataScope::DocumentMedia) {
+    let needs_media = required_scopes.contains(&AuthorizationDataScope::DocumentMedia);
+    let media_hint = if needs_media {
         " (including document_media data scope for embedded images and formulas)"
     } else {
         ""
     };
+    let remediation = if needs_media {
+        format!(
+            "Run zg --auth grant \"{}\" --capability embedding --scope workspace --allow-media --embedding {model} --endpoint \"{endpoint}\", or pass --allow-remote-media for this command only.",
+            root.display()
+        )
+    } else {
+        format!(
+            "Run zg --auth grant \"{}\" --capability embedding --scope workspace --embedding {model} --endpoint \"{endpoint}\", or pass --allow-remote for this command only.",
+            root.display()
+        )
+    };
     Err(EngineError::permission_denied(format!(
-        "Remote embedding authorization{media_hint} required for {model} at {endpoint}. Run zg --auth grant \"{}\" --capability embedding --scope workspace --embedding {model} --endpoint \"{endpoint}\", or pass --allow-remote for this command only.",
-        root.display()
+        "Remote embedding authorization{media_hint} required for {model} at {endpoint}. {remediation}",
     )))
 }
 
@@ -1256,6 +1427,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn query_disclosure_uses_index_destination_and_actual_refresh_policy() {
         use crate::api::context::{
             ContextOptions,
@@ -1334,21 +1506,32 @@ mod tests {
         }];
         request.refresh = Some(RefreshPolicy::Off);
         assert!(query_authorization(&request).expect("FTS").is_none());
+        // Pure FTS runs strictly offline: explicit RefreshPolicy::Wait conflicts even with allow_remote (v2.2 §7.3 / S01 / T25).
         request.refresh = Some(RefreshPolicy::Wait);
-        let plan = query_authorization(&request)
-            .expect("wait")
-            .expect("refresh consent");
-        assert!(!plan.query_text && plan.workspace_content);
-        assert_eq!(plan.target.endpoint_host, "query.test");
+        assert_eq!(
+            query_authorization(&request)
+                .expect_err("pure FTS + Wait must fail with INVALID_ARGUMENT")
+                .code(),
+            EngineError::INVALID_ARGUMENT
+        );
+        request.allow_remote = true;
+        assert_eq!(
+            query_authorization(&request)
+                .expect_err("allow_remote must not bypass pure FTS offline conflict")
+                .code(),
+            EngineError::INVALID_ARGUMENT
+        );
+        // Switching back to a vector/hybrid query restores refresh + allow_remote semantics.
+        request.routes.clear();
+        request.query = Some("bookstore".into());
+        assert!(
+            query_authorization(&request)
+                .expect("explicit consent on vector query")
+                .is_none()
+        );
         assert_eq!(
             fs::read(&manifest).expect("manifest unchanged by preflight"),
             before
-        );
-        request.allow_remote = true;
-        assert!(
-            query_authorization(&request)
-                .expect("explicit consent")
-                .is_none()
         );
     }
 
@@ -1696,6 +1879,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn t24_legacy_text_grant_and_onetime_text_grant_require_document_media_consent_for_multimodal() {
         let dir = tempfile::tempdir().expect("ws");
         let root = fs::canonicalize(dir.path()).expect("canon");
@@ -1705,7 +1889,19 @@ mod tests {
         let endpoint = "https://example.test/multimodal";
         let model = "qwen/qwen3-vl-embedding";
 
-        // Write a legacy v1 authorization.json WITHOUT `data_scopes` (must deserialize as [TextCode] only!).
+        // 1. Text-only workspace using multimodal model does NOT prematurely demand DocumentMedia (S02).
+        fs::write(root.join("readme.txt"), "plain text only").expect("txt");
+        assert_eq!(
+            required_data_scopes_for_workspace(&root, model),
+            vec![AuthorizationDataScope::TextCode]
+        );
+
+        // 2. Adding a `.docx` triggers DocumentMedia requirement in preflight.
+        fs::write(root.join("spec.docx"), b"placeholder").expect("docx");
+        let required = required_data_scopes_for_workspace(&root, model);
+        assert!(required.contains(&AuthorizationDataScope::DocumentMedia));
+
+        // 3. Write a legacy v1 authorization.json WITHOUT `data_scopes` (must deserialize as [TextCode] only!).
         let legacy_json = serde_json::json!([{
             "version": 1,
             "root": root,
@@ -1726,23 +1922,70 @@ mod tests {
         assert_eq!(grants[0].data_scopes, vec![AuthorizationDataScope::TextCode]);
 
         // Text-only scope passes, but DocumentMedia scope MUST fail (T24: zero image upload)!
-        let required = required_data_scopes_for_model(model);
-        assert!(required.contains(&AuthorizationDataScope::DocumentMedia));
         require_with_targets_and_scopes(
             &root,
             model,
             endpoint,
             false,
+            false,
             &[],
             &[AuthorizationDataScope::TextCode],
         )
         .expect("legacy text grant stays valid for text");
-        let err = require_with_targets_and_scopes(&root, model, endpoint, false, &[], &required)
-            .expect_err("legacy text grant must not cover document_media");
+        let err = require_with_targets_and_scopes(
+            &root,
+            model,
+            endpoint,
+            false,
+            false,
+            &[],
+            &required,
+        )
+        .expect_err("legacy text grant must not cover document_media");
         assert_eq!(err.code(), EngineError::PERMISSION_DENIED);
         assert!(err.message().contains("document_media"));
 
-        // One-time target with only TextCode also MUST NOT authorize DocumentMedia (C4)!
+        // 4. Legacy boolean `--allow-remote` (`allow_remote_text = true`) MUST NOT authorize DocumentMedia (S02)!
+        let err = require_with_targets_and_scopes(
+            &root,
+            model,
+            endpoint,
+            true,
+            false,
+            &[],
+            &required,
+        )
+        .expect_err("legacy --allow-remote must NOT bypass document_media");
+        assert_eq!(err.code(), EngineError::PERMISSION_DENIED);
+        assert!(err.message().contains("document_media"));
+
+        // Preflight with `allow_remote: true` MUST STILL return a media authorization target!
+        let preflight = index_authorizations(&IndexOptions {
+            root: Some(root.clone()),
+            embedding: Some(EmbeddingModelSpec {
+                reference: model.to_owned(),
+                revision: None,
+                cache_dir: None,
+                endpoint: Some(endpoint.to_owned()),
+                device: Device::Auto,
+            }),
+            allow_remote: true,
+            ..IndexOptions::default()
+        })
+        .expect("preflight");
+        assert_eq!(preflight.len(), 1);
+        assert!(preflight[0]
+            .data_scopes
+            .contains(&AuthorizationDataScope::DocumentMedia));
+
+        // 5. Default `grant()` grants TextCode only and MUST NOT authorize DocumentMedia (S02)!
+        grant(&root, Some(model), Some(endpoint)).expect("default grant");
+        assert!(
+            require_with_targets_and_scopes(&root, model, endpoint, false, false, &[], &required)
+                .is_err()
+        );
+
+        // 6. One-time target with only TextCode also MUST NOT authorize DocumentMedia (C4)!
         let text_only_target = IndexAuthorization {
             root: root.clone(),
             workspace_roots: vec![root.clone()],
@@ -1757,13 +2000,16 @@ mod tests {
                 model,
                 endpoint,
                 false,
+                false,
                 &[text_only_target],
                 &required
             )
             .is_err()
         );
 
-        // Once explicitly granted with DocumentMedia, both one-time and persistent grants pass!
+        // 7. Explicit one-time `allow_remote_media` or scoped `media_target` passes, and `grant_with_scopes` persists!
+        require_with_targets_and_scopes(&root, model, endpoint, false, true, &[], &required)
+            .expect("explicit allow_remote_media passes");
         let media_target = IndexAuthorization {
             root: root.clone(),
             workspace_roots: vec![root.clone()],
@@ -1777,12 +2023,14 @@ mod tests {
             model,
             endpoint,
             false,
+            false,
             std::slice::from_ref(&media_target),
             &required,
         )
-            .expect("one-time media target passes");
-        grant_index(&media_target).expect("persist media grant");
-        require_with_targets_and_scopes(&root, model, endpoint, false, &[], &required)
+        .expect("one-time media target passes");
+        grant_with_scopes(&root, Some(model), Some(endpoint), &required)
+            .expect("persist explicit media grant");
+        require_with_targets_and_scopes(&root, model, endpoint, false, false, &[], &required)
             .expect("persistent media grant passes");
     }
 
@@ -1793,7 +2041,7 @@ mod tests {
             options::{ContextRoute, ContextRouteMode, RefreshPolicy},
         };
 
-        // Pure FTS with default omitted `auto_update: true` -> forced RefreshPolicy::Off (both local & remote)!
+        // Pure FTS with default omitted `auto_update: true` -> forced RefreshPolicy::Off!
         let pure_fts = ContextOptions {
             routes: vec![ContextRoute {
                 mode: ContextRouteMode::Fts,
@@ -1803,42 +2051,47 @@ mod tests {
         };
         assert_eq!(
             pure_fts
-                .effective_refresh_policy(false, true, RefreshPolicy::Wait)
-                .expect("offline remote"),
+                .effective_refresh_policy(false, RefreshPolicy::Wait)
+                .expect("offline wait default"),
             RefreshPolicy::Off
         );
         assert_eq!(
             pure_fts
-                .effective_refresh_policy(false, false, RefreshPolicy::Background)
-                .expect("offline local"),
+                .effective_refresh_policy(false, RefreshPolicy::Background)
+                .expect("offline bg default"),
             RefreshPolicy::Off
         );
 
-        // Pure FTS on remote workspace with explicit `refresh: Some(Wait)` -> INVALID_ARGUMENT!
-        let conflict_refresh = ContextOptions {
-            routes: vec![ContextRoute {
-                mode: ContextRouteMode::Fts,
-                query: "rollback".to_owned(),
-            }],
-            refresh: Some(RefreshPolicy::Wait),
-            ..ContextOptions::default()
-        };
-        assert_eq!(
-            conflict_refresh
-                .effective_refresh_policy(false, true, RefreshPolicy::Wait)
-                .expect_err("conflict")
-                .code(),
-            EngineError::INVALID_ARGUMENT
-        );
-        // Explicit local refresh remains allowed when workspace uses a local model (zero remote ops).
-        assert_eq!(
-            conflict_refresh
-                .effective_refresh_policy(false, false, RefreshPolicy::Wait)
-                .expect("local explicit"),
-            RefreshPolicy::Wait
-        );
+        // Pure FTS with explicit `refresh: Wait | Background` -> INVALID_ARGUMENT EVEN WITH `allow_remote: true` (S01)!
+        for refresh in [RefreshPolicy::Wait, RefreshPolicy::Background] {
+            for allow_remote in [false, true] {
+                let conflict = ContextOptions {
+                    routes: vec![ContextRoute {
+                        mode: ContextRouteMode::Fts,
+                        query: "rollback".to_owned(),
+                    }],
+                    refresh: Some(refresh),
+                    allow_remote,
+                    ..ContextOptions::default()
+                };
+                assert_eq!(
+                    conflict
+                        .effective_refresh_policy(false, RefreshPolicy::Wait)
+                        .expect_err("conflict")
+                        .code(),
+                    EngineError::INVALID_ARGUMENT
+                );
+                assert_eq!(
+                    conflict
+                        .effective_refresh_policy(false, RefreshPolicy::Background)
+                        .expect_err("conflict bg")
+                        .code(),
+                    EngineError::INVALID_ARGUMENT
+                );
+            }
+        }
 
-        // Pure FTS on remote workspace with explicit `auto_update_explicit: true, auto_update: true` -> INVALID_ARGUMENT!
+        // Pure FTS with explicit `auto_update_explicit: true, auto_update: true` -> INVALID_ARGUMENT!
         let conflict_auto = ContextOptions {
             routes: vec![ContextRoute {
                 mode: ContextRouteMode::Fts,
@@ -1846,11 +2099,12 @@ mod tests {
             }],
             auto_update: true,
             auto_update_explicit: true,
+            allow_remote: true,
             ..ContextOptions::default()
         };
         assert_eq!(
             conflict_auto
-                .effective_refresh_policy(false, true, RefreshPolicy::Background)
+                .effective_refresh_policy(false, RefreshPolicy::Background)
                 .expect_err("conflict")
                 .code(),
             EngineError::INVALID_ARGUMENT
@@ -1863,7 +2117,7 @@ mod tests {
         };
         assert_eq!(
             hybrid
-                .effective_refresh_policy(true, true, RefreshPolicy::Wait)
+                .effective_refresh_policy(true, RefreshPolicy::Wait)
                 .expect("hybrid"),
             RefreshPolicy::Wait
         );

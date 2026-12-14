@@ -793,6 +793,7 @@ impl WorkspaceRuntimeManager {
             on_progress: request.on_progress.clone(),
             signal: request.signal.clone(),
             allow_remote: request.allow_remote,
+            allow_remote_media: request.allow_remote_media,
             authorized_remote: request.authorized_remote.clone(),
             embedding_concurrency: request.embedding_concurrency,
             lock_timeout_ms: request.lock_timeout_ms,
@@ -1391,6 +1392,7 @@ fn index_template(options: &IndexOptions) -> IndexOptions {
     template.lock_timeout_ms = None;
     template.on_progress = None;
     template.allow_remote = false;
+    template.allow_remote_media = false;
     template.authorized_remote.clear();
     template.runtime_api_key = None;
     template.runtime_device = None;

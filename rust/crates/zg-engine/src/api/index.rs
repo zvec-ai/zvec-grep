@@ -75,9 +75,14 @@ pub mod options {
         /// Maximum time to wait for workspace admission, in milliseconds (default: 30 seconds).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub lock_timeout_ms: Option<u64>,
-        /// Allows remote embedding for this operation without persisting a grant.
+        /// Allows remote embedding for text/code in this operation without persisting a grant.
+        /// Never authorizes `document_media` (embedded images or rendered formulas).
         #[serde(default)]
         pub allow_remote: bool,
+        /// Explicitly allows uploading embedded document images and rendered formula PNGs
+        /// (`document_media`) for this operation without persisting a workspace grant.
+        #[serde(default)]
+        pub allow_remote_media: bool,
         /// Exact destinations approved by interactive consent for this operation.
         /// Separate from the explicit blanket `allow_remote` option.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]

@@ -55,27 +55,17 @@ pub(crate) async fn context(
     wait.check_cancelled()?;
     let requested_root = resolve_directory(options.root.as_deref())?;
     let request = normalize_context_request(options)?;
+    // Enforce pure-FTS offline validation BEFORE workspace lookup or refresh scheduling (S01 / T25).
+    let effective_refresh = options.effective_refresh_policy(
+        request.uses_vectors(),
+        crate::api::context::options::RefreshPolicy::Wait,
+    )?;
     let Some((source_root, layout)) = find_nearest_workspace(&requested_root)? else {
         return Err(workspace_index_unavailable(
             &requested_root,
             "no workspace manifest was found",
         ));
     };
-    let is_remote = read_workspace_manifest(&source_root, &layout)
-        .ok()
-        .flatten()
-        .and_then(|manifest| {
-            manifest
-                .index()
-                .descriptor()
-                .map(IndexDescriptor::has_remote_embedding)
-        })
-        .unwrap_or(false);
-    let effective_refresh = options.effective_refresh_policy(
-        request.uses_vectors(),
-        is_remote,
-        crate::api::context::options::RefreshPolicy::Wait,
-    )?;
     if !refresh_completed
         && effective_refresh == crate::api::context::options::RefreshPolicy::Wait
         && indexing
@@ -295,6 +285,7 @@ pub(in crate::pipelines) fn refresh_options(
         on_progress: options.on_progress.clone(),
         signal: options.signal.clone(),
         allow_remote: options.allow_remote,
+        allow_remote_media: options.allow_remote_media,
         authorized_remote: options.authorized_remote.clone(),
         embedding_concurrency: options.embedding_concurrency,
         lock_timeout_ms: options.lock_timeout_ms,

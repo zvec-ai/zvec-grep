@@ -72,6 +72,76 @@ async fn empty_search_engine(root: &Path) -> Arc<ZvecGrep> {
     engine
 }
 
+async fn start_mock_embedding_server() -> (String, tokio::task::JoinHandle<()>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock embedding server");
+    let addr = listener.local_addr().expect("addr");
+    let handle = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 65_536];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body_str = req.split("\r\n\r\n").nth(1).unwrap_or("");
+                let count = serde_json::from_str::<serde_json::Value>(body_str)
+                    .ok()
+                    .and_then(|v| v.get("input").and_then(|i| i.as_array().map(Vec::len)))
+                    .unwrap_or(1)
+                    .max(1);
+                let mut vec = vec![0.0_f32; 1024];
+                vec[0] = 1.0;
+                let data: Vec<serde_json::Value> = (0..count)
+                    .map(|idx| serde_json::json!({"index": idx, "embedding": vec}))
+                    .collect();
+                let resp_body = serde_json::json!({"data": data}).to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+    (format!("http://{addr}/embeddings"), handle)
+}
+
+async fn mock_remote_search_engine(root: &Path, endpoint: &str) -> zg_engine::ZvecGrep {
+    use zg_engine::api::index::options::{Device, EmbeddingModelSpec};
+    let engine = zg_engine::ZvecGrep::new();
+    engine
+        .index(IndexOptions {
+            root: Some(root.to_path_buf()),
+            embedding: Some(EmbeddingModelSpec {
+                reference: "qwen/text-embedding-v4".into(),
+                revision: None,
+                cache_dir: None,
+                endpoint: None,
+                device: Device::Cpu,
+            }),
+            endpoint: Some(endpoint.to_owned()),
+            api_key: Some("mock-test-key".into()),
+            allow_remote: true,
+            ..IndexOptions::default()
+        })
+        .await
+        .expect("empty mock index");
+    engine
+}
+
+fn hybrid_search(root: &Path, policy: RefreshPolicy) -> ContextOptions {
+    ContextOptions {
+        root: Some(root.to_path_buf()),
+        query: Some("needle".into()),
+        refresh: Some(policy),
+        allow_remote: true,
+        api_key: Some("mock-test-key".into()),
+        ..Default::default()
+    }
+}
+
 fn lexical_search(root: &Path, policy: RefreshPolicy) -> ContextOptions {
     ContextOptions {
         root: Some(root.to_path_buf()),
@@ -240,7 +310,8 @@ async fn watcher_does_not_recreate_a_deleted_workspace_index() {
 async fn clean_searches_remain_fresh_during_initial_reconciliation_and_idle() {
     let workspace = tempdir().expect("workspace");
     let root = workspace.path().canonicalize().expect("root");
-    let engine = empty_search_engine(&root).await;
+    let (endpoint, server) = start_mock_embedding_server().await;
+    let engine = mock_remote_search_engine(&root, &endpoint).await;
     let (started, mut jobs) = mpsc::unbounded_channel();
     let executor = Arc::new(GatedExecutor {
         started,
@@ -253,7 +324,7 @@ async fn clean_searches_remain_fresh_during_initial_reconciliation_and_idle() {
         .expect("off search");
     assert_eq!(off.freshness.as_deref(), Some("fresh"));
     let first = manager
-        .search(&engine, lexical_search(&root, RefreshPolicy::Background))
+        .search(&engine, hybrid_search(&root, RefreshPolicy::Background))
         .await
         .expect("initial search");
     assert_eq!(first.freshness.as_deref(), Some("fresh"));
@@ -264,6 +335,7 @@ async fn clean_searches_remain_fresh_during_initial_reconciliation_and_idle() {
         .refresh_index(
             IndexOptions {
                 root: Some(root.clone()),
+                allow_remote: true,
                 ..Default::default()
             },
             true,
@@ -271,13 +343,14 @@ async fn clean_searches_remain_fresh_during_initial_reconciliation_and_idle() {
         .await
         .expect("finish reconciliation");
     let idle = manager
-        .search(&engine, lexical_search(&root, RefreshPolicy::Background))
+        .search(&engine, hybrid_search(&root, RefreshPolicy::Background))
         .await
         .expect("idle search");
     assert_eq!(idle.freshness.as_deref(), Some("fresh"));
     assert_eq!(idle.background_refresh.as_deref(), Some("idle"));
     manager.shutdown_all().await.expect("shutdown");
     engine.close();
+    server.abort();
 }
 
 #[tokio::test]
@@ -704,7 +777,8 @@ async fn inspected_drift_is_evidence_but_pending_or_failed_counts_alone_are_not(
 async fn background_scheduling_failure_does_not_imply_changed_files() {
     let workspace = tempdir().expect("workspace");
     let root = workspace.path().canonicalize().expect("root");
-    let engine = empty_search_engine(&root).await;
+    let (endpoint, server) = start_mock_embedding_server().await;
+    let engine = mock_remote_search_engine(&root, &endpoint).await;
     let (_sender, receiver) = mpsc::channel(8);
     let manager = WorkspaceRuntimeManager::new(
         Arc::new(RecordingExecutor::default()),
@@ -720,13 +794,14 @@ async fn background_scheduling_failure_does_not_imply_changed_files() {
         SchedulerConfig::default(),
     );
     let result = manager
-        .search(&engine, lexical_search(&root, RefreshPolicy::Background))
+        .search(&engine, hybrid_search(&root, RefreshPolicy::Background))
         .await
         .expect("read despite refresh failure");
     assert_eq!(result.freshness.as_deref(), Some("fresh"));
     assert_eq!(result.background_refresh.as_deref(), Some("failed"));
     manager.shutdown_all().await.expect("shutdown");
     engine.close();
+    server.abort();
 }
 
 #[tokio::test]
@@ -735,10 +810,11 @@ async fn parent_watcher_cannot_confirm_an_independent_child_index() {
     let root = workspace.path().canonicalize().expect("root");
     let child = root.join("child");
     std::fs::create_dir(&child).expect("child workspace");
-    let engine = empty_search_engine(&root).await;
+    let (endpoint, server) = start_mock_embedding_server().await;
+    let engine = mock_remote_search_engine(&root, &endpoint).await;
     let (manager, _sender) = fixture(Arc::new(RecordingExecutor::default()));
     let inherited = manager
-        .search_with_watcher(&engine, lexical_search(&child, RefreshPolicy::Wait))
+        .search_with_watcher(&engine, hybrid_search(&child, RefreshPolicy::Wait))
         .await
         .expect("parent index");
     assert_eq!(inherited.result.root, root);
@@ -755,6 +831,7 @@ async fn parent_watcher_cannot_confirm_an_independent_child_index() {
     manager.shutdown_all().await.expect("shutdown");
     child_engine.close();
     engine.close();
+    server.abort();
 }
 
 #[tokio::test]
@@ -872,11 +949,13 @@ async fn failed_manual_index_changes_remain_stale_until_full_repair() {
 async fn failed_health_repairs_keep_cli_warnings_until_full_repair() {
     let workspace = tempdir().expect("workspace");
     let root = workspace.path().canonicalize().expect("root");
-    let engine = empty_search_engine(&root).await;
+    let (endpoint, server) = start_mock_embedding_server().await;
+    let engine = mock_remote_search_engine(&root, &endpoint).await;
     let executor = Arc::new(RecordingExecutor::default());
     let (manager, sender) = fixture(executor.clone());
     let options = IndexOptions {
         root: Some(root.clone()),
+        allow_remote: true,
         ..Default::default()
     };
     manager
@@ -898,7 +977,7 @@ async fn failed_health_repairs_keep_cli_warnings_until_full_repair() {
     executor.fail.store(true, Ordering::Release);
     for _ in 0..2 {
         manager
-            .search(&engine, lexical_search(&root, RefreshPolicy::Background))
+            .search(&engine, hybrid_search(&root, RefreshPolicy::Background))
             .await
             .expect("background retry");
         runtime.settle_jobs(&manager.inner.scheduler, None).await;
@@ -914,6 +993,7 @@ async fn failed_health_repairs_keep_cli_warnings_until_full_repair() {
             .expect("unrepaired health still warns");
         assert_eq!(indexing.state, "failed");
     }
+    server.abort();
     executor.fail.store(false, Ordering::Release);
     deliver(
         &manager,
@@ -1335,39 +1415,16 @@ async fn concurrent_waiters_receive_progress_before_shared_refresh_finishes() {
 
 #[tokio::test]
 async fn public_wait_reuses_reconciliation_without_engine_rescan() {
-    use zg_engine::api::{
-        context::options::{ContextRoute, ContextRouteMode, RefreshPolicy},
-        index::options::EmbeddingModelSpec,
-    };
+    use zg_engine::api::context::options::RefreshPolicy;
     use zg_transport_mcp::IndexOperationProvider;
     let workspace = tempdir().expect("workspace");
     let root = workspace.path().canonicalize().expect("root");
-    let engine = zg_engine::ZvecGrep::new();
-    engine
-        .index(IndexOptions {
-            root: Some(root.clone()),
-            embedding: Some(EmbeddingModelSpec {
-                reference: "local/potion-retrieval-32m".into(),
-                revision: None,
-                cache_dir: None,
-                endpoint: None,
-                device: zg_engine::api::index::options::Device::Cpu,
-            }),
-            ..IndexOptions::default()
-        })
-        .await
-        .expect("empty index");
+    let (endpoint, server) = start_mock_embedding_server().await;
+    let engine = mock_remote_search_engine(&root, &endpoint).await;
     let executor = Arc::new(RecordingExecutor::default());
     let (manager, _sender) = fixture(executor.clone());
-    let request = zg_engine::api::context::ContextOptions {
-        root: Some(root.clone()),
-        refresh: Some(RefreshPolicy::Wait),
-        routes: vec![ContextRoute {
-            mode: ContextRouteMode::Fts,
-            query: "probe".into(),
-        }],
-        ..Default::default()
-    };
+    let mut request = hybrid_search(&root, RefreshPolicy::Wait);
+    request.query = Some("probe".into());
     manager
         .search(&engine, request.clone())
         .await
@@ -1384,14 +1441,15 @@ async fn public_wait_reuses_reconciliation_without_engine_rescan() {
         assert!(reply.items.is_empty(), "resident Wait reuses watcher proof without disk rescan");
     }
     assert_eq!(executor.calls.lock().expect("calls").len(), 1);
-    // Direct Wait scans disk and attempts to refresh the unreported probe.txt (either indexing
-    // it if the local model is cached, or failing during model load if offline without cache).
-    match engine.context(request).await {
-        Ok(direct) => assert_eq!(direct.items.len(), 1, "direct Wait refreshed probe.txt"),
-        Err(error) => assert_ne!(error.code(), EngineError::INVALID_ARGUMENT),
-    }
+    // Direct Wait scans disk and deterministically indexes the unreported probe.txt via the mock server (§5.3).
+    let direct = engine
+        .context(request)
+        .await
+        .expect("direct Wait deterministically refreshes probe.txt");
+    assert_eq!(direct.items.len(), 1, "direct Wait refreshed probe.txt");
     manager.shutdown_all().await.expect("shutdown");
     engine.close();
+    server.abort();
 }
 
 #[tokio::test]
@@ -1444,24 +1502,27 @@ async fn t25_daemon_pure_fts_on_remote_workspace_runs_offline_and_rejects_explic
         "pure FTS must not schedule any refresh on a remote workspace"
     );
 
-    // 2. Explicit Wait / Background on remote pure FTS -> INVALID_ARGUMENT and zero refresh calls!
+    // 2. Explicit Wait / Background on remote pure FTS -> INVALID_ARGUMENT EVEN WITH allow_remote=true (S01 / T25)!
     for conflicting in [RefreshPolicy::Wait, RefreshPolicy::Background] {
-        let err = manager
-            .search(
-                &engine,
-                zg_engine::api::context::ContextOptions {
-                    root: Some(root.clone()),
-                    routes: vec![ContextRoute {
-                        mode: ContextRouteMode::Fts,
-                        query: "dirty".into(),
-                    }],
-                    refresh: Some(conflicting),
-                    ..Default::default()
-                },
-            )
-            .await
-            .expect_err("explicit refresh conflicts with pure-FTS offline mode on remote workspace");
-        assert_eq!(err.code(), EngineError::INVALID_ARGUMENT);
+        for allow_remote in [false, true] {
+            let err = manager
+                .search(
+                    &engine,
+                    zg_engine::api::context::ContextOptions {
+                        root: Some(root.clone()),
+                        routes: vec![ContextRoute {
+                            mode: ContextRouteMode::Fts,
+                            query: "dirty".into(),
+                        }],
+                        refresh: Some(conflicting),
+                        allow_remote,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect_err("explicit refresh conflicts with pure-FTS offline mode");
+            assert_eq!(err.code(), EngineError::INVALID_ARGUMENT);
+        }
     }
     assert!(executor.calls.lock().expect("calls").is_empty());
 
@@ -1538,7 +1599,8 @@ fn buffered_watcher() -> (Arc<BufferedWatcher>, mpsc::UnboundedReceiver<()>) {
 async fn checked_search_requires_uninterrupted_watcher_registration() {
     let workspace = tempdir().expect("workspace");
     let root = workspace.path().canonicalize().expect("root");
-    let engine = empty_search_engine(&root).await;
+    let (endpoint, server) = start_mock_embedding_server().await;
+    let engine = mock_remote_search_engine(&root, &endpoint).await;
     let (watcher, _barriers) = buffered_watcher();
     let manager = WorkspaceRuntimeManager::new(
         Arc::new(RecordingExecutor::default()),
@@ -1546,7 +1608,7 @@ async fn checked_search_requires_uninterrupted_watcher_registration() {
         SchedulerConfig::default(),
     );
     let warm = manager
-        .search_with_watcher(&engine, lexical_search(&root, RefreshPolicy::Wait))
+        .search_with_watcher(&engine, hybrid_search(&root, RefreshPolicy::Wait))
         .await
         .expect("reconciled watcher");
     assert_eq!(warm.checked_workspace_status(), "fresh");
@@ -1566,6 +1628,7 @@ async fn checked_search_requires_uninterrupted_watcher_registration() {
     assert_eq!(mcp.freshness.as_deref(), Some("fresh"));
     manager.shutdown_all().await.expect("shutdown");
     engine.close();
+    server.abort();
 }
 
 #[tokio::test]

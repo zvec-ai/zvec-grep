@@ -99,9 +99,14 @@ pub mod options {
         /// Maximum time to wait for workspace admission, in milliseconds (default: 30 seconds).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub lock_timeout_ms: Option<u64>,
-        /// Allows remote embedding for this operation without persisting a grant.
+        /// Allows remote embedding for text/code in this operation without persisting a grant.
+        /// Never authorizes `document_media` (embedded images or rendered formulas).
         #[serde(default)]
         pub allow_remote: bool,
+        /// Explicitly allows uploading embedded document images and rendered formula PNGs
+        /// (`document_media`) for this operation without persisting a workspace grant.
+        #[serde(default)]
+        pub allow_remote_media: bool,
         /// Exact destinations approved by interactive consent for this operation.
         /// Separate from the explicit blanket `allow_remote` option.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -126,37 +131,45 @@ pub mod options {
     }
 
     impl ContextOptions {
+        /// Returns `true` when this search request runs strictly in pure-FTS mode
+        /// (no `--rg`, no positional/hybrid query, and all explicit routes are FTS).
+        #[must_use]
+        pub fn is_pure_fts(&self) -> bool {
+            !self.rg
+                && self.query.is_none()
+                && self.queries.is_empty()
+                && !self.routes.is_empty()
+                && self
+                    .routes
+                    .iter()
+                    .all(|route| route.mode == ContextRouteMode::Fts)
+        }
+
         /// Resolve effective refresh policy while enforcing pure-FTS offline mode (v2.2 §7.3 / T25).
         ///
-        /// Pure FTS queries (no vector route) default to `RefreshPolicy::Off` with zero implicit
-        /// refresh or remote calls. On remote workspaces, explicit refresh/auto-update parameters
-        /// conflict with offline pure-FTS execution and return `INVALID_ARGUMENT`.
+        /// Pure FTS queries (no vector route) ALWAYS run strictly offline across direct, server,
+        /// and MCP modes (regardless of local/remote workspace or `allow_remote`):
+        /// - Omitted refresh/auto-update defaults to `RefreshPolicy::Off` with zero refresh,
+        ///   model initialization, or remote calls.
+        /// - Explicit `RefreshPolicy::Wait`, `RefreshPolicy::Background`, or explicit
+        ///   `auto_update: true` returns `INVALID_ARGUMENT`.
         ///
         /// # Errors
-        /// Returns `INVALID_ARGUMENT` when a pure FTS query on a remote workspace explicitly
-        /// requests refresh/auto-update.
+        /// Returns `INVALID_ARGUMENT` when a pure FTS query explicitly requests refresh or auto-update.
         pub fn effective_refresh_policy(
             &self,
             uses_vectors: bool,
-            is_remote_workspace: bool,
             default_auto_policy: RefreshPolicy,
         ) -> crate::EngineResult<RefreshPolicy> {
             if !uses_vectors {
-                let explicit_refresh = match self.refresh {
-                    Some(RefreshPolicy::Wait) => true,
-                    Some(RefreshPolicy::Background) => {
-                        default_auto_policy == RefreshPolicy::Background
-                            || (self.auto_update_explicit && self.auto_update)
-                    }
-                    _ => self.auto_update_explicit && self.auto_update,
-                };
+                let explicit_refresh = matches!(
+                    self.refresh,
+                    Some(RefreshPolicy::Wait | RefreshPolicy::Background)
+                ) || (self.auto_update_explicit && self.auto_update);
                 if explicit_refresh {
-                    if is_remote_workspace && !self.allow_remote {
-                        return Err(crate::EngineError::invalid_argument(
-                            "pure FTS queries on remote workspaces run offline and conflict with explicit refresh/auto-update; omit refresh/auto-update or include a vector route",
-                        ));
-                    }
-                    return Ok(self.refresh.unwrap_or(default_auto_policy));
+                    return Err(crate::EngineError::invalid_argument(
+                        "pure FTS queries run offline and conflict with explicit refresh/auto-update; omit refresh/auto-update or include a vector route",
+                    ));
                 }
                 return Ok(RefreshPolicy::Off);
             }
@@ -227,6 +240,7 @@ pub mod options {
                 embedding_concurrency: None,
                 lock_timeout_ms: None,
                 allow_remote: false,
+                allow_remote_media: false,
                 authorized_remote: Vec::new(),
                 api_key: None,
                 endpoint: None,

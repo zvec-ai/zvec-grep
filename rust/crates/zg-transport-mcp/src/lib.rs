@@ -516,6 +516,14 @@ impl ZvecGrepMcpServer {
         let mut request = input
             .into_request()
             .map_err(|message| ErrorData::invalid_params(message, None))?;
+        // Enforce pure-FTS offline parameter validation BEFORE continuation, setup, consent,
+        // or refresh scheduling (v2.2 §7.3 / S01 / T25).
+        if let Err(error) = zg_engine::authorization::resolve_search_refresh_policy(
+            &request,
+            zg_engine::api::context::options::RefreshPolicy::Background,
+        ) {
+            return Ok(error_result(&error).into());
+        }
         if setup::SetupState::is_continuation(&context) {
             return self
                 .setup_state

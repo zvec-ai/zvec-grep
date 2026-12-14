@@ -241,33 +241,22 @@ fn execute_plan_with_runtime(
 
 #[cfg(target_os = "macos")]
 fn may_initialize_metal(plan: &CliPlan) -> bool {
-    use zg_engine::api::context::options::{ContextRouteMode, RefreshPolicy};
-
     match plan {
         CliPlan::Query {
             mode,
             request,
             path_lookup,
-            prompt_for_missing_index,
             ..
         } => {
             if *mode == ClientMode::Server || *path_lookup || request.rg {
                 return false;
             }
-            // Positional and hybrid queries both include a vector route. Background
-            // refresh becomes off when auto mode falls back to a direct query.
-            let read_only_fts = request.query.is_none()
-                && request.queries.is_empty()
-                && !request.routes.is_empty()
-                && request
-                    .routes
-                    .iter()
-                    .all(|route| route.mode == ContextRouteMode::Fts)
-                && matches!(
-                    request.refresh,
-                    Some(RefreshPolicy::Off | RefreshPolicy::Background)
-                );
-            *prompt_for_missing_index || !read_only_fts
+            // Pure FTS queries run strictly offline: never build indexes or load local models (S01 / T25).
+            if request.is_pure_fts() {
+                return false;
+            }
+            // Positional and hybrid queries both include a vector route.
+            true
         }
         CliPlan::Index {
             mode, operation, ..
@@ -375,11 +364,20 @@ async fn execute_plan(plan: CliPlan) -> Result<ExitCode, Box<dyn Error>> {
                 )?;
                 return Ok(ExitCode::SUCCESS);
             }
-            if matches!(args.action, zg_cli::AuthAction::Grant { .. }) {
-                zg_engine::authorization::grant(
+            if let zg_cli::AuthAction::Grant { allow_media, .. } = args.action {
+                let scopes = if allow_media {
+                    vec![
+                        zg_engine::authorization::AuthorizationDataScope::TextCode,
+                        zg_engine::authorization::AuthorizationDataScope::DocumentMedia,
+                    ]
+                } else {
+                    vec![zg_engine::authorization::AuthorizationDataScope::TextCode]
+                };
+                zg_engine::authorization::grant_with_scopes(
                     root,
                     args.embedding.as_deref(),
                     args.endpoint.as_deref(),
+                    &scopes,
                 )?;
             }
             let status = zg_engine::authorization::status_snapshot(root)?;
@@ -821,9 +819,29 @@ async fn execute_request(
     }
     let server = use_server(mode, home).await?;
     zg_cli::finalize_refresh(&mut request, server);
+    // Validate pure-FTS offline constraints uniformly BEFORE authorization or execution (S01 / T25).
+    zg_engine::authorization::resolve_search_refresh_policy(
+        &request,
+        if server {
+            zg_engine::api::context::options::RefreshPolicy::Background
+        } else {
+            zg_engine::api::context::options::RefreshPolicy::Wait
+        },
+    )?;
     authorize_query(&mut request, server, home).await?;
     match execute_context(request.clone(), server, home, export_media, output).await {
         Err(error) if is_engine_error(error.as_ref(), EngineError::NOT_FOUND) => {
+            // Pure FTS queries run strictly offline and must never enter implicit index setup (S01 / T25).
+            if request.is_pure_fts() {
+                let root = request.root.as_deref().map(zg_cli::output_path).map_or_else(
+                    || ".".to_owned(),
+                    |p| p.display().to_string(),
+                );
+                return Err(EngineError::not_found(format!(
+                    "No index found in {root}. Pure FTS queries run offline and do not build indexes automatically. Run `zg --index --embedding <model>` to build an index first, then retry."
+                ))
+                .into());
+            }
             // Probing first would block searches that can borrow an active writer.
             if !ensure_query_index(&mut request, server, home, prompt_for_missing_index, output)
                 .await?
@@ -1077,6 +1095,7 @@ async fn select_query_index(
                 request.api_key.clone()
             },
             allow_remote: request.allow_remote,
+            allow_remote_media: request.allow_remote_media,
             runtime_device: if model.local { request.device } else { None },
             runtime_model_cache: request.model_cache.clone(),
             embedding_concurrency: request.embedding_concurrency,
@@ -1132,7 +1151,9 @@ async fn authorize_query(
     home: Option<&Path>,
 ) -> Result<(), Box<dyn Error>> {
     // Redirected input must never block waiting for interactive consent.
-    if request.allow_remote || !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+    // Note: Do NOT bypass on `request.allow_remote` alone — legacy `--allow-remote` only covers
+    // `TextCode` and `query_authorization_targets` still checks `DocumentMedia` when needed (S02).
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Ok(());
     }
     authorize_query_with_io(
@@ -1430,7 +1451,9 @@ async fn authorize_index(
     server: bool,
     home: Option<&Path>,
 ) -> Result<(), Box<dyn Error>> {
-    if request.allow_remote || !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+    // Do NOT bypass on `request.allow_remote` alone: `index_authorization_targets` returns empty
+    // when all required scopes are covered, and still prompts if `DocumentMedia` is uncovered (S02).
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Ok(());
     }
     let server_home = if server {

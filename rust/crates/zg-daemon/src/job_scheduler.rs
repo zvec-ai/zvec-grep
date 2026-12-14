@@ -741,6 +741,7 @@ fn merge_runtime_options(current: &mut IndexOptions, incoming: &mut IndexOptions
             .is_some_and(|endpoint| current.endpoint.as_ref() != Some(endpoint));
     if destination_changed {
         current.allow_remote = incoming.allow_remote;
+        current.allow_remote_media = incoming.allow_remote_media;
         current.authorized_remote.clear();
         current.api_key = None;
         current.runtime_api_key = None;
@@ -802,6 +803,7 @@ fn merge_runtime_options(current: &mut IndexOptions, incoming: &mut IndexOptions
     merge_update(&mut current.on_progress, incoming.on_progress.take());
     // Consent is scoped to this coalesced job. Runtime watch templates clear it.
     current.allow_remote |= incoming.allow_remote;
+    current.allow_remote_media |= incoming.allow_remote_media;
     for target in incoming.authorized_remote.drain(..) {
         if !current.authorized_remote.contains(&target) {
             current.authorized_remote.push(target);
