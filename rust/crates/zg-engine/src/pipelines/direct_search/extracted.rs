@@ -246,9 +246,13 @@ pub(super) fn context_items(
     matches: Vec<EntityMatches>,
     request: &LexicalSearchRequest,
 ) -> EngineResult<Vec<ContextItem>> {
+    // S05: Hoist read-only media handle signer ONCE per response across all matched entities.
+    let signer = matches
+        .first()
+        .and_then(|m| crate::api::media::MediaHandleSigner::from_workspace_read_only(m.workspace.as_deref()));
     matches
         .into_iter()
-        .map(|matched| context_item(request, matched))
+        .map(|matched| context_item(request, matched, signer.as_ref()))
         .collect()
 }
 
@@ -256,6 +260,7 @@ pub(super) fn context_items(
 fn context_item(
     request: &LexicalSearchRequest,
     matches: EntityMatches,
+    media_signer: Option<&crate::api::media::MediaHandleSigner>,
 ) -> EngineResult<ContextItem> {
     let EntityMatches {
         entity,
@@ -324,8 +329,9 @@ fn context_item(
         .flat_map(|item| item.match_ranges.iter())
         .map(|r| r.start_byte_offset()..r.end_byte_offset())
         .collect();
+    let _ = workspace;
     let word_media = crate::api::media::context_media_for_entity(
-        workspace.as_deref(),
+        media_signer,
         &file,
         &entity,
         &focus_spans,

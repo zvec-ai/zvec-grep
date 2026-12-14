@@ -13,12 +13,12 @@ use crate::{
 
 use super::indexed_search::writer::{WriterContexts, WriterLease, WriterSession};
 
-pub(super) enum ReadSource<T> {
+pub(crate) enum ReadSource<T> {
     Writer { lease: WriterLease, context: T },
     Read(LockGuard),
 }
 
-pub(super) async fn acquire_read_source<T>(
+pub(crate) async fn acquire_read_source<T>(
     source_root: &Path,
     layout: &WorkspaceLayout,
     wait: &LockWait<'_>,

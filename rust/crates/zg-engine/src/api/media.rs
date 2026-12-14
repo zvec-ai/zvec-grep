@@ -14,14 +14,26 @@ use zg_ooxml::media::render_preview_image;
 
 use crate::{
     EngineError, EngineResult,
-    domain::{FileId, LocalPageLocation, WordMediaKind},
+    domain::{FileId, LocalPageLocation, MediaKind, Workspace},
+    pipelines::{
+        indexed_search::writer::WriterContexts,
+        read_access::{ReadSource, acquire_read_source},
+    },
     storage::{
-        blobs::{BlobReadError, BlobStore},
-        media_handle::{file_revision_tag, load_media_key, verify_media_handle, workspace_root_hash},
+        IndexStore,
+        blobs::{BlobReadError, BlobStore, pin_blob},
+        media_handle::{
+            MediaHandlePayload, file_revision_tag, load_media_key, sign_media_handle,
+            verify_media_handle, workspace_root_hash,
+        },
         read_session::{ReadSessionCache, ReadSessionLease},
     },
     utils::resolve_directory,
-    workspace::{find_nearest_workspace, manifest::read_workspace_manifest},
+    workspace::{
+        find_nearest_workspace,
+        lock::LockWait,
+        manifest::read_workspace_manifest,
+    },
 };
 
 /// Default byte budget for controlled `preview` renditions (512 KiB).
@@ -87,7 +99,7 @@ pub struct ReadMediaOptions {
 pub struct ReadMediaResult {
     pub relative_path: PathBuf,
     pub occurrence_id: String,
-    pub kind: WordMediaKind,
+    pub kind: MediaKind,
     pub blob_sha256: String,
     pub mime: String,
     pub width: u32,
@@ -126,8 +138,83 @@ fn media_error(code: MediaReadErrorCode, message: impl Into<String>) -> EngineEr
     }
 }
 
-/// Strictly read-only media resolution & retrieval.
-#[allow(clippy::too_many_lines)]
+/// Production strictly read-only media resolution & retrieval using full workspace read
+/// admission (`acquire_read_source`) AND active-read blob pinning (S04 / T15 / T27).
+///
+/// Holds BOTH the workspace read lock / writer lease AND the `ReadSessionLease` + `BlobPinGuard`
+/// across file/entity lookup AND `blob_store.read_blob`, preventing interleaved GC races.
+pub(crate) async fn read_media_async(
+    options: ReadMediaOptions,
+    read_sessions: Option<ReadSessionCache>,
+    writers: Option<&WriterContexts>,
+) -> EngineResult<ReadMediaResult> {
+    if options.handle.trim().is_empty() {
+        return Err(media_error(
+            MediaReadErrorCode::Unauthorized,
+            "media handle must not be empty",
+        ));
+    }
+    let requested_root = resolve_directory(options.root.as_deref())?;
+    let Some((source_root, layout)) = find_nearest_workspace(&requested_root)? else {
+        return Err(media_error(
+            MediaReadErrorCode::Unauthorized,
+            "no indexed workspace found for media handle",
+        ));
+    };
+    let canonical_root = fs::canonicalize(&source_root).unwrap_or_else(|_| source_root.clone());
+    let ws_hash = workspace_root_hash(&canonical_root);
+    let Some(key) = load_media_key(&layout)? else {
+        return Err(media_error(
+            MediaReadErrorCode::Unauthorized,
+            "workspace has no media signing key",
+        ));
+    };
+    let Some(payload) = verify_media_handle(&key, &ws_hash, options.handle.trim()) else {
+        return Err(media_error(
+            MediaReadErrorCode::Unauthorized,
+            "media handle signature or workspace binding is invalid",
+        ));
+    };
+
+    let wait = LockWait::new(None, None)?;
+    let source =
+        acquire_read_source(&source_root, &layout, &wait, "read_media", writers, |_| {
+            Ok(Some(()))
+        })
+        .await?;
+
+    tokio::task::spawn_blocking(move || match source {
+        ReadSource::Writer { lease, .. } => {
+            read_media_from_storage(&lease.session.workspace, &lease.session.storage, &options, &payload)
+        }
+        ReadSource::Read(_lock) => {
+            let Some(workspace) = read_workspace_manifest(&source_root, &layout)? else {
+                return Err(media_error(
+                    MediaReadErrorCode::Expired,
+                    "workspace manifest is unavailable",
+                ));
+            };
+            if !workspace.index_enabled() {
+                return Err(media_error(
+                    MediaReadErrorCode::Expired,
+                    "workspace index is disabled",
+                ));
+            }
+            let lease = ReadSessionLease::for_workspace(&workspace, read_sessions.as_ref())?;
+            let result = read_media_from_storage(&workspace, lease.storage(), &options, &payload);
+            let close_res = lease.close();
+            let result = result?;
+            close_res?;
+            Ok(result)
+        }
+    })
+    .await
+    .map_err(|err| EngineError::internal(format!("read_media worker failed: {err}")))?
+}
+
+/// Synchronous read-only media resolution & retrieval (for tests & direct sync helpers),
+/// acquiring workspace read lock + holding `ReadSessionLease` and `BlobPinGuard` across blob read (S04).
+#[cfg(test)]
 pub(crate) fn read_media_sync(
     options: &ReadMediaOptions,
     read_sessions: Option<&ReadSessionCache>,
@@ -159,7 +246,9 @@ pub(crate) fn read_media_sync(
             "media handle signature or workspace binding is invalid",
         ));
     };
-
+    let _lock =
+        crate::workspace::lock::try_acquire_workspace_read(&source_root, &layout, "read_media")?
+            .ok_or_else(|| EngineError::resource_busy("workspace is locked by another writer"))?;
     let Some(workspace) = read_workspace_manifest(&source_root, &layout)? else {
         return Err(media_error(
             MediaReadErrorCode::Expired,
@@ -172,6 +261,21 @@ pub(crate) fn read_media_sync(
             "workspace index is disabled",
         ));
     }
+    let lease = ReadSessionLease::for_workspace(&workspace, read_sessions)?;
+    let result = read_media_from_storage(&workspace, lease.storage(), options, &payload);
+    let close_res = lease.close();
+    let result = result?;
+    close_res?;
+    Ok(result)
+}
+
+#[allow(clippy::too_many_lines)]
+fn read_media_from_storage(
+    workspace: &Workspace,
+    storage: &IndexStore,
+    options: &ReadMediaOptions,
+    payload: &MediaHandlePayload,
+) -> EngineResult<ReadMediaResult> {
     let current_gen = workspace.storage_generation().unwrap_or("");
     if current_gen != payload.storage_generation {
         return Err(media_error(
@@ -180,9 +284,13 @@ pub(crate) fn read_media_sync(
         ));
     }
 
-    let lease = ReadSessionLease::for_workspace(&workspace, read_sessions)?;
+    let blob_store = BlobStore::new(workspace.layout().index_dir());
+    // S04: Pin the target blob SHA-256 BEFORE opening the read snapshot and keep the pin alive
+    // through `blob_store.read_blob` so concurrent deferred GC can NEVER sweep it out from under us!
+    let blob_pin = pin_blob(blob_store.blobs_dir(), &payload.blob_sha256);
+
     let file_id = FileId::new(payload.file_id);
-    let snapshot_data = lease.storage().read_snapshot(|view| {
+    let snapshot_data = storage.read_snapshot(|view| {
         let Some(file) = view.fetch_files(&[file_id])?.remove(&file_id) else {
             return Ok(None);
         };
@@ -203,10 +311,7 @@ pub(crate) fn read_media_sync(
             (None, None)
         };
         Ok(Some((file, section_path, nearby_context)))
-    });
-    let close_res = lease.close();
-    let snapshot_data = snapshot_data?;
-    close_res?;
+    })?;
 
     let Some((file, section_path, nearby_context)) = snapshot_data else {
         return Err(media_error(
@@ -236,7 +341,6 @@ pub(crate) fn read_media_sync(
         ));
     };
 
-    let blob_store = BlobStore::new(workspace.layout().index_dir());
     let persisted_bytes = match blob_store.read_blob(&payload.blob_sha256) {
         Ok(bytes) => bytes,
         Err(BlobReadError::Missing) => {
@@ -258,6 +362,7 @@ pub(crate) fn read_media_sync(
             ));
         }
     };
+    drop(blob_pin);
 
     let (bytes, mime, width, height, resized) = match options.rendition {
         MediaRendition::Persisted => {
@@ -323,7 +428,7 @@ pub(crate) fn read_media_sync(
         relative_path: file.relative_path().to_path_buf(),
         occurrence_id: occ.occurrence_id.clone(),
         kind: occ.kind,
-        blob_sha256: payload.blob_sha256,
+        blob_sha256: payload.blob_sha256.clone(),
         mime,
         width,
         height,
@@ -379,49 +484,78 @@ fn hydrate_occurrence_context(
     (section_path, nearby_context)
 }
 
-/// Build [`crate::api::context::result::ContextMediaItem`]s for an entity and attach
-/// workspace-signed [`crate::storage::media_handle`] tokens when a signing key is available.
+/// Hoisted, strictly read-only workspace media handle signer (S05).
 ///
+/// Constructed ONCE per search response via [`Self::from_workspace_read_only`].
+/// NEVER creates `.zvec-grep/media.key` or writes to the workspace during queries!
+pub(crate) struct MediaHandleSigner {
+    key: [u8; 32],
+    workspace_hash: String,
+    storage_generation: String,
+}
+
+impl MediaHandleSigner {
+    /// Load an already-published signing key strictly read-only; returns `None` if the
+    /// workspace has no signing key yet (NEVER initializes or mutates workspace state!).
+    #[must_use]
+    pub(crate) fn from_workspace_read_only(workspace: Option<&Workspace>) -> Option<Self> {
+        let ws = workspace?;
+        let generation = ws.storage_generation()?.to_owned();
+        let key = load_media_key(ws.layout()).ok().flatten()?;
+        let canonical = fs::canonicalize(ws.source_root())
+            .unwrap_or_else(|_| ws.source_root().to_path_buf());
+        Some(Self {
+            key,
+            workspace_hash: workspace_root_hash(&canonical),
+            storage_generation: generation,
+        })
+    }
+
+    fn sign(&self, file_id: u32, file_revision: &str, occ_id: &str, sha: Option<&str>) -> Option<String> {
+        let sha = sha?;
+        let payload = MediaHandlePayload {
+            workspace_hash: self.workspace_hash.clone(),
+            storage_generation: self.storage_generation.clone(),
+            file_id,
+            file_revision: file_revision.to_owned(),
+            occurrence_id: occ_id.to_owned(),
+            blob_sha256: sha.to_owned(),
+        };
+        sign_media_handle(&self.key, &payload).ok()
+    }
+}
+
+/// Build [`crate::api::context::result::ContextMediaItem`]s for an entity using a pre-loaded
+/// read-only [`MediaHandleSigner`] (S05).
+///
+/// Short-circuits immediately with ZERO filesystem I/O for entities without media.
 /// When `focus_spans` (entity-local byte ranges of matched/excerpted text) are provided,
-/// attached media are ordered by proximity to the matched evidence so relevant formulas/images
-/// near the hit are prioritized ahead of unrelated earlier media in long chapters (D16).
+/// attached media are ordered by proximity to the matched evidence (D16).
 #[allow(clippy::too_many_lines)]
 pub(crate) fn context_media_for_entity(
-    workspace: Option<&crate::domain::Workspace>,
+    signer: Option<&MediaHandleSigner>,
     file: &crate::domain::FileRecord,
     entity: &crate::domain::Entity,
     focus_spans: &[std::ops::Range<usize>],
 ) -> Vec<crate::api::context::result::ContextMediaItem> {
     use crate::api::context::result::ContextMediaItem;
     use crate::domain::{Content, EntityMetadata, MediaRenderStatus, Range};
-    use crate::storage::media_handle::{
-        MediaHandlePayload, load_or_create_media_key, sign_media_handle,
-    };
 
-    let signer = workspace.and_then(|ws| {
-        let generation = ws.storage_generation()?.to_owned();
-        let canonical = fs::canonicalize(ws.source_root())
-            .unwrap_or_else(|_| ws.source_root().to_path_buf());
-        let ws_hash = workspace_root_hash(&canonical);
-        let key = load_media_key(ws.layout())
-            .ok()
-            .flatten()
-            .or_else(|| load_or_create_media_key(ws.layout()).ok())?;
-        Some((key, ws_hash, generation, file_revision_tag(file), file.id().get()))
-    });
+    let has_attached = matches!(
+        entity.metadata(),
+        Some(EntityMetadata::Word(w)) if !w.attached_media.is_empty()
+    );
+    let is_media_ref = matches!(entity.content(), Content::MediaRef(_));
+    if !has_attached && !is_media_ref {
+        return Vec::new();
+    }
 
+    let file_rev = signer.map(|_| file_revision_tag(file));
+    let file_id = file.id().get();
     let sign = |occ_id: &str, sha: Option<&str>| -> Option<String> {
-        let sha = sha?;
-        let (key, ws_hash, generation, file_rev, file_id) = signer.as_ref()?;
-        let payload = MediaHandlePayload {
-            workspace_hash: ws_hash.clone(),
-            storage_generation: generation.clone(),
-            file_id: *file_id,
-            file_revision: file_rev.clone(),
-            occurrence_id: occ_id.to_owned(),
-            blob_sha256: sha.to_owned(),
-        };
-        sign_media_handle(key, &payload).ok()
+        let s = signer?;
+        let rev = file_rev.as_deref()?;
+        s.sign(file_id, rev, occ_id, sha)
     };
 
     let mut items = Vec::new();
@@ -610,7 +744,7 @@ mod tests {
         .expect("file");
         file.set_media_occurrences(vec![MediaOccurrence {
             occurrence_id: "doc_occ:0".to_owned(),
-            kind: WordMediaKind::Image,
+            kind: MediaKind::Image,
             blob_sha256: Some(sha.clone()),
             mime: Some("image/png".to_owned()),
             width: Some(400),
@@ -821,7 +955,7 @@ mod tests {
         for i in 0..5usize {
             attached.push(WordAttachedMedia {
                 occurrence_id: format!("early_img:{i}"),
-                kind: WordMediaKind::Image,
+                kind: MediaKind::Image,
                 blob_sha256: Some(sha.clone()),
                 mime: Some("image/png".to_owned()),
                 width: Some(64),
@@ -841,7 +975,7 @@ mod tests {
         }
         attached.push(WordAttachedMedia {
             occurrence_id: "target_formula".to_owned(),
-            kind: WordMediaKind::Formula,
+            kind: MediaKind::Formula,
             blob_sha256: Some(sha.clone()),
             mime: Some("image/png".to_owned()),
             width: Some(64),
@@ -893,7 +1027,7 @@ mod tests {
         .expect("file");
         file.set_media_occurrences(vec![MediaOccurrence {
             occurrence_id: "target_formula".to_owned(),
-            kind: WordMediaKind::Formula,
+            kind: MediaKind::Formula,
             blob_sha256: Some(sha.clone()),
             mime: Some("image/png".to_owned()),
             width: Some(64),
@@ -945,8 +1079,9 @@ mod tests {
 
         // 1. D16 hit-proximate ordering: hitting `target_off` puts `target_formula` FIRST (#1),
         //    ahead of all 5 earlier unrelated images!
+        let signer = MediaHandleSigner::from_workspace_read_only(Some(&ws));
         let ordered = context_media_for_entity(
-            Some(&ws),
+            signer.as_ref(),
             &file,
             &entity,
             std::slice::from_ref(&(target_off..section_text.len())),
@@ -987,6 +1122,48 @@ mod tests {
                 .nearby_context
                 .as_deref()
                 .is_some_and(|c| c.contains("Critical rollback derivation"))
+        );
+    }
+
+    #[test]
+    fn s05_query_path_never_creates_media_signing_key() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = fs::canonicalize(dir.path()).expect("canon");
+        let layout = WorkspaceLayout::new(&root).expect("layout");
+        let schema = EmbeddingModelInfo::new(
+            ModelInfo::new("test", "m", [ContentKind::Text], 8).expect("model"),
+            2,
+            EmbeddingMetric::Cosine,
+            Some(512),
+            None,
+        )
+        .expect("schema");
+        let ws = Workspace::new(
+            &root,
+            layout.clone(),
+            ScanRules::default(),
+            CURRENT_INDEX_VERSION,
+            Some(uuid::Uuid::new_v4().to_string()),
+            1,
+            1,
+            None,
+            IndexState::Enabled(Box::new(
+                IndexDescriptor::new(
+                    FtsConfig::default(),
+                    BTreeMap::new(),
+                    BTreeMap::new(),
+                    schema,
+                    false,
+                )
+                .expect("desc"),
+            )),
+        )
+        .expect("ws");
+        assert!(!layout.media_key_path().exists());
+        assert!(MediaHandleSigner::from_workspace_read_only(Some(&ws)).is_none());
+        assert!(
+            !layout.media_key_path().exists(),
+            "S05: strictly read-only query path MUST NEVER create .zvec-grep/media.key"
         );
     }
 }

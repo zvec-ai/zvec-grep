@@ -18,7 +18,7 @@ use tokio::io::AsyncReadExt as _;
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
-use zg_ooxml::{MediaPlacement, WordBlock, WordDocument, WordMediaAnchor};
+use zg_ooxml::{MediaPlacement, WordDocument, WordMediaAnchor};
 
 use crate::domain::{
     LocalPageLocation, SourcePath, WordDocumentPaginationStatus, WordPageLocatorMethod,
@@ -199,6 +199,7 @@ impl Default for LibreOfficePaginatorConfig {
 pub(crate) struct LibreOfficePdfPaginator {
     config: LibreOfficePaginatorConfig,
     discovered_soffice: Option<PathBuf>,
+    soffice_version_tag: std::sync::OnceLock<String>,
     semaphore: Arc<Semaphore>,
 }
 
@@ -218,9 +219,40 @@ impl LibreOfficePdfPaginator {
         Self {
             config,
             discovered_soffice,
+            soffice_version_tag: std::sync::OnceLock::new(),
             semaphore: Arc::new(Semaphore::new(permits)),
         }
     }
+
+    fn resolve_soffice_version_tag(&self) -> &str {
+        self.soffice_version_tag.get_or_init(|| {
+            let Some(bin) = self.discovered_soffice.as_deref() else {
+                return "none".to_owned();
+            };
+            let output = std::process::Command::new(bin)
+                .arg("--version")
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+                .filter(|s| !s.is_empty());
+            output.unwrap_or_else(|| format!("bin:{}", bin.display()))
+        })
+    }
+}
+
+fn layout_environment_tag() -> String {
+    let vars = ["LANG", "LC_ALL", "FONTCONFIG_FILE", "FONTCONFIG_PATH"];
+    let mut raw = String::new();
+    for key in vars {
+        if let Ok(val) = std::env::var(key) {
+            raw.push_str(key);
+            raw.push('=');
+            raw.push_str(&val);
+            raw.push(';');
+        }
+    }
+    crate::utils::sha256_hex(raw.as_bytes())[..12].to_owned()
 }
 
 #[allow(clippy::too_many_lines)]
@@ -230,9 +262,11 @@ impl WordPaginatorPort for LibreOfficePdfPaginator {
         if !self.config.enabled {
             return "paginator:libreoffice-pdf:v2:disabled".to_owned();
         }
-        let engine = self.discovered_soffice.as_deref().map_or("none", |_| "soffice");
+        let version = self.resolve_soffice_version_tag();
+        let env_tag = layout_environment_tag();
         format!(
-            "paginator:libreoffice-pdf:v2:engine={engine}:bracket={}",
+            "paginator:libreoffice-pdf:v2:engine={version}:env={env_tag}:timeout={}s:bracket={}",
+            self.config.timeout.as_secs(),
             u8::from(self.config.enable_inline_bracket)
         )
     }
@@ -753,83 +787,32 @@ struct BlockAlignmentUnit {
 }
 
 fn collect_block_alignment_units(doc: &WordDocument) -> Vec<BlockAlignmentUnit> {
-    fn visit_blocks(
-        blocks: &[WordBlock],
-        is_floating: bool,
-        is_main_flow: bool,
-        next_block_id: &mut u32,
-        out: &mut Vec<BlockAlignmentUnit>,
-    ) {
-        for block in blocks {
-            match block {
-                WordBlock::Paragraph(p) => {
-                    let bid = *next_block_id;
-                    *next_block_id = next_block_id.saturating_add(1);
-                    out.push(BlockAlignmentUnit {
-                        block_id: bid,
-                        raw_text: p.text.clone(),
-                        norm_text: normalize_for_align(&p.text),
-                        is_floating,
-                        is_heading: is_main_flow && !p.in_subcontainer && p.heading_level.is_some(),
-                        is_main_flow,
-                        inline_media: p.media.clone(),
-                        formula_occ_ids: Vec::new(),
-                    });
-                }
-                WordBlock::Table(t) => {
-                    // Traverse each non-merged cell's blocks individually so each cell paragraph
-                    // receives its OWN verifiable per-page location (D04 / T07), matching `word/mod.rs`!
-                    for row in &t.rows {
-                        for cell in &row.cells {
-                            if cell.merged_master.is_none() {
-                                visit_blocks(
-                                    &cell.blocks,
-                                    is_floating,
-                                    is_main_flow,
-                                    next_block_id,
-                                    out,
-                                );
-                            }
-                        }
-                    }
-                }
-                WordBlock::Formula(f) => {
-                    let bid = *next_block_id;
-                    *next_block_id = next_block_id.saturating_add(1);
-                    out.push(BlockAlignmentUnit {
-                        block_id: bid,
-                        raw_text: String::new(),
-                        norm_text: String::new(),
-                        is_floating: false,
-                        is_heading: false,
-                        is_main_flow,
-                        inline_media: Vec::new(),
-                        formula_occ_ids: vec![f.occurrence_id.clone()],
-                    });
-                }
-                WordBlock::TextBox {
-                    blocks: inner,
-                    is_floating: tbx_floating,
-                } => {
-                    visit_blocks(
-                        inner,
-                        is_floating || *tbx_floating,
-                        false,
-                        next_block_id,
-                        out,
-                    );
-                }
-            }
-        }
-    }
-
-    let mut out = Vec::new();
-    let mut next_block_id = 1u32;
-    visit_blocks(&doc.blocks, false, true, &mut next_block_id, &mut out);
-    for note in doc.footnotes.iter().chain(doc.endnotes.iter()) {
-        visit_blocks(&note.blocks, false, false, &mut next_block_id, &mut out);
-    }
-    out
+    // D27: Consume the single canonical block-ID traversal shared with `word/mod.rs`.
+    super::traversal::collect_canonical_leaves(doc)
+        .into_iter()
+        .map(|leaf| match leaf.kind {
+            super::traversal::CanonicalLeafKind::Paragraph(p) => BlockAlignmentUnit {
+                block_id: leaf.block_id,
+                raw_text: p.text.clone(),
+                norm_text: normalize_for_align(&p.text),
+                is_floating: leaf.is_floating,
+                is_heading: leaf.is_main_flow && !p.in_subcontainer && p.heading_level.is_some(),
+                is_main_flow: leaf.is_main_flow,
+                inline_media: p.media.clone(),
+                formula_occ_ids: Vec::new(),
+            },
+            super::traversal::CanonicalLeafKind::Formula(f) => BlockAlignmentUnit {
+                block_id: leaf.block_id,
+                raw_text: String::new(),
+                norm_text: String::new(),
+                is_floating: false,
+                is_heading: false,
+                is_main_flow: leaf.is_main_flow,
+                inline_media: Vec::new(),
+                formula_occ_ids: vec![f.occurrence_id.clone()],
+            },
+        })
+        .collect()
 }
 
 /// Align one paragraph's raw text against normalized physical page texts with reversible

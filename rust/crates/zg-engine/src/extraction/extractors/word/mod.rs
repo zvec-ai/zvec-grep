@@ -13,6 +13,7 @@
 
 pub(crate) mod paginator;
 pub(crate) mod service;
+mod traversal;
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range as ByteSpan;
@@ -130,6 +131,14 @@ pub(crate) fn extract(
             Option<String>,
             WordUnitKind,
         );
+        // Pre-sort anchored occurrence indices by doc byte offset for O(log M) per-section binding (D27).
+        let mut anchored_occ_indices: Vec<(usize, usize)> = assembled
+            .occurrences
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| p.doc_byte_offset.map(|off| (off, i)))
+            .collect();
+        anchored_occ_indices.sort_by_key(|&(off, idx)| (off, idx));
         let section_spans: Vec<WordSectionUnit> = if assembled.headings.is_empty() {
             // Untitled-document fallback (R3-B1 / T10): partition non-overlapping paragraphs
             // into section-sized `WordUnitKind::Body` units — NEVER yields 0 entities when text exists!
@@ -175,27 +184,27 @@ pub(crate) fn extract(
             };
             source_map.validate(&section_text)?;
 
-            // Collect media occurrences anchored inside this section span with focused nearby
-            // paragraph span references rather than whole-section spans (D16).
+            // Collect media occurrences anchored inside this section span via binary search (D27),
+            // attaching focused nearby paragraph span references rather than whole-section spans (D16).
             let sec_path = format_section_path(scope.as_deref(), heading.as_deref());
             let mut attached_media = Vec::new();
-            for pos_occ in &mut assembled.occurrences {
-                if let Some(off) = pos_occ.doc_byte_offset
-                    && off >= trimmed_span.start
-                    && off <= trimmed_span.end
-                {
-                    let local_off = off.saturating_sub(trimmed_span.start).min(section_text.len());
-                    let ctx_span = focused_context_span(&section_text, local_off);
-                    if !ctx_span.is_empty()
-                        && !pos_occ.occurrence.context_span_refs.contains(&ctx_span)
-                    {
-                        pos_occ.occurrence.context_span_refs.push(ctx_span);
-                    }
-                    if pos_occ.owner_section_path.is_none() {
-                        pos_occ.owner_section_path.clone_from(&sec_path);
-                    }
-                    attached_media.push(to_attached_media(&pos_occ.occurrence, Some(local_off)));
+            let occ_lo = anchored_occ_indices.partition_point(|&(off, _)| off < trimmed_span.start);
+            for &(off, occ_idx) in &anchored_occ_indices[occ_lo..] {
+                if off > trimmed_span.end {
+                    break;
                 }
+                let pos_occ = &mut assembled.occurrences[occ_idx];
+                let local_off = off.saturating_sub(trimmed_span.start).min(section_text.len());
+                let ctx_span = focused_context_span(&section_text, local_off);
+                if !ctx_span.is_empty()
+                    && !pos_occ.occurrence.context_span_refs.contains(&ctx_span)
+                {
+                    pos_occ.occurrence.context_span_refs.push(ctx_span);
+                }
+                if pos_occ.owner_section_path.is_none() {
+                    pos_occ.owner_section_path.clone_from(&sec_path);
+                }
+                attached_media.push(to_attached_media(&pos_occ.occurrence, Some(local_off)));
             }
 
             // Rebase ALL overlapping structured tables (including multi-table sections, merges,
@@ -611,7 +620,8 @@ fn assemble_document(source: &WordPreparedSource) -> AssembledWordDoc {
     let mut occurrences: Vec<PositionedOccurrence> = Vec::new();
     let mut blobs: Vec<ExtractedBlob> = Vec::new();
     let mut seen_blob_shas: HashSet<String> = HashSet::new();
-    let mut next_block_id = 1u32;
+    // D27: Single canonical block-ID cursor shared with `paginator.rs`!
+    let mut block_cursor = traversal::CanonicalBlockCursor::new(&source.document);
 
     {
         let mut ctx = AssembleCtx {
@@ -625,13 +635,13 @@ fn assemble_document(source: &WordPreparedSource) -> AssembledWordDoc {
             occurrences: &mut occurrences,
             blobs: &mut blobs,
             seen_blob_shas: &mut seen_blob_shas,
-            next_block_id: &mut next_block_id,
+            block_cursor: &mut block_cursor,
         };
         visit_top_blocks(&source.document.blocks, false, WordFieldOrigin::Body, &mut ctx);
     }
 
-    // Assemble each footnote and endnote into its own buffer (keeping `next_block_id` strictly in sync
-    // with `paginator.rs`!) so notes associate with their citing section rather than trailing chapter (D13).
+    // Assemble each footnote and endnote into its own buffer (consuming block IDs in exact
+    // lockstep from `block_cursor`!) so notes associate with their citing section (D13 / D27).
     let mut notes: Vec<AssembledWordNote> = Vec::new();
     for (is_endnote, origin, note_list) in [
         (false, WordFieldOrigin::Footnote, &source.document.footnotes),
@@ -657,7 +667,7 @@ fn assemble_document(source: &WordPreparedSource) -> AssembledWordDoc {
                     occurrences: &mut occurrences,
                     blobs: &mut blobs,
                     seen_blob_shas: &mut seen_blob_shas,
-                    next_block_id: &mut next_block_id,
+                    block_cursor: &mut block_cursor,
                 };
                 visit_top_blocks(&note.blocks, true, origin, &mut note_ctx);
             }
@@ -694,8 +704,8 @@ fn assemble_document(source: &WordPreparedSource) -> AssembledWordDoc {
     }
 }
 
-struct AssembleCtx<'a> {
-    source: &'a WordPreparedSource,
+struct AssembleCtx<'a, 'doc> {
+    source: &'doc WordPreparedSource,
     text: &'a mut String,
     parts: &'a mut Vec<WordSourcePart>,
     headings: &'a mut Vec<Heading>,
@@ -705,10 +715,10 @@ struct AssembleCtx<'a> {
     occurrences: &'a mut Vec<PositionedOccurrence>,
     blobs: &'a mut Vec<ExtractedBlob>,
     seen_blob_shas: &'a mut HashSet<String>,
-    next_block_id: &'a mut u32,
+    block_cursor: &'a mut traversal::CanonicalBlockCursor<'doc>,
 }
 
-impl AssembleCtx<'_> {
+impl AssembleCtx<'_, '_> {
     fn register_blob(&mut self, sha: &str, bytes: &[u8]) {
         if self.seen_blob_shas.insert(sha.to_owned()) {
             self.blobs.push(ExtractedBlob {
@@ -755,13 +765,12 @@ fn visit_top_blocks(
     blocks: &[WordBlock],
     in_subcontainer: bool,
     default_origin: WordFieldOrigin,
-    ctx: &mut AssembleCtx<'_>,
+    ctx: &mut AssembleCtx<'_, '_>,
 ) {
     for (idx, block) in blocks.iter().enumerate() {
         match block {
             WordBlock::Paragraph(p) => {
-                let bid = *ctx.next_block_id;
-                *ctx.next_block_id = ctx.next_block_id.saturating_add(1);
+                let bid = ctx.block_cursor.next_paragraph_id(p);
                 let loc = ctx.source.pagination.location_for_block(bid);
 
                 let nearby_caption = detect_adjacent_caption(blocks, idx);
@@ -793,8 +802,7 @@ fn visit_top_blocks(
                 emit_table(table, ctx);
             }
             WordBlock::Formula(formula) => {
-                let bid = *ctx.next_block_id;
-                *ctx.next_block_id = ctx.next_block_id.saturating_add(1);
+                let bid = ctx.block_cursor.next_formula_id(formula);
                 let anchor_offset = if ctx.text.is_empty() {
                     None
                 } else {
@@ -817,7 +825,7 @@ fn emit_paragraph(
     location: &LocalPageLocation,
     in_subcontainer: bool,
     default_origin: WordFieldOrigin,
-    ctx: &mut AssembleCtx<'_>,
+    ctx: &mut AssembleCtx<'_, '_>,
 ) -> ParagraphEmitInfo {
     let leading_trim = p.text.len().saturating_sub(p.text.trim_start().len());
     let trimmed = p.text.trim();
@@ -953,7 +961,7 @@ fn emit_paragraph_subspan_parts(
     leading_trim: usize,
     trimmed_len: usize,
     end: usize,
-    ctx: &mut AssembleCtx<'_>,
+    ctx: &mut AssembleCtx<'_, '_>,
 ) {
     let Some(subspans) = ctx.source.pagination.subspans_for_block(block_id) else {
         ctx.parts.push(WordSourcePart {
@@ -1085,7 +1093,7 @@ struct CollectedRow {
 }
 
 #[allow(clippy::too_many_lines)]
-fn emit_table(table: &WordTable, ctx: &mut AssembleCtx<'_>) {
+fn emit_table(table: &WordTable, ctx: &mut AssembleCtx<'_, '_>) {
     // Collect per-cell segments in exact block-ID lockstep with `paginator::collect_block_alignment_units`.
     // Block formulas inside cells are NEVER concatenated into canonical cell text (D04).
     let mut collected_rows: Vec<CollectedRow> = Vec::with_capacity(table.rows.len());
@@ -1116,7 +1124,7 @@ fn emit_table(table: &WordTable, ctx: &mut AssembleCtx<'_>) {
                 &cell.blocks,
                 Some((table.table_id, cell.row_index, cell.col_index)),
                 ctx.source,
-                ctx.next_block_id,
+                ctx.block_cursor,
                 &mut collected,
             );
             cells.push(collected);
@@ -1279,7 +1287,7 @@ fn shift_assembled_table(t: &AssembledTableInfo, offset: usize) -> AssembledTabl
     }
 }
 
-fn push_synthetic_separator(sep: &str, ctx: &mut AssembleCtx<'_>) {
+fn push_synthetic_separator(sep: &str, ctx: &mut AssembleCtx<'_, '_>) {
     let start = ctx.text.len();
     ctx.text.push_str(sep);
     let end = ctx.text.len();
@@ -1296,7 +1304,7 @@ fn push_synthetic_separator(sep: &str, ctx: &mut AssembleCtx<'_>) {
 fn register_cell_attachments(
     cell: &CollectedCell,
     cell_doc_start: Option<usize>,
-    ctx: &mut AssembleCtx<'_>,
+    ctx: &mut AssembleCtx<'_, '_>,
 ) {
     let base = cell_doc_start.unwrap_or(0);
     for (s, e, url) in &cell.hyperlinks {
@@ -1332,14 +1340,13 @@ fn collect_cell_segments(
     blocks: &[WordBlock],
     parent_cell: Option<(u32, u32, u32)>,
     source: &WordPreparedSource,
-    next_block_id: &mut u32,
+    block_cursor: &mut traversal::CanonicalBlockCursor<'_>,
     out: &mut CollectedCell,
 ) {
     for b in blocks {
         match b {
             WordBlock::Paragraph(p) => {
-                let bid = *next_block_id;
-                *next_block_id = next_block_id.saturating_add(1);
+                let bid = block_cursor.next_paragraph_id(p);
                 let leading_trim = p.text.len().saturating_sub(p.text.trim_start().len());
                 let trimmed = p.text.trim();
                 let cell_byte_before = out.current_byte_len();
@@ -1495,7 +1502,7 @@ fn collect_cell_segments(
                             &c.blocks,
                             Some((nested.table_id, c.row_index, c.col_index)),
                             source,
-                            next_block_id,
+                            block_cursor,
                             out,
                         );
                         let nc_end = out.current_byte_len();
@@ -1536,13 +1543,13 @@ fn collect_cell_segments(
                 });
             }
             WordBlock::Formula(f) => {
-                *next_block_id = next_block_id.saturating_add(1);
+                let _ = block_cursor.next_formula_id(f);
                 // Display formulas inside cells NEVER enter canonical cell text (D04)!
                 let rel = out.current_byte_len();
                 out.formulas.push((f.clone(), rel));
             }
             WordBlock::TextBox { blocks: inner, .. } => {
-                collect_cell_segments(inner, parent_cell, source, next_block_id, out);
+                collect_cell_segments(inner, parent_cell, source, block_cursor, out);
             }
         }
     }
@@ -1556,7 +1563,7 @@ fn register_image_anchor(
     anchor: &WordMediaAnchor,
     doc_byte_offset: Option<usize>,
     nearby_caption: Option<&str>,
-    ctx: &mut AssembleCtx<'_>,
+    ctx: &mut AssembleCtx<'_, '_>,
 ) {
     let location = ctx.source.pagination.location_for_media(&anchor.occurrence_id);
     let (blob_sha256, mime, width, height, byte_size, render_status) =
@@ -1636,7 +1643,7 @@ fn register_image_anchor(
 fn register_formula_occurrence(
     formula: &WordFormulaBlock,
     doc_byte_offset: Option<usize>,
-    ctx: &mut AssembleCtx<'_>,
+    ctx: &mut AssembleCtx<'_, '_>,
 ) {
     let location = ctx.source.pagination.location_for_media(&formula.occurrence_id);
     let (blob_sha256, mime, width, height, byte_size, render_status) =
@@ -1744,10 +1751,12 @@ fn rebase_parts(
     span: &ByteSpan<usize>,
     section_text: &str,
 ) -> Vec<WordSourcePart> {
+    // D27: `all_parts` are emitted strictly monotonically by byte range -> binary search start!
+    let start_idx = all_parts.partition_point(|part| part.range.end <= span.start);
     let mut out = Vec::new();
-    for part in all_parts {
-        if part.range.end <= span.start || part.range.start >= span.end {
-            continue;
+    for part in &all_parts[start_idx..] {
+        if part.range.start >= span.end {
+            break;
         }
         let s = part.range.start.max(span.start) - span.start;
         let e = part.range.end.min(span.end) - span.start;

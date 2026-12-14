@@ -293,6 +293,37 @@ pub(super) async fn workspace_index_status_from_files(
     signal: Option<CancellationToken>,
     detailed: bool,
 ) -> Result<IndexStats, EngineError> {
+    let multimodal_enabled = workspace
+        .index()
+        .descriptor()
+        .and_then(|descriptor| descriptor.embedding_model_for(ContentKind::Image))
+        .is_some();
+    let expected_word_fp =
+        crate::extraction::WordExtractionService::new().capability_fingerprint(multimodal_enabled);
+    workspace_index_status_from_files_with_policy(
+        workspace,
+        stored_files,
+        scanner,
+        signal,
+        detailed,
+        DerivationCheckPolicy {
+            expected_word_fingerprint: Some(expected_word_fp.as_str()),
+            // D20: Status inspection detects derivation capability drift WITHOUT conflating
+            // retryable `TransientDegraded` extraction health with a modified source file!
+            retry_transient_degraded: false,
+        },
+    )
+    .await
+}
+
+async fn workspace_index_status_from_files_with_policy(
+    workspace: &Workspace,
+    stored_files: impl Future<Output = Result<Vec<FileRecord>, EngineError>>,
+    scanner: &dyn WorkspaceScannerPort,
+    signal: Option<CancellationToken>,
+    detailed: bool,
+    derivation_policy: DerivationCheckPolicy<'_>,
+) -> Result<IndexStats, EngineError> {
     let control = task_control(signal);
     let snapshot = scanner
         .discover(
@@ -305,12 +336,17 @@ pub(super) async fn workspace_index_status_from_files(
         .await
         .map_err(map_host_error)?;
     let stored_files = stored_files.await?;
-    let (discovered_files, _) =
-        classify_files_with_fingerprint(workspace, snapshot.files, &stored_files, None, &control)
-            .await?;
-    let mut diff = compute_diff_with_fingerprint(discovered_files, &stored_files, None);
+    let (discovered_files, _) = classify_files_with_policy(
+        workspace,
+        snapshot.files,
+        &stored_files,
+        derivation_policy,
+        &control,
+    )
+    .await?;
+    let mut diff = compute_diff_with_policy(discovered_files, &stored_files, derivation_policy);
     if detailed {
-        resolve_status_modifications(scanner, &control, None, &mut diff).await?;
+        resolve_status_modifications(scanner, &control, derivation_policy, &mut diff).await?;
     }
 
     // A skipped path owes nothing: it was read, holds no text, and only its
@@ -494,11 +530,15 @@ async fn run_index_pass(
     let expected_word_fp = operation
         .extraction
         .word_capability_fingerprint(workspace_supports_image_embedding(context));
-    let (scanned, classification_skips) = classify_files_with_fingerprint(
+    let index_policy = DerivationCheckPolicy {
+        expected_word_fingerprint: Some(expected_word_fp.as_str()),
+        retry_transient_degraded: true,
+    };
+    let (scanned, classification_skips) = classify_files_with_policy(
         context.workspace,
         snapshot.files,
         &all_stored,
-        Some(expected_word_fp.as_str()),
+        index_policy,
         &control,
     )
     .await?;
@@ -511,8 +551,7 @@ async fn run_index_pass(
         .record("index_scan", scan_started.elapsed(), scanned.len());
 
     let diff_started = Instant::now();
-    let mut diff =
-        compute_diff_with_fingerprint(scanned, &existing, Some(expected_word_fp.as_str()));
+    let mut diff = compute_diff_with_policy(scanned, &existing, index_policy);
     operation
         .timings
         .record("index_diff", diff_started.elapsed(), diff.files_scanned);
@@ -597,15 +636,25 @@ fn resolve_scanned_identities(
     Ok(())
 }
 
-#[cfg(test)]
-fn compute_diff(scanned: Vec<ScannedFile>, existing_files: &[FileRecord]) -> DiffPlan {
-    compute_diff_with_fingerprint(scanned, existing_files, None)
+/// Policy governing how derivation fingerprints and retryable extraction health
+/// participate in file-unchanged short-circuits (D20 / T14 / T30).
+#[derive(Clone, Copy, Debug, Default)]
+struct DerivationCheckPolicy<'a> {
+    expected_word_fingerprint: Option<&'a str>,
+    /// True during explicit indexing (retries `TransientDegraded` files);
+    /// false during status inspection (avoids misreporting extraction health as source file changes).
+    retry_transient_degraded: bool,
 }
 
-fn compute_diff_with_fingerprint(
+#[cfg(test)]
+fn compute_diff(scanned: Vec<ScannedFile>, existing_files: &[FileRecord]) -> DiffPlan {
+    compute_diff_with_policy(scanned, existing_files, DerivationCheckPolicy::default())
+}
+
+fn compute_diff_with_policy(
     scanned: Vec<ScannedFile>,
     existing_files: &[FileRecord],
-    expected_word_fingerprint: Option<&str>,
+    policy: DerivationCheckPolicy<'_>,
 ) -> DiffPlan {
     let mut existing_by_path = existing_files
         .iter()
@@ -629,7 +678,7 @@ fn compute_diff_with_fingerprint(
             // published one: identical bytes and current derivation mean nothing to redo.
             Some(existing)
                 if scanned.detection_error.is_none()
-                    && file_is_unchanged(existing, &scanned.discovered, expected_word_fingerprint) =>
+                    && file_is_unchanged(existing, &scanned.discovered, policy) =>
             {
                 plan.unchanged += 1;
                 continue;
@@ -650,15 +699,14 @@ fn compute_diff_with_fingerprint(
     plan
 }
 
-fn file_derivation_is_current(
-    existing: &FileRecord,
-    expected_word_fingerprint: Option<&str>,
-) -> bool {
-    if existing.derived_status() == Some(FileDerivedStatus::TransientDegraded) {
+fn file_derivation_is_current(existing: &FileRecord, policy: DerivationCheckPolicy<'_>) -> bool {
+    if policy.retry_transient_degraded
+        && existing.derived_status() == Some(FileDerivedStatus::TransientDegraded)
+    {
         return false;
     }
     if is_phase1_supported_docx_path(existing.relative_path().as_path())
-        && let Some(expected) = expected_word_fingerprint
+        && let Some(expected) = policy.expected_word_fingerprint
     {
         return existing.derivation_fingerprint() == Some(expected);
     }
@@ -668,7 +716,7 @@ fn file_derivation_is_current(
 fn file_is_unchanged(
     existing: &FileRecord,
     discovered: &DiscoveredFile,
-    expected_word_fingerprint: Option<&str>,
+    policy: DerivationCheckPolicy<'_>,
 ) -> bool {
     let status = existing.index_status();
     (status.is_indexed() || status.is_skipped())
@@ -676,7 +724,7 @@ fn file_is_unchanged(
         && existing.snapshot().size_bytes == discovered.size_bytes
         && existing.snapshot().modified_epoch_ms == discovered.modified_epoch_ms
         && existing.snapshot().content_hash.is_some()
-        && file_derivation_is_current(existing, expected_word_fingerprint)
+        && file_derivation_is_current(existing, policy)
 }
 
 impl DiffPlan {
@@ -697,7 +745,7 @@ impl DiffPlan {
 async fn resolve_status_modifications(
     scanner: &dyn WorkspaceScannerPort,
     control: &TaskControl,
-    expected_word_fingerprint: Option<&str>,
+    policy: DerivationCheckPolicy<'_>,
     diff: &mut DiffPlan,
 ) -> Result<(), EngineError> {
     let mut same_content = 0;
@@ -719,7 +767,7 @@ async fn resolve_status_modifications(
         if candidate.existing.as_ref().is_some_and(|existing| {
             existing.snapshot().size_bytes == candidate.scanned.discovered.size_bytes
                 && existing.snapshot().content_hash.as_deref() == Some(hash.as_str())
-                && file_derivation_is_current(existing, expected_word_fingerprint)
+                && file_derivation_is_current(existing, policy)
         }) {
             same_content += 1;
         }
@@ -975,8 +1023,8 @@ async fn index_candidates_inner<'context>(
         )?;
     }
     throw_if_cancelled(context.signal.as_ref())?;
-    // Deferred blob GC: preserve every blob referenced by published files, pending staged/backup
-    // generations, and never touch active in-flight files (T15 / T27).
+    // Deferred blob GC: preserve every blob referenced by published files, active read-session
+    // pins (`active_pinned_hashes`), and pending staged/backup generations (S04 / T15 / T27).
     if let Some(storage_dir) = context.storage.storage_dir() {
         let blob_store = crate::storage::blobs::BlobStore::new(storage_dir);
         if blob_store.blobs_dir().exists()
@@ -987,10 +1035,11 @@ async fn index_candidates_inner<'context>(
                 .into_iter()
                 .filter(|dir| *dir != storage_dir && dir.exists())
                 .collect();
+            let active_pins = crate::storage::blobs::active_pinned_hashes(blob_store.blobs_dir());
             let live = crate::storage::blobs::collect_live_blob_hashes(
                 &published,
                 std::iter::empty(),
-                std::iter::empty(),
+                active_pins.iter().map(String::as_str),
                 &pending_dirs,
             );
             let _ = blob_store.sweep_orphans(&live);
@@ -1157,7 +1206,8 @@ fn commit_file(
             }
         }
     }
-    // Write-Before-Publish: atomically write content-addressed blobs before committing file records (T27).
+    // Write-Before-Publish: atomically write content-addressed blobs and exclusively initialize
+    // the workspace media signing key ONLY when media exist (S05 / T27).
     if !file.media_blobs.is_empty()
         && let Some(storage_dir) = storage.storage_dir()
     {
@@ -1165,9 +1215,11 @@ fn commit_file(
         for blob in &file.media_blobs {
             blob_store.write_blob(&blob.sha256, &blob.bytes)?;
         }
-        if let Some(layout) = workspace_layout {
-            let _ = crate::storage::media_handle::load_or_create_media_key(layout);
-        }
+    }
+    if (!file.media_blobs.is_empty() || !file.file.media_occurrences().is_empty())
+        && let Some(layout) = workspace_layout
+    {
+        crate::storage::media_handle::load_or_create_media_key(layout)?;
     }
     let public_entities = file.entities.len();
     let entries = file
@@ -1269,6 +1321,7 @@ async fn extract_candidate(
     })
 }
 
+#[allow(clippy::too_many_lines)]
 async fn prepare_candidate(
     context: &IndexingContext<'_>,
     extraction: &mut ExtractionOperation<'_>,
@@ -1286,11 +1339,15 @@ async fn prepare_candidate(
     })?;
     let expected_word_fp =
         extraction.word_capability_fingerprint(workspace_supports_image_embedding(context));
+    let index_policy = DerivationCheckPolicy {
+        expected_word_fingerprint: Some(expected_word_fp.as_str()),
+        retry_transient_degraded: true,
+    };
     if candidate.kind == CandidateKind::Modified
         && candidate.existing.as_ref().is_some_and(|existing| {
             existing.snapshot().size_bytes == file.snapshot().size_bytes
                 && existing.snapshot().content_hash == file.snapshot().content_hash
-                && file_derivation_is_current(existing, Some(expected_word_fp.as_str()))
+                && file_derivation_is_current(existing, index_policy)
         })
     {
         let prev = candidate
@@ -2828,27 +2885,39 @@ async fn classify_files(
     stored: &[FileRecord],
     control: &TaskControl,
 ) -> Result<(Vec<ScannedFile>, Vec<SkippedFile>), EngineError> {
-    classify_files_with_fingerprint(workspace, files, stored, None, control).await
+    classify_files_with_policy(
+        workspace,
+        files,
+        stored,
+        DerivationCheckPolicy::default(),
+        control,
+    )
+    .await
 }
 
-async fn classify_files_with_fingerprint(
+async fn classify_files_with_policy(
     workspace: &Workspace,
     files: Vec<DiscoveredFile>,
     stored: &[FileRecord],
-    expected_word_fingerprint: Option<&str>,
+    policy: DerivationCheckPolicy<'_>,
     control: &TaskControl,
 ) -> Result<(Vec<ScannedFile>, Vec<SkippedFile>), EngineError> {
     let workspace = workspace.clone();
     let stored = stored.to_vec();
-    let expected_word_fingerprint = expected_word_fingerprint.map(str::to_owned);
+    let expected_word_fingerprint = policy.expected_word_fingerprint.map(str::to_owned);
+    let retry_transient_degraded = policy.retry_transient_degraded;
     let signal = control.cancellation.clone();
     tokio::task::spawn_blocking(move || {
         let mut skipped = Vec::new();
+        let owned_policy = DerivationCheckPolicy {
+            expected_word_fingerprint: expected_word_fingerprint.as_deref(),
+            retry_transient_degraded,
+        };
         let files = scanned_files(
             &workspace,
             files,
             &stored,
-            expected_word_fingerprint.as_deref(),
+            owned_policy,
             &mut skipped,
             &signal,
         )?;
@@ -2862,7 +2931,7 @@ fn scanned_files(
     workspace: &Workspace,
     files: Vec<DiscoveredFile>,
     stored: &[FileRecord],
-    expected_word_fingerprint: Option<&str>,
+    policy: DerivationCheckPolicy<'_>,
     skipped: &mut Vec<SkippedFile>,
     signal: &CancellationToken,
 ) -> Result<Vec<ScannedFile>, EngineError> {
@@ -2892,7 +2961,7 @@ fn scanned_files(
         if discovered.size_bytes <= known_limit
             && existing
                 .get(&relative_path)
-                .is_some_and(|file| file_is_unchanged(file, &discovered, expected_word_fingerprint))
+                .is_some_and(|file| file_is_unchanged(file, &discovered, policy))
         {
             scanned.push(ScannedFile {
                 id,
@@ -6563,37 +6632,37 @@ mod tests {
             detection_error: None,
         };
 
+        let idx_none = DerivationCheckPolicy {
+            expected_word_fingerprint: Some("word:v1:paginator=none"),
+            retry_transient_degraded: true,
+        };
+        let idx_upgraded = DerivationCheckPolicy {
+            expected_word_fingerprint: Some("word:v1:paginator=soffice:24.8"),
+            retry_transient_degraded: true,
+        };
+        let status_none = DerivationCheckPolicy {
+            expected_word_fingerprint: Some("word:v1:paginator=none"),
+            retry_transient_degraded: false,
+        };
+
         // Same size, same mtime, same fingerprint -> unchanged!
-        assert!(file_is_unchanged(
-            &record,
-            &discovered,
-            Some("word:v1:paginator=none")
-        ));
+        assert!(file_is_unchanged(&record, &discovered, idx_none));
 
         // 1. Fingerprint upgrade (e.g., LibreOffice installed!) -> NOT unchanged despite identical size/mtime!
-        assert!(!file_is_unchanged(
-            &record,
-            &discovered,
-            Some("word:v1:paginator=soffice:24.8")
-        ));
-        let plan = compute_diff_with_fingerprint(
-            vec![scanned],
-            &[record.clone()],
-            Some("word:v1:paginator=soffice:24.8"),
-        );
+        assert!(!file_is_unchanged(&record, &discovered, idx_upgraded));
+        let plan = compute_diff_with_policy(vec![scanned], &[record.clone()], idx_upgraded);
         assert_eq!(plan.modified, 1);
         assert_eq!(plan.unchanged, 0);
         assert_eq!(plan.candidates.len(), 1);
         assert_eq!(plan.candidates[0].kind, CandidateKind::Modified);
 
-        // 2. TransientDegraded (e.g., paginator timeout on prior run) -> MUST retry even with same fingerprint!
+        // 2. TransientDegraded (e.g., paginator timeout on prior run):
+        //    - Explicit indexing (`retry_transient_degraded: true`) MUST retry even with same fingerprint!
+        //    - Status inspection (`retry_transient_degraded: false`) MUST NOT misreport it as a modified file (D20)!
         let mut degraded = record.clone();
         degraded.set_derived_status(Some(FileDerivedStatus::TransientDegraded));
-        assert!(!file_is_unchanged(
-            &degraded,
-            &discovered,
-            Some("word:v1:paginator=none")
-        ));
+        assert!(!file_is_unchanged(&degraded, &discovered, idx_none));
+        assert!(file_is_unchanged(&degraded, &discovered, status_none));
 
         // 3. Non-docx file is NOT invalidated by a Word derivation fingerprint change!
         let md_record = FileRecord::new(
@@ -6617,11 +6686,322 @@ mod tests {
             modified_epoch_ms: Some(1_700_000_000_000),
             source_fingerprint: String::new(),
         };
-        assert!(file_is_unchanged(
-            &md_record,
-            &md_discovered,
-            Some("word:v1:paginator=soffice:24.8")
-        ));
+        assert!(file_is_unchanged(&md_record, &md_discovered, idx_upgraded));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn d20_t14_end_to_end_status_same_hash_derivation_upgrade_and_transient_separation() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        use crate::domain::{
+            FtsConfig, IndexState, ScanRules, WordPageUnavailableReason, WorkspaceLayout,
+            model::{EmbeddingMetric, ModelInfo},
+        };
+        use crate::extraction::{WordExtractionService, WordPaginationResult, WordPaginatorPort};
+        use crate::storage::{IndexStore, types::WorkspaceIndexStorageOptions};
+
+        struct SwitchablePaginator {
+            tag: std::sync::Mutex<String>,
+            fail_transient: AtomicBool,
+            calls: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl WordPaginatorPort for SwitchablePaginator {
+            fn fingerprint_tag(&self) -> String {
+                self.tag.lock().expect("lock").clone()
+            }
+
+            async fn paginate(
+                &self,
+                _path: &SourcePath,
+                _docx_bytes: &[u8],
+                _doc: &zg_ooxml::WordDocument,
+                _signal: CancellationToken,
+            ) -> WordPaginationResult {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                if self.fail_transient.load(Ordering::SeqCst) {
+                    WordPaginationResult::unavailable(
+                        WordPageUnavailableReason::LayoutTimeout,
+                        Some("simulated timeout".to_owned()),
+                        true,
+                    )
+                } else {
+                    WordPaginationResult::unavailable(
+                        WordPageUnavailableReason::PaginationDisabled,
+                        None,
+                        false,
+                    )
+                }
+            }
+        }
+
+        struct StubTextModel {
+            info: EmbeddingModelInfo,
+        }
+
+        #[async_trait]
+        impl IndexEmbeddingRuntime for StubTextModel {
+            fn info(&self) -> &EmbeddingModelInfo {
+                &self.info
+            }
+            fn concurrency_defaults(&self) -> EmbeddingConcurrencyDefaults {
+                EmbeddingConcurrencyDefaults {
+                    initial: 1,
+                    maximum: 1,
+                }
+            }
+            async fn prepare(
+                &self,
+                _options: EmbeddingPrepareOptions,
+                _progress: Option<IndexProgressReporter>,
+            ) -> Result<(), ModelError> {
+                Ok(())
+            }
+            async fn embed(
+                &self,
+                contents: &[Vec<Content>],
+                _options: EmbeddingOptions,
+                _progress: Option<IndexProgressReporter>,
+            ) -> Result<EmbeddingResult, ModelError> {
+                Ok(EmbeddingResult {
+                    vectors: contents.iter().map(|_| vec![1.0, 0.0]).collect(),
+                    truncated: Vec::new(),
+                })
+            }
+        }
+
+        // Build a minimal real `.docx` file on disk.
+        let dir = tempdir().expect("tempdir");
+        let root = std::fs::canonicalize(dir.path()).expect("canon");
+        let mut docx_buf = Vec::new();
+        {
+            use std::io::Write as _;
+            let mut z = zip::ZipWriter::new(std::io::Cursor::new(&mut docx_buf));
+            let opts = zip::write::SimpleFileOptions::default();
+            z.start_file("[Content_Types].xml", opts).expect("ct");
+            z.write_all(br#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#).expect("w");
+            z.start_file("_rels/.rels", opts).expect("rels");
+            z.write_all(br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#).expect("w");
+            z.start_file("word/document.xml", opts).expect("doc");
+            z.write_all(br#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Release rollback plan paragraph.</w:t></w:r></w:p></w:body></w:document>"#).expect("w");
+            z.finish().expect("finish");
+        }
+        std::fs::write(root.join("plan.docx"), &docx_buf).expect("write docx");
+
+        let layout = WorkspaceLayout::new(&root).expect("layout");
+        std::fs::create_dir_all(layout.storage_dir()).expect("storage dir");
+        let schema = EmbeddingModelInfo::new(
+            ModelInfo::new("test", "m", [ContentKind::Text], 8).expect("model"),
+            2,
+            EmbeddingMetric::Cosine,
+            Some(512),
+            None,
+        )
+        .expect("schema");
+        let fts = FtsConfig::default();
+        let store = IndexStore::open(WorkspaceIndexStorageOptions::ReadWrite {
+            graph_enabled: false,
+            storage_path: layout.index_dir().into(),
+            embeddings: vec![schema.clone()],
+            fts: fts.clone(),
+        })
+        .expect("store");
+        let ws = Workspace::new(
+            &root,
+            layout.clone(),
+            ScanRules::default(),
+            crate::workspace::CURRENT_INDEX_VERSION,
+            Some(uuid::Uuid::new_v4().to_string()),
+            1,
+            1,
+            None,
+            IndexState::Enabled(Box::new(
+                IndexDescriptor::new(
+                    fts,
+                    std::collections::BTreeMap::new(),
+                    std::collections::BTreeMap::new(),
+                    schema.clone(),
+                    false,
+                )
+                .expect("desc"),
+            )),
+        )
+        .expect("ws");
+        let scanner = RecordingScanner::new();
+        let model = StubTextModel { info: schema };
+        let paginator = Arc::new(SwitchablePaginator {
+            tag: std::sync::Mutex::new("paginator:v1".to_owned()),
+            fail_transient: AtomicBool::new(false),
+            calls: AtomicUsize::new(0),
+        });
+        let word_svc = WordExtractionService::with_ports(
+            paginator.clone(),
+            Arc::new(zg_ooxml::formula::LatexRustFormulaRenderer::new()),
+        );
+        let extractor = crate::extraction::ExtractionService::with_word(word_svc);
+
+        // 1. Initial index with paginator:v1 -> publishes fingerprint fp_v1!
+        let fp_v1 = extractor.word_capability_fingerprint(false);
+        let res1 = index_workspace_with_snapshot_and_auth(
+            &IndexingContext {
+                workspace: &ws,
+                storage: &store,
+                scanner: &scanner,
+                extractor: &extractor,
+                embedding_models: &[&model],
+                embedding_concurrency: None,
+                on_progress: None,
+                signal: None,
+                changes: &[],
+            },
+            None,
+            None,
+        )
+        .await
+        .expect("initial index");
+        assert_eq!(res1.files_added, 1);
+        assert_eq!(paginator.calls.load(Ordering::SeqCst), 1);
+
+        // Status with matching fp_v1 reports 0 modified!
+        let stored_v1 = store.list_files().expect("list");
+        assert_eq!(
+            stored_v1[0].derivation_fingerprint(),
+            Some(fp_v1.as_str())
+        );
+        let status_same = workspace_index_status_from_files_with_policy(
+            &ws,
+            async { Ok(stored_v1.clone()) },
+            &scanner,
+            None,
+            true,
+            DerivationCheckPolicy {
+                expected_word_fingerprint: Some(fp_v1.as_str()),
+                retry_transient_degraded: false,
+            },
+        )
+        .await
+        .expect("status same");
+        assert_eq!(status_same.files_modified, 0);
+
+        // 2. Upgrade paginator tag to paginator:v2 while DOCX content, size, AND mtime stay IDENTICAL!
+        *paginator.tag.lock().expect("lock") = "paginator:v2".to_owned();
+        let fp_v2 = extractor.word_capability_fingerprint(false);
+        assert_ne!(fp_v1, fp_v2);
+
+        // Detailed status (even after SHA-256 content-hash re-check!) MUST detect derivation upgrade!
+        let status_upgraded = workspace_index_status_from_files_with_policy(
+            &ws,
+            async { Ok(stored_v1.clone()) },
+            &scanner,
+            None,
+            true,
+            DerivationCheckPolicy {
+                expected_word_fingerprint: Some(fp_v2.as_str()),
+                retry_transient_degraded: false,
+            },
+        )
+        .await
+        .expect("status upgraded");
+        assert_eq!(
+            status_upgraded.files_modified, 1,
+            "D20/T14: detailed status must detect derivation fingerprint change even with identical hash"
+        );
+
+        // Explicit index MUST penetrate ALL 4 short-circuits and republish with fp_v2!
+        let res2 = index_workspace_with_snapshot_and_auth(
+            &IndexingContext {
+                workspace: &ws,
+                storage: &store,
+                scanner: &scanner,
+                extractor: &extractor,
+                embedding_models: &[&model],
+                embedding_concurrency: None,
+                on_progress: None,
+                signal: None,
+                changes: &[],
+            },
+            None,
+            None,
+        )
+        .await
+        .expect("republish on derivation upgrade");
+        assert_eq!(res2.files_modified, 1);
+        assert_eq!(paginator.calls.load(Ordering::SeqCst), 2);
+        let stored_v2 = store.list_files().expect("list v2");
+        assert_eq!(stored_v2[0].derivation_fingerprint(), Some(fp_v2.as_str()));
+
+        // 3. Simulate transient layout timeout on next upgrade -> status MUST NOT misreport
+        //    TransientDegraded as a modified file, while explicit indexing DOES retry & recover!
+        paginator.fail_transient.store(true, Ordering::SeqCst);
+        *paginator.tag.lock().expect("lock") = "paginator:v3".to_owned();
+        let fp_v3 = extractor.word_capability_fingerprint(false);
+        let _ = index_workspace_with_snapshot_and_auth(
+            &IndexingContext {
+                workspace: &ws,
+                storage: &store,
+                scanner: &scanner,
+                extractor: &extractor,
+                embedding_models: &[&model],
+                embedding_concurrency: None,
+                on_progress: None,
+                signal: None,
+                changes: &[],
+            },
+            None,
+            None,
+        )
+        .await
+        .expect("transient degraded index");
+        let stored_degraded = store.list_files().expect("list degraded");
+        assert_eq!(
+            stored_degraded[0].derived_status(),
+            Some(FileDerivedStatus::TransientDegraded)
+        );
+        let status_degraded = workspace_index_status_from_files_with_policy(
+            &ws,
+            async { Ok(stored_degraded.clone()) },
+            &scanner,
+            None,
+            true,
+            DerivationCheckPolicy {
+                expected_word_fingerprint: Some(fp_v3.as_str()),
+                retry_transient_degraded: false,
+            },
+        )
+        .await
+        .expect("status degraded");
+        assert_eq!(
+            status_degraded.files_modified, 0,
+            "D20: status must not conflate TransientDegraded extraction health with a modified source file"
+        );
+
+        // Explicit indexing retries TransientDegraded even with the exact same fp_v3 and recovers to Complete!
+        paginator.fail_transient.store(false, Ordering::SeqCst);
+        let res_retry = index_workspace_with_snapshot_and_auth(
+            &IndexingContext {
+                workspace: &ws,
+                storage: &store,
+                scanner: &scanner,
+                extractor: &extractor,
+                embedding_models: &[&model],
+                embedding_concurrency: None,
+                on_progress: None,
+                signal: None,
+                changes: &[],
+            },
+            None,
+            None,
+        )
+        .await
+        .expect("retry transient");
+        assert_eq!(res_retry.files_modified, 1);
+        let stored_recovered = store.list_files().expect("list recovered");
+        assert_eq!(
+            stored_recovered[0].derived_status(),
+            Some(FileDerivedStatus::Complete)
+        );
     }
 
     #[tokio::test]

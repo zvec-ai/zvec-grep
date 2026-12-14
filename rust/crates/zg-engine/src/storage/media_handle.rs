@@ -10,7 +10,11 @@
 //! stored at `.zvec-grep/media.key` (mode `0600` on Unix). Clients can NEVER assemble arbitrary
 //! blob hashes or filesystem paths to read blobs.
 
-use std::{fs, path::Path};
+use std::{
+    fs::{self, OpenOptions},
+    io::Write,
+    path::Path,
+};
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
@@ -19,7 +23,7 @@ use sha2::{Digest, Sha256};
 use crate::{
     EngineError, EngineResult,
     domain::{FileRecord, WorkspaceLayout},
-    utils::{atomic_write, ensure_directory, reject_symlink, sha256_hex},
+    utils::{ensure_directory, reject_symlink, sha256_hex},
 };
 
 const HANDLE_PREFIX: &str = "zgmv1";
@@ -78,8 +82,12 @@ pub(crate) fn load_media_key(layout: &WorkspaceLayout) -> EngineResult<Option<[u
     }
 }
 
-/// Load or initialize the workspace-local 32-byte media signing key (called during indexing
-/// or when signing search handles inside an initialized workspace).
+/// Load or exclusively initialize the workspace-local 32-byte media signing key (S05).
+///
+/// Called ONLY during index publication when media blobs/occurrences are written.
+/// Uses exclusive creation (`create_new` temp file with `0o600` + `sync_all` + `hard_link`)
+/// so concurrent writers NEVER overwrite an existing key and ALWAYS converge on the exact
+/// same 32-byte secret without exposing a partial/empty key file.
 pub(crate) fn load_or_create_media_key(layout: &WorkspaceLayout) -> EngineResult<[u8; KEY_LEN]> {
     if let Some(existing) = load_media_key(layout)? {
         return Ok(existing);
@@ -89,13 +97,58 @@ pub(crate) fn load_or_create_media_key(layout: &WorkspaceLayout) -> EngineResult
     getrandom::fill(&mut key)
         .map_err(|err| EngineError::internal(format!("generate media signing key: {err}")))?;
     let path = layout.media_key_path();
-    atomic_write(path, &key)?;
+    let tmp_name = format!(".media.key.tmp.{}", uuid::Uuid::new_v4());
+    let tmp_path = layout.storage_dir().join(tmp_name);
+
+    let mut open_opts = OpenOptions::new();
+    open_opts.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.mode(0o600);
     }
-    Ok(key)
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = open_opts.open(&tmp_path)?;
+        f.write_all(&key)?;
+        f.sync_all()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            f.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(EngineError::from_io(
+            format!("prepare media signing key {}", path.display()),
+            &err,
+        ));
+    }
+
+    // Atomically link into place ONLY if `path` does not yet exist!
+    match fs::hard_link(&tmp_path, path) {
+        Ok(()) => {
+            let _ = fs::remove_file(&tmp_path);
+            Ok(key)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            let _ = fs::remove_file(&tmp_path);
+            load_media_key(layout)?.ok_or_else(|| {
+                EngineError::storage_failure(format!(
+                    "media signing key {} vanished during concurrent initialization",
+                    path.display()
+                ))
+            })
+        }
+        Err(err) => {
+            let _ = fs::remove_file(&tmp_path);
+            Err(EngineError::from_io(
+                format!("publish media signing key {}", path.display()),
+                &err,
+            ))
+        }
+    }
 }
 
 /// Sign `payload` into an unforgeable `zgmv1.<payload_b64>.<mac_b64>` handle string.
@@ -224,5 +277,34 @@ mod tests {
             verify_media_handle(&key_a, &ws_hash_a, &sha256_hex(b"hello")),
             None
         );
+    }
+
+    #[test]
+    fn s05_concurrent_media_key_init_returns_identical_key() {
+        use std::sync::{Arc, Barrier};
+
+        let dir = tempfile::tempdir().expect("ws");
+        let layout = Arc::new(WorkspaceLayout::new(dir.path()).expect("layout"));
+        let threads = 8;
+        let barrier = Arc::new(Barrier::new(threads));
+        let mut handles = Vec::with_capacity(threads);
+        for _ in 0..threads {
+            let l = Arc::clone(&layout);
+            let b = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                load_or_create_media_key(&l).expect("init key")
+            }));
+        }
+        let keys: Vec<[u8; KEY_LEN]> = handles
+            .into_iter()
+            .map(|h| h.join().expect("thread"))
+            .collect();
+        for k in &keys[1..] {
+            assert_eq!(
+                k, &keys[0],
+                "S05: concurrent media key initializers MUST converge on the exact same secret"
+            );
+        }
     }
 }

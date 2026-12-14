@@ -19,6 +19,8 @@ use super::paginator::{LibreOfficePaginatorConfig, LibreOfficePdfPaginator, Word
 
 /// Parser/extractor format version stamped into file-level derivation fingerprints.
 pub(crate) const WORD_EXTRACTION_VERSION: &str = "zg-ooxml-docx-v1";
+/// Embedded image normalizer version stamped into file-level derivation fingerprints (D20).
+pub(crate) const WORD_IMAGE_NORMALIZER_VERSION: &str = "zg-ooxml-imgnorm-v1";
 
 /// Default maximum normalized embedded image / rendered formula PNG byte budget (4 MiB).
 pub(crate) const DEFAULT_MAX_MEDIA_BYTES: usize = 4 * 1024 * 1024;
@@ -103,6 +105,16 @@ impl WordExtractionService {
             max_media_bytes: DEFAULT_MAX_MEDIA_BYTES,
         }
     }
+    pub(crate) fn capability_fingerprint(&self, multimodal_enabled: bool) -> String {
+        let raw = format!(
+            "{WORD_EXTRACTION_VERSION}|{WORD_IMAGE_NORMALIZER_VERSION}|{}|{}|max_media={}|mm={}",
+            self.paginator.fingerprint_tag(),
+            self.formula_renderer.version(),
+            self.max_media_bytes,
+            u8::from(multimodal_enabled)
+        );
+        crate::utils::sha256_hex(raw.as_bytes())
+    }
 }
 
 impl Default for WordExtractionService {
@@ -116,7 +128,7 @@ impl Default for WordExtractionService {
 impl WordExtractionPort for WordExtractionService {
     fn capability_fingerprint(&self, multimodal_enabled: bool) -> String {
         let raw = format!(
-            "{WORD_EXTRACTION_VERSION}|{}|{}|max_media={}|mm={}",
+            "{WORD_EXTRACTION_VERSION}|{WORD_IMAGE_NORMALIZER_VERSION}|{}|{}|max_media={}|mm={}",
             self.paginator.fingerprint_tag(),
             self.formula_renderer.version(),
             self.max_media_bytes,

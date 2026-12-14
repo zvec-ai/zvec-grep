@@ -206,6 +206,9 @@ fn build_context_result(
     group_limit: usize,
 ) -> Result<ContextResult, EngineError> {
     let groups = &request.groups;
+    // S05: Load the read-only media signer ONCE per search response (never per hit, never writes).
+    let media_signer =
+        crate::api::media::MediaHandleSigner::from_workspace_read_only(Some(workspace));
     let group_items = searches
         .iter()
         .zip(groups)
@@ -213,7 +216,15 @@ fn build_context_result(
             search
                 .hits
                 .iter()
-                .map(|hit| context_item_from_hit(hit, workspace.source_root(), Some(workspace), group))
+                .map(|hit| {
+                    context_item_from_hit(
+                        hit,
+                        workspace.source_root(),
+                        Some(workspace),
+                        media_signer.as_ref(),
+                        group,
+                    )
+                })
                 .collect::<Result<Vec<_>, _>>()
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -222,6 +233,7 @@ fn build_context_result(
         &searches,
         groups,
         workspace,
+        media_signer.as_ref(),
         group_limit,
     )?;
     let timings = searches
@@ -309,6 +321,7 @@ fn context_item_from_hit(
     hit: &SearchHit,
     workspace_root: &Path,
     workspace: Option<&Workspace>,
+    media_signer: Option<&crate::api::media::MediaHandleSigner>,
     group: &NormalizedContextGroup,
 ) -> Result<ContextItem, EngineError> {
     let target = context_item_target(hit)?;
@@ -351,7 +364,7 @@ fn context_item_from_hit(
         content_windows: Vec::new(),
         pdf_boxes: crate::api::context::result::PdfBox::from_entity(&hit.entity),
         media: crate::api::media::context_media_for_entity(
-            workspace,
+            media_signer,
             &hit.file,
             &hit.entity,
             &media_focus_spans,
@@ -388,6 +401,7 @@ fn merge_group_items(
     searches: &[SearchPlanResult],
     groups: &[NormalizedContextGroup],
     workspace: &Workspace,
+    media_signer: Option<&crate::api::media::MediaHandleSigner>,
     group_limit: usize,
 ) -> Result<Vec<ContextItem>, EngineError> {
     let workspace_root = workspace.source_root();
@@ -447,7 +461,13 @@ fn merge_group_items(
             {
                 continue;
             }
-            recovered.push(context_item_from_hit(hit, workspace_root, Some(workspace), group)?);
+            recovered.push(context_item_from_hit(
+                hit,
+                workspace_root,
+                Some(workspace),
+                media_signer,
+                group,
+            )?);
             selected_ids.insert(id);
             available -= 1;
         }
@@ -925,6 +945,7 @@ mod tests {
         let item = super::context_item_from_hit(
             &hit,
             std::path::Path::new("."),
+            None,
             None,
             &request.groups[0],
         )

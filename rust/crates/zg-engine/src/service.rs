@@ -9,7 +9,7 @@ use crate::{
         context::{ContextOptions, ContextResult},
         index::{IndexOptions, IndexResult},
         info::{InfoOptions, InfoResult},
-        media::{ReadMediaOptions, ReadMediaResult, read_media_sync},
+        media::{ReadMediaOptions, ReadMediaResult, read_media_async},
         relationships::{Direction, RelationshipOptions, RelationshipResult},
     },
     models::ModelRuntimeManager,
@@ -75,9 +75,7 @@ impl EngineService {
     ) -> Result<ReadMediaResult, EngineError> {
         self.ensure_open()?;
         let cache = self.read_session_cache();
-        tokio::task::spawn_blocking(move || read_media_sync(&options, cache.as_ref()))
-            .await
-            .map_err(|err| EngineError::internal(format!("read_media worker failed: {err}")))?
+        read_media_async(options, cache, Some(&self.indexing.writers)).await
     }
 
     async fn context_with_refresh(

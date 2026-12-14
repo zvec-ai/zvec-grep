@@ -7,4 +7,4 @@ pub(crate) mod path_search;
 pub(crate) mod relationships;
 
 mod freshness;
-mod read_access;
+pub(crate) mod read_access;

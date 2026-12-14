@@ -3,7 +3,7 @@ use std::fmt;
 use crate::{EngineError, EngineResult};
 
 use super::path::SourcePath;
-use super::word::{FileDerivedStatus, MediaOccurrence};
+use super::media::{FileDerivedStatus, MediaOccurrence};
 
 /// A file relative to the workspace root.
 #[derive(Clone, Debug, Eq, PartialEq)]

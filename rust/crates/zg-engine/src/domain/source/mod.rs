@@ -4,6 +4,7 @@ mod capability;
 mod directory;
 mod file;
 mod format;
+mod media;
 mod path;
 mod pdf;
 mod range;
@@ -23,6 +24,9 @@ pub use format::FileCategory;
 pub use format::FileFormat;
 pub(crate) use format::formats_for_path;
 pub(crate) use format::reference_compatible_with;
+pub use media::{
+    FileDerivedStatus, MediaEntityRef, MediaKind, MediaOccurrence, MediaRenderStatus,
+};
 pub(crate) use path::SourcePath;
 pub use pdf::PdfRect;
 pub(crate) use pdf::{PdfBlock, PdfRange, PdfSourceMap, PdfSourcePart};
@@ -30,9 +34,9 @@ pub(crate) use range::ByteRange;
 pub(crate) use range::Range;
 pub(crate) use range::TextRange;
 pub use word::{
-    FileDerivedStatus, LocalPageLocation, MediaEntityRef, MediaOccurrence, MediaRenderStatus,
-    PageLocateAggregate, WordDocumentPaginationStatus, WordFieldOrigin, WordLocateOutcome,
-    WordMediaKind, WordPageCompleteness, WordPageLocatorMethod, WordPageUnavailableReason,
+    LocalPageLocation, PageLocateAggregate, WordDocumentPaginationStatus, WordFieldOrigin,
+    WordLocateOutcome, WordMediaKind, WordPageCompleteness, WordPageLocatorMethod,
+    WordPageUnavailableReason,
 };
 pub(crate) use word::{WordRange, WordSourceMap, WordSourcePart};
 

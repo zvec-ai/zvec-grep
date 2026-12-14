@@ -20,6 +20,7 @@ pub(crate) use service::supports_path;
 
 // Extraction inputs and results.
 pub(crate) use extractors::extract;
+pub(crate) use extractors::word::WordExtractionService;
 pub(crate) use extractors::word::bind_occurrence_section_ids;
 pub(crate) use types::ChunkOptions;
 pub(crate) use types::ExtractedBlob;
@@ -53,7 +54,9 @@ pub(crate) use extractors::extract_pdf;
 #[cfg(test)]
 pub(crate) use extractors::extract_word;
 #[cfg(test)]
-pub(crate) use extractors::word::{WordPreparedSource, align_document_with_page_texts};
+pub(crate) use extractors::word::{
+    WordPaginationResult, WordPaginatorPort, WordPreparedSource, align_document_with_page_texts,
+};
 #[cfg(test)]
 pub(crate) use extractors::pdf::{PdfExtractionError, PdfExtractionPort, PdfMarkdownSource};
 #[cfg(test)]

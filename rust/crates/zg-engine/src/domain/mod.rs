@@ -81,9 +81,10 @@ pub(crate) use source::SourcePath;
 pub(crate) use source::TextRange;
 pub(crate) use source::{PdfBlock, PdfRange, PdfSourceMap, PdfSourcePart};
 pub use source::{
-    FileDerivedStatus, LocalPageLocation, MediaEntityRef, MediaOccurrence, MediaRenderStatus,
-    PageLocateAggregate, WordDocumentPaginationStatus, WordFieldOrigin, WordLocateOutcome,
-    WordMediaKind, WordPageCompleteness, WordPageLocatorMethod, WordPageUnavailableReason,
+    FileDerivedStatus, LocalPageLocation, MediaEntityRef, MediaKind, MediaOccurrence,
+    MediaRenderStatus, PageLocateAggregate, WordDocumentPaginationStatus, WordFieldOrigin,
+    WordLocateOutcome, WordMediaKind, WordPageCompleteness, WordPageLocatorMethod,
+    WordPageUnavailableReason,
 };
 pub(crate) use source::{
     WordRange, WordSourceMap, WordSourcePart, is_office_temp_lock_name,

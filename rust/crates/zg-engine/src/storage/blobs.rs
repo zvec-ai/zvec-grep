@@ -12,10 +12,69 @@
 //!   4. Pending staged/backup index generations.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
+    sync::{
+        LazyLock, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
 };
+
+type ActivePinMap = HashMap<PathBuf, HashMap<u64, String>>;
+
+static ACTIVE_BLOB_PINS: LazyLock<Mutex<ActivePinMap>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+static NEXT_BLOB_PIN_ID: AtomicU64 = AtomicU64::new(1);
+
+fn canonical_blob_root(blobs_dir: &Path) -> PathBuf {
+    fs::canonicalize(blobs_dir).unwrap_or_else(|_| blobs_dir.to_path_buf())
+}
+
+/// RAII guard pinning a blob SHA-256 against deferred GC while an active read snapshot /
+/// media read is in progress (S04 / T15 / T27).
+pub(crate) struct BlobPinGuard {
+    root: PathBuf,
+    pin_id: u64,
+}
+
+impl Drop for BlobPinGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = ACTIVE_BLOB_PINS.lock()
+            && let Some(entries) = guard.get_mut(&self.root)
+        {
+            entries.remove(&self.pin_id);
+            if entries.is_empty() {
+                guard.remove(&self.root);
+            }
+        }
+    }
+}
+
+/// Pin `sha256` in the process-wide active-read-snapshot registry until the returned guard drops.
+#[must_use]
+pub(crate) fn pin_blob(blobs_dir: &Path, sha256: &str) -> BlobPinGuard {
+    let root = canonical_blob_root(blobs_dir);
+    let pin_id = NEXT_BLOB_PIN_ID.fetch_add(1, Ordering::Relaxed);
+    if let Ok(mut guard) = ACTIVE_BLOB_PINS.lock() {
+        guard
+            .entry(root.clone())
+            .or_default()
+            .insert(pin_id, sha256.to_owned());
+    }
+    BlobPinGuard { root, pin_id }
+}
+
+/// Snapshot all blob SHA-256 hashes currently pinned by active read sessions on `blobs_dir`.
+#[must_use]
+pub(crate) fn active_pinned_hashes(blobs_dir: &Path) -> Vec<String> {
+    let root = canonical_blob_root(blobs_dir);
+    ACTIVE_BLOB_PINS
+        .lock()
+        .ok()
+        .and_then(|guard| guard.get(&root).map(|m| m.values().cloned().collect()))
+        .unwrap_or_default()
+}
 
 use crate::{
     EngineError, EngineResult,
@@ -353,5 +412,70 @@ mod tests {
             shared_bytes
         );
         assert_eq!(store.read_blob(&snap_sha), Err(BlobReadError::Missing));
+    }
+
+    #[test]
+    fn s04_t15_concurrent_media_read_pins_blob_against_interleaved_gc() {
+        use std::sync::{Arc, Barrier};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = BlobStore::new(dir.path());
+        let rev1_bytes = b"rev1-diagram-bytes";
+        let rev1_sha = sha256_hex(rev1_bytes);
+        let rev2_bytes = b"rev2-replacement-bytes";
+        let rev2_sha = sha256_hex(rev2_bytes);
+        store.write_blob(&rev1_sha, rev1_bytes).expect("write rev1");
+        store.write_blob(&rev2_sha, rev2_bytes).expect("write rev2");
+
+        let b_pinned = Arc::new(Barrier::new(2));
+        let b_gc_done = Arc::new(Barrier::new(2));
+
+        let reader_store = store.clone();
+        let reader_sha = rev1_sha.clone();
+        let r_b1 = Arc::clone(&b_pinned);
+        let r_b2 = Arc::clone(&b_gc_done);
+        let reader = std::thread::spawn(move || {
+            // 1. Reader acquires snapshot pin for rev1 BEFORE reading from disk.
+            let _pin = pin_blob(reader_store.blobs_dir(), &reader_sha);
+            r_b1.wait();
+            // 2. Wait for interleaved writer+GC to finish sweeping orphans!
+            r_b2.wait();
+            // 3. Reader reads rev1 blob cleanly without Missing error!
+            let bytes = reader_store
+                .read_blob(&reader_sha)
+                .expect("S04: pinned blob must survive interleaved GC");
+            assert_eq!(bytes, rev1_bytes);
+        });
+
+        // Writer replaces rev1 with rev2 and runs GC while reader holds pin!
+        b_pinned.wait();
+        let file_rev2 = file_with_blob(1, "doc.docx", &rev2_sha);
+        let active_pins = active_pinned_hashes(store.blobs_dir());
+        let live = collect_live_blob_hashes(
+            [&file_rev2],
+            std::iter::empty(),
+            active_pins.iter().map(String::as_str),
+            &[],
+        );
+        let gc_during_read = store.sweep_orphans(&live).expect("gc during read");
+        assert_eq!(gc_during_read.retained, 2);
+        assert_eq!(gc_during_read.removed, 0);
+        b_gc_done.wait();
+
+        reader.join().expect("reader thread");
+
+        // After reader drops its pin, next GC sweeps orphaned rev1 blob cleanly!
+        let active_after = active_pinned_hashes(store.blobs_dir());
+        assert!(active_after.is_empty());
+        let live_after = collect_live_blob_hashes(
+            [&file_rev2],
+            std::iter::empty(),
+            active_after.iter().map(String::as_str),
+            &[],
+        );
+        let gc_after = store.sweep_orphans(&live_after).expect("gc after read");
+        assert_eq!(gc_after.retained, 1);
+        assert_eq!(gc_after.removed, 1);
+        assert_eq!(store.read_blob(&rev1_sha), Err(BlobReadError::Missing));
     }
 }
