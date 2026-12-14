@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 use super::{
     InstallError, antigravity, atomic_write, copilot_config_path, env_path, env_path_non_empty,
-    grok_home, home_dir, install_theme, jsonc_set_path, parse_json_object,
+    grok_home, home_dir, install_theme, jsonc_set_path, omp, parse_json_object,
     parse_jsonc_object_options, qoder_ide_path, resolve_atomic_target, resolve_opencode_config,
     resolve_pi_home, resolve_qwen_home, vscode_config_paths,
 };
@@ -345,6 +345,11 @@ fn configuration_files() -> Vec<Result<ConfigFile, InstallError>> {
             Format::JsoncTrailing,
         ),
         resolve_pi_home().map(|path| ConfigFile {
+            path: path.join("mcp.json"),
+            container: "mcpServers",
+            format: Format::Json,
+        }),
+        omp::home().map(|path| ConfigFile {
             path: path.join("mcp.json"),
             container: "mcpServers",
             format: Format::Json,

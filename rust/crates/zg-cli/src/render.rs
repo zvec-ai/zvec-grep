@@ -865,11 +865,11 @@ Environment:
 See zg --help environment for daemon startup scope.";
 
 const INSTALL_HELP: &str = r"Usage:
-  zg --install [--target codex|claude|qwen|qoder|opencode|cursor|copilot|vscode|grok|pi|antigravity|all|auto] [--mcp-transport stdio|http] [--mcp-toolset agent|full] [--yes] [--force]
+  zg --install [--target codex|claude|qwen|qoder|opencode|cursor|copilot|vscode|grok|pi|antigravity|omp|all|auto] [--mcp-transport stdio|http] [--mcp-toolset agent|full] [--yes] [--force]
   zg --install --upgrade-installed [--dry-run]
 
 Options:
-  --target <agent>                  codex, claude, qwen, qoder, opencode, cursor, copilot, vscode, grok, pi, antigravity, auto, or all; repeatable
+  --target <agent>                  codex, claude, qwen, qoder, opencode, cursor, copilot, vscode, grok, pi, antigravity, omp, auto, or all; repeatable
   --mcp-transport <stdio|http>      MCP connection mode (default: stdio)
   --mcp-toolset <agent|full>        Daemon MCP toolset (default: agent)
   --mcp-tool-timeout <seconds>      MCP tool timeout where supported (default: 600)
@@ -900,6 +900,10 @@ user exposure/enabled settings and existing HTTP authentication when no token
 option is supplied. Use /reload or a new session; replacement MCP extensions
 must be disabled separately. Remote Embedding may require the user to run
 zg --auth grant in their terminal before retrying.
+The omp target (alias: ohmypi) configures Oh My Pi in ~/.omp/agent/mcp.json
+and the adjacent AGENTS.md. Timeouts are stored in milliseconds. For HTTP,
+set the variable named by --mcp-token-env in the environment that starts omp.
+Use separate agent directories when installing both pi and omp.
 The antigravity target (alias: agy) configures CLI and IDE integrations in
 ~/.gemini/config/mcp_config.json. Check the result with agy mcp list.
 For authenticated HTTP, configure the header in Antigravity. Its global MCP
@@ -909,8 +913,8 @@ Interactive setup detects supported agents, configures stdio by default, and
 starts the shared daemon. In stdio mode an agent reconnect also starts the
 daemon automatically after a reboot. HTTP users manage later daemon restarts.
 Codex, Claude Code, Qwen Code, Qoder CLI, OpenCode, Copilot, VS Code,
-Grok Build, Pi, and Antigravity receive managed guidance. Qoder IDE has no supported global Rules
-file, so only its MCP configuration is managed.
+Grok Build, Pi, Oh My Pi, and Antigravity receive managed guidance. Qoder IDE
+has no supported global Rules file, so only its MCP configuration is managed.
 Codex and Claude Code receive local tool pre-approval. Grok Build receives
 pre-approval through its permission rules unless the configuration already
 defines a [permission] table. Remote Embedding
@@ -919,9 +923,11 @@ use. Restart the agent or open a new session after installation. This does not
 install the npm package.";
 
 const UNINSTALL_HELP: &str = r"Usage:
-  zg --uninstall [--target codex|claude|qwen|qoder|opencode|cursor|copilot|vscode|grok|pi|antigravity|all|auto] [--yes]
+  zg --uninstall [--target codex|claude|qwen|qoder|opencode|cursor|copilot|vscode|grok|pi|antigravity|omp|all|auto] [--yes]
 
 Use --target agy as a shorthand for --target antigravity.
+Use --target omp or --target ohmypi for Oh My Pi. Keep its AGENTS.md block
+until uninstall so zg can identify the managed server.
 
 Removes zvec-grep-managed MCP configuration, agent-specific approval, and
 guidance. The qoder target removes the managed Qoder CLI and IDE integration
@@ -1114,7 +1120,10 @@ Agent integration paths:
   CODEX_HOME            Codex configuration directory used by zg --install
   CLAUDE_CONFIG_DIR     Claude configuration directory used by zg --install
   GROK_HOME             Grok Build configuration directory used by zg --install
-  PI_CODING_AGENT_DIR   Pi agent directory used by zg --install/--uninstall
+  PI_CODING_AGENT_DIR   Agent directory for Pi and the default Oh My Pi profile
+  PI_CONFIG_DIR         Oh My Pi config directory relative to home (default: .omp)
+  OMP_PROFILE           Oh My Pi profile under <config>/profiles/<name>/agent
+  PI_PROFILE            Fallback when OMP_PROFILE is unset
   QWEN_HOME             Qwen Code configuration directory used by zg --install
   QODER_CONFIG_DIR      Qoder CLI configuration directory used by zg --install
   QODER_IDE_MCP_PATH    Full Qoder IDE SharedClientCache/mcp.json path used by zg --install
