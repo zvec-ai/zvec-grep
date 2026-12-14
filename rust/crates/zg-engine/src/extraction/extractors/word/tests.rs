@@ -154,6 +154,7 @@ async fn headings_preamble_and_untitled_body_fallback_work_end_to_end() {
             bytes,
             false,
             None,
+            None,
             CancellationToken::new(),
         )
         .await
@@ -187,6 +188,7 @@ async fn headings_preamble_and_untitled_body_fallback_work_end_to_end() {
             &SourcePath::new("notes.docx").expect("path"),
             untitled_bytes,
             false,
+            None,
             None,
             CancellationToken::new(),
         )
@@ -245,6 +247,7 @@ async fn table_logical_header_uses_vector_prefix_without_duplicating_canonical_t
             &SourcePath::new("sla.docx").expect("path"),
             bytes,
             false,
+            None,
             None,
             CancellationToken::new(),
         )
@@ -324,6 +327,7 @@ async fn image_only_doc_yields_zero_entities_in_text_workspace_and_mediaref_in_m
             bytes,
             false,
             None,
+            None,
             CancellationToken::new(),
         )
         .await
@@ -370,6 +374,7 @@ async fn display_formula_renders_offline_png_and_supports_text_and_multimodal_mo
             &SourcePath::new("physics.docx").expect("path"),
             bytes,
             false,
+            None,
             None,
             CancellationToken::new(),
         )
@@ -445,6 +450,7 @@ async fn pagination_two_layer_guard_and_per_doc_timeout_isolation() {
             bytes: bytes.clone(),
             multimodal_enabled: false,
             max_raw_file_bytes: None,
+            max_media_bytes: None,
             signal: CancellationToken::new(),
             on_progress: None,
         })
@@ -468,6 +474,7 @@ async fn pagination_two_layer_guard_and_per_doc_timeout_isolation() {
             bytes,
             multimodal_enabled: false,
             max_raw_file_bytes: None,
+            max_media_bytes: None,
             signal: CancellationToken::new(),
             on_progress: None,
         })
@@ -723,6 +730,7 @@ async fn d01_d02_d04_d08_no_false_exact_pages_cross_page_split_table_formula_exc
             bytes,
             false,
             None,
+            None,
             CancellationToken::new(),
         )
         .await
@@ -850,6 +858,7 @@ async fn d13_footnote_associates_with_citing_chapter_and_preserves_hyperlinks() 
             bytes,
             false,
             None,
+            None,
             CancellationToken::new(),
         )
         .await
@@ -909,6 +918,7 @@ async fn d21_d25_encrypted_docx_skips_cleanly_max_filesize_propagates_and_captio
             cfb,
             false,
             None,
+            None,
             CancellationToken::new(),
         )
         .await
@@ -928,6 +938,7 @@ async fn d21_d25_encrypted_docx_skips_cleanly_max_filesize_propagates_and_captio
             tiny_doc.clone(),
             false,
             Some(10),
+            None,
             CancellationToken::new(),
         )
         .await
@@ -972,6 +983,7 @@ async fn d21_d25_encrypted_docx_skips_cleanly_max_filesize_propagates_and_captio
             bar_doc,
             true,
             None,
+            None,
             CancellationToken::new(),
         )
         .await
@@ -982,4 +994,246 @@ async fn d21_d25_encrypted_docx_skips_cleanly_max_filesize_propagates_and_captio
     let out = extract_word(&prepared, ChunkOptions::default(), true).expect("extract bar");
     assert_eq!(out.media_occurrences.len(), 1);
     assert_eq!(out.media_occurrences[0].render_status, MediaRenderStatus::Ready);
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn d14_d15_d16_structured_tables_whole_row_chunking_and_focused_media_refs() {
+    // Build a single section containing:
+    // - Table 0: logical header row + vertical merge (`vMerge restart/continue`) + nested child table (D14)
+    // - Table 1: second table in the SAME section with 12 rows to verify whole-row chunking + bounded header prefix (D15)
+    // - Paragraph with inline image AFTER leading text to verify exact `para_byte_offset` + focused `context_span_refs` (D16)
+    // - Two display formulas after shared prose verifying prose is NOT duplicated into formula proxy text (D16)
+    let png = sample_png_bytes();
+    let mut table2_rows = String::from(
+        r"<w:tr><w:trPr><w:tblHeader/></w:trPr>
+          <w:tc><w:p><w:r><w:t>MetricKey</w:t></w:r></w:p></w:tc>
+          <w:tc><w:p><w:r><w:t>ThresholdDescription</w:t></w:r></w:p></w:tc></w:tr>",
+    );
+    for i in 0..12 {
+        use std::fmt::Write as _;
+        let _ = write!(
+            table2_rows,
+            r"<w:tr><w:tc><w:p><w:r><w:t>metric-{i:02}</w:t></w:r></w:p></w:tc>
+              <w:tc><w:p><w:r><w:t>Steady alert threshold value {i:02} for cluster</w:t></w:r></w:p></w:tc></w:tr>"
+        );
+    }
+    let doc_xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+            xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+            xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
+            xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+            xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"
+            xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math">
+  <w:body>
+    <w:p><w:pPr><w:outlineLvl w:val="0"/></w:pPr><w:r><w:t>Observability Spec</w:t></w:r></w:p>
+    <w:p><w:r><w:t>Intro paragraph far from the bottom equations.</w:t></w:r></w:p>
+    <w:tbl>
+      <w:tr><w:trPr><w:tblHeader/></w:trPr>
+        <w:tc><w:p><w:r><w:t>Region</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>Detail</w:t></w:r></w:p></w:tc>
+      </w:tr>
+      <w:tr>
+        <w:tc><w:tcPr><w:vMerge w:val="restart"/></w:tcPr><w:p><w:r><w:t>East</w:t></w:r></w:p></w:tc>
+        <w:tc>
+          <w:p><w:r><w:t>Primary cell</w:t></w:r></w:p>
+          <w:tbl>
+            <w:tr>
+              <w:tc><w:p><w:r><w:t>NestedK</w:t></w:r></w:p></w:tc>
+              <w:tc><w:p><w:r><w:t>NestedV</w:t></w:r></w:p></w:tc>
+            </w:tr>
+          </w:tbl>
+        </w:tc>
+      </w:tr>
+      <w:tr>
+        <w:tc><w:tcPr><w:vMerge/></w:tcPr><w:p/></w:tc>
+        <w:tc><w:p><w:r><w:t>Secondary merged row</w:t></w:r></w:p></w:tc>
+      </w:tr>
+    </w:tbl>
+    <w:tbl>{table2_rows}</w:tbl>
+    <w:p>
+      <w:r><w:t>Lead text before image: </w:t></w:r>
+      <w:r><w:drawing><wp:inline><wp:docPr id="1" name="Topology" descr="Cluster mesh"/>
+        <a:graphic><a:graphicData><pic:pic><pic:blipFill><a:blip r:embed="rIdImg"/></pic:blipFill></pic:pic></a:graphicData></a:graphic>
+      </wp:inline></w:drawing></w:r>
+      <w:r><w:t>trailing explanation.</w:t></w:r>
+    </w:p>
+    <w:p><w:r><w:t>SharedDerivationProseUniqueToken explains the two equations below.</w:t></w:r></w:p>
+    <w:p><m:oMathPara><m:oMath><m:r><m:t>alpha=1</m:t></m:r></m:oMath></m:oMathPara></w:p>
+    <w:p><m:oMathPara><m:oMath><m:r><m:t>beta=2</m:t></m:r></m:oMath></m:oMathPara></w:p>
+  </w:body>
+</w:document>"#
+    );
+    let rels = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rIdImg" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/img.png"/>
+</Relationships>"#;
+    let bytes = build_docx(&doc_xml, None, Some(rels), &[("word/media/img.png", &png)]);
+    let svc = WordExtractionService::with_ports(
+        Arc::new(DisabledWordPaginator),
+        Arc::new(LatexRustFormulaRenderer::new()),
+    );
+    let WordPrepareOutcome::Prepared(prepared) = svc
+        .prepare(
+            &SourcePath::new("obs.docx").expect("path"),
+            bytes,
+            false,
+            None,
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("prepare")
+    else {
+        panic!("expected prepared");
+    };
+
+    // D15: Force small chunk budget (320 chars) so Table 1 splits across multiple fragments.
+    let out = extract_word(
+        &prepared,
+        ChunkOptions {
+            max_chunk_chars: Some(320),
+            chunk_overlap_chars: Some(40),
+        },
+        false,
+    )
+    .expect("extract");
+
+    let section = &out.fragments[0];
+    let Content::Text(ref text) = section.content else {
+        panic!("expected section text");
+    };
+    let Some(EntityMetadata::Word(ref meta)) = section.metadata else {
+        panic!("expected word metadata");
+    };
+
+    // D14: ALL THREE tables (outer Table 0, nested Table 1 inside (0,1,1), outer Table 2) are persisted!
+    assert_eq!(
+        meta.tables.len(),
+        3,
+        "D14: multi-table section + nested table must all persist in WordMetadata.tables: {:?}",
+        meta.tables
+    );
+    let t0 = &meta.tables[0];
+    assert_eq!(t0.logical_header_rows, 1);
+    assert!(
+        t0.cells
+            .iter()
+            .any(|c| c.row_index == 1 && c.col_index == 0 && c.row_span == 2),
+        "D14: vertical merge master must keep row_span=2"
+    );
+    assert!(
+        t0.cells
+            .iter()
+            .any(|c| c.row_index == 2 && c.col_index == 0 && c.merged_master == Some((1, 0))),
+        "D14: vertical merge continuation cell must record merged_master=(1, 0)"
+    );
+    let nested = meta
+        .tables
+        .iter()
+        .find(|t| t.parent_cell.is_some())
+        .expect("D14: nested child table must preserve parent_cell");
+    assert_eq!(nested.parent_cell, Some((t0.table_id, 1, 1)));
+
+    // D15: Whole-row chunking on second table: NO fragment splits a `| metric-XX | ... |` line mid-row,
+    // AND logical header `MetricKey` appears in FTS text ONLY ONCE (never duplicated into continuation FTS fragments),
+    // while continuation fragments carry bounded `vector_prefix` containing `MetricKey`!
+    let mut fts_header_occurrences = 0usize;
+    let mut continuation_prefix_count = 0usize;
+    for frag in &section.fragments {
+        let slice = match &frag.range {
+            Range::Full => text.as_str(),
+            Range::Byte(br) => {
+                let s = usize::try_from(br.start_offset()).unwrap_or(0);
+                let e = usize::try_from(br.end_offset()).unwrap_or(text.len());
+                &text[s..e]
+            }
+            _ => continue,
+        };
+        if slice.contains("MetricKey") {
+            fts_header_occurrences += 1;
+        }
+        if slice.contains("metric-") {
+            for line in slice.lines() {
+                if line.contains("metric-") {
+                    assert!(
+                        line.starts_with("| ") && line.ends_with(" |"),
+                        "D15: table row must never be split mid-row: {line:?}"
+                    );
+                }
+            }
+            if !slice.contains("MetricKey")
+                && frag
+                    .vector_prefix
+                    .as_deref()
+                    .is_some_and(|p| p.contains("MetricKey"))
+            {
+                continuation_prefix_count += 1;
+            }
+        }
+    }
+    assert_eq!(
+        fts_header_occurrences, 1,
+        "D15: logical header row must appear in ONLY ONE FTS fragment (zero overlap duplication)"
+    );
+    assert!(
+        continuation_prefix_count >= 1,
+        "D15: continuation table body fragments must carry bounded logical header vector_prefix"
+    );
+
+    // D15: Huge model chunk budget (e.g. 20,000 chars) is capped at DEFAULT_WORD_CHUNK_CHARS (3,600)!
+    let (capped_max, _) = resolve_options(ChunkOptions {
+        max_chunk_chars: Some(20_000),
+        chunk_overlap_chars: Some(2_000),
+    })
+    .expect("capped");
+    assert_eq!(capped_max, DEFAULT_WORD_CHUNK_CHARS);
+
+    // D16: Exact `para_byte_offset` for inline image lands AFTER "Lead text before image: ", NOT at paragraph start!
+    let img_attached = meta
+        .attached_media
+        .iter()
+        .find(|m| m.kind == WordMediaKind::Image)
+        .expect("image attached");
+    let para_start = text.find("Lead text before image: ").expect("para");
+    let expected_off = para_start + "Lead text before image: ".len();
+    assert_eq!(
+        img_attached.anchor_byte_offset,
+        Some(expected_off),
+        "D16: inline image must use exact adjusted para_byte_offset"
+    );
+
+    // D16: Formula occurrences have focused `context_span_refs` (< whole section length) AND
+    // shared prose token is NOT duplicated into formula proxy entity FTS texts!
+    let formula_occs: Vec<&MediaOccurrence> = out
+        .media_occurrences
+        .iter()
+        .filter(|o| o.kind == WordMediaKind::Formula)
+        .collect();
+    assert_eq!(formula_occs.len(), 2);
+    for occ in &formula_occs {
+        assert!(!occ.context_span_refs.is_empty());
+        let span = &occ.context_span_refs[0];
+        assert!(
+            span.end - span.start < text.len(),
+            "D16: context_span_refs must be focused nearby span, not entire section"
+        );
+        assert!(
+            text[span.clone()].contains("SharedDerivationProseUniqueToken"),
+            "D16: focused context span must cover adjacent derivation prose"
+        );
+    }
+    for proxy in out
+        .fragments
+        .iter()
+        .filter(|e| matches!(&e.metadata, Some(EntityMetadata::Word(w)) if w.retrieval_only))
+    {
+        if let Content::Text(ref pt) = proxy.content {
+            assert!(
+                !pt.contains("SharedDerivationProseUniqueToken"),
+                "D16: shared adjacent prose must NOT be copied into formula proxy FTS text: {pt:?}"
+            );
+        }
+    }
 }

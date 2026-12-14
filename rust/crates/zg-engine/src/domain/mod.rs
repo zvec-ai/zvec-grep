@@ -44,7 +44,8 @@ pub use metadata::SymbolType;
 #[allow(unused_imports)]
 pub use metadata::Visibility;
 pub use metadata::{
-    WordAttachedMedia, WordEntityHyperlink, WordMetadata, WordNoteCitation, WordUnitKind,
+    WordAttachedMedia, WordEntityHyperlink, WordMetadata, WordNoteCitation, WordTableCellMeta,
+    WordTableMeta, WordUnitKind,
 };
 
 // Shared graph contracts for extraction and persistence.

@@ -319,8 +319,17 @@ fn context_item(
         Some(meta @ crate::domain::EntityMetadata::Word(_)) => Some(meta.clone()),
         _ => None,
     };
-    let word_media =
-        crate::api::media::context_media_for_entity(workspace.as_deref(), &file, &entity);
+    let focus_spans: Vec<std::ops::Range<usize>> = hits
+        .iter()
+        .flat_map(|item| item.match_ranges.iter())
+        .map(|r| r.start_byte_offset()..r.end_byte_offset())
+        .collect();
+    let word_media = crate::api::media::context_media_for_entity(
+        workspace.as_deref(),
+        &file,
+        &entity,
+        &focus_spans,
+    );
     Ok(ContextItem {
         kind: ContextItemKind::LexicalMatch,
         rank: 0,

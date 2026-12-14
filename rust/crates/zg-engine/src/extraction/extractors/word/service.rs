@@ -63,6 +63,7 @@ pub(crate) trait WordExtractionPort: Send + Sync {
         bytes: Vec<u8>,
         multimodal_enabled: bool,
         max_raw_file_bytes: Option<u64>,
+        max_media_bytes: Option<usize>,
         signal: CancellationToken,
     ) -> Result<WordPrepareOutcome, EngineError>;
 }
@@ -131,6 +132,7 @@ impl WordExtractionPort for WordExtractionService {
         bytes: Vec<u8>,
         multimodal_enabled: bool,
         max_raw_file_bytes: Option<u64>,
+        requested_max_media_bytes: Option<usize>,
         signal: CancellationToken,
     ) -> Result<WordPrepareOutcome, EngineError> {
         if signal.is_cancelled() {
@@ -143,7 +145,10 @@ impl WordExtractionPort for WordExtractionService {
         if let Some(max_raw) = max_raw_file_bytes {
             limits.max_raw_file_bytes = max_raw;
         }
-        let max_media_bytes = self.max_media_bytes;
+        // D19: Honor workspace embedding model `max_image_bytes` as single source of truth when tighter.
+        let max_media_bytes = requested_max_media_bytes
+            .filter(|&b| b > 0)
+            .map_or(self.max_media_bytes, |m| m.min(self.max_media_bytes));
         let formula_renderer = Arc::clone(&self.formula_renderer);
         let path_display = path.display().to_string();
 

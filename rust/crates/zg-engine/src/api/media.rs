@@ -107,6 +107,12 @@ pub struct ReadMediaResult {
     pub formula_linear: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub formula_label: Option<String>,
+    /// Owning section breadcrumb (`scope → heading`) hydrated from the same read snapshot (D16).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub section_path: Option<String>,
+    /// Nearby prose context hydrated from the owning entity via `context_span_refs` (D16).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nearby_context: Option<String>,
     pub location: LocalPageLocation,
 }
 
@@ -176,14 +182,33 @@ pub(crate) fn read_media_sync(
 
     let lease = ReadSessionLease::for_workspace(&workspace, read_sessions)?;
     let file_id = FileId::new(payload.file_id);
-    let file_opt = lease.storage().read_snapshot(|view| {
-        Ok(view.fetch_files(&[file_id])?.remove(&file_id))
+    let snapshot_data = lease.storage().read_snapshot(|view| {
+        let Some(file) = view.fetch_files(&[file_id])?.remove(&file_id) else {
+            return Ok(None);
+        };
+        let occ = file.media_occurrences().iter().find(|o| {
+            o.occurrence_id == payload.occurrence_id
+                && o.blob_sha256.as_deref() == Some(payload.blob_sha256.as_str())
+        });
+        let (section_path, nearby_context) = if let Some(occ) = occ
+            && let Some(section_eid) = occ.section_entity_id.as_deref()
+        {
+            let eid = crate::domain::EntityId::from_string(section_eid.to_owned());
+            if let Some(section_entity) = view.fetch_entities(&[eid])?.into_values().next() {
+                hydrate_occurrence_context(&section_entity, occ)
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        };
+        Ok(Some((file, section_path, nearby_context)))
     });
     let close_res = lease.close();
-    let file_opt = file_opt?;
+    let snapshot_data = snapshot_data?;
     close_res?;
 
-    let Some(file) = file_opt else {
+    let Some((file, section_path, nearby_context)) = snapshot_data else {
         return Err(media_error(
             MediaReadErrorCode::Expired,
             "media handle expired because its source document was removed from the index",
@@ -311,16 +336,61 @@ pub(crate) fn read_media_sync(
         caption: occ.caption.clone(),
         formula_linear: occ.formula_linear.clone(),
         formula_label: occ.formula_label.clone(),
+        section_path,
+        nearby_context,
         location: occ.location.clone(),
     })
 }
 
+/// Hydrate owning section breadcrumb and focused nearby prose from the same snapshot (D16).
+fn hydrate_occurrence_context(
+    entity: &crate::domain::Entity,
+    occ: &crate::domain::MediaOccurrence,
+) -> (Option<String>, Option<String>) {
+    let section_path = match entity.metadata() {
+        Some(crate::domain::EntityMetadata::Word(w)) => w.section_path(),
+        _ => None,
+    };
+    let nearby_context = match entity.content() {
+        crate::domain::Content::Text(text) | crate::domain::Content::Code(text) => {
+            let mut excerpts = Vec::new();
+            for span in &occ.context_span_refs {
+                if span.start < span.end
+                    && span.end <= text.len()
+                    && text.is_char_boundary(span.start)
+                    && text.is_char_boundary(span.end)
+                {
+                    let slice = text[span.clone()].trim();
+                    if !slice.is_empty() {
+                        excerpts.push(slice.to_owned());
+                    }
+                }
+            }
+            if excerpts.is_empty() {
+                None
+            } else {
+                let joined = excerpts.join("\n...\n");
+                let capped = crate::utils::take_utf16(&joined, 600).trim().to_owned();
+                (!capped.is_empty()).then_some(capped)
+            }
+        }
+        _ => None,
+    };
+    (section_path, nearby_context)
+}
+
 /// Build [`crate::api::context::result::ContextMediaItem`]s for an entity and attach
 /// workspace-signed [`crate::storage::media_handle`] tokens when a signing key is available.
+///
+/// When `focus_spans` (entity-local byte ranges of matched/excerpted text) are provided,
+/// attached media are ordered by proximity to the matched evidence so relevant formulas/images
+/// near the hit are prioritized ahead of unrelated earlier media in long chapters (D16).
+#[allow(clippy::too_many_lines)]
 pub(crate) fn context_media_for_entity(
     workspace: Option<&crate::domain::Workspace>,
     file: &crate::domain::FileRecord,
     entity: &crate::domain::Entity,
+    focus_spans: &[std::ops::Range<usize>],
 ) -> Vec<crate::api::context::result::ContextMediaItem> {
     use crate::api::context::result::ContextMediaItem;
     use crate::domain::{Content, EntityMetadata, MediaRenderStatus, Range};
@@ -356,7 +426,17 @@ pub(crate) fn context_media_for_entity(
 
     let mut items = Vec::new();
     if let Some(EntityMetadata::Word(word)) = entity.metadata() {
-        for m in &word.attached_media {
+        let mut ordered: Vec<(usize, &crate::domain::WordAttachedMedia)> =
+            word.attached_media.iter().enumerate().collect();
+        if !focus_spans.is_empty() && ordered.len() > 1 {
+            ordered.sort_by_key(|(orig_idx, m)| {
+                (
+                    anchor_distance_to_focus(m.anchor_byte_offset, focus_spans),
+                    *orig_idx,
+                )
+            });
+        }
+        for (_, m) in ordered {
             items.push(ContextMediaItem {
                 occurrence_id: m.occurrence_id.clone(),
                 kind: m.kind,
@@ -421,6 +501,26 @@ pub(crate) fn context_media_for_entity(
         });
     }
     items
+}
+
+fn anchor_distance_to_focus(
+    anchor: Option<usize>,
+    focus_spans: &[std::ops::Range<usize>],
+) -> usize {
+    let Some(off) = anchor else {
+        return usize::MAX;
+    };
+    focus_spans
+        .iter()
+        .map(|span| {
+            if off < span.start {
+                span.start - off
+            } else {
+                off.saturating_sub(span.end)
+            }
+        })
+        .min()
+        .unwrap_or(usize::MAX)
 }
 
 #[cfg(test)]
@@ -648,5 +748,245 @@ mod tests {
         )
         .expect_err("expired");
         assert!(expired.message().contains("[media:expired]"));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn d16_hit_proximate_media_ordering_and_same_snapshot_context_hydration() {
+        use crate::domain::{
+            Content, Entity, EntityFragment, EntityId, EntityMetadata, FragmentId, Range,
+            WordAttachedMedia, WordDocumentPaginationStatus, WordFieldOrigin, WordMetadata,
+            WordRange, WordSourceMap, WordSourcePart, WordUnitKind,
+        };
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = fs::canonicalize(dir.path()).expect("canon");
+        let layout = WorkspaceLayout::new(&root).expect("layout");
+        fs::create_dir_all(layout.storage_dir()).expect("storage dir");
+        let schema = EmbeddingModelInfo::new(
+            ModelInfo::new("test", "m", [ContentKind::Text], 8).expect("model"),
+            2,
+            EmbeddingMetric::Cosine,
+            Some(512),
+            None,
+        )
+        .expect("schema");
+        let fts = FtsConfig::default();
+        let store = IndexStore::open(WorkspaceIndexStorageOptions::ReadWrite {
+            graph_enabled: false,
+            storage_path: layout.index_dir().into(),
+            embeddings: vec![schema.clone()],
+            fts: fts.clone(),
+        })
+        .expect("store");
+
+        let png = large_png(64, 64);
+        let sha = sha256_hex(&png);
+        BlobStore::new(layout.index_dir())
+            .write_blob(&sha, &png)
+            .expect("write blob");
+
+        let file_id = store
+            .resolve_file_ids(&[PathBuf::from("chapter.docx")])
+            .expect("fid")[0];
+        let section_text = "Early unrelated diagram prose.\n\n".repeat(4)
+            + "Critical rollback derivation immediately before target formula.";
+        let target_off = section_text.find("Critical rollback").expect("target");
+        let map = WordSourceMap {
+            document_start: 0,
+            text_len: section_text.len(),
+            document_pagination: WordDocumentPaginationStatus::Unavailable {
+                reason: WordPageUnavailableReason::PaginationDisabled,
+                detail: None,
+            },
+            parts: vec![WordSourcePart {
+                range: 0..section_text.len(),
+                block_id: 1,
+                origin: WordFieldOrigin::Body,
+                location: LocalPageLocation::Unavailable {
+                    reason: WordPageUnavailableReason::PaginationDisabled,
+                },
+            }],
+        };
+        let range = Range::Word(std::sync::Arc::new(WordRange {
+            unit_ordinal: 0,
+            pages: map.locate(0..section_text.len()).expect("loc").into_aggregate(),
+        }));
+        let content = Content::Text(section_text.clone());
+        let entity_id = EntityId::new(file_id, &content, &range).expect("eid");
+        let frag = EntityFragment::simple(FragmentId::new(&entity_id, 0), Range::Full);
+
+        // Attach 5 early unrelated images + 1 formula anchored right at `target_off`!
+        let mut attached = Vec::new();
+        for i in 0..5usize {
+            attached.push(WordAttachedMedia {
+                occurrence_id: format!("early_img:{i}"),
+                kind: WordMediaKind::Image,
+                blob_sha256: Some(sha.clone()),
+                mime: Some("image/png".to_owned()),
+                width: Some(64),
+                height: Some(64),
+                byte_size: Some(png.len() as u64),
+                alt_text: None,
+                title: None,
+                caption: Some(format!("Early Fig {i}")),
+                formula_linear: None,
+                formula_label: None,
+                location: LocalPageLocation::Unavailable {
+                    reason: WordPageUnavailableReason::PaginationDisabled,
+                },
+                render_status: MediaRenderStatus::Ready,
+                anchor_byte_offset: Some(i * 10),
+            });
+        }
+        attached.push(WordAttachedMedia {
+            occurrence_id: "target_formula".to_owned(),
+            kind: WordMediaKind::Formula,
+            blob_sha256: Some(sha.clone()),
+            mime: Some("image/png".to_owned()),
+            width: Some(64),
+            height: Some(64),
+            byte_size: Some(png.len() as u64),
+            alt_text: None,
+            title: None,
+            caption: None,
+            formula_linear: Some("R = 1 - p".to_owned()),
+            formula_label: Some("(9)".to_owned()),
+            location: LocalPageLocation::Unavailable {
+                reason: WordPageUnavailableReason::PaginationDisabled,
+            },
+            render_status: MediaRenderStatus::Ready,
+            anchor_byte_offset: Some(target_off + 20),
+        });
+        let entity = Entity::new(
+            entity_id.clone(),
+            file_id,
+            range,
+            content,
+            Some(EntityMetadata::Word(WordMetadata {
+                heading: Some("Rollback Math".to_owned()),
+                level: Some(2),
+                scope: Some("Deployment".to_owned()),
+                unit_kind: WordUnitKind::Section,
+                attached_media: attached,
+                ..WordMetadata::default()
+            })),
+            vec![frag.clone()],
+        )
+        .expect("ent")
+        .with_source_map(Some(std::sync::Arc::new(map)))
+        .expect("map");
+
+        let mut file = FileRecord::new(
+            file_id,
+            SourcePath::new("chapter.docx").expect("path"),
+            FileSnapshot {
+                size_bytes: 200,
+                modified_epoch_ms: Some(1),
+                content_hash: Some(sha256_hex(b"chap")),
+            },
+            FileIndexStatus::Indexed {
+                indexed_epoch_ms: 1,
+                entity_count: 1,
+            },
+        )
+        .expect("file");
+        file.set_media_occurrences(vec![MediaOccurrence {
+            occurrence_id: "target_formula".to_owned(),
+            kind: WordMediaKind::Formula,
+            blob_sha256: Some(sha.clone()),
+            mime: Some("image/png".to_owned()),
+            width: Some(64),
+            height: Some(64),
+            byte_size: Some(png.len() as u64),
+            alt_text: None,
+            title: None,
+            caption: None,
+            formula_linear: Some("R = 1 - p".to_owned()),
+            formula_label: Some("(9)".to_owned()),
+            section_entity_id: Some(entity_id.as_str().to_owned()),
+            context_span_refs: std::iter::once(target_off..section_text.len()).collect(),
+            location: LocalPageLocation::Unavailable {
+                reason: WordPageUnavailableReason::PaginationDisabled,
+            },
+            render_status: MediaRenderStatus::Ready,
+            source_part: None,
+        }]);
+        let indexed_frag = crate::storage::types::IndexedFragment {
+            model: "test/m".to_owned(),
+            entity_id: entity_id.clone(),
+            fragment_id: frag.id,
+            fts_text: section_text.clone(),
+            vector: vec![1.0, 0.0],
+        };
+        store
+            .replace_file(&file, std::slice::from_ref(&entity), &[indexed_frag])
+            .expect("commit");
+        store.close().expect("close");
+
+        let gen_id = uuid::Uuid::new_v4().to_string();
+        let ws = Workspace::new(
+            &root,
+            layout.clone(),
+            ScanRules::default(),
+            CURRENT_INDEX_VERSION,
+            Some(gen_id.clone()),
+            1,
+            1,
+            None,
+            IndexState::Enabled(Box::new(
+                IndexDescriptor::new(fts, BTreeMap::new(), BTreeMap::new(), schema, false)
+                    .expect("desc"),
+            )),
+        )
+        .expect("ws");
+        write_workspace_manifest(layout.manifest_path(), &ws).expect("manifest");
+        let key = load_or_create_media_key(&layout).expect("key");
+
+        // 1. D16 hit-proximate ordering: hitting `target_off` puts `target_formula` FIRST (#1),
+        //    ahead of all 5 earlier unrelated images!
+        let ordered = context_media_for_entity(
+            Some(&ws),
+            &file,
+            &entity,
+            std::slice::from_ref(&(target_off..section_text.len())),
+        );
+        assert_eq!(ordered[0].occurrence_id, "target_formula");
+
+        // 2. D16 reverse hydration: reading `target_formula` hydrates `section_path` AND `nearby_context`
+        //    from the same read snapshot!
+        let handle = sign_media_handle(
+            &key,
+            &MediaHandlePayload {
+                workspace_hash: workspace_root_hash(&root),
+                storage_generation: gen_id,
+                file_id: file_id.get(),
+                file_revision: file_revision_tag(&file),
+                occurrence_id: "target_formula".to_owned(),
+                blob_sha256: sha,
+            },
+        )
+        .expect("sign");
+        let media = read_media_sync(
+            &ReadMediaOptions {
+                root: Some(root),
+                handle,
+                rendition: MediaRendition::Preview,
+                max_bytes: None,
+                max_dimension: None,
+            },
+            None,
+        )
+        .expect("read media");
+        assert_eq!(
+            media.section_path.as_deref(),
+            Some("Deployment → Rollback Math")
+        );
+        assert!(
+            media
+                .nearby_context
+                .as_deref()
+                .is_some_and(|c| c.contains("Critical rollback derivation"))
+        );
     }
 }

@@ -26,7 +26,7 @@ use crate::domain::{
     Content, EntityMetadata, EntitySourceMap, LocalPageLocation, MediaEntityRef,
     MediaOccurrence, MediaRenderStatus, Range, WordAttachedMedia, WordEntityHyperlink,
     WordFieldOrigin, WordMediaKind, WordMetadata, WordNoteCitation, WordRange, WordSourceMap,
-    WordSourcePart, WordUnitKind,
+    WordSourcePart, WordTableCellMeta, WordTableMeta, WordUnitKind,
 };
 use crate::extraction::chunking::text_fragments;
 use crate::extraction::sectioning::{Heading, split_sections};
@@ -34,7 +34,7 @@ use crate::extraction::{
     ChunkOptions, ExtractedBlob, ExtractedEntity, ExtractedFragment, ExtractionOutput,
     chunk_options_for_metadata,
 };
-use crate::utils::utf16_len;
+use crate::utils::{take_utf16, utf16_len};
 
 #[cfg(test)]
 pub(crate) use paginator::{
@@ -46,15 +46,32 @@ pub(crate) use service::{WordExtractionPort, WordExtractionService, WordPrepared
 
 const DEFAULT_WORD_CHUNK_CHARS: usize = 3_600;
 const DEFAULT_WORD_CHUNK_OVERLAP_CHARS: usize = 540;
+/// Maximum UTF-16 code units carried by a logical table header `vector_prefix` (D15).
+const MAX_TABLE_HEADER_VECTOR_PREFIX_CHARS: usize = 1_024;
+/// Target byte window around an occurrence anchor for focused `context_span_refs` (D16).
+const MAX_CONTEXT_SPAN_REF_BYTES: usize = 800;
 
-/// Extracted canonical text, provenance parts, headings, media anchors, and table spans
+/// Full structured table provenance collected during document assembly (D14).
+#[derive(Clone, Debug)]
+struct AssembledTableInfo {
+    table_id: u32,
+    col_count: u32,
+    logical_header_rows: u32,
+    parent_cell: Option<(u32, u32, u32)>,
+    doc_span: ByteSpan<usize>,
+    header_doc_span: Option<ByteSpan<usize>>,
+    row_spans: Vec<(u32, bool, ByteSpan<usize>)>,
+    cells: Vec<WordTableCellMeta>,
+}
+
+/// Extracted canonical text, provenance parts, headings, media anchors, and structured tables
 /// assembled from one [`WordPreparedSource`].
 struct AssembledWordDoc {
     text: String,
     parts: Vec<WordSourcePart>,
     headings: Vec<Heading>,
-    /// Table body spans inside `text` that have a logical header row prefix for vector fragments.
-    table_header_spans: Vec<(ByteSpan<usize>, String, u32, u32)>,
+    /// Structured tables (including nested child tables) with doc-relative byte spans (D14).
+    tables: Vec<AssembledTableInfo>,
     /// Preserved external hyperlinks positioned in main document `text` (D13).
     hyperlinks: Vec<WordEntityHyperlink>,
     /// Preserved footnote/endnote citation sites positioned in main document `text` (D13).
@@ -72,6 +89,7 @@ struct AssembledWordNote {
     is_endnote: bool,
     text: String,
     parts: Vec<WordSourcePart>,
+    tables: Vec<AssembledTableInfo>,
     hyperlinks: Vec<WordEntityHyperlink>,
     /// Indices into `AssembledWordDoc::occurrences` belonging to this note.
     occurrence_indices: Vec<(usize, Option<usize>)>,
@@ -81,8 +99,8 @@ struct PositionedOccurrence {
     occurrence: MediaOccurrence,
     /// Anchor offset in assembled `text` (`None` for orphan/image-only docs with empty text).
     doc_byte_offset: Option<usize>,
-    /// Optional caption text discovered from an adjacent paragraph (e.g. `Figure 1:` / `图 1`).
-    nearby_context: Option<String>,
+    /// Owning section breadcrumb (`scope → heading`) populated during section/note binding (D16 / D22).
+    owner_section_path: Option<String>,
 }
 
 type CitingSectionInfo = (Option<String>, Option<usize>, Option<String>);
@@ -157,31 +175,40 @@ pub(crate) fn extract(
             };
             source_map.validate(&section_text)?;
 
-            // Collect media occurrences anchored inside this section span.
+            // Collect media occurrences anchored inside this section span with focused nearby
+            // paragraph span references rather than whole-section spans (D16).
+            let sec_path = format_section_path(scope.as_deref(), heading.as_deref());
             let mut attached_media = Vec::new();
             for pos_occ in &mut assembled.occurrences {
                 if let Some(off) = pos_occ.doc_byte_offset
                     && off >= trimmed_span.start
                     && off <= trimmed_span.end
                 {
-                    let local_off = off.saturating_sub(trimmed_span.start);
-                    pos_occ.occurrence.context_span_refs.push(0..section_text.len());
+                    let local_off = off.saturating_sub(trimmed_span.start).min(section_text.len());
+                    let ctx_span = focused_context_span(&section_text, local_off);
+                    if !ctx_span.is_empty()
+                        && !pos_occ.occurrence.context_span_refs.contains(&ctx_span)
+                    {
+                        pos_occ.occurrence.context_span_refs.push(ctx_span);
+                    }
+                    if pos_occ.owner_section_path.is_none() {
+                        pos_occ.owner_section_path.clone_from(&sec_path);
+                    }
                     attached_media.push(to_attached_media(&pos_occ.occurrence, Some(local_off)));
                 }
             }
 
-            // Check if this section overlaps a single table with logical header rows.
-            let overlapping_tables: Vec<_> = assembled
-                .table_header_spans
+            // Rebase ALL overlapping structured tables (including multi-table sections, merges,
+            // and nested child tables) into entity-local coordinates (D14).
+            let section_tables = rebase_tables(&assembled.tables, &trimmed_span, section_text.len());
+            let top_level_tables: Vec<&WordTableMeta> = section_tables
                 .iter()
-                .filter(|(t_span, _, _, _)| {
-                    t_span.start < trimmed_span.end && trimmed_span.start < t_span.end
-                })
+                .filter(|t| t.parent_cell.is_none())
                 .collect();
-            let (table_id, logical_header_rows) = if overlapping_tables.len() == 1 {
+            let (table_id, logical_header_rows) = if top_level_tables.len() == 1 {
                 (
-                    Some(overlapping_tables[0].2),
-                    Some(overlapping_tables[0].3),
+                    Some(top_level_tables[0].table_id),
+                    Some(top_level_tables[0].logical_header_rows),
                 )
             } else {
                 (None, None)
@@ -217,10 +244,12 @@ pub(crate) fn extract(
                 heading,
                 level,
                 scope,
+                owner_section_path: None,
                 unit_kind,
                 retrieval_only: false,
                 table_id,
                 logical_header_rows,
+                tables: section_tables.clone(),
                 attached_media,
                 hyperlinks: section_hyperlinks,
                 note_citations: section_note_citations,
@@ -230,26 +259,13 @@ pub(crate) fn extract(
 
             let (content_max, content_overlap) =
                 chunk_options_for_metadata(max_chars, overlap_chars, Some(&metadata));
-            let mut fragments = text_fragments(&section_text, content_max, content_overlap);
-
-            // Attach logical table header `vector_prefix` to body-row fragments inside tables
-            // without duplicating header text into canonical `Content::Text`!
-            for frag in &mut fragments {
-                let f_start = match &frag.range {
-                    Range::Full => trimmed_span.start,
-                    Range::Byte(br) => {
-                        trimmed_span.start + usize::try_from(br.start_offset()).unwrap_or(0)
-                    }
-                    _ => continue,
-                };
-                if let Some((_, header_prefix, _, _)) =
-                    overlapping_tables.iter().find(|(t_span, _, _, _)| {
-                        f_start > t_span.start && f_start < t_span.end
-                    })
-                {
-                    frag.vector_prefix = Some(header_prefix.clone());
-                }
-            }
+            let fragments = word_structure_fragments(
+                &section_text,
+                &source_map,
+                &section_tables,
+                content_max,
+                content_overlap,
+            );
 
             let pages = source_map.locate(0..section_text.len())?.into_aggregate();
             let range = Range::Word(Arc::new(WordRange {
@@ -294,16 +310,26 @@ pub(crate) fn extract(
             .get(&(note.is_endnote, note.note_id))
             .cloned()
             .unwrap_or((None, None, None));
+        let note_sec_path = format_section_path(scope.as_deref(), heading.as_deref());
 
         let mut attached_media = Vec::new();
         for &(occ_idx, local_off_raw) in &note.occurrence_indices {
             if let Some(pos_occ) = assembled.occurrences.get_mut(occ_idx) {
                 let local_off = local_off_raw
                     .map(|off| off.saturating_sub(trimmed_span.start).min(note_text.len()));
-                pos_occ.occurrence.context_span_refs.push(0..note_text.len());
+                let ctx_span = focused_context_span(&note_text, local_off.unwrap_or(0));
+                if !ctx_span.is_empty()
+                    && !pos_occ.occurrence.context_span_refs.contains(&ctx_span)
+                {
+                    pos_occ.occurrence.context_span_refs.push(ctx_span);
+                }
+                if pos_occ.owner_section_path.is_none() {
+                    pos_occ.owner_section_path.clone_from(&note_sec_path);
+                }
                 attached_media.push(to_attached_media(&pos_occ.occurrence, local_off));
             }
         }
+        let note_tables = rebase_tables(&note.tables, &trimmed_span, note_text.len());
         let note_hyperlinks: Vec<WordEntityHyperlink> = note
             .hyperlinks
             .iter()
@@ -324,10 +350,12 @@ pub(crate) fn extract(
             heading,
             level,
             scope,
+            owner_section_path: None,
             unit_kind,
             retrieval_only: false,
             table_id: None,
             logical_header_rows: None,
+            tables: note_tables.clone(),
             attached_media,
             hyperlinks: note_hyperlinks,
             note_citations: Vec::new(),
@@ -336,7 +364,13 @@ pub(crate) fn extract(
         });
         let (content_max, content_overlap) =
             chunk_options_for_metadata(max_chars, overlap_chars, Some(&metadata));
-        let fragments = text_fragments(&note_text, content_max, content_overlap);
+        let fragments = word_structure_fragments(
+            &note_text,
+            &source_map,
+            &note_tables,
+            content_max,
+            content_overlap,
+        );
         let pages = source_map.locate(0..note_text.len())?.into_aggregate();
         let range = Range::Word(Arc::new(WordRange {
             unit_ordinal,
@@ -355,7 +389,7 @@ pub(crate) fn extract(
     // --- Media & Formula Entities (v2.2 §5.2 four-layer representation) ---
     for pos_occ in &assembled.occurrences {
         let occ = &pos_occ.occurrence;
-        let proxy_text = build_media_proxy_text(occ, pos_occ.nearby_context.as_deref());
+        let proxy_text = build_media_proxy_text(occ);
 
         if multimodal_enabled {
             // Multimodal workspace: emit visual `Content::MediaRef` (zero inline bytes!) for every
@@ -395,6 +429,7 @@ pub(crate) fn extract(
                     source_map: None,
                     content: Content::MediaRef(media_ref),
                     metadata: Some(EntityMetadata::Word(WordMetadata {
+                        owner_section_path: pos_occ.owner_section_path.clone(),
                         unit_kind,
                         attached_media: vec![to_attached_media(occ, None)],
                         pagination_status: Some(source.pagination.document_status.clone()),
@@ -409,6 +444,7 @@ pub(crate) fn extract(
                     &mut entities,
                     &mut unit_ordinal,
                     occ,
+                    pos_occ.owner_section_path.clone(),
                     text,
                     &source.pagination.document_status,
                 );
@@ -416,13 +452,14 @@ pub(crate) fn extract(
         } else {
             // Text-only workspace (T22):
             // - Never emit visual `Content::MediaRef`.
-            // - Emit retrieval-only text proxy ONLY when alt-text / title / OMML linear text exists.
+            // - Emit retrieval-only text proxy ONLY when alt-text / title / caption / OMML linear text exists.
             // - Uncaptioned image with no alt text produces ZERO entities (retained solely in `media_occurrences`!).
             if let Some(text) = proxy_text {
                 emit_text_media_proxy(
                     &mut entities,
                     &mut unit_ordinal,
                     occ,
+                    pos_occ.owner_section_path.clone(),
                     text,
                     &source.pagination.document_status,
                 );
@@ -448,6 +485,7 @@ fn emit_text_media_proxy(
     entities: &mut Vec<ExtractedEntity>,
     unit_ordinal: &mut u32,
     occ: &MediaOccurrence,
+    owner_section_path: Option<String>,
     proxy_text: String,
     pagination_status: &crate::domain::WordDocumentPaginationStatus,
 ) {
@@ -482,6 +520,7 @@ fn emit_text_media_proxy(
         source_map: Some(EntitySourceMap::Word(Arc::new(source_map))),
         content: Content::Text(proxy_text),
         metadata: Some(EntityMetadata::Word(WordMetadata {
+            owner_section_path,
             unit_kind: WordUnitKind::MediaProxy,
             retrieval_only: true, // Skipped by `--rg` literal search per T13!
             attached_media: vec![to_attached_media(occ, None)],
@@ -496,7 +535,10 @@ fn emit_text_media_proxy(
     });
 }
 
-fn build_media_proxy_text(occ: &MediaOccurrence, nearby: Option<&str>) -> Option<String> {
+/// Build native proxy text for a media or formula occurrence without duplicating shared
+/// adjacent section prose into multiple formula FTS documents (D16).
+/// Adjacent prose is linked via focused `context_span_refs` and hydrated on demand.
+fn build_media_proxy_text(occ: &MediaOccurrence) -> Option<String> {
     let mut parts = Vec::new();
     match occ.kind {
         WordMediaKind::Formula => {
@@ -532,12 +574,6 @@ fn build_media_proxy_text(occ: &MediaOccurrence, nearby: Option<&str>) -> Option
     if parts.is_empty() {
         return None;
     }
-    if let Some(ctx) = nearby
-        && !ctx.trim().is_empty()
-        && !parts.iter().any(|p| p == ctx.trim())
-    {
-        parts.push(ctx.trim().to_owned());
-    }
     Some(parts.join(" — "))
 }
 
@@ -569,7 +605,7 @@ fn assemble_document(source: &WordPreparedSource) -> AssembledWordDoc {
     let mut text = String::new();
     let mut parts: Vec<WordSourcePart> = Vec::new();
     let mut headings: Vec<Heading> = Vec::new();
-    let mut table_header_spans: Vec<(ByteSpan<usize>, String, u32, u32)> = Vec::new();
+    let mut tables: Vec<AssembledTableInfo> = Vec::new();
     let mut hyperlinks: Vec<WordEntityHyperlink> = Vec::new();
     let mut note_citations: Vec<WordNoteCitation> = Vec::new();
     let mut occurrences: Vec<PositionedOccurrence> = Vec::new();
@@ -583,7 +619,7 @@ fn assemble_document(source: &WordPreparedSource) -> AssembledWordDoc {
             text: &mut text,
             parts: &mut parts,
             headings: &mut headings,
-            table_header_spans: &mut table_header_spans,
+            tables: &mut tables,
             hyperlinks: &mut hyperlinks,
             note_citations: &mut note_citations,
             occurrences: &mut occurrences,
@@ -605,7 +641,7 @@ fn assemble_document(source: &WordPreparedSource) -> AssembledWordDoc {
             let mut note_text = String::new();
             let mut note_parts = Vec::new();
             let mut note_headings = Vec::new();
-            let mut note_table_headers = Vec::new();
+            let mut note_tables = Vec::new();
             let mut note_hyperlinks = Vec::new();
             let mut note_cites = Vec::new();
             let occ_start = occurrences.len();
@@ -615,7 +651,7 @@ fn assemble_document(source: &WordPreparedSource) -> AssembledWordDoc {
                     text: &mut note_text,
                     parts: &mut note_parts,
                     headings: &mut note_headings,
-                    table_header_spans: &mut note_table_headers,
+                    tables: &mut note_tables,
                     hyperlinks: &mut note_hyperlinks,
                     note_citations: &mut note_cites,
                     occurrences: &mut occurrences,
@@ -637,6 +673,7 @@ fn assemble_document(source: &WordPreparedSource) -> AssembledWordDoc {
                     is_endnote,
                     text: note_text,
                     parts: note_parts,
+                    tables: note_tables,
                     hyperlinks: note_hyperlinks,
                     occurrence_indices: occ_indices,
                 });
@@ -648,7 +685,7 @@ fn assemble_document(source: &WordPreparedSource) -> AssembledWordDoc {
         text,
         parts,
         headings,
-        table_header_spans,
+        tables,
         hyperlinks,
         note_citations,
         notes,
@@ -662,7 +699,7 @@ struct AssembleCtx<'a> {
     text: &'a mut String,
     parts: &'a mut Vec<WordSourcePart>,
     headings: &'a mut Vec<Heading>,
-    table_header_spans: &'a mut Vec<(ByteSpan<usize>, String, u32, u32)>,
+    tables: &'a mut Vec<AssembledTableInfo>,
     hyperlinks: &'a mut Vec<WordEntityHyperlink>,
     note_citations: &'a mut Vec<WordNoteCitation>,
     occurrences: &'a mut Vec<PositionedOccurrence>,
@@ -694,6 +731,26 @@ impl AssembleCtx<'_> {
     }
 }
 
+struct ParagraphEmitInfo {
+    body_text_start: usize,
+    leading_trim: usize,
+    trimmed_len: usize,
+    fallback_offset: Option<usize>,
+}
+
+impl ParagraphEmitInfo {
+    fn anchor_offset(&self, para_byte_offset: usize) -> Option<usize> {
+        if self.trimmed_len == 0 {
+            self.fallback_offset
+        } else {
+            let rel = para_byte_offset
+                .saturating_sub(self.leading_trim)
+                .min(self.trimmed_len);
+            Some(self.body_text_start + rel)
+        }
+    }
+}
+
 fn visit_top_blocks(
     blocks: &[WordBlock],
     in_subcontainer: bool,
@@ -708,7 +765,7 @@ fn visit_top_blocks(
                 let loc = ctx.source.pagination.location_for_block(bid);
 
                 let nearby_caption = detect_adjacent_caption(blocks, idx);
-                let anchor_offset = emit_paragraph(
+                let emit_info = emit_paragraph(
                     p,
                     bid,
                     &loc,
@@ -717,11 +774,13 @@ fn visit_top_blocks(
                     ctx,
                 );
 
-                // Register visible non-hidden embedded image occurrences anchored in this paragraph.
+                // Register visible non-hidden embedded image occurrences at their EXACT
+                // adjusted paragraph byte offset (D16).
                 for anchor in &p.media {
                     if anchor.hidden {
                         continue;
                     }
+                    let anchor_offset = emit_info.anchor_offset(anchor.para_byte_offset);
                     register_image_anchor(
                         anchor,
                         anchor_offset,
@@ -741,8 +800,7 @@ fn visit_top_blocks(
                 } else {
                     Some(ctx.text.len())
                 };
-                let nearby = detect_adjacent_text(blocks, idx);
-                register_formula_occurrence(formula, anchor_offset, nearby.as_deref(), ctx);
+                register_formula_occurrence(formula, anchor_offset, ctx);
                 let _ = bid;
             }
             WordBlock::TextBox { blocks: inner, .. } => {
@@ -760,7 +818,7 @@ fn emit_paragraph(
     in_subcontainer: bool,
     default_origin: WordFieldOrigin,
     ctx: &mut AssembleCtx<'_>,
-) -> Option<usize> {
+) -> ParagraphEmitInfo {
     let leading_trim = p.text.len().saturating_sub(p.text.trim_start().len());
     let trimmed = p.text.trim();
     if trimmed.is_empty() {
@@ -779,7 +837,12 @@ fn emit_paragraph(
                 byte_offset: cite_off,
             });
         }
-        return (!ctx.text.is_empty()).then_some(ctx.text.len());
+        return ParagraphEmitInfo {
+            body_text_start: cite_off,
+            leading_trim,
+            trimmed_len: 0,
+            fallback_offset: (!ctx.text.is_empty()).then_some(cite_off),
+        };
     }
 
     let previous_end = ctx.append_block_separator();
@@ -872,7 +935,12 @@ fn emit_paragraph(
         });
     }
 
-    Some(start)
+    ParagraphEmitInfo {
+        body_text_start,
+        leading_trim,
+        trimmed_len: trimmed.len(),
+        fallback_offset: Some(start),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -982,11 +1050,20 @@ struct CellSegment {
 
 #[derive(Default)]
 struct CollectedCell {
+    row_index: u32,
+    col_index: u32,
+    row_span: u32,
+    col_span: u32,
+    merged_master: Option<(u32, u32)>,
     segments: Vec<CellSegment>,
-    media: Vec<WordMediaAnchor>,
-    formulas: Vec<WordFormulaBlock>,
+    /// Cell-relative `(anchor, byte_offset)` (D16).
+    media: Vec<(WordMediaAnchor, usize)>,
+    /// Cell-relative `(formula, byte_offset)` (D16).
+    formulas: Vec<(WordFormulaBlock, usize)>,
     hyperlinks: Vec<(usize, usize, String)>,
     note_citations: Vec<(i64, bool, usize)>,
+    /// Nested child tables recorded with cell-relative spans (D14).
+    nested_tables: Vec<AssembledTableInfo>,
 }
 
 impl CollectedCell {
@@ -995,34 +1072,70 @@ impl CollectedCell {
             .iter()
             .any(|seg| !seg.is_space && !seg.text.trim().is_empty())
     }
+
+    fn current_byte_len(&self) -> usize {
+        self.segments.iter().map(|s| s.text.len()).sum()
+    }
+}
+
+struct CollectedRow {
+    row_index: u32,
+    is_logical_header: bool,
+    cells: Vec<CollectedCell>,
 }
 
 #[allow(clippy::too_many_lines)]
 fn emit_table(table: &WordTable, ctx: &mut AssembleCtx<'_>) {
     // Collect per-cell segments in exact block-ID lockstep with `paginator::collect_block_alignment_units`.
     // Block formulas inside cells are NEVER concatenated into canonical cell text (D04).
-    let mut collected_rows: Vec<(bool, Vec<CollectedCell>)> = Vec::with_capacity(table.rows.len());
+    let mut collected_rows: Vec<CollectedRow> = Vec::with_capacity(table.rows.len());
     for row in &table.rows {
-        let mut cells = Vec::new();
+        let mut cells = Vec::with_capacity(row.cells.len());
         for cell in &row.cells {
             if cell.merged_master.is_some() {
+                // Keep continuation cell coordinate metadata for D14 without duplicating master text.
+                cells.push(CollectedCell {
+                    row_index: cell.row_index,
+                    col_index: cell.col_index,
+                    row_span: cell.row_span,
+                    col_span: cell.col_span,
+                    merged_master: cell.merged_master,
+                    ..CollectedCell::default()
+                });
                 continue;
             }
-            let mut collected = CollectedCell::default();
-            collect_cell_segments(&cell.blocks, ctx.source, ctx.next_block_id, &mut collected);
+            let mut collected = CollectedCell {
+                row_index: cell.row_index,
+                col_index: cell.col_index,
+                row_span: cell.row_span,
+                col_span: cell.col_span,
+                merged_master: None,
+                ..CollectedCell::default()
+            };
+            collect_cell_segments(
+                &cell.blocks,
+                Some((table.table_id, cell.row_index, cell.col_index)),
+                ctx.source,
+                ctx.next_block_id,
+                &mut collected,
+            );
             cells.push(collected);
         }
-        collected_rows.push((row.is_logical_header, cells));
+        collected_rows.push(CollectedRow {
+            row_index: row.row_index,
+            is_logical_header: row.is_logical_header,
+            cells,
+        });
     }
 
     let any_visible_row = collected_rows
         .iter()
-        .any(|(_, cells)| cells.iter().any(CollectedCell::has_visible_text));
+        .any(|row| row.cells.iter().any(CollectedCell::has_visible_text));
 
     if !any_visible_row {
         let fallback_offset = (!ctx.text.is_empty()).then_some(ctx.text.len());
-        for (_, cells) in &collected_rows {
-            for cell in cells {
+        for row in &collected_rows {
+            for cell in &row.cells {
                 register_cell_attachments(cell, fallback_offset, ctx);
             }
         }
@@ -1031,14 +1144,18 @@ fn emit_table(table: &WordTable, ctx: &mut AssembleCtx<'_>) {
 
     let _ = ctx.append_block_separator();
     let table_start = ctx.text.len();
-    let mut header_lines = Vec::new();
+    let mut header_start: Option<usize> = None;
+    let mut header_end: Option<usize> = None;
+    let mut row_spans: Vec<(u32, bool, ByteSpan<usize>)> = Vec::new();
+    let mut cell_metas: Vec<WordTableCellMeta> = Vec::new();
+    let mut nested_to_push: Vec<AssembledTableInfo> = Vec::new();
     let mut emitted_row_count = 0usize;
 
-    for (is_header, cells) in &collected_rows {
-        let row_has_text = cells.iter().any(CollectedCell::has_visible_text);
+    for row in &collected_rows {
+        let row_has_text = row.cells.iter().any(CollectedCell::has_visible_text);
         if !row_has_text {
             let off = Some(ctx.text.len());
-            for cell in cells {
+            for cell in &row.cells {
                 register_cell_attachments(cell, off, ctx);
             }
             continue;
@@ -1052,42 +1169,113 @@ fn emit_table(table: &WordTable, ctx: &mut AssembleCtx<'_>) {
         // Framing pipes are marked `WordFieldOrigin::SyntheticSeparator` so they never fabricate
         // verbatim text hits or borrow real cell page numbers (D04).
         push_synthetic_separator("| ", ctx);
-        for (ci, cell) in cells.iter().enumerate() {
-            if ci > 0 {
+        let mut rendered_cell_idx = 0usize;
+        for cell in &row.cells {
+            if cell.merged_master.is_some() {
+                // Record vertical-merge continuation cell coordinates in structured table metadata (D14).
+                cell_metas.push(WordTableCellMeta {
+                    row_index: cell.row_index,
+                    col_index: cell.col_index,
+                    row_span: cell.row_span,
+                    col_span: cell.col_span,
+                    merged_master: cell.merged_master,
+                    is_logical_header: row.is_logical_header,
+                    start: row_start,
+                    end: row_start,
+                });
+                continue;
+            }
+            if rendered_cell_idx > 0 {
                 push_synthetic_separator(" | ", ctx);
             }
+            rendered_cell_idx += 1;
             let cell_doc_start = ctx.text.len();
             for seg in &cell.segments {
                 let s = ctx.text.len();
                 ctx.text.push_str(&seg.text);
                 let e = ctx.text.len();
-                if !seg.is_space && !seg.text.trim().is_empty() {
+                if !seg.text.trim().is_empty() {
+                    let origin = if seg.is_space || seg.block_id == 0 {
+                        WordFieldOrigin::SyntheticSeparator
+                    } else {
+                        WordFieldOrigin::TableCell
+                    };
                     ctx.parts.push(WordSourcePart {
                         range: s..e,
                         block_id: seg.block_id,
-                        origin: WordFieldOrigin::TableCell,
+                        origin,
                         location: seg.location.clone(),
                     });
                 }
+            }
+            let cell_doc_end = ctx.text.len();
+            cell_metas.push(WordTableCellMeta {
+                row_index: cell.row_index,
+                col_index: cell.col_index,
+                row_span: cell.row_span,
+                col_span: cell.col_span,
+                merged_master: None,
+                is_logical_header: row.is_logical_header,
+                start: cell_doc_start,
+                end: cell_doc_end,
+            });
+            for nested in &cell.nested_tables {
+                nested_to_push.push(shift_assembled_table(nested, cell_doc_start));
             }
             register_cell_attachments(cell, Some(cell_doc_start), ctx);
         }
         push_synthetic_separator(" |", ctx);
         let row_end = ctx.text.len();
+        row_spans.push((row.row_index, row.is_logical_header, row_start..row_end));
 
-        if *is_header {
-            header_lines.push(ctx.text[row_start..row_end].to_owned());
+        if row.is_logical_header {
+            if header_start.is_none() {
+                header_start = Some(row_start);
+            }
+            header_end = Some(row_end);
         }
     }
     let table_end = ctx.text.len();
+    let header_doc_span = header_start.zip(header_end).map(|(s, e)| s..e);
 
-    if !header_lines.is_empty() {
-        ctx.table_header_spans.push((
-            table_start..table_end,
-            header_lines.join("\n"),
-            table.table_id,
-            table.logical_header_rows,
-        ));
+    ctx.tables.push(AssembledTableInfo {
+        table_id: table.table_id,
+        col_count: table.col_count,
+        logical_header_rows: table.logical_header_rows,
+        parent_cell: table.parent_cell,
+        doc_span: table_start..table_end,
+        header_doc_span,
+        row_spans,
+        cells: cell_metas,
+    });
+    ctx.tables.extend(nested_to_push);
+}
+
+fn shift_assembled_table(t: &AssembledTableInfo, offset: usize) -> AssembledTableInfo {
+    AssembledTableInfo {
+        table_id: t.table_id,
+        col_count: t.col_count,
+        logical_header_rows: t.logical_header_rows,
+        parent_cell: t.parent_cell,
+        doc_span: (t.doc_span.start + offset)..(t.doc_span.end + offset),
+        header_doc_span: t
+            .header_doc_span
+            .as_ref()
+            .map(|r| (r.start + offset)..(r.end + offset)),
+        row_spans: t
+            .row_spans
+            .iter()
+            .map(|(ri, h, r)| (*ri, *h, (r.start + offset)..(r.end + offset)))
+            .collect(),
+        cells: t
+            .cells
+            .iter()
+            .map(|c| WordTableCellMeta {
+                start: c.start + offset,
+                end: c.end + offset,
+                ..c.clone()
+            })
+            .collect(),
     }
 }
 
@@ -1127,19 +1315,22 @@ fn register_cell_attachments(
             byte_offset: base + rel_off,
         });
     }
-    for anchor in &cell.media {
+    for (anchor, rel_off) in &cell.media {
         if !anchor.hidden {
-            register_image_anchor(anchor, cell_doc_start, None, ctx);
+            let off = cell_doc_start.map(|b| b + *rel_off);
+            register_image_anchor(anchor, off, None, ctx);
         }
     }
-    for formula in &cell.formulas {
-        register_formula_occurrence(formula, cell_doc_start, None, ctx);
+    for (formula, rel_off) in &cell.formulas {
+        let off = cell_doc_start.map(|b| b + *rel_off);
+        register_formula_occurrence(formula, off, ctx);
     }
 }
 
 #[allow(clippy::too_many_lines)]
 fn collect_cell_segments(
     blocks: &[WordBlock],
+    parent_cell: Option<(u32, u32, u32)>,
     source: &WordPreparedSource,
     next_block_id: &mut u32,
     out: &mut CollectedCell,
@@ -1151,8 +1342,10 @@ fn collect_cell_segments(
                 *next_block_id = next_block_id.saturating_add(1);
                 let leading_trim = p.text.len().saturating_sub(p.text.trim_start().len());
                 let trimmed = p.text.trim();
-                let cell_byte_before: usize = out.segments.iter().map(|s| s.text.len()).sum();
-                if !trimmed.is_empty() {
+                let cell_byte_before = out.current_byte_len();
+                let para_rel_start = if trimmed.is_empty() {
+                    cell_byte_before
+                } else {
                     if out.has_visible_text() {
                         out.segments.push(CellSegment {
                             text: " ".to_owned(),
@@ -1163,7 +1356,7 @@ fn collect_cell_segments(
                             is_space: true,
                         });
                     }
-                    let para_rel_start: usize = out.segments.iter().map(|s| s.text.len()).sum();
+                    let rel_start = out.current_byte_len();
                     let trim_end = leading_trim + trimmed.len();
                     let fallback = source.pagination.location_for_block(bid);
                     if let Some(subspans) = source.pagination.subspans_for_block(bid)
@@ -1219,13 +1412,13 @@ fn collect_cell_segments(
                         });
                     }
                     for link in &p.hyperlinks {
-                        let s = para_rel_start
+                        let s = rel_start
                             + link
                                 .text_range
                                 .0
                                 .saturating_sub(leading_trim)
                                 .min(trimmed.len());
-                        let e = para_rel_start
+                        let e = rel_start
                             + link
                                 .text_range
                                 .1
@@ -1235,43 +1428,121 @@ fn collect_cell_segments(
                             out.hyperlinks.push((s, e, link.url.clone()));
                         }
                     }
-                }
+                    rel_start
+                };
                 for fn_ref in &p.footnote_refs {
-                    out.note_citations.push((fn_ref.id, false, cell_byte_before));
+                    let rel = para_rel_start
+                        + fn_ref
+                            .para_byte_offset
+                            .saturating_sub(leading_trim)
+                            .min(trimmed.len());
+                    out.note_citations.push((fn_ref.id, false, rel));
                 }
                 for en_ref in &p.endnote_refs {
-                    out.note_citations.push((en_ref.id, true, cell_byte_before));
+                    let rel = para_rel_start
+                        + en_ref
+                            .para_byte_offset
+                            .saturating_sub(leading_trim)
+                            .min(trimmed.len());
+                    out.note_citations.push((en_ref.id, true, rel));
                 }
-                out.media.extend(p.media.iter().cloned());
+                for anchor in &p.media {
+                    let rel = para_rel_start
+                        + anchor
+                            .para_byte_offset
+                            .saturating_sub(leading_trim)
+                            .min(trimmed.len());
+                    out.media.push((anchor.clone(), rel));
+                }
             }
             WordBlock::Table(nested) => {
+                // Record nested table structured coordinates & cell spans (D14)!
+                let nested_start = out.current_byte_len();
+                let mut nested_rows = Vec::new();
+                let mut nested_cells = Vec::new();
+                let mut nested_header_start: Option<usize> = None;
+                let mut nested_header_end: Option<usize> = None;
                 for r in &nested.rows {
+                    let row_start = out.current_byte_len();
                     let mut first_cell = true;
                     for c in &r.cells {
-                        if c.merged_master.is_none() {
-                            if !first_cell && out.has_visible_text() {
-                                out.segments.push(CellSegment {
-                                    text: "; ".to_owned(),
-                                    block_id: 0,
-                                    location: LocalPageLocation::Unavailable {
-                                        reason: crate::domain::WordPageUnavailableReason::NoTextEvidence,
-                                    },
-                                    is_space: true,
-                                });
+                        if c.merged_master.is_some() {
+                            nested_cells.push(WordTableCellMeta {
+                                row_index: c.row_index,
+                                col_index: c.col_index,
+                                row_span: c.row_span,
+                                col_span: c.col_span,
+                                merged_master: c.merged_master,
+                                is_logical_header: r.is_logical_header,
+                                start: row_start,
+                                end: row_start,
+                            });
+                            continue;
+                        }
+                        if !first_cell && out.has_visible_text() {
+                            out.segments.push(CellSegment {
+                                text: "; ".to_owned(),
+                                block_id: 0,
+                                location: LocalPageLocation::Unavailable {
+                                    reason: crate::domain::WordPageUnavailableReason::NoTextEvidence,
+                                },
+                                is_space: true,
+                            });
+                        }
+                        first_cell = false;
+                        let nc_start = out.current_byte_len();
+                        collect_cell_segments(
+                            &c.blocks,
+                            Some((nested.table_id, c.row_index, c.col_index)),
+                            source,
+                            next_block_id,
+                            out,
+                        );
+                        let nc_end = out.current_byte_len();
+                        nested_cells.push(WordTableCellMeta {
+                            row_index: c.row_index,
+                            col_index: c.col_index,
+                            row_span: c.row_span,
+                            col_span: c.col_span,
+                            merged_master: None,
+                            is_logical_header: r.is_logical_header,
+                            start: nc_start,
+                            end: nc_end,
+                        });
+                    }
+                    let row_end = out.current_byte_len();
+                    if row_end > row_start {
+                        nested_rows.push((r.row_index, r.is_logical_header, row_start..row_end));
+                        if r.is_logical_header {
+                            if nested_header_start.is_none() {
+                                nested_header_start = Some(row_start);
                             }
-                            first_cell = false;
-                            collect_cell_segments(&c.blocks, source, next_block_id, out);
+                            nested_header_end = Some(row_end);
                         }
                     }
                 }
+                let nested_end = out.current_byte_len();
+                out.nested_tables.push(AssembledTableInfo {
+                    table_id: nested.table_id,
+                    col_count: nested.col_count,
+                    logical_header_rows: nested.logical_header_rows,
+                    parent_cell: nested.parent_cell.or(parent_cell),
+                    doc_span: nested_start..nested_end,
+                    header_doc_span: nested_header_start
+                        .zip(nested_header_end)
+                        .map(|(s, e)| s..e),
+                    row_spans: nested_rows,
+                    cells: nested_cells,
+                });
             }
             WordBlock::Formula(f) => {
                 *next_block_id = next_block_id.saturating_add(1);
                 // Display formulas inside cells NEVER enter canonical cell text (D04)!
-                out.formulas.push(f.clone());
+                let rel = out.current_byte_len();
+                out.formulas.push((f.clone(), rel));
             }
             WordBlock::TextBox { blocks: inner, .. } => {
-                collect_cell_segments(inner, source, next_block_id, out);
+                collect_cell_segments(inner, parent_cell, source, next_block_id, out);
             }
         }
     }
@@ -1358,14 +1629,13 @@ fn register_image_anchor(
             source_part: Some(anchor.part_path.clone()),
         },
         doc_byte_offset,
-        nearby_context: nearby_caption.map(str::to_owned),
+        owner_section_path: None,
     });
 }
 
 fn register_formula_occurrence(
     formula: &WordFormulaBlock,
     doc_byte_offset: Option<usize>,
-    nearby: Option<&str>,
     ctx: &mut AssembleCtx<'_>,
 ) {
     let location = ctx.source.pagination.location_for_media(&formula.occurrence_id);
@@ -1426,7 +1696,7 @@ fn register_formula_occurrence(
             source_part: None,
         },
         doc_byte_offset,
-        nearby_context: nearby.map(str::to_owned),
+        owner_section_path: None,
     });
 }
 
@@ -1515,24 +1785,6 @@ fn detect_adjacent_caption(blocks: &[WordBlock], idx: usize) -> Option<String> {
     None
 }
 
-fn detect_adjacent_text(blocks: &[WordBlock], idx: usize) -> Option<String> {
-    if idx > 0
-        && let Some(WordBlock::Paragraph(prev)) = blocks.get(idx - 1)
-    {
-        let t = prev.text.trim();
-        if !t.is_empty() {
-            return Some(t.chars().take(160).collect());
-        }
-    }
-    if let Some(WordBlock::Paragraph(next)) = blocks.get(idx + 1) {
-        let t = next.text.trim();
-        if !t.is_empty() {
-            return Some(t.chars().take(160).collect());
-        }
-    }
-    None
-}
-
 fn looks_like_caption(s: &str) -> bool {
     let lower = s.trim().to_ascii_lowercase();
     lower.starts_with("figure ")
@@ -1543,21 +1795,616 @@ fn looks_like_caption(s: &str) -> bool {
         || s.trim().starts_with("表")
 }
 
+/// Format display section breadcrumb (`scope → heading`).
+fn format_section_path(scope: Option<&str>, heading: Option<&str>) -> Option<String> {
+    match (scope, heading) {
+        (Some(s), Some(h)) if !s.is_empty() => Some(format!("{} → {h}", s.replace("::", " → "))),
+        (None | Some(""), Some(h)) => Some(h.to_owned()),
+        (Some(s), None) if !s.is_empty() => Some(s.replace("::", " → ")),
+        _ => None,
+    }
+}
+
+/// Compute a focused UTF-8 byte span around `local_offset` (containing paragraph plus at most
+/// one adjacent paragraph on either side, bounded to `MAX_CONTEXT_SPAN_REF_BYTES` — D16).
+fn focused_context_span(text: &str, local_offset: usize) -> ByteSpan<usize> {
+    if text.is_empty() {
+        return 0..0;
+    }
+    let anchor = clamp_to_char_boundary(text, local_offset.min(text.len()));
+    let mut para_spans: Vec<ByteSpan<usize>> = Vec::new();
+    let mut cursor = 0usize;
+    for chunk in text.split("\n\n") {
+        let end = cursor + chunk.len();
+        if !chunk.trim().is_empty() {
+            para_spans.push(cursor..end);
+        }
+        cursor = (end + 2).min(text.len());
+    }
+    if para_spans.is_empty() {
+        return 0..text.len();
+    }
+    let target_idx = para_spans
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, span)| {
+            if anchor < span.start {
+                span.start - anchor
+            } else {
+                anchor.saturating_sub(span.end)
+            }
+        })
+        .map_or(0, |(i, _)| i);
+
+    let mut span = para_spans[target_idx].clone();
+    if target_idx > 0 {
+        let cand_start = para_spans[target_idx - 1].start;
+        if span.end.saturating_sub(cand_start) <= MAX_CONTEXT_SPAN_REF_BYTES {
+            span.start = cand_start;
+        }
+    }
+    if target_idx + 1 < para_spans.len() {
+        let cand_end = para_spans[target_idx + 1].end;
+        if cand_end.saturating_sub(span.start) <= MAX_CONTEXT_SPAN_REF_BYTES {
+            span.end = cand_end;
+        }
+    }
+    if span.end.saturating_sub(span.start) > MAX_CONTEXT_SPAN_REF_BYTES {
+        let half = MAX_CONTEXT_SPAN_REF_BYTES / 2;
+        let s = clamp_to_char_boundary(text, anchor.saturating_sub(half).max(span.start));
+        let e = clamp_to_char_boundary_floor(text, (s + MAX_CONTEXT_SPAN_REF_BYTES).min(span.end));
+        if e > s {
+            span = s..e;
+        }
+    }
+    span
+}
+
+fn clamp_to_char_boundary(text: &str, mut idx: usize) -> usize {
+    idx = idx.min(text.len());
+    while idx < text.len() && !text.is_char_boundary(idx) {
+        idx += 1;
+    }
+    idx
+}
+
+fn clamp_to_char_boundary_floor(text: &str, mut idx: usize) -> usize {
+    idx = idx.min(text.len());
+    while idx > 0 && !text.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+/// Rebase structured [`AssembledTableInfo`] records into entity-local [`WordTableMeta`] (D14).
+fn rebase_tables(
+    all_tables: &[AssembledTableInfo],
+    span: &ByteSpan<usize>,
+    section_len: usize,
+) -> Vec<WordTableMeta> {
+    let mut out = Vec::new();
+    for t in all_tables {
+        if t.doc_span.end <= span.start || t.doc_span.start >= span.end {
+            continue;
+        }
+        let s = t.doc_span.start.max(span.start) - span.start;
+        let e = (t.doc_span.end.min(span.end) - span.start).min(section_len);
+        if e < s {
+            continue;
+        }
+        let header_range = t.header_doc_span.as_ref().and_then(|hr| {
+            if hr.end <= span.start || hr.start >= span.end {
+                return None;
+            }
+            let hs = hr.start.max(span.start) - span.start;
+            let he = (hr.end.min(span.end) - span.start).min(section_len);
+            (he > hs).then_some((hs, he))
+        });
+        let row_ranges = t
+            .row_spans
+            .iter()
+            .filter_map(|(ri, is_hdr, rr)| {
+                if rr.end <= span.start || rr.start >= span.end {
+                    return None;
+                }
+                let rs = rr.start.max(span.start) - span.start;
+                let re = (rr.end.min(span.end) - span.start).min(section_len);
+                (re > rs).then_some((*ri, *is_hdr, rs, re))
+            })
+            .collect();
+        let cells = t
+            .cells
+            .iter()
+            .filter_map(|c| {
+                if c.end < span.start || c.start > span.end {
+                    return None;
+                }
+                let cs = c.start.max(span.start) - span.start;
+                let ce = (c.end.min(span.end) - span.start).min(section_len);
+                Some(WordTableCellMeta {
+                    start: cs.min(ce),
+                    end: ce,
+                    ..c.clone()
+                })
+            })
+            .collect();
+        out.push(WordTableMeta {
+            table_id: t.table_id,
+            col_count: t.col_count,
+            logical_header_rows: t.logical_header_rows,
+            parent_cell: t.parent_cell,
+            start: s,
+            end: e,
+            header_range,
+            row_ranges,
+            cells,
+        });
+    }
+    out
+}
+
+/// Structure-aware Word fragment chunker (D15 / v2.2 §6.1):
+/// 1. Partitions section text into prose segments and top-level table segments so prose overlap
+///    NEVER duplicates logical table headers into adjacent FTS fragments.
+/// 2. Splits prose preferentially on verified page transitions -> paragraph breaks (`\n\n`)
+///    -> line breaks -> UTF-8 safe fallback.
+/// 3. Splits tables preferentially by whole row -> individual cell -> UTF-8 safe fallback,
+///    attaching a single bounded logical header `vector_prefix` ONLY to continuation body rows.
+#[allow(clippy::too_many_lines)]
+fn word_structure_fragments(
+    section_text: &str,
+    source_map: &WordSourceMap,
+    tables: &[WordTableMeta],
+    content_max: usize,
+    content_overlap: usize,
+) -> Vec<ExtractedFragment> {
+    if section_text.is_empty() {
+        return Vec::new();
+    }
+    let mut top_tables: Vec<&WordTableMeta> = tables
+        .iter()
+        .filter(|t| t.parent_cell.is_none() && t.end > t.start && t.end <= section_text.len())
+        .collect();
+    top_tables.sort_by_key(|t| (t.start, t.end));
+
+    // Fast path: entire entity fits in one fragment with no multi-chunk table header prefix needed.
+    if utf16_len(section_text) <= content_max {
+        return vec![ExtractedFragment::from_range(Range::Full)];
+    }
+
+    let mut fragments: Vec<ExtractedFragment> = Vec::new();
+    let mut cursor = 0usize;
+
+    for table in top_tables {
+        if table.start < cursor {
+            continue;
+        }
+        if table.start > cursor {
+            let prose_span = trim_byte_span(section_text, cursor..table.start);
+            if prose_span.end > prose_span.start {
+                chunk_prose_segment(
+                    section_text,
+                    prose_span,
+                    source_map,
+                    content_max,
+                    content_overlap,
+                    &mut fragments,
+                );
+            }
+        }
+        chunk_table_segment(section_text, table, content_max, &mut fragments);
+        cursor = table.end;
+    }
+
+    if cursor < section_text.len() {
+        let prose_span = trim_byte_span(section_text, cursor..section_text.len());
+        if prose_span.end > prose_span.start {
+            chunk_prose_segment(
+                section_text,
+                prose_span,
+                source_map,
+                content_max,
+                content_overlap,
+                &mut fragments,
+            );
+        }
+    }
+
+    if fragments.is_empty() {
+        return text_fragments(section_text, content_max, content_overlap);
+    }
+    if fragments.len() == 1
+        && fragments[0].vector_prefix.is_none()
+        && let Range::Byte(br) = &fragments[0].range
+        && br.start_offset() == 0
+        && usize::try_from(br.end_offset()).ok() == Some(section_text.len())
+    {
+        fragments[0].range = Range::Full;
+    }
+    fragments
+}
+
+fn make_byte_fragment(
+    start: usize,
+    end: usize,
+    vector_prefix: Option<String>,
+) -> Option<ExtractedFragment> {
+    if end <= start {
+        return None;
+    }
+    let br = crate::domain::ByteRange::new(u64::try_from(start).ok()?, u64::try_from(end).ok()?)
+        .ok()?;
+    Some(ExtractedFragment {
+        range: Range::Byte(br),
+        field_origin: None,
+        vector_prefix,
+    })
+}
+
+fn single_verified_page_at(source_map: &WordSourceMap, byte_offset: usize) -> Option<u32> {
+    source_map
+        .parts
+        .iter()
+        .find(|p| p.range.start <= byte_offset && byte_offset < p.range.end)
+        .and_then(|p| match &p.location {
+            LocalPageLocation::VerifiedSpan { pages, .. } if pages.len() == 1 => Some(pages[0]),
+            _ => None,
+        })
+}
+
+#[allow(clippy::too_many_lines)]
+fn chunk_prose_segment(
+    section_text: &str,
+    span: ByteSpan<usize>,
+    source_map: &WordSourceMap,
+    content_max: usize,
+    content_overlap: usize,
+    out: &mut Vec<ExtractedFragment>,
+) {
+    let slice = &section_text[span.clone()];
+    if utf16_len(slice) <= content_max {
+        if let Some(frag) = make_byte_fragment(span.start, span.end, None) {
+            out.push(frag);
+        }
+        return;
+    }
+
+    // Break prose into atomic paragraph spans, plus split at verified page transitions inside them.
+    let mut units: Vec<(ByteSpan<usize>, Option<u32>)> = Vec::new();
+    let mut para_cursor = span.start;
+    for para in slice.split("\n\n") {
+        let p_end = para_cursor + para.len();
+        let trimmed = trim_byte_span(section_text, para_cursor..p_end);
+        if trimmed.end > trimmed.start {
+            // Check whether verified single-page parts split this paragraph cleanly.
+            let mut sub_cursor = trimmed.start;
+            let mut last_page = single_verified_page_at(source_map, sub_cursor);
+            for part in &source_map.parts {
+                if part.range.end <= trimmed.start || part.range.start >= trimmed.end {
+                    continue;
+                }
+                let ps = part.range.start.max(trimmed.start);
+                let page = match &part.location {
+                    LocalPageLocation::VerifiedSpan { pages, .. } if pages.len() == 1 => {
+                        Some(pages[0])
+                    }
+                    _ => None,
+                };
+                if let (Some(lp), Some(cp)) = (last_page, page)
+                    && cp != lp
+                    && ps > sub_cursor
+                {
+                    let sub = trim_byte_span(section_text, sub_cursor..ps);
+                    if sub.end > sub.start {
+                        units.push((sub, Some(lp)));
+                    }
+                    sub_cursor = ps;
+                }
+                if page.is_some() {
+                    last_page = page;
+                }
+            }
+            let tail = trim_byte_span(section_text, sub_cursor..trimmed.end);
+            if tail.end > tail.start {
+                units.push((tail, last_page));
+            }
+        }
+        para_cursor = (p_end + 2).min(span.end);
+    }
+
+    if units.is_empty() {
+        push_fallback_text_fragments(section_text, span, content_max, content_overlap, None, out);
+        return;
+    }
+
+    let mut idx = 0usize;
+    while idx < units.len() {
+        let (ref first_span, first_page) = units[idx];
+        if utf16_len(&section_text[first_span.clone()]) > content_max {
+            push_fallback_text_fragments(
+                section_text,
+                first_span.clone(),
+                content_max,
+                content_overlap,
+                None,
+                out,
+            );
+            idx += 1;
+            continue;
+        }
+        let chunk_start = first_span.start;
+        let mut chunk_end = first_span.end;
+        let mut last_idx = idx;
+        while last_idx + 1 < units.len() {
+            let (ref next_span, next_page) = units[last_idx + 1];
+            let cand_len = utf16_len(&section_text[chunk_start..next_span.end]);
+            // Prefer stopping on verified page boundary once the chunk is at least 50% full.
+            let page_break_prefer = first_page.is_some()
+                && next_page.is_some()
+                && next_page != first_page
+                && utf16_len(&section_text[chunk_start..chunk_end]) >= content_max / 2;
+            if cand_len > content_max || page_break_prefer {
+                break;
+            }
+            chunk_end = next_span.end;
+            last_idx += 1;
+        }
+        if let Some(frag) = make_byte_fragment(chunk_start, chunk_end, None) {
+            out.push(frag);
+        }
+        if last_idx + 1 >= units.len() {
+            break;
+        }
+        // Optional prose-only paragraph overlap (strictly bounded, never stepping backward infinitely).
+        let mut next_idx = last_idx + 1;
+        if content_overlap > 0 && last_idx > idx {
+            let mut overlap_len = 0usize;
+            let mut back = last_idx;
+            while back > idx {
+                let u_len = utf16_len(&section_text[units[back].0.clone()]);
+                if overlap_len + u_len <= content_overlap {
+                    overlap_len += u_len;
+                    next_idx = back;
+                    back -= 1;
+                } else {
+                    break;
+                }
+            }
+        }
+        idx = next_idx;
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn chunk_table_segment(
+    section_text: &str,
+    table: &WordTableMeta,
+    content_max: usize,
+    out: &mut Vec<ExtractedFragment>,
+) {
+    let table_span = table.start..table.end;
+    if utf16_len(&section_text[table_span.clone()]) <= content_max {
+        if let Some(frag) = make_byte_fragment(table_span.start, table_span.end, None) {
+            out.push(frag);
+        }
+        return;
+    }
+
+    // Bound logical table header `vector_prefix` ONCE per table before cloning (D15).
+    let bounded_header_prefix: Option<String> = table.header_range.and_then(|(hs, he)| {
+        let raw = section_text.get(hs..he)?.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        let budget = MAX_TABLE_HEADER_VECTOR_PREFIX_CHARS.min((content_max / 3).max(64));
+        let fitted = if utf16_len(raw) <= budget {
+            raw.to_owned()
+        } else {
+            take_utf16(raw, budget).trim_end().to_owned()
+        };
+        (!fitted.is_empty()).then_some(fitted)
+    });
+
+    if table.row_ranges.is_empty() {
+        push_fallback_text_fragments(section_text, table_span, content_max, 0, None, out);
+        return;
+    }
+
+    let mut header_rows: Vec<(u32, usize, usize)> = Vec::new();
+    let mut body_rows: Vec<(u32, usize, usize)> = Vec::new();
+    for &(ri, is_hdr, rs, re) in &table.row_ranges {
+        if is_hdr {
+            header_rows.push((ri, rs, re));
+        } else {
+            body_rows.push((ri, rs, re));
+        }
+    }
+
+    let mut body_idx = 0usize;
+
+    // 1. Emit logical header rows once in the first fragment, packing initial whole body rows if they fit!
+    if let (Some(&(_, h_start, _)), Some(&(_, _, h_end))) =
+        (header_rows.first(), header_rows.last())
+    {
+        if utf16_len(&section_text[h_start..h_end]) <= content_max {
+            let mut end = h_end;
+            while body_idx < body_rows.len() {
+                let (_, _, re) = body_rows[body_idx];
+                if utf16_len(&section_text[h_start..re]) <= content_max {
+                    end = re;
+                    body_idx += 1;
+                } else {
+                    break;
+                }
+            }
+            if let Some(frag) = make_byte_fragment(h_start, end, None) {
+                out.push(frag);
+            }
+        } else {
+            for &(ri, rs, re) in &header_rows {
+                emit_single_table_row(section_text, table, ri, rs, re, content_max, None, out);
+            }
+        }
+    }
+
+    // 2. Pack remaining whole body rows strictly AFTER the header (ZERO header duplication in FTS!),
+    //    attaching the bounded `vector_prefix` only to continuation body fragments!
+    let continuation_prefix = if header_rows.is_empty() {
+        None
+    } else {
+        bounded_header_prefix
+    };
+    while body_idx < body_rows.len() {
+        let (row_id, row_start, row_end) = body_rows[body_idx];
+        if utf16_len(&section_text[row_start..row_end]) > content_max {
+            emit_single_table_row(
+                section_text,
+                table,
+                row_id,
+                row_start,
+                row_end,
+                content_max,
+                continuation_prefix.as_deref(),
+                out,
+            );
+            body_idx += 1;
+            continue;
+        }
+        let chunk_start = row_start;
+        let mut chunk_end = row_end;
+        body_idx += 1;
+        while body_idx < body_rows.len() {
+            let (_, _, re) = body_rows[body_idx];
+            if utf16_len(&section_text[chunk_start..re]) <= content_max {
+                chunk_end = re;
+                body_idx += 1;
+            } else {
+                break;
+            }
+        }
+        if let Some(frag) = make_byte_fragment(chunk_start, chunk_end, continuation_prefix.clone())
+        {
+            out.push(frag);
+        }
+    }
+}
+
+/// Degrade a single oversized table row: cell spans -> line/UTF-8 fallback (D15).
+#[allow(clippy::too_many_arguments)]
+fn emit_single_table_row(
+    section_text: &str,
+    table: &WordTableMeta,
+    row_index: u32,
+    row_start: usize,
+    row_end: usize,
+    content_max: usize,
+    vector_prefix: Option<&str>,
+    out: &mut Vec<ExtractedFragment>,
+) {
+    if utf16_len(&section_text[row_start..row_end]) <= content_max {
+        if let Some(frag) =
+            make_byte_fragment(row_start, row_end, vector_prefix.map(str::to_owned))
+        {
+            out.push(frag);
+        }
+        return;
+    }
+    let row_cells: Vec<&WordTableCellMeta> = table
+        .cells
+        .iter()
+        .filter(|c| c.row_index == row_index && c.merged_master.is_none() && c.end > c.start)
+        .collect();
+    if row_cells.is_empty() {
+        push_fallback_text_fragments(
+            section_text,
+            row_start..row_end,
+            content_max,
+            0,
+            vector_prefix,
+            out,
+        );
+        return;
+    }
+    let mut ci = 0usize;
+    while ci < row_cells.len() {
+        let cs = row_cells[ci].start;
+        let mut ce = row_cells[ci].end;
+        if utf16_len(&section_text[cs..ce]) > content_max {
+            push_fallback_text_fragments(
+                section_text,
+                cs..ce,
+                content_max,
+                0,
+                vector_prefix,
+                out,
+            );
+            ci += 1;
+            continue;
+        }
+        ci += 1;
+        while ci < row_cells.len() {
+            let next_end = row_cells[ci].end;
+            if utf16_len(&section_text[cs..next_end]) <= content_max {
+                ce = next_end;
+                ci += 1;
+            } else {
+                break;
+            }
+        }
+        if let Some(frag) = make_byte_fragment(cs, ce, vector_prefix.map(str::to_owned)) {
+            out.push(frag);
+        }
+    }
+}
+
+fn push_fallback_text_fragments(
+    section_text: &str,
+    span: ByteSpan<usize>,
+    content_max: usize,
+    content_overlap: usize,
+    vector_prefix: Option<&str>,
+    out: &mut Vec<ExtractedFragment>,
+) {
+    let sub = &section_text[span.clone()];
+    for f in text_fragments(sub, content_max, content_overlap) {
+        let (s, e) = match f.range {
+            Range::Full => (span.start, span.end),
+            Range::Byte(br) => (
+                span.start + usize::try_from(br.start_offset()).unwrap_or(0),
+                span.start + usize::try_from(br.end_offset()).unwrap_or(sub.len()),
+            ),
+            _ => continue,
+        };
+        if let Some(frag) = make_byte_fragment(s, e, vector_prefix.map(str::to_owned)) {
+            out.push(frag);
+        }
+    }
+}
+
 fn resolve_options(options: ChunkOptions) -> Result<(usize, usize), EngineError> {
-    let max_chars = options.max_chunk_chars.unwrap_or(DEFAULT_WORD_CHUNK_CHARS);
-    let overlap_chars = options
-        .chunk_overlap_chars
-        .unwrap_or(DEFAULT_WORD_CHUNK_OVERLAP_CHARS);
+    if let (Some(max_chars), Some(overlap_chars)) =
+        (options.max_chunk_chars, options.chunk_overlap_chars)
+        && overlap_chars >= max_chars
+    {
+        return Err(EngineError::invalid_argument(
+            "Word extractor requires overlap to be smaller than chunk size",
+        ));
+    }
+    // D15: Cap Word chunk budget to `min(model_budget, DEFAULT_WORD_CHUNK_CHARS)` so large-context
+    // models cannot blow up Word retrieval chunks past the designed target size!
+    let max_chars = options
+        .max_chunk_chars
+        .map_or(DEFAULT_WORD_CHUNK_CHARS, |m| m.min(DEFAULT_WORD_CHUNK_CHARS));
     if max_chars == 0 {
         return Err(EngineError::invalid_argument(
             "Word extractor requires a positive integer chunk size",
         ));
     }
-    if overlap_chars >= max_chars {
-        return Err(EngineError::invalid_argument(
-            "Word extractor requires overlap to be smaller than chunk size",
-        ));
-    }
+    let overlap_chars = options
+        .chunk_overlap_chars
+        .unwrap_or(DEFAULT_WORD_CHUNK_OVERLAP_CHARS)
+        .min(max_chars.saturating_sub(1))
+        .min(DEFAULT_WORD_CHUNK_OVERLAP_CHARS);
     Ok((max_chars, overlap_chars))
 }
 
@@ -1570,7 +2417,13 @@ pub(crate) fn bind_occurrence_section_ids(
     for entity in entities {
         if let Some(EntityMetadata::Word(meta)) = entity.metadata()
             && !meta.retrieval_only
-            && matches!(meta.unit_kind, WordUnitKind::Section | WordUnitKind::Body)
+            && matches!(
+                meta.unit_kind,
+                WordUnitKind::Section
+                    | WordUnitKind::Body
+                    | WordUnitKind::Footnote
+                    | WordUnitKind::Endnote
+            )
         {
             for attached in &meta.attached_media {
                 occ_to_entity

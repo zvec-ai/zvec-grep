@@ -220,6 +220,7 @@ pub(crate) async fn search_workspace_index(
     .await
 }
 
+#[allow(clippy::too_many_lines)]
 async fn search_with_stage_trace(
     workspace_root: &Path,
     plan: SearchPlan,
@@ -297,6 +298,9 @@ async fn search_with_stage_trace(
     let load_started = Instant::now();
     // Load past the cutoff so any recalled code definition can fill a visible code position.
     let hits = load_candidates(fused, limit, plan.trace, storage)?;
+    // D22: Apply the EXACT same shared-evidence aggregation used during adaptive recall so
+    // spam formulas/proxies sharing a section/heading/caption cannot flood final top-K either!
+    let hits = aggregate_word_shared_evidence_hits(hits);
     let load_duration = load_started.elapsed();
     if let Some(observation) = observation.as_mut() {
         observation.loaded(&hits);
@@ -471,9 +475,11 @@ fn collect_adaptive_recall(
             }
             add_recall_hits(candidates, &hits, route)?;
         }
-        if effective_candidate_count(candidates, limit) >= target
-            || !saturated
-            || depth >= RECALL_MAX_DEPTH
+        if !saturated || depth >= RECALL_MAX_DEPTH {
+            return Ok(());
+        }
+        if candidates.len() >= target
+            && effective_candidate_count(candidates, storage)? >= target
         {
             return Ok(());
         }
@@ -481,23 +487,159 @@ fn collect_adaptive_recall(
     }
 }
 
-/// Count effective candidates for adaptive recall stopping (v2.2 §7.1 / T23).
+/// Shared-evidence aggregation key for Word media/formula/proxy entities (D22 / T23).
 ///
-/// Caps each file's contribution to `per_file_cap` so a single Word chapter containing 100
-/// media/formula entities sharing the same heading cannot prematurely satisfy `target` and
-/// starve relevant hits in other documents.
-fn effective_candidate_count(candidates: &HashMap<EntityId, Candidate>, limit: usize) -> usize {
-    let per_file_cap = limit.max(4);
-    let mut per_file: HashMap<FileId, usize> = HashMap::new();
-    let mut total = 0usize;
+/// Code, Markdown, PDF, Word prose sections/bodies, and independent visual `Content::MediaRef`
+/// image hits (`MatchedBy::Vector`) intentionally yield `None` so they are NEVER collapsed.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct WordSharedEvidenceKey {
+    file_id: FileId,
+    section_key: String,
+    field_origin: Option<crate::domain::WordFieldOrigin>,
+    shared_group: String,
+}
+
+fn word_shared_evidence_key(
+    entity: &Entity,
+    file: &FileRecord,
+    matched_by: MatchedBy,
+) -> Option<WordSharedEvidenceKey> {
+    let Some(crate::domain::EntityMetadata::Word(word)) = entity.metadata() else {
+        return None;
+    };
+    if !matches!(
+        word.unit_kind,
+        crate::domain::WordUnitKind::Media
+            | crate::domain::WordUnitKind::Formula
+            | crate::domain::WordUnitKind::MediaProxy
+    ) {
+        return None;
+    }
+    // Independent visual image hits recalled by visual vector search are NEVER collapsed (D22 / T23)!
+    if matches!(entity.content(), Content::MediaRef(_))
+        && word.unit_kind == crate::domain::WordUnitKind::Media
+        && matched_by == MatchedBy::Vector
+    {
+        return None;
+    }
+    let occ = word
+        .attached_media
+        .first()
+        .and_then(|attached| {
+            file.media_occurrences()
+                .iter()
+                .find(|o| o.occurrence_id == attached.occurrence_id)
+        });
+    let section_key = occ
+        .and_then(|o| o.section_entity_id.clone())
+        .or_else(|| word.section_path())
+        .unwrap_or_else(|| "file_root".to_owned());
+    let field_origin = entity.fragments().first().and_then(|f| f.field_origin);
+    let shared_group = if let Some(cap) = occ
+        .and_then(|o| o.caption.as_deref())
+        .or_else(|| {
+            word.attached_media
+                .first()
+                .and_then(|m| m.caption.as_deref())
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        format!("caption:{cap}")
+    } else if let Some(occ) = occ
+        && !occ.context_span_refs.is_empty()
+    {
+        format!("ctx:{:?}", occ.context_span_refs)
+    } else {
+        format!("unit:{:?}", word.unit_kind)
+    };
+    Some(WordSharedEvidenceKey {
+        file_id: entity.file_id(),
+        section_key,
+        field_origin,
+        shared_group,
+    })
+}
+
+/// Count effective candidates for adaptive recall stopping using shared-evidence aggregation (D22 / T23).
+///
+/// Only collapses Word media/formula/proxy candidates that share the same
+/// `(file_id, section_key, field_origin, shared_group)` evidence group. Code, Markdown, PDF,
+/// Word prose sections, and distinct visual image hits all count independently.
+fn effective_candidate_count(
+    candidates: &HashMap<EntityId, Candidate>,
+    storage: &dyn SearchStorage,
+) -> Result<usize, EngineError> {
+    let mut per_file_counts: HashMap<FileId, usize> = HashMap::new();
     for candidate in candidates.values() {
-        let count = per_file.entry(candidate.file_id).or_default();
-        if *count < per_file_cap {
-            *count += 1;
-            total += 1;
+        *per_file_counts.entry(candidate.file_id).or_default() += 1;
+    }
+    // Fast path: when every file contributes at most 1 candidate, no shared-evidence collapse is possible.
+    if per_file_counts.values().all(|&count| count <= 1) {
+        return Ok(candidates.len());
+    }
+
+    let mut dense_hits = Vec::new();
+    let mut dense_ids = Vec::new();
+    let mut non_dense_count = 0usize;
+    for (id, candidate) in candidates {
+        if per_file_counts.get(&candidate.file_id).copied().unwrap_or(0) > 1 {
+            if let Some(first_ev) = candidate.evidence.first() {
+                dense_hits.push(first_ev.hit.clone());
+                dense_ids.push(id);
+            } else {
+                non_dense_count += 1;
+            }
+        } else {
+            non_dense_count += 1;
         }
     }
-    total
+    if dense_hits.is_empty() {
+        return Ok(non_dense_count);
+    }
+
+    let loaded = storage.load_search_hits(&dense_hits)?;
+    let mut seen_shared_groups: HashSet<WordSharedEvidenceKey> = HashSet::new();
+    let mut total = non_dense_count;
+    for id in dense_ids {
+        let Some(candidate) = candidates.get(id) else {
+            continue;
+        };
+        let Some(stored) = loaded.entities.get(id) else {
+            total += 1;
+            continue;
+        };
+        let matched_by = derive_matched_by(&candidate.sources);
+        match word_shared_evidence_key(&stored.entity, &stored.file, matched_by) {
+            Some(key) => {
+                if seen_shared_groups.insert(key) {
+                    total += 1;
+                }
+            }
+            None => total += 1,
+        }
+    }
+    Ok(total)
+}
+
+/// Apply the exact same [`WordSharedEvidenceKey`] aggregation to loaded fused hits before ranking (D22).
+fn aggregate_word_shared_evidence_hits(hits: Vec<SearchHit>) -> Vec<SearchHit> {
+    let mut out: Vec<SearchHit> = Vec::with_capacity(hits.len());
+    let mut group_to_index: HashMap<WordSharedEvidenceKey, usize> = HashMap::new();
+    for hit in hits {
+        if let Some(key) = word_shared_evidence_key(&hit.entity, &hit.file, hit.matched_by) {
+            if let Some(&rep_idx) = group_to_index.get(&key) {
+                out[rep_idx].covered_hits.push(hit);
+                continue;
+            }
+            group_to_index.insert(key, out.len());
+        }
+        out.push(hit);
+    }
+    for (idx, hit) in out.iter_mut().enumerate() {
+        hit.rank = idx + 1;
+    }
+    out
 }
 
 fn build_recall_routes(
@@ -2651,24 +2793,139 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn t23_adaptive_recall_expands_past_single_file_formula_spam_to_reach_other_docs() {
-        // File 1 has 210 formula entities filling the entire initial recall depth (200);
-        // File 2 has a relevant hit at index 210. Adaptive recall MUST NOT stop at depth=200
-        // because File 1's effective candidate contribution is capped (T23)!
-        let spam_file = file(1, "formulas.docx", 100);
+        use crate::domain::{
+            EntityMetadata, LocalPageLocation, MediaEntityRef, MediaOccurrence, MediaRenderStatus,
+            PageLocateAggregate, WordAttachedMedia, WordDocumentPaginationStatus, WordFieldOrigin,
+            WordMediaKind, WordMetadata, WordPageUnavailableReason, WordRange, WordSourceMap,
+            WordSourcePart, WordUnitKind,
+        };
+
+        // D22 / Review §5.2: Normal `limit = 7` -> `target = max(7*5, 50) = 50 < 200 = initial_depth`.
+        // File 1 has 210 Word formula proxy entities sharing the SAME section/heading occupying ALL
+        // 200 slots of initial recall; File 2 (`target.docx`) sits at index 210!
+        // Without shared-evidence aggregation, initial recall would stop at 200 >= 50 and NEVER
+        // see `target.docx` (and even if recalled, top-7 would be flooded by formula proxies).
+        // With shared-evidence aggregation:
+        // 1. All 210 shared-section formula proxies count as 1 effective group -> recall expands past 200.
+        // 2. `target.docx` enters the final top-7 results!
+        // 3. Independent visual `Content::MediaRef` image hits in the same file are NOT collapsed!
+        let mut spam_file = file(1, "formulas.docx", 100);
+        let mut spam_occs = Vec::new();
+        for i in 0..210u32 {
+            spam_occs.push(MediaOccurrence {
+                occurrence_id: format!("f_occ:{i}"),
+                kind: WordMediaKind::Formula,
+                blob_sha256: None,
+                mime: None,
+                width: None,
+                height: None,
+                byte_size: None,
+                alt_text: None,
+                title: None,
+                caption: None,
+                formula_linear: Some(format!("formula_eq_{i} = x + {i}")),
+                formula_label: Some(format!("({i})")),
+                section_entity_id: Some("sec-chapter-2".to_owned()),
+                context_span_refs: std::iter::once(0..40).collect(),
+                location: LocalPageLocation::Unavailable {
+                    reason: WordPageUnavailableReason::LayoutEngineUnavailable,
+                },
+                render_status: MediaRenderStatus::Ready,
+                source_part: None,
+            });
+        }
+        for i in 0..3u32 {
+            spam_occs.push(MediaOccurrence {
+                occurrence_id: format!("img_occ:{i}"),
+                kind: WordMediaKind::Image,
+                blob_sha256: Some(format!("{i:064x}")),
+                mime: Some("image/png".to_owned()),
+                width: Some(128),
+                height: Some(128),
+                byte_size: Some(256),
+                alt_text: None,
+                title: None,
+                caption: None,
+                formula_linear: None,
+                formula_label: None,
+                section_entity_id: Some("sec-chapter-2".to_owned()),
+                context_span_refs: std::iter::once(0..40).collect(),
+                location: LocalPageLocation::Unavailable {
+                    reason: WordPageUnavailableReason::LayoutEngineUnavailable,
+                },
+                render_status: MediaRenderStatus::Ready,
+                source_part: Some(format!("word/media/img{i}.png")),
+            });
+        }
+        spam_file.set_media_occurrences(spam_occs);
         let other_file = file(2, "target.docx", 100);
+
         let mut storage = pushdown_storage();
         storage.files = vec![spam_file.clone(), other_file.clone()];
         let mut fts_hits = Vec::new();
         for i in 0..210u32 {
-            let content = Content::Text(format!("formula item {i}"));
-            let range = Range::Byte(
-                crate::domain::ByteRange::new(u64::from(i), u64::from(i) + 1).expect("range"),
-            );
+            let text = format!("formula item {i}");
+            let content = Content::Text(text.clone());
+            let pages = PageLocateAggregate::unavailable(WordPageUnavailableReason::LayoutEngineUnavailable);
+            let range = Range::Word(Arc::new(WordRange {
+                unit_ordinal: i,
+                pages,
+            }));
+            let map = WordSourceMap {
+                document_start: 0,
+                text_len: text.len(),
+                document_pagination: WordDocumentPaginationStatus::Unavailable {
+                    reason: WordPageUnavailableReason::LayoutEngineUnavailable,
+                    detail: None,
+                },
+                parts: vec![WordSourcePart {
+                    range: 0..text.len(),
+                    block_id: i + 1,
+                    origin: WordFieldOrigin::FormulaLinear,
+                    location: LocalPageLocation::Unavailable {
+                        reason: WordPageUnavailableReason::LayoutEngineUnavailable,
+                    },
+                }],
+            };
             let id = EntityId::new(spam_file.id(), &content, &range).expect("id");
-            let frag = EntityFragment::simple(FragmentId::new(&id, 0), Range::Full);
-            let entity = Entity::new(id, spam_file.id(), range, content, None, vec![frag])
-                .expect("entity");
+            let frag = EntityFragment {
+                id: FragmentId::new(&id, 0),
+                range: Range::Full,
+                field_origin: Some(WordFieldOrigin::FormulaLinear),
+                vector_prefix: None,
+                embedding_truncated: false,
+            };
+            let meta = EntityMetadata::Word(WordMetadata {
+                owner_section_path: Some("Appendix → Formulas".to_owned()),
+                unit_kind: WordUnitKind::MediaProxy,
+                retrieval_only: true,
+                attached_media: vec![WordAttachedMedia {
+                    occurrence_id: format!("f_occ:{i}"),
+                    kind: WordMediaKind::Formula,
+                    blob_sha256: None,
+                    mime: None,
+                    width: None,
+                    height: None,
+                    byte_size: None,
+                    alt_text: None,
+                    title: None,
+                    caption: None,
+                    formula_linear: Some(text.clone()),
+                    formula_label: Some(format!("({i})")),
+                    location: LocalPageLocation::Unavailable {
+                        reason: WordPageUnavailableReason::LayoutEngineUnavailable,
+                    },
+                    render_status: MediaRenderStatus::Ready,
+                    anchor_byte_offset: None,
+                }],
+                ..WordMetadata::default()
+            });
+            let entity = Entity::new(id, spam_file.id(), range, content, Some(meta), vec![frag])
+                .expect("entity")
+                .with_source_map(Some(Arc::new(map)))
+                .expect("map");
             let stored = StoredEntity {
                 entity,
                 file: spam_file.clone(),
@@ -2683,6 +2940,7 @@ mod tests {
                 .entities
                 .insert(stored.entity.id().as_str().to_owned(), stored);
         }
+
         let target_content = Content::Text("distinct relevant document hit".to_owned());
         let target_range = Range::Full;
         let target_id =
@@ -2707,17 +2965,85 @@ mod tests {
             .insert(target_stored.entity.id().as_str().to_owned(), target_stored);
         storage.fts.insert("formula".to_owned(), fts_hits);
 
+        // Normal limit=7 (`target=50 < 200`): MUST expand past depth 200 AND return target.docx in top 7!
         let mut request = plan(vec![SearchRoute {
             mode: SearchRouteMode::Fts,
             query: "formula".to_owned(),
         }]);
-        request.limit = Some(300);
+        request.limit = Some(7);
         let res = search_workspace_index(Path::new("/workspace"), request, &storage, &[])
             .await
             .expect("search");
         assert!(
+            res.hits.len() <= 7,
+            "result count must respect normal limit=7"
+        );
+        assert!(
             res.hits.iter().any(|h| h.entity.id() == &target_id),
-            "T23: adaptive recall must expand past 200 single-file entities to reach target.docx"
+            "T23: adaptive recall with limit=7 must expand past 210 shared-section formula proxies and return target.docx in top-7: {:?}",
+            res.hits.iter().map(|h| h.file.relative_path().as_path()).collect::<Vec<_>>()
+        );
+        // All 210 spam formulas collapse to 1 representative (not flooding all 7 slots!).
+        let spam_count = res
+            .hits
+            .iter()
+            .filter(|h| h.file.id() == spam_file.id())
+            .count();
+        assert_eq!(
+            spam_count, 1,
+            "T23/D22: 210 shared-section formula proxies must collapse to 1 top-K representative"
+        );
+
+        // Distinct visual `Content::MediaRef` image hits in the SAME file & section MUST NOT be collapsed!
+        let mut visual_hits = Vec::new();
+        for i in 0..3u32 {
+            let mref = MediaEntityRef {
+                occurrence_id: format!("img_occ:{i}"),
+                kind: WordMediaKind::Image,
+                blob_sha256: format!("{i:064x}"),
+                mime: "image/png".to_owned(),
+                width: 128,
+                height: 128,
+                byte_size: 256,
+                proxy_text: None,
+            };
+            let content = Content::MediaRef(mref);
+            let range = Range::Word(Arc::new(WordRange {
+                unit_ordinal: 500 + i,
+                pages: PageLocateAggregate::unavailable(
+                    WordPageUnavailableReason::LayoutEngineUnavailable,
+                ),
+            }));
+            let id = EntityId::new(spam_file.id(), &content, &range).expect("id");
+            let frag = EntityFragment::simple(FragmentId::new(&id, 0), Range::Full);
+            let meta = EntityMetadata::Word(WordMetadata {
+                owner_section_path: Some("Appendix → Formulas".to_owned()),
+                unit_kind: WordUnitKind::Media,
+                ..WordMetadata::default()
+            });
+            let entity = Entity::new(id, spam_file.id(), range, content, Some(meta), vec![frag])
+                .expect("entity");
+            assert!(
+                super::word_shared_evidence_key(&entity, &spam_file, MatchedBy::Vector).is_none(),
+                "D22/T23: independent visual Content::MediaRef image hits must NEVER collapse"
+            );
+            visual_hits.push(super::SearchHit {
+                entity,
+                file: spam_file.clone(),
+                evidence: Vec::new(),
+                nested_excerpt: None,
+                covered_hits: Vec::new(),
+                rank: (i + 1) as usize,
+                score: 0.9 - f64::from(i) * 0.05,
+                matched_by: MatchedBy::Vector,
+                trace: None,
+            });
+        }
+        let aggregated_visual = super::aggregate_word_shared_evidence_hits(visual_hits);
+        assert_eq!(
+            aggregated_visual.len(),
+            3,
+            "all 3 independent visual image hits in the same file must survive aggregation"
         );
     }
 

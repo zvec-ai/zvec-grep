@@ -623,6 +623,19 @@ pub enum FileDerivedStatus {
     PermanentPartial,
 }
 
+impl FileDerivedStatus {
+    /// Monotonically merge two derivation statuses so retryable `TransientDegraded` failures
+    /// (e.g. layout timeout) are NEVER overwritten by non-retryable `PermanentPartial` (S06).
+    #[must_use]
+    pub const fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::TransientDegraded, _) | (_, Self::TransientDegraded) => Self::TransientDegraded,
+            (Self::PermanentPartial, _) | (_, Self::PermanentPartial) => Self::PermanentPartial,
+            (Self::Complete, Self::Complete) => Self::Complete,
+        }
+    }
+}
+
 fn validate_page_list(pages: &[u32]) -> EngineResult<()> {
     if pages.is_empty() {
         return Err(EngineError::invalid_argument(

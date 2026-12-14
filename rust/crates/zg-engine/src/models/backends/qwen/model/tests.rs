@@ -484,7 +484,28 @@ fn requires_api_key_and_keeps_catalog_endpoint() {
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn t09_multimodal_splits_batches_by_image_count_and_serialized_byte_budget() {
+    struct CustomResponseHttp {
+        responses: Mutex<std::collections::VecDeque<Value>>,
+    }
+    #[async_trait]
+    impl QwenHttpClient for CustomResponseHttp {
+        async fn post(&self, _request: QwenHttpRequest) -> Result<QwenHttpResponse, ModelError> {
+            let body = self
+                .responses
+                .lock()
+                .expect("lock")
+                .pop_front()
+                .expect("queued response");
+            Ok(QwenHttpResponse {
+                status: 200,
+                retry_after: None,
+                body: serde_json::to_vec(&body).expect("json"),
+            })
+        }
+    }
+
     struct MultiBatchHttp {
         requests: Mutex<Vec<Value>>,
     }
@@ -537,32 +558,111 @@ async fn t09_multimodal_splits_batches_by_image_count_and_serialized_byte_budget
         .await
         .expect("12-image multimodal embed");
     assert_eq!(result.vectors.len(), 14);
-    let reqs = http.requests.lock().expect("lock");
-    assert_eq!(reqs.len(), 2, "T09: 12 images must split into 2 sub-batches");
-    for req in reqs.iter() {
-        assert_eq!(req["parameters"]["enable_fusion"], false);
-        let contents = req["input"]["contents"].as_array().expect("contents");
-        let img_count = contents.iter().filter(|c| c.get("image").is_some()).count();
-        assert!(img_count <= MAX_MULTIMODAL_IMAGES);
-        for item in contents {
-            if let Some(uri) = item.get("image").and_then(Value::as_str) {
-                assert!(uri.starts_with("data:image/png;base64,"), "{uri}");
+    {
+        let reqs = http.requests.lock().expect("lock");
+        assert_eq!(reqs.len(), 2, "T09: 12 images must split into 2 sub-batches");
+        for req in reqs.iter() {
+            assert_eq!(req["parameters"]["enable_fusion"], false);
+            let contents = req["input"]["contents"].as_array().expect("contents");
+            let img_count = contents.iter().filter(|c| c.get("image").is_some()).count();
+            assert!(img_count <= MAX_MULTIMODAL_IMAGES);
+            for item in contents {
+                if let Some(uri) = item.get("image").and_then(Value::as_str) {
+                    assert!(uri.starts_with("data:image/png;base64,"), "{uri}");
+                }
             }
         }
     }
 
-    // Verify 3D byte-budget splitting directly (small byte ceiling forces split even for 3 images).
-    let three_images: Vec<Vec<Content>> = (0..3)
-        .map(|i| {
-            vec![Content::Image(
-                ImageContent::new(vec![i; 900], FileFormat::Jpeg).expect("img"),
-            )]
-        })
+    // Verify exact serialized JSON request byte enforcement end-to-end (D19 / T09):
+    // 1. Escape-heavy text (`\"`, `\\`, `\n`) doubles in JSON size; EVERY emitted HTTP body MUST stay <= budget!
+    let escaped_texts: Vec<Vec<Content>> = (0..4)
+        .map(|i| vec![Content::Text(format!("{i}:{}", "\"\\\n".repeat(120)))])
         .collect();
-    let split = split_multimodal_batches(&three_images, 20, 10, 2_000).expect("split");
+    let http_bytes = Arc::new(MultiBatchHttp {
+        requests: Mutex::new(Vec::new()),
+    });
+    let model_bytes = QwenEmbeddingModel::with_http(cfg, options(), http_bytes.clone()).expect("m");
+    let budget = 1_100usize;
+    let byte_result = model_bytes
+        .embed_multimodal_with_request_limit(&escaped_texts, budget, None, None)
+        .await
+        .expect("escape-heavy text must split cleanly under exact serialized JSON budget");
+    assert_eq!(byte_result.vectors.len(), 4);
+    {
+        let sent = http_bytes.requests.lock().expect("lock");
+        assert!(sent.len() >= 2, "must split into multiple HTTP batches");
+        for body in sent.iter() {
+            let wire_len = serde_json::to_vec(body).expect("json").len();
+            assert!(
+                wire_len <= budget,
+                "D19: actual serialized HTTP body ({wire_len} B) exceeded budget ({budget} B)"
+            );
+        }
+    }
+
+    // 2. Oversized single item MUST be rejected with INVALID_ARGUMENT and NEVER sent over HTTP!
+    let oversized = vec![vec![Content::Image(
+        ImageContent::new(vec![7u8; 900], FileFormat::Jpeg).expect("img"),
+    )]];
+    let before_count = http_bytes.requests.lock().expect("lock").len();
+    let err = model_bytes
+        .embed_multimodal_with_request_limit(&oversized, 1_000, None, None)
+        .await
+        .expect_err("D19: oversized single item must be rejected");
+    assert_eq!(err.code(), crate::EngineError::INVALID_ARGUMENT);
     assert_eq!(
-        split.len(),
-        3,
-        "T09: serialized Base64 byte limit must split batches even below image-count cap"
+        http_bytes.requests.lock().expect("lock").len(),
+        before_count,
+        "oversized item must not be sent over HTTP"
     );
+
+    // 3. Duplicate and out-of-order response indices across batches (D19):
+    // Out-of-order response indices map back to original input order.
+    let ooo_http = Arc::new(CustomResponseHttp {
+        responses: Mutex::new(std::collections::VecDeque::from([json!({
+            "output": {
+                "embeddings": [
+                    { "index": 1, "embedding": [0.0, 2.0] },
+                    { "index": 0, "embedding": [1.0, 0.0] }
+                ]
+            }
+        })])),
+    });
+    let ooo_model = QwenEmbeddingModel::with_http(cfg, options(), ooo_http).expect("ooo");
+    let ooo_res = ooo_model
+        .embed(
+            &[
+                vec![Content::Text("first".into())],
+                vec![Content::Text("second".into())],
+            ],
+            EmbeddingOptions::default(),
+        )
+        .await
+        .expect("out of order maps cleanly");
+    assert_eq!(ooo_res.vectors, vec![vec![1.0, 0.0], vec![0.0, 2.0]]);
+
+    // Duplicate response index MUST be rejected (not silently overwritten!).
+    let dup_http = Arc::new(CustomResponseHttp {
+        responses: Mutex::new(std::collections::VecDeque::from([json!({
+            "output": {
+                "embeddings": [
+                    { "index": 0, "embedding": [1.0, 0.0] },
+                    { "index": 0, "embedding": [0.0, 2.0] }
+                ]
+            }
+        })])),
+    });
+    let dup_model = QwenEmbeddingModel::with_http(cfg, options(), dup_http).expect("dup");
+    let dup_err = dup_model
+        .embed(
+            &[
+                vec![Content::Text("a".into())],
+                vec![Content::Text("b".into())],
+            ],
+            EmbeddingOptions::default(),
+        )
+        .await
+        .expect_err("D19: duplicate multimodal response index must error");
+    assert_eq!(dup_err.code(), crate::EngineError::INTERNAL);
 }

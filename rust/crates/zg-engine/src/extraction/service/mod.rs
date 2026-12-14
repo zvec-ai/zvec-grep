@@ -116,6 +116,7 @@ impl ExtractionOperation<'_> {
             bytes,
             multimodal_enabled,
             max_raw_file_bytes,
+            max_media_bytes,
             signal,
             on_progress,
         } = request;
@@ -139,7 +140,14 @@ impl ExtractionOperation<'_> {
                 .await
                 .map(Some),
             SourceKind::Word => self
-                .prepare_word(path, bytes, multimodal_enabled, max_raw_file_bytes, signal)
+                .prepare_word(
+                    path,
+                    bytes,
+                    multimodal_enabled,
+                    max_raw_file_bytes,
+                    max_media_bytes,
+                    signal,
+                )
                 .await,
         }
     }
@@ -189,6 +197,7 @@ impl ExtractionOperation<'_> {
         bytes: Vec<u8>,
         multimodal_enabled: bool,
         max_raw_file_bytes: Option<u64>,
+        max_media_bytes: Option<usize>,
         signal: CancellationToken,
     ) -> Result<Option<PreparedSource>, EngineError> {
         use crate::extraction::extractors::word::service::WordPrepareOutcome;
@@ -197,7 +206,14 @@ impl ExtractionOperation<'_> {
         match self
             .service
             .word
-            .prepare(path, bytes, multimodal_enabled, max_raw_file_bytes, signal)
+            .prepare(
+                path,
+                bytes,
+                multimodal_enabled,
+                max_raw_file_bytes,
+                max_media_bytes,
+                signal,
+            )
             .await?
         {
             WordPrepareOutcome::Prepared(mut word) => {
@@ -226,6 +242,7 @@ pub(crate) struct ExtractionRequest<'a> {
     pub bytes: Vec<u8>,
     pub multimodal_enabled: bool,
     pub max_raw_file_bytes: Option<u64>,
+    pub max_media_bytes: Option<usize>,
     pub signal: CancellationToken,
     pub on_progress: Option<Arc<dyn Fn(ModelProgress) + Send + Sync>>,
 }

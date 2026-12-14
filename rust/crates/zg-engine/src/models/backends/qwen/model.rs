@@ -114,6 +114,16 @@ impl QwenEmbeddingModel {
             if index >= inputs.len() {
                 return Err(index_out_of_range(self.entry, index, inputs.len()));
             }
+            if vectors[index].is_some() {
+                return Err(ModelError::new(
+                    crate::EngineError::INTERNAL,
+                    format!(
+                        "{} response included duplicate embedding index {index}",
+                        model_name(self.entry)
+                    ),
+                    Some(format!("model={} index={index}", self.entry.reference)),
+                ));
+            }
             let vector = parse_vector(object.get("embedding"), self.entry, index)?;
             vectors[index] = Some(vector);
         }
@@ -129,38 +139,57 @@ impl QwenEmbeddingModel {
         signal: Option<CancellationToken>,
         trace_headers: Option<EmbeddingTraceHeaders>,
     ) -> Result<EmbeddingResult, ModelError> {
+        self.embed_multimodal_with_request_limit(
+            inputs,
+            MAX_MULTIMODAL_REQUEST_BYTES,
+            signal,
+            trace_headers,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn embed_multimodal_with_request_limit(
+        &self,
+        inputs: &[Vec<Content>],
+        max_request_bytes: usize,
+        signal: Option<CancellationToken>,
+        trace_headers: Option<EmbeddingTraceHeaders>,
+    ) -> Result<EmbeddingResult, ModelError> {
         validate_multimodal_inputs(self.entry, inputs)?;
         let batches = split_multimodal_batches(
+            self.entry.model,
+            self.info.dimension(),
             inputs,
             self.entry.max_batch_size,
             MAX_MULTIMODAL_IMAGES,
-            MAX_MULTIMODAL_REQUEST_BYTES,
+            max_request_bytes,
         )?;
         let mut all_vectors = Vec::with_capacity(inputs.len());
-        for batch_indices in batches {
-            let mut request_contents = Vec::with_capacity(batch_indices.len());
-            for &idx in &batch_indices {
-                let item = match inputs[idx].as_slice() {
-                    [Content::Text(text) | Content::Code(text)] => json!({ "text": text }),
-                    [Content::Image(image)] => json!({
-                        "image": image_to_data_uri(image.format(), image.data())
-                    }),
-                    _ => {
-                        return Err(ModelError::unsupported(
-                            "Qwen multimodal embedding requires one text or image content per input",
-                        ));
-                    }
-                };
-                request_contents.push(item);
-            }
+        for batch in batches {
+            let batch_len = batch.items.len();
             let request = json!({
                 "model": self.entry.model,
-                "input": { "contents": request_contents },
+                "input": { "contents": batch.items },
                 "parameters": {
                     "dimension": self.info.dimension(),
                     "enable_fusion": false,
                 },
             });
+            let actual_bytes = serde_json::to_vec(&request)
+                .map_err(|err| {
+                    ModelError::internal(format!("serialize Qwen3 VL request: {err}"))
+                })?
+                .len();
+            if actual_bytes > max_request_bytes {
+                return Err(ModelError::new(
+                    crate::EngineError::INVALID_ARGUMENT,
+                    format!(
+                        "Qwen3 VL multimodal request serialized to {actual_bytes} bytes, exceeding limit {max_request_bytes}"
+                    ),
+                    Some(format!("model={}", self.entry.reference)),
+                ));
+            }
             let response = self
                 .send(request, signal.clone(), trace_headers.clone())
                 .await?;
@@ -179,7 +208,6 @@ impl QwenEmbeddingModel {
                         Some(format!("model={}", self.entry.reference)),
                     )
                 })?;
-            let batch_len = batch_indices.len();
             let mut vectors = vec![None; batch_len];
             for (fallback_index, item) in items.iter().enumerate() {
                 let object = item.as_object().ok_or_else(|| {
@@ -201,6 +229,15 @@ impl QwenEmbeddingModel {
                     .map_err(|_| multimodal_index_out_of_range(self.entry, raw_index, batch_len))?;
                 if index >= batch_len {
                     return Err(multimodal_index_out_of_range(self.entry, index, batch_len));
+                }
+                if vectors[index].is_some() {
+                    return Err(ModelError::new(
+                        crate::EngineError::INTERNAL,
+                        format!(
+                            "Qwen3 VL embedding response included duplicate embedding index {index}"
+                        ),
+                        Some(format!("model={} index={index}", self.entry.reference)),
+                    ));
                 }
                 vectors[index] = Some(parse_vector(object.get("embedding"), self.entry, index)?);
             }
@@ -781,54 +818,94 @@ fn validate_multimodal_inputs(
     Ok(())
 }
 
-/// Partition multimodal inputs across three dimensions:
+struct MultimodalSerializedBatch {
+    items: Vec<Value>,
+}
+
+/// Partition multimodal inputs across three dimensions using **exact** `serde_json` serialized
+/// byte measurements (D19 / v2.2 §5.3 / T09):
 /// 1. `max_items` (`max_batch_size`),
 /// 2. `max_images` (`MAX_MULTIMODAL_IMAGES = 10`),
-/// 3. `max_request_bytes` (actual serialized JSON payload including Base64 4/3 expansion,
-///    Data URI prefix, and JSON envelope overhead).
+/// 3. `max_request_bytes` (exact serialized UTF-8 JSON payload including JSON escaping,
+///    Base64 4/3 expansion, Data URI prefix, comma separators, and request envelope).
+///
+/// Rejects any single item that exceeds `max_request_bytes` on its own with `INVALID_ARGUMENT`
+/// rather than silently emitting an oversized HTTP payload.
 fn split_multimodal_batches(
+    model: &str,
+    dimension: usize,
     inputs: &[Vec<Content>],
     max_items: usize,
     max_images: usize,
     max_request_bytes: usize,
-) -> Result<Vec<Vec<usize>>, ModelError> {
-    const ENVELOPE_OVERHEAD: usize = 256;
-    let mut batches: Vec<Vec<usize>> = Vec::new();
-    let mut current: Vec<usize> = Vec::new();
+) -> Result<Vec<MultimodalSerializedBatch>, ModelError> {
+    let empty_envelope = json!({
+        "model": model,
+        "input": { "contents": [] },
+        "parameters": {
+            "dimension": dimension,
+            "enable_fusion": false,
+        },
+    });
+    let envelope_bytes = serde_json::to_vec(&empty_envelope)
+        .map_err(|err| ModelError::internal(format!("serialize Qwen3 VL envelope: {err}")))?
+        .len();
+
+    let mut batches: Vec<MultimodalSerializedBatch> = Vec::new();
+    let mut current: Vec<Value> = Vec::new();
     let mut cur_images = 0usize;
-    let mut cur_bytes = ENVELOPE_OVERHEAD;
+    let mut cur_bytes = envelope_bytes;
 
     for (idx, input) in inputs.iter().enumerate() {
-        let (is_image, item_bytes) = match input.as_slice() {
-            [Content::Text(t) | Content::Code(t)] => (false, t.len().saturating_add(32)),
-            [Content::Image(img)] => {
-                let b64_len = img.data().len().div_ceil(3).saturating_mul(4);
-                // Data URI prefix + JSON key/quotes overhead.
-                (true, b64_len.saturating_add(64))
-            }
+        let (is_image, item) = match input.as_slice() {
+            [Content::Text(t) | Content::Code(t)] => (false, json!({ "text": t })),
+            [Content::Image(img)] => (
+                true,
+                json!({ "image": image_to_data_uri(img.format(), img.data()) }),
+            ),
             _ => {
                 return Err(ModelError::unsupported(
                     "Qwen multimodal embedding requires one text or image content per input",
                 ));
             }
         };
+        let item_bytes = serde_json::to_vec(&item)
+            .map_err(|err| ModelError::internal(format!("serialize Qwen3 VL item {idx}: {err}")))?
+            .len();
+        let solo_bytes = envelope_bytes.saturating_add(item_bytes);
+        if solo_bytes > max_request_bytes {
+            return Err(ModelError::new(
+                crate::EngineError::INVALID_ARGUMENT,
+                format!(
+                    "Qwen3 VL multimodal item {idx} serialized to {solo_bytes} bytes, exceeding max request byte limit {max_request_bytes}"
+                ),
+                Some(format!("model={model} inputIndex={idx}")),
+            ));
+        }
+        let comma_bytes = usize::from(!current.is_empty());
         let would_overflow = !current.is_empty()
             && (current.len() >= max_items.max(1)
                 || (is_image && cur_images >= max_images.max(1))
-                || cur_bytes.saturating_add(item_bytes) > max_request_bytes);
+                || cur_bytes
+                    .saturating_add(comma_bytes)
+                    .saturating_add(item_bytes)
+                    > max_request_bytes);
         if would_overflow {
-            batches.push(std::mem::take(&mut current));
+            batches.push(MultimodalSerializedBatch {
+                items: std::mem::take(&mut current),
+            });
             cur_images = 0;
-            cur_bytes = ENVELOPE_OVERHEAD;
+            cur_bytes = envelope_bytes;
         }
-        current.push(idx);
+        let comma = usize::from(!current.is_empty());
+        current.push(item);
         if is_image {
             cur_images += 1;
         }
-        cur_bytes = cur_bytes.saturating_add(item_bytes);
+        cur_bytes = cur_bytes.saturating_add(comma).saturating_add(item_bytes);
     }
     if !current.is_empty() {
-        batches.push(current);
+        batches.push(MultimodalSerializedBatch { items: current });
     }
     Ok(batches)
 }

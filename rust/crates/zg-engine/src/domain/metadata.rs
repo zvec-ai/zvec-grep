@@ -341,6 +341,45 @@ pub struct WordNoteCitation {
     pub byte_offset: usize,
 }
 
+/// Persisted structured cell provenance for a Word table (D14 / v2.2 §3.4 / T07).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct WordTableCellMeta {
+    pub row_index: u32,
+    pub col_index: u32,
+    pub row_span: u32,
+    pub col_span: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merged_master: Option<(u32, u32)>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_logical_header: bool,
+    /// Entity-local UTF-8 byte range (`start..end`) of this cell's canonical text.
+    pub start: usize,
+    pub end: usize,
+}
+
+/// Persisted structured Word table record preserving multi-table sections, merges,
+/// logical header rows, and nested child table parent coordinates (D14 / v2.2 §3.4 / T07).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct WordTableMeta {
+    pub table_id: u32,
+    pub col_count: u32,
+    pub logical_header_rows: u32,
+    /// Parent `(table_id, row_index, col_index)` when nested inside another table cell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_cell: Option<(u32, u32, u32)>,
+    /// Entity-local UTF-8 byte range of the rendered table.
+    pub start: usize,
+    pub end: usize,
+    /// Entity-local UTF-8 byte range of contiguous logical header rows (if any).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header_range: Option<(usize, usize)>,
+    /// Entity-local rendered row ranges `(row_index, is_logical_header, start, end)`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub row_ranges: Vec<(u32, bool, usize, usize)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cells: Vec<WordTableCellMeta>,
+}
+
 /// Structural metadata stored alongside a Word (`.docx`) entity.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct WordMetadata {
@@ -348,6 +387,10 @@ pub struct WordMetadata {
     pub level: Option<usize>,
     /// Ancestor heading path joined by `::` (same convention as [`MarkdownMetadata::scope`]).
     pub scope: Option<String>,
+    /// Owning section breadcrumb for media/formula/proxy entities without injecting
+    /// heading text into retrieval proxy vector prefixes (D16 / D22).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_section_path: Option<String>,
     #[serde(default)]
     pub unit_kind: WordUnitKind,
     /// True for retrieval-only proxy entities (e.g. text-only formula/alt-text proxies) that
@@ -358,6 +401,10 @@ pub struct WordMetadata {
     pub table_id: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub logical_header_rows: Option<u32>,
+    /// Full structured table provenance for every table (including multi-table sections
+    /// and nested tables) inside this entity (D14).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tables: Vec<WordTableMeta>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attached_media: Vec<WordAttachedMedia>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -371,7 +418,7 @@ pub struct WordMetadata {
 }
 
 impl WordMetadata {
-    /// Formatted display breadcrumb (`scope -> heading` or just `heading` / `scope`).
+    /// Formatted display breadcrumb (`scope -> heading`, `heading`, `scope`, or `owner_section_path`).
     #[must_use]
     pub fn section_path(&self) -> Option<String> {
         match (self.scope.as_deref(), self.heading.as_deref()) {
@@ -380,7 +427,7 @@ impl WordMetadata {
             }
             (None | Some(""), Some(heading)) => Some(heading.to_owned()),
             (Some(scope), None) if !scope.is_empty() => Some(scope.replace("::", " → ")),
-            _ => None,
+            _ => self.owner_section_path.clone(),
         }
     }
 }

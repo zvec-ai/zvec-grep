@@ -81,7 +81,7 @@ pub mod options {
         pub allow_remote: bool,
         /// Explicitly allows uploading embedded document images and rendered formula PNGs
         /// (`document_media`) for this operation without persisting a workspace grant.
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         pub allow_remote_media: bool,
         /// Exact destinations approved by interactive consent for this operation.
         /// Separate from the explicit blanket `allow_remote` option.

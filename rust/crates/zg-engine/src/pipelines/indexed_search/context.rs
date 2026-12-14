@@ -331,6 +331,8 @@ fn context_item_from_hit(
     } else {
         (target.excerpt_range, Vec::new(), Vec::new())
     };
+    let media_focus_spans =
+        entity_local_focus_spans(&target.content_range, &match_ranges, excerpt_range.as_ref());
     Ok(ContextItem {
         kind: ContextItemKind::IndexedEntity,
         rank: hit.rank,
@@ -348,7 +350,12 @@ fn context_item_from_hit(
         ),
         content_windows: Vec::new(),
         pdf_boxes: crate::api::context::result::PdfBox::from_entity(&hit.entity),
-        media: crate::api::media::context_media_for_entity(workspace, &hit.file, &hit.entity),
+        media: crate::api::media::context_media_for_entity(
+            workspace,
+            &hit.file,
+            &hit.entity,
+            &media_focus_spans,
+        ),
         retrieval_evidence,
         embedding_truncated: hit
             .evidence
@@ -683,6 +690,25 @@ pub(super) fn hit_source_ranges(
             "fragments use Full or entity-relative byte ranges for text and code; images require Full",
         ))),
     }
+}
+
+fn entity_local_focus_spans(
+    content_range: &ContentRange,
+    match_ranges: &[ContentRange],
+    excerpt_range: Option<&ContentRange>,
+) -> Vec<std::ops::Range<usize>> {
+    let origin = content_range.byte_interval().map_or(0, |(s, _)| s);
+    let to_local = |range: &ContentRange| -> Option<std::ops::Range<usize>> {
+        let (s, e) = range.byte_interval()?;
+        let ls = usize::try_from(s.saturating_sub(origin)).ok()?;
+        let le = usize::try_from(e.saturating_sub(origin)).ok()?;
+        Some(ls..le.max(ls))
+    };
+    let spans: Vec<std::ops::Range<usize>> = match_ranges.iter().filter_map(to_local).collect();
+    if !spans.is_empty() {
+        return spans;
+    }
+    excerpt_range.and_then(to_local).into_iter().collect()
 }
 
 fn rank_as_f64(rank: usize) -> f64 {

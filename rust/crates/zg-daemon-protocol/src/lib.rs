@@ -526,6 +526,8 @@ mod tests {
             caption: Some("Equation (1)".into()),
             formula_linear: Some("E = mc^2".into()),
             formula_label: Some("(1)".into()),
+            section_path: Some("Physics → Energy".into()),
+            nearby_context: Some("Energy equivalence derivation:".into()),
             location: LocalPageLocation::VerifiedSpan {
                 pages: vec![8],
                 method: WordPageLocatorMethod::DirectLayout,

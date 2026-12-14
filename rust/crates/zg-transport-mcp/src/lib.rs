@@ -2730,6 +2730,9 @@ fn media_result_to_tool_result(media: &ReadMediaResult) -> CallToolResult {
         ),
         format!("mime: {}", media.mime),
     ];
+    if let Some(section) = media.section_path.as_deref().filter(|s| !s.is_empty()) {
+        lines.push(format!("section: {section}"));
+    }
     if let Some(caption) = media.caption.as_deref().filter(|s| !s.is_empty()) {
         lines.push(format!("caption: {caption}"));
     }
@@ -2744,6 +2747,9 @@ fn media_result_to_tool_result(media: &ReadMediaResult) -> CallToolResult {
     }
     if let Some(linear) = media.formula_linear.as_deref().filter(|s| !s.is_empty()) {
         lines.push(format!("formula_linear: {linear}"));
+    }
+    if let Some(nearby) = media.nearby_context.as_deref().filter(|s| !s.is_empty()) {
+        lines.push(format!("nearby_context: {nearby}"));
     }
     let encoded = base64::engine::general_purpose::STANDARD.encode(&media.bytes);
     CallToolResult::success(vec![

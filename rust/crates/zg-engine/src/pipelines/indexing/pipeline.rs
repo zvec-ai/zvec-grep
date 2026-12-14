@@ -1219,6 +1219,14 @@ fn workspace_supports_image_embedding(context: &IndexingContext<'_>) -> bool {
         .is_some()
 }
 
+fn workspace_max_image_bytes(context: &IndexingContext<'_>) -> Option<usize> {
+    context
+        .embedding_models
+        .iter()
+        .filter_map(|model| model.info().max_image_bytes())
+        .min()
+}
+
 async fn extract_candidate(
     context: &IndexingContext<'_>,
     extraction: &mut ExtractionOperation<'_>,
@@ -1235,6 +1243,7 @@ async fn extract_candidate(
             bytes,
             multimodal_enabled,
             max_raw_file_bytes: context.workspace.scan().max_file_size_bytes(),
+            max_media_bytes: workspace_max_image_bytes(context),
             signal: control.cancellation.clone(),
             on_progress: context
                 .on_progress
@@ -1769,12 +1778,162 @@ fn file_contains_visual_payload(file: &PreparedFile) -> bool {
     })
 }
 
-fn file_has_media_ref(file: &PreparedFile) -> bool {
-    file.fragments.iter().any(|frag| {
-        frag.embedding_content
+#[cfg(test)]
+mod materialization_tracker {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static LIVE_BYTES: AtomicUsize = AtomicUsize::new(0);
+    static PEAK_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+    pub(super) struct LiveBytesGuard {
+        bytes: usize,
+    }
+
+    impl Drop for LiveBytesGuard {
+        fn drop(&mut self) {
+            LIVE_BYTES.fetch_sub(self.bytes, Ordering::SeqCst);
+        }
+    }
+
+    pub(super) fn reset_peak() {
+        PEAK_BYTES.store(0, Ordering::SeqCst);
+    }
+
+    pub(super) fn peak_bytes() -> usize {
+        PEAK_BYTES.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn track(contents: &[Vec<crate::domain::Content>]) -> LiveBytesGuard {
+        let bytes: usize = contents
             .iter()
-            .any(|c| matches!(c, Content::MediaRef(_)))
-    })
+            .flat_map(|list| list.iter())
+            .filter_map(|c| match c {
+                crate::domain::Content::Image(img) => Some(img.data().len()),
+                _ => None,
+            })
+            .sum();
+        let current = LIVE_BYTES.fetch_add(bytes, Ordering::SeqCst) + bytes;
+        let mut prev = PEAK_BYTES.load(Ordering::SeqCst);
+        while current > prev {
+            match PEAK_BYTES.compare_exchange_weak(prev, current, Ordering::SeqCst, Ordering::SeqCst)
+            {
+                Ok(_) => break,
+                Err(actual) => prev = actual,
+            }
+        }
+        LiveBytesGuard { bytes }
+    }
+}
+
+/// D18: Identify any entity representing a media/formula projection (visual `Content::MediaRef`,
+/// `WordUnitKind::Media | Formula | MediaProxy`, or `retrieval_only` text proxy) so content-level
+/// embedding failures isolate cleanly without failing core document prose.
+fn entity_is_media_projection(entity: &Entity) -> bool {
+    matches!(entity.content(), Content::MediaRef(_))
+        || matches!(
+            entity.metadata(),
+            Some(crate::domain::EntityMetadata::Word(w))
+                if w.retrieval_only
+                    || matches!(
+                        w.unit_kind,
+                        crate::domain::WordUnitKind::Media
+                            | crate::domain::WordUnitKind::Formula
+                            | crate::domain::WordUnitKind::MediaProxy
+                    )
+        )
+}
+
+fn file_has_isolatable_media_projections(file: &PreparedFile) -> bool {
+    file.entities.iter().any(entity_is_media_projection)
+        || file.fragments.iter().any(|frag| {
+            frag.embedding_content
+                .iter()
+                .any(|c| matches!(c, Content::MediaRef(_)))
+        })
+}
+
+/// Rewrite a visual `Content::MediaRef` entity to a persisted degraded text-proxy entity
+/// when visual embedding fails and same-model `proxy_text` fallback succeeds (D18).
+fn degrade_entity_to_text_proxy(entity: &Entity, proxy_text: &str) -> Result<Entity, EngineError> {
+    let Content::MediaRef(media_ref) = entity.content() else {
+        return Ok(entity.clone());
+    };
+    let origin = match media_ref.kind {
+        crate::domain::WordMediaKind::Formula => crate::domain::WordFieldOrigin::FormulaLinear,
+        crate::domain::WordMediaKind::Image => crate::domain::WordFieldOrigin::AltText,
+    };
+    let mut word_meta = match entity.metadata() {
+        Some(crate::domain::EntityMetadata::Word(w)) => w.clone(),
+        _ => crate::domain::WordMetadata::default(),
+    };
+    let pagination_status = word_meta.pagination_status.clone().unwrap_or(
+        crate::domain::WordDocumentPaginationStatus::Unavailable {
+            reason: crate::domain::WordPageUnavailableReason::LayoutEngineUnavailable,
+            detail: None,
+        },
+    );
+    let location = word_meta
+        .attached_media
+        .first()
+        .map_or_else(
+            || crate::domain::LocalPageLocation::Unavailable {
+                reason: crate::domain::WordPageUnavailableReason::LocalAlignmentFailed,
+            },
+            |m| m.location.clone(),
+        );
+    let part = crate::domain::WordSourcePart {
+        range: 0..proxy_text.len(),
+        block_id: 1,
+        origin,
+        location: location.clone(),
+    };
+    let source_map = crate::domain::WordSourceMap {
+        document_start: 0,
+        text_len: proxy_text.len(),
+        document_pagination: pagination_status,
+        parts: vec![part],
+    };
+    let pages = source_map.locate(0..proxy_text.len())?.into_aggregate();
+    let unit_ordinal = match entity.source_range() {
+        Range::Word(wr) => wr.unit_ordinal,
+        _ => 0,
+    };
+    let range = Range::Word(Arc::new(crate::domain::WordRange {
+        unit_ordinal,
+        pages,
+    }));
+    word_meta.unit_kind = crate::domain::WordUnitKind::MediaProxy;
+    word_meta.retrieval_only = true;
+    let frags: Vec<EntityFragment> = entity
+        .fragments()
+        .iter()
+        .map(|f| EntityFragment {
+            id: f.id.clone(),
+            range: Range::Full,
+            field_origin: Some(origin),
+            vector_prefix: None,
+            embedding_truncated: f.embedding_truncated,
+        })
+        .collect();
+    Entity::new(
+        entity.id().clone(),
+        entity.file_id(),
+        range,
+        Content::Text(proxy_text.to_owned()),
+        Some(crate::domain::EntityMetadata::Word(word_meta)),
+        frags,
+    )?
+    .with_source_map(Some(crate::domain::EntitySourceMap::Word(Arc::new(
+        source_map,
+    ))))
+}
+
+fn record_permanent_partial(file: &mut FileRecord) {
+    let next = file.derived_status().map_or(
+        FileDerivedStatus::PermanentPartial,
+        |existing| existing.merge(FileDerivedStatus::PermanentPartial),
+    );
+    file.set_derived_status(Some(next));
 }
 
 async fn embed_prepared_files(
@@ -1795,27 +1954,25 @@ async fn embed_prepared_files(
             duration: started.elapsed(),
         });
     }
-    let materialized = {
+    report_embedding_progress(progress.as_ref(), &scheduler, describe_files(&files));
+    // D17: Defer `Content::MediaRef` materialization until INSIDE `embed_with_retry_lazy`
+    // AFTER acquiring the scheduler concurrency permit!
+    let result = {
         let blob_map = build_blob_map(&files);
-        files
+        let raw_contents: Vec<&[Content]> = files
             .iter()
             .flat_map(|file| file.fragments.iter())
-            .map(|fragment| materialize_content_list(&fragment.embedding_content, &blob_map))
-            .collect::<Result<Vec<_>, _>>()
-    };
-    report_embedding_progress(progress.as_ref(), &scheduler, describe_files(&files));
-    let result = match materialized {
-        Ok(contents) => {
-            embed_with_retry(
-                model,
-                &contents,
-                &scheduler,
-                signal.as_ref(),
-                progress.clone(),
-            )
-            .await
-        }
-        Err(err) => Err(err),
+            .map(|fragment| fragment.embedding_content.as_slice())
+            .collect();
+        embed_with_retry_lazy(
+            model,
+            &raw_contents,
+            &blob_map,
+            &scheduler,
+            signal.as_ref(),
+            progress.clone(),
+        )
+        .await
     };
     let outcomes = match result {
         Ok(embedding) => split_embedding(files, embedding),
@@ -1842,7 +1999,7 @@ async fn embed_prepared_files(
     })
 }
 
-/// Embed one file with per-fragment content-level isolation & rebuild for Word media (v2.2 §5.4 / T11).
+/// Embed one file with per-fragment content-level isolation & rebuild for Word media (v2.2 §5.4 / D18 / T11).
 #[allow(clippy::too_many_lines)]
 async fn embed_single_file_with_isolation(
     mut file: PreparedFile,
@@ -1851,28 +2008,43 @@ async fn embed_single_file_with_isolation(
     signal: Option<&CancellationToken>,
     progress: Option<IndexProgressReporter>,
 ) -> Result<EmbeddedFileOutcome, ModelError> {
-    match embed_file(&file.fragments, &file.media_blobs, model, scheduler, signal, progress.clone()).await {
+    match embed_file(
+        &file.fragments,
+        &file.media_blobs,
+        model,
+        scheduler,
+        signal,
+        progress.clone(),
+    )
+    .await
+    {
         Ok(embedding) => Ok(EmbeddedFileOutcome::Success {
             file,
             vectors: embedding.vectors,
             truncated: embedding.truncated,
         }),
         Err(error) if error.should_fail_fast() => Err(error),
-        Err(error) if !file_has_media_ref(&file) => Ok(EmbeddedFileOutcome::Failed {
-            file,
-            reason: model_error_text(&error),
-        }),
+        Err(error) if !file_has_isolatable_media_projections(&file) => {
+            Ok(EmbeddedFileOutcome::Failed {
+                file,
+                reason: model_error_text(&error),
+            })
+        }
         Err(_) => {
-            // Content-level failure on a document with media fragments: isolate per fragment
-            // and rebuild aligned `(entities, fragments, vectors, truncated)` by `FragmentId` (T11)!
-            let blob_map: HashMap<String, Vec<u8>> = file
+            // D18: Content-level failure on a document with media/formula/proxy projections:
+            // isolate per fragment using projection identity (covers BOTH visual `MediaRef`
+            // AND already-degraded text `MediaProxy` entities!) and rebuild aligned
+            // `(entities, fragments, vectors, truncated)` by `FragmentId` (T11)!
+            let media_entity_ids: std::collections::HashSet<EntityId> = file
+                .entities
+                .iter()
+                .filter(|e| entity_is_media_projection(e))
+                .map(|e| e.id().clone())
+                .collect();
+            let blob_refs: HashMap<&str, &[u8]> = file
                 .media_blobs
                 .iter()
-                .map(|b| (b.sha256.clone(), b.bytes.clone()))
-                .collect();
-            let blob_refs: HashMap<&str, &[u8]> = blob_map
-                .iter()
-                .map(|(k, v)| (k.as_str(), v.as_slice()))
+                .map(|b| (b.sha256.as_str(), b.bytes.as_slice()))
                 .collect();
 
             let mut kept_fragments = Vec::with_capacity(file.fragments.len());
@@ -1880,8 +2052,15 @@ async fn embed_single_file_with_isolation(
             let mut kept_truncated = Vec::new();
             let mut dropped_entity_ids: std::collections::HashSet<EntityId> =
                 std::collections::HashSet::new();
+            let mut degraded_to_proxy: HashMap<EntityId, String> = HashMap::new();
 
-            for frag in file.fragments {
+            let raw_fragments = std::mem::take(&mut file.fragments);
+            for mut frag in raw_fragments {
+                let is_media_proj = media_entity_ids.contains(&frag.entity_id)
+                    || frag
+                        .embedding_content
+                        .iter()
+                        .any(|c| matches!(c, Content::MediaRef(_)));
                 let media_ref = frag.embedding_content.iter().find_map(|c| {
                     if let Content::MediaRef(m) = c {
                         Some(m.clone())
@@ -1889,20 +2068,16 @@ async fn embed_single_file_with_isolation(
                         None
                     }
                 });
-                let mat_result = materialize_content_list(&frag.embedding_content, &blob_refs);
-                let embed_res = match mat_result {
-                    Ok(content) => {
-                        embed_with_retry(
-                            model,
-                            std::slice::from_ref(&content),
-                            scheduler,
-                            signal,
-                            progress.clone(),
-                        )
-                        .await
-                    }
-                    Err(e) => Err(e),
-                };
+                let single_raw = [frag.embedding_content.as_slice()];
+                let embed_res = embed_with_retry_lazy(
+                    model,
+                    &single_raw,
+                    &blob_refs,
+                    scheduler,
+                    signal,
+                    progress.clone(),
+                )
+                .await;
                 match embed_res {
                     Ok(emb) => {
                         if let Some(vec) = emb.vectors.into_iter().next() {
@@ -1915,7 +2090,7 @@ async fn embed_single_file_with_isolation(
                         }
                     }
                     Err(err) if err.should_fail_fast() => return Err(err),
-                    Err(err) => {
+                    Err(err) if is_media_proj => {
                         if let Some(mref) = media_ref {
                             // Step 1: Try same-model text proxy fallback if native proxy text exists.
                             let fallback = if let Some(proxy) = mref
@@ -1924,25 +2099,31 @@ async fn embed_single_file_with_isolation(
                                 .map(str::trim)
                                 .filter(|s| !s.is_empty())
                             {
-                                let text_input = vec![Content::Text(proxy.to_owned())];
-                                embed_with_retry(
+                                let text_input = [Content::Text(proxy.to_owned())];
+                                let raw_fb = [text_input.as_slice()];
+                                embed_with_retry_lazy(
                                     model,
-                                    std::slice::from_ref(&text_input),
+                                    &raw_fb,
+                                    &blob_refs,
                                     scheduler,
                                     signal,
                                     progress.clone(),
                                 )
                                 .await
+                                .map(|emb| (emb, proxy.to_owned()))
                             } else {
                                 Err(err)
                             };
                             match fallback {
-                                Ok(emb) => {
+                                Ok((emb, proxy_owned)) => {
                                     if let Some(vec) = emb.vectors.into_iter().next() {
                                         let new_idx = kept_fragments.len();
                                         if !emb.truncated.is_empty() {
                                             kept_truncated.push(new_idx);
                                         }
+                                        degraded_to_proxy
+                                            .insert(frag.entity_id.clone(), proxy_owned.clone());
+                                        frag.fts_text = proxy_owned;
                                         kept_fragments.push(frag);
                                         kept_vectors.push(vec);
                                     }
@@ -1954,15 +2135,33 @@ async fn embed_single_file_with_isolation(
                                 }
                             }
                         } else {
-                            // Core text fragment failed even in isolation -> fail the file cleanly.
-                            file.fragments = kept_fragments;
-                            return Ok(EmbeddedFileOutcome::Failed {
-                                file,
-                                reason: model_error_text(&err),
-                            });
+                            // Already-degraded text `MediaProxy` failed embedding -> isolate & drop it
+                            // without failing the owning document's core prose (D18)!
+                            dropped_entity_ids.insert(frag.entity_id);
                         }
                     }
+                    Err(err) => {
+                        // Core prose/table fragment failed even in isolation -> fail the file cleanly.
+                        file.fragments = kept_fragments;
+                        return Ok(EmbeddedFileOutcome::Failed {
+                            file,
+                            reason: model_error_text(&err),
+                        });
+                    }
                 }
+            }
+
+            // Persist actual degraded projection identity (`MediaProxy` + `retrieval_only: true`)
+            // for any visual `MediaRef` that fell back to text proxy (D18).
+            if !degraded_to_proxy.is_empty() {
+                for entity in &mut file.entities {
+                    if let Some(proxy_text) = degraded_to_proxy.get(entity.id())
+                        && let Ok(rebuilt) = degrade_entity_to_text_proxy(entity, proxy_text)
+                    {
+                        *entity = rebuilt;
+                    }
+                }
+                record_permanent_partial(&mut file.file);
             }
 
             if dropped_entity_ids.is_empty() {
@@ -1994,8 +2193,7 @@ async fn embed_single_file_with_isolation(
                 file.fragments = rebuilt_frags;
                 kept_vectors = rebuilt_vecs;
                 kept_truncated = rebuilt_trunc;
-                file.file
-                    .set_derived_status(Some(FileDerivedStatus::PermanentPartial));
+                record_permanent_partial(&mut file.file);
             }
 
             Ok(EmbeddedFileOutcome::Success {
@@ -2063,14 +2261,13 @@ async fn embed_file(
     let batch_signal = signal.map_or_else(CancellationToken::new, CancellationToken::child_token);
     let mut running = FuturesUnordered::new();
     for (batch_index, chunk) in fragments.chunks(maximum).enumerate() {
-        let materialized = chunk
-            .iter()
-            .map(|frag| materialize_content_list(&frag.embedding_content, &blob_map))
-            .collect::<Result<Vec<_>, _>>()?;
+        // D17: Do NOT materialize `Content::MediaRef` here before acquiring scheduler permits!
+        // `embed_fragment_batch` passes unmaterialized slices down to `embed_with_retry_lazy`,
+        // which materializes ONLY the active batch AFTER acquiring a permit and drops immediately!
         running.push(embed_fragment_batch(
             batch_index * maximum,
             chunk,
-            materialized,
+            &blob_map,
             model,
             scheduler,
             Some(&batch_signal),
@@ -2122,22 +2319,37 @@ struct FragmentBatchResult {
 async fn embed_fragment_batch(
     start: usize,
     fragments: &[PreparedFragment],
-    contents: Vec<Vec<Content>>,
+    blob_map: &HashMap<&str, &[u8]>,
     model: &dyn IndexEmbeddingRuntime,
     scheduler: &EmbeddingScheduler,
     signal: Option<&CancellationToken>,
     progress: Option<IndexProgressReporter>,
 ) -> Result<FragmentBatchResult, ModelError> {
-    match embed_with_retry(model, &contents, scheduler, signal, progress.clone()).await {
+    let raw_contents: Vec<&[Content]> = fragments
+        .iter()
+        .map(|frag| frag.embedding_content.as_slice())
+        .collect();
+    match embed_with_retry_lazy(
+        model,
+        &raw_contents,
+        blob_map,
+        scheduler,
+        signal,
+        progress.clone(),
+    )
+    .await
+    {
         Ok(embedding) => Ok(FragmentBatchResult { start, embedding }),
         Err(error) if fragments.len() == 1 || error.should_fail_fast() => Err(error),
         Err(_) => {
             let mut vectors = Vec::with_capacity(fragments.len());
             let mut truncated = Vec::new();
-            for (index, (fragment, content)) in fragments.iter().zip(contents.iter()).enumerate() {
-                let embedding = embed_with_retry(
+            for (index, fragment) in fragments.iter().enumerate() {
+                let single = [fragment.embedding_content.as_slice()];
+                let embedding = embed_with_retry_lazy(
                     model,
-                    std::slice::from_ref(content),
+                    &single,
+                    blob_map,
                     scheduler,
                     signal,
                     progress.clone(),
@@ -2168,9 +2380,12 @@ async fn embed_fragment_batch(
     }
 }
 
-async fn embed_with_retry(
+/// D17: Acquire concurrency permit FIRST, then materialize ONLY this batch's `Content::MediaRef`
+/// inputs into transient `Content::Image` payloads and drop them BEFORE releasing the permit.
+async fn embed_with_retry_lazy(
     model: &dyn IndexEmbeddingRuntime,
-    contents: &[Vec<Content>],
+    raw_contents: &[&[Content]],
+    blob_map: &HashMap<&str, &[u8]>,
     scheduler: &EmbeddingScheduler,
     signal: Option<&CancellationToken>,
     progress: Option<IndexProgressReporter>,
@@ -2181,9 +2396,15 @@ async fn embed_with_retry(
             return Err(ModelError::cancelled("embedding was cancelled"));
         }
         let permit = scheduler.acquire(signal).await?;
+        let materialized = raw_contents
+            .iter()
+            .map(|list| materialize_content_list(list, blob_map))
+            .collect::<Result<Vec<_>, _>>()?;
+        #[cfg(test)]
+        let live_guard = materialization_tracker::track(&materialized);
         let result = model
             .embed(
-                contents,
+                &materialized,
                 EmbeddingOptions {
                     purpose: EmbeddingPurpose::Document,
                     signal: signal.cloned(),
@@ -2192,6 +2413,9 @@ async fn embed_with_retry(
                 progress.clone(),
             )
             .await;
+        #[cfg(test)]
+        drop(live_guard);
+        drop(materialized);
         drop(permit);
         match result {
             Ok(result) => {
@@ -6608,5 +6832,349 @@ mod tests {
         .await
         .expect("image indexing succeeds after explicit DocumentMedia grant");
         assert!(model.calls.load(Ordering::SeqCst) > calls_after_text);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn d17_d18_lazy_media_materialization_bounds_peak_bytes_and_isolates_degraded_proxies() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::domain::{
+            EntityMetadata, LocalPageLocation, MediaEntityRef, WordDocumentPaginationStatus,
+            WordFieldOrigin, WordMediaKind, WordMetadata, WordPageCompleteness,
+            WordPageUnavailableReason, WordRange, WordSourceMap, WordSourcePart, WordUnitKind,
+            model::{EmbeddingMetric, ModelInfo},
+        };
+        use crate::extraction::ExtractedBlob;
+
+        // --- D17: 40 occurrences sharing ONE 16 KiB image blob with max_batch_size=4 & concurrency=2 ---
+        // Peak simultaneously materialized image bytes MUST stay <= 2 * 4 * 16 KiB (NEVER 40 * 16 KiB)!
+        struct SlowMultimodalModel {
+            info: EmbeddingModelInfo,
+        }
+
+        struct SelectiveFailModel {
+            info: EmbeddingModelInfo,
+            calls: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl IndexEmbeddingRuntime for SelectiveFailModel {
+            fn info(&self) -> &EmbeddingModelInfo {
+                &self.info
+            }
+            fn concurrency_defaults(&self) -> EmbeddingConcurrencyDefaults {
+                EmbeddingConcurrencyDefaults {
+                    initial: 2,
+                    maximum: 2,
+                }
+            }
+            async fn prepare(
+                &self,
+                _options: EmbeddingPrepareOptions,
+                _progress: Option<IndexProgressReporter>,
+            ) -> Result<(), ModelError> {
+                Ok(())
+            }
+            async fn embed(
+                &self,
+                contents: &[Vec<Content>],
+                _options: EmbeddingOptions,
+                _progress: Option<IndexProgressReporter>,
+            ) -> Result<EmbeddingResult, ModelError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                for list in contents {
+                    for c in list {
+                        match c {
+                            Content::Text(t) if t.contains("POISON_PROXY") => {
+                                return Err(ModelError::new(
+                                    EngineError::INVALID_ARGUMENT,
+                                    "poison proxy rejected",
+                                    None,
+                                ));
+                            }
+                            Content::Image(_) => {
+                                return Err(ModelError::new(
+                                    EngineError::INVALID_ARGUMENT,
+                                    "image rejected -> trigger proxy fallback",
+                                    None,
+                                ));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Ok(EmbeddingResult {
+                    vectors: contents.iter().map(|_| vec![1.0, 2.0]).collect(),
+                    truncated: Vec::new(),
+                })
+            }
+        }
+
+        #[async_trait]
+        impl IndexEmbeddingRuntime for SlowMultimodalModel {
+            fn info(&self) -> &EmbeddingModelInfo {
+                &self.info
+            }
+            fn concurrency_defaults(&self) -> EmbeddingConcurrencyDefaults {
+                EmbeddingConcurrencyDefaults {
+                    initial: 2,
+                    maximum: 2,
+                }
+            }
+            async fn prepare(
+                &self,
+                _options: EmbeddingPrepareOptions,
+                _progress: Option<IndexProgressReporter>,
+            ) -> Result<(), ModelError> {
+                Ok(())
+            }
+            async fn embed(
+                &self,
+                contents: &[Vec<Content>],
+                _options: EmbeddingOptions,
+                _progress: Option<IndexProgressReporter>,
+            ) -> Result<EmbeddingResult, ModelError> {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                Ok(EmbeddingResult {
+                    vectors: contents.iter().map(|_| vec![1.0, 0.0]).collect(),
+                    truncated: Vec::new(),
+                })
+            }
+        }
+
+        let blob_bytes = vec![0xABu8; 16 * 1024];
+        let blob_sha = sha256_hex(&blob_bytes);
+        let blobs = vec![ExtractedBlob {
+            sha256: blob_sha.clone(),
+            bytes: blob_bytes,
+        }];
+        let mut fragments = Vec::new();
+        for i in 0..40u32 {
+            let mref = MediaEntityRef {
+                occurrence_id: format!("occ:{i}"),
+                kind: WordMediaKind::Image,
+                blob_sha256: blob_sha.clone(),
+                mime: "image/png".to_owned(),
+                width: 64,
+                height: 64,
+                byte_size: 16 * 1024,
+                proxy_text: None,
+            };
+            fragments.push(PreparedFragment {
+                model: "mm".to_owned(),
+                entity_id: EntityId::from_string(format!("ent-{i}")),
+                fragment_id: FragmentId::from_string(format!("frag-{i}")),
+                fts_text: String::new(),
+                embedding_content: vec![Content::MediaRef(mref)],
+            });
+        }
+        let info = EmbeddingModelInfo::new(
+            ModelInfo::new(
+                "qwen",
+                "qwen3-vl-embedding",
+                [ContentKind::Text, ContentKind::Image],
+                4, // max_batch_size = 4
+            )
+            .expect("model"),
+            2,
+            EmbeddingMetric::Cosine,
+            None,
+            Some(4 * 1024 * 1024),
+        )
+        .expect("emb info");
+        let slow_model = SlowMultimodalModel { info };
+        let scheduler = EmbeddingScheduler::new(
+            resolve_embedding_policy(Some(2), slow_model.concurrency_defaults()).expect("policy"),
+        );
+        materialization_tracker::reset_peak();
+        let res = embed_file(&fragments, &blobs, &slow_model, &scheduler, None, None)
+            .await
+            .expect("embed 40 refs");
+        assert_eq!(res.vectors.len(), 40);
+        let peak = materialization_tracker::peak_bytes();
+        let eager_total = 40 * 16 * 1024;
+        let max_allowed = 2 * 4 * 16 * 1024;
+        assert!(
+            peak <= max_allowed && peak < eager_total,
+            "D17: peak materialized bytes ({peak}) must be bounded by concurrency*batch ({max_allowed}), far below eager total ({eager_total})"
+        );
+
+        // --- D18 + S06: Failing already-degraded alt-text `MediaProxy` + visual fallback rewrite + TransientDegraded preservation ---
+        let mut file_record = FileRecord::new(
+            FileId::new(9),
+            SourcePath::new("mixed.docx").expect("path"),
+            FileSnapshot {
+                size_bytes: 512,
+                modified_epoch_ms: Some(1),
+                content_hash: Some(sha256_hex(b"mixed")),
+            },
+            FileIndexStatus::Indexed {
+                indexed_epoch_ms: 1,
+                entity_count: 3,
+            },
+        )
+        .expect("file");
+        // S06: File already suffered a retryable layout timeout (`TransientDegraded`)!
+        file_record.set_derived_status(Some(FileDerivedStatus::TransientDegraded));
+
+        let make_word_ent = |ord: u32,
+                             text: &str,
+                             kind: WordUnitKind,
+                             retrieval_only: bool,
+                             origin: WordFieldOrigin| {
+            let map = WordSourceMap {
+                document_start: 0,
+                text_len: text.len(),
+                document_pagination: WordDocumentPaginationStatus::Unavailable {
+                    reason: WordPageUnavailableReason::LayoutTimeout,
+                    detail: None,
+                },
+                parts: vec![WordSourcePart {
+                    range: 0..text.len(),
+                    block_id: ord + 1,
+                    origin,
+                    location: LocalPageLocation::Unavailable {
+                        reason: WordPageUnavailableReason::LayoutTimeout,
+                    },
+                }],
+            };
+            let range = Range::Word(Arc::new(WordRange {
+                unit_ordinal: ord,
+                pages: map.locate(0..text.len()).expect("loc").into_aggregate(),
+            }));
+            let content = Content::Text(text.to_owned());
+            let id = EntityId::new(file_record.id(), &content, &range).expect("eid");
+            let frag = EntityFragment {
+                id: FragmentId::new(&id, 0),
+                range: Range::Full,
+                field_origin: Some(origin),
+                vector_prefix: None,
+                embedding_truncated: false,
+            };
+            let meta = EntityMetadata::Word(WordMetadata {
+                unit_kind: kind,
+                retrieval_only,
+                ..WordMetadata::default()
+            });
+            Entity::new(id, file_record.id(), range, content, Some(meta), vec![frag])
+                .expect("ent")
+                .with_source_map(Some(Arc::new(map)))
+                .expect("map")
+        };
+
+        let core_prose = make_word_ent(
+            0,
+            "Healthy core prose survives",
+            WordUnitKind::Section,
+            false,
+            WordFieldOrigin::Body,
+        );
+        let failing_proxy = make_word_ent(
+            1,
+            "POISON_PROXY degraded alt text",
+            WordUnitKind::MediaProxy,
+            true,
+            WordFieldOrigin::AltText,
+        );
+        let fallback_mref = MediaEntityRef {
+            occurrence_id: "occ:fallback".to_owned(),
+            kind: WordMediaKind::Image,
+            blob_sha256: blob_sha.clone(),
+            mime: "image/png".to_owned(),
+            width: 64,
+            height: 64,
+            byte_size: 16 * 1024,
+            proxy_text: Some("Healthy fallback alt text".to_owned()),
+        };
+        let fallback_range = Range::Word(Arc::new(WordRange {
+            unit_ordinal: 2,
+            pages: crate::domain::PageLocateAggregate {
+                verified_pages: Vec::new(),
+                coarse_evidence_pages: Vec::new(),
+                completeness: WordPageCompleteness::Unavailable,
+                unavailable_reasons: vec![WordPageUnavailableReason::LayoutTimeout],
+            },
+        }));
+        let fallback_content = Content::MediaRef(fallback_mref.clone());
+        let fallback_id =
+            EntityId::new(file_record.id(), &fallback_content, &fallback_range).expect("fb id");
+        let fallback_frag =
+            EntityFragment::simple(FragmentId::new(&fallback_id, 0), Range::Full);
+        let fallback_ent = Entity::new(
+            fallback_id.clone(),
+            file_record.id(),
+            fallback_range,
+            fallback_content,
+            Some(EntityMetadata::Word(WordMetadata {
+                unit_kind: WordUnitKind::Media,
+                ..WordMetadata::default()
+            })),
+            vec![fallback_frag],
+        )
+        .expect("fb ent");
+
+        let prepared = PreparedFile {
+            file: file_record,
+            entities: vec![core_prose.clone(), failing_proxy.clone(), fallback_ent.clone()],
+            fragments: vec![
+                PreparedFragment {
+                    model: "mm".to_owned(),
+                    entity_id: core_prose.id().clone(),
+                    fragment_id: core_prose.fragments()[0].id.clone(),
+                    fts_text: "Healthy core prose survives".to_owned(),
+                    embedding_content: vec![Content::Text("Healthy core prose survives".to_owned())],
+                },
+                PreparedFragment {
+                    model: "mm".to_owned(),
+                    entity_id: failing_proxy.id().clone(),
+                    fragment_id: failing_proxy.fragments()[0].id.clone(),
+                    fts_text: "POISON_PROXY degraded alt text".to_owned(),
+                    embedding_content: vec![Content::Text("POISON_PROXY degraded alt text".to_owned())],
+                },
+                PreparedFragment {
+                    model: "mm".to_owned(),
+                    entity_id: fallback_ent.id().clone(),
+                    fragment_id: fallback_ent.fragments()[0].id.clone(),
+                    fts_text: String::new(),
+                    embedding_content: vec![Content::MediaRef(fallback_mref)],
+                },
+            ],
+            graph: FileGraphResult::default(),
+            media_blobs: blobs,
+        };
+        let fail_model = SelectiveFailModel {
+            info: slow_model.info.clone(),
+            calls: AtomicUsize::new(0),
+        };
+        let outcome = embed_single_file_with_isolation(prepared, &fail_model, &scheduler, None, None)
+            .await
+            .expect("isolation succeeds");
+        let EmbeddedFileOutcome::Success { file, vectors, .. } = outcome else {
+            panic!("D18: failing MediaProxy must NOT fail core document prose");
+        };
+        // Core prose + degraded fallback survive; ONLY failing_proxy is dropped!
+        assert_eq!(file.entities.len(), 2);
+        assert_eq!(file.fragments.len(), 2);
+        assert_eq!(vectors.len(), 2);
+        assert!(file.entities.iter().any(|e| e.id() == core_prose.id()));
+        assert!(!file.entities.iter().any(|e| e.id() == failing_proxy.id()));
+        // Visual fallback entity MUST now persist as degraded `MediaProxy` (`retrieval_only: true`, `Content::Text`)!
+        let degraded = file
+            .entities
+            .iter()
+            .find(|e| e.id() == &fallback_id)
+            .expect("degraded entity present");
+        assert!(matches!(degraded.content(), Content::Text(t) if t == "Healthy fallback alt text"));
+        assert!(matches!(
+            degraded.metadata(),
+            Some(EntityMetadata::Word(w)) if w.unit_kind == WordUnitKind::MediaProxy && w.retrieval_only
+        ));
+        // S06: Retryable `TransientDegraded` MUST NOT be clobbered by `PermanentPartial`!
+        assert_eq!(
+            file.file.derived_status(),
+            Some(FileDerivedStatus::TransientDegraded),
+            "S06: TransientDegraded must survive PermanentPartial media isolation"
+        );
     }
 }
