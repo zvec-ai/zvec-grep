@@ -80,6 +80,10 @@ pub fn is_registered(root: &Path) -> EngineResult<bool> {
     Ok(configured(&crate::config::read()?, root).is_some())
 }
 
+pub(crate) fn is_registered_at(root: &Path, storage: &Path, config: &Value) -> bool {
+    configured(config, root).as_deref() == Some(storage)
+}
+
 pub(crate) fn storage_dir(root: &Path) -> EngineResult<PathBuf> {
     storage_dir_from_config(root, &crate::config::read()?)
 }
@@ -87,6 +91,93 @@ pub(crate) fn storage_dir(root: &Path) -> EngineResult<PathBuf> {
 pub(crate) fn storage_dir_in_config(root: &Path, config: &Value) -> EngineResult<(PathBuf, bool)> {
     let registered = configured(config, root).is_some();
     Ok((storage_dir_from_config(root, config)?, registered))
+}
+
+/// Resolve storage during ancestor discovery without letting centralized storage under
+/// `~/.zvec-grep/...` break discovery for unrelated unindexed directories under `$HOME`.
+pub(crate) fn discover_storage_in_config(
+    root: &Path,
+    config: &Value,
+) -> EngineResult<Option<(PathBuf, bool)>> {
+    if configured(config, root).is_some() {
+        return Ok(Some((storage_dir_from_config(root, config)?, true)));
+    }
+    let default = root.join(".zvec-grep");
+    if is_global_config_dir(&default) && has_centralized_storage_under(&default, config) {
+        let layout = WorkspaceLayout::at(default.clone())?;
+        if !layout.has_index_data()? {
+            return Ok(None);
+        }
+    }
+    check_registered_overlap(root, &default, config)?;
+    Ok(Some((default, false)))
+}
+
+pub(crate) fn unindexed_layout(root: &Path) -> EngineResult<WorkspaceLayout> {
+    unindexed_layout_in_config(root, &crate::config::read()?)
+}
+
+/// Returns whether `root` is the user home directory without an active workspace while
+/// centralized storage entries exist under `~/.zvec-grep/...`.
+/// # Errors
+/// Returns configuration read or validation errors.
+pub fn is_unindexed_global_home(root: &Path) -> EngineResult<bool> {
+    let config = crate::config::read()?;
+    if configured(&config, root).is_some() {
+        return Ok(false);
+    }
+    let default = root.join(".zvec-grep");
+    if !is_global_config_dir(&default) || !has_centralized_storage_under(&default, &config) {
+        return Ok(false);
+    }
+    Ok(!WorkspaceLayout::at(default)?.has_index_data()?)
+}
+
+pub(crate) fn unindexed_layout_in_config(
+    root: &Path,
+    config: &Value,
+) -> EngineResult<WorkspaceLayout> {
+    let default = root.join(".zvec-grep");
+    if is_global_config_dir(&default) && has_centralized_storage_under(&default, config) {
+        WorkspaceLayout::at(default)
+    } else {
+        WorkspaceLayout::at(storage_dir_from_config(root, config)?)
+    }
+}
+
+fn has_centralized_storage_under(global_dir: &Path, config: &Value) -> bool {
+    let canonical_global = global_dir.canonicalize().ok();
+    config["workspaceStorage"]
+        .as_object()
+        .is_some_and(|entries| {
+            entries.values().filter_map(Value::as_str).any(|path| {
+                let storage = Path::new(path);
+                (storage != global_dir && storage.starts_with(global_dir))
+                    || canonical_global
+                        .as_deref()
+                        .is_some_and(|global| storage != global && storage.starts_with(global))
+            })
+        })
+}
+
+pub(crate) fn is_global_config_dir(path: &Path) -> bool {
+    let Some(global_dir) = crate::config::global_config_path()
+        .ok()
+        .and_then(|config| config.parent().map(Path::to_path_buf))
+    else {
+        return false;
+    };
+    if global_dir == path {
+        return true;
+    }
+    let canonical_global = global_dir.canonicalize().ok().or_else(|| {
+        let parent = global_dir.parent()?.canonicalize().ok()?;
+        Some(parent.join(global_dir.file_name()?))
+    });
+    if canonical_global.as_deref() == Some(path) {
+        return true;
+    }
+    canonical_global.is_some() && path.canonicalize().ok() == canonical_global
 }
 
 fn storage_dir_from_config(root: &Path, config: &Value) -> EngineResult<PathBuf> {
@@ -290,6 +381,16 @@ pub(crate) fn candidate(root: &Path, explicit: Option<&Path>) -> EngineResult<Wo
     candidate_from_config(root, explicit, &crate::config::read()?)
 }
 
+pub(crate) fn candidate_with_registration(
+    root: &Path,
+    explicit: Option<&Path>,
+) -> EngineResult<(WorkspaceLayout, bool)> {
+    let config = crate::config::read()?;
+    let layout = candidate_from_config(root, explicit, &config)?;
+    let registered = is_registered_at(root, layout.storage_dir(), &config);
+    Ok((layout, registered))
+}
+
 fn candidate_from_config(
     root: &Path,
     explicit: Option<&Path>,
@@ -396,37 +497,32 @@ fn validate_target(root: &Path, target: &Path, config: &Value) -> EngineResult<(
 }
 
 fn check_default_overlap(target: &Path) -> EngineResult<()> {
-    let global_dir = crate::config::global_config_path()
-        .ok()
-        .and_then(|path| path.parent().map(Path::to_path_buf));
-    let canonical_global = global_dir
-        .as_deref()
-        .and_then(|path| path.canonicalize().ok());
     // Default storage has no registration entry but still owns every directory below it.
     for ancestor in target.ancestors().skip(1) {
         if ancestor
             .file_name()
-            .is_some_and(|name| name == ".zvec-grep")
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.eq_ignore_ascii_case(".zvec-grep"))
         {
-            let is_global = global_dir.as_deref() == Some(ancestor)
-                || canonical_global.as_deref() == Some(ancestor);
+            let is_global = is_global_config_dir(ancestor);
             // Reserve mutable index paths even before a concurrent default build publishes.
             let first = target
                 .strip_prefix(ancestor)
                 .ok()
                 .and_then(|relative| relative.components().next())
                 .and_then(|part| part.as_os_str().to_str());
-            let reserved = if is_global {
-                matches!(first, Some("locks" | "daemon" | "models"))
-            } else {
-                matches!(first, Some("index" | "temp" | "locks"))
-            };
-            let has_default_index = if is_global {
-                ancestor.is_dir() && WorkspaceLayout::at(ancestor.to_path_buf())?.has_manifest()?
-            } else {
-                has_published_index(ancestor)?
-            };
-            if reserved || has_default_index {
+            let reserved = first.is_some_and(|name| {
+                let lower = name.to_ascii_lowercase();
+                if is_global {
+                    matches!(
+                        lower.as_str(),
+                        "index" | "temp" | "locks" | "daemon" | "models"
+                    )
+                } else {
+                    matches!(lower.as_str(), "index" | "temp" | "locks")
+                }
+            });
+            if reserved || has_published_index(ancestor)? {
                 return Err(EngineError::invalid_argument(
                     "Index directory overlaps default workspace storage",
                 ));
@@ -444,6 +540,9 @@ fn reusable_storage(root: &Path, target: &Path) -> EngineResult<bool> {
         let path = entry.path();
         match entry.file_name().to_str() {
             Some("authorization.json") => {
+                if !crate::utils::file_exists(&path)? {
+                    return Ok(false);
+                }
                 let value: Value = serde_json::from_slice(
                     &fs::read(&path)
                         .map_err(|e| EngineError::from_io("read pending authorization", &e))?,
@@ -487,7 +586,11 @@ pub(crate) fn is_storage_directory(path: &Path) -> bool {
     if !empty_lock(&path.join("authorization.lock")) {
         return false;
     }
-    fs::read(path.join("authorization.json"))
+    let auth_path = path.join("authorization.json");
+    if !fs::symlink_metadata(&auth_path).is_ok_and(|metadata| metadata.is_file()) {
+        return false;
+    }
+    fs::read(auth_path)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
         .is_some_and(|value| {
@@ -532,13 +635,25 @@ fn prepare_index_from_config(options: &mut IndexOptions, config: &Value) -> Engi
     }
     if options.index_dir.is_some() {
         crate::pipelines::indexing::service::validate_location_options(options)?;
-        if !crate::authorization::index_authorizations(options)?.is_empty() {
+        if let Some(target) = crate::authorization::index_authorizations(options)?
+            .into_iter()
+            .next()
+        {
+            let help = if was_registered {
+                format!(
+                    "Run `zg --auth grant \"{}\" --capability embedding --scope workspace --embedding {} --endpoint \"{}\"`, or pass --allow-remote for this operation.",
+                    target.root.display(),
+                    target.model,
+                    target.endpoint,
+                )
+            } else {
+                "Pass --allow-remote for this operation or approve remote embedding interactively."
+                    .to_owned()
+            };
             return Err(EngineError::permission_denied(
                 "Remote embedding authorization is required before building external storage",
             )
-            .with_help(
-                "Pass --allow-remote for this operation or authorize the workspace first.",
-            ));
+            .with_help(help));
         }
     }
     // An already registered target must not become a fresh registration after a queued drop.

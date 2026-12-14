@@ -129,7 +129,7 @@ async fn ask(
         .is_some_and(|cap| cap.form.is_some() || cap.url.is_none());
     if !supported {
         return Err(EngineError::permission_denied(
-            "Remote embedding requires consent. This MCP client does not support form elicitation; grant workspace authorization with `zg --auth` or use FTS with autoUpdate: false.",
+            unsupported_elicitation_message(target, allow_fts)?,
         ));
     }
     let mut choices = vec!["once", "workspace", "cancel"];
@@ -157,6 +157,59 @@ async fn ask(
     );
     let result = elicit_form(message, requested_schema, context).await?;
     decision(&result, allow_fts)
+}
+
+fn unsupported_elicitation_message(
+    target: &IndexAuthorization,
+    allow_fts: bool,
+) -> Result<String, EngineError> {
+    if allow_fts {
+        return Ok(format_unsupported_elicitation_message(target, true, true));
+    }
+    let grant_targets_root = if target.index_dir.is_some() {
+        zg_engine::workspace_location::is_registered(&target.root)?
+    } else {
+        zg_engine::authorization::status_snapshot(&target.root)?.root == target.root
+    };
+    Ok(format_unsupported_elicitation_message(
+        target,
+        false,
+        grant_targets_root,
+    ))
+}
+
+fn format_unsupported_elicitation_message(
+    target: &IndexAuthorization,
+    allow_fts: bool,
+    grant_targets_root: bool,
+) -> String {
+    if allow_fts {
+        return "Remote embedding requires consent. This MCP client does not support form elicitation; grant workspace authorization with `zg --auth` or use FTS with autoUpdate: false."
+            .to_owned();
+    }
+    if !grant_targets_root {
+        if let Some(index_dir) = target.index_dir.as_deref() {
+            return format!(
+                "Remote embedding requires consent. This MCP client does not support form elicitation; run `zg --index \"{}\" --index-dir \"{}\" --embedding {} --endpoint \"{}\"` (preserving any scan/index options) interactively in a terminal or pass `--allow-remote` for the initial external build.",
+                zg_cli::output_path(&target.root).display(),
+                zg_cli::output_path(index_dir).display(),
+                target.model,
+                target.endpoint,
+            );
+        }
+        return format!(
+            "Remote embedding requires consent. This MCP client does not support form elicitation; run `zg --index \"{}\" --embedding {} --endpoint \"{}\"` (preserving any scan/index options) interactively in a terminal or pass `--allow-remote` for the initial nested build.",
+            zg_cli::output_path(&target.root).display(),
+            target.model,
+            target.endpoint,
+        );
+    }
+    format!(
+        "Remote embedding requires consent. This MCP client does not support form elicitation; run `zg --auth grant \"{}\" --capability embedding --scope workspace --embedding {} --endpoint \"{}\"` in a terminal.",
+        zg_cli::output_path(&target.root).display(),
+        target.model,
+        target.endpoint,
+    )
 }
 
 pub(crate) async fn elicit_form(
@@ -452,6 +505,67 @@ mod tests {
         let mut approved = Vec::new();
         apply(Decision::Once, &target, &mut approved).expect("once");
         assert_eq!(approved, vec![target]);
+    }
+
+    #[test]
+    fn unsupported_elicitation_guidance_matches_operation_and_storage_state() {
+        let external = IndexAuthorization {
+            index_dir: Some(std::env::temp_dir().join("external-index")),
+            root: std::env::temp_dir().join("external-root"),
+            workspace_roots: vec![std::env::temp_dir().join("external-root")],
+            model: "qwen/text-embedding-v4".into(),
+            endpoint: "https://embedding.example.test/v1".into(),
+            endpoint_host: "embedding.example.test".into(),
+        };
+        let search_msg = format_unsupported_elicitation_message(&external, true, false);
+        assert!(search_msg.contains("autoUpdate: false"), "{search_msg}");
+
+        let unregistered_external_msg =
+            format_unsupported_elicitation_message(&external, false, false);
+        assert!(
+            unregistered_external_msg.contains("--index-dir")
+                && unregistered_external_msg.contains("--allow-remote")
+                && unregistered_external_msg.contains("preserving any scan/index options"),
+            "{unregistered_external_msg}"
+        );
+        assert!(
+            !unregistered_external_msg.contains("zg --auth grant")
+                && !unregistered_external_msg.contains("autoUpdate: false"),
+            "{unregistered_external_msg}"
+        );
+
+        let registered_external_msg =
+            format_unsupported_elicitation_message(&external, false, true);
+        assert!(
+            registered_external_msg.contains("zg --auth grant")
+                && registered_external_msg.contains("--capability embedding --scope workspace")
+                && !registered_external_msg.contains("--index-dir")
+                && !registered_external_msg.contains("autoUpdate: false"),
+            "{registered_external_msg}"
+        );
+
+        let default_index = IndexAuthorization {
+            index_dir: None,
+            ..external
+        };
+        let nested_default_msg =
+            format_unsupported_elicitation_message(&default_index, false, false);
+        assert!(
+            nested_default_msg.contains("zg --index")
+                && nested_default_msg.contains("--allow-remote")
+                && nested_default_msg.contains("preserving any scan/index options")
+                && !nested_default_msg.contains("--index-dir")
+                && !nested_default_msg.contains("zg --auth grant"),
+            "{nested_default_msg}"
+        );
+
+        let default_index_msg = format_unsupported_elicitation_message(&default_index, false, true);
+        assert!(
+            default_index_msg.contains("zg --auth grant")
+                && default_index_msg.contains("--capability embedding --scope workspace")
+                && !default_index_msg.contains("autoUpdate: false"),
+            "{default_index_msg}"
+        );
     }
 
     #[test]

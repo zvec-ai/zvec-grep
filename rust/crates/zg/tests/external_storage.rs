@@ -583,24 +583,303 @@ fn explicit_storage_cannot_be_nested_in_an_existing_default_index() {
 #[test]
 fn centralized_storage_under_user_configuration_directory_is_allowed() {
     let f = Fixture::new();
-    for subdir in ["indexes/project", "index/project"] {
+    // Create a pre-existing HOME grant before centralized storage exists so both
+    // leftover authorization.json and retained authorization.lock are exercised.
+    let pre_grant = f
+        .command(&[
+            "--auth",
+            "grant",
+            ".",
+            "--capability",
+            "embedding",
+            "--scope",
+            "workspace",
+            "--embedding",
+            "qwen/text-embedding-v4",
+        ])
+        .current_dir(f.user.path())
+        .env("USER", "zg-centralized-test-user")
+        .env("USERNAME", "zg-centralized-test-user")
+        .output()
+        .expect("initial home auth grant");
+    assert!(
+        pre_grant.status.success(),
+        "{}",
+        String::from_utf8_lossy(&pre_grant.stderr)
+    );
+
+    for (index, subdir) in ["indexes/project", "workspaces/project"]
+        .into_iter()
+        .enumerate()
+    {
+        let unrelated_in_home = f.user.path().join("work").join(subdir.replace('/', "-"));
+        fs::create_dir_all(&unrelated_in_home).expect("unrelated repo in home");
         let target = f.user.path().join(".zvec-grep").join(subdir);
         f.index(&target);
         assert!(target.join("manifest.json").is_file());
         assert!(!f.root.path().join(".zvec-grep").exists());
+
+        // Centralized storage under ~/.zvec-grep must not block ancestor discovery in HOME.
+        for dir in [unrelated_in_home.as_path(), f.user.path()] {
+            let status = f
+                .command(&["--status", "--mode", "direct"])
+                .current_dir(dir)
+                .output()
+                .expect("status in home");
+            assert!(
+                status.status.success(),
+                "{}: {}",
+                dir.display(),
+                String::from_utf8_lossy(&status.stderr)
+            );
+        }
+        assert_home_auth_behavior(&f, index == 0);
+        assert_unrelated_subdir_auth_behavior(&f, &unrelated_in_home);
+
         f.success(&["--index", "--drop", "--mode", "direct"]);
         assert!(f.mapping().is_null());
+
+        // Dropping the last centralized storage must leave HOME and subdirs inspectable.
+        for dir in [unrelated_in_home.as_path(), f.user.path()] {
+            let status = f
+                .command(&["--status", "--mode", "direct"])
+                .current_dir(dir)
+                .output()
+                .expect("post-drop status in home");
+            assert!(
+                status.status.success(),
+                "post-drop {}: {}",
+                dir.display(),
+                String::from_utf8_lossy(&status.stderr)
+            );
+        }
     }
-    let reserved = f.user.path().join(".zvec-grep/locks/project");
-    let failed = f
-        .command(&[
+    for reserved_subdir in [
+        "locks/project",
+        "daemon/project",
+        "models/project",
+        "index/project",
+        "Index/project",
+        "temp/project",
+        "Temp/project",
+    ] {
+        let reserved = f.user.path().join(".zvec-grep").join(reserved_subdir);
+        let failed = f
+            .command(&[
+                "--index",
+                "--mode",
+                "direct",
+                "--index-dir",
+                reserved.to_str().expect("reserved path"),
+            ])
+            .output()
+            .expect("reserved global path");
+        assert!(
+            !failed.status.success(),
+            "reserved global subdir must fail: {reserved_subdir}"
+        );
+    }
+}
+
+#[test]
+fn home_auth_under_indexed_ancestor_does_not_leak_to_parent() {
+    let f = Fixture::new();
+    let parent = tempdir().expect("parent workspace");
+    let home = parent.path().join("home");
+    fs::create_dir(&home).expect("nested home");
+
+    let run = |dir: &Path, args: &[&str]| {
+        let mut command = f.command(args);
+        command
+            .current_dir(dir)
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env("ZVEC_GREP_HOME", home.join("daemon"))
+            .env("USER", "zg-nested-home-user")
+            .env("USERNAME", "zg-nested-home-user");
+        command.output().expect("command")
+    };
+
+    let parent_grant = run(
+        parent.path(),
+        &[
+            "--auth",
+            "grant",
+            ".",
+            "--capability",
+            "embedding",
+            "--scope",
+            "workspace",
+            "--embedding",
+            "qwen/text-embedding-v4",
+        ],
+    );
+    assert!(
+        parent_grant.status.success(),
+        "{}",
+        String::from_utf8_lossy(&parent_grant.stderr)
+    );
+
+    let centralized = home.join(".zvec-grep/indexes/project");
+    let indexed = run(
+        f.root.path(),
+        &[
             "--index",
             "--mode",
             "direct",
             "--index-dir",
-            reserved.to_str().expect("reserved path"),
-        ])
+            centralized.to_str().expect("centralized path"),
+        ],
+    );
+    assert!(
+        indexed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&indexed.stderr)
+    );
+
+    let home_status = run(&home, &["--auth", "status", "--color", "never"]);
+    assert!(
+        home_status.status.success(),
+        "{}",
+        String::from_utf8_lossy(&home_status.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&home_status.stdout).contains("not authorized"),
+        "{}",
+        String::from_utf8_lossy(&home_status.stdout)
+    );
+
+    let home_revoke = run(&home, &["--auth", "revoke"]);
+    assert!(
+        home_revoke.status.success(),
+        "{}",
+        String::from_utf8_lossy(&home_revoke.stderr)
+    );
+    let parent_status = run(parent.path(), &["--auth", "status", "--color", "never"]);
+    assert!(parent_status.status.success());
+    assert!(
+        String::from_utf8_lossy(&parent_status.stdout).contains("qwen/text-embedding-v4"),
+        "revoking HOME must not remove parent workspace grant"
+    );
+
+    let home_grant = run(
+        &home,
+        &[
+            "--auth",
+            "grant",
+            ".",
+            "--capability",
+            "embedding",
+            "--scope",
+            "workspace",
+            "--embedding",
+            "qwen/text-embedding-v4",
+        ],
+    );
+    assert!(!home_grant.status.success());
+    assert!(
+        String::from_utf8_lossy(&home_grant.stderr).contains("overlaps"),
+        "{}",
+        String::from_utf8_lossy(&home_grant.stderr)
+    );
+}
+
+fn assert_home_auth_behavior(f: &Fixture, expect_existing_grant: bool) {
+    let home_status = f
+        .command(&["--auth", "status", "--color", "never"])
+        .current_dir(f.user.path())
+        .env("USER", "zg-centralized-test-user")
+        .env("USERNAME", "zg-centralized-test-user")
         .output()
-        .expect("reserved global path");
-    assert!(!failed.status.success());
+        .expect("home auth status");
+    assert!(
+        home_status.status.success(),
+        "{}",
+        String::from_utf8_lossy(&home_status.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&home_status.stdout);
+    if expect_existing_grant {
+        assert!(stdout.contains("qwen/text-embedding-v4"), "{stdout}");
+    } else {
+        assert!(stdout.contains("not authorized"), "{stdout}");
+    }
+    let home_revoke = f
+        .command(&["--auth", "revoke"])
+        .current_dir(f.user.path())
+        .output()
+        .expect("home auth revoke");
+    assert!(
+        home_revoke.status.success(),
+        "{}",
+        String::from_utf8_lossy(&home_revoke.stderr)
+    );
+    let home_grant = f
+        .command(&[
+            "--auth",
+            "grant",
+            ".",
+            "--capability",
+            "embedding",
+            "--scope",
+            "workspace",
+            "--embedding",
+            "qwen/text-embedding-v4",
+        ])
+        .current_dir(f.user.path())
+        .env("USER", "zg-centralized-test-user")
+        .env("USERNAME", "zg-centralized-test-user")
+        .output()
+        .expect("home auth grant");
+    assert!(!home_grant.status.success());
+    assert!(
+        String::from_utf8_lossy(&home_grant.stderr).contains("overlaps"),
+        "{}",
+        String::from_utf8_lossy(&home_grant.stderr)
+    );
+}
+
+fn assert_unrelated_subdir_auth_behavior(f: &Fixture, dir: &Path) {
+    let auth_status = f
+        .command(&["--auth", "status", "--color", "never"])
+        .current_dir(dir)
+        .output()
+        .expect("auth status in home");
+    assert!(
+        auth_status.status.success(),
+        "{}",
+        String::from_utf8_lossy(&auth_status.stderr)
+    );
+    assert!(String::from_utf8_lossy(&auth_status.stdout).contains("not authorized"));
+    let auth_grant = f
+        .command(&[
+            "--auth",
+            "grant",
+            ".",
+            "--capability",
+            "embedding",
+            "--scope",
+            "workspace",
+            "--embedding",
+            "qwen/text-embedding-v4",
+        ])
+        .current_dir(dir)
+        .env("USER", "zg-centralized-test-user")
+        .env("USERNAME", "zg-centralized-test-user")
+        .output()
+        .expect("auth grant in home");
+    assert!(
+        auth_grant.status.success(),
+        "{}",
+        String::from_utf8_lossy(&auth_grant.stderr)
+    );
+    let auth_revoke = f
+        .command(&["--auth", "revoke"])
+        .current_dir(dir)
+        .output()
+        .expect("auth revoke in home");
+    assert!(
+        auth_revoke.status.success(),
+        "{}",
+        String::from_utf8_lossy(&auth_revoke.stderr)
+    );
 }

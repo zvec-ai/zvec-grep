@@ -24,7 +24,13 @@ pub(crate) fn find_nearest_workspace(
     let config = crate::config::read()?;
     let mut root = directory.to_path_buf();
     loop {
-        let (storage, registered) = location::storage_dir_in_config(&root, &config)?;
+        let Some((storage, registered)) = location::discover_storage_in_config(&root, &config)?
+        else {
+            if !root.pop() {
+                return Ok(None);
+            }
+            continue;
+        };
         let layout = WorkspaceLayout::at(storage)?;
         if registered || layout.has_manifest()? || layout.has_build_record()? {
             return Ok(Some((root, layout)));

@@ -9,7 +9,7 @@ use crate::{
     domain::{Workspace, WorkspaceLayout},
     models::{EmbeddingCatalogEntry, get_embedding_model_catalog_entry},
     utils::{
-        atomic_write, current_username, ensure_directory, file_exists, reject_symlink,
+        atomic_write, current_username, directory_exists, ensure_directory, file_exists,
         resolve_directory, sync_directory,
     },
     workspace::{
@@ -242,7 +242,10 @@ pub fn query_authorizations(
 pub fn grant_index(target: &IndexAuthorization) -> Result<(), EngineError> {
     let root = fs::canonicalize(&target.root).map_err(io)?;
     let endpoint = remote_endpoint(&target.model, Some(&target.endpoint))?;
-    let layout = crate::workspace::location::candidate(&root, target.index_dir.as_deref())?;
+    let (layout, was_registered) = crate::workspace::location::candidate_with_registration(
+        &root,
+        target.index_dir.as_deref(),
+    )?;
     persist_grant_at(
         Grant {
             version: 1,
@@ -254,7 +257,8 @@ pub fn grant_index(target: &IndexAuthorization) -> Result<(), EngineError> {
             endpoint,
         },
         &layout,
-        target.index_dir.is_some(),
+        target.index_dir.as_deref(),
+        was_registered,
     )
 }
 
@@ -295,23 +299,51 @@ fn json(error: serde_json::Error) -> EngineError {
     EngineError::invalid_argument(format!("Invalid workspace authorization: {error}"))
 }
 
-fn root_path(root: &Path) -> Result<PathBuf, EngineError> {
+fn unindexed_target_layout(
+    requested: &Path,
+    config: &serde_json::Value,
+    allow_unindexed_global_home: bool,
+) -> Result<WorkspaceLayout, EngineError> {
+    if allow_unindexed_global_home {
+        crate::workspace::location::unindexed_layout_in_config(requested, config)
+    } else {
+        let (storage, _) = crate::workspace::location::storage_dir_in_config(requested, config)?;
+        WorkspaceLayout::at(storage)
+    }
+}
+
+fn workspace_target(
+    root: &Path,
+    allow_unindexed_global_home: bool,
+) -> Result<(PathBuf, WorkspaceLayout, bool), EngineError> {
     let requested = resolve_directory(Some(root))?;
-    let mut root = requested.clone();
+    let config = crate::config::read()?;
+    let mut current = requested.clone();
     loop {
-        let layout = WorkspaceLayout::new(&root)?;
-        let has_grants = file_exists(layout.authorization_path())?;
-        let has_lock = file_exists(layout.authorization_lock_path())?;
-        if has_grants
-            || has_lock
-            || layout.has_manifest()?
-            || layout.has_build_record()?
-            || layout.has_index_data()?
+        if let Some((storage, registered)) =
+            crate::workspace::location::discover_storage_in_config(&current, &config)?
         {
-            return Ok(root);
+            let layout = WorkspaceLayout::at(storage)?;
+            let has_grants = file_exists(layout.authorization_path())?;
+            let has_lock = file_exists(layout.authorization_lock_path())?;
+            if registered
+                || has_grants
+                || has_lock
+                || layout.has_manifest()?
+                || layout.has_build_record()?
+                || layout.has_index_data()?
+            {
+                return Ok((current, layout, registered));
+            }
+        } else if current == requested {
+            // Directly targeting $HOME while centralized storage exists under ~/.zvec-grep/...
+            // resolves against $HOME itself rather than walking up into an ancestor workspace.
+            let layout = unindexed_target_layout(&requested, &config, allow_unindexed_global_home)?;
+            return Ok((requested, layout, false));
         }
-        if !root.pop() {
-            return Ok(requested);
+        if !current.pop() {
+            let layout = unindexed_target_layout(&requested, &config, allow_unindexed_global_home)?;
+            return Ok((requested, layout, false));
         }
     }
 }
@@ -395,8 +427,7 @@ pub fn grant(
     model: Option<&str>,
     endpoint: Option<&str>,
 ) -> Result<String, EngineError> {
-    let root = root_path(root)?;
-    let layout = WorkspaceLayout::new(&root)?;
+    let (root, layout, was_registered) = workspace_target(root, false)?;
     let manifest = inspect_workspace_manifest(&root, &layout)?.into_workspace(true)?;
     let config = crate::config::read()?;
     let model = model
@@ -438,32 +469,76 @@ pub fn grant(
         model,
         endpoint,
     };
-    persist_grant(grant)?;
+    persist_grant_at(grant, &layout, None, was_registered)?;
     status(&root)
 }
 
+#[cfg(test)]
 fn persist_grant(grant: Grant) -> Result<(), EngineError> {
-    let layout = WorkspaceLayout::new(&grant.root)?;
-    persist_grant_at(grant, &layout, false)
+    let (layout, was_registered) =
+        crate::workspace::location::candidate_with_registration(&grant.root, None)?;
+    persist_grant_at(grant, &layout, None, was_registered)
 }
 
 fn persist_grant_at(
     grant: Grant,
     layout: &WorkspaceLayout,
-    explicit_storage: bool,
+    explicit_index_dir: Option<&Path>,
+    was_registered: bool,
 ) -> Result<(), EngineError> {
-    if explicit_storage {
+    if was_registered {
+        if !directory_exists(layout.storage_dir())? {
+            return Err(EngineError::resource_busy(
+                "Workspace storage registration changed; retry authorization",
+            ));
+        }
+    } else if explicit_index_dir.is_some() {
         fs::create_dir_all(layout.storage_dir()).map_err(io)?;
     } else {
         ensure_directory(layout.storage_dir())?;
     }
-    let _lock = crate::workspace::lock::try_acquire_file_lock(
-        layout.authorization_lock_path(),
-        crate::workspace::lock::LockMode::Exclusive,
-        "authorization.grant",
-    )?;
+    let _ = file_exists(layout.authorization_lock_path())?;
+    let _lock = if was_registered {
+        match crate::workspace::lock::try_acquire_existing_file_lock(
+            layout.authorization_lock_path(),
+            crate::workspace::lock::LockMode::Exclusive,
+            "authorization.grant",
+        ) {
+            Ok(guard) => guard,
+            Err(error) if error.code() == EngineError::NOT_FOUND => {
+                return Err(EngineError::resource_busy(
+                    "Workspace storage registration changed; retry authorization",
+                ));
+            }
+            Err(error) => return Err(error),
+        }
+    } else {
+        crate::workspace::lock::try_acquire_file_lock(
+            layout.authorization_lock_path(),
+            crate::workspace::lock::LockMode::Exclusive,
+            "authorization.grant",
+        )?
+    };
+    if was_registered
+        && !crate::workspace::location::is_registered_at(
+            &grant.root,
+            layout.storage_dir(),
+            &crate::config::read()?,
+        )
+    {
+        return Err(EngineError::resource_busy(
+            "Workspace storage registration changed; retry authorization",
+        ));
+    }
+    let (current, is_registered_now) =
+        crate::workspace::location::candidate_with_registration(&grant.root, explicit_index_dir)?;
+    if current.storage_dir() != layout.storage_dir() || (was_registered && !is_registered_now) {
+        return Err(EngineError::resource_busy(
+            "Workspace storage registration changed; retry authorization",
+        ));
+    }
     // Another workspace may have requested this empty directory during consent preflight.
-    if explicit_storage
+    if explicit_index_dir.is_some()
         && read_grant_records(&grant.root, layout)?
             .iter()
             .any(|saved| saved.root != grant.root)
@@ -480,14 +555,18 @@ fn persist_grant_at(
     sync_directory(layout.storage_dir())
 }
 
+#[cfg(test)]
 fn read_grants(root: &Path) -> Result<Vec<Grant>, EngineError> {
-    let layout = WorkspaceLayout::new(root)?;
+    let layout = WorkspaceLayout::at(crate::workspace::location::resolve(root)?)?;
     read_grants_at(root, &layout)
 }
 
 fn read_grant_records(root: &Path, layout: &WorkspaceLayout) -> Result<Vec<Grant>, EngineError> {
+    let _ = file_exists(layout.authorization_lock_path())?;
     let path = layout.authorization_path();
-    reject_symlink(path)?;
+    if !file_exists(path)? {
+        return Ok(Vec::new());
+    }
     let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -530,8 +609,8 @@ fn read_grants_at(root: &Path, layout: &WorkspaceLayout) -> Result<Vec<Grant>, E
 /// # Errors
 /// Returns an error if existing consent cannot be read or validated.
 pub fn status_snapshot(root: &Path) -> Result<AuthorizationStatus, EngineError> {
-    let root = root_path(root)?;
-    let grants = read_grants(&root)?
+    let (root, layout, _) = workspace_target(root, true)?;
+    let grants = read_grants_at(&root, &layout)?
         .into_iter()
         .map(|grant| {
             let endpoint_host = reqwest::Url::parse(&grant.endpoint)
@@ -544,9 +623,7 @@ pub fn status_snapshot(root: &Path) -> Result<AuthorizationStatus, EngineError> 
         })
         .collect();
     Ok(AuthorizationStatus {
-        path: WorkspaceLayout::new(&root)?
-            .authorization_path()
-            .to_path_buf(),
+        path: layout.authorization_path().to_path_buf(),
         root,
         grants,
     })
@@ -581,8 +658,8 @@ pub fn status(root: &Path) -> Result<String, EngineError> {
 /// # Errors
 /// Returns an error when the authorization file cannot be removed or its deletion synced.
 pub fn revoke(root: &Path) -> Result<String, EngineError> {
-    let root = root_path(root)?;
-    revoke_all(&root)?;
+    let (root, layout, was_registered) = workspace_target(root, true)?;
+    revoke_all_at(&root, &layout, was_registered)?;
     Ok(format!(
         "Remote Embedding: not authorized\nRoot: {}",
         root.display()
@@ -596,17 +673,88 @@ pub fn revoke(root: &Path) -> Result<String, EngineError> {
 /// # Errors
 /// Returns an error when authorization state cannot be removed or synced.
 pub fn revoke_all(root: &Path) -> Result<Option<usize>, EngineError> {
-    let root = root_path(root)?;
-    let layout = WorkspaceLayout::new(&root)?;
+    let (root, layout, was_registered) = workspace_target(root, true)?;
+    revoke_all_at(&root, &layout, was_registered)
+}
+
+/// Acquire the authorization lock and validate grant paths before destructive external drop.
+pub(crate) fn lock_for_drop(
+    layout: &WorkspaceLayout,
+) -> Result<crate::workspace::lock::LockGuard, EngineError> {
+    let _ = file_exists(layout.authorization_path())?;
+    let _ = file_exists(layout.authorization_lock_path())?;
+    match crate::workspace::lock::try_acquire_existing_file_lock(
+        layout.authorization_lock_path(),
+        crate::workspace::lock::LockMode::Exclusive,
+        "authorization.drop",
+    ) {
+        Ok(guard) => Ok(guard),
+        Err(error) if error.code() == EngineError::NOT_FOUND => Err(EngineError::resource_busy(
+            "Workspace storage disappeared while preparing drop; retry",
+        )),
+        Err(error) => Err(error),
+    }
+}
+
+/// Remove authorization grants while the caller already holds `lock_for_drop`.
+pub(crate) fn remove_locked_grants(layout: &WorkspaceLayout) -> Result<(), EngineError> {
+    let path = layout.authorization_path();
+    if !file_exists(path)? {
+        return Ok(());
+    }
+    match fs::remove_file(path) {
+        Ok(()) => sync_directory(layout.storage_dir()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(io(e)),
+    }
+}
+
+fn revoke_all_at(
+    root: &Path,
+    layout: &WorkspaceLayout,
+    was_registered: bool,
+) -> Result<Option<usize>, EngineError> {
+    if was_registered && !directory_exists(layout.storage_dir())? {
+        return Err(EngineError::resource_busy(
+            "Workspace storage registration changed; retry revocation",
+        ));
+    }
+    let _ = file_exists(layout.authorization_lock_path())?;
     let path = layout.authorization_path();
     if !file_exists(path)? {
         return Ok(Some(0));
     }
-    let _lock = crate::workspace::lock::try_acquire_file_lock(
+    let _lock = match crate::workspace::lock::try_acquire_existing_file_lock(
         layout.authorization_lock_path(),
         crate::workspace::lock::LockMode::Exclusive,
         "authorization.revoke",
-    )?;
+    ) {
+        Ok(guard) => guard,
+        Err(error) if error.code() == EngineError::NOT_FOUND => {
+            if was_registered {
+                return Err(EngineError::resource_busy(
+                    "Workspace storage registration changed; retry revocation",
+                ));
+            }
+            return Ok(Some(0));
+        }
+        Err(error) => return Err(error),
+    };
+    let config = crate::config::read()?;
+    if was_registered {
+        if !crate::workspace::location::is_registered_at(root, layout.storage_dir(), &config) {
+            return Err(EngineError::resource_busy(
+                "Workspace storage registration changed; retry revocation",
+            ));
+        }
+    } else {
+        let current = crate::workspace::location::unindexed_layout_in_config(root, &config)?;
+        if current.storage_dir() != layout.storage_dir() {
+            return Err(EngineError::resource_busy(
+                "Workspace storage registration changed; retry revocation",
+            ));
+        }
+    }
     let count = match fs::read(path) {
         Ok(bytes) => match serde_json::from_slice::<Vec<Grant>>(&bytes) {
             Ok(records) => Some(records.len()),
@@ -655,6 +803,11 @@ pub(crate) fn require_with_targets(
         .any(|g| g.model == model && g.endpoint == endpoint)
     {
         return Ok(());
+    }
+    if index_dir.is_some() && !crate::workspace::location::is_registered(&root)? {
+        return Err(EngineError::permission_denied(format!(
+            "Remote embedding authorization required for {model} at {endpoint}. Pass --allow-remote for this command only, or approve remote embedding interactively."
+        )));
     }
     Err(EngineError::permission_denied(format!(
         "Remote embedding authorization required for {model} at {endpoint}. Run zg --auth grant \"{}\" --capability embedding --scope workspace --embedding {model} --endpoint \"{endpoint}\", or pass --allow-remote for this command only.",
@@ -776,8 +929,12 @@ mod tests {
             .env("USERPROFILE", state.path())
             .env("USER", "authorization-test")
             .env("USERNAME", "authorization-test")
+            .env_remove("ZVEC_GREP_MODE")
             .env_remove("ZVEC_GREP_EMBEDDING")
+            .env_remove("ZVEC_GREP_DEVICE")
+            .env_remove("ZVEC_GREP_API_KEY")
             .env_remove("ZVEC_GREP_ENDPOINT")
+            .env_remove("ZVEC_GREP_MODEL_CACHE")
             .output()
             .expect("isolated authorization test");
         assert!(
@@ -1570,5 +1727,97 @@ mod tests {
             !child.join(".zvec-grep").exists(),
             "preflight does not create child state"
         );
+    }
+
+    #[tokio::test]
+    async fn external_auth_mutations_recheck_registration_after_locking() {
+        let Some(root) = isolated_authorization_root(
+            "authorization::tests::external_auth_mutations_recheck_registration_after_locking",
+        ) else {
+            return;
+        };
+        let first = root.join("first");
+        let second = root.join("second");
+        fs::create_dir(&first).expect("first root");
+        fs::create_dir(&second).expect("second root");
+        let first = fs::canonicalize(&first).expect("canonical first");
+        let second = fs::canonicalize(&second).expect("canonical second");
+        let storage = first.parent().expect("parent").join("shared-storage");
+        let engine = crate::ZvecGrep::new();
+        engine
+            .index(IndexOptions {
+                root: Some(first.clone()),
+                index_dir: Some(storage.clone()),
+                ..IndexOptions::default()
+            })
+            .await
+            .expect("index first");
+        let layout = WorkspaceLayout::at(storage.clone()).expect("storage layout");
+        engine
+            .drop_index(crate::api::info::InfoOptions {
+                root: Some(first.clone()),
+                ..Default::default()
+            })
+            .await
+            .expect("drop first");
+
+        // P1: A stale explicit grant resolved while registered must not write back after drop.
+        let stale_first_grant = Grant {
+            version: 1,
+            root: first.clone(),
+            username: authorization_username().expect("username"),
+            capability: "embedding".into(),
+            scope: "workspace".into(),
+            model: "qwen/text-embedding-v4".into(),
+            endpoint: "https://provider.test/embeddings".into(),
+        };
+        let err = persist_grant_at(stale_first_grant, &layout, Some(storage.as_path()), true)
+            .expect_err("stale explicit grant after drop must fail");
+        assert_eq!(err.code(), EngineError::RESOURCE_BUSY);
+        assert!(!storage.join("authorization.json").exists());
+
+        // P2-2: A stale registered grant must never recreate a removed external directory.
+        let missing = first.parent().expect("parent").join("removed-storage");
+        let missing_layout = WorkspaceLayout::at(missing.clone()).expect("missing layout");
+        let stale_missing_grant = Grant {
+            version: 1,
+            root: first.clone(),
+            username: authorization_username().expect("username"),
+            capability: "embedding".into(),
+            scope: "workspace".into(),
+            model: "qwen/text-embedding-v4".into(),
+            endpoint: "https://provider.test/embeddings".into(),
+        };
+        let err = persist_grant_at(stale_missing_grant, &missing_layout, None, true)
+            .expect_err("missing external directory must fail");
+        assert_eq!(err.code(), EngineError::RESOURCE_BUSY);
+        assert!(!missing.exists(), "must not recreate missing external dir");
+
+        // P2-1: A stale revoke for the previous owner must not delete a reusing workspace's grants.
+        engine
+            .index(IndexOptions {
+                root: Some(second.clone()),
+                index_dir: Some(storage.clone()),
+                ..IndexOptions::default()
+            })
+            .await
+            .expect("second reuses storage");
+        grant(
+            &second,
+            Some("qwen/text-embedding-v4"),
+            Some("https://provider.test/embeddings"),
+        )
+        .expect("grant second");
+        let err = revoke_all_at(&first, &layout, true)
+            .expect_err("stale revoke for previous owner must fail");
+        assert_eq!(err.code(), EngineError::RESOURCE_BUSY);
+        assert_eq!(
+            status_snapshot(&second)
+                .expect("second status")
+                .grants
+                .len(),
+            1
+        );
+        engine.close();
     }
 }

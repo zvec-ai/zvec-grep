@@ -594,7 +594,7 @@ impl WorkspaceIndexService {
         let Some((source_root, layout)) = find_nearest_workspace(&requested_root)? else {
             return Ok(unindexed_info(
                 &requested_root,
-                &WorkspaceLayout::new(&requested_root)?,
+                &crate::workspace::location::unindexed_layout(&requested_root)?,
                 WorkspaceIndexPolicy::Uninitialized,
             ));
         };
@@ -703,6 +703,14 @@ impl WorkspaceIndexService {
             if directory_exists(layout.storage_dir())? {
                 let _lock = wait.acquire_write(&layout, "index.drop").await?;
                 crate::workspace::location::verify_drop_target(&root, &layout)?;
+                // Hold authorization.lock across destructive cleanup and unregistration so
+                // concurrent `zg --auth grant` cannot write grants back into dropped external
+                // storage, and invalid grant entries fail before deleting index data.
+                let auth_lock = if registered {
+                    Some(crate::authorization::lock_for_drop(&layout)?)
+                } else {
+                    None
+                };
                 // Delete index data only while holding the storage-local write lock,
                 // so the global config lock only covers updating workspaceStorage.
                 let has_data = layout.has_index_data()?;
@@ -711,12 +719,16 @@ impl WorkspaceIndexService {
                     delete_workspace_manifest(&layout)?;
                 }
                 let removed_key = delete_credentials_key(&layout)?;
+                if registered {
+                    crate::authorization::remove_locked_grants(&layout)?;
+                }
                 let removed_data = has_data || removed_key;
                 let removed_mapping = if registered {
                     crate::workspace::location::unregister_storage(&root, &layout, &wait).await?
                 } else {
                     false
                 };
+                drop(auth_lock);
                 return Ok(DropResult {
                     removed: removed_data || removed_mapping,
                     removed_data,

@@ -5,10 +5,29 @@ async fn preparation_does_not_register_storage_and_rejects_stale_background_targ
     const CHILD: &str = "ZG_TEST_STORAGE_LOCATION_HOME";
     let Some(home) = std::env::var_os(CHILD) else {
         let home = tempfile::tempdir().expect("home");
-        let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
-            .args(["--exact", "workspace::location::tests::preparation_does_not_register_storage_and_rejects_stale_background_targets", "--nocapture"])
-            .env(CHILD, home.path()).env("HOME", home.path()).env("USERPROFILE", home.path())
-            .output().expect("isolated process");
+        let mut command = std::process::Command::new(std::env::current_exe().expect("test binary"));
+        command
+            .args([
+                "--exact",
+                "workspace::location::tests::preparation_does_not_register_storage_and_rejects_stale_background_targets",
+                "--nocapture",
+            ])
+            .env(CHILD, home.path())
+            .env("HOME", home.path())
+            .env("USERPROFILE", home.path())
+            .env("USER", "location-test-user")
+            .env("USERNAME", "location-test-user");
+        for key in [
+            "ZVEC_GREP_MODE",
+            "ZVEC_GREP_EMBEDDING",
+            "ZVEC_GREP_DEVICE",
+            "ZVEC_GREP_API_KEY",
+            "ZVEC_GREP_ENDPOINT",
+            "ZVEC_GREP_MODEL_CACHE",
+        ] {
+            command.env_remove(key);
+        }
+        let output = command.output().expect("isolated process");
         assert!(
             output.status.success(),
             "{}\n{}",
@@ -43,11 +62,26 @@ async fn preparation_does_not_register_storage_and_rejects_stale_background_targ
             .code(),
         EngineError::RESOURCE_BUSY
     );
+    check_home_orphaned_index_preserved(&home);
     check_pending_consent(&home).await;
+    check_auth_file_validation_and_drop_locking(&home).await;
     check_publication_recovery(&home).await;
     check_missing_storage_drop_reuse_race(&home).await;
     check_missing_storage_drop_reappear_race(&home).await;
     check_missing_storage_drop_retry_rejects_relocation(&home).await;
+}
+
+fn check_home_orphaned_index_preserved(home: &Path) {
+    let orphaned_index = home.join(".zvec-grep/index");
+    fs::create_dir_all(&orphaned_index).expect("orphaned home index dir");
+    let home_canonical = resolve_directory(Some(home)).expect("canonical home");
+    let err = crate::workspace::find_nearest_workspace(&home_canonical)
+        .expect_err("orphaned HOME index without centralized storage must not be masked");
+    assert!(
+        err.message().contains("without a manifest or build record"),
+        "{err}"
+    );
+    fs::remove_dir_all(home.join(".zvec-grep")).expect("cleanup orphaned home dir");
 }
 
 async fn check_pending_consent(home: &Path) {
@@ -69,7 +103,13 @@ async fn check_pending_consent(home: &Path) {
     let consent = crate::authorization::index_authorization(&options)
         .expect("preflight")
         .expect("consent required");
-    assert!(prepare_index(&mut options).is_err());
+    let unregistered_err = prepare_index(&mut options).expect_err("unregistered consent error");
+    let unregistered_help = unregistered_err.help().expect("unregistered consent help");
+    assert!(
+        unregistered_help.contains("--allow-remote")
+            && !unregistered_help.contains("zg --auth grant"),
+        "{unregistered_help}"
+    );
     assert!(!storage.exists());
     crate::authorization::grant_index(&consent).expect("grant in candidate storage");
     assert!(storage.join("authorization.json").is_file());
@@ -91,6 +131,184 @@ async fn check_pending_consent(home: &Path) {
         .expect("execute with persisted candidate grant");
     assert!(storage.join("manifest.json").is_file());
     assert!(!consent_root.join(".zvec-grep").exists());
+
+    // After registration, revoking consent and re-specifying --index-dir must emit a runnable grant command.
+    crate::authorization::revoke(&consent_root).expect("revoke registered external grant");
+    let mut registered_recheck = IndexOptions {
+        root: Some(consent_root.clone()),
+        index_dir: Some(storage.clone()),
+        ..IndexOptions::default()
+    };
+    let registered_err =
+        prepare_index(&mut registered_recheck).expect_err("registered missing consent");
+    let registered_help = registered_err.help().expect("registered consent help");
+    assert!(
+        registered_help.contains("zg --auth grant")
+            && registered_help.contains("--capability embedding --scope workspace")
+            && registered_help.contains("--embedding qwen/text-embedding-v4")
+            && registered_help.contains("--endpoint \"https://provider.test/embeddings\""),
+        "{registered_help}"
+    );
+
+    // Non-regular authorization files in a registered external storage must still be rejected consistently.
+    fs::create_dir(storage.join("authorization.json")).expect("non-regular authorization entry");
+    assert!(crate::authorization::status_snapshot(&consent_root).is_err());
+    assert!(crate::authorization::grant(&consent_root, None, None).is_err());
+    assert!(crate::authorization::revoke_all(&consent_root).is_err());
+    fs::remove_dir(storage.join("authorization.json")).expect("cleanup non-regular entry");
+}
+
+async fn check_auth_file_validation_and_drop_locking(home: &Path) {
+    let root = home.join("auth-drop-source");
+    fs::create_dir(&root).expect("source");
+    let root = resolve_directory(Some(&root)).expect("canonical source");
+    let storage = root.parent().expect("parent").join("auth-drop-storage");
+    let engine = crate::ZvecGrep::new();
+    engine
+        .index(IndexOptions {
+            root: Some(root.clone()),
+            index_dir: Some(storage.clone()),
+            ..Default::default()
+        })
+        .await
+        .expect("index external workspace");
+
+    let expected_manifest = fs::read(storage.join("manifest.json")).expect("manifest");
+    for entry in ["authorization.json", "authorization.lock"] {
+        let bad = storage.join(entry);
+        let _ = fs::remove_file(&bad);
+        fs::create_dir(&bad).expect("non-regular auth entry");
+        assert!(crate::authorization::status_snapshot(&root).is_err());
+        assert!(
+            crate::authorization::grant(
+                &root,
+                Some("qwen/text-embedding-v4"),
+                Some("https://provider.test/embeddings"),
+            )
+            .is_err()
+        );
+        assert!(crate::authorization::revoke_all(&root).is_err());
+        assert!(
+            engine
+                .drop_index(crate::api::info::InfoOptions {
+                    root: Some(root.clone()),
+                    ..Default::default()
+                })
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            fs::read(storage.join("manifest.json")).expect("manifest preserved"),
+            expected_manifest
+        );
+        assert!(storage.join("index").is_dir());
+        assert!(is_registered(&root).expect("mapping preserved"));
+        fs::remove_dir(&bad).expect("cleanup non-regular auth entry");
+    }
+
+    check_unix_fifo_authorization_guards(home, &root);
+
+    // A busy authorization.lock must abort drop before deleting any index data.
+    let auth_guard = crate::workspace::lock::try_acquire_file_lock(
+        &storage.join("authorization.lock"),
+        crate::workspace::lock::LockMode::Exclusive,
+        "test.busy-auth-lock",
+    )
+    .expect("lock authorization");
+    let busy_err = engine
+        .drop_index(crate::api::info::InfoOptions {
+            root: Some(root.clone()),
+            ..Default::default()
+        })
+        .await
+        .expect_err("busy authorization lock must fail drop");
+    assert_eq!(busy_err.code(), EngineError::RESOURCE_BUSY);
+    assert_eq!(
+        fs::read(storage.join("manifest.json")).expect("manifest intact"),
+        expected_manifest
+    );
+    assert!(storage.join("index").is_dir());
+    assert!(is_registered(&root).expect("mapping intact"));
+    drop(auth_guard);
+
+    check_drop_blocks_concurrent_grant_until_unregistered(home, &root, &storage).await;
+}
+
+#[cfg(unix)]
+fn check_unix_fifo_authorization_guards(home: &Path, root: &Path) {
+    let fifo_dir = home.join("fifo-storage");
+    fs::create_dir(&fifo_dir).expect("fifo storage");
+    fs::write(fifo_dir.join("authorization.lock"), b"").expect("empty auth lock");
+    let fifo = fifo_dir.join("authorization.json");
+    let status = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .expect("mkfifo");
+    assert!(status.success(), "mkfifo failed");
+    assert!(!is_storage_directory(&fifo_dir));
+    assert!(reusable_storage(root, &fifo_dir).is_err());
+    fs::remove_dir_all(&fifo_dir).expect("cleanup fifo dir");
+}
+
+#[cfg(not(unix))]
+fn check_unix_fifo_authorization_guards(_home: &Path, _root: &Path) {}
+
+async fn check_drop_blocks_concurrent_grant_until_unregistered(
+    home: &Path,
+    root: &Path,
+    storage: &Path,
+) {
+    let config_guard = crate::workspace::lock::try_acquire_file_lock(
+        &home.join(".zvec-grep/locks/config"),
+        crate::workspace::lock::LockMode::Exclusive,
+        "test.drop-auth-window",
+    )
+    .expect("lock config");
+    let drop_root = root.to_path_buf();
+    let drop_task = tokio::spawn(async move {
+        crate::ZvecGrep::new()
+            .drop_index(crate::api::info::InfoOptions {
+                root: Some(drop_root),
+                ..Default::default()
+            })
+            .await
+    });
+    // Wait until drop has cleaned data and parked on the global config lock.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    while storage.join("manifest.json").exists() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(!storage.join("manifest.json").exists());
+    assert!(!drop_task.is_finished(), "drop must wait on config lock");
+
+    let grant_err = crate::authorization::grant(
+        root,
+        Some("qwen/text-embedding-v4"),
+        Some("https://provider.test/embeddings"),
+    )
+    .expect_err("grant during external drop unregistration must be blocked");
+    assert_eq!(grant_err.code(), EngineError::RESOURCE_BUSY);
+    assert!(!storage.join("authorization.json").exists());
+
+    drop(config_guard);
+    drop_task
+        .await
+        .expect("join drop")
+        .expect("drop completes cleanly");
+    assert!(!is_registered(root).expect("unregistered"));
+    assert!(!storage.join("authorization.json").exists());
+
+    // Another workspace can immediately reuse the dropped directory.
+    let next_root = home.join("auth-drop-reused-source");
+    fs::create_dir(&next_root).expect("reused source");
+    crate::ZvecGrep::new()
+        .index(IndexOptions {
+            root: Some(next_root),
+            index_dir: Some(storage.to_path_buf()),
+            ..Default::default()
+        })
+        .await
+        .expect("reuse dropped external storage");
 }
 
 async fn check_publication_recovery(home: &Path) {

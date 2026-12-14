@@ -188,11 +188,16 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
     if let Some(warning) = positional_warning {
         report_warning(&warning);
     }
-    let error_presentation = match &plan {
+    let (error_presentation, explicit_index_dir) = match &plan {
+        CliPlan::Index {
+            output,
+            operation: IndexOperation::Build(options),
+            ..
+        } => (Some(*output), options.index_dir.clone()),
         CliPlan::Query { output, .. }
         | CliPlan::Status { output, .. }
-        | CliPlan::Index { output, .. } => Some(*output),
-        _ => None,
+        | CliPlan::Index { output, .. } => (Some(*output), None),
+        _ => (None, None),
     };
     if !matches!(plan, CliPlan::Server(ServerPlan::Run(_))) {
         init_tracing(
@@ -211,6 +216,7 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
         zg_cli::write_index_incompatible_error(
             io::stderr().lock(),
             &report,
+            explicit_index_dir.as_deref(),
             output,
             zg_cli::stderr_supports_ansi(),
         )?;

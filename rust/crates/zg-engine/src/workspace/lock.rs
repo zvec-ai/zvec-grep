@@ -41,7 +41,24 @@ pub(crate) fn try_acquire_file_lock(
     mode: LockMode,
     operation: &str,
 ) -> Result<LockGuard, EngineError> {
-    let file = open_lock_file(lock_path, operation)?;
+    try_acquire_file_lock_inner(lock_path, mode, operation, true)
+}
+
+pub(crate) fn try_acquire_existing_file_lock(
+    lock_path: &Path,
+    mode: LockMode,
+    operation: &str,
+) -> Result<LockGuard, EngineError> {
+    try_acquire_file_lock_inner(lock_path, mode, operation, false)
+}
+
+fn try_acquire_file_lock_inner(
+    lock_path: &Path,
+    mode: LockMode,
+    operation: &str,
+    create_parent: bool,
+) -> Result<LockGuard, EngineError> {
+    let file = open_lock_file_with_parent(lock_path, operation, create_parent)?;
     let result = match mode {
         LockMode::Shared => file.try_lock_shared(),
         LockMode::Exclusive => file.try_lock(),
@@ -270,19 +287,29 @@ fn try_lock_handle(file: &File, mode: LockMode) -> Result<bool, EngineError> {
 }
 
 fn open_lock_file(lock_path: &Path, operation: &str) -> Result<File, EngineError> {
+    open_lock_file_with_parent(lock_path, operation, true)
+}
+
+fn open_lock_file_with_parent(
+    lock_path: &Path,
+    operation: &str,
+    create_parent: bool,
+) -> Result<File, EngineError> {
     for path in [Some(lock_path), lock_path.parent()].into_iter().flatten() {
         reject_symlink(path)?;
     }
-    let parent = lock_path.parent().unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent).map_err(|error| {
-        EngineError::from_io(
-            format!(
-                "create lock directory {} operation={operation}",
-                parent.display()
-            ),
-            &error,
-        )
-    })?;
+    if create_parent {
+        let parent = lock_path.parent().unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent).map_err(|error| {
+            EngineError::from_io(
+                format!(
+                    "create lock directory {} operation={operation}",
+                    parent.display()
+                ),
+                &error,
+            )
+        })?;
+    }
     let mut options = OpenOptions::new();
     options.read(true).write(true).create(true).truncate(false);
     #[cfg(unix)]

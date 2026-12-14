@@ -585,12 +585,13 @@ impl WorkspaceRuntimeManager {
                 include_counts: false,
             })
             .await?;
-        let runtime = self.runtime(
+        let runtime = self.runtime_with_storage(
             metadata.root.clone(),
             &IndexOptions {
                 root: Some(metadata.root.clone()),
                 ..IndexOptions::default()
             },
+            Some(metadata.home.as_path()),
         )?;
         let _inspection = runtime.status_inspection.lock().await;
         let epoch = lock(&runtime.index_status).invalidate();
@@ -709,18 +710,44 @@ impl WorkspaceRuntimeManager {
         canonical_root: PathBuf,
         options: &IndexOptions,
     ) -> Result<RuntimeActivity, EngineError> {
+        self.runtime_with_storage(canonical_root, options, None)
+    }
+
+    fn runtime_with_storage(
+        &self,
+        canonical_root: PathBuf,
+        options: &IndexOptions,
+        inspected_storage: Option<&Path>,
+    ) -> Result<RuntimeActivity, EngineError> {
         let mut runtimes = lock(&self.inner.runtimes);
         if self.inner.closed.load(Ordering::Acquire) {
             return Err(EngineError::resource_closed(
                 "workspace runtimes have been closed",
             ));
         }
-        let storage = match &options.expected_index_dir {
-            Some(target) => target.clone(),
-            None => zg_engine::workspace_location::resolve(&canonical_root)?,
+        let mut storage = match (options.expected_index_dir.as_deref(), inspected_storage) {
+            (Some(target), _) | (None, Some(target)) => target.to_path_buf(),
+            (None, None) => zg_engine::workspace_location::resolve(&canonical_root)?,
         };
         if let Some(old) = runtimes.get(&canonical_root) {
             let previous = lock(&old.index_template).expected_index_dir.clone();
+            if previous
+                .as_ref()
+                .is_some_and(|previous| previous != &storage)
+                && options.expected_index_dir.is_none()
+                && inspected_storage.is_some()
+            {
+                match zg_engine::workspace_location::resolve(&canonical_root) {
+                    Ok(current) => storage = current,
+                    Err(error) => {
+                        if !zg_engine::workspace_location::is_unindexed_global_home(
+                            &canonical_root,
+                        )? {
+                            return Err(error);
+                        }
+                    }
+                }
+            }
             if previous
                 .as_ref()
                 .is_some_and(|previous| previous != &storage)
@@ -2802,6 +2829,142 @@ mod tests {
             assert_eq!(calls[1].embedding_concurrency, Some(99));
         }
         manager.shutdown_all().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn home_status_inspection_succeeds_with_centralized_storage() {
+        const CHILD: &str = "ZG_TEST_DAEMON_CENTRALIZED_HOME";
+        let Some(home) = std::env::var_os(CHILD) else {
+            let home = tempdir().expect("home");
+            let mut command =
+                std::process::Command::new(std::env::current_exe().expect("test binary"));
+            command
+                .args([
+                    "--exact",
+                    "workspace_runtime::tests::home_status_inspection_succeeds_with_centralized_storage",
+                    "--nocapture",
+                ])
+                .env(CHILD, home.path())
+                .env("HOME", home.path())
+                .env("USERPROFILE", home.path());
+            for key in [
+                "ZVEC_GREP_MODE",
+                "ZVEC_GREP_EMBEDDING",
+                "ZVEC_GREP_DEVICE",
+                "ZVEC_GREP_API_KEY",
+                "ZVEC_GREP_ENDPOINT",
+                "ZVEC_GREP_MODEL_CACHE",
+            ] {
+                command.env_remove(key);
+            }
+            let output = command.output().expect("isolated daemon test");
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        };
+        let home = PathBuf::from(home).canonicalize().expect("canonical home");
+        let project = home.join("projects/app");
+        let unrelated = home.join("work/unindexed");
+        std::fs::create_dir_all(&project).expect("project");
+        std::fs::create_dir_all(&unrelated).expect("unrelated");
+        let storage = home.join(".zvec-grep/indexes/app");
+        let engine = Arc::new(zg_engine::ZvecGrep::new());
+        engine
+            .index(IndexOptions {
+                root: Some(project.clone()),
+                index_dir: Some(storage.clone()),
+                ..IndexOptions::default()
+            })
+            .await
+            .expect("centralized external index");
+
+        let manager = WorkspaceRuntimeManager::native(Arc::clone(&engine));
+        for dir in [&home, &unrelated] {
+            let info = manager
+                .info(
+                    &engine,
+                    InfoOptions {
+                        root: Some(dir.clone()),
+                        include_status: true,
+                        include_counts: false,
+                    },
+                )
+                .await
+                .expect("server status inspection under centralized HOME");
+            assert_eq!(
+                info.index_status(),
+                zg_engine::api::info::result::IndexStatus::Uninitialized
+            );
+        }
+
+        assert_stale_inspected_storage_rechecks_live_runtime(&manager, &home, &project, &storage);
+
+        manager.shutdown_all().await.expect("shutdown");
+        engine.close();
+    }
+
+    fn assert_stale_inspected_storage_rechecks_live_runtime(
+        manager: &WorkspaceRuntimeManager,
+        home: &Path,
+        project: &Path,
+        storage: &Path,
+    ) {
+        // A stale pre-registration metadata snapshot must reuse the live external runtime.
+        let live = manager
+            .runtime(
+                project.to_path_buf(),
+                &IndexOptions {
+                    root: Some(project.to_path_buf()),
+                    expected_index_dir: Some(storage.to_path_buf()),
+                    ..IndexOptions::default()
+                },
+            )
+            .expect("live external runtime");
+        let reused = manager
+            .runtime_with_storage(
+                project.to_path_buf(),
+                &IndexOptions {
+                    root: Some(project.to_path_buf()),
+                    ..IndexOptions::default()
+                },
+                Some(project.join(".zvec-grep").as_path()),
+            )
+            .expect("stale inspected snapshot rechecks current registration");
+        assert!(Arc::ptr_eq(&live, &reused));
+        assert_eq!(
+            super::lock(&reused.index_template)
+                .expected_index_dir
+                .as_deref(),
+            Some(storage)
+        );
+        drop(reused);
+        drop(live);
+
+        // When resolution fails for an unavailable registered external dir, propagate the error
+        // without retiring the live runtime based on a stale snapshot.
+        let offline = home.join(".zvec-grep/indexes/app-offline");
+        std::fs::rename(storage, &offline).expect("temporarily move external storage offline");
+        let err = manager
+            .runtime_with_storage(
+                project.to_path_buf(),
+                &IndexOptions {
+                    root: Some(project.to_path_buf()),
+                    ..IndexOptions::default()
+                },
+                Some(project.join(".zvec-grep").as_path()),
+            )
+            .err()
+            .expect("unavailable registered storage must not silently retire live runtime");
+        assert_eq!(err.code(), zg_engine::EngineError::NOT_FOUND);
+        assert!(
+            super::lock(&manager.inner.runtimes).contains_key(project),
+            "live runtime must remain registered when resolve fails"
+        );
+        std::fs::rename(&offline, storage).expect("restore external storage");
     }
 
     mod freshness;
