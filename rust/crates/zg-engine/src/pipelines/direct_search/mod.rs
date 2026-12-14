@@ -139,12 +139,17 @@ impl DirectSearchService {
             &self.writers,
         )
         .await?;
-        if !request.options.matching.text {
-            for path in &extracted.raw_paths {
-                if crate::domain::is_phase1_supported_docx_path(path) {
-                    if !extracted.unavailable.contains(path) {
-                        extracted.unavailable.push(path.clone());
-                    }
+        for path in &extracted.raw_paths {
+            if crate::domain::is_phase1_supported_docx_path(path) {
+                if !extracted.unavailable.contains(path) {
+                    extracted.unavailable.push(path.clone());
+                }
+                if request.options.matching.text {
+                    extracted.warnings.push(format!(
+                        "Searched unindexed Word document {} as raw bytes (-a/--text): results carry no Word section or page coordinates.",
+                        path.display()
+                    ));
+                } else {
                     extracted.warnings.push(format!(
                         "Skipped unindexed Word document {}: index the workspace first, or pass -a/--text to search raw bytes.",
                         path.display()
@@ -475,6 +480,7 @@ fn context_item(enriched: EnrichedLexicalMatch, use_entity_ranges: bool) -> Cont
         outline: None,
         content_windows: Vec::new(),
         pdf_boxes: Vec::new(),
+        source_page_spans: Vec::new(),
         media: Vec::new(),
         retrieval_evidence: Vec::new(),
         embedding_truncated: false,

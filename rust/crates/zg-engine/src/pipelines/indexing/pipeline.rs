@@ -6043,11 +6043,17 @@ mod tests {
         )
         .expect("database");
         std::fs::write(directory.path().join("unrecognized"), [0, 1, 2, 3]).expect("binary");
+        // Phase-1 Word retrieval admits `.docx`, while legacy `.doc` and `.xlsx` remain unsupported.
         std::fs::write(
-            directory.path().join("document.docx"),
-            b"unsupported document fixture",
+            directory.path().join("document.doc"),
+            b"unsupported legacy document fixture",
         )
         .expect("unsupported document");
+        std::fs::write(
+            directory.path().join("sheet.xlsx"),
+            b"unsupported spreadsheet fixture",
+        )
+        .expect("unsupported spreadsheet");
         std::fs::write(directory.path().join("drawing.odg"), b"drawing").expect("drawing");
         let workspace = workspace(directory.path());
         let scanner = NativeScanner::default();
@@ -6081,17 +6087,23 @@ mod tests {
                 .collect()
         );
         assert_eq!(storage.identities.lock().expect("catalog").len(), 4);
-        assert_eq!(result.skipped.len(), 4);
+        assert_eq!(result.skipped.len(), 5);
         assert_eq!(
             result
                 .skipped
                 .iter()
                 .map(|file| file.path.clone())
                 .collect::<HashSet<_>>(),
-            ["database", "unrecognized", "document.docx", "drawing.odg"]
-                .into_iter()
-                .map(|name| workspace.source_root().join(name))
-                .collect()
+            [
+                "database",
+                "unrecognized",
+                "document.doc",
+                "sheet.xlsx",
+                "drawing.odg"
+            ]
+            .into_iter()
+            .map(|name| workspace.source_root().join(name))
+            .collect()
         );
     }
 

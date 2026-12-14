@@ -256,6 +256,8 @@ impl EntityId {
         let Some(map) = source_map else {
             return Ok(base);
         };
+        // Repeated text can share a page/block rectangle. Its extracted-document
+        // offset distinguishes those entities without putting offsets in PdfRange.
         let origin = u64::try_from(map.markdown_start)
             .map_err(|_| EngineError::invalid_argument("PDF text origin exceeds u64"))?
             .to_le_bytes();
@@ -275,6 +277,9 @@ impl EntityId {
                 Self::new_with_source_map(file_id, content, source_range, Some(pdf))
             }
             Some(EntitySourceMap::Word(word)) => {
+                // Repeated Word sections or media proxies can share identical page aggregates.
+                // Including the extracted-document offset distinguishes them without storing
+                // transient text offsets in WordRange.
                 let base = Self::new(file_id, content, source_range)?;
                 let origin = u64::try_from(word.document_start)
                     .map_err(|_| EngineError::invalid_argument("Word text origin exceeds u64"))?

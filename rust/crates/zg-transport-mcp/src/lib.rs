@@ -171,6 +171,10 @@ const MAX_SEARCH_LIMIT: usize = 50;
 const MAX_SEARCH_ATTACHED_IMAGES: usize = 3;
 const MAX_SEARCH_SINGLE_IMAGE_BYTES: usize = 512 * 1024;
 const MAX_SEARCH_TOTAL_IMAGE_BYTES: usize = 1_500_000;
+/// Hard cap on the complete serialized MCP `CallToolResult` JSON payload (including formatted
+/// text, Base64 image blocks, signed handles, and `zg_stage_trace` metadata) when attaching
+/// search media (S08 / T26).
+const MAX_SEARCH_SERIALIZED_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const SEARCH_PREVIEW_MAX_DIMENSION: u32 = 1_280;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -2758,113 +2762,64 @@ fn media_result_to_tool_result(media: &ReadMediaResult) -> CallToolResult {
     ])
 }
 
-#[allow(clippy::too_many_lines)]
-async fn search_result_with_media_to_tool_result(
-    engine: &ZvecGrep,
+fn build_search_tool_result_with_plan(
     reply: &ContextResult,
     preview: SearchPreview,
+    plan: &zg_cli::MediaDeliveryPlan,
+    image_blocks: &[ContentBlock],
 ) -> CallToolResult {
-    if !reply_has_media(reply) {
-        return search_result_to_tool_result(reply, preview);
-    }
-    let mut text = search_format::format_search_result(reply, preview);
-    let items: Vec<_> = if reply.group_results.is_empty() {
-        reply.items.iter().collect()
-    } else {
-        reply
-            .group_results
-            .iter()
-            .flat_map(|group| group.items.iter())
-            .collect()
-    };
-
-    let mut attached_by_blob: std::collections::HashMap<String, usize> =
-        std::collections::HashMap::new();
-    let mut omitted_blobs: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut image_blocks: Vec<ContentBlock> = Vec::new();
+    let mut text = search_format::format_search_result_with_media_plan(reply, preview, plan);
     let mut media_notes: Vec<String> = Vec::new();
-    let mut total_attached_bytes: usize = 0;
-
-    for item in items {
-        for media in &item.media {
-            let Some(blob_sha256) = media.blob_sha256.as_deref() else {
-                continue;
-            };
-            if let Some(&idx) = attached_by_blob.get(blob_sha256) {
+    let mut seen_omitted_blobs: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+    for (group_idx, item_idx, media_idx, item, media) in
+        zg_cli::MediaDeliveryPlan::iter_result_media(reply)
+    {
+        let Some(entry) = plan.get(group_idx, item_idx, media_idx) else {
+            continue;
+        };
+        let path_display = output_path(&item.relative_path).display().to_string();
+        match &entry.status {
+            zg_cli::MediaDeliveryStatus::Attached {
+                index,
+                width,
+                height,
+                byte_size,
+                resized,
+            } => {
+                let handle_part = media
+                    .handle
+                    .as_deref()
+                    .map_or_else(String::new, |h| format!(" handle={h}"));
                 media_notes.push(format!(
-                    "  - [{}] {} ({}) -> attached image #{idx} (deduplicated)",
+                    "  - #{index} [{}] {path_display} ({width}x{height}, {byte_size} bytes, resized: {resized}, pages: {}){handle_part}",
                     media.occurrence_id,
-                    output_path(&item.relative_path).display(),
                     format_media_location(&media.location),
                 ));
-                continue;
             }
-            if omitted_blobs.contains(blob_sha256) {
-                continue;
-            }
-            let Some(handle) = media.handle.as_deref() else {
-                continue;
-            };
-            if image_blocks.len() >= MAX_SEARCH_ATTACHED_IMAGES {
-                omitted_blobs.insert(blob_sha256.to_owned());
+            zg_cli::MediaDeliveryStatus::Deduplicated { target_index } => {
                 media_notes.push(format!(
-                    "  - [{}] {} omitted (attachment count budget {MAX_SEARCH_ATTACHED_IMAGES} reached); call zvec_grep_read_media with handle={handle}",
+                    "  - [{}] {path_display} ({}) -> attached image #{target_index} (deduplicated)",
                     media.occurrence_id,
-                    output_path(&item.relative_path).display(),
+                    format_media_location(&media.location),
                 ));
-                continue;
             }
-            let read_opts = ReadMediaOptions {
-                root: Some(reply.root.clone()),
-                handle: handle.to_owned(),
-                rendition: MediaRendition::Preview,
-                max_bytes: Some(MAX_SEARCH_SINGLE_IMAGE_BYTES),
-                max_dimension: Some(SEARCH_PREVIEW_MAX_DIMENSION),
-            };
-            match engine.read_media(read_opts).await {
-                Ok(payload) => {
-                    let next_total = total_attached_bytes.saturating_add(payload.bytes.len());
-                    if payload.bytes.len() > MAX_SEARCH_SINGLE_IMAGE_BYTES
-                        || next_total > MAX_SEARCH_TOTAL_IMAGE_BYTES
-                    {
-                        omitted_blobs.insert(blob_sha256.to_owned());
-                        media_notes.push(format!(
-                            "  - [{}] {} omitted (response byte budget reached); call zvec_grep_read_media with handle={handle}",
-                            media.occurrence_id,
-                            output_path(&item.relative_path).display(),
-                        ));
-                    } else {
-                        total_attached_bytes = next_total;
-                        let idx = image_blocks.len() + 1;
-                        attached_by_blob.insert(blob_sha256.to_owned(), idx);
-                        let encoded =
-                            base64::engine::general_purpose::STANDARD.encode(&payload.bytes);
-                        image_blocks.push(ContentBlock::image(encoded, payload.mime.clone()));
-                        media_notes.push(format!(
-                            "  - #{idx} [{}] {} ({}x{}, {} bytes, resized: {}, pages: {}) handle={handle}",
-                            media.occurrence_id,
-                            output_path(&item.relative_path).display(),
-                            payload.width,
-                            payload.height,
-                            payload.byte_size,
-                            payload.resized,
-                            format_media_location(&media.location),
-                        ));
-                    }
+            zg_cli::MediaDeliveryStatus::Omitted { reason } => {
+                if let Some(sha) = media.blob_sha256.as_deref()
+                    && !seen_omitted_blobs.insert(sha.to_owned())
+                {
+                    continue;
                 }
-                Err(error) => {
-                    omitted_blobs.insert(blob_sha256.to_owned());
+                if let Some(handle) = media.handle.as_deref() {
                     media_notes.push(format!(
-                        "  - [{}] {} omitted ({}); call zvec_grep_read_media with handle={handle}",
+                        "  - [{}] {path_display} omitted ({reason}); call zvec_grep_read_media with handle={handle}",
                         media.occurrence_id,
-                        output_path(&item.relative_path).display(),
-                        error.message(),
                     ));
                 }
             }
+            zg_cli::MediaDeliveryStatus::AvailableByHandle { .. } => {}
         }
     }
-
     if !media_notes.is_empty() {
         if !text.ends_with('\n') {
             text.push('\n');
@@ -2875,10 +2830,9 @@ async fn search_result_with_media_to_tool_result(
             text.push('\n');
         }
     }
-
     let mut content = Vec::with_capacity(1 + image_blocks.len());
     content.push(ContentBlock::text(text));
-    content.extend(image_blocks);
+    content.extend(image_blocks.iter().cloned());
     let mut result = CallToolResult::success(content);
     if !reply.stage_traces.is_empty() {
         let mut metadata = serde_json::Map::new();
@@ -2889,6 +2843,266 @@ async fn search_result_with_media_to_tool_result(
         result.meta = Some(rmcp::model::MetaObject(metadata));
     }
     result
+}
+
+async fn search_result_with_media_to_tool_result(
+    engine: &ZvecGrep,
+    reply: &ContextResult,
+    preview: SearchPreview,
+) -> CallToolResult {
+    search_result_with_media_to_tool_result_with_budget(
+        engine,
+        reply,
+        preview,
+        MAX_SEARCH_SERIALIZED_RESPONSE_BYTES,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_lines)]
+async fn search_result_with_media_to_tool_result_with_budget(
+    engine: &ZvecGrep,
+    reply: &ContextResult,
+    preview: SearchPreview,
+    max_serialized_response_bytes: usize,
+) -> CallToolResult {
+    if !reply_has_media(reply) {
+        return search_result_to_tool_result(reply, preview);
+    }
+
+    let entries = zg_cli::MediaDeliveryPlan::iter_result_media(reply);
+    let mut plan = zg_cli::MediaDeliveryPlan::new();
+    let mut attached_by_blob: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    let mut attached_positions: Vec<(String, (usize, usize, usize))> = Vec::new();
+    let mut dedup_positions: std::collections::HashMap<String, Vec<(usize, usize, usize)>> =
+        std::collections::HashMap::new();
+    let mut omitted_blobs: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    let mut image_blocks: Vec<ContentBlock> = Vec::new();
+    let mut total_attached_bytes: usize = 0;
+
+    for (group_idx, item_idx, media_idx, _, media) in entries {
+        if let zg_engine::api::context::result::MediaRenderStatus::Failed { reason } =
+            &media.render_status
+        {
+            plan.insert(
+                group_idx,
+                item_idx,
+                media_idx,
+                zg_cli::PlannedMediaEntry {
+                    index: None,
+                    status: zg_cli::MediaDeliveryStatus::Omitted {
+                        reason: format!("render failed: {reason}"),
+                    },
+                },
+            );
+            continue;
+        }
+        let Some(blob_sha256) = media.blob_sha256.as_deref() else {
+            plan.insert(
+                group_idx,
+                item_idx,
+                media_idx,
+                zg_cli::PlannedMediaEntry {
+                    index: None,
+                    status: zg_cli::MediaDeliveryStatus::Omitted {
+                        reason: "media blob unavailable".to_owned(),
+                    },
+                },
+            );
+            continue;
+        };
+        if let Some(&idx) = attached_by_blob.get(blob_sha256) {
+            plan.insert(
+                group_idx,
+                item_idx,
+                media_idx,
+                zg_cli::PlannedMediaEntry {
+                    index: Some(idx),
+                    status: zg_cli::MediaDeliveryStatus::Deduplicated { target_index: idx },
+                },
+            );
+            dedup_positions
+                .entry(blob_sha256.to_owned())
+                .or_default()
+                .push((group_idx, item_idx, media_idx));
+            continue;
+        }
+        if let Some(reason) = omitted_blobs.get(blob_sha256) {
+            plan.insert(
+                group_idx,
+                item_idx,
+                media_idx,
+                zg_cli::PlannedMediaEntry {
+                    index: None,
+                    status: zg_cli::MediaDeliveryStatus::Omitted {
+                        reason: reason.clone(),
+                    },
+                },
+            );
+            continue;
+        }
+        let Some(handle) = media.handle.as_deref() else {
+            plan.insert(
+                group_idx,
+                item_idx,
+                media_idx,
+                zg_cli::PlannedMediaEntry {
+                    index: None,
+                    status: zg_cli::MediaDeliveryStatus::Omitted {
+                        reason: "media handle unavailable".to_owned(),
+                    },
+                },
+            );
+            continue;
+        };
+        if image_blocks.len() >= MAX_SEARCH_ATTACHED_IMAGES {
+            let reason = format!(
+                "attachment count budget {MAX_SEARCH_ATTACHED_IMAGES} reached"
+            );
+            omitted_blobs.insert(blob_sha256.to_owned(), reason.clone());
+            plan.insert(
+                group_idx,
+                item_idx,
+                media_idx,
+                zg_cli::PlannedMediaEntry {
+                    index: None,
+                    status: zg_cli::MediaDeliveryStatus::Omitted { reason },
+                },
+            );
+            continue;
+        }
+        let read_opts = ReadMediaOptions {
+            root: Some(reply.root.clone()),
+            handle: handle.to_owned(),
+            rendition: MediaRendition::Preview,
+            max_bytes: Some(MAX_SEARCH_SINGLE_IMAGE_BYTES),
+            max_dimension: Some(SEARCH_PREVIEW_MAX_DIMENSION),
+        };
+        match engine.read_media(read_opts).await {
+            Ok(payload) => {
+                let next_total = total_attached_bytes.saturating_add(payload.bytes.len());
+                if payload.bytes.len() > MAX_SEARCH_SINGLE_IMAGE_BYTES
+                    || next_total > MAX_SEARCH_TOTAL_IMAGE_BYTES
+                {
+                    let reason = "response byte budget reached".to_owned();
+                    omitted_blobs.insert(blob_sha256.to_owned(), reason.clone());
+                    plan.insert(
+                        group_idx,
+                        item_idx,
+                        media_idx,
+                        zg_cli::PlannedMediaEntry {
+                            index: None,
+                            status: zg_cli::MediaDeliveryStatus::Omitted { reason },
+                        },
+                    );
+                } else {
+                    let idx = image_blocks.len() + 1;
+                    let encoded =
+                        base64::engine::general_purpose::STANDARD.encode(&payload.bytes);
+                    let candidate_block = ContentBlock::image(encoded, payload.mime.clone());
+                    let candidate_entry = zg_cli::PlannedMediaEntry {
+                        index: Some(idx),
+                        status: zg_cli::MediaDeliveryStatus::Attached {
+                            index: idx,
+                            width: payload.width,
+                            height: payload.height,
+                            byte_size: u64::try_from(payload.byte_size).unwrap_or(u64::MAX),
+                            resized: payload.resized,
+                        },
+                    };
+                    // Enforce the hard response cap on the ACTUAL serialized CallToolResult JSON
+                    // (including formatted text, Base64 image blocks, handles, and trace metadata, S08 / T26).
+                    plan.insert(group_idx, item_idx, media_idx, candidate_entry);
+                    image_blocks.push(candidate_block);
+                    let trial =
+                        build_search_tool_result_with_plan(reply, preview, &plan, &image_blocks);
+                    let serialized_len =
+                        serde_json::to_vec(&trial).map_or(usize::MAX, |bytes| bytes.len());
+                    if serialized_len > max_serialized_response_bytes {
+                        image_blocks.pop();
+                        let reason = format!(
+                            "serialized response budget {max_serialized_response_bytes} bytes reached"
+                        );
+                        omitted_blobs.insert(blob_sha256.to_owned(), reason.clone());
+                        plan.insert(
+                            group_idx,
+                            item_idx,
+                            media_idx,
+                            zg_cli::PlannedMediaEntry {
+                                index: None,
+                                status: zg_cli::MediaDeliveryStatus::Omitted { reason },
+                            },
+                        );
+                    } else {
+                        total_attached_bytes = next_total;
+                        attached_by_blob.insert(blob_sha256.to_owned(), idx);
+                        attached_positions
+                            .push((blob_sha256.to_owned(), (group_idx, item_idx, media_idx)));
+                    }
+                }
+            }
+            Err(error) => {
+                let reason = error.message().to_owned();
+                omitted_blobs.insert(blob_sha256.to_owned(), reason.clone());
+                plan.insert(
+                    group_idx,
+                    item_idx,
+                    media_idx,
+                    zg_cli::PlannedMediaEntry {
+                        index: None,
+                        status: zg_cli::MediaDeliveryStatus::Omitted { reason },
+                    },
+                );
+            }
+        }
+    }
+
+    // Final exact post-loop shrink check: omitted/deduplicated notes emitted for later occurrences
+    // add text bytes, so pop trailing attached images if the complete serialized CallToolResult
+    // still exceeds `max_serialized_response_bytes` (S08 / T26).
+    let mut final_result =
+        build_search_tool_result_with_plan(reply, preview, &plan, &image_blocks);
+    while !attached_positions.is_empty()
+        && serde_json::to_vec(&final_result).map_or(usize::MAX, |bytes| bytes.len())
+            > max_serialized_response_bytes
+    {
+        let (popped_sha, (g, i, m)) = attached_positions.pop().expect("attached_positions non-empty");
+        image_blocks.pop();
+        let reason = format!(
+            "serialized response budget {max_serialized_response_bytes} bytes reached"
+        );
+        plan.insert(
+            g,
+            i,
+            m,
+            zg_cli::PlannedMediaEntry {
+                index: None,
+                status: zg_cli::MediaDeliveryStatus::Omitted {
+                    reason: reason.clone(),
+                },
+            },
+        );
+        if let Some(dups) = dedup_positions.remove(&popped_sha) {
+            for (dg, di, dm) in dups {
+                plan.insert(
+                    dg,
+                    di,
+                    dm,
+                    zg_cli::PlannedMediaEntry {
+                        index: None,
+                        status: zg_cli::MediaDeliveryStatus::Omitted {
+                            reason: reason.clone(),
+                        },
+                    },
+                );
+            }
+        }
+        final_result = build_search_tool_result_with_plan(reply, preview, &plan, &image_blocks);
+    }
+
+    final_result
 }
 
 #[cfg(test)]
@@ -4896,6 +5110,28 @@ mod tests {
             "4th+ distinct blob must be omitted by count budget: {}",
             text_block.text
         );
+        assert!(
+            !text_block.text.contains("media payload omitted"),
+            "S08: unified media planner must never emit contradictory 'media payload omitted' text: {}",
+            text_block.text
+        );
+        assert!(
+            text_block.text.contains("media: #1 [") && text_block.text.contains("(attached)"),
+            "S08: inline hit media must carry unified #1 (attached) status: {}",
+            text_block.text
+        );
+        assert!(
+            text_block.text.contains("media: #2 [") && text_block.text.contains("media: #3 ["),
+            "S08: distinct media must receive unified #1, #2, #3 numbering: {}",
+            text_block.text
+        );
+        let serialized_len = serde_json::to_vec(&search_reply)
+            .expect("serialize search reply")
+            .len();
+        assert!(
+            serialized_len <= super::MAX_SEARCH_SERIALIZED_RESPONSE_BYTES,
+            "S08: serialized MCP response ({serialized_len} bytes) must respect hard cap"
+        );
         let attached_images: Vec<_> = search_reply
             .content
             .iter()
@@ -4905,6 +5141,59 @@ mod tests {
             attached_images.len(),
             super::MAX_SEARCH_ATTACHED_IMAGES,
             "must attach at most 3 unique images across all query groups"
+        );
+
+        // S08: Also verify serialized-JSON budget enforcement with a tight cap that fits #1
+        // (including Base64 + text + trace metadata) but forces #2 to be omitted cleanly!
+        let direct_reply = engine
+            .context(zg_engine::api::context::ContextOptions {
+                root: Some(root.clone()),
+                routes: vec![zg_engine::api::context::options::ContextRoute {
+                    mode: zg_engine::api::context::options::ContextRouteMode::Fts,
+                    query: "rollback_procedure".to_owned(),
+                }],
+                ..Default::default()
+            })
+            .await
+            .expect("direct fts reply");
+        let full_result = super::search_result_with_media_to_tool_result(
+            &engine,
+            &direct_reply,
+            super::SearchPreview::Short,
+        )
+        .await;
+        let full_bytes = serde_json::to_vec(&full_result).expect("full json").len();
+        let tight_cap = full_bytes.saturating_sub(1);
+        let budgeted_result = super::search_result_with_media_to_tool_result_with_budget(
+            &engine,
+            &direct_reply,
+            super::SearchPreview::Short,
+            tight_cap,
+        )
+        .await;
+        let budgeted_bytes = serde_json::to_vec(&budgeted_result)
+            .expect("budgeted json")
+            .len();
+        assert!(
+            budgeted_bytes <= tight_cap,
+            "S08: actual serialized CallToolResult JSON ({budgeted_bytes}) must stay within tight budget ({tight_cap})"
+        );
+        let budgeted_images = budgeted_result
+            .content
+            .iter()
+            .filter(|b| matches!(b, ContentBlock::Image(_)))
+            .count();
+        assert!(
+            budgeted_images < super::MAX_SEARCH_ATTACHED_IMAGES,
+            "S08: tight serialized budget must omit at least one image (attached={budgeted_images})"
+        );
+        let ContentBlock::Text(budgeted_text) = &budgeted_result.content[0] else {
+            panic!("first block must be text");
+        };
+        assert!(
+            budgeted_text.text.contains("serialized response budget"),
+            "S08: omitted image must clearly report serialized response budget: {}",
+            budgeted_text.text
         );
 
         // Extract an omitted handle from the text output and fetch it via `zvec_grep_read_media`!

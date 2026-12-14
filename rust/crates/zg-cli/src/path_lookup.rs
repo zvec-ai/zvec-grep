@@ -536,6 +536,7 @@ mod tests {
                 outline: None,
                 content_windows: Vec::new(),
                 pdf_boxes: Vec::new(),
+                source_page_spans: Vec::new(),
                 content_role: Some(ContextContentRole::Source),
                 status: ContextItemStatus::Fresh,
                 score: None,

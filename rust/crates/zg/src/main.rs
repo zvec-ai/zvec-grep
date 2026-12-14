@@ -724,54 +724,100 @@ async fn export_result_media(
     server: bool,
     home: Option<&Path>,
 ) -> Result<(), Box<dyn Error>> {
-    std::fs::create_dir_all(export_dir)?;
-    let mut seen_shas = std::collections::HashSet::new();
-    let mut exported = 0usize;
     let mode = if server {
         ClientMode::Server
     } else {
         ClientMode::Direct
     };
     let mut stderr = io::stderr().lock();
-    for item in &result.items {
-        for media in &item.media {
-            let Some(handle) = media.handle.as_deref() else {
-                continue;
-            };
-            if let Some(sha) = media.blob_sha256.as_deref()
-                && !seen_shas.insert(sha.to_owned())
-            {
+    export_result_media_with_fetcher(result, export_dir, &mut stderr, |opts| async move {
+        fetch_media(mode, home, opts)
+            .await
+            .map_err(|err| err.to_string())
+    })
+    .await
+}
+
+/// Export all unique readable media referenced by `result` into `export_dir` using the unified
+/// response-level [`zg_cli::MediaDeliveryPlan`] ordering and `#N` indices (S08 / T17).
+///
+/// Single-blob fetch or write failures are reported locally to `stderr` without aborting export
+/// of remaining healthy media.
+async fn export_result_media_with_fetcher<F, Fut>(
+    result: &zg_engine::api::context::ContextResult,
+    export_dir: &Path,
+    stderr: &mut impl io::Write,
+    mut fetcher: F,
+) -> Result<(), Box<dyn Error>>
+where
+    F: FnMut(zg_engine::api::media::ReadMediaOptions) -> Fut,
+    Fut: std::future::Future<
+        Output = Result<zg_engine::api::media::ReadMediaResult, String>,
+    >,
+{
+    std::fs::create_dir_all(export_dir)?;
+    let plan = zg_cli::MediaDeliveryPlan::for_text_output(result);
+    let mut seen_shas = std::collections::HashSet::new();
+    for (group_idx, item_idx, media_idx, item, media) in
+        zg_cli::MediaDeliveryPlan::iter_result_media(result)
+    {
+        let Some(planned) = plan.get(group_idx, item_idx, media_idx) else {
+            continue;
+        };
+        let zg_cli::MediaDeliveryStatus::AvailableByHandle { index } = planned.status else {
+            continue;
+        };
+        let Some(handle) = media.handle.as_deref() else {
+            continue;
+        };
+        if let Some(sha) = media.blob_sha256.as_deref()
+            && !seen_shas.insert(sha.to_owned())
+        {
+            continue;
+        }
+        let payload = match fetcher(zg_engine::api::media::ReadMediaOptions {
+            root: Some(result.root.clone()),
+            handle: handle.to_owned(),
+            rendition: zg_engine::api::media::MediaRendition::Persisted,
+            max_bytes: None,
+            max_dimension: None,
+        })
+        .await
+        {
+            Ok(payload) => payload,
+            Err(error) => {
+                writeln!(
+                    stderr,
+                    "warning: failed to export media #{index} ({} in {}): {error}",
+                    media.occurrence_id,
+                    item.relative_path.display(),
+                )?;
                 continue;
             }
-            let fetched = fetch_media(
-                mode,
-                home,
-                zg_engine::api::media::ReadMediaOptions {
-                    root: Some(result.root.clone()),
-                    handle: handle.to_owned(),
-                    rendition: zg_engine::api::media::MediaRendition::Persisted,
-                    max_bytes: None,
-                    max_dimension: None,
-                },
-            )
-            .await?;
-            let ext = match fetched.mime.as_str() {
-                "image/jpeg" => "jpg",
-                "image/webp" => "webp",
-                _ => "png",
-            };
-            exported += 1;
-            let safe_occ = fetched.occurrence_id.replace(':', "_");
-            let dest = export_dir.join(format!("{exported:02}_{safe_occ}.{ext}"));
-            std::fs::write(&dest, &fetched.bytes)?;
+        };
+        let ext = match payload.mime.as_str() {
+            "image/jpeg" => "jpg",
+            "image/webp" => "webp",
+            _ => "png",
+        };
+        let safe_occ = payload.occurrence_id.replace(':', "_");
+        let dest = export_dir.join(format!("{index:02}_{safe_occ}.{ext}"));
+        if let Err(error) = std::fs::write(&dest, &payload.bytes) {
             writeln!(
                 stderr,
-                "exported media #{exported}: {} ({}) -> {}",
-                fetched.occurrence_id,
-                fetched.relative_path.display(),
-                dest.display()
+                "warning: failed to write exported media #{index} ({}) to {}: {error}",
+                payload.occurrence_id,
+                dest.display(),
             )?;
+            continue;
         }
+        writeln!(
+            stderr,
+            "exported media #{index}: {} ({}) -> {}",
+            payload.occurrence_id,
+            payload.relative_path.display(),
+            dest.display()
+        )?;
     }
     Ok(())
 }
@@ -2086,5 +2132,137 @@ mod query_authorization_tests {
             .expect("existing grant");
         assert!(prompt.is_empty());
         engine.close();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn s08_cli_export_isolates_single_blob_failure_and_continues_remaining_media() {
+        use std::path::PathBuf;
+        use zg_engine::api::{
+            context::result::{
+                ContentRange, ContextCoverage, ContextDiagnostics, ContextItem, ContextItemKind,
+                ContextItemStatus, ContextMediaItem, ContextResult, ContextSource,
+                LocalPageLocation, MatchedBy, MediaRenderStatus, WordMediaKind,
+                WordPageLocatorMethod,
+            },
+            media::{MediaRendition, ReadMediaResult},
+        };
+
+        let dir = tempfile::tempdir().expect("export tempdir");
+        let make_media = |occ: &str, sha: &str, handle: &str| ContextMediaItem {
+            occurrence_id: occ.to_owned(),
+            kind: WordMediaKind::Image,
+            handle: Some(handle.to_owned()),
+            blob_sha256: Some(sha.to_owned()),
+            mime: Some("image/png".to_owned()),
+            width: Some(64),
+            height: Some(64),
+            byte_size: Some(12),
+            alt_text: None,
+            title: None,
+            caption: None,
+            formula_linear: None,
+            formula_label: None,
+            location: LocalPageLocation::VerifiedSpan {
+                pages: vec![1],
+                method: WordPageLocatorMethod::DirectLayout,
+            },
+            render_status: MediaRenderStatus::Ready,
+        };
+        let make_item = |rank: usize, path: &str, media: Vec<ContextMediaItem>| ContextItem {
+            kind: ContextItemKind::IndexedEntity,
+            rank,
+            absolute_path: PathBuf::from(format!("/ws/{path}")),
+            relative_path: PathBuf::from(path),
+            range: ContentRange::File,
+            excerpt_range: None,
+            content_range: ContentRange::File,
+            match_ranges: Vec::new(),
+            content_windows: Vec::new(),
+            pdf_boxes: Vec::new(),
+            source_page_spans: Vec::new(),
+            media,
+            retrieval_evidence: Vec::new(),
+            embedding_truncated: false,
+            content: "body".into(),
+            outline: None,
+            content_role: None,
+            status: ContextItemStatus::Fresh,
+            score: Some(1.0),
+            matched_by: MatchedBy::Fts,
+            metadata: None,
+            entity_id: None,
+            container: None,
+            trace: None,
+            query_groups: Vec::new(),
+            selection_reason: None,
+            coverage_group: None,
+        };
+        let result = ContextResult {
+            query: "q".into(),
+            freshness: Some("fresh".into()),
+            background_refresh: None,
+            indexing: None,
+            root: PathBuf::from("/ws"),
+            source: ContextSource::Index,
+            coverage: ContextCoverage::RankedSample,
+            workspace_index: None,
+            items: vec![
+                make_item(1, "a.docx", vec![make_media("occ-bad", "sha-1", "h-bad")]),
+                make_item(2, "b.docx", vec![make_media("occ-good", "sha-2", "h-good")]),
+            ],
+            group_results: Vec::new(),
+            stage_traces: Vec::new(),
+            diagnostics: ContextDiagnostics::default(),
+        };
+
+        let mut stderr_buf = Vec::new();
+        export_result_media_with_fetcher(&result, dir.path(), &mut stderr_buf, |opts| async move {
+            if opts.handle == "h-bad" {
+                Err("[media:missing] blob gone".to_owned())
+            } else {
+                Ok(ReadMediaResult {
+                    relative_path: PathBuf::from("b.docx"),
+                    occurrence_id: "occ-good".into(),
+                    kind: WordMediaKind::Image,
+                    blob_sha256: "sha-2".into(),
+                    mime: "image/png".into(),
+                    width: 64,
+                    height: 64,
+                    byte_size: 4,
+                    rendition: MediaRendition::Persisted,
+                    resized: false,
+                    bytes: vec![0x89, b'P', b'N', b'G'],
+                    alt_text: None,
+                    title: None,
+                    caption: None,
+                    formula_linear: None,
+                    formula_label: None,
+                    section_path: None,
+                    nearby_context: None,
+                    location: LocalPageLocation::VerifiedSpan {
+                        pages: vec![1],
+                        method: WordPageLocatorMethod::DirectLayout,
+                    },
+                })
+            }
+        })
+        .await
+        .expect("export continues despite single-blob failure");
+
+        let log = String::from_utf8(stderr_buf).expect("utf8");
+        assert!(
+            log.contains("warning: failed to export media #1 (occ-bad in a.docx)"),
+            "bad blob must report local warning with global #1: {log}"
+        );
+        assert!(
+            log.contains("exported media #2: occ-good"),
+            "subsequent healthy blob must still export with global #2: {log}"
+        );
+        let exported_file = dir.path().join("02_occ-good.png");
+        assert_eq!(
+            std::fs::read(&exported_file).expect("exported png"),
+            vec![0x89, b'P', b'N', b'G']
+        );
     }
 }

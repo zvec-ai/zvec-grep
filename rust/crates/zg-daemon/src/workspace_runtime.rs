@@ -2248,10 +2248,7 @@ mod tests {
         use zg_engine::{
             ZvecGrep,
             api::{
-                context::{
-                    ContextOptions,
-                    options::{ContextRoute, ContextRouteMode, RefreshPolicy},
-                },
+                context::{ContextOptions, options::RefreshPolicy},
                 index::options::{Device, EmbeddingModelSpec, ScanRulesUpdate},
             },
         };
@@ -2298,10 +2295,7 @@ mod tests {
             &engine,
             ContextOptions {
                 root: Some(child.clone()),
-                routes: vec![ContextRoute {
-                    mode: ContextRouteMode::Fts,
-                    query: "needle".into(),
-                }],
+                query: Some("needle".into()),
                 refresh: Some(RefreshPolicy::Wait),
                 auto_update: false,
                 ..ContextOptions::default()

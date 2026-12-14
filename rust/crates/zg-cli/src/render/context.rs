@@ -19,8 +19,15 @@ use crate::{
     OutputOptions, PreviewMode,
     highlight::QueryHighlighter,
     output_path,
-    preview::{minimal_source_line, source_preview, split_lines, truncate_utf16 as truncate},
+    preview::{
+        minimal_preview_spans, minimal_source_line, source_preview, split_lines,
+        truncate_utf16 as truncate,
+    },
     theme::StatusTheme,
+};
+
+use super::media_plan::{
+    MediaDeliveryPlan, MediaDeliveryStatus, PlannedMediaEntry, write_media_line,
 };
 
 pub(super) fn write(
@@ -28,10 +35,18 @@ pub(super) fn write(
     result: &ContextResult,
     options: OutputOptions,
     terminal: bool,
+    explicit_media_plan: Option<&MediaDeliveryPlan>,
 ) -> io::Result<()> {
     let theme = StatusTheme::new(options.color, terminal);
+    let default_plan;
+    let media_plan = if let Some(plan) = explicit_media_plan {
+        plan
+    } else {
+        default_plan = MediaDeliveryPlan::for_text_output(result);
+        &default_plan
+    };
     if options.preview == PreviewMode::Detail {
-        return write_detail(writer, result, options, theme);
+        return write_detail(writer, result, options, theme, media_plan);
     }
     if result.group_results.is_empty() {
         if result.items.is_empty()
@@ -39,7 +54,15 @@ pub(super) fn write(
         {
             return writeln!(writer, "No searchable files.");
         }
-        return write_items(writer, &result.items, &result.query, options, theme);
+        return write_items(
+            writer,
+            &result.items,
+            &result.query,
+            options,
+            theme,
+            0,
+            media_plan,
+        );
     }
     let groups = result
         .group_results
@@ -67,7 +90,15 @@ pub(super) fn write(
                 )
             )?;
         }
-        write_items(writer, &group.items, &group.query, options, theme)?;
+        write_items(
+            writer,
+            &group.items,
+            &group.query,
+            options,
+            theme,
+            index,
+            media_plan,
+        )?;
     }
     Ok(())
 }
@@ -111,15 +142,25 @@ fn write_items(
     query: &str,
     options: OutputOptions,
     theme: StatusTheme,
+    group_idx: usize,
+    media_plan: &MediaDeliveryPlan,
 ) -> io::Result<()> {
     if matches!(options.preview, PreviewMode::Short | PreviewMode::Full) {
-        return super::compact::write_items(writer, items, query, options, theme);
+        return super::compact::write_items(
+            writer,
+            items,
+            query,
+            options,
+            theme,
+            group_idx,
+            Some(media_plan),
+        );
     }
     if items.is_empty() {
         return writeln!(writer, "No matches.");
     }
     let highlighter = QueryHighlighter::new(query, theme.color);
-    for (position, item) in sorted(items.iter()).into_iter().enumerate() {
+    for (position, (item_idx, item)) in sorted_indexed(items).into_iter().enumerate() {
         if position > 0 {
             writeln!(writer)?;
         }
@@ -146,7 +187,16 @@ fn write_items(
             output_path(&item.relative_path).display(),
             suffix
         )?;
-        write_item_preview(writer, item, options, &highlighter, theme)?;
+        write_item_preview(
+            writer,
+            item,
+            options,
+            &highlighter,
+            theme,
+            group_idx,
+            item_idx,
+            media_plan,
+        )?;
         if options.trace
             && let Some(trace) = trace(item)
         {
@@ -156,13 +206,16 @@ fn write_items(
     Ok(())
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 pub(super) fn write_item_preview(
     writer: &mut impl Write,
     item: &ContextItem,
     options: OutputOptions,
     highlighter: &QueryHighlighter,
     theme: StatusTheme,
+    group_idx: usize,
+    item_idx: usize,
+    media_plan: &MediaDeliveryPlan,
 ) -> io::Result<()> {
     if options.workspace_status != crate::WorkspaceStatus::Hidden
         && item.status == ContextItemStatus::PossiblyStale
@@ -202,6 +255,22 @@ pub(super) fn write_item_preview(
                     unavailable_reasons
                 )
             )?;
+            if options.preview == PreviewMode::None {
+                let (spans, truncated) = minimal_preview_spans(item);
+                if truncated && let Some(agg) = item.locate_preview_pages(&spans) {
+                    writeln!(
+                        writer,
+                        "{} {}",
+                        theme.metadata_label("preview_pages:"),
+                        super::compact::format_word_pages(
+                            &agg.verified_pages,
+                            &agg.coarse_evidence_pages,
+                            agg.completeness,
+                            &agg.unavailable_reasons,
+                        )
+                    )?;
+                }
+            }
         }
         _ => {}
     }
@@ -278,6 +347,18 @@ pub(super) fn write_item_preview(
     for line in source {
         writeln!(writer, "{line}")?;
     }
+    for (media_idx, media) in item.media.iter().enumerate() {
+        let fallback_entry = PlannedMediaEntry {
+            index: Some(media_idx + 1),
+            status: MediaDeliveryStatus::AvailableByHandle {
+                index: media_idx + 1,
+            },
+        };
+        let entry = media_plan
+            .get(group_idx, item_idx, media_idx)
+            .unwrap_or(&fallback_entry);
+        write_media_line(writer, media, entry, "", theme)?;
+    }
     Ok(())
 }
 
@@ -286,6 +367,7 @@ fn write_detail(
     result: &ContextResult,
     options: OutputOptions,
     theme: StatusTheme,
+    media_plan: &MediaDeliveryPlan,
 ) -> io::Result<()> {
     let grouped = !result.group_results.is_empty();
     let items: Vec<_> = if grouped {
@@ -352,10 +434,26 @@ fn write_detail(
                 )?;
             }
             let highlighter = QueryHighlighter::new(&group.query, theme.color);
-            write_detail_items(writer, &group.items, options, theme, &highlighter)?;
+            write_detail_items(
+                writer,
+                &group.items,
+                options,
+                theme,
+                &highlighter,
+                index,
+                media_plan,
+            )?;
         }
     } else {
-        write_detail_items(writer, &result.items, options, theme, &highlighter)?;
+        write_detail_items(
+            writer,
+            &result.items,
+            options,
+            theme,
+            &highlighter,
+            0,
+            media_plan,
+        )?;
     }
     Ok(())
 }
@@ -367,22 +465,24 @@ fn write_detail_items(
     options: OutputOptions,
     theme: StatusTheme,
     highlighter: &QueryHighlighter,
+    group_idx: usize,
+    media_plan: &MediaDeliveryPlan,
 ) -> io::Result<()> {
-    let mut files: Vec<Vec<&ContextItem>> = Vec::new();
-    for item in items {
+    let mut files: Vec<Vec<(usize, &ContextItem)>> = Vec::new();
+    for (item_idx, item) in items.iter().enumerate() {
         if let Some(group) = files
             .iter_mut()
-            .find(|group| group[0].relative_path == item.relative_path)
+            .find(|group| group[0].1.relative_path == item.relative_path)
         {
-            group.push(item);
+            group.push((item_idx, item));
         } else {
-            files.push(vec![item]);
+            files.push(vec![(item_idx, item)]);
         }
     }
     files.sort_by_key(|group| {
         (
-            group.iter().map(|item| item.rank).min().unwrap_or(0),
-            &group[0].relative_path,
+            group.iter().map(|(_, item)| item.rank).min().unwrap_or(0),
+            &group[0].1.relative_path,
         )
     });
     for group in files {
@@ -391,9 +491,9 @@ fn write_detail_items(
             writer,
             theme,
             "File",
-            &theme.path(&output_path(&group[0].relative_path).display().to_string()),
+            &theme.path(&output_path(&group[0].1.relative_path).display().to_string()),
         )?;
-        for item in sorted(group) {
+        for (item_idx, item) in sorted_pairs(group) {
             let score = item.score.map_or(String::new(), |value| {
                 format!(" {}{}", theme.metadata_label("score="), score(value))
             });
@@ -483,6 +583,18 @@ fn write_detail_items(
                         writeln!(writer, "    {line}")?;
                     }
                 }
+            }
+            for (media_idx, media) in item.media.iter().enumerate() {
+                let fallback_entry = PlannedMediaEntry {
+                    index: Some(media_idx + 1),
+                    status: MediaDeliveryStatus::AvailableByHandle {
+                        index: media_idx + 1,
+                    },
+                };
+                let entry = media_plan
+                    .get(group_idx, item_idx, media_idx)
+                    .unwrap_or(&fallback_entry);
+                write_media_line(writer, media, entry, "  ", theme)?;
             }
             if options.trace
                 && let Some(trace) = trace(item)
@@ -652,9 +764,14 @@ fn matched_range(item: &ContextItem) -> Option<&ContentRange> {
     })
 }
 
-fn sorted<'a>(items: impl IntoIterator<Item = &'a ContextItem>) -> Vec<&'a ContextItem> {
-    let mut items: Vec<_> = items.into_iter().collect();
-    items.sort_by_key(|item| (item.rank, item.range.start_line(), range_label(&item.range)));
+fn sorted_indexed(items: &[ContextItem]) -> Vec<(usize, &ContextItem)> {
+    let mut pairs: Vec<_> = items.iter().enumerate().collect();
+    pairs.sort_by_key(|(_, item)| (item.rank, item.range.start_line(), range_label(&item.range)));
+    pairs
+}
+
+fn sorted_pairs(mut items: Vec<(usize, &ContextItem)>) -> Vec<(usize, &ContextItem)> {
+    items.sort_by_key(|(_, item)| (item.rank, item.range.start_line(), range_label(&item.range)));
     items
 }
 

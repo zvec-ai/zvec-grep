@@ -15,6 +15,9 @@ pub(crate) trait SearchStorage: Send + Sync {
     fn list_file_paths(&self) -> EngineResult<Vec<(FileId, PathBuf)>>;
     fn list_file_attributes(&self) -> EngineResult<Vec<StoredFileAttributes>>;
     fn has_non_unicode_file_names(&self) -> EngineResult<bool>;
+    fn has_indexed_fragments(&self) -> EngineResult<bool> {
+        Ok(true)
+    }
     fn load_search_hits(&self, hits: &[StorageSearchHit]) -> EngineResult<StoredSearchData>;
     fn indexed_sources(&self, _paths: &HashSet<PathBuf>) -> EngineResult<Vec<IndexedSourceFile>> {
         Err(EngineError::unsupported(
@@ -47,6 +50,10 @@ impl SearchStorage for IndexStore {
 
     fn has_non_unicode_file_names(&self) -> EngineResult<bool> {
         self.has_non_unicode_file_names()
+    }
+
+    fn has_indexed_fragments(&self) -> EngineResult<bool> {
+        Ok(self.count_fragments()? > 0)
     }
 
     fn load_search_hits(&self, hits: &[StorageSearchHit]) -> EngineResult<StoredSearchData> {

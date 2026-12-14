@@ -19,7 +19,7 @@ fn write_record(home: &Path, record: &serde_json::Value) -> Result<(), Box<dyn E
 
 fn legacy_record(home: &Path) -> Result<serde_json::Value, Box<dyn Error>> {
     let mut record = instance_record(home)?;
-    assert_eq!(record["daemonProtocolVersion"], 3);
+    assert_eq!(record["daemonProtocolVersion"], 4);
     let fields = record.as_object_mut().ok_or("instance record object")?;
     // Keep a real process and shutdown endpoint, but publish the Node.js record
     // shape. This exercises migration without requiring Node.js on the runner.
@@ -71,7 +71,7 @@ fn claude_reinstall_keeps_full_guidance_for_a_compatible_older_daemon() -> Resul
     let home = TempDir::new()?;
     let (mut guard, _) = start_server(&binary, &home, "full", None, |_| {})?;
     let mut older_record = instance_record(home.path())?;
-    assert_eq!(older_record["daemonProtocolVersion"], 3);
+    assert_eq!(older_record["daemonProtocolVersion"], 4);
     // Older Rust daemons have the same protocol version and no guidance capability.
     older_record
         .as_object_mut()
@@ -169,7 +169,7 @@ fn legacy_checks_fail_without_requests_or_direct_fallback_and_off_still_works()
     assert!(String::from_utf8_lossy(&stopped.stdout).contains("Server: stopped"));
     guard.active = true;
     assert_command_success(&cli(&guard, &["--server", "on", "--listen", &guard.listen]).output()?);
-    assert_eq!(instance_record(home.path())?["daemonProtocolVersion"], 3);
+    assert_eq!(instance_record(home.path())?["daemonProtocolVersion"], 4);
     assert_command_success(&guard.stop()?);
     Ok(())
 }
@@ -198,7 +198,7 @@ fn v2_daemon_rejects_default_and_explicit_fts_indexing_until_replaced() -> Resul
     assert_healthy(&guard.listen)?;
     assert_command_success(&cli(&guard, &["--server", "on", "--listen", &guard.listen]).output()?);
     let current = instance_record(home.path())?;
-    assert_eq!(current["daemonProtocolVersion"], 3);
+    assert_eq!(current["daemonProtocolVersion"], 4);
     assert_ne!(current["pid"], v2["pid"]);
     assert_command_success(&guard.stop()?);
     Ok(())
@@ -249,7 +249,7 @@ fn concurrent_starts_replace_one_legacy_daemon_and_reuse_the_new_protocol()
         .map(Child::wait_with_output)
         .collect::<Result<Vec<_>, _>>()?;
     let current = instance_record(home.path())?;
-    assert_eq!(current["daemonProtocolVersion"], 3);
+    assert_eq!(current["daemonProtocolVersion"], 4);
     assert_eq!(current["mcpToolset"], "agent");
     assert_ne!(current["pid"], legacy["pid"]);
     assert_ne!(current["instanceToken"], legacy["instanceToken"]);
@@ -305,10 +305,15 @@ fn stdio_bootstrap_replaces_a_legacy_daemon_before_mcp_connects() -> Result<(), 
     names.sort_unstable();
     assert_eq!(
         names,
-        ["zvec_grep_callees", "zvec_grep_callers", "zvec_grep_search"]
+        [
+            "zvec_grep_callees",
+            "zvec_grep_callers",
+            "zvec_grep_read_media",
+            "zvec_grep_search",
+        ]
     );
     let current = instance_record(home.path())?;
-    assert_eq!(current["daemonProtocolVersion"], 3);
+    assert_eq!(current["daemonProtocolVersion"], 4);
     assert_ne!(current["pid"], legacy["pid"]);
     assert_ne!(current["instanceToken"], legacy["instanceToken"]);
     bridge.close()?;
@@ -322,7 +327,7 @@ fn unsupported_protocol_is_rejected_without_replacing_the_daemon() -> Result<(),
     let binary = PathBuf::from(env!("CARGO_BIN_EXE_zg"));
     let home = TempDir::new()?;
     let (mut guard, _) = start_server(&binary, &home, "agent", None, |_| {})?;
-    for version in [0, 4] {
+    for version in [0, 5] {
         let mut record = instance_record(home.path())?;
         record["daemonProtocolVersion"] = json!(version);
         write_record(home.path(), &record)?;
@@ -377,7 +382,107 @@ fn rejected_legacy_shutdown_preserves_the_daemon_until_credentials_are_provided(
             .arg(&token_file)
             .output()?,
     );
-    assert_eq!(instance_record(home.path())?["daemonProtocolVersion"], 3);
+    assert_eq!(instance_record(home.path())?["daemonProtocolVersion"], 4);
+    assert_command_success(&guard.stop()?);
+    Ok(())
+}
+
+#[test]
+fn t18_v3_daemon_is_upgraded_to_v4_and_v4_daemon_accepts_v3_wire_requests()
+-> Result<(), Box<dyn Error>> {
+    let _permit = server_test_permit();
+    let binary = PathBuf::from(env!("CARGO_BIN_EXE_zg"));
+    let home = TempDir::new()?;
+    let root = TempDir::new()?;
+    let (mut guard, _) = start_server(&binary, &home, "full", None, |_| {})?;
+
+    // 1. v4 CLI -> v3 daemon: status/auto/server commands report legacy upgrade guidance
+    //    without disturbing the running v3 daemon until explicitly replaced.
+    let mut v3 = instance_record(home.path())?;
+    assert_eq!(v3["daemonProtocolVersion"], 4);
+    v3["daemonProtocolVersion"] = json!(3);
+    write_record(home.path(), &v3)?;
+
+    for args in [
+        vec!["--server", "status"],
+        vec!["--status", "--mode", "auto"],
+        vec!["--status", "--mode", "server"],
+    ] {
+        let output = cli(&guard, &args).output()?;
+        assert_failure(&output, "legacy zvec-grep daemon");
+        assert_failure(&output, "zg --server on");
+        assert_eq!(instance_record(home.path())?, v3);
+    }
+    assert_healthy(&guard.listen)?;
+
+    // 2. Explicit `zg --server on` cleanly replaces the v3 daemon with v4.
+    assert_command_success(&cli(&guard, &["--server", "on", "--listen", &guard.listen]).output()?);
+    let upgraded = instance_record(home.path())?;
+    assert_eq!(upgraded["daemonProtocolVersion"], 4);
+    assert_ne!(upgraded["pid"], v3["pid"]);
+    assert_ne!(upgraded["instanceToken"], v3["instanceToken"]);
+
+    // 3. v3 wire request -> v4 daemon: a real v3-shape `/admin/execute` JSON payload
+    //    (omitting all v4-only fields) succeeds against the live v4 daemon!
+    let port = guard.listen.parse::<SocketAddr>()?.port();
+    let v3_wire_request = json!({
+        "kind": "info",
+        "request": {
+            "root": root.path(),
+            "include_status": false
+        }
+    });
+    let mut stream = TcpStream::connect(("127.0.0.1", port))?;
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    let body = v3_wire_request.to_string();
+    write!(
+        stream,
+        "POST /admin/execute HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )?;
+    let raw_response = read_http_response(&mut stream)?;
+    assert!(
+        raw_response.starts_with("HTTP/1.1 200"),
+        "v4 daemon must accept v3 wire requests: {raw_response}"
+    );
+    assert!(
+        raw_response.contains("\"status\":\"success\""),
+        "v3 wire info command must return structured success: {raw_response}"
+    );
+
+    // 4. Stdio MCP bootstrap also cleanly upgrades a running v3 daemon to v4 and exposes all 4 Agent tools.
+    let mut v3_again = instance_record(home.path())?;
+    v3_again["daemonProtocolVersion"] = json!(3);
+    write_record(home.path(), &v3_again)?;
+    let mut bridge = StdioBridge::spawn_with_toolset(&binary, home.path(), &guard.listen, None)?;
+    bridge.request(&json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": { "protocolVersion": "2025-11-25", "capabilities": {},
+            "clientInfo": { "name": "v3-to-v4-stdio-test", "version": "1" } }
+    }))?;
+    bridge.notify(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))?;
+    let tools = bridge.request(&json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}))?;
+    let mut names = tools["result"]["tools"]
+        .as_array()
+        .ok_or("tool list")?
+        .iter()
+        .map(|tool| tool["name"].as_str().ok_or("tool name"))
+        .collect::<Result<Vec<_>, _>>()?;
+    names.sort_unstable();
+    assert_eq!(
+        names,
+        [
+            "zvec_grep_callees",
+            "zvec_grep_callers",
+            "zvec_grep_read_media",
+            "zvec_grep_search",
+        ]
+    );
+    let current = instance_record(home.path())?;
+    assert_eq!(current["daemonProtocolVersion"], 4);
+    assert_ne!(current["pid"], v3_again["pid"]);
+    bridge.close()?;
+
     assert_command_success(&guard.stop()?);
     Ok(())
 }

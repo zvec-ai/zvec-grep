@@ -639,6 +639,7 @@ fn server_on_exposes_agent_search_and_relationships_and_off_stops_it() -> Result
     assert!(response.contains("zvec_grep_search"));
     assert!(response.contains("\"name\":\"zvec_grep_callers\""));
     assert!(response.contains("\"name\":\"zvec_grep_callees\""));
+    assert!(response.contains("\"name\":\"zvec_grep_read_media\""));
     assert!(!response.contains("zvec_grep_index"));
     assert!(!response.contains("zvec_grep_rg"));
     assert!(response.contains("\"maximum\":50"));
@@ -786,6 +787,7 @@ fn full_toolset_exposes_lifecycle_tools_and_runs_managed_rg() -> Result<(), Box<
     for name in [
         "zvec_grep_callers",
         "zvec_grep_callees",
+        "zvec_grep_read_media",
         "zvec_grep_search",
         "zvec_grep_index",
         "zvec_grep_index_drop",
@@ -933,7 +935,7 @@ fn full_toolset_exposes_lifecycle_tools_and_runs_managed_rg() -> Result<(), Box<
     let wait_search = json!({
         "jsonrpc": "2.0", "id": 8, "method": "tools/call",
         "params": { "name": "zvec_grep_search", "arguments": {
-            "root": workspace.path(), "fts": ["freshnessbarrier"],
+            "root": workspace.path(), "query": "freshnessbarrier",
             "autoUpdate": false, "freshness": "wait_for_fresh"
         } }
     });
@@ -963,7 +965,7 @@ fn full_toolset_exposes_lifecycle_tools_and_runs_managed_rg() -> Result<(), Box<
     let background_search = json!({
         "jsonrpc": "2.0", "id": 9, "method": "tools/call",
         "params": { "name": "zvec_grep_search", "arguments": {
-            "root": workspace.path(), "fts": ["freshnessbarrier"]
+            "root": workspace.path(), "query": "freshnessbarrier"
         } }
     });
     let response = post_json(port, Some(&session), &background_search.to_string())?;
@@ -1094,7 +1096,7 @@ fn default_connections_reuse_either_toolset_and_explicit_conflicts_fail()
                 .as_array()
                 .ok_or("tool list")?
                 .len(),
-            if profile == "agent" { 3 } else { 8 }
+            if profile == "agent" { 4 } else { 9 }
         );
         bridge.close()?;
         let current: serde_json::Value =
@@ -1194,7 +1196,7 @@ fn search_uses_workspace_runtime(toolset: &str) -> Result<(), Box<dyn Error>> {
         })
         .to_string(),
     )?;
-    let search = |root: &Path, query: &str, freshness: &str, auto_update: bool| {
+    let search_fts = |root: &Path, query: &str, freshness: &str, auto_update: bool| {
         post_json(
             port,
             Some(session),
@@ -1208,33 +1210,64 @@ fn search_uses_workspace_runtime(toolset: &str) -> Result<(), Box<dyn Error>> {
             .to_string(),
         )
     };
+    let search_hybrid = |root: &Path, query: &str, freshness: &str, auto_update: bool| {
+        post_json(
+            port,
+            Some(session),
+            &json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": { "name": "zvec_grep_search", "arguments": {
+                    "root": root, "query": query, "freshness": freshness,
+                    "autoUpdate": auto_update
+                } }
+            })
+            .to_string(),
+        )
+    };
     for (freshness, auto_update) in [
         ("eventual", false),
         ("eventual", true),
         ("wait_for_fresh", false),
     ] {
-        let response = search(missing.path(), "orchard", freshness, auto_update)?;
+        let response = search_fts(missing.path(), "orchard", freshness, auto_update)?;
         assert!(response.contains("\"isError\":true"), "{response}");
         assert!(!missing.path().join(".zvec-grep").exists());
     }
     std::fs::write(&source, "vineyard documentation")?;
-    // An eventual MCP read must still return the indexed hit when scan-only rules are invalid.
+    // S01 / T25: Pure FTS with explicit autoUpdate=true or freshness=wait_for_fresh is rejected
+    // cleanly with INVALID_ARGUMENT and ZERO remote embedding requests!
+    let before_pure_fts = embedding.requests.load(Ordering::SeqCst);
+    for (freshness, auto_update) in [("eventual", true), ("wait_for_fresh", false)] {
+        let rejected = search_fts(workspace.path(), "orchard", freshness, auto_update)?;
+        assert!(rejected.contains("\"isError\":true"), "{rejected}");
+        assert!(
+            rejected.contains("ZG.ENGINE.INVALID_ARGUMENT"),
+            "pure FTS explicit refresh must return INVALID_ARGUMENT: {rejected}"
+        );
+    }
+    assert_eq!(
+        embedding.requests.load(Ordering::SeqCst),
+        before_pure_fts,
+        "rejected pure FTS refresh must not invoke remote embeddings"
+    );
+    // An eventual offline FTS read must still return the indexed hit when scan-only rules are invalid.
     std::fs::write(&rules, [0xff])?;
-    let response = search(workspace.path(), "orchard", "eventual", false)?;
+    let response = search_fts(workspace.path(), "orchard", "eventual", false)?;
     assert!(response.contains("freshness: possibly_stale"), "{response}");
     std::fs::write(&rules, "")?;
     assert!(response.contains("source.txt"), "{response}");
     assert!(response.contains("orchard documentation"), "{response}");
     assert!(response.contains("status: possibly_stale"), "{response}");
     assert!(response.contains("background_refresh: idle"), "{response}");
-    let response = search(workspace.path(), "orchard", "eventual", true)?;
+    // Hybrid search with eventual + autoUpdate=true triggers the background refresh.
+    let response = search_hybrid(workspace.path(), "orchard", "eventual", true)?;
     assert!(response.contains("source.txt"), "{response}");
     assert!(response.contains("status: possibly_stale"), "{response}");
     assert!(response.contains("background_refresh:"), "{response}");
-    // Poll without requesting more refreshes: the first eventual search must do the work.
+    // Poll offline without requesting more refreshes: the first eventual hybrid search must do the work.
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
-        let response = search(workspace.path(), "vineyard", "eventual", false)?;
+        let response = search_fts(workspace.path(), "vineyard", "eventual", false)?;
         if response.contains("source.txt") && response.contains("\"isError\":false") {
             break;
         }
@@ -1248,7 +1281,7 @@ fn search_uses_workspace_runtime(toolset: &str) -> Result<(), Box<dyn Error>> {
     std::fs::write(&source, "harvest documentation")?;
     // Wait covers delivered watcher events; OS delivery can lag behind the write.
     embedding.wait_for_request_after(before_edit, "harvest", home.path());
-    let response = search(workspace.path(), "harvest", "wait_for_fresh", false)?;
+    let response = search_hybrid(workspace.path(), "harvest", "wait_for_fresh", false)?;
     assert!(response.contains("source.txt"), "{response}");
     assert!(response.contains("harvest documentation"), "{response}");
     assert!(response.contains("freshness: fresh"), "{response}");
@@ -1257,7 +1290,7 @@ fn search_uses_workspace_runtime(toolset: &str) -> Result<(), Box<dyn Error>> {
     std::fs::write(&source, "autumn documentation")?;
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
-        let response = search(workspace.path(), "autumn", "eventual", false)?;
+        let response = search_fts(workspace.path(), "autumn", "eventual", false)?;
         if response.contains("source.txt") && response.contains("\"isError\":false") {
             break;
         }
@@ -1275,7 +1308,7 @@ fn search_uses_workspace_runtime(toolset: &str) -> Result<(), Box<dyn Error>> {
     let before_failure = embedding.requests.load(Ordering::SeqCst);
     std::fs::write(&source, "winter documentation")?;
     embedding.wait_for_request_after(before_failure, "winter", home.path());
-    let response = search(workspace.path(), "winter", "wait_for_fresh", false)?;
+    let response = search_hybrid(workspace.path(), "winter", "wait_for_fresh", false)?;
     assert!(
         response.contains("\"isError\":true"),
         "failed refresh reported success: {response}"
@@ -1414,7 +1447,7 @@ fn concurrent_stdio_bootstraps_share_one_resident_daemon() -> Result<(), Box<dyn
     let tools = list["result"]["tools"]
         .as_array()
         .ok_or("tools/list did not return an array")?;
-    assert_eq!(tools.len(), 8);
+    assert_eq!(tools.len(), 9);
 
     for bridge in bridges {
         bridge.close()?;

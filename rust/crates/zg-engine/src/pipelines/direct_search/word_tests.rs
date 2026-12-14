@@ -298,6 +298,7 @@ async fn t06_word_rg_preserves_non_contiguous_page_windows_metadata_and_skips_pr
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn t13_unindexed_docx_is_skipped_by_default_and_only_raw_grepped_with_text_flag() {
     let dir = build_indexed_word_workspace();
     let svc = DirectSearchService::default();
@@ -330,7 +331,8 @@ async fn t13_unindexed_docx_is_skipped_by_default_and_only_raw_grepped_with_text
             .any(|w| w.contains("unindexed.docx") && w.contains("-a/--text"))
     );
 
-    // Explicit `-a`/`--text` searches raw bytes and NEVER fabricates Word page numbers!
+    // Explicit `-a`/`--text` searches raw bytes, labels the raw fallback explicitly, and
+    // NEVER fabricates Word section metadata or page numbers (§5.1 row 10 / T13)!
     let raw_res = svc
         .context(ContextOptions {
             root: Some(dir.path().to_path_buf()),
@@ -346,7 +348,73 @@ async fn t13_unindexed_docx_is_skipped_by_default_and_only_raw_grepped_with_text
         .expect("rg -a");
     assert_eq!(raw_res.items.len(), 1);
     assert!(
-        !matches!(raw_res.items[0].range, ContentRange::Word { .. }),
-        "T13: raw -a/--text match must never emit Word page coordinates"
+        matches!(raw_res.items[0].range, ContentRange::Text { .. }),
+        "T13: raw -a/--text match must emit plain raw coordinates, not Word pages: {:?}",
+        raw_res.items[0].range
+    );
+    assert!(
+        raw_res.items[0].metadata.is_none(),
+        "T13: raw -a/--text match must not attach Word section metadata"
+    );
+    assert!(
+        raw_res.items[0].source_page_spans.is_empty(),
+        "T13: raw -a/--text match must not attach Word page provenance spans"
+    );
+    let raw_diag = raw_res.diagnostics.rg.expect("raw rg diagnostics");
+    assert!(
+        raw_diag
+            .unindexed_files
+            .iter()
+            .any(|p| p.ends_with("unindexed.docx")),
+        "T13: raw fallback must still record unindexed.docx in unindexed_files"
+    );
+    assert!(
+        raw_diag.index_warnings.iter().any(|w| {
+            w.contains("unindexed.docx")
+                && w.contains("raw bytes (-a/--text)")
+                && w.contains("no Word section or page coordinates")
+        }),
+        "T13: raw fallback must emit explicit raw-mode diagnostic warning: {:?}",
+        raw_diag.index_warnings
+    );
+
+    // Distinct failure mode: corrupt/unreadable extraction index on a `.docx` workspace
+    // must STILL refuse raw-byte grep without `-a` AND report the distinct index-read failure!
+    let corrupt_dir = tempfile::tempdir().expect("corrupt workspace");
+    fs::write(
+        corrupt_dir.path().join("broken_index.docx"),
+        b"PK\x03\x04CORRUPT_INDEX_DOCX_RAW_TOKEN",
+    )
+    .expect("broken_index.docx");
+    let zg_meta = corrupt_dir.path().join(".zvec-grep");
+    fs::create_dir_all(&zg_meta).expect("create .zvec-grep");
+    fs::write(zg_meta.join("manifest.json"), b"{not-valid-json").expect("corrupt manifest");
+    let corrupt_res = svc
+        .context(ContextOptions {
+            root: Some(corrupt_dir.path().to_path_buf()),
+            query: Some("CORRUPT_INDEX_DOCX_RAW_TOKEN".to_owned()),
+            rg: true,
+            ..ContextOptions::default()
+        })
+        .await
+        .expect("rg on corrupt index");
+    assert!(
+        corrupt_res.items.is_empty(),
+        "T13: corrupt index must still refuse raw-byte grep of .docx without -a"
+    );
+    let corrupt_diag = corrupt_res.diagnostics.rg.expect("corrupt rg diagnostics");
+    assert!(
+        corrupt_diag
+            .unindexed_files
+            .iter()
+            .any(|p| p.ends_with("broken_index.docx"))
+    );
+    assert!(
+        corrupt_diag
+            .index_warnings
+            .iter()
+            .any(|w| w.contains("Cannot read extraction index")),
+        "T13: corrupt index warning must be distinct from simply-unindexed warning: {:?}",
+        corrupt_diag.index_warnings
     );
 }

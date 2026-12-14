@@ -92,9 +92,29 @@ fn source(items: &[&ContextItem]) -> Vec<String> {
             if item.status == zg_engine::api::context::result::ContextItemStatus::PossiblyStale {
                 unnumbered.push("status: possibly_stale".to_owned());
             }
-            for (index, (_, text)) in item.visible_content().enumerate() {
+            let show_window_pages = item.content_windows.len() > 1;
+            for (index, (window_range, _, text)) in item.visible_content_windows().enumerate() {
                 if index > 0 {
                     unnumbered.push("  …".to_owned());
+                }
+                if show_window_pages
+                    && let ContentRange::Word {
+                        verified_pages,
+                        coarse_evidence_pages,
+                        completeness,
+                        unavailable_reasons,
+                        ..
+                    } = window_range
+                {
+                    unnumbered.push(format!(
+                        "  [pages: {}]",
+                        zg_cli::format_word_pages(
+                            verified_pages,
+                            coarse_evidence_pages,
+                            *completeness,
+                            unavailable_reasons
+                        )
+                    ));
                 }
                 unnumbered.extend(text.trim_end().lines().map(|line| format!("  {line}")));
             }
@@ -155,9 +175,29 @@ fn source(items: &[&ContextItem]) -> Vec<String> {
             if item.status == zg_engine::api::context::result::ContextItemStatus::PossiblyStale {
                 unnumbered.push("status: possibly_stale".to_owned());
             }
-            for (index, (_, text)) in item.visible_content().enumerate() {
+            let show_window_pages = item.content_windows.len() > 1;
+            for (index, (window_range, _, text)) in item.visible_content_windows().enumerate() {
                 if index > 0 {
                     unnumbered.push("  …".to_owned());
+                }
+                if show_window_pages
+                    && let ContentRange::Word {
+                        verified_pages,
+                        coarse_evidence_pages,
+                        completeness,
+                        unavailable_reasons,
+                        ..
+                    } = window_range
+                {
+                    unnumbered.push(format!(
+                        "  [pages: {}]",
+                        zg_cli::format_word_pages(
+                            verified_pages,
+                            coarse_evidence_pages,
+                            *completeness,
+                            unavailable_reasons
+                        )
+                    ));
                 }
                 unnumbered.extend(text.trim_end().lines().map(|line| format!("  {line}")));
             }
@@ -519,6 +559,8 @@ mod tests {
         assert!(rendered.contains("pages: 2,9"), "{rendered}");
         assert!(rendered.contains("matched_pages: 2,9"), "{rendered}");
         assert!(rendered.contains("kind: text/word"), "{rendered}");
+        assert!(rendered.contains("[pages: 2]"), "window 1 page label missing: {rendered}");
+        assert!(rendered.contains("[pages: 9]"), "window 2 page label missing: {rendered}");
         assert!(rendered.contains("first hit p2"), "{rendered}");
         assert!(rendered.contains("second hit p9"), "{rendered}");
         assert!(rendered.contains("…"), "{rendered}");

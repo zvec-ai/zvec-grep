@@ -41,6 +41,14 @@ const RG_PERMISSION: &str = "mcp__zvec_grep__zvec_grep_rg";
 const CALLERS_PERMISSION: &str = "mcp__zvec_grep__zvec_grep_callers";
 const CALLEES_PERMISSION: &str = "mcp__zvec_grep__zvec_grep_callees";
 const READ_MEDIA_PERMISSION: &str = "mcp__zvec_grep__zvec_grep_read_media";
+/// Single source of truth for Qoder managed MCP tool names and permission rules (S09).
+const QODER_MANAGED_TOOLS: [(&str, &str); 5] = [
+    ("zvec_grep_search", SEARCH_PERMISSION),
+    ("zvec_grep_rg", RG_PERMISSION),
+    ("zvec_grep_callers", CALLERS_PERMISSION),
+    ("zvec_grep_callees", CALLEES_PERMISSION),
+    ("zvec_grep_read_media", READ_MEDIA_PERMISSION),
+];
 // Persisted ownership markers stay stable across CLI grammar migrations.
 const QODER_DESCRIPTION: &str = "Managed by zg install";
 const QODER_OWNERSHIP_PREFIX: &str = "Managed by zg install; managed permissions=";
@@ -1870,7 +1878,7 @@ fn has_grok_permission_table(existing: &str) -> bool {
 }
 
 fn grok_host_notes() -> &'static str {
-    "\n### Grok Build host notes\n- MCP tools are reached through `use_tool` with the catalog names `zvec_grep__zvec_grep_search`, `zvec_grep__zvec_grep_rg`, `zvec_grep__zvec_grep_callers`, and `zvec_grep__zvec_grep_callees`.\n- When `zvec_grep__zvec_grep_search` needs `remote_embedding_authorization`, respond to the elicitation card this host renders natively instead of looking for another approval mechanism.\n- In non-interactive sessions (`grok -p`, pipelines) the card cannot appear: stop and ask the user to run `zg --auth grant \"<absolute-root>\" --capability embedding --scope workspace` with the same absolute root used by the failed search, then retry the original search once. Never grant silently and never request credentials for this.\n"
+    "\n### Grok Build host notes\n- MCP tools are reached through `use_tool` with the catalog names `zvec_grep__zvec_grep_search`, `zvec_grep__zvec_grep_rg`, `zvec_grep__zvec_grep_callers`, `zvec_grep__zvec_grep_callees`, and `zvec_grep__zvec_grep_read_media`.\n- When `zvec_grep__zvec_grep_search` needs `remote_embedding_authorization`, respond to the elicitation card this host renders natively instead of looking for another approval mechanism.\n- In non-interactive sessions (`grok -p`, pipelines) the card cannot appear: stop and ask the user to run `zg --auth grant \"<absolute-root>\" --capability embedding --scope workspace` with the same absolute root used by the failed search, then retry the original search once. Never grant silently and never request credentials for this.\n"
 }
 
 fn guidance_block(prefix: &str, qoder_recovery: bool, host_notes: &str) -> String {
@@ -2931,12 +2939,7 @@ fn update_qoder_cli(path: &Path, options: &AgentOptions) -> Result<(), InstallEr
     if current_managed {
         owned.extend(qoder_owned_permissions(current.unwrap_or(&Value::Null)));
     }
-    for permission in [
-        SEARCH_PERMISSION,
-        RG_PERMISSION,
-        CALLERS_PERMISSION,
-        CALLEES_PERMISSION,
-    ] {
+    for (_, permission) in QODER_MANAGED_TOOLS {
         if !allow.iter().any(|value| value == permission) {
             owned.insert(permission.to_owned());
         }
@@ -2956,13 +2959,7 @@ fn update_qoder_cli(path: &Path, options: &AgentOptions) -> Result<(), InstallEr
     } else {
         Vec::new()
     };
-    for tool in [
-        "zvec_grep_search",
-        "zvec_grep_rg",
-        "zvec_grep_callers",
-        "zvec_grep_callees",
-        "zvec_grep_read_media",
-    ] {
+    for (tool, _) in QODER_MANAGED_TOOLS {
         if !always.iter().any(|value| value == tool) {
             always.push(tool.to_owned());
         }
@@ -2983,15 +2980,11 @@ fn update_qoder_cli(path: &Path, options: &AgentOptions) -> Result<(), InstallEr
         server["headers"] = json!({"Authorization":format!("Bearer ${{{token}}}")});
     }
     let mut next = jsonc_set_path(&source, &["mcpServers", "zvec_grep"], &server)?;
-    let missing = [
-        SEARCH_PERMISSION,
-        RG_PERMISSION,
-        CALLERS_PERMISSION,
-        CALLEES_PERMISSION,
-    ]
-    .into_iter()
-    .filter(|permission| !allow.iter().any(|value| value == permission))
-    .collect::<Vec<_>>();
+    let missing = QODER_MANAGED_TOOLS
+        .into_iter()
+        .map(|(_, permission)| permission)
+        .filter(|permission| !allow.iter().any(|value| value == permission))
+        .collect::<Vec<_>>();
     let has_allow_array = root
         .get("permissions")
         .and_then(Value::as_object)
@@ -3072,29 +3065,20 @@ fn qoder_owned_permissions(server: &Value) -> BTreeSet<String> {
     };
     tools
         .split(',')
-        .filter_map(|tool| match tool {
-            "zvec_grep_search" => Some(SEARCH_PERMISSION.to_owned()),
-            "zvec_grep_rg" => Some(RG_PERMISSION.to_owned()),
-            "zvec_grep_callers" => Some(CALLERS_PERMISSION.to_owned()),
-            "zvec_grep_callees" => Some(CALLEES_PERMISSION.to_owned()),
-            "zvec_grep_read_media" => Some(READ_MEDIA_PERMISSION.to_owned()),
-            _ => None,
+        .filter_map(|tool| {
+            QODER_MANAGED_TOOLS
+                .iter()
+                .find_map(|(name, permission)| (*name == tool).then(|| (*permission).to_owned()))
         })
         .collect()
 }
 
 fn qoder_description(owned: &BTreeSet<String>) -> String {
-    let tools = [
-        (SEARCH_PERMISSION, "zvec_grep_search"),
-        (RG_PERMISSION, "zvec_grep_rg"),
-        (CALLERS_PERMISSION, "zvec_grep_callers"),
-        (CALLEES_PERMISSION, "zvec_grep_callees"),
-        (READ_MEDIA_PERMISSION, "zvec_grep_read_media"),
-    ]
-    .into_iter()
-    .filter(|(permission, _)| owned.contains(*permission))
-    .map(|(_, tool)| tool)
-    .collect::<Vec<_>>();
+    let tools = QODER_MANAGED_TOOLS
+        .into_iter()
+        .filter(|(_, permission)| owned.contains(*permission))
+        .map(|(tool, _)| tool)
+        .collect::<Vec<_>>();
     if tools.is_empty() {
         QODER_DESCRIPTION.to_owned()
     } else {

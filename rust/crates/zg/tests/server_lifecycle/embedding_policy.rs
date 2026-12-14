@@ -187,7 +187,7 @@ fn embedding_policy_matches_direct_server_and_mcp() -> Result<(), Box<dyn Error>
     let port = guard.listen.parse::<SocketAddr>()?.port();
     let record: serde_json::Value =
         serde_json::from_slice(&std::fs::read(home.path().join("daemon/instance.lock"))?)?;
-    assert_eq!(record["daemonProtocolVersion"], 3);
+    assert_eq!(record["daemonProtocolVersion"], 4);
     for text in [false, true] {
         let expected = if text { TEXT } else { CODE };
         for mode in ["direct", "server", "mcp"] {
@@ -285,7 +285,7 @@ fn mcp_first_query_recommends_and_builds_the_workspace_model() -> Result<(), Box
         workspace_files(root.path(), text)?;
         let expected = if text { TEXT } else { CODE };
         let original =
-            json!({"name":"zvec_grep_search", "arguments":{"root":root.path(), "fts":["needle"]}});
+            json!({"name":"zvec_grep_search", "arguments":{"root":root.path(), "query":"needle"}});
         let prompt = rpc(&modern_post(port, "tools/call", original.clone(), "")?);
         assert_eq!(prompt["result"]["resultType"], "input_required", "{prompt}");
         let form = &prompt["result"]["inputRequests"]["index_setup"]["params"];

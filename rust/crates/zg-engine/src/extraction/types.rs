@@ -76,7 +76,13 @@ pub(crate) struct ExtractedBlob {
     pub bytes: Vec<u8>,
 }
 
-/// Searchable entities, optional file-local code graph, and optional decoupled media records.
+/// Searchable entities, an optional file-local code graph, and optional decoupled media records.
+///
+/// Code extraction can collect edges while walking the syntax tree. Indexing
+/// assigns entity IDs and assembles the resulting partition into a
+/// [`crate::domain::graph::FileGraphResult`] for storage. Document extractors
+/// (such as Word) also attach file-level derivation metadata, content-addressed
+/// media blobs, and occurrence records that are published alongside entities.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ExtractionOutput {
     pub fragments: Vec<ExtractedEntity>,

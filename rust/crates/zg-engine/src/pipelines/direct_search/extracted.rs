@@ -359,6 +359,10 @@ fn context_item(
             .map(project)
             .collect::<EngineResult<_>>()?,
         pdf_boxes: crate::api::context::result::PdfBox::from_entity(&entity),
+        source_page_spans: crate::api::context::result::ContextPageSpan::from_entity_slice(
+            &entity,
+            start..end,
+        ),
         media: word_media,
         retrieval_evidence: Vec::new(),
         embedding_truncated: false,

@@ -251,7 +251,7 @@ fn interactive_search_shows_analysis_and_builds_with_the_recommended_model() {
         }
         weighted_workspace(&fixture);
         let output = success(terminal::run(
-            fixture.command(&["--mode", mode, "--fts", "needle", "--color", "never"]),
+            fixture.command(&["--mode", mode, "--hybrid", "needle", "--color", "never"]),
             &[("Enter Build", b"\r")],
         ));
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -280,7 +280,7 @@ fn cancelling_after_analysis_creates_neither_an_index_nor_a_model_cache() {
         }
         weighted_workspace(&fixture);
         let output = terminal::run(
-            fixture.command(&["--mode", mode, "--fts", "needle", "--color", "never"]),
+            fixture.command(&["--mode", mode, "--hybrid", "needle", "--color", "never"]),
             &[("Enter Build", b"\x1b")],
         );
         assert!(!output.status.success());

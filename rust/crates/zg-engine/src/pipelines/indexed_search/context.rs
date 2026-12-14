@@ -363,6 +363,7 @@ fn context_item_from_hit(
         ),
         content_windows: Vec::new(),
         pdf_boxes: crate::api::context::result::PdfBox::from_entity(&hit.entity),
+        source_page_spans: crate::api::context::result::ContextPageSpan::from_entity(&hit.entity),
         media: crate::api::media::context_media_for_entity(
             media_signer,
             &hit.file,
@@ -1453,6 +1454,7 @@ mod tests {
             outline: None,
             content_windows: Vec::new(),
             pdf_boxes: Vec::new(),
+            source_page_spans: Vec::new(),
             media: Vec::new(),
             retrieval_evidence: Vec::new(),
             embedding_truncated: false,

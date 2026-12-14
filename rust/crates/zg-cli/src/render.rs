@@ -1,8 +1,10 @@
 pub(crate) mod compact;
 mod context;
+mod media_plan;
 mod relationships;
 
 pub use compact::{format_unavailable_reasons, format_word_pages, format_word_section};
+pub use media_plan::{MediaDeliveryPlan, MediaDeliveryStatus, PlannedMediaEntry};
 pub use relationships::write_relationships;
 
 #[cfg(test)]
@@ -211,11 +213,32 @@ pub(crate) fn write_pdf_rg_preview(
     if item.status == zg_engine::api::context::result::ContextItemStatus::PossiblyStale {
         writeln!(writer, "  status: possibly_stale")?;
     }
-    for (index, (window, content)) in item.visible_content().enumerate() {
+    let show_window_pages = item.content_windows.len() > 1;
+    for (index, (window_range, window, content)) in item.visible_content_windows().enumerate() {
         let start = window.start;
         let end = window.end;
         if index > 0 {
             writeln!(writer, "    …")?;
+        }
+        if show_window_pages
+            && let ContentRange::Word {
+                verified_pages,
+                coarse_evidence_pages,
+                completeness,
+                unavailable_reasons,
+                ..
+            } = window_range
+        {
+            writeln!(
+                writer,
+                "    [pages: {}]",
+                compact::format_word_pages(
+                    verified_pages,
+                    coarse_evidence_pages,
+                    *completeness,
+                    unavailable_reasons
+                )
+            )?;
         }
         let content = content.trim_end();
         let content = if color {
@@ -276,11 +299,32 @@ pub(crate) fn write_word_rg_preview(
     if item.status == zg_engine::api::context::result::ContextItemStatus::PossiblyStale {
         writeln!(writer, "  status: possibly_stale")?;
     }
-    for (index, (window, content)) in item.visible_content().enumerate() {
+    let show_window_pages = item.content_windows.len() > 1;
+    for (index, (window_range, window, content)) in item.visible_content_windows().enumerate() {
         let start = window.start;
         let end = window.end;
         if index > 0 {
             writeln!(writer, "    …")?;
+        }
+        if show_window_pages
+            && let ContentRange::Word {
+                verified_pages,
+                coarse_evidence_pages,
+                completeness,
+                unavailable_reasons,
+                ..
+            } = window_range
+        {
+            writeln!(
+                writer,
+                "    [pages: {}]",
+                compact::format_word_pages(
+                    verified_pages,
+                    coarse_evidence_pages,
+                    *completeness,
+                    unavailable_reasons
+                )
+            )?;
         }
         let content = content.trim_end();
         let content = if color {
@@ -442,7 +486,25 @@ pub fn write_context_with_options(
     if result.source == ContextSource::Rg {
         return write_rg_context_result(writer, result, theme.color, |value| value);
     }
-    context::write(&mut writer, result, options, terminal)
+    context::write(&mut writer, result, options, terminal, None)
+}
+
+/// Writes context using an explicit response-level [`MediaDeliveryPlan`] (S08 / T16 / T17).
+/// # Errors
+/// Returns the underlying writer error.
+pub fn write_context_with_options_and_media_plan(
+    mut writer: impl Write,
+    result: &ContextResult,
+    options: crate::OutputOptions,
+    terminal: bool,
+    media_plan: &MediaDeliveryPlan,
+) -> io::Result<()> {
+    use zg_engine::api::context::result::ContextSource;
+    let theme = StatusTheme::new(options.color, terminal);
+    if result.source == ContextSource::Rg {
+        return write_rg_context_result(writer, result, theme.color, |value| value);
+    }
+    context::write(&mut writer, result, options, terminal, Some(media_plan))
 }
 
 #[derive(Debug, Error)]
@@ -1278,6 +1340,7 @@ mod output_tests {
                 .join("\n"),
             content_windows: Vec::new(),
             pdf_boxes: Vec::new(),
+            source_page_spans: Vec::new(),
             content_role: Some(ContextContentRole::Source),
             status: ContextItemStatus::Fresh,
             score: Some(0.75),
@@ -2001,11 +2064,12 @@ mod output_tests {
         assert!(rendered.contains("..."), "single-line truncation missing: {rendered}");
         assert!(rendered.contains("needle_target"), "{rendered}");
         assert!(
-            rendered.contains("handle=zgmv1.signed.handle (media payload omitted; use --media or zvec_grep_read_media)"),
+            rendered.contains("(use --export-media, --media, or zvec_grep_read_media) handle=zgmv1.signed.handle"),
             "{rendered}"
         );
 
-        // T06: Word `--rg` non-contiguous windows at page 2 and page 9 must omit gap text.
+        // T06 + S07: Word `--rg` non-contiguous windows at page 2 and page 9 must omit gap text
+        // and label each window's page range explicitly.
         let mut rg_res = indexed_result();
         rg_res.source = ContextSource::Rg;
         rg_res.coverage = ContextCoverage::RgExhaustive;
@@ -2059,9 +2123,233 @@ mod output_tests {
         let rg_out = String::from_utf8(rg_buf).expect("UTF-8");
         assert!(rg_out.contains("section: Deployment → Canary → Rollback"), "{rg_out}");
         assert!(rg_out.contains("pages: 2,9"), "{rg_out}");
+        assert!(rg_out.contains("[pages: 2]"), "window 1 page label missing: {rg_out}");
+        assert!(rg_out.contains("[pages: 9]"), "window 2 page label missing: {rg_out}");
         assert!(rg_out.contains("page two match"), "{rg_out}");
         assert!(rg_out.contains("page nine match"), "{rg_out}");
         assert!(rg_out.contains("…"), "{rg_out}");
         assert!(!rg_out.contains("SECRET_GAP_TEXT_OMITTED"), "gap text leaked: {rg_out}");
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn s07_short_preview_truncation_projects_exact_preview_pages_and_s08_unifies_media_indices() {
+        use zg_engine::api::context::result::{
+            ContextMediaItem, ContextPageSpan, LocalPageLocation, MediaRenderStatus,
+            WordMediaKind, WordMetadata, WordPageCompleteness, WordPageLocatorMethod,
+        };
+
+        // S07: Cross-page section (pages 8 and 9). Lines 0..14 live on page 8; lines 14..20 live
+        // on page 9, and the excerpt sits at line 17 (page 9) so short preview (anchor-3 = line 14)
+        // ONLY displays page 9 lines!
+        let mut lines = Vec::new();
+        for i in 0..14 {
+            lines.push(format!("page eight preamble line {i}"));
+        }
+        let p8_end = lines.join("\n").len();
+        for i in 14..20 {
+            if i == 17 {
+                lines.push("page nine rollback_anchor target".to_owned());
+            } else {
+                lines.push(format!("page nine body line {i}"));
+            }
+        }
+        let content = lines.join("\n");
+        let match_start = content.find("rollback_anchor").expect("match offset");
+        let match_end = match_start + "rollback_anchor".len();
+
+        let make_media = |occ: &str, sha: &str, handle: &str| ContextMediaItem {
+            occurrence_id: occ.to_owned(),
+            kind: WordMediaKind::Image,
+            handle: Some(handle.to_owned()),
+            blob_sha256: Some(sha.to_owned()),
+            mime: Some("image/png".to_owned()),
+            width: Some(120),
+            height: Some(80),
+            byte_size: Some(4096),
+            alt_text: Some(format!("Alt {occ}")),
+            title: None,
+            caption: Some(format!("Caption {occ}")),
+            formula_linear: None,
+            formula_label: None,
+            location: LocalPageLocation::VerifiedSpan {
+                pages: vec![9],
+                method: WordPageLocatorMethod::DirectLayout,
+            },
+            render_status: MediaRenderStatus::Ready,
+        };
+
+        let mut item1 = indexed_item();
+        item1.rank = 1;
+        item1.relative_path = "runbook.docx".into();
+        item1.content = content.clone();
+        item1.range = ContentRange::Word {
+            verified_pages: vec![8, 9],
+            coarse_evidence_pages: Vec::new(),
+            completeness: WordPageCompleteness::Complete,
+            unavailable_reasons: Vec::new(),
+            start_byte_offset: 0,
+            end_byte_offset: content.len(),
+        };
+        item1.content_range = item1.range.clone();
+        item1.excerpt_range = Some(ContentRange::Word {
+            verified_pages: vec![9],
+            coarse_evidence_pages: Vec::new(),
+            completeness: WordPageCompleteness::Complete,
+            unavailable_reasons: Vec::new(),
+            start_byte_offset: match_start,
+            end_byte_offset: match_end,
+        });
+        item1.source_page_spans = vec![
+            ContextPageSpan {
+                start_byte: 0,
+                end_byte: p8_end,
+                location: LocalPageLocation::VerifiedSpan {
+                    pages: vec![8],
+                    method: WordPageLocatorMethod::DirectLayout,
+                },
+            },
+            ContextPageSpan {
+                start_byte: p8_end + 1,
+                end_byte: content.len(),
+                location: LocalPageLocation::VerifiedSpan {
+                    pages: vec![9],
+                    method: WordPageLocatorMethod::DirectLayout,
+                },
+            },
+        ];
+        item1.metadata = Some(EntityMetadata::Word(WordMetadata {
+            heading: Some("Rollback".into()),
+            level: Some(2),
+            scope: Some("Deploy".into()),
+            ..WordMetadata::default()
+        }));
+        item1.media = vec![make_media("occ-a", "sha-aaa", "zgmv1.handle.a")];
+
+        // Hit 2 carries a distinct image B AND a duplicate of image A (same blob_sha256)!
+        let mut item2 = item1.clone();
+        item2.rank = 2;
+        item2.relative_path = "appendix.docx".into();
+        item2.media = vec![
+            make_media("occ-b", "sha-bbb", "zgmv1.handle.b"),
+            make_media("occ-a-dup", "sha-aaa", "zgmv1.handle.a2"),
+        ];
+
+        let mut res = indexed_result();
+        res.items = vec![item1, item2];
+
+        // 1. CLI text mode: short preview projects exact `preview_pages: 9` (NOT 8,9!) and
+        //    assigns unified global `#1`, `#2`, `#1 (deduplicated -> #1)` across both hits!
+        let mut out = Vec::new();
+        write_context_with_options(
+            &mut out,
+            &res,
+            OutputOptions {
+                preview: PreviewMode::Short,
+                color: crate::ColorMode::Never,
+                ..OutputOptions::default()
+            },
+            false,
+        )
+        .expect("render");
+        let rendered = String::from_utf8(out).expect("utf8");
+        assert!(rendered.contains("pages: 8,9"), "{rendered}");
+        assert!(
+            rendered.contains("preview_pages: 9\n"),
+            "short preview showing only page 9 lines must project preview_pages: 9: {rendered}"
+        );
+        assert!(rendered.contains("media: #1 [image] occ-a"), "{rendered}");
+        assert!(rendered.contains("media: #2 [image] occ-b"), "{rendered}");
+        assert!(
+            rendered.contains("media: #1 [image] occ-a-dup")
+                && rendered.contains("(deduplicated -> #1)"),
+            "{rendered}"
+        );
+        // Must NOT reset numbering to #1 on hit 2's distinct image B!
+        assert!(
+            !rendered.contains("media: #1 [image] occ-b"),
+            "distinct media on hit 2 must be #2, not #1: {rendered}"
+        );
+
+        // 2. Full preview (untruncated) does NOT emit redundant `preview_pages:`!
+        let mut full_out = Vec::new();
+        write_context_with_options(
+            &mut full_out,
+            &res,
+            OutputOptions {
+                preview: PreviewMode::Full,
+                color: crate::ColorMode::Never,
+                ..OutputOptions::default()
+            },
+            false,
+        )
+        .expect("render full");
+        let full_rendered = String::from_utf8(full_out).expect("utf8");
+        assert!(
+            !full_rendered.contains("preview_pages:"),
+            "untruncated full preview should not emit preview_pages: {full_rendered}"
+        );
+
+        // 3. Explicit MCP MediaDeliveryPlan: attached #1 & #2 never say `omitted`!
+        let mut plan = MediaDeliveryPlan::new();
+        plan.insert(
+            0,
+            0,
+            0,
+            PlannedMediaEntry {
+                index: Some(1),
+                status: MediaDeliveryStatus::Attached {
+                    index: 1,
+                    width: 120,
+                    height: 80,
+                    byte_size: 4096,
+                    resized: false,
+                },
+            },
+        );
+        plan.insert(
+            0,
+            1,
+            0,
+            PlannedMediaEntry {
+                index: Some(2),
+                status: MediaDeliveryStatus::Attached {
+                    index: 2,
+                    width: 120,
+                    height: 80,
+                    byte_size: 4096,
+                    resized: false,
+                },
+            },
+        );
+        plan.insert(
+            0,
+            1,
+            1,
+            PlannedMediaEntry {
+                index: Some(1),
+                status: MediaDeliveryStatus::Deduplicated { target_index: 1 },
+            },
+        );
+        let mut mcp_out = Vec::new();
+        write_context_with_options_and_media_plan(
+            &mut mcp_out,
+            &res,
+            OutputOptions {
+                preview: PreviewMode::Short,
+                color: crate::ColorMode::Never,
+                ..OutputOptions::default()
+            },
+            false,
+            &plan,
+        )
+        .expect("render with plan");
+        let mcp_rendered = String::from_utf8(mcp_out).expect("utf8");
+        assert!(mcp_rendered.contains("media: #1 [image] occ-a") && mcp_rendered.contains("(attached)"));
+        assert!(mcp_rendered.contains("media: #2 [image] occ-b") && mcp_rendered.contains("(attached)"));
+        assert!(
+            !mcp_rendered.contains("omitted"),
+            "attached media must never emit contradictory omitted wording: {mcp_rendered}"
+        );
     }
 }

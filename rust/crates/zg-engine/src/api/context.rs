@@ -585,6 +585,17 @@ pub mod result {
         pub bbox: PdfRect,
     }
 
+    /// Content-relative UTF-8 byte interval mapped to its page provenance (S07 / T17).
+    ///
+    /// Populated only for paged document formats (Word, PDF) so CLI and MCP presentation layers
+    /// can project exact `preview_pages` from the final visible preview text after truncation.
+    #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+    pub struct ContextPageSpan {
+        pub start_byte: usize,
+        pub end_byte: usize,
+        pub location: LocalPageLocation,
+    }
+
     #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
     pub struct ContextItem {
         pub kind: ContextItemKind,
@@ -607,6 +618,10 @@ pub mod result {
         /// Entity block geometry for detailed PDF presentation.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pub pdf_boxes: Vec<PdfBox>,
+        /// Content-relative UTF-8 byte spans to page provenance for paged documents (Word/PDF),
+        /// enabling exact `preview_pages` projection after CLI/MCP preview truncation (S07 / T17).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub source_page_spans: Vec<ContextPageSpan>,
         /// Resolved media attachments associated with this item (e.g. Word figures & display formulas).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pub media: Vec<ContextMediaItem>,
@@ -947,9 +962,12 @@ pub mod result {
 }
 
 impl result::ContextItem {
-    /// Selected context as UTF-8 ranges relative to `content`, with borrowed text.
-    /// Empty `content_windows` selects the complete returned content.
-    pub fn visible_content(&self) -> impl Iterator<Item = (std::ops::Range<usize>, &str)> {
+    /// Selected context windows paired with their projected [`result::ContentRange`], UTF-8 byte
+    /// span relative to `content`, and borrowed text slice.
+    /// Empty `content_windows` yields a single entry backed by `content_range`.
+    pub fn visible_content_windows(
+        &self,
+    ) -> impl Iterator<Item = (&result::ContentRange, std::ops::Range<usize>, &str)> {
         let origin = self.content_range.start_byte_offset().unwrap_or(0);
         let windows = if self.content_windows.is_empty() {
             std::slice::from_ref(&self.content_range)
@@ -965,8 +983,158 @@ impl result::ContextItem {
                 .end_byte_offset()
                 .unwrap_or(origin + self.content.len())
                 .checked_sub(origin)?;
-            Some((start..end, self.content.get(start..end)?))
+            Some((window, start..end, self.content.get(start..end)?))
         })
+    }
+
+    /// Selected context as UTF-8 ranges relative to `content`, with borrowed text.
+    /// Empty `content_windows` selects the complete returned content.
+    pub fn visible_content(&self) -> impl Iterator<Item = (std::ops::Range<usize>, &str)> {
+        self.visible_content_windows()
+            .map(|(_, range, text)| (range, text))
+    }
+
+    /// Project the final visible UTF-8 preview slices inside `self.content` to a lossless
+    /// [`result::PageLocateAggregate`] using [`Self::source_page_spans`] (S07 / T17).
+    ///
+    /// Returns `None` when no page provenance spans are attached or when the visible preview
+    /// contains no non-whitespace mapped text (`NoTextEvidence`). Proper sub-spans of atomic
+    /// multi-page `VerifiedSpan` parts conservatively downgrade to `CoarseEvidenceOnly`.
+    #[must_use]
+    pub fn locate_preview_pages(
+        &self,
+        visible_spans: &[std::ops::Range<usize>],
+    ) -> Option<result::PageLocateAggregate> {
+        if self.source_page_spans.is_empty() || visible_spans.is_empty() {
+            return None;
+        }
+        let mut combined: Option<result::PageLocateAggregate> = None;
+        for span in visible_spans {
+            if span.start >= span.end {
+                continue;
+            }
+            let Some(slice) = self.content.get(span.clone()) else {
+                continue;
+            };
+            if slice.trim().is_empty() {
+                continue;
+            }
+            for part in &self.source_page_spans {
+                if part.start_byte >= span.end || span.start >= part.end_byte {
+                    continue;
+                }
+                let ov_start = span.start.max(part.start_byte);
+                let ov_end = span.end.min(part.end_byte);
+                if ov_start >= ov_end {
+                    continue;
+                }
+                let Some(overlap_text) = self.content.get(ov_start..ov_end) else {
+                    continue;
+                };
+                if overlap_text.trim().is_empty() {
+                    continue;
+                }
+                let covers_full_part =
+                    span.start <= part.start_byte && span.end >= part.end_byte;
+                let effective = match &part.location {
+                    result::LocalPageLocation::VerifiedSpan { pages, .. }
+                        if pages.len() > 1 && !covers_full_part =>
+                    {
+                        result::LocalPageLocation::CoarseEvidenceOnly {
+                            pages: pages.clone(),
+                            reason: result::WordPageUnavailableReason::LocalAlignmentFailed,
+                        }
+                    }
+                    other => other.clone(),
+                };
+                let agg = effective.to_aggregate();
+                match combined.as_mut() {
+                    Some(existing) => existing.merge(&agg),
+                    None => combined = Some(agg),
+                }
+            }
+        }
+        combined
+    }
+}
+
+impl result::ContextPageSpan {
+    pub(crate) fn from_entity(entity: &crate::domain::Entity) -> Vec<Self> {
+        if let Some(word_map) = entity.word_source_map() {
+            return word_map
+                .parts
+                .iter()
+                .filter(|part| part.origin != result::WordFieldOrigin::SyntheticSeparator)
+                .map(|part| Self {
+                    start_byte: part.range.start,
+                    end_byte: part.range.end,
+                    location: part.location.clone(),
+                })
+                .collect();
+        }
+        if let Some(pdf_map) = entity.source_map() {
+            let mut spans: Vec<Self> = Vec::new();
+            for part in &pdf_map.parts {
+                let page = part.block.page;
+                if let Some(last) = spans.last_mut()
+                    && last.end_byte == part.range.start
+                    && matches!(
+                        &last.location,
+                        result::LocalPageLocation::VerifiedSpan { pages, .. }
+                            if pages.as_slice() == [page]
+                    )
+                {
+                    last.end_byte = part.range.end;
+                } else {
+                    spans.push(Self {
+                        start_byte: part.range.start,
+                        end_byte: part.range.end,
+                        location: result::LocalPageLocation::VerifiedSpan {
+                            pages: vec![page],
+                            method: result::WordPageLocatorMethod::DirectLayout,
+                        },
+                    });
+                }
+            }
+            return spans;
+        }
+        Vec::new()
+    }
+
+    pub(crate) fn from_entity_slice(
+        entity: &crate::domain::Entity,
+        slice: std::ops::Range<usize>,
+    ) -> Vec<Self> {
+        if slice.start >= slice.end {
+            return Vec::new();
+        }
+        Self::from_entity(entity)
+            .into_iter()
+            .filter_map(|part| {
+                let start = part.start_byte.max(slice.start);
+                let end = part.end_byte.min(slice.end);
+                if start >= end {
+                    return None;
+                }
+                let covers_full = slice.start <= part.start_byte && slice.end >= part.end_byte;
+                let location = match part.location {
+                    result::LocalPageLocation::VerifiedSpan { pages, .. }
+                        if pages.len() > 1 && !covers_full =>
+                    {
+                        result::LocalPageLocation::CoarseEvidenceOnly {
+                            pages,
+                            reason: result::WordPageUnavailableReason::LocalAlignmentFailed,
+                        }
+                    }
+                    other => other,
+                };
+                Some(Self {
+                    start_byte: start - slice.start,
+                    end_byte: end - slice.start,
+                    location,
+                })
+            })
+            .collect()
     }
 }
 

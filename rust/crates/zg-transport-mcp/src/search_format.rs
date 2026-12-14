@@ -3,7 +3,8 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use zg_cli::{
-    ColorMode, OutputOptions, PreviewMode, write_context_status, write_context_with_options,
+    ColorMode, MediaDeliveryPlan, OutputOptions, PreviewMode, write_context_status,
+    write_context_with_options, write_context_with_options_and_media_plan,
 };
 use zg_engine::api::context::{
     ContextResult,
@@ -72,6 +73,22 @@ fn collect_extraction_warnings(reply: &ContextResult) -> Vec<String> {
 }
 
 pub(crate) fn format_search_result(reply: &ContextResult, preview: SearchPreview) -> String {
+    format_search_result_inner(reply, preview, None)
+}
+
+pub(crate) fn format_search_result_with_media_plan(
+    reply: &ContextResult,
+    preview: SearchPreview,
+    media_plan: &MediaDeliveryPlan,
+) -> String {
+    format_search_result_inner(reply, preview, Some(media_plan))
+}
+
+fn format_search_result_inner(
+    reply: &ContextResult,
+    preview: SearchPreview,
+    media_plan: Option<&MediaDeliveryPlan>,
+) -> String {
     // Global staleness diagnostics precede the body; extraction/pagination warnings are reported
     // independently so valid fresh indexes are never mislabelled as `possibly_stale` (T30).
     let mut diagnostics = Vec::new();
@@ -95,19 +112,19 @@ pub(crate) fn format_search_result(reply: &ContextResult, preview: SearchPreview
         }
         bytes.push(b'\n');
     }
-    write_context_with_options(
-        &mut bytes,
-        reply,
-        OutputOptions {
-            preview: match preview {
-                SearchPreview::Short => PreviewMode::Short,
-                SearchPreview::Full => PreviewMode::Full,
-            },
-            color: ColorMode::Never,
-            ..OutputOptions::default()
+    let output_opts = OutputOptions {
+        preview: match preview {
+            SearchPreview::Short => PreviewMode::Short,
+            SearchPreview::Full => PreviewMode::Full,
         },
-        false,
-    )
+        color: ColorMode::Never,
+        ..OutputOptions::default()
+    };
+    if let Some(plan) = media_plan {
+        write_context_with_options_and_media_plan(&mut bytes, reply, output_opts, false, plan)
+    } else {
+        write_context_with_options(&mut bytes, reply, output_opts, false)
+    }
     .expect("writing search output to a byte buffer cannot fail");
     String::from_utf8(bytes).expect("search output is UTF-8")
 }

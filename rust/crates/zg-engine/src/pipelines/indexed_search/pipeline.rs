@@ -244,7 +244,8 @@ async fn search_with_stage_trace(
     let filter_started = Instant::now();
     let filter = search_plan_to_storage_filter(workspace_root, &plan, storage)?;
     let filter_duration = filter_started.elapsed();
-    let has_searchable_files = !filter_matches_no_files(filter.as_ref());
+    let has_searchable_files =
+        !filter_matches_no_files(filter.as_ref()) && storage.has_indexed_fragments()?;
 
     let embedding_started = Instant::now();
     let vectors = if has_searchable_files

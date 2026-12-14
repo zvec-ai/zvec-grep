@@ -9,7 +9,11 @@ use zg_engine::api::context::result::{
 
 use crate::{
     OutputOptions, PreviewMode, highlight::QueryHighlighter, output_path,
-    preview::short_source_line, theme::StatusTheme,
+    preview::compact_preview, theme::StatusTheme,
+};
+
+use super::media_plan::{
+    MediaDeliveryPlan, MediaDeliveryStatus, PlannedMediaEntry, write_media_line,
 };
 
 pub(super) fn write_items(
@@ -18,6 +22,8 @@ pub(super) fn write_items(
     query: &str,
     options: OutputOptions,
     theme: StatusTheme,
+    group_idx: usize,
+    media_plan: Option<&MediaDeliveryPlan>,
 ) -> io::Result<()> {
     if items.is_empty() {
         return writeln!(writer, "No matches.");
@@ -43,7 +49,16 @@ pub(super) fn write_items(
         } else {
             writeln!(writer, "{header}")?;
         }
-        write_item_preview(writer, item, options, &highlighter, theme)?;
+        write_item_preview_with_plan(
+            writer,
+            item,
+            options,
+            &highlighter,
+            theme,
+            group_idx,
+            index,
+            media_plan,
+        )?;
         if options.trace {
             if let Some(score) = item.score {
                 writeln!(writer, "{} {score:.4}", theme.metadata_label("score:"))?;
@@ -61,7 +76,7 @@ pub(super) fn write_items(
     Ok(())
 }
 
-#[allow(clippy::too_many_lines)]
+#[cfg(test)]
 pub(super) fn write_item_preview(
     writer: &mut impl Write,
     item: &ContextItem,
@@ -69,11 +84,30 @@ pub(super) fn write_item_preview(
     highlighter: &QueryHighlighter,
     theme: StatusTheme,
 ) -> io::Result<()> {
+    write_item_preview_with_plan(writer, item, options, highlighter, theme, 0, 0, None)
+}
+
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+pub(super) fn write_item_preview_with_plan(
+    writer: &mut impl Write,
+    item: &ContextItem,
+    options: OutputOptions,
+    highlighter: &QueryHighlighter,
+    theme: StatusTheme,
+    group_idx: usize,
+    item_idx: usize,
+    media_plan: Option<&MediaDeliveryPlan>,
+) -> io::Result<()> {
     if options.workspace_status != crate::WorkspaceStatus::Hidden
         && item.status == ContextItemStatus::PossiblyStale
     {
         writeln!(writer, "{} possibly_stale", theme.metadata_label("status:"))?;
     }
+    let short = options.preview == PreviewMode::Short;
+    let max_lines = if short { 10 } else { usize::MAX };
+    let first = item.content_range.start_line();
+    let preview = compact_preview(item, short);
+    let preview_truncated = preview.truncated_before || preview.truncated_after;
     match &item.range {
         ContentRange::Pdf { pages, .. } => {
             writeln!(
@@ -105,6 +139,21 @@ pub(super) fn write_item_preview(
                     unavailable_reasons
                 )
             )?;
+            if preview_truncated
+                && let Some(agg) = item.locate_preview_pages(&preview.visible_byte_spans)
+            {
+                writeln!(
+                    writer,
+                    "{} {}",
+                    theme.metadata_label("preview_pages:"),
+                    format_word_pages(
+                        &agg.verified_pages,
+                        &agg.coarse_evidence_pages,
+                        agg.completeness,
+                        &agg.unavailable_reasons,
+                    )
+                )?;
+            }
         }
         _ => {}
     }
@@ -191,85 +240,31 @@ pub(super) fn write_item_preview(
             theme.metadata_label("note:")
         )?;
     }
-    let short = options.preview == PreviewMode::Short;
-    let max_lines = if short { 10 } else { usize::MAX };
-    let first = item.content_range.start_line();
-    let lines: Vec<_> = item.content.lines().collect();
-    let anchor = crate::preview::pdf_excerpt_position(item)
-        .map_or_else(
-            || {
-                item.excerpt_range
-                    .as_ref()
-                    .unwrap_or(&item.range)
-                    .start_line()
-                    .zip(first)
-                    .map_or(0, |(matched, first)| matched.saturating_sub(first))
-            },
-            |(line, _)| line,
-        )
-        .min(lines.len().saturating_sub(1));
-    let from = if short {
-        let matched_lines = crate::preview::pdf_excerpt_lines(item)
-            .map(|range| range.len())
-            .or_else(|| {
-                item.excerpt_range
-                    .as_ref()
-                    .and_then(ContentRange::line_count)
-            })
-            .unwrap_or(1);
-        // Surrounding context must not displace fragment lines within the limit.
-        let before = 3.min(max_lines.saturating_sub(matched_lines));
-        anchor.saturating_sub(before)
-    } else {
-        0
-    };
-    if short && from > 0 && first.is_none() {
+    if short && preview.from > 0 && first.is_none() {
         writeln!(writer, "  …")?;
     }
-    for (offset, line) in lines.iter().enumerate().skip(from).take(max_lines) {
-        let line = if short {
-            short_source_line(item, offset, line)
-        } else {
-            (*line).to_owned()
-        };
-        let line = highlighter.highlight(&line);
+    for (offset, bounded) in &preview.lines {
+        let line = highlighter.highlight(&bounded.text);
         if let Some(first) = first {
             writeln!(writer, "  {}: {line}", first + offset)?;
         } else {
             writeln!(writer, "  {line}")?;
         }
     }
-    if short && lines.len() > from + max_lines {
+    if short && preview.total_lines > preview.from.saturating_add(max_lines) {
         writeln!(writer, "  …")?;
     }
-    for (idx, media) in item.media.iter().enumerate() {
-        let kind = match media.kind {
-            zg_engine::api::context::result::WordMediaKind::Image => "image",
-            zg_engine::api::context::result::WordMediaKind::Formula => "formula",
-        };
-        let desc = media
-            .caption
-            .as_deref()
-            .or(media.formula_label.as_deref())
-            .or(media.alt_text.as_deref())
-            .or(media.formula_linear.as_deref())
-            .unwrap_or("");
-        let handle_hint = media
-            .handle
-            .as_deref()
-            .map_or_else(String::new, |h| format!(" handle={h}"));
-        writeln!(
-            writer,
-            "{} #{} [{kind}] {}{}{handle_hint} (media payload omitted; use --media or zvec_grep_read_media)",
-            theme.metadata_label("media:"),
-            idx + 1,
-            media.occurrence_id,
-            if desc.is_empty() {
-                String::new()
-            } else {
-                format!(" {desc}")
+    for (media_idx, media) in item.media.iter().enumerate() {
+        let fallback_entry = PlannedMediaEntry {
+            index: Some(media_idx + 1),
+            status: MediaDeliveryStatus::AvailableByHandle {
+                index: media_idx + 1,
             },
-        )?;
+        };
+        let entry = media_plan
+            .and_then(|plan| plan.get(group_idx, item_idx, media_idx))
+            .unwrap_or(&fallback_entry);
+        write_media_line(writer, media, entry, "", theme)?;
     }
     Ok(())
 }

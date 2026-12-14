@@ -10,6 +10,146 @@ pub struct SourcePreview<'a> {
     pub window: Range<usize>,
 }
 
+/// Rendered preview line together with its exact visible UTF-8 slice inside the source line.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BoundedLine {
+    pub text: String,
+    pub visible_in_line: Range<usize>,
+    pub truncated_before: bool,
+    pub truncated_after: bool,
+}
+
+/// Compact preview lines paired with exact visible UTF-8 byte spans in `ContextItem::content`
+/// so CLI and MCP can project accurate `preview_pages` after truncation (S07 / T17).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CompactPreview {
+    pub from: usize,
+    pub total_lines: usize,
+    pub truncated_before: bool,
+    pub truncated_after: bool,
+    pub lines: Vec<(usize, BoundedLine)>,
+    pub visible_byte_spans: Vec<Range<usize>>,
+}
+
+/// Computes compact preview lines (`short` = 10-line bounded window with 160-char line capping,
+/// `full` = all lines untruncated) together with their exact visible UTF-8 byte spans in `content`.
+#[must_use]
+pub fn compact_preview(item: &ContextItem, short: bool) -> CompactPreview {
+    let max_lines = if short { 10 } else { usize::MAX };
+    let first = item.content_range.start_line();
+    let lines = lines_with_byte_offsets(&item.content);
+    let total_lines = lines.len();
+    let anchor = pdf_excerpt_position(item)
+        .map_or_else(
+            || {
+                item.excerpt_range
+                    .as_ref()
+                    .unwrap_or(&item.range)
+                    .start_line()
+                    .zip(first)
+                    .map_or(0, |(matched, first)| matched.saturating_sub(first))
+            },
+            |(line, _)| line,
+        )
+        .min(total_lines.saturating_sub(1));
+    let from = if short {
+        let matched_lines = pdf_excerpt_lines(item)
+            .map(|range| range.len())
+            .or_else(|| {
+                item.excerpt_range
+                    .as_ref()
+                    .and_then(ContentRange::line_count)
+            })
+            .unwrap_or(1);
+        // Surrounding context must not displace fragment lines within the limit.
+        let before = 3.min(max_lines.saturating_sub(matched_lines));
+        anchor.saturating_sub(before)
+    } else {
+        0
+    };
+
+    let mut rendered = Vec::new();
+    let mut visible_byte_spans = Vec::new();
+    let mut line_truncated_before = false;
+    let mut line_truncated_after = false;
+
+    for (offset, (line_start, line)) in lines.into_iter().enumerate().skip(from).take(max_lines) {
+        let bounded = if short {
+            short_source_line_with_span(item, offset, line)
+        } else {
+            BoundedLine {
+                text: line.to_owned(),
+                visible_in_line: 0..line.len(),
+                truncated_before: false,
+                truncated_after: false,
+            }
+        };
+        line_truncated_before |= bounded.truncated_before;
+        line_truncated_after |= bounded.truncated_after;
+        let vis_start = line_start + bounded.visible_in_line.start;
+        let vis_end = line_start + bounded.visible_in_line.end;
+        if vis_start < vis_end {
+            visible_byte_spans.push(vis_start..vis_end);
+        }
+        rendered.push((offset, bounded));
+    }
+
+    CompactPreview {
+        from,
+        total_lines,
+        truncated_before: (short && from > 0) || line_truncated_before,
+        truncated_after: (short && total_lines > from.saturating_add(max_lines))
+            || line_truncated_after,
+        lines: rendered,
+        visible_byte_spans,
+    }
+}
+
+/// Computes exact visible UTF-8 byte spans and truncation flag for a `PreviewMode::None`
+/// single-line minimal preview (S07 / T17).
+#[must_use]
+pub fn minimal_preview_spans(item: &ContextItem) -> (Vec<Range<usize>>, bool) {
+    let source = source_preview(item, Some(1));
+    let offsets = split_lines_with_byte_offsets(&item.content);
+    let mut spans = Vec::new();
+    let mut truncated = source.window.start > 0 || source.window.end < source.lines.len();
+    for offset in source.window {
+        if let Some(&(line_start, line)) = offsets.get(offset) {
+            let bounded = minimal_source_line_with_span(item, offset, line);
+            truncated |= bounded.truncated_before || bounded.truncated_after;
+            let s = line_start + bounded.visible_in_line.start;
+            let e = line_start + bounded.visible_in_line.end;
+            if s < e {
+                spans.push(s..e);
+            }
+        }
+    }
+    (spans, truncated)
+}
+
+/// Matches `str::lines()` exactly while preserving each line's UTF-8 start byte offset in `content`.
+fn lines_with_byte_offsets(content: &str) -> Vec<(usize, &str)> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    for raw in content.split_inclusive('\n') {
+        let stripped = raw
+            .strip_suffix('\n')
+            .map_or(raw, |line| line.strip_suffix('\r').unwrap_or(line));
+        out.push((pos, stripped));
+        pos += raw.len();
+    }
+    out
+}
+
+/// Matches `split_lines()` while preserving each line's UTF-8 start byte offset in `content`.
+fn split_lines_with_byte_offsets(content: &str) -> Vec<(usize, &str)> {
+    let mut out = lines_with_byte_offsets(content);
+    if content.is_empty() || content.ends_with('\n') {
+        out.push((content.len(), ""));
+    }
+    out
+}
+
 /// Selects all lines, a single matched line, or a bounded excerpt with context.
 pub fn source_preview(item: &ContextItem, max_lines: Option<usize>) -> SourcePreview<'_> {
     let lines: Vec<_> = if item.content.is_empty() {
@@ -128,27 +268,44 @@ pub fn split_lines(content: &str) -> impl Iterator<Item = &str> {
 
 /// Keep the fragment's 160-character budget independently of restored line
 /// prefixes. Add at most 32 prefix characters and mark any omitted context.
-pub(crate) fn short_source_line(item: &ContextItem, offset: usize, line: &str) -> String {
-    bounded_source_line(item, offset, line, truncate_chars)
+pub(crate) fn short_source_line_with_span(
+    item: &ContextItem,
+    offset: usize,
+    line: &str,
+) -> BoundedLine {
+    bounded_source_line_with_span(item, offset, line, truncate_chars_with_end)
 }
 
 /// The single-line summary keeps its existing UTF-16 budget while using the
 /// same evidence window as the compact preview.
 pub(crate) fn minimal_source_line(item: &ContextItem, offset: usize, line: &str) -> String {
-    bounded_source_line(item, offset, line, truncate_utf16)
+    minimal_source_line_with_span(item, offset, line).text
 }
 
-fn bounded_source_line(
+pub(crate) fn minimal_source_line_with_span(
     item: &ContextItem,
     offset: usize,
     line: &str,
-    truncate: fn(&str, usize) -> String,
-) -> String {
+) -> BoundedLine {
+    bounded_source_line_with_span(item, offset, line, truncate_utf16_with_end)
+}
+
+fn bounded_source_line_with_span(
+    item: &ContextItem,
+    offset: usize,
+    line: &str,
+    truncate: fn(&str, usize) -> (String, usize, bool),
+) -> BoundedLine {
     const SOURCE_CHARS: usize = 160;
     const PREFIX_CHARS: usize = 32;
-    let ordinary = truncate(line, SOURCE_CHARS);
-    if ordinary == line {
-        return ordinary;
+    let (ordinary, ordinary_end, ordinary_truncated) = truncate(line, SOURCE_CHARS);
+    if !ordinary_truncated {
+        return BoundedLine {
+            text: ordinary,
+            visible_in_line: 0..line.len(),
+            truncated_before: false,
+            truncated_after: false,
+        };
     }
     let prefix_bytes = match (&item.excerpt_range, &item.content_range) {
         (
@@ -176,7 +333,12 @@ fn bounded_source_line(
     // Invalid or mismatched coordinates retain the normal line-prefix preview.
     let prefix = line.get(..prefix_bytes).unwrap_or_default();
     if prefix.is_empty() {
-        return ordinary;
+        return BoundedLine {
+            text: ordinary,
+            visible_in_line: 0..ordinary_end,
+            truncated_before: false,
+            truncated_after: true,
+        };
     }
     let start = prefix
         .char_indices()
@@ -189,34 +351,54 @@ fn bounded_source_line(
         "...".to_owned()
     };
     text.push_str(&prefix[start..]);
-    text.push_str(&truncate(&line[prefix.len()..], SOURCE_CHARS));
-    text
+    let (tail_text, tail_end, tail_truncated) = truncate(&line[prefix.len()..], SOURCE_CHARS);
+    text.push_str(&tail_text);
+    BoundedLine {
+        text,
+        visible_in_line: start..(prefix.len() + tail_end),
+        truncated_before: start > 0,
+        truncated_after: tail_truncated,
+    }
 }
 
-fn truncate_chars(line: &str, max: usize) -> String {
-    let mut chars = line.chars();
-    let mut text: String = chars.by_ref().take(max).collect();
-    if chars.next().is_some() {
-        text.push_str("...");
+fn truncate_chars_with_end(line: &str, max: usize) -> (String, usize, bool) {
+    let mut cut_byte = line.len();
+    let mut truncated = false;
+    for (count, (byte_idx, _)) in line.char_indices().enumerate() {
+        if count == max {
+            cut_byte = byte_idx;
+            truncated = true;
+            break;
+        }
     }
-    text
+    if truncated {
+        (format!("{}...", &line[..cut_byte]), cut_byte, true)
+    } else {
+        (line.to_owned(), line.len(), false)
+    }
 }
 
 /// Applies the Node.js UTF-16 length limit without splitting a Unicode scalar.
 #[must_use]
 pub fn truncate_utf16(value: &str, max: usize) -> String {
+    truncate_utf16_with_end(value, max).0
+}
+
+fn truncate_utf16_with_end(value: &str, max: usize) -> (String, usize, bool) {
     if value.encode_utf16().count() <= max {
-        return value.to_owned();
+        return (value.to_owned(), value.len(), false);
     }
-    let mut units = 0;
-    let prefix: String = value
-        .chars()
-        .take_while(|character| {
-            units += character.len_utf16();
-            units < max
-        })
-        .collect();
-    format!("{prefix}...")
+    let mut units = 0usize;
+    let mut cut_byte = 0usize;
+    for (byte_idx, character) in value.char_indices() {
+        units += character.len_utf16();
+        if units < max {
+            cut_byte = byte_idx + character.len_utf8();
+        } else {
+            break;
+        }
+    }
+    (format!("{}...", &value[..cut_byte]), cut_byte, true)
 }
 
 #[cfg(test)]
