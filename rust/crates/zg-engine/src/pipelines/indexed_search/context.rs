@@ -317,6 +317,7 @@ fn context_group_limit(limit: Option<usize>, group_count: usize) -> usize {
     })
 }
 
+#[allow(clippy::too_many_lines)]
 fn context_item_from_hit(
     hit: &SearchHit,
     workspace_root: &Path,
@@ -331,8 +332,42 @@ fn context_item_from_hit(
         let fts_config = workspace
             .and_then(|w| w.index().descriptor())
             .map(crate::domain::IndexDescriptor::fts);
-        let word_ev =
+        let mut word_ev =
             super::word_evidence::build_word_hit_evidence(hit, &group.id, fts_config.as_ref())?;
+        // D22: Merge retrieval evidence, match_ranges, and excerpt_range from genuinely aggregated
+        // shared-evidence Word hits (each evaluated safely against its own Entity!).
+        for covered in &hit.covered_hits {
+            let covered_is_word = matches!(covered.entity.source_range(), Range::Word(_))
+                || matches!(covered.entity.metadata(), Some(EntityMetadata::Word(_)));
+            if !covered_is_word {
+                continue;
+            }
+            let cov_ev = super::word_evidence::build_word_hit_evidence(
+                covered,
+                &group.id,
+                fts_config.as_ref(),
+            )?;
+            super::word_evidence::merge_excerpt_ranges(
+                &mut word_ev.excerpt_range,
+                cov_ev.excerpt_range.as_ref(),
+            );
+            for mr in cov_ev.match_ranges {
+                if !word_ev.match_ranges.contains(&mr) {
+                    word_ev.match_ranges.push(mr);
+                }
+            }
+            for ev in cov_ev.retrieval_evidence {
+                let duplicate = word_ev.retrieval_evidence.iter().any(|existing| {
+                    existing.original_query_group_id == ev.original_query_group_id
+                        && existing.route_id == ev.route_id
+                        && existing.fragment_id == ev.fragment_id
+                        && existing.query == ev.query
+                });
+                if !duplicate && word_ev.retrieval_evidence.len() < 32 {
+                    word_ev.retrieval_evidence.push(ev);
+                }
+            }
+        }
         (
             hit.nested_excerpt
                 .clone()
@@ -346,6 +381,38 @@ fn context_item_from_hit(
     };
     let media_focus_spans =
         entity_local_focus_spans(&target.content_range, &match_ranges, excerpt_range.as_ref());
+    let mut media = crate::api::media::context_media_for_entity(
+        media_signer,
+        &hit.file,
+        &hit.entity,
+        &media_focus_spans,
+    );
+    if is_word {
+        // Preserve unique media references from genuinely aggregated Word siblings (capped per item).
+        const MAX_MERGED_SHARED_MEDIA: usize = 16;
+        for covered in &hit.covered_hits {
+            if media.len() >= MAX_MERGED_SHARED_MEDIA {
+                break;
+            }
+            let covered_media = crate::api::media::context_media_for_entity(
+                media_signer,
+                &covered.file,
+                &covered.entity,
+                &[],
+            );
+            for item in covered_media {
+                if media.len() >= MAX_MERGED_SHARED_MEDIA {
+                    break;
+                }
+                if !media
+                    .iter()
+                    .any(|existing| existing.occurrence_id == item.occurrence_id)
+                {
+                    media.push(item);
+                }
+            }
+        }
+    }
     Ok(ContextItem {
         kind: ContextItemKind::IndexedEntity,
         rank: hit.rank,
@@ -364,12 +431,7 @@ fn context_item_from_hit(
         content_windows: Vec::new(),
         pdf_boxes: crate::api::context::result::PdfBox::from_entity(&hit.entity),
         source_page_spans: crate::api::context::result::ContextPageSpan::from_entity(&hit.entity),
-        media: crate::api::media::context_media_for_entity(
-            media_signer,
-            &hit.file,
-            &hit.entity,
-            &media_focus_spans,
-        ),
+        media,
         retrieval_evidence,
         embedding_truncated: hit
             .evidence

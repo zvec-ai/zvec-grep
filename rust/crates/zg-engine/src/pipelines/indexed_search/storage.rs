@@ -18,6 +18,19 @@ pub(crate) trait SearchStorage: Send + Sync {
     fn has_indexed_fragments(&self) -> EngineResult<bool> {
         Ok(true)
     }
+    /// Return the subset of `file_ids` corresponding to Phase-1 Word (`.docx`) files by primary-key
+    /// lookup without scanning all workspace paths or decoding entity payloads (D27).
+    fn filter_word_file_ids(&self, file_ids: &[FileId]) -> EngineResult<HashSet<FileId>> {
+        let wanted: HashSet<FileId> = file_ids.iter().copied().collect();
+        Ok(self
+            .list_file_paths()?
+            .into_iter()
+            .filter(|(id, path)| {
+                wanted.contains(id) && crate::domain::is_phase1_supported_docx_path(path)
+            })
+            .map(|(id, _)| id)
+            .collect())
+    }
     fn load_search_hits(&self, hits: &[StorageSearchHit]) -> EngineResult<StoredSearchData>;
     fn indexed_sources(&self, _paths: &HashSet<PathBuf>) -> EngineResult<Vec<IndexedSourceFile>> {
         Err(EngineError::unsupported(
@@ -54,6 +67,22 @@ impl SearchStorage for IndexStore {
 
     fn has_indexed_fragments(&self) -> EngineResult<bool> {
         Ok(self.count_fragments()? > 0)
+    }
+
+    fn filter_word_file_ids(&self, file_ids: &[FileId]) -> EngineResult<HashSet<FileId>> {
+        if file_ids.is_empty() {
+            return Ok(HashSet::new());
+        }
+        self.read_snapshot(|view| {
+            let files = view.fetch_files(file_ids)?;
+            Ok(files
+                .into_iter()
+                .filter(|(_, file)| {
+                    crate::domain::is_phase1_supported_docx_path(file.relative_path().as_path())
+                })
+                .map(|(id, _)| id)
+                .collect())
+        })
     }
 
     fn load_search_hits(&self, hits: &[StorageSearchHit]) -> EngineResult<StoredSearchData> {
