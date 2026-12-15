@@ -871,6 +871,66 @@ async fn overlapping_pdf_entities_do_not_consume_max_count_twice() {
 }
 
 #[tokio::test]
+async fn pdf_rg_prefers_the_window_with_the_requested_context() {
+    let dir = fixture_with_offsets(
+        &[
+            &[(116, "# H\nlead\nneedle\n")],
+            &[(116, "lead\nneedle\nnext\nlast")],
+        ],
+        &["manual.pdf"],
+        &[100, 104],
+    );
+    let service = DirectSearchService::new();
+    for (before, after, expected) in [
+        (0, 1, "needle\nnext\n"),
+        (2, 0, "# H\nlead\nneedle\n"),
+        (1, 1, "lead\nneedle\nnext\n"),
+        // Neither window can hold all five lines. The second has four.
+        (2, 2, "lead\nneedle\nnext\nlast"),
+    ] {
+        let mut request = options(dir.path(), "needle");
+        request.rg_options.before_context = before;
+        request.rg_options.after_context = after;
+        let result = service.context(request).await.expect("same-page context");
+        let [item] = result.items.as_slice() else {
+            panic!("expected a single hit");
+        };
+        assert_eq!(item.content, expected);
+        assert_eq!(item.match_ranges.len(), 1);
+        assert_eq!(item.range.start_byte_offset(), Some(109));
+        assert_eq!(item.range.end_byte_offset(), Some(115));
+    }
+}
+
+#[tokio::test]
+async fn pdf_rg_overlapping_context_can_cross_pages_without_expanding_the_match() {
+    let dir = fixture_with_offsets(
+        &[
+            &[(115, "# Survey\n"), (116, "needle\n\n")],
+            &[(116, "needle\n\n"), (117, "followup")],
+        ],
+        &["manual.pdf"],
+        &[0, 9],
+    );
+    let service = DirectSearchService::new();
+    for (query, before, after, highlights) in [("needle", 0, 2, 1), ("^$", 1, 1, 0)] {
+        let mut request = options(dir.path(), query);
+        request.rg_options.before_context = before;
+        request.rg_options.after_context = after;
+        let result = service.context(request).await.expect("cross-page context");
+        let [item] = result.items.as_slice() else {
+            panic!("expected a single hit");
+        };
+        assert_eq!(item.content, "needle\n\nfollowup");
+        assert_eq!(item.match_ranges.len(), highlights);
+        assert!(matches!(&item.range, ContentRange::Pdf { pages, .. } if pages == &[116]));
+        assert!(
+            matches!(&item.content_range, ContentRange::Pdf { pages, .. } if pages == &[116, 117])
+        );
+    }
+}
+
+#[tokio::test]
 async fn pdf_rg_counts_original_lines_before_distributing_overlapping_highlights() {
     // A line with three hits crosses four windows. The second hit is shared,
     // and the third window contains no hit at all.

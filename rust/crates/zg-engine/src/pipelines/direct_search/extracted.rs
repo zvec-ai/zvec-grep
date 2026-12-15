@@ -19,7 +19,6 @@ use crate::{
     workspace::{find_nearest_workspace, lock::LockWait, manifest::read_workspace_manifest},
 };
 use std::{
-    borrow::Cow,
     collections::BTreeMap,
     ops::Range,
     path::{Path, PathBuf},
@@ -57,6 +56,7 @@ struct Selection {
     hit_index: usize,
     /// Byte coordinates in the original, bounded entity.
     span: Range<usize>,
+    context: Range<usize>,
     highlight: bool,
 }
 
@@ -214,35 +214,50 @@ fn search_store(
         entities.sort_by_key(|entity| entity.source_byte_offsets().map(|(start, _)| start));
         let mut state = ExtractedFileState::default();
         let mut entities = entities.into_iter();
-        while let Some(entity) = entities.next() {
+        while !state.stopped
+            && let Some(entity) = entities.next()
+        {
             if let Content::Text(text) | Content::Code(text) = entity.content() {
                 let source_start = entity
                     .source_byte_offsets()
                     .ok_or_else(|| EngineError::internal("Extracted entity has no source offsets"))?
                     .0;
                 let first = 0..text.len();
-                let (text, spans) = search_text(&entity, text, entities.as_slice());
+                let (text, spans) = crate::pipelines::document::overlapping_text(
+                    &entity,
+                    text,
+                    entities.as_slice(),
+                );
                 let hits = matcher.search(&text, source_start, &mut state)?;
-                let remaining = spans.into_iter().zip(entities.by_ref());
-                let windows =
-                    matched_windows(std::iter::once((first, entity)).chain(remaining), &hits);
-                if !hits.is_empty() {
-                    result.matches.push(EntityMatches {
-                        relative_path: path.strip_prefix(search_root).unwrap_or(path).to_path_buf(),
-                        hit_offsets: hits
-                            .iter()
-                            .map(|hit| {
-                                source_start.saturating_add(hit.range.start_byte_offset() as u64)
-                            })
-                            .collect(),
-                        path: path.clone(),
-                        status,
-                        windows,
-                    });
+                if hits.is_empty() {
+                    entities.by_ref().take(spans.len()).for_each(drop);
+                    continue;
                 }
-            }
-            if state.stopped {
-                break;
+                // Count complete lines in the searched text, including its
+                // last line even if the source lacks a final newline.
+                let mut lines = crate::utils::line_byte_offsets(&text);
+                if !text.ends_with('\n') {
+                    lines.push(text.len());
+                }
+                let remaining = spans.into_iter().zip(entities.by_ref());
+                let windows = matched_windows(
+                    std::iter::once((first, entity)).chain(remaining),
+                    &hits,
+                    &lines,
+                    request,
+                );
+                result.matches.push(EntityMatches {
+                    relative_path: path.strip_prefix(search_root).unwrap_or(path).to_path_buf(),
+                    hit_offsets: hits
+                        .iter()
+                        .map(|hit| {
+                            source_start.saturating_add(hit.range.start_byte_offset() as u64)
+                        })
+                        .collect(),
+                    path: path.clone(),
+                    status,
+                    windows,
+                });
             }
         }
     }
@@ -250,48 +265,18 @@ fn search_store(
     Ok(result)
 }
 
-/// Only overlapping PDF windows share text. Adjacent headings remain separate
-/// search scopes. Search each shared run once so a cut cannot create a false
-/// word boundary, line anchor or inverted match.
-fn search_text<'a>(
-    first: &Entity,
-    text: &'a str,
-    following: &[Entity],
-) -> (Cow<'a, str>, Vec<Range<usize>>) {
-    let mut text = Cow::Borrowed(text);
-    let mut spans = Vec::new();
-    if let Some(origin) = first.source_map() {
-        for next in following {
-            let (Some(map), Content::Text(body)) = (next.source_map(), next.content()) else {
-                break;
-            };
-            let start = map.markdown_start - origin.markdown_start;
-            if start >= text.len() {
-                break;
-            }
-            let shared = (text.len() - start).min(body.len());
-            if text.as_bytes()[start..start + shared] != body.as_bytes()[..shared] {
-                break;
-            }
-            if shared < body.len() {
-                text.to_mut().push_str(&body[shared..]);
-            }
-            spans.push(start..start + body.len());
-        }
-    }
-    (text, spans)
-}
-
 /// Consume the entire run, but keep only the entities needed to render hits.
 fn matched_windows(
     group: impl Iterator<Item = (Range<usize>, Entity)>,
     hits: &[LexicalMatch],
+    lines: &[usize],
+    request: &LexicalSearchRequest,
 ) -> Vec<Window> {
     let mut windows = Vec::new();
     let mut covered = 0;
     for (span, entity) in group {
         // Discard fully contained copies. Starts and ends are then both sorted.
-        if !hits.is_empty() && span.end > covered {
+        if span.end > covered {
             covered = span.end;
             windows.push(Window {
                 entity,
@@ -300,7 +285,19 @@ fn matched_windows(
             });
         }
     }
+    let options = &request.options.matching;
     for (hit_index, hit) in hits.iter().enumerate() {
+        // Grep records already describe complete lines in the joined text.
+        // Compute context there before choosing the owning entity.
+        let first_line = hit
+            .content_range
+            .start_line()
+            .saturating_sub(options.before_context.saturating_add(1));
+        let last_line = hit
+            .content_range
+            .end_line()
+            .saturating_add(options.after_context);
+        let context = lines[first_line]..lines[last_line.min(lines.len() - 1)];
         let highlight = !hit.match_ranges.is_empty();
         let ranges = if highlight {
             hit.match_ranges.as_slice()
@@ -311,17 +308,14 @@ fn matched_windows(
             let mut start = range.start_byte_offset();
             let end = range.end_byte_offset();
             loop {
-                // Prefer one containing window. If the match is longer, use
-                // the farthest reachable end and continue without overlap.
-                // A zero-width match at a cut belongs to the right side.
-                let first_covering_end =
-                    windows.partition_point(|w| w.span.end < end || w.span.end == start);
-                let last_covering_start = windows.partition_point(|w| w.span.start <= start) - 1;
-                let window = &mut windows[first_covering_end.min(last_covering_start)];
+                let owner = context_window(&windows, start, end, &context, lines);
+                let window = &mut windows[owner];
                 let stop = end.min(window.span.end);
                 window.selections.push(Selection {
                     hit_index,
                     span: start - window.span.start..stop - window.span.start,
+                    context: context.start.saturating_sub(window.span.start)
+                        ..context.end.min(window.span.end) - window.span.start,
                     highlight,
                 });
                 if stop == end {
@@ -333,6 +327,35 @@ fn matched_windows(
     }
     windows.retain(|window| !window.selections.is_empty());
     windows
+}
+
+fn context_window(
+    windows: &[Window],
+    start: usize,
+    end: usize,
+    context: &Range<usize>,
+    lines: &[usize],
+) -> usize {
+    // A zero-width match at a cut belongs to the right side. If no window
+    // contains the entire match, choose the farthest reachable end.
+    let first = windows.partition_point(|w| w.span.end < end || w.span.end == start);
+    let last = windows.partition_point(|w| w.span.start <= start) - 1;
+    if first >= last {
+        return last;
+    }
+    // Prefer the most complete requested lines, then bytes. Keep the first
+    // source window on ties so duplicate matches have a stable owner.
+    (first..=last)
+        .rev()
+        .max_by_key(|&index| {
+            let span = &windows[index].span;
+            let start = context.start.max(span.start);
+            let end = context.end.min(span.end);
+            let left = lines.partition_point(|&offset| offset < start);
+            let right = lines.partition_point(|&offset| offset <= end);
+            (right.saturating_sub(left + 1), end - start)
+        })
+        .expect("at least one containing window")
 }
 
 pub(super) fn context_items(
@@ -366,27 +389,15 @@ fn context_item(
         return Err(EngineError::internal("Extracted match has no text"));
     };
     let project = |span| ContentRange::project_text(entity, span);
-    let lines = crate::utils::line_byte_offsets(text);
-    let mut windows: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut windows: Vec<Range<usize>> = Vec::new();
     for hit in &window.selections {
-        let local =
-            crate::utils::text_range_from_offsets(text, &lines, hit.span.start, hit.span.end)?;
-        let first_line = local
-            .start_line()
-            .saturating_sub(request.options.matching.before_context.saturating_add(1));
-        let last_line = ContentRange::from(local)
-            .last_line()
-            .unwrap_or(1)
-            .saturating_add(request.options.matching.after_context);
-        let window = lines.get(first_line).copied().unwrap_or(0)
-            ..lines.get(last_line).copied().unwrap_or(text.len());
         if let Some(previous) = windows
             .last_mut()
-            .filter(|previous| previous.end >= window.start)
+            .filter(|previous| previous.end >= hit.context.start)
         {
-            previous.end = previous.end.max(window.end);
+            previous.end = previous.end.max(hit.context.end);
         } else {
-            windows.push(window);
+            windows.push(hit.context.clone());
         }
     }
     let start = windows.first().expect("matched window").start;

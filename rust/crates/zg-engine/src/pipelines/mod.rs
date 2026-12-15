@@ -6,5 +6,6 @@ pub(crate) mod indexing;
 pub(crate) mod path_search;
 pub(crate) mod relationships;
 
+mod document;
 mod freshness;
 mod read_access;

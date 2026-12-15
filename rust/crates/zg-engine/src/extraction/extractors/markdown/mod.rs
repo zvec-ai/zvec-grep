@@ -6,6 +6,7 @@ use crate::{
     domain::{Content, EntityMetadata, MarkdownMetadata, Range},
     utils::{byte_offset_at_utf16_ceil, take_utf16, utf16_len},
 };
+use unicode_segmentation::UnicodeSegmentation;
 
 use super::plain_text::extract_plain_text_entities;
 use crate::extraction::{
@@ -19,6 +20,10 @@ pub(super) const DEFAULT_MARKDOWN_CHUNK_OVERLAP_CHARS: usize = 540;
 // Keep several retrieval windows of context, with stable entity boundaries
 // even when a different embedding model changes the fragment budget.
 pub(super) const MAX_SECTION_ENTITY_CHARS: usize = 4 * DEFAULT_MARKDOWN_CHUNK_CHARS;
+// Labels are repeated on each entity and in FTS. Bound them independently of
+// the model's fragment budget. The complete title stays in the source text.
+const MAX_HEADING_CHARS: usize = 512;
+const MAX_SCOPE_CHARS: usize = 1_024;
 
 pub(super) fn extract(
     text: &str,
@@ -165,7 +170,7 @@ fn scan_headings(lines: &[&str], line_offsets: &[usize]) -> Vec<Heading> {
         if let Some((level, text)) = parse_atx_heading(line) {
             headings.push(Heading {
                 level,
-                title: text,
+                title: heading_label(text),
                 start: line_offsets[index],
                 previous_end: preceding_section_end(line_offsets[index]),
             });
@@ -178,7 +183,7 @@ fn scan_headings(lines: &[&str], line_offsets: &[usize]) -> Vec<Heading> {
             if !next.is_empty() && next.chars().all(|character| character == '=') {
                 headings.push(Heading {
                     level: 1,
-                    title: line.trim().to_owned(),
+                    title: heading_label(line.trim()),
                     start: line_offsets[index],
                     previous_end: preceding_section_end(line_offsets[index]),
                 });
@@ -188,7 +193,7 @@ fn scan_headings(lines: &[&str], line_offsets: &[usize]) -> Vec<Heading> {
             if !next.is_empty() && next.chars().all(|character| character == '-') {
                 headings.push(Heading {
                     level: 2,
-                    title: line.trim().to_owned(),
+                    title: heading_label(line.trim()),
                     start: line_offsets[index],
                     previous_end: preceding_section_end(line_offsets[index]),
                 });
@@ -201,7 +206,7 @@ fn scan_headings(lines: &[&str], line_offsets: &[usize]) -> Vec<Heading> {
     headings
 }
 
-fn parse_atx_heading(line: &str) -> Option<(usize, String)> {
+fn parse_atx_heading(line: &str) -> Option<(usize, &str)> {
     if !line.starts_with('#') {
         return None;
     }
@@ -213,8 +218,41 @@ fn parse_atx_heading(line: &str) -> Option<(usize, String)> {
     if !rest.starts_with(char::is_whitespace) {
         return None;
     }
-    let text = rest.trim().trim_end_matches('#').trim_end().to_owned();
+    let text = rest.trim().trim_end_matches('#').trim_end();
     (!text.is_empty()).then_some((level, text))
+}
+
+fn heading_label(title: &str) -> String {
+    // Include one more Unicode scalar beyond the budget to distinguish a
+    // complete word from a cut inside a potentially huge unbroken token.
+    let sample = take_utf16(title, MAX_HEADING_CHARS + 2);
+    if sample.len() == title.len() && utf16_len(sample) <= MAX_HEADING_CHARS {
+        return title.to_owned();
+    }
+    let limit = take_utf16(sample, MAX_HEADING_CHARS - 1).len();
+    let end = sample
+        .split_word_bound_indices()
+        .rfind(|(start, _)| *start <= limit)
+        .map_or(0, |(start, _)| start);
+    format!("{}…", sample[..end].trim_end())
+}
+
+/// Keep the nearest complete ancestor labels. Reserve room for an elision
+/// marker whenever there are more outer levels to consider.
+fn heading_scope(ancestors: &[&str]) -> Option<String> {
+    if ancestors.is_empty() {
+        return None;
+    }
+    let mut used = 0;
+    for (index, title) in ancestors.iter().enumerate().rev() {
+        let separator = if used == 0 { 0 } else { 2 };
+        let marker = if index == 0 { 0 } else { 3 }; // "…::"
+        used += separator + utf16_len(title);
+        if used + marker > MAX_SCOPE_CHARS {
+            return Some(format!("…::{}", ancestors[index + 1..].join("::")));
+        }
+    }
+    Some(ancestors.join("::"))
 }
 
 fn preceding_section_end(heading_start: usize) -> usize {
@@ -230,7 +268,7 @@ fn markdown_metadata(section: &Section<'_>) -> EntityMetadata {
             .as_ref()
             .map(|heading| heading.title.clone()),
         level: section.heading.as_ref().map(|heading| heading.level),
-        scope: (!section.ancestors.is_empty()).then(|| section.ancestors.join("::")),
+        scope: heading_scope(&section.ancestors),
     })
 }
 
@@ -470,6 +508,54 @@ mod tests {
             covered = range.end_byte_offset();
         }
         output
+    }
+
+    #[test]
+    fn oversized_heading_metadata_is_bounded_without_trimming_the_source() {
+        let token = "x".repeat(70_000);
+        for (text, level) in [
+            (format!("# {token}\nBody"), 1),
+            (format!("Report 😀 {token}\n---\nBody"), 2),
+        ] {
+            let entities = extract(&text, ChunkOptions::default()).expect("extract");
+            assert!(entities.len() > 1);
+            assert_eq!(covered_content(&entities), text);
+            assert_source_backed(&text, &entities);
+            for entity in entities {
+                let Some(EntityMetadata::Markdown(metadata)) = entity.metadata else {
+                    panic!("Markdown heading")
+                };
+                let heading = metadata.heading.expect("title");
+                assert_eq!(metadata.level, Some(level));
+                assert!(heading.encode_utf16().count() <= 512);
+                assert!(heading.ends_with('…'));
+                assert!(!heading.contains('x'), "no partial token in the FTS prefix");
+                if level == 2 {
+                    assert!(heading.starts_with("Report 😀"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn oversized_heading_scope_preserves_nearest_ancestors_and_unicode() {
+        let title = "😀".repeat(256);
+        let text = format!("# {title}\n## {title}\n### Parent\n#### Leaf\nBody");
+        let entities = extract(&text, ChunkOptions::default()).expect("extract");
+        assert_eq!(entities.len(), 4);
+        assert_source_backed(&text, &entities);
+        let Some(EntityMetadata::Markdown(first)) = &entities[0].metadata else {
+            panic!("root heading")
+        };
+        assert_eq!(first.heading.as_deref(), Some(title.as_str()));
+        let Some(EntityMetadata::Markdown(leaf)) = &entities[3].metadata else {
+            panic!("leaf heading")
+        };
+        assert_eq!(leaf.level, Some(4));
+        assert_eq!(leaf.heading.as_deref(), Some("Leaf"));
+        let scope = leaf.scope.as_deref().expect("ancestor scope");
+        assert!(scope.encode_utf16().count() <= 1_024);
+        assert_eq!(scope, format!("…::{title}::Parent"));
     }
 
     #[test]

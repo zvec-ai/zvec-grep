@@ -1267,9 +1267,11 @@ fn prepare_fragments(
     entities: &[Entity],
     max_chars: Option<usize>,
 ) -> Result<Vec<PreparedFragment>, EngineError> {
+    let aligned = super::fts::aligned_bodies(entities)?;
     entities
         .iter()
         .flat_map(|entity| {
+            let aligned = &aligned;
             entity.fragments().iter().map(move |fragment| {
                 let content = match (fragment.range.clone(), entity.content()) {
                     (Range::Full, content) => Cow::Borrowed(content),
@@ -1294,7 +1296,7 @@ fn prepare_fragments(
                     model: String::new(),
                     entity_id: entity.id().clone(),
                     fragment_id: fragment.id.clone(),
-                    fts_text: lexical_text(&content, entity.metadata()),
+                    fts_text: lexical_text(aligned.get(&fragment.id).unwrap_or(&content), entity.metadata()),
                     embedding_content: vector_content_for_fragment(
                         &content,
                         entity.metadata(),

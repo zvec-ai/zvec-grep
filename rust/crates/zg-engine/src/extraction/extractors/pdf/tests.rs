@@ -83,6 +83,7 @@ async fn pdf_native_layout_smoke() {
         .expect("valid test fixture");
     let entities = extract(&result, ChunkOptions::default()).expect("valid test fixture");
     assert!(!entities.is_empty());
+    assert_pdf_windows(&result, &entities);
     if let Some(output) = std::env::var_os("ZG_PDF_OUTPUT") {
         let output = std::path::PathBuf::from(output);
         std::fs::create_dir_all(&output).expect("valid test fixture");
@@ -308,6 +309,26 @@ fn pdf_markdown_fragments_retain_exact_utf8_source_mapping() {
                 .page_numbers(),
             expected_pages
         );
+    }
+}
+
+#[test]
+fn long_pdf_titles_stay_in_the_source_without_multiplying_in_metadata() {
+    let title = format!("# Report {}\n\n", "x".repeat(70_000));
+    let source = source(&[
+        (115, &title),
+        (116, "Regional data.\n\n"),
+        (117, "Conclusion."),
+    ]);
+    let entities = extract(&source, ChunkOptions::default()).expect("extract");
+    assert_pdf_windows(&source, &entities);
+    assert!(entities.len() > 2);
+    for entity in entities {
+        let Some(EntityMetadata::Markdown(metadata)) = entity.metadata else {
+            panic!("expected Markdown title")
+        };
+        assert_eq!(metadata.heading.as_deref(), Some("Report…"));
+        assert_eq!(metadata.level, Some(1));
     }
 }
 
