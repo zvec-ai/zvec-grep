@@ -1200,33 +1200,130 @@ mod tests {
         );
     }
 
-    type PostPinBarrierPair = (
-        std::sync::Arc<std::sync::Barrier>,
-        std::sync::Arc<std::sync::Barrier>,
-    );
-    type PostPinBarrierMap = std::collections::HashMap<PathBuf, PostPinBarrierPair>;
+    /// Timeout-bounded, panic-safe synchronization gate between the production `read_media_async`
+    /// pin hook and the test driver (S04 P2: prevents hangs if either side fails or panics early).
+    struct PostPinGate {
+        state: std::sync::Mutex<PostPinGateState>,
+        cvar: std::sync::Condvar,
+    }
+
+    #[derive(Default)]
+    struct PostPinGateState {
+        entered: bool,
+        released: bool,
+    }
+
+    impl PostPinGate {
+        fn new() -> Self {
+            Self {
+                state: std::sync::Mutex::new(PostPinGateState::default()),
+                cvar: std::sync::Condvar::new(),
+            }
+        }
+
+        fn reader_enter_and_wait(&self, timeout: std::time::Duration) {
+            let mut st = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            st.entered = true;
+            self.cvar.notify_all();
+            let deadline = std::time::Instant::now() + timeout;
+            while !st.released {
+                let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now())
+                else {
+                    break;
+                };
+                if remaining.is_zero() {
+                    break;
+                }
+                let (guard, res) = self
+                    .cvar
+                    .wait_timeout(st, remaining)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                st = guard;
+                if res.timed_out() {
+                    break;
+                }
+            }
+        }
+
+        fn wait_for_reader_entered(&self, timeout: std::time::Duration) -> bool {
+            let mut st = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let deadline = std::time::Instant::now() + timeout;
+            while !st.entered {
+                let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now())
+                else {
+                    return false;
+                };
+                if remaining.is_zero() {
+                    return false;
+                }
+                let (guard, res) = self
+                    .cvar
+                    .wait_timeout(st, remaining)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                st = guard;
+                if res.timed_out() {
+                    return st.entered;
+                }
+            }
+            true
+        }
+
+        fn release(&self) {
+            let mut st = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            st.released = true;
+            self.cvar.notify_all();
+        }
+    }
+
+    struct PostPinGateGuard {
+        blobs_dir: PathBuf,
+        gate: std::sync::Arc<PostPinGate>,
+    }
+
+    impl Drop for PostPinGateGuard {
+        fn drop(&mut self) {
+            self.gate.release();
+            if let Some(map_lock) = POST_PIN_BARRIERS.get() {
+                let mut map = map_lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                map.remove(&self.blobs_dir);
+            }
+        }
+    }
+
+    type PostPinBarrierMap = std::collections::HashMap<PathBuf, std::sync::Arc<PostPinGate>>;
 
     static POST_PIN_BARRIERS: std::sync::OnceLock<std::sync::Mutex<PostPinBarrierMap>> =
         std::sync::OnceLock::new();
 
     pub(super) fn fire_post_pin_barrier(blobs_dir: &std::path::Path) {
-        let pair = {
+        let gate = {
             let map = POST_PIN_BARRIERS
                 .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
                 .lock()
-                .expect("barrier map lock");
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             map.get(blobs_dir).cloned()
         };
-        if let Some((entered, release)) = pair {
-            entered.wait();
-            release.wait();
+        if let Some(gate) = gate {
+            gate.reader_enter_and_wait(std::time::Duration::from_secs(10));
         }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[allow(clippy::too_many_lines)]
     async fn s04_real_read_media_async_pin_survives_interleaved_replace_and_production_gc() {
-        use std::sync::{Arc, Barrier};
+        use std::sync::Arc;
+        use std::time::Duration;
 
         use crate::pipelines::indexed_search::writer::{WriterContexts, WriterSession};
         use crate::storage::blobs::run_workspace_blob_gc;
@@ -1345,16 +1442,20 @@ mod tests {
         let writers = WriterContexts::default();
         let registration = writers.register(WriterSession::new(store, Vec::new(), ws, writer_lock), true);
 
-        // Register real barrier inside production `read_media_from_storage()` right after
-        // acquiring `pin_blob()` + validating snapshot revision, BEFORE `blob_store.read_blob()`.
-        let entered = Arc::new(Barrier::new(2));
-        let release = Arc::new(Barrier::new(2));
+        // Register real timeout-bounded gate inside production `read_media_from_storage()` right
+        // after acquiring `pin_blob()` + validating snapshot revision, BEFORE `blob_store.read_blob()`.
+        // Drop guard guarantees release & cleanup even if any assertion panics mid-test (S04 P2).
+        let gate = Arc::new(PostPinGate::new());
         let blobs_dir = blob_store.blobs_dir().to_path_buf();
         POST_PIN_BARRIERS
             .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
             .lock()
-            .expect("lock")
-            .insert(blobs_dir.clone(), (Arc::clone(&entered), Arc::clone(&release)));
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(blobs_dir.clone(), Arc::clone(&gate));
+        let gate_guard = PostPinGateGuard {
+            blobs_dir: blobs_dir.clone(),
+            gate: Arc::clone(&gate),
+        };
 
         let opts_old = ReadMediaOptions {
             root: Some(root.clone()),
@@ -1369,10 +1470,17 @@ mod tests {
             read_media_async(reader_opts, None, Some(&reader_writers)).await
         });
 
-        // Wait until production `read_media_async()` has acquired its production `pin_blob()`!
-        tokio::task::spawn_blocking(move || entered.wait())
-            .await
-            .expect("wait entered");
+        // Wait (with bounded timeout) until production `read_media_async()` has acquired its production `pin_blob()`!
+        let wait_gate = Arc::clone(&gate);
+        let entered = tokio::task::spawn_blocking(move || {
+            wait_gate.wait_for_reader_entered(Duration::from_secs(5))
+        })
+        .await
+        .expect("wait entered");
+        assert!(
+            entered,
+            "S04: timed out waiting for production read_media_async() to enter post-pin gate"
+        );
 
         // Interleave a REAL file replacement on the active writer store (rev2 drops `sha_old`,
         // references `sha_new`) followed by REAL production `run_workspace_blob_gc`!
@@ -1439,22 +1547,14 @@ mod tests {
             "S04: pinned old blob must survive on disk during active read_media_async()"
         );
 
-        // Resume production `read_media_async()` and assert old-snapshot read SUCCEEDS!
-        tokio::task::spawn_blocking(move || release.wait())
+        // Resume production `read_media_async()` and remove barrier hook via Drop guard before fresh read.
+        drop(gate_guard);
+        let read_res = tokio::time::timeout(Duration::from_secs(5), reader_task)
             .await
-            .expect("wait release");
-        let read_res = reader_task
-            .await
+            .expect("reader task finishes promptly")
             .expect("join reader")
             .expect("S04: in-flight read_media_async() MUST succeed on pinned old snapshot");
         assert_eq!(read_res.bytes, png_old);
-
-        // Remove barrier hook before subsequent fresh read.
-        POST_PIN_BARRIERS
-            .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
-            .lock()
-            .expect("lock")
-            .remove(&blobs_dir);
 
         // After in-flight reader finishes and drops its production pin, production GC MUST sweep `sha_old`!
         let gc_after_read = run_workspace_blob_gc(&layout, layout.index_dir(), &published_rev2)
