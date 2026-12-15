@@ -414,6 +414,33 @@ fn classify(
     stored: &StoredPendingRef,
     caches: &mut RuleCaches,
 ) -> crate::EngineResult<Outcome> {
+    let outcome = classify_reference(store, snapshot, stored, caches)?;
+    if is_getter_read(stored)
+        && let Outcome::Resolved { resolution, .. } = &outcome
+        && !snapshot
+            .entity_record(&resolution.target_id)
+            .is_some_and(|record| record.is_getter)
+    {
+        return Ok(Outcome::Failed);
+    }
+    Ok(outcome)
+}
+
+fn is_getter_read(stored: &StoredPendingRef) -> bool {
+    stored
+        .reference
+        .metadata
+        .get("getterRead")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+}
+
+fn classify_reference(
+    store: &IndexStore,
+    snapshot: &ResolutionSnapshot,
+    stored: &StoredPendingRef,
+    caches: &mut RuleCaches,
+) -> crate::EngineResult<Outcome> {
     if stored.reference.ref_kind == GraphEdgeKind::Declares {
         // Binding evidence for `resolve_receiver_typed`, not a call site: the
         // bound variable name must never reach the name-index lookup below.
@@ -1097,9 +1124,11 @@ fn spells_a_scope(stored: &StoredPendingRef) -> bool {
 /// A construction site keeps type candidates: building a value is the one call
 /// where naming a type is correct. The two forms differ. A call initializing a
 /// value (`auto x = X(1)`, and every `new X()` in a language whose classes the
-/// index does not mint constructors for) keeps them; C and C++ `new X()`
-/// builds through a constructor entity, so a type candidate there is the class
-/// the source never names.
+/// index does not mint constructors for) keeps them; C and C++ `new X()` builds
+/// through a constructor entity, so a type candidate there is the class the
+/// source never names. A C++ class template spelling (`scan_data<T...>()`) is
+/// a specialization rather than the indexed template entity, so its type
+/// candidate does not answer that value construction.
 ///
 /// Missing type evidence keeps the candidate: the gate never discards on
 /// information the index does not carry.
@@ -1113,6 +1142,25 @@ fn callable_targets<'s>(
         return hits;
     }
     if let Some(site) = construction_site(stored) {
+        if site == "value" && stored.language == "cpp" {
+            // A C++ call initializing a value may name a factory function or
+            // a constructor. A class template spelling (`scan_data<T...>()`)
+            // names a specialization rather than the indexed template entity,
+            // so its type candidate does not answer.
+            let templated = stored
+                .reference
+                .metadata
+                .get("rawText")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|raw| raw.contains('<'));
+            return hits
+                .into_iter()
+                .filter(|hit| {
+                    is_construction_target(hit)
+                        && !(templated && hit.symbol_type.is_some_and(is_type_scope))
+                })
+                .collect();
+        }
         let type_answers = site == "value" || !matches!(stored.language.as_str(), "c" | "cpp");
         if type_answers {
             return hits
@@ -1121,7 +1169,9 @@ fn callable_targets<'s>(
                 .collect();
         }
         // C and C++ `new X()` builds through the constructor the index mints
-        // under `X::X`, so the class itself cannot answer the call. The
+        // under `X::X`, so the class itself cannot answer the call. The same
+        // holds for C++ functional construction (`auto x = X()`): when the
+        // class has no constructor entity the site has no call target. The
         // bare-call rule stays off too: it guards against borrowing a member of
         // the enclosing class, while a construction names its own type.
         return hits

@@ -121,6 +121,7 @@ fn callee_text_of(node: Node<'_>, source: &[u8]) -> Option<String> {
 /// the resolver evaluates the same way it evaluates a loop variable.
 fn callee_of(node: Node<'_>, source: &[u8]) -> Option<(String, Option<String>, String)> {
     let callee = callee_text_of(node, source)?;
+    let raw = callee_with_template_arguments(node, source).unwrap_or_else(|| callee.clone());
     let normalized = callee.replace("->", ".");
     let normalized = normalize_super_call(&normalized);
     // `<button />` is one of the language's own elements, not a call to a
@@ -136,7 +137,7 @@ fn callee_of(node: Node<'_>, source: &[u8]) -> Option<(String, Option<String>, S
     }
     if normalized.len() <= MAX_CALLEE_TEXT_CHARS && is_identifier_like(&normalized) {
         let (ref_name, receiver_name) = split_callee_name(&normalized);
-        return Some((ref_name, receiver_name, callee));
+        return Some((ref_name, receiver_name, raw));
     }
     // A receiver written as a chain or a call (`factory().run`, `a.b.c`) is
     // read structurally: the grammar's own fields say which part is the
@@ -145,11 +146,25 @@ fn callee_of(node: Node<'_>, source: &[u8]) -> Option<(String, Option<String>, S
         let structured = normalize_super_call(&structured);
         if structured.len() <= MAX_CALLEE_TEXT_CHARS && is_identifier_like(&structured) {
             let (ref_name, receiver_name) = split_callee_name(&structured);
-            return Some((ref_name, receiver_name, callee));
+            return Some((ref_name, receiver_name, raw));
         }
     }
     let (ref_name, receiver_name) = cpp_member_callee(node, source)?;
-    Some((ref_name, Some(receiver_name), callee))
+    Some((ref_name, Some(receiver_name), raw))
+}
+
+/// The callee to record as written when C++ template arguments qualify it
+/// (`scan_data<T...>()`). The identifier gate reads the stripped name, while
+/// the raw spelling keeps the qualification the resolver uses to tell a
+/// template specialization from a plain class construction.
+fn callee_with_template_arguments(node: Node<'_>, source: &[u8]) -> Option<String> {
+    for field in CALLEE_FIELDS {
+        if let Some(target) = node.child_by_field_name(field) {
+            return (target.kind() == "template_function")
+                .then(|| node_text(target, source).to_owned());
+        }
+    }
+    None
 }
 
 /// Reads a C# `invocation_expression` callee whose spelling contains syntax the
@@ -362,8 +377,37 @@ fn cpp_member_callee(node: Node<'_>, source: &[u8]) -> Option<(String, String)> 
     }
     let field = function.child_by_field_name("field")?;
     let argument = function.child_by_field_name("argument")?;
-    let receiver = cpp_receiver_path(argument, source)?;
+    let receiver =
+        cpp_receiver_path(argument, source).or_else(|| cpp_temporary_receiver(argument, source))?;
     Some((node_text(field, source).to_owned(), receiver))
+}
+
+/// Prefix of a receiver that names the temporary a construction builds
+/// (`C().g()`): the spelling is a type the resolver materializes in the call's
+/// scope rather than a binding to look up.
+const CONSTRUCTION_RECEIVER_MARKER: &str = "construct:(";
+
+fn cpp_construction_receiver(name: &str) -> String {
+    format!("{CONSTRUCTION_RECEIVER_MARKER}{name})")
+}
+
+/// A call-shaped receiver (`C().g()`) names the temporary its construction
+/// builds. The callee's spelling answers as the constructed type; a receiver
+/// whose call names a factory stays unresolved rather than guessed.
+fn cpp_temporary_receiver(node: Node<'_>, source: &[u8]) -> Option<String> {
+    if node.kind() != "call_expression" {
+        return None;
+    }
+    let function = node.child_by_field_name("function")?;
+    let name = match function.kind() {
+        "identifier" | "qualified_identifier" => node_text(function, source).trim().to_owned(),
+        "template_function" => node_text(function.child_by_field_name("name")?, source).to_owned(),
+        _ => return None,
+    };
+    if name.is_empty() || !is_identifier_like(&name) {
+        return None;
+    }
+    Some(cpp_construction_receiver(&name))
 }
 
 /// Joins a Java `method_invocation`'s `object` and `name` fields back into
@@ -669,6 +713,23 @@ fn visit_for_calls(
                 column,
             );
         }
+    } else if matches!(format, FileFormat::TypeScript | FileFormat::JavaScript)
+        && node.kind() == "member_expression"
+        && is_getter_read_site(node)
+        && let Some(property) = node.child_by_field_name("property")
+        && property.kind() == "property_identifier"
+        && let Some(path) = member_expression(node, source)
+        && let Some((receiver, name)) = path.rsplit_once('.')
+    {
+        let position = property.start_position();
+        context.add_accessor_read_edge(
+            owner_index,
+            name,
+            Some(receiver),
+            Some(node_text(node, source)),
+            position.row + 1,
+            position.column,
+        );
     } else if node.kind() == "compound_literal_expression"
         && let Some((name, position)) = constructed_type_name(node, source)
     {
@@ -781,6 +842,35 @@ fn java_constructor_target<'tree>(
             Some((target, node_text(target, source).to_owned()))
         }
         _ => None,
+    }
+}
+
+/// Whether a TS/JS member expression is a value read (`obj.value`), not a
+/// method call's callee, a write target, or a type-only spelling.
+fn is_getter_read_site(node: Node<'_>) -> bool {
+    let Some(property) = node.child_by_field_name("property") else {
+        return false;
+    };
+    if property.kind() != "property_identifier" {
+        return false;
+    }
+    let Some(parent) = node.parent() else {
+        return false;
+    };
+    match parent.kind() {
+        "call_expression" => parent.child_by_field_name("function") != Some(node),
+        "new_expression" => parent.child_by_field_name("constructor") != Some(node),
+        "assignment_expression" | "augmented_assignment_expression" => {
+            parent.child_by_field_name("left") != Some(node)
+        }
+        "update_expression"
+        | "delete_expression"
+        | "import_statement"
+        | "export_statement"
+        | "type_annotation"
+        | "type_alias_declaration"
+        | "interface_declaration" => false,
+        _ => true,
     }
 }
 

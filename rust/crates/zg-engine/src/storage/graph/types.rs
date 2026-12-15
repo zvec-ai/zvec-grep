@@ -47,6 +47,9 @@ pub(crate) struct NameIndexEntry {
     /// Java constructor signature, distinct from a method named after its class.
     /// Derived for the in-memory snapshot; no extra persisted field.
     pub is_constructor: bool,
+    /// JavaScript/TypeScript `get name()` accessor. Derived from the signature
+    /// for the in-memory snapshot; no extra persisted field.
+    pub is_getter: bool,
     /// C# `partial` type declaration, distinct from unrelated same-named types
     /// in other files. Derived for the in-memory snapshot; no extra persisted
     /// field.
@@ -99,6 +102,7 @@ pub(crate) struct EntityRecord {
     pub is_exported: bool,
     pub arity: Option<u32>,
     pub is_declaration: bool,
+    pub is_getter: bool,
 }
 
 /// One import statement of a file as the resolver sees it: the extracted

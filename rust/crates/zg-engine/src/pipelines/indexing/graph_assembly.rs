@@ -152,6 +152,10 @@ fn file_pending_refs(
                 // whether the language builds through a constructor instead.
                 metadata.insert("constructs".to_owned(), serde_json::json!(site));
             }
+            if reference.accessor_read {
+                // A property read is a call only when the member is an accessor.
+                metadata.insert("getterRead".to_owned(), serde_json::json!(true));
+            }
             if let Some(end) = reference.scope_end {
                 // A block- or loop-scoped declaration stops standing for its
                 // name at this position: a later call through the name reads
@@ -391,6 +395,7 @@ mod tests {
             scope_end: None,
             arity: None,
             constructs: Constructs::None,
+            accessor_read: false,
             line: 1,
             column: 20,
         });
