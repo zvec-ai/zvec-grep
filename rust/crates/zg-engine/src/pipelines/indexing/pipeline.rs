@@ -1545,7 +1545,7 @@ fn prepare_fragments(
         .collect()
 }
 
-fn lexical_text(content: &Content, metadata: Option<&EntityMetadata>) -> String {
+pub(crate) fn lexical_text(content: &Content, metadata: Option<&EntityMetadata>) -> String {
     let mut output = String::new();
     if let Some(metadata) = metadata {
         match metadata {

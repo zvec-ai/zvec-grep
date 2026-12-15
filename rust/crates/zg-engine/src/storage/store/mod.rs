@@ -48,6 +48,7 @@ static STORES: OnceLock<StoreRegistry> = OnceLock::new();
 struct SharedStore {
     state: Mutex<StoreState>,
     schema: Vec<EmbeddingModelInfo>,
+    fts: crate::domain::FtsConfig,
     read_only: bool,
     graph_enabled: bool,
     // The native handles must close before the operating-system lock is released.
@@ -270,6 +271,7 @@ impl IndexStore {
                 closed: false,
             }),
             schema: schema.embeddings,
+            fts: schema.fts,
             read_only,
             graph_enabled,
             _lock: lock,
@@ -305,6 +307,11 @@ impl IndexStore {
         }
         registry.remove(&path);
         Ok(())
+    }
+
+    pub(crate) fn fts_config(&self) -> Option<crate::domain::FtsConfig> {
+        let guard = self.shared.lock().ok()?;
+        guard.as_ref().map(|shared| shared.fts.clone())
     }
 
     fn shared(&self) -> EngineResult<Arc<SharedStore>> {

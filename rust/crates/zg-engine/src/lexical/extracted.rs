@@ -2,6 +2,7 @@
 use super::{
     LexicalMatch, LexicalMatchBuilder, LexicalSearchRequest, MatchSink, RegexMatcher,
     build_matcher, build_searcher, check_cancelled, load_patterns,
+    search_extracted_inverted_with_exclusions,
 };
 use crate::EngineError;
 use std::{
@@ -83,9 +84,20 @@ impl ExtractedMatcher {
             count_truncated: &self.truncated,
             excluded_ranges,
         };
-        build_searcher(&self.request)
-            .search_slice(&self.matcher, text.as_bytes(), &mut sink)
-            .map_err(|e| EngineError::from_io("search extracted PDF text", &e))?;
+        if self.request.options.matching.invert_match && !excluded_ranges.is_empty() {
+            search_extracted_inverted_with_exclusions(
+                &self.matcher,
+                &self.request,
+                text,
+                excluded_ranges,
+                &mut sink,
+            )
+            .map_err(|e| EngineError::from_io("search extracted Word text", &e))?;
+        } else {
+            build_searcher(&self.request)
+                .search_slice(&self.matcher, text.as_bytes(), &mut sink)
+                .map_err(|e| EngineError::from_io("search extracted PDF text", &e))?;
+        }
         let count = sink.count;
         check_cancelled(&self.request)?;
         let mut matches = Vec::new();

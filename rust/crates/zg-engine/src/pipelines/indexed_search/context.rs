@@ -317,6 +317,23 @@ fn context_group_limit(limit: Option<usize>, group_count: usize) -> usize {
     })
 }
 
+#[cfg(test)]
+pub(super) fn context_item_from_hit_for_test(
+    hit: &SearchHit,
+    workspace_root: &Path,
+    group_id: &str,
+    query: &str,
+) -> Result<ContextItem, EngineError> {
+    let group = NormalizedContextGroup {
+        id: group_id.to_owned(),
+        query: query.to_owned(),
+        role: ContextQueryGroupRole::Primary,
+        routes: Vec::new(),
+        route_group_ids: Vec::new(),
+    };
+    context_item_from_hit(hit, workspace_root, None, None, &group)
+}
+
 #[allow(clippy::too_many_lines)]
 fn context_item_from_hit(
     hit: &SearchHit,
@@ -363,7 +380,7 @@ fn context_item_from_hit(
                         && existing.fragment_id == ev.fragment_id
                         && existing.query == ev.query
                 });
-                if !duplicate && word_ev.retrieval_evidence.len() < 32 {
+                if !duplicate {
                     word_ev.retrieval_evidence.push(ev);
                 }
             }
@@ -388,12 +405,10 @@ fn context_item_from_hit(
         &media_focus_spans,
     );
     if is_word {
-        // Preserve unique media references from genuinely aggregated Word siblings (capped per item).
-        const MAX_MERGED_SHARED_MEDIA: usize = 16;
+        // D22 / T23: Losslessly preserve ALL unique media references from genuinely aggregated Word
+        // siblings on `ContextItem`; delivery-layer attachment and serialized byte budgets handle
+        // explicit omission reporting and recoverable handle issuance!
         for covered in &hit.covered_hits {
-            if media.len() >= MAX_MERGED_SHARED_MEDIA {
-                break;
-            }
             let covered_media = crate::api::media::context_media_for_entity(
                 media_signer,
                 &covered.file,
@@ -401,9 +416,6 @@ fn context_item_from_hit(
                 &[],
             );
             for item in covered_media {
-                if media.len() >= MAX_MERGED_SHARED_MEDIA {
-                    break;
-                }
                 if !media
                     .iter()
                     .any(|existing| existing.occurrence_id == item.occurrence_id)

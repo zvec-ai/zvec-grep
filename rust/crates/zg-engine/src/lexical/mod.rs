@@ -397,11 +397,23 @@ fn search_paths_parallel(
 }
 
 fn build_searcher(request: &LexicalSearchRequest) -> grep::searcher::Searcher {
+    build_searcher_with_overrides(
+        request,
+        request.options.matching.invert_match,
+        request.options.matching.stop_on_nonmatch,
+    )
+}
+
+fn build_searcher_with_overrides(
+    request: &LexicalSearchRequest,
+    invert_match: bool,
+    stop_on_nonmatch: bool,
+) -> grep::searcher::Searcher {
     let options = &request.options.matching;
     SearcherBuilder::new()
         .multi_line(options.multiline)
-        .invert_match(options.invert_match)
-        .stop_on_nonmatch(options.stop_on_nonmatch)
+        .invert_match(invert_match)
+        .stop_on_nonmatch(stop_on_nonmatch)
         .line_terminator(if options.crlf {
             grep::matcher::LineTerminator::crlf()
         } else {
@@ -837,6 +849,122 @@ impl Sink for MatchSink<'_, '_> {
         }
         Ok(true)
     }
+}
+
+fn search_extracted_inverted_with_exclusions(
+    matcher: &RegexMatcher,
+    request: &LexicalSearchRequest,
+    text: &str,
+    excluded_ranges: &[std::ops::Range<usize>],
+    sink: &mut MatchSink<'_, '_>,
+) -> io::Result<()> {
+    // 1. Run a forward pass with `excluded_ranges` filtering FIRST so synthetic Word table framing
+    //    separators (`| `, ` | `, ` |`) never mark a line as matched before inversion (D04).
+    struct ForwardMatchedLines<'a> {
+        signal: Option<&'a tokio_util::sync::CancellationToken>,
+        matcher: &'a RegexMatcher,
+        excluded_ranges: &'a [std::ops::Range<usize>],
+        matched_lines: std::collections::BTreeSet<usize>,
+    }
+
+    impl Sink for ForwardMatchedLines<'_> {
+        type Error = io::Error;
+
+        fn matched(
+            &mut self,
+            _searcher: &grep::searcher::Searcher,
+            matched: &SinkMatch<'_>,
+        ) -> Result<bool, Self::Error> {
+            if self
+                .signal
+                .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
+            {
+                return Ok(false);
+            }
+            let bytes = matched.bytes();
+            let base_line = matched
+                .line_number()
+                .and_then(|line| usize::try_from(line).ok())
+                .ok_or_else(|| io::Error::other("search match has no representable line number"))?;
+            let base_offset =
+                usize::try_from(matched.absolute_byte_offset()).map_err(io::Error::other)?;
+            self.matcher
+                .find_iter(bytes, |found| {
+                    if overlaps_excluded(
+                        self.excluded_ranges,
+                        base_offset + found.start(),
+                        base_offset + found.end(),
+                    ) {
+                        return true;
+                    }
+                    let start_line_delta = bytes[..found.start()]
+                        .split(|b| *b == b'\n')
+                        .count()
+                        .saturating_sub(1);
+                    let end_excl = if found.end() > found.start()
+                        && bytes[found.end() - 1] == b'\n'
+                    {
+                        found.end() - 1
+                    } else {
+                        found.end()
+                    };
+                    let end_line_delta = bytes[..end_excl]
+                        .split(|b| *b == b'\n')
+                        .count()
+                        .saturating_sub(1);
+                    for delta in start_line_delta..=end_line_delta {
+                        self.matched_lines.insert(base_line + delta);
+                    }
+                    true
+                })
+                .map_err(io::Error::other)?;
+            Ok(true)
+        }
+    }
+
+    let mut forward = ForwardMatchedLines {
+        signal: request.signal.as_ref(),
+        matcher,
+        excluded_ranges,
+        matched_lines: std::collections::BTreeSet::new(),
+    };
+    build_searcher_with_overrides(request, false, false)
+        .search_slice(matcher, text.as_bytes(), &mut forward)?;
+
+    // 2. Emit every line that had ZERO genuine non-synthetic matches, honoring `max_count`,
+    //    `stop_on_nonmatch`, and cancellation identically to ripgrep's inverted line selection.
+    let mut byte_offset = 0usize;
+    let mut recorded_in_entity = false;
+    for (idx, line_bytes) in text.as_bytes().split_inclusive(|b| *b == b'\n').enumerate() {
+        if sink
+            .signal
+            .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
+        {
+            break;
+        }
+        let line_number = idx + 1;
+        if forward.matched_lines.contains(&line_number) {
+            if sink.options.stop_on_nonmatch && (sink.count > 0 || recorded_in_entity) {
+                break;
+            }
+            byte_offset += line_bytes.len();
+            continue;
+        }
+        let selection = grep::matcher::Match::new(0, trim_line_terminator(line_bytes).len());
+        let line_text = std::str::from_utf8(line_bytes).ok();
+        let line_starts = line_text.map(line_byte_offsets).unwrap_or_default();
+        recorded_in_entity = true;
+        if !sink.record(
+            line_text.map(|t| (t, line_starts.as_slice())),
+            line_number,
+            byte_offset,
+            selection,
+        )? {
+            break;
+        }
+        byte_offset += line_bytes.len();
+    }
+    Ok(())
 }
 
 impl MatchSink<'_, '_> {

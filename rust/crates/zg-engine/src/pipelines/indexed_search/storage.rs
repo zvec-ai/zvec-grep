@@ -18,6 +18,11 @@ pub(crate) trait SearchStorage: Send + Sync {
     fn has_indexed_fragments(&self) -> EngineResult<bool> {
         Ok(true)
     }
+    /// Return the workspace's recorded [`FtsConfig`] when available so Word FTS evidence
+    /// verification and shared-evidence aggregation honor the exact index analyzer (D03 / D22).
+    fn fts_config(&self) -> Option<crate::domain::FtsConfig> {
+        None
+    }
     /// Return the subset of `file_ids` corresponding to Phase-1 Word (`.docx`) files by primary-key
     /// lookup without scanning all workspace paths or decoding entity payloads (D27).
     fn filter_word_file_ids(&self, file_ids: &[FileId]) -> EngineResult<HashSet<FileId>> {
@@ -67,6 +72,10 @@ impl SearchStorage for IndexStore {
 
     fn has_indexed_fragments(&self) -> EngineResult<bool> {
         Ok(self.count_fragments()? > 0)
+    }
+
+    fn fts_config(&self) -> Option<crate::domain::FtsConfig> {
+        self.fts_config()
     }
 
     fn filter_word_file_ids(&self, file_ids: &[FileId]) -> EngineResult<HashSet<FileId>> {

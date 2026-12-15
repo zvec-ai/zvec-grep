@@ -971,3 +971,274 @@ async fn s05_cross_workspace_rg_signs_each_workspace_independently() {
     .expect_err("S05: ws_b handle MUST NOT authorize against ws_a");
     assert!(cross_err.message().contains("[media:unauthorized]"));
 }
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn d04_r3_rg_invert_match_ignores_synthetic_table_separators() {
+    use crate::api::context::options::RgOptions;
+    use crate::extraction::{ChunkOptions, WordPreparedSource, extract_word};
+    use std::io::Write;
+
+    let doc_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:tbl>
+      <w:tr>
+        <w:tc><w:p><w:r><w:t>AlphaCell</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>BetaCell</w:t></w:r></w:p></w:tc>
+      </w:tr>
+      <w:tr>
+        <w:tc><w:p><w:r><w:t>GammaCell</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>DeltaCell</w:t></w:r></w:p></w:tc>
+      </w:tr>
+    </w:tbl>
+  </w:body>
+</w:document>"#;
+    let ct = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+</Types>"#;
+    let root_rels = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>"#;
+    let mut cur = std::io::Cursor::new(Vec::new());
+    {
+        let mut zip = zip::ZipWriter::new(&mut cur);
+        let opts = zip::write::SimpleFileOptions::default();
+        zip.start_file("[Content_Types].xml", opts).expect("ct");
+        zip.write_all(ct.as_bytes()).expect("ct");
+        zip.start_file("_rels/.rels", opts).expect("rels");
+        zip.write_all(root_rels.as_bytes()).expect("rels");
+        zip.start_file("word/document.xml", opts).expect("doc");
+        zip.write_all(doc_xml.as_bytes()).expect("doc");
+        zip.finish().expect("finish");
+    }
+    let docx_bytes = cur.into_inner();
+    let parsed = zg_ooxml::parse_docx(&docx_bytes, &zg_ooxml::OoxmlLimits::default()).expect("parse");
+    let prepared = WordPreparedSource {
+        document: parsed.document,
+        pagination: crate::extraction::WordPaginationResult::unavailable(
+            crate::domain::WordPageUnavailableReason::LayoutEngineUnavailable,
+            None,
+            false,
+        ),
+        normalized_images: std::collections::HashMap::new(),
+        rendered_formulas: std::collections::HashMap::new(),
+        derivation_fingerprint: "d04-r3".to_owned(),
+        derived_status: crate::domain::FileDerivedStatus::Complete,
+        warnings: Vec::new(),
+    };
+    let extracted = extract_word(&prepared, ChunkOptions::default(), false).expect("extract");
+
+    let temp = tempfile::tempdir().expect("temp");
+    let root = fs::canonicalize(temp.path()).expect("canon");
+    let docx_path = root.join("table.docx");
+    fs::write(&docx_path, &docx_bytes).expect("write docx");
+
+    let layout = WorkspaceLayout::new(&root).expect("layout");
+    fs::create_dir_all(layout.storage_dir()).expect("mkdir");
+    let fts = FtsConfig::default();
+    let schema = EmbeddingModelInfo::new(
+        ModelInfo::new("test", "m", [ContentKind::Text], 8).expect("model"),
+        3,
+        EmbeddingMetric::Cosine,
+        Some(512),
+        None,
+    )
+    .expect("schema");
+    let store = IndexStore::open(WorkspaceIndexStorageOptions::ReadWrite {
+        graph_enabled: false,
+        storage_path: layout.index_dir().into(),
+        embeddings: vec![schema.clone()],
+        fts: fts.clone(),
+    })
+    .expect("store");
+    let file_id = store
+        .resolve_file_ids(&[PathBuf::from("table.docx")])
+        .expect("fid")[0];
+    let mut entities = Vec::new();
+    let mut frags = Vec::new();
+    for ext in extracted.fragments {
+        let eid = EntityId::new_with_entity_source_map(
+            file_id,
+            &ext.content,
+            &ext.source_range,
+            ext.source_map.as_ref(),
+        )
+        .expect("eid");
+        let mut efrags = Vec::new();
+        for (i, f) in ext.fragments.iter().enumerate() {
+            let fid = FragmentId::new(&eid, u32::try_from(i).expect("idx"));
+            frags.push(IndexedFragment {
+                entity_id: eid.clone(),
+                fragment_id: fid.clone(),
+                model: schema.model().reference(),
+                vector: vec![1.0, 0.0, 0.0],
+                fts_text: String::new(),
+            });
+            efrags.push(EntityFragment {
+                id: fid,
+                range: f.range.clone(),
+                field_origin: f.field_origin,
+                vector_prefix: f.vector_prefix.clone(),
+                embedding_truncated: false,
+            });
+        }
+        entities.push(
+            Entity::new(eid, file_id, ext.source_range, ext.content, ext.metadata, efrags)
+                .expect("ent")
+                .with_source_map(ext.source_map)
+                .expect("map"),
+        );
+    }
+    let meta = fs::metadata(&docx_path).expect("meta");
+    let file_record = FileRecord::new(
+        file_id,
+        SourcePath::new("table.docx").expect("sp"),
+        FileSnapshot {
+            size_bytes: meta.len(),
+            modified_epoch_ms: None,
+            content_hash: Some(crate::utils::sha256_hex(&docx_bytes)),
+        },
+        FileIndexStatus::Indexed {
+            indexed_epoch_ms: 1,
+            entity_count: u64::try_from(entities.len()).expect("u64"),
+        },
+    )
+    .expect("file");
+    store
+        .replace_file(&file_record, &entities, &frags)
+        .expect("replace");
+    store.close().expect("close");
+    let workspace = Workspace::new(
+        &root,
+        layout.clone(),
+        ScanRules::default(),
+        CURRENT_INDEX_VERSION,
+        Some(uuid::Uuid::new_v4().to_string()),
+        1,
+        1,
+        None,
+        IndexState::Enabled(Box::new(
+            IndexDescriptor::new(fts, BTreeMap::new(), BTreeMap::new(), schema, false)
+                .expect("desc"),
+        )),
+    )
+    .expect("ws");
+    write_workspace_manifest(layout.manifest_path(), &workspace).expect("manifest");
+
+    let svc = DirectSearchService::new();
+
+    // 1. Forward `--rg -F '|'`: synthetic table pipes MUST yield 0 hits.
+    let fwd_pipe = svc
+        .context(ContextOptions {
+            root: Some(root.clone()),
+            query: Some("|".to_owned()),
+            rg: true,
+            rg_options: RgOptions {
+                fixed_strings: true,
+                ..RgOptions::default()
+            },
+            ..ContextOptions::default()
+        })
+        .await
+        .expect("fwd pipe");
+    assert!(
+        fwd_pipe.items.is_empty(),
+        "D04: forward `--rg -F '|'` must return 0 hits"
+    );
+
+    // 2. Inverted `--rg -v -F '|'`: synthetic table pipes MUST NOT suppress table rows!
+    let inv_pipe = svc
+        .context(ContextOptions {
+            root: Some(root.clone()),
+            query: Some("|".to_owned()),
+            rg: true,
+            rg_options: RgOptions {
+                fixed_strings: true,
+                invert_match: true,
+                ..RgOptions::default()
+            },
+            ..ContextOptions::default()
+        })
+        .await
+        .expect("inv pipe");
+    let inv_pipe_text: String = inv_pipe.items.iter().map(|i| i.content.as_str()).collect();
+    assert!(
+        inv_pipe_text.contains("AlphaCell") && inv_pipe_text.contains("GammaCell"),
+        "D04-R3: `--rg -v -F '|'` MUST return both table rows (synthetic pipes do not match!): {:?}",
+        inv_pipe.items
+    );
+
+    // 3. Inverted `--rg -v -F 'AlphaCell'`: genuine cell match excludes row 1, keeps row 2!
+    let inv_alpha = svc
+        .context(ContextOptions {
+            root: Some(root.clone()),
+            query: Some("AlphaCell".to_owned()),
+            rg: true,
+            rg_options: RgOptions {
+                fixed_strings: true,
+                invert_match: true,
+                ..RgOptions::default()
+            },
+            ..ContextOptions::default()
+        })
+        .await
+        .expect("inv alpha");
+    let inv_alpha_text: String = inv_alpha.items.iter().map(|i| i.content.as_str()).collect();
+    assert!(
+        !inv_alpha_text.contains("AlphaCell") && inv_alpha_text.contains("GammaCell"),
+        "D04-R3: `--rg -v -F 'AlphaCell'` must exclude row 1 and keep row 2: {inv_alpha_text:?}"
+    );
+
+    // 4. Inverted `--rg -v -F 'AlphaCell | BetaCell'`: cross-cell match over synthetic separator
+    //    is excluded, so BOTH rows remain unmatched and are returned!
+    let inv_cross = svc
+        .context(ContextOptions {
+            root: Some(root.clone()),
+            query: Some("AlphaCell | BetaCell".to_owned()),
+            rg: true,
+            rg_options: RgOptions {
+                fixed_strings: true,
+                invert_match: true,
+                ..RgOptions::default()
+            },
+            ..ContextOptions::default()
+        })
+        .await
+        .expect("inv cross");
+    let inv_cross_text: String = inv_cross.items.iter().map(|i| i.content.as_str()).collect();
+    assert!(
+        inv_cross_text.contains("AlphaCell") && inv_cross_text.contains("GammaCell"),
+        "D04-R3: `--rg -v -F 'AlphaCell | BetaCell'` must return both rows: {inv_cross_text:?}"
+    );
+
+    // 5. Inverted with `max_count = 1`: returns only 1 row (respects line limit!).
+    let inv_limited = svc
+        .context(ContextOptions {
+            root: Some(root),
+            query: Some("|".to_owned()),
+            rg: true,
+            rg_options: RgOptions {
+                fixed_strings: true,
+                invert_match: true,
+                max_count: Some(1),
+                ..RgOptions::default()
+            },
+            ..ContextOptions::default()
+        })
+        .await
+        .expect("inv max_count");
+    let limited_lines: usize = inv_limited
+        .items
+        .iter()
+        .map(|i| i.content.lines().count())
+        .sum();
+    assert_eq!(
+        limited_lines, 1,
+        "D04-R3: `--rg -v -F '|' -m 1` must stop after 1 unmatched row"
+    );
+}
