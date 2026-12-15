@@ -1415,6 +1415,234 @@ fn d25_parenthesized_prose_stays_inline_and_narrow_colorful_legend_preserved() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
+fn d06_d10_d25_r3_nary_hidden_limits_literal_braces_vanished_rad_hyperlinked_formula_and_bicolor_bar()
+{
+    let renderer = LatexRustFormulaRenderer::new();
+
+    // 1. D06: <m:nary> with supHide="1", empty <m:subHide/> (implicit true), limLoc="undOvr" / "subSup",
+    //    unknown limLoc rejection, and literal set braces S={a,b} properly escaped in LaTeX!
+    let d06_body = r#"
+      <w:p><m:oMathPara><m:oMath>
+        <m:nary>
+          <m:naryPr>
+            <m:chr m:val="∑"/>
+            <m:supHide m:val="1"/>
+            <m:limLoc m:val="undOvr"/>
+          </m:naryPr>
+          <m:sub><m:r><m:t>i=1</m:t></m:r></m:sub>
+          <m:sup><m:r><m:t>n</m:t></m:r></m:sup>
+          <m:e><m:r><m:t>x</m:t></m:r></m:e>
+        </m:nary>
+      </m:oMath></m:oMathPara></w:p>
+      <w:p><m:oMathPara><m:oMath>
+        <m:nary>
+          <m:naryPr>
+            <m:chr m:val="∫"/>
+            <m:subHide/>
+            <m:limLoc m:val="subSup"/>
+          </m:naryPr>
+          <m:sub><m:r><m:t>0</m:t></m:r></m:sub>
+          <m:sup><m:r><m:t>1</m:t></m:r></m:sup>
+          <m:e><m:r><m:t>f(t)dt</m:t></m:r></m:e>
+        </m:nary>
+      </m:oMath></m:oMathPara></w:p>
+      <w:p><m:oMathPara><m:oMath>
+        <m:r><m:t>S={a,b}</m:t></m:r>
+      </m:oMath></m:oMathPara></w:p>
+      <w:p><m:oMathPara><m:oMath>
+        <m:nary>
+          <m:naryPr>
+            <m:chr m:val="∑"/>
+            <m:limLoc m:val="bogusMode"/>
+          </m:naryPr>
+          <m:sub><m:r><m:t>i=1</m:t></m:r></m:sub>
+          <m:e><m:r><m:t>x</m:t></m:r></m:e>
+        </m:nary>
+      </m:oMath></m:oMathPara></w:p>
+    "#;
+    let d06_bytes = make_docx(d06_body, None, None, None, "", &[]);
+    let d06_out = parse_docx(&d06_bytes, &OoxmlLimits::default()).expect("parse d06");
+    let d06_formulas: Vec<_> = d06_out
+        .document
+        .blocks
+        .iter()
+        .filter_map(|b| match b {
+            WordBlock::Formula(f) => Some(f),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(d06_formulas.len(), 4);
+
+    // 1a. supHide="1": upper limit `n` MUST be omitted from BOTH linear_text and LaTeX, and render OK!
+    assert_eq!(d06_formulas[0].linear_text, "∑_(i=1) x");
+    assert_eq!(d06_formulas[0].latex_equations, vec![r"\sum\limits_{i=1} x"]);
+    assert!(!d06_formulas[0].has_unsupported_construct);
+    assert!(
+        renderer.render_formula(d06_formulas[0], 2 * 1024 * 1024).is_ok(),
+        "D06: valid nary with supHide=1 + limLoc=undOvr must render cleanly"
+    );
+
+    // 1b. empty <m:subHide/> (ST_OnOff default true): lower limit `0` omitted, limLoc=subSup -> \nolimits!
+    assert_eq!(d06_formulas[1].linear_text, "∫^(1) f(t)dt");
+    assert_eq!(
+        d06_formulas[1].latex_equations,
+        vec![r"\int\nolimits^{1} f(t)dt"]
+    );
+    assert!(!d06_formulas[1].has_unsupported_construct);
+    assert!(
+        renderer.render_formula(d06_formulas[1], 2 * 1024 * 1024).is_ok(),
+        "D06: valid nary with empty <m:subHide/> + limLoc=subSup must render cleanly"
+    );
+
+    // 1c. Literal set braces `S={a,b}`: raw in linear_text, escaped `\{` / `\}` in LaTeX, renders OK!
+    assert_eq!(d06_formulas[2].linear_text, "S={a,b}");
+    assert_eq!(d06_formulas[2].latex_equations, vec![r"S=\{a,b\}"]);
+    assert!(!d06_formulas[2].has_unsupported_construct);
+    assert!(
+        renderer.render_formula(d06_formulas[2], 2 * 1024 * 1024).is_ok(),
+        "D06: escaped literal set braces S=\\{{a,b\\}} must render cleanly"
+    );
+
+    // 1d. Unrecognized limLoc -> marked unsupported and refused by renderer!
+    assert!(d06_formulas[3].has_unsupported_construct);
+    assert!(matches!(
+        renderer.render_formula(d06_formulas[3], 2 * 1024 * 1024),
+        Err(zg_ooxml::FormulaRenderFailure::UnsupportedOmmlConstruct(_))
+    ));
+
+    // 2. D10: Structured `<m:rad>` whose entire operand is vanished (or `<w:del>` deleted) MUST be
+    //    dropped completely (0 formula blocks, 0 `sqrt()` proxy!), while genuinely broken empty
+    //    `<m:rad><m:e/></m:rad>` (no hidden runs) still surfaces as unsupported!
+    let d10_body = r#"
+      <w:p><m:oMathPara><m:oMath>
+        <m:rad><m:e><m:r><w:rPr><w:vanish/></w:rPr><m:t>hidden</m:t></m:r></m:e></m:rad>
+      </m:oMath></m:oMathPara></w:p>
+      <w:p><m:oMathPara><m:oMath>
+        <m:rad><m:e><w:del w:id="1" w:author="a"><m:r><m:t>deleted</m:t></m:r></w:del></m:e></m:rad>
+      </m:oMath></m:oMathPara></w:p>
+      <w:p><m:oMathPara><m:oMath>
+        <m:rad><m:e/></m:rad>
+      </m:oMath></m:oMathPara></w:p>
+    "#;
+    let d10_bytes = make_docx(d10_body, None, None, None, "", &[]);
+    let d10_out = parse_docx(&d10_bytes, &OoxmlLimits::default()).expect("parse d10");
+    let d10_formulas: Vec<_> = d10_out
+        .document
+        .blocks
+        .iter()
+        .filter_map(|b| match b {
+            WordBlock::Formula(f) => Some(f),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        d10_formulas.len(),
+        1,
+        "D10: vanished and deleted <m:rad> MUST emit 0 formula blocks, leaving only genuinely empty malformed <m:rad>: {d10_formulas:?}"
+    );
+    assert!(d10_formulas[0].has_unsupported_construct);
+    assert!(matches!(
+        renderer.render_formula(d10_formulas[0], 2 * 1024 * 1024),
+        Err(zg_ooxml::FormulaRenderFailure::UnsupportedOmmlConstruct(_))
+    ));
+
+    // 3. D25: `<w:p><w:hyperlink r:id="rEqLink"><m:oMath>...</m:oMath></w:hyperlink></w:p>` MUST be
+    //    promoted to display `WordBlock::Formula` with `hyperlink_url` preserved, while a hyperlink
+    //    wrapping prose + `<m:oMath>` stays an inline paragraph!
+    let extra_rels = r#"
+  <Relationship Id="rEqLink" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.com/eq-1" TargetMode="External"/>
+  <Relationship Id="rProseLink" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.com/prose-eq" TargetMode="External"/>
+"#;
+    let d25_body = r#"
+      <w:p>
+        <w:hyperlink r:id="rEqLink">
+          <m:oMath><m:r><m:t>E=mc^2</m:t></m:r></m:oMath>
+        </w:hyperlink>
+      </w:p>
+      <w:p>
+        <w:hyperlink r:id="rEqLink">
+          <m:oMath><m:r><m:t>a+b=c</m:t></m:r></m:oMath>
+        </w:hyperlink>
+        <w:r><w:tab/><w:t>(4.1)</w:t></w:r>
+      </w:p>
+      <w:p>
+        <w:hyperlink r:id="rProseLink">
+          <w:r><w:t>see </w:t></w:r>
+          <m:oMath><m:r><m:t>x</m:t></m:r></m:oMath>
+        </w:hyperlink>
+      </w:p>
+    "#;
+    let d25_bytes = make_docx(d25_body, None, None, None, extra_rels, &[]);
+    let d25_out = parse_docx(&d25_bytes, &OoxmlLimits::default()).expect("parse d25");
+    assert_eq!(d25_out.document.blocks.len(), 3);
+    let WordBlock::Formula(hf0) = &d25_out.document.blocks[0] else {
+        panic!("D25: hyperlink-wrapped standalone <m:oMath> MUST promote to WordBlock::Formula, got {:?}", d25_out.document.blocks[0]);
+    };
+    assert_eq!(hf0.linear_text, "E=mc^2");
+    assert_eq!(hf0.hyperlink_url.as_deref(), Some("https://example.com/eq-1"));
+    assert_eq!(hf0.label, None);
+
+    let WordBlock::Formula(hf1) = &d25_out.document.blocks[1] else {
+        panic!("D25: hyperlink-wrapped standalone <m:oMath> + label MUST promote to WordBlock::Formula");
+    };
+    assert_eq!(hf1.linear_text, "a+b=c");
+    assert_eq!(hf1.label.as_deref(), Some("(4.1)"));
+    assert_eq!(hf1.hyperlink_url.as_deref(), Some("https://example.com/eq-1"));
+
+    let WordBlock::Paragraph(hp2) = &d25_out.document.blocks[2] else {
+        panic!("D25: hyperlink wrapping prose + math must remain inline paragraph");
+    };
+    assert_eq!(hp2.text, "see x");
+    assert_eq!(hp2.hyperlinks.len(), 1);
+    assert_eq!(hp2.hyperlinks[0].text_range, (0, 5));
+
+    // 4. D25 narrow two-color legend / status bar:
+    //    3x120 alternating red/green status bar (2 colors with major-axis transitions) -> preserved!
+    //    3x120 horizontally-constant 2-tone beveled divider (0 major-axis transitions) -> DecorativeSpacer!
+    let mut bicolor = image::RgbaImage::new(120, 3);
+    for x in 0..120u32 {
+        let color = if (x / 20).is_multiple_of(2) {
+            image::Rgba([220, 40, 40, 255])
+        } else {
+            image::Rgba([40, 180, 60, 255])
+        };
+        for y in 0..3u32 {
+            bicolor.put_pixel(x, y, color);
+        }
+    }
+    let mut bicolor_bytes = Vec::new();
+    image::DynamicImage::ImageRgba8(bicolor)
+        .write_to(&mut Cursor::new(&mut bicolor_bytes), image::ImageFormat::Png)
+        .expect("encode bicolor");
+    let kept_bicolor =
+        normalize_embedded_image(&bicolor_bytes, "word/media/status_bar.png", 1024 * 1024)
+            .expect("D25: 3x120 red/green status bar with spatial transitions must be preserved");
+    assert_eq!((kept_bicolor.width, kept_bicolor.height), (120, 3));
+
+    let mut beveled_rule = image::RgbaImage::new(120, 3);
+    for x in 0..120u32 {
+        beveled_rule.put_pixel(x, 0, image::Rgba([210, 210, 210, 255]));
+        beveled_rule.put_pixel(x, 1, image::Rgba([110, 110, 110, 255]));
+        beveled_rule.put_pixel(x, 2, image::Rgba([110, 110, 110, 255]));
+    }
+    let mut beveled_bytes = Vec::new();
+    image::DynamicImage::ImageRgba8(beveled_rule)
+        .write_to(&mut Cursor::new(&mut beveled_bytes), image::ImageFormat::Png)
+        .expect("encode beveled");
+    assert!(
+        matches!(
+            normalize_embedded_image(&beveled_bytes, "word/media/divider.png", 1024 * 1024),
+            Err(ImageSkipReason::DecorativeSpacer {
+                width: 120,
+                height: 3
+            })
+        ),
+        "D25: horizontally-constant 2-tone divider rule must still be skipped as DecorativeSpacer"
+    );
+}
+
+#[test]
 fn d26_deleted_row_delta_rollback_preserves_nested_and_surviving_counters() {
     let numbering = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>

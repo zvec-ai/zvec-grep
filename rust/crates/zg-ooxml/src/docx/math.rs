@@ -136,6 +136,17 @@ enum FracKind {
     Skewed,
 }
 
+/// OOXML n-ary operator limit placement (`<m:naryPr><m:limLoc m:val="..."/>`, ECMA-376 §22.1.2.59).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NaryLimLoc {
+    /// No explicit `<m:limLoc>` specified (renderer default).
+    Default,
+    /// Limits placed directly under/over operator (`undOvr` -> `\limits`).
+    UndOvr,
+    /// Limits placed as sub/superscripts beside operator (`subSup` -> `\nolimits`).
+    SubSup,
+}
+
 /// Recursive OMML AST node for clean linearization & LaTeX generation.
 #[derive(Debug, Clone)]
 enum MathNode {
@@ -182,6 +193,7 @@ enum MathNode {
     },
     Nary {
         chr: String,
+        lim_loc: NaryLimLoc,
         sub: Vec<MathNode>,
         sup: Vec<MathNode>,
         base: Vec<MathNode>,
@@ -217,6 +229,9 @@ struct OmmlFrame {
     attrs: HashMap<String, String>,
     children: Vec<OmmlFrame>,
     text: String,
+    /// True if any descendant run or revision subtree inside this frame was filtered out by
+    /// effective-view visibility (`w:vanish`, `w:del`, `w:moveFrom`) (D10).
+    had_hidden_content: bool,
 }
 
 fn omml_child<'a>(frame: &'a OmmlFrame, tag: &str) -> Option<&'a OmmlFrame> {
@@ -228,6 +243,61 @@ fn omml_prop_val<'a>(frame: &'a OmmlFrame, pr_tag: &str, child_tag: &str) -> Opt
         .and_then(|pr| omml_child(pr, child_tag))
         .and_then(|c| c.attrs.get("val"))
         .map(String::as_str)
+}
+
+/// Read an OOXML `ST_OnOff` property child inside `<m:*Pr>`.
+///
+/// Per ECMA-376 §22.9.2.13, presence of the element with an omitted `m:val` attribute means `true`;
+/// an unrecognized attribute value marks `unsupported` so semantics are never guessed (D06).
+fn omml_prop_on_off(
+    frame: &OmmlFrame,
+    pr_tag: &str,
+    child_tag: &str,
+    unsupported: &mut Option<String>,
+) -> Option<bool> {
+    let pr = omml_child(frame, pr_tag)?;
+    let child = omml_child(pr, child_tag)?;
+    match child.attrs.get("val").map(String::as_str) {
+        None => Some(true),
+        Some(raw) => {
+            if let Some(v) = parse_on_off_str(raw) {
+                Some(v)
+            } else {
+                set_unsupported(
+                    unsupported,
+                    format!("unrecognized OMML on/off value '{raw}' on <{pr_tag}><{child_tag}>"),
+                );
+                None
+            }
+        }
+    }
+}
+
+/// Reject unrecognized semantic property children inside `<m:*Pr>` elements (D06).
+fn check_allowed_pr_children(
+    frame: &OmmlFrame,
+    pr_tag: &str,
+    allowed: &[&str],
+    unsupported: &mut Option<String>,
+) {
+    let Some(pr) = omml_child(frame, pr_tag) else {
+        return;
+    };
+    for child in &pr.children {
+        if !allowed.contains(&child.tag.as_str()) {
+            set_unsupported(
+                unsupported,
+                format!("unsupported OMML property <{pr_tag}><{}>", child.tag),
+            );
+        }
+    }
+}
+
+fn frame_has_visible_text(frame: &OmmlFrame) -> bool {
+    if frame.tag == "t" && !frame.text.trim().is_empty() {
+        return true;
+    }
+    frame.children.iter().any(frame_has_visible_text)
 }
 
 fn convert_omml_children(frames: &[OmmlFrame], unsupported: &mut Option<String>) -> Vec<MathNode> {
@@ -246,6 +316,33 @@ fn set_unsupported(slot: &mut Option<String>, reason: impl Into<String>) {
 
 #[allow(clippy::too_many_lines)]
 fn convert_omml_frame(f: &OmmlFrame, out: &mut Vec<MathNode>, unsupported: &mut Option<String>) {
+    // D10: If a structured math container has NO remaining visible text strictly because all its
+    // descendant runs/revisions were removed by effective-view visibility (`w:vanish` / `w:del`),
+    // drop it cleanly instead of synthesizing phantom operator stubs like `sqrt()` or flagging a
+    // spurious broken-structure unsupported error.
+    if f.had_hidden_content
+        && !frame_has_visible_text(f)
+        && matches!(
+            f.tag.as_str(),
+            "f" | "sSup"
+                | "sSub"
+                | "sSubSup"
+                | "sPre"
+                | "rad"
+                | "d"
+                | "nary"
+                | "func"
+                | "acc"
+                | "bar"
+                | "limLow"
+                | "limUpp"
+                | "m"
+                | "eqArr"
+        )
+    {
+        return;
+    }
+
     match f.tag.as_str() {
         "t" => {
             if !f.text.is_empty() {
@@ -256,6 +353,7 @@ fn convert_omml_frame(f: &OmmlFrame, out: &mut Vec<MathNode>, unsupported: &mut 
             out.extend(convert_omml_children(&f.children, unsupported));
         }
         "f" => {
+            check_allowed_pr_children(f, "fPr", &["type", "ctrlPr"], unsupported);
             let frac_type = omml_prop_val(f, "fPr", "type");
             let num = omml_child(f, "num")
                 .map(|c| convert_omml_children(&c.children, unsupported))
@@ -365,9 +463,8 @@ fn convert_omml_frame(f: &OmmlFrame, out: &mut Vec<MathNode>, unsupported: &mut 
             out.push(MathNode::PreSubSup { sub, sup, base });
         }
         "rad" => {
-            let deg_hide = omml_prop_val(f, "radPr", "degHide")
-                .and_then(parse_on_off_str)
-                .unwrap_or(false);
+            check_allowed_pr_children(f, "radPr", &["degHide", "ctrlPr"], unsupported);
+            let deg_hide = omml_prop_on_off(f, "radPr", "degHide", unsupported).unwrap_or(false);
             let deg = if deg_hide {
                 Vec::new()
             } else {
@@ -384,6 +481,12 @@ fn convert_omml_frame(f: &OmmlFrame, out: &mut Vec<MathNode>, unsupported: &mut 
             out.push(MathNode::Rad { deg, base });
         }
         "d" => {
+            check_allowed_pr_children(
+                f,
+                "dPr",
+                &["begChr", "endChr", "sepChr", "grow", "shp", "ctrlPr"],
+                unsupported,
+            );
             let beg = omml_prop_val(f, "dPr", "begChr").unwrap_or("(").to_owned();
             let end = omml_prop_val(f, "dPr", "endChr").unwrap_or(")").to_owned();
             let sep = omml_prop_val(f, "dPr", "sepChr").unwrap_or("|").to_owned();
@@ -413,16 +516,46 @@ fn convert_omml_frame(f: &OmmlFrame, out: &mut Vec<MathNode>, unsupported: &mut 
             });
         }
         "nary" => {
+            check_allowed_pr_children(
+                f,
+                "naryPr",
+                &["chr", "limLoc", "grow", "subHide", "supHide", "ctrlPr"],
+                unsupported,
+            );
             let chr = omml_prop_val(f, "naryPr", "chr").unwrap_or("∫").to_owned();
             if latex_nary(&chr).is_none() {
                 set_unsupported(unsupported, format!("unsupported OMML n-ary operator '{chr}'"));
             }
-            let sub = omml_child(f, "sub")
-                .map(|c| convert_omml_children(&c.children, unsupported))
-                .unwrap_or_default();
-            let sup = omml_child(f, "sup")
-                .map(|c| convert_omml_children(&c.children, unsupported))
-                .unwrap_or_default();
+            let lim_loc = match omml_prop_val(f, "naryPr", "limLoc") {
+                None => NaryLimLoc::Default,
+                Some("undOvr") => NaryLimLoc::UndOvr,
+                Some("subSup") => NaryLimLoc::SubSup,
+                Some(other) => {
+                    set_unsupported(
+                        unsupported,
+                        format!("unsupported OMML n-ary limit location '{other}'"),
+                    );
+                    NaryLimLoc::Default
+                }
+            };
+            let hide_lower =
+                omml_prop_on_off(f, "naryPr", "subHide", unsupported).unwrap_or(false);
+            let hide_upper =
+                omml_prop_on_off(f, "naryPr", "supHide", unsupported).unwrap_or(false);
+            let sub = if hide_lower {
+                Vec::new()
+            } else {
+                omml_child(f, "sub")
+                    .map(|c| convert_omml_children(&c.children, unsupported))
+                    .unwrap_or_default()
+            };
+            let sup = if hide_upper {
+                Vec::new()
+            } else {
+                omml_child(f, "sup")
+                    .map(|c| convert_omml_children(&c.children, unsupported))
+                    .unwrap_or_default()
+            };
             let base = omml_child(f, "e")
                 .map(|c| convert_omml_children(&c.children, unsupported))
                 .unwrap_or_default();
@@ -431,6 +564,7 @@ fn convert_omml_frame(f: &OmmlFrame, out: &mut Vec<MathNode>, unsupported: &mut 
             }
             out.push(MathNode::Nary {
                 chr,
+                lim_loc,
                 sub,
                 sup,
                 base,
@@ -449,6 +583,7 @@ fn convert_omml_frame(f: &OmmlFrame, out: &mut Vec<MathNode>, unsupported: &mut 
             out.push(MathNode::Func { name, base });
         }
         "acc" => {
+            check_allowed_pr_children(f, "accPr", &["chr", "ctrlPr"], unsupported);
             let chr = omml_prop_val(f, "accPr", "chr")
                 .unwrap_or("\u{0302}")
                 .to_owned();
@@ -464,7 +599,15 @@ fn convert_omml_frame(f: &OmmlFrame, out: &mut Vec<MathNode>, unsupported: &mut 
             out.push(MathNode::Acc { chr, base });
         }
         "bar" => {
-            let pos_top = omml_prop_val(f, "barPr", "pos").is_none_or(|p| p != "bot");
+            check_allowed_pr_children(f, "barPr", &["pos", "ctrlPr"], unsupported);
+            let pos_top = match omml_prop_val(f, "barPr", "pos") {
+                None | Some("top") => true,
+                Some("bot") => false,
+                Some(other) => {
+                    set_unsupported(unsupported, format!("unsupported OMML bar pos '{other}'"));
+                    true
+                }
+            };
             let base = omml_child(f, "e")
                 .map(|c| convert_omml_children(&c.children, unsupported))
                 .unwrap_or_default();
@@ -518,9 +661,7 @@ fn convert_omml_frame(f: &OmmlFrame, out: &mut Vec<MathNode>, unsupported: &mut 
         }
         "phant" => {
             // Per ECMA-376 §22.1.2.81, `<m:phant>` hides its contents by default (`m:show` defaults to false).
-            let show = omml_prop_val(f, "phantPr", "show")
-                .and_then(parse_on_off_str)
-                .unwrap_or(false);
+            let show = omml_prop_on_off(f, "phantPr", "show", unsupported).unwrap_or(false);
             set_unsupported(unsupported, "unsupported OMML element <phant>");
             if show {
                 out.extend(convert_omml_children(&f.children, unsupported));
@@ -543,6 +684,11 @@ fn collect_omml_equations(
 ) {
     for f in frames {
         if f.tag == "oMath" {
+            // D10: When EVERY run in `<m:oMath>` was hidden/deleted by effective-view filtering,
+            // omit the equation entirely rather than emitting phantom stubs (`sqrt()`, etc.).
+            if f.had_hidden_content && !frame_has_visible_text(f) {
+                continue;
+            }
             out.push(convert_omml_children(&f.children, unsupported));
         } else {
             collect_omml_equations(&f.children, out, unsupported);
@@ -650,6 +796,11 @@ pub fn parse_omml_fragment_with_context(
                             | "sectPrChange"
                             | "object"
                     ) {
+                        if matches!(local.as_str(), "del" | "moveFrom" | "delText")
+                            && let Some(parent) = stack.last_mut()
+                        {
+                            parent.frame.had_hidden_content = true;
+                        }
                         if !is_empty {
                             skip_subtree_depth = Some(cur_depth);
                         }
@@ -716,6 +867,7 @@ pub fn parse_omml_fragment_with_context(
                     attrs,
                     children: Vec::new(),
                     text: String::new(),
+                    had_hidden_content: false,
                 };
                 if is_empty {
                     if let Some(parent) = stack.last_mut() {
@@ -779,10 +931,16 @@ pub fn parse_omml_fragment_with_context(
                             char_vanish,
                             vis.direct_vanish,
                         ) {
+                            if let Some(parent) = stack.last_mut() {
+                                parent.frame.had_hidden_content = true;
+                            }
                             continue;
                         }
                     }
                     if let Some(parent) = stack.last_mut() {
+                        if done.frame.had_hidden_content {
+                            parent.frame.had_hidden_content = true;
+                        }
                         parent.frame.children.push(done.frame);
                     } else {
                         root_frames.push(done.frame);
@@ -910,6 +1068,7 @@ fn render_linear_seq(nodes: &[MathNode], out: &mut String) {
                 sub,
                 sup,
                 base,
+                ..
             } => {
                 out.push_str(chr);
                 if !sub.is_empty() {
@@ -1071,11 +1230,19 @@ fn render_latex_seq(nodes: &[MathNode], out: &mut String) {
             }
             MathNode::Nary {
                 chr,
+                lim_loc,
                 sub,
                 sup,
                 base,
             } => {
                 out.push_str(latex_nary(chr).unwrap_or("\\int"));
+                if !sub.is_empty() || !sup.is_empty() {
+                    match lim_loc {
+                        NaryLimLoc::Default => {}
+                        NaryLimLoc::UndOvr => out.push_str("\\limits"),
+                        NaryLimLoc::SubSup => out.push_str("\\nolimits"),
+                    }
+                }
                 if !sub.is_empty() {
                     out.push_str("_{");
                     render_latex_seq(sub, out);
@@ -1277,6 +1444,12 @@ fn escape_latex_text(s: &str, out: &mut String) {
             '⇒' => out.push_str("\\Rightarrow "),
             '⇔' => out.push_str("\\Leftrightarrow "),
             '−' => out.push('-'),
+            '{' => out.push_str("\\{"),
+            '}' => out.push_str("\\}"),
+            '\\' => out.push_str("\\backslash "),
+            '_' => out.push_str("\\_"),
+            '^' => out.push_str("\\textasciicircum "),
+            '~' => out.push_str("\\textasciitilde "),
             '%' => out.push_str("\\%"),
             '#' => out.push_str("\\#"),
             '$' => out.push_str("\\$"),

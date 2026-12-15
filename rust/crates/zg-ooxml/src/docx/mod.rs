@@ -141,6 +141,9 @@ pub struct WordFormulaBlock {
     pub latex_equations: Vec<String>,
     /// Optional formula label/number (e.g. `(1.2)` from right-aligned tab or `SEQ` field on same paragraph).
     pub label: Option<String>,
+    /// Optional external HTTP/HTTPS hyperlink URL when a display formula is wrapped solely by `<w:hyperlink>` (D25).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hyperlink_url: Option<String>,
     /// True when OMML contains constructs not safely supported by the LaTeX renderer (quality gate per §5.5).
     pub has_unsupported_construct: bool,
     /// Diagnostic reason for `has_unsupported_construct`.

@@ -1402,6 +1402,7 @@ impl<'a, 'b> StoryParser<'a, 'b> {
                     self.budget,
                     self.story_ctx,
                     self.cur_para.as_mut(),
+                    self.cur_hyperlink.as_ref().and_then(|hl| hl.url.as_deref()),
                 )?;
             }
             return Ok(());
@@ -1659,6 +1660,7 @@ fn handle_raw_capture(
     budget: &mut XmlBudget,
     story_ctx: &mut StoryContext<'_>,
     cur_para: Option<&mut ParagraphState>,
+    enclosing_hyperlink_url: Option<&str>,
 ) -> Result<()> {
     match done.kind {
         CaptureKind::TextBoxContent => {
@@ -1715,6 +1717,7 @@ fn handle_raw_capture(
                         linear_text: parsed.linear_text,
                         latex_equations: parsed.latex_equations,
                         label: None,
+                        hyperlink_url: enclosing_hyperlink_url.map(str::to_owned),
                         has_unsupported_construct: parsed.has_unsupported_construct,
                         unsupported_reason: parsed.unsupported_reason,
                         xml_byte_range: (done.start_byte, pos_after_end_tag),
@@ -1953,16 +1956,24 @@ fn emit_paragraph_into(
     };
 
     // Standalone `<m:oMath>` paragraph promotion (D25): promote ONLY when the paragraph holds a single
-    // `<m:oMath>` with no links/media/notes/display formulas AND surrounding text is either completely
-    // empty OR an unambiguous equation label lying exclusively BEFORE or AFTER the formula (never
-    // wrapping prose such as `"(see "` + `x` + `")"`!).
+    // `<m:oMath>` with no media/notes/display formulas, where any hyperlink wraps SOLELY the formula
+    // (zero visible prose bytes inside the link), AND surrounding text is either completely empty OR
+    // an unambiguous equation label lying exclusively BEFORE or AFTER the formula (never wrapping
+    // prose such as `"(see "` + `x` + `")"`!).
+    let standalone_hyperlinks_wrap_only_formula = para.inline_maths.len() == 1
+        && para.hyperlinks.iter().all(|sl| {
+            let math_seq = para.inline_maths[0].event_seq;
+            sl.link.text_range.0 == sl.link.text_range.1
+                && sl.start_seq < math_seq
+                && math_seq < sl.end_seq
+        });
     let standalone_label: Option<Option<String>> = if para.display_formulas.is_empty()
         && para.inline_maths.len() == 1
         && para.media.is_empty()
         && para.text_boxes.is_empty()
         && para.footnote_refs.is_empty()
         && para.endnote_refs.is_empty()
-        && para.hyperlinks.is_empty()
+        && standalone_hyperlinks_wrap_only_formula
     {
         let split_at = para.inline_maths[0].insert_byte.min(para.text.len());
         let (before_raw, after_raw) = para.text.split_at(split_at);
@@ -1984,6 +1995,7 @@ fn emit_paragraph_into(
 
     if let Some(label) = standalone_label {
         let standalone = para.inline_maths.remove(0);
+        let hyperlink_url = para.hyperlinks.first().map(|sl| sl.link.url.clone());
         if let Some(occ_id) = story_ctx.alloc_formula_occurrence_id()? {
             para.display_formulas.push(WordFormulaBlock {
                 occurrence_id: occ_id,
@@ -1992,11 +2004,13 @@ fn emit_paragraph_into(
                 linear_text: standalone.parsed.linear_text,
                 latex_equations: standalone.parsed.latex_equations,
                 label,
+                hyperlink_url,
                 has_unsupported_construct: standalone.parsed.has_unsupported_construct,
                 unsupported_reason: standalone.parsed.unsupported_reason,
                 xml_byte_range: standalone.xml_byte_range,
             });
             para.text.clear();
+            para.hyperlinks.clear();
         }
     } else if !para.inline_maths.is_empty() {
         // Splice remaining inline `<m:oMath>` linearizations into `para.text`, shifting ONLY anchors
