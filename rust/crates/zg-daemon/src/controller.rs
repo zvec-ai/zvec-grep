@@ -793,17 +793,36 @@ async fn stop_recorded_server(
 /// Returns an I/O error when the instance record or health endpoint cannot be
 /// inspected safely, or when a running daemon uses an incompatible protocol.
 pub async fn server_status(home: &Path) -> Result<DaemonStatus, DaemonError> {
+    server_status_for_protocol(home, DAEMON_PROTOCOL_VERSION).await
+}
+
+/// Inspect current daemon status from the perspective of a client expecting `expected_protocol`.
+///
+/// Used both by `server_status` (with `DAEMON_PROTOCOL_VERSION`) and by compatibility tests
+/// simulating a frozen older CLI (e.g. v3) discovering a live newer (v4) daemon (S03 / T18).
+///
+/// # Errors
+///
+/// Returns [`DaemonError::LegacyDaemon`] when the running daemon uses an older protocol than
+/// `expected_protocol`, or [`DaemonError::ProtocolMismatch`] when it uses a newer protocol.
+pub async fn server_status_for_protocol(
+    home: &Path,
+    expected_protocol: u32,
+) -> Result<DaemonStatus, DaemonError> {
     let Some(record) = read_running_instance(home).await? else {
         return Ok(DaemonStatus::default());
     };
     match record.daemon_protocol_version {
-        Some(DAEMON_PROTOCOL_VERSION) => {}
-        None | Some(1..=3) => return Err(DaemonError::LegacyDaemon { pid: record.pid }),
+        Some(actual) if actual == expected_protocol => {}
+        None => return Err(DaemonError::LegacyDaemon { pid: record.pid }),
+        Some(actual) if actual >= 1 && actual < expected_protocol => {
+            return Err(DaemonError::LegacyDaemon { pid: record.pid });
+        }
         Some(actual) => {
             return Err(DaemonError::ProtocolMismatch {
                 pid: record.pid,
                 actual,
-                expected: DAEMON_PROTOCOL_VERSION,
+                expected: expected_protocol,
             });
         }
     }

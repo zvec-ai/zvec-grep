@@ -341,6 +341,9 @@ fn read_media_from_storage(
         ));
     };
 
+    #[cfg(test)]
+    tests::fire_post_pin_barrier(blob_store.blobs_dir());
+
     let persisted_bytes = match blob_store.read_blob(&payload.blob_sha256) {
         Ok(bytes) => bytes,
         Err(BlobReadError::Missing) => {
@@ -1182,5 +1185,281 @@ mod tests {
             !layout.media_key_path().exists(),
             "S05: strictly read-only query path MUST NEVER create .zvec-grep/media.key"
         );
+    }
+
+    type PostPinBarrierPair = (
+        std::sync::Arc<std::sync::Barrier>,
+        std::sync::Arc<std::sync::Barrier>,
+    );
+    type PostPinBarrierMap = std::collections::HashMap<PathBuf, PostPinBarrierPair>;
+
+    static POST_PIN_BARRIERS: std::sync::OnceLock<std::sync::Mutex<PostPinBarrierMap>> =
+        std::sync::OnceLock::new();
+
+    pub(super) fn fire_post_pin_barrier(blobs_dir: &std::path::Path) {
+        let pair = {
+            let map = POST_PIN_BARRIERS
+                .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+                .lock()
+                .expect("barrier map lock");
+            map.get(blobs_dir).cloned()
+        };
+        if let Some((entered, release)) = pair {
+            entered.wait();
+            release.wait();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::too_many_lines)]
+    async fn s04_real_read_media_async_pin_survives_interleaved_replace_and_production_gc() {
+        use std::sync::{Arc, Barrier};
+
+        use crate::pipelines::indexed_search::writer::{WriterContexts, WriterSession};
+        use crate::storage::blobs::run_workspace_blob_gc;
+        use crate::workspace::lock::{LockMode, acquire_workspace_lock};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = fs::canonicalize(dir.path()).expect("canon");
+        let layout = WorkspaceLayout::new(&root).expect("layout");
+        fs::create_dir_all(layout.storage_dir()).expect("storage");
+        let schema = EmbeddingModelInfo::new(
+            ModelInfo::new("test", "m", [ContentKind::Text], 8).expect("model"),
+            2,
+            EmbeddingMetric::Cosine,
+            Some(512),
+            None,
+        )
+        .expect("schema");
+        let fts = FtsConfig::default();
+        let store = IndexStore::open(WorkspaceIndexStorageOptions::ReadWrite {
+            graph_enabled: false,
+            storage_path: layout.index_dir().into(),
+            embeddings: vec![schema.clone()],
+            fts: fts.clone(),
+        })
+        .expect("store");
+
+        let png_old = large_png(64, 64);
+        let sha_old = sha256_hex(&png_old);
+        let png_new = large_png(80, 80);
+        let sha_new = sha256_hex(&png_new);
+        let blob_store = BlobStore::new(layout.index_dir());
+        blob_store.write_blob(&sha_old, &png_old).expect("write old");
+        blob_store.write_blob(&sha_new, &png_new).expect("write new");
+
+        let file_id = store
+            .resolve_file_ids(&[PathBuf::from("spec.docx")])
+            .expect("id")[0];
+        let mut file_rev1 = FileRecord::new(
+            file_id,
+            SourcePath::new("spec.docx").expect("path"),
+            FileSnapshot {
+                size_bytes: 100,
+                modified_epoch_ms: Some(1),
+                content_hash: Some(sha256_hex(b"rev1")),
+            },
+            FileIndexStatus::Indexed {
+                indexed_epoch_ms: 1,
+                entity_count: 0,
+            },
+        )
+        .expect("file1");
+        file_rev1.set_media_occurrences(vec![MediaOccurrence {
+            occurrence_id: "occ:0".to_owned(),
+            kind: MediaKind::Image,
+            blob_sha256: Some(sha_old.clone()),
+            mime: Some("image/png".to_owned()),
+            width: Some(64),
+            height: Some(64),
+            byte_size: Some(png_old.len() as u64),
+            alt_text: Some("Old diagram".to_owned()),
+            title: None,
+            caption: None,
+            formula_linear: None,
+            formula_label: None,
+            section_entity_id: None,
+            context_span_refs: Vec::new(),
+            location: MediaLocation::Word(LocalPageLocation::Unavailable {
+                reason: WordPageUnavailableReason::PaginationDisabled,
+            }),
+            render_status: MediaRenderStatus::Ready,
+            source_part: None,
+        }]);
+        store.replace_file(&file_rev1, &[], &[]).expect("commit rev1");
+
+        let gen_id = uuid::Uuid::new_v4().to_string();
+        let ws = Workspace::new(
+            &root,
+            layout.clone(),
+            ScanRules::default(),
+            CURRENT_INDEX_VERSION,
+            Some(gen_id.clone()),
+            1,
+            1,
+            None,
+            IndexState::Enabled(Box::new(
+                IndexDescriptor::new(
+                    fts,
+                    BTreeMap::new(),
+                    BTreeMap::new(),
+                    schema,
+                    false,
+                )
+                .expect("desc"),
+            )),
+        )
+        .expect("ws");
+        write_workspace_manifest(layout.manifest_path(), &ws).expect("manifest");
+        let key = load_or_create_media_key(&layout).expect("key");
+        let old_handle = sign_media_handle(
+            &key,
+            &MediaHandlePayload {
+                workspace_hash: workspace_root_hash(&root),
+                storage_generation: gen_id,
+                file_id: file_id.get(),
+                file_revision: file_revision_tag(&file_rev1),
+                occurrence_id: "occ:0".to_owned(),
+                blob_sha256: sha_old.clone(),
+            },
+        )
+        .expect("sign");
+
+        // Register a live borrowable WriterSession (exact production concurrent index+read model!).
+        let writer_lock =
+            Arc::new(acquire_workspace_lock(&layout, LockMode::Exclusive, "s04.writer").expect("lock"));
+        let writers = WriterContexts::default();
+        let registration = writers.register(WriterSession::new(store, Vec::new(), ws, writer_lock), true);
+
+        // Register real barrier inside production `read_media_from_storage()` right after
+        // acquiring `pin_blob()` + validating snapshot revision, BEFORE `blob_store.read_blob()`.
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let blobs_dir = blob_store.blobs_dir().to_path_buf();
+        POST_PIN_BARRIERS
+            .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+            .lock()
+            .expect("lock")
+            .insert(blobs_dir.clone(), (Arc::clone(&entered), Arc::clone(&release)));
+
+        let opts_old = ReadMediaOptions {
+            root: Some(root.clone()),
+            handle: old_handle.clone(),
+            rendition: MediaRendition::Persisted,
+            max_bytes: None,
+            max_dimension: None,
+        };
+        let reader_writers = writers.clone();
+        let reader_opts = opts_old.clone();
+        let reader_task = tokio::spawn(async move {
+            read_media_async(reader_opts, None, Some(&reader_writers)).await
+        });
+
+        // Wait until production `read_media_async()` has acquired its production `pin_blob()`!
+        tokio::task::spawn_blocking(move || entered.wait())
+            .await
+            .expect("wait entered");
+
+        // Interleave a REAL file replacement on the active writer store (rev2 drops `sha_old`,
+        // references `sha_new`) followed by REAL production `run_workspace_blob_gc`!
+        let mut file_rev2 = FileRecord::new(
+            file_id,
+            SourcePath::new("spec.docx").expect("path"),
+            FileSnapshot {
+                size_bytes: 120,
+                modified_epoch_ms: Some(2),
+                content_hash: Some(sha256_hex(b"rev2")),
+            },
+            FileIndexStatus::Indexed {
+                indexed_epoch_ms: 2,
+                entity_count: 0,
+            },
+        )
+        .expect("file2");
+        file_rev2.set_media_occurrences(vec![MediaOccurrence {
+            occurrence_id: "occ:0".to_owned(),
+            kind: MediaKind::Image,
+            blob_sha256: Some(sha_new.clone()),
+            mime: Some("image/png".to_owned()),
+            width: Some(80),
+            height: Some(80),
+            byte_size: Some(png_new.len() as u64),
+            alt_text: Some("New diagram".to_owned()),
+            title: None,
+            caption: None,
+            formula_linear: None,
+            formula_label: None,
+            section_entity_id: None,
+            context_span_refs: Vec::new(),
+            location: MediaLocation::Word(LocalPageLocation::Unavailable {
+                reason: WordPageUnavailableReason::PaginationDisabled,
+            }),
+            render_status: MediaRenderStatus::Ready,
+            source_part: None,
+        }]);
+        registration
+            .session
+            .storage
+            .replace_file(&file_rev2, &[], &[])
+            .expect("commit rev2");
+        let published_rev2 = registration.session.storage.list_files().expect("list rev2");
+        assert!(
+            published_rev2.iter().all(|f| {
+                f.media_occurrences()
+                    .iter()
+                    .all(|o| o.blob_sha256.as_deref() != Some(sha_old.as_str()))
+            }),
+            "rev2 must drop sha_old from committed published files"
+        );
+
+        // Run production deferred GC while `read_media_async()` is paused mid-read!
+        let gc_during_read = run_workspace_blob_gc(&layout, layout.index_dir(), &published_rev2)
+            .expect("gc during read");
+        assert_eq!(
+            gc_during_read.removed, 0,
+            "S04: production GC MUST NOT sweep blob pinned by active read_media_async()"
+        );
+        assert!(
+            blob_store.blob_path(&sha_old).expect("path").exists(),
+            "S04: pinned old blob must survive on disk during active read_media_async()"
+        );
+
+        // Resume production `read_media_async()` and assert old-snapshot read SUCCEEDS!
+        tokio::task::spawn_blocking(move || release.wait())
+            .await
+            .expect("wait release");
+        let read_res = reader_task
+            .await
+            .expect("join reader")
+            .expect("S04: in-flight read_media_async() MUST succeed on pinned old snapshot");
+        assert_eq!(read_res.bytes, png_old);
+
+        // Remove barrier hook before subsequent fresh read.
+        POST_PIN_BARRIERS
+            .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+            .lock()
+            .expect("lock")
+            .remove(&blobs_dir);
+
+        // After in-flight reader finishes and drops its production pin, production GC MUST sweep `sha_old`!
+        let gc_after_read = run_workspace_blob_gc(&layout, layout.index_dir(), &published_rev2)
+            .expect("gc after read");
+        assert_eq!(
+            gc_after_read.removed, 1,
+            "S04: once read_media_async() completes and drops pin, production GC MUST sweep orphan blob"
+        );
+        assert!(!blob_store.blob_path(&sha_old).expect("path").exists());
+        assert!(blob_store.blob_path(&sha_new).expect("path").exists());
+
+        // Fresh read with old handle MUST now fail with `[media:expired]`!
+        let expired = read_media_async(opts_old, None, Some(&writers))
+            .await
+            .expect_err("S04: fresh read with old handle after rev2 must return expired");
+        assert!(
+            expired.message().contains("[media:expired]"),
+            "expected [media:expired], got: {}",
+            expired.message()
+        );
+        drop(registration);
     }
 }

@@ -96,7 +96,9 @@ impl<'a> OpcPackage<'a> {
             verify_local_file_header_consistency(
                 bytes,
                 entry.header_start(),
+                entry.central_header_start(),
                 &raw_name,
+                entry.crc32(),
                 entry.compressed_size(),
                 entry.size(),
             )?;
@@ -363,23 +365,78 @@ impl<'a> OpcPackage<'a> {
     }
 }
 
-/// Validate local file header consistency against the central directory entry (D23).
+/// Validate local file header (LFH) consistency against the central directory (CD) entry (D23).
+///
+/// Validation boundary between `zg-ooxml` and `zip 9.9.0`:
+/// - `zg-ooxml` verifies upfront BEFORE decompression:
+///   1. Central directory entry count & directory byte size (`precheck_zip_central_directory`)
+///   2. Normalized entry path safety & case-insensitive uniqueness (`validate_zip_entry_name`)
+///   3. Non-overlapping compressed data byte ranges across all entries
+///   4. Exact LFH vs CD agreement on: signature (`0x04034B50` / `0x02014B50`), filename bytes,
+///      general-purpose flags (bit 0 encrypted forbidden, bit 3 data-descriptor & bit 11 UTF-8
+///      consistency), compression method, and (when bit 3 is clear) CRC-32, compressed size, and
+///      uncompressed size (for non-ZIP64 sentinel fields).
+/// - `zip 9.9.0` verifies during `ZipFile::read()`:
+///   1. Supported compression method (Stored / Deflate only under minimal features)
+///   2. Deflate bitstream integrity & actual decompressed payload CRC-32 match against CD CRC-32.
 fn verify_local_file_header_consistency(
     bytes: &[u8],
     header_start: u64,
+    central_header_start: u64,
     cd_name: &str,
+    cd_crc32: u32,
     cd_compressed_size: u64,
     cd_uncompressed_size: u64,
 ) -> Result<()> {
     const LFH_SIG: [u8; 4] = [0x50, 0x4B, 0x03, 0x04];
-    let off = usize::try_from(header_start)
-        .map_err(|_| OoxmlError::InvalidZip(format!("local header offset overflow for '{cd_name}'")))?;
+    const CDH_SIG: [u8; 4] = [0x50, 0x4B, 0x01, 0x02];
+    const FLAG_ENCRYPTED: u16 = 0x0001;
+    const FLAG_DATA_DESCRIPTOR: u16 = 0x0008;
+    const FLAG_UTF8: u16 = 0x0800;
+
+    let off = usize::try_from(header_start).map_err(|_| {
+        OoxmlError::InvalidZip(format!("local header offset overflow for '{cd_name}'"))
+    })?;
     if off.saturating_add(30) > bytes.len() || bytes[off..off + 4] != LFH_SIG {
         return Err(OoxmlError::InvalidZip(format!(
             "invalid local file header signature for '{cd_name}'"
         )));
     }
-    let flags = u16::from_le_bytes([bytes[off + 6], bytes[off + 7]]);
+    let cd_off = usize::try_from(central_header_start).map_err(|_| {
+        OoxmlError::InvalidZip(format!("central header offset overflow for '{cd_name}'"))
+    })?;
+    if cd_off.saturating_add(46) > bytes.len() || bytes[cd_off..cd_off + 4] != CDH_SIG {
+        return Err(OoxmlError::InvalidZip(format!(
+            "invalid central directory header signature for '{cd_name}'"
+        )));
+    }
+
+    let local_flags = u16::from_le_bytes([bytes[off + 6], bytes[off + 7]]);
+    let cd_flags = u16::from_le_bytes([bytes[cd_off + 8], bytes[cd_off + 9]]);
+    if (local_flags & FLAG_ENCRYPTED) != 0 || (cd_flags & FLAG_ENCRYPTED) != 0 {
+        return Err(OoxmlError::EncryptedOoxml);
+    }
+    let checked_flag_mask = FLAG_DATA_DESCRIPTOR | FLAG_UTF8;
+    if (local_flags & checked_flag_mask) != (cd_flags & checked_flag_mask) {
+        return Err(OoxmlError::InvalidZip(format!(
+            "local file header flags (0x{local_flags:04x}) disagree with central directory flags (0x{cd_flags:04x}) for '{cd_name}'"
+        )));
+    }
+
+    let local_method = u16::from_le_bytes([bytes[off + 8], bytes[off + 9]]);
+    let cd_method = u16::from_le_bytes([bytes[cd_off + 10], bytes[cd_off + 11]]);
+    if local_method != cd_method {
+        return Err(OoxmlError::InvalidZip(format!(
+            "local file header compression method ({local_method}) disagrees with central directory ({cd_method}) for '{cd_name}'"
+        )));
+    }
+
+    let local_crc32 = u32::from_le_bytes([
+        bytes[off + 14],
+        bytes[off + 15],
+        bytes[off + 16],
+        bytes[off + 17],
+    ]);
     let local_comp = u32::from_le_bytes([
         bytes[off + 18],
         bytes[off + 19],
@@ -405,8 +462,14 @@ fn verify_local_file_header_consistency(
             "local file header filename disagrees with central directory for '{cd_name}'"
         )));
     }
-    // When data descriptor bit 3 is clear and sizes are non-ZIP64 sentinels, require exact agreement.
-    if (flags & 0x0008) == 0 {
+    // When data descriptor bit 3 is clear, require exact CRC-32 and (for non-ZIP64 sentinels)
+    // compressed/uncompressed size agreement between LFH and CD.
+    if (local_flags & FLAG_DATA_DESCRIPTOR) == 0 {
+        if local_crc32 != cd_crc32 {
+            return Err(OoxmlError::InvalidZip(format!(
+                "local header CRC-32 (0x{local_crc32:08x}) disagrees with central directory (0x{cd_crc32:08x}) for '{cd_name}'"
+            )));
+        }
         if local_comp != u32::MAX && u64::from(local_comp) != cd_compressed_size {
             return Err(OoxmlError::InvalidZip(format!(
                 "local header compressed size ({local_comp}) disagrees with central directory ({cd_compressed_size}) for '{cd_name}'"

@@ -1507,3 +1507,140 @@ fn build_minimal_encrypted_ooxml_cfb() -> Vec<u8> {
     write_dir_entry(&mut buf[1280..1408], "EncryptedPackage", 2);
     buf
 }
+
+#[test]
+fn d23_zip_local_vs_central_header_consistency_rejects_method_flags_crc_and_size_mismatches() {
+    let valid = make_docx(
+        "<w:p><w:r><w:t>Consistency payload check</w:t></w:r></w:p>",
+        None,
+        None,
+        None,
+        "",
+        &[],
+    );
+    // Sanity check: unmodified archive parses cleanly.
+    parse_docx(&valid, &OoxmlLimits::default()).expect("baseline valid docx");
+
+    // Locate the Local File Header (`PK\x03\x04`) of `word/document.xml`.
+    let needle = b"word/document.xml";
+    let name_pos = valid
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .expect("lfh filename");
+    let lfh = name_pos - 30;
+    assert_eq!(&valid[lfh..lfh + 4], &[0x50, 0x4B, 0x03, 0x04]);
+
+    // 1. Local compression method mismatch (LFH +8..+10) vs Central Directory -> InvalidZip!
+    let mut bad_method = valid.clone();
+    bad_method[lfh + 8] ^= 0x08;
+    let err = parse_docx(&bad_method, &OoxmlLimits::default())
+        .err()
+        .expect("D23: compression method mismatch must be rejected");
+    assert!(
+        matches!(err, OoxmlError::InvalidZip(ref msg) if msg.contains("compression method")),
+        "expected compression method mismatch error, got: {err:?}"
+    );
+
+    // 2. Local data-descriptor bit-3 flag mismatch (LFH +6..+8) vs Central Directory -> InvalidZip!
+    let mut bad_flags = valid.clone();
+    bad_flags[lfh + 6] ^= 0x08;
+    let err = parse_docx(&bad_flags, &OoxmlLimits::default())
+        .err()
+        .expect("D23: data-descriptor flag mismatch must be rejected");
+    assert!(
+        matches!(err, OoxmlError::InvalidZip(ref msg) if msg.contains("flags")),
+        "expected flag mismatch error, got: {err:?}"
+    );
+
+    // 3. Local CRC-32 mismatch (LFH +14..+18) vs Central Directory -> InvalidZip!
+    let mut bad_crc = valid.clone();
+    bad_crc[lfh + 14] ^= 0xFF;
+    let err = parse_docx(&bad_crc, &OoxmlLimits::default())
+        .err()
+        .expect("D23: local header CRC-32 mismatch must be rejected");
+    assert!(
+        matches!(err, OoxmlError::InvalidZip(ref msg) if msg.contains("CRC-32")),
+        "expected CRC-32 mismatch error, got: {err:?}"
+    );
+
+    // 4. Local compressed size mismatch (LFH +18..+22) vs Central Directory -> InvalidZip!
+    let mut bad_comp = valid.clone();
+    bad_comp[lfh + 18] = bad_comp[lfh + 18].wrapping_add(1);
+    let err = parse_docx(&bad_comp, &OoxmlLimits::default())
+        .err()
+        .expect("D23: compressed size mismatch must be rejected");
+    assert!(
+        matches!(err, OoxmlError::InvalidZip(ref msg) if msg.contains("compressed size")),
+        "expected compressed size mismatch error, got: {err:?}"
+    );
+
+    // 5. Local uncompressed size mismatch (LFH +22..+26) vs Central Directory -> InvalidZip!
+    let mut bad_uncomp = valid.clone();
+    bad_uncomp[lfh + 22] = bad_uncomp[lfh + 22].wrapping_add(1);
+    let err = parse_docx(&bad_uncomp, &OoxmlLimits::default())
+        .err()
+        .expect("D23: uncompressed size mismatch must be rejected");
+    assert!(
+        matches!(err, OoxmlError::InvalidZip(ref msg) if msg.contains("uncompressed size")),
+        "expected uncompressed size mismatch error, got: {err:?}"
+    );
+
+    // 6. Encrypted local flag bit 0 -> EncryptedOoxml!
+    let mut enc_flag = valid;
+    enc_flag[lfh + 6] |= 0x01;
+    let err = parse_docx(&enc_flag, &OoxmlLimits::default())
+        .err()
+        .expect("D23: encrypted ZIP flag bit 0 must be rejected");
+    assert!(
+        matches!(err, OoxmlError::EncryptedOoxml),
+        "expected EncryptedOoxml, got: {err:?}"
+    );
+}
+
+#[test]
+fn d24_oversized_or_unterminated_xml_declaration_rejects_instead_of_utf8_fallback() {
+    // 1. Standard XML declaration with >64 KiB whitespace between version and encoding="gbk"
+    //    MUST return explicit BudgetExceeded, NEVER silently fall back to UTF-8!
+    let mut huge_decl = Vec::from(br#"<?xml version="1.0""#.as_slice());
+    huge_decl.resize(huge_decl.len() + 70 * 1024, b' ');
+    huge_decl.extend_from_slice(br#"encoding="gbk"?><root>ok</root>"#);
+    let err = zg_ooxml::encoding::decode_xml_bytes(&huge_decl, "word/document.xml", 1024 * 1024)
+        .expect_err("D24: >64 KiB XML declaration must be rejected explicitly");
+    assert!(
+        matches!(
+            err,
+            OoxmlError::BudgetExceeded {
+                kind: "xml_declaration_bytes",
+                ..
+            }
+        ),
+        "expected xml_declaration_bytes BudgetExceeded, got: {err:?}"
+    );
+
+    // 2. UTF-8 BOM followed by >64 KiB declaration attempting to hide an encoding conflict
+    //    MUST ALSO be rejected explicitly!
+    let mut bom_huge_decl = vec![0xEF, 0xBB, 0xBF];
+    bom_huge_decl.extend_from_slice(&huge_decl);
+    let err =
+        zg_ooxml::encoding::decode_xml_bytes(&bom_huge_decl, "word/document.xml", 1024 * 1024)
+            .expect_err("D24: BOM + >64 KiB declaration must not bypass conflict checking");
+    assert!(
+        matches!(
+            err,
+            OoxmlError::BudgetExceeded {
+                kind: "xml_declaration_bytes",
+                ..
+            }
+        ),
+        "expected xml_declaration_bytes BudgetExceeded with BOM, got: {err:?}"
+    );
+
+    // 3. Unterminated XML declaration (missing `?>`) MUST return explicit EncodingError!
+    let unterminated = br#"<?xml version="1.0" encoding="utf-8"<root/>"#;
+    let err = zg_ooxml::encoding::decode_xml_bytes(unterminated, "word/document.xml", 1024 * 1024)
+        .expect_err("D24: unterminated XML declaration must return explicit EncodingError");
+    assert!(
+        matches!(err, OoxmlError::EncodingError { .. }),
+        "expected EncodingError for unterminated decl, got: {err:?}"
+    );
+}

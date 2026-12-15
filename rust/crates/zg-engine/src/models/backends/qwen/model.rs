@@ -33,7 +33,7 @@ impl QwenEmbeddingModel {
         Self::with_http(entry, options, Arc::new(ReqwestQwenHttpClient::new()?))
     }
 
-    fn with_http(
+    pub(crate) fn with_http(
         entry: QwenConfig,
         options: ModelConfig,
         http: Arc<dyn QwenHttpClient>,
@@ -311,18 +311,18 @@ impl EmbeddingModel for QwenEmbeddingModel {
     }
 }
 
-struct QwenHttpRequest {
-    endpoint: String,
-    bearer_token: String,
-    body: Value,
-    signal: Option<CancellationToken>,
-    trace_headers: Option<EmbeddingTraceHeaders>,
+pub(crate) struct QwenHttpRequest {
+    pub(crate) endpoint: String,
+    pub(crate) bearer_token: String,
+    pub(crate) body: Value,
+    pub(crate) signal: Option<CancellationToken>,
+    pub(crate) trace_headers: Option<EmbeddingTraceHeaders>,
 }
 
-struct QwenHttpResponse {
-    status: u16,
-    retry_after: Option<String>,
-    body: Vec<u8>,
+pub(crate) struct QwenHttpResponse {
+    pub(crate) status: u16,
+    pub(crate) retry_after: Option<String>,
+    pub(crate) body: Vec<u8>,
 }
 
 impl QwenHttpResponse {
@@ -332,7 +332,7 @@ impl QwenHttpResponse {
 }
 
 #[async_trait]
-trait QwenHttpClient: Send + Sync {
+pub(crate) trait QwenHttpClient: Send + Sync {
     async fn post(&self, request: QwenHttpRequest) -> Result<QwenHttpResponse, ModelError>;
 }
 

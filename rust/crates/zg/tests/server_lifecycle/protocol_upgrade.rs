@@ -388,6 +388,7 @@ fn rejected_legacy_shutdown_preserves_the_daemon_until_credentials_are_provided(
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn t18_v3_daemon_is_upgraded_to_v4_and_v4_daemon_accepts_v3_wire_requests()
 -> Result<(), Box<dyn Error>> {
     let _permit = server_test_permit();
@@ -482,6 +483,43 @@ fn t18_v3_daemon_is_upgraded_to_v4_and_v4_daemon_accepts_v3_wire_requests()
     assert_eq!(current["daemonProtocolVersion"], 4);
     assert_ne!(current["pid"], v3_again["pid"]);
     bridge.close()?;
+
+    // 5. S03: Frozen v3 client discovery inspecting the REAL live v4 daemon MUST reject with
+    //    `DaemonError::ProtocolMismatch { actual: 4, expected: 3 }` and actionable upgrade
+    //    guidance without disturbing the running v4 daemon!
+    let rt = tokio::runtime::Runtime::new()?;
+    let v3_client_err = rt
+        .block_on(zg_daemon::server_status_for_protocol(home.path(), 3))
+        .expect_err("S03: frozen v3 client must reject live v4 daemon via protocol discovery");
+    assert!(
+        matches!(
+            v3_client_err,
+            zg_daemon::DaemonError::ProtocolMismatch {
+                actual: 4,
+                expected: 3,
+                ..
+            }
+        ),
+        "S03: expected ProtocolMismatch {{ actual: 4, expected: 3 }}, got: {v3_client_err:?}"
+    );
+    let err_msg = v3_client_err.to_string();
+    assert!(
+        err_msg.contains("daemonProtocolVersion 4") && err_msg.contains("requires 3"),
+        "S03: mismatch error must state actual vs expected protocol versions: {err_msg}"
+    );
+    assert_healthy(&guard.listen)?;
+    assert_eq!(instance_record(home.path())?["daemonProtocolVersion"], 4);
+
+    // 6. S03: Real CLI binary discovering a newer daemon record (v5) MUST also surface the
+    //    exact `ProtocolMismatch` error and leave the running daemon undisturbed.
+    let mut v5 = instance_record(home.path())?;
+    v5["daemonProtocolVersion"] = json!(5);
+    write_record(home.path(), &v5)?;
+    let newer_status = cli(&guard, &["--server", "status"]).output()?;
+    assert_failure(&newer_status, "daemonProtocolVersion 5");
+    assert_failure(&newer_status, "requires 4");
+    assert_healthy(&guard.listen)?;
+    write_record(home.path(), &current)?;
 
     assert_command_success(&guard.stop()?);
     Ok(())

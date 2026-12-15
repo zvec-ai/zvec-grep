@@ -1038,25 +1038,14 @@ async fn index_candidates_inner<'context>(
     throw_if_cancelled(context.signal.as_ref())?;
     // Deferred blob GC: preserve every blob referenced by published files, active read-session
     // pins (`active_pinned_hashes`), and pending staged/backup generations (S04 / T15 / T27).
-    if let Some(storage_dir) = context.storage.storage_dir() {
-        let blob_store = crate::storage::blobs::BlobStore::new(storage_dir);
-        if blob_store.blobs_dir().exists()
-            && let Ok(published) = context.storage.list_files()
-        {
-            let layout = context.workspace.layout();
-            let pending_dirs: Vec<&Path> = [layout.staged_index_dir(), layout.backup_index_dir()]
-                .into_iter()
-                .filter(|dir| *dir != storage_dir && dir.exists())
-                .collect();
-            let active_pins = crate::storage::blobs::active_pinned_hashes(blob_store.blobs_dir());
-            let live = crate::storage::blobs::collect_live_blob_hashes(
-                &published,
-                std::iter::empty(),
-                active_pins.iter().map(String::as_str),
-                &pending_dirs,
-            );
-            let _ = blob_store.sweep_orphans(&live);
-        }
+    if let Some(storage_dir) = context.storage.storage_dir()
+        && let Ok(published) = context.storage.list_files()
+    {
+        let _ = crate::storage::blobs::run_workspace_blob_gc(
+            context.workspace.layout(),
+            storage_dir,
+            &published,
+        );
     }
     Ok(stats)
 }
@@ -1864,30 +1853,51 @@ fn file_contains_visual_payload(file: &PreparedFile) -> bool {
 
 #[cfg(test)]
 mod materialization_tracker {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
 
-    static LIVE_BYTES: AtomicUsize = AtomicUsize::new(0);
-    static PEAK_BYTES: AtomicUsize = AtomicUsize::new(0);
+    #[derive(Default)]
+    pub(super) struct TrackerState {
+        live_bytes: AtomicUsize,
+        peak_bytes: AtomicUsize,
+    }
+
+    tokio::task_local! {
+        static TASK_TRACKER: Arc<TrackerState>;
+    }
 
     pub(super) struct LiveBytesGuard {
+        state: Option<Arc<TrackerState>>,
         bytes: usize,
     }
 
     impl Drop for LiveBytesGuard {
         fn drop(&mut self) {
-            LIVE_BYTES.fetch_sub(self.bytes, Ordering::SeqCst);
+            if let Some(ref state) = self.state {
+                state.live_bytes.fetch_sub(self.bytes, Ordering::SeqCst);
+            }
         }
     }
 
-    pub(super) fn reset_peak() {
-        PEAK_BYTES.store(0, Ordering::SeqCst);
-    }
-
-    pub(super) fn peak_bytes() -> usize {
-        PEAK_BYTES.load(Ordering::SeqCst)
+    pub(super) async fn scope<F, Fut, T>(f: F) -> (T, usize)
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = T>,
+    {
+        let state = Arc::new(TrackerState::default());
+        let out = TASK_TRACKER.scope(Arc::clone(&state), f()).await;
+        (out, state.peak_bytes.load(Ordering::SeqCst))
     }
 
     pub(super) fn track(contents: &[Vec<crate::domain::Content>]) -> LiveBytesGuard {
+        let Ok(state) = TASK_TRACKER.try_with(Arc::clone) else {
+            return LiveBytesGuard {
+                state: None,
+                bytes: 0,
+            };
+        };
         let bytes: usize = contents
             .iter()
             .flat_map(|list| list.iter())
@@ -1896,16 +1906,23 @@ mod materialization_tracker {
                 _ => None,
             })
             .sum();
-        let current = LIVE_BYTES.fetch_add(bytes, Ordering::SeqCst) + bytes;
-        let mut prev = PEAK_BYTES.load(Ordering::SeqCst);
+        let current = state.live_bytes.fetch_add(bytes, Ordering::SeqCst) + bytes;
+        let mut prev = state.peak_bytes.load(Ordering::SeqCst);
         while current > prev {
-            match PEAK_BYTES.compare_exchange_weak(prev, current, Ordering::SeqCst, Ordering::SeqCst)
-            {
+            match state.peak_bytes.compare_exchange_weak(
+                prev,
+                current,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
                 Ok(_) => break,
                 Err(actual) => prev = actual,
             }
         }
-        LiveBytesGuard { bytes }
+        LiveBytesGuard {
+            state: Some(state),
+            bytes,
+        }
     }
 }
 
@@ -7636,16 +7653,16 @@ mod tests {
         let scheduler = EmbeddingScheduler::new(
             resolve_embedding_policy(Some(2), slow_model.concurrency_defaults()).expect("policy"),
         );
-        materialization_tracker::reset_peak();
-        let res = embed_file(&fragments, &blobs, &slow_model, &scheduler, None, None)
-            .await
-            .expect("embed 40 refs");
+        let (res, peak) = materialization_tracker::scope(|| {
+            embed_file(&fragments, &blobs, &slow_model, &scheduler, None, None)
+        })
+        .await;
+        let res = res.expect("embed 40 refs");
         assert_eq!(res.vectors.len(), 40);
-        let peak = materialization_tracker::peak_bytes();
         let eager_total = 40 * 16 * 1024;
         let max_allowed = 2 * 4 * 16 * 1024;
         assert!(
-            peak <= max_allowed && peak < eager_total,
+            peak > 0 && peak <= max_allowed && peak < eager_total,
             "D17: peak materialized bytes ({peak}) must be bounded by concurrency*batch ({max_allowed}), far below eager total ({eager_total})"
         );
 
@@ -8603,5 +8620,291 @@ mod tests {
         let stored3 = store.list_files().expect("list3");
         assert!(stored3[0].index_status().is_indexed());
         assert!(stored3[0].index_status().entity_count() >= 1);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn d19_qwen_cross_file_mixed_text_and_image_batch_preserves_exact_fragment_mapping() {
+        use base64::Engine as _;
+
+        use crate::domain::{
+            MediaEntityRef, WordMediaKind, model::ModelConfig,
+        };
+        use crate::extraction::ExtractedBlob;
+        use crate::models::{
+            EmbeddingModel, QwenConfig, QwenEmbeddingModel, QwenHttpClient, QwenHttpRequest,
+            QwenHttpResponse,
+        };
+
+        // Mock Qwen multimodal HTTP server returning a unique content-derived 2D vector for every
+        // text or base64 image item AND reversing the response `embeddings` array order in every
+        // HTTP sub-batch to prove end-to-end index mapping across multiple files & sub-batches!
+        struct ContentTaggedShuffledHttp {
+            batch_sizes: std::sync::Mutex<Vec<usize>>,
+        }
+
+        fn expected_vec_for_text(tag: u16) -> Vec<f32> {
+            vec![1.0, f32::from(tag)]
+        }
+
+        fn expected_vec_for_image(marker: u8) -> Vec<f32> {
+            vec![2.0, f32::from(marker)]
+        }
+
+        #[async_trait]
+        impl QwenHttpClient for ContentTaggedShuffledHttp {
+            async fn post(&self, request: QwenHttpRequest) -> Result<QwenHttpResponse, ModelError> {
+                assert_eq!(request.body["parameters"]["enable_fusion"], false);
+                let contents = request.body["input"]["contents"]
+                    .as_array()
+                    .expect("contents array");
+                self.batch_sizes
+                    .lock()
+                    .expect("lock")
+                    .push(contents.len());
+                let mut entries: Vec<serde_json::Value> = contents
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, item)| {
+                        let vec = if let Some(text) = item.get("text").and_then(|v| v.as_str()) {
+                            let tag: u16 = text
+                                .strip_prefix("TAG:")
+                                .expect("TAG prefix")
+                                .parse()
+                                .expect("u16 tag");
+                            expected_vec_for_text(tag)
+                        } else if let Some(uri) = item.get("image").and_then(|v| v.as_str()) {
+                            let b64 = uri
+                                .strip_prefix("data:image/png;base64,")
+                                .expect("png data uri");
+                            let bytes = base64::engine::general_purpose::STANDARD
+                                .decode(b64)
+                                .expect("base64");
+                            expected_vec_for_image(bytes[0])
+                        } else {
+                            panic!("unexpected multimodal content: {item:?}");
+                        };
+                        serde_json::json!({
+                            "index": idx,
+                            "embedding": vec,
+                        })
+                    })
+                    .collect();
+                // Reverse response order in every HTTP sub-batch to verify index reconstruction!
+                entries.reverse();
+                Ok(QwenHttpResponse {
+                    status: 200,
+                    retry_after: None,
+                    body: serde_json::to_vec(&serde_json::json!({
+                        "output": { "embeddings": entries }
+                    }))
+                    .expect("json"),
+                })
+            }
+        }
+
+        struct QwenIndexAdapter(QwenEmbeddingModel);
+
+        #[async_trait]
+        impl IndexEmbeddingRuntime for QwenIndexAdapter {
+            fn info(&self) -> &EmbeddingModelInfo {
+                self.0.info()
+            }
+            fn concurrency_defaults(&self) -> EmbeddingConcurrencyDefaults {
+                self.0.concurrency_defaults()
+            }
+            async fn prepare(
+                &self,
+                options: EmbeddingPrepareOptions,
+                _progress: Option<IndexProgressReporter>,
+            ) -> Result<(), ModelError> {
+                self.0.prepare(options).await
+            }
+            async fn embed(
+                &self,
+                contents: &[Vec<Content>],
+                options: EmbeddingOptions,
+                _progress: Option<IndexProgressReporter>,
+            ) -> Result<EmbeddingResult, ModelError> {
+                self.0.embed(contents, options).await
+            }
+        }
+
+        let http = Arc::new(ContentTaggedShuffledHttp {
+            batch_sizes: std::sync::Mutex::new(Vec::new()),
+        });
+        let qwen_cfg = QwenConfig {
+            kind: "multimodal",
+            reference: "qwen/qwen3-vl-embedding",
+            provider: "qwen",
+            model: "qwen3-vl-embedding",
+            dimension: 2,
+            metric: EmbeddingMetric::Cosine,
+            default_endpoint: "https://example.invalid/multimodal",
+            max_batch_size: 20,
+            max_input_tokens: 4096,
+            max_image_bytes: Some(1024 * 1024),
+        };
+        let qwen_http: Arc<dyn QwenHttpClient> = Arc::clone(&http) as Arc<dyn QwenHttpClient>;
+        let qwen = QwenEmbeddingModel::with_http(
+            qwen_cfg,
+            ModelConfig {
+                api_key: Some("test-key".to_owned()),
+                ..ModelConfig::default()
+            },
+            qwen_http,
+        )
+        .expect("qwen model");
+        let runtime = QwenIndexAdapter(qwen);
+        let scheduler = EmbeddingScheduler::new(
+            resolve_embedding_policy(Some(2), runtime.concurrency_defaults()).expect("policy"),
+        );
+
+        // Build 3 distinct Word files totaling 17 mixed fragments (3 prose texts + 14 media/formula
+        // images > MAX_MULTIMODAL_IMAGES = 10), forcing multi-sub-batch HTTP execution across files!
+        let make_file = |file_num: u32,
+                         name: &str,
+                         specs: &[Result<u16, (u8, WordMediaKind)>]|
+         -> (PreparedFile, Vec<Vec<f32>>) {
+            let file_id = FileId::new(file_num);
+            let record = FileRecord::new(
+                file_id,
+                SourcePath::new(name).expect("path"),
+                FileSnapshot {
+                    size_bytes: 128,
+                    modified_epoch_ms: Some(1),
+                    content_hash: Some(sha256_hex(name.as_bytes())),
+                },
+                FileIndexStatus::NotIndexed,
+            )
+            .expect("rec");
+            let mut fragments = Vec::new();
+            let mut blobs = Vec::new();
+            let mut expected = Vec::new();
+            for (i, spec) in specs.iter().enumerate() {
+                let eid = EntityId::from_string(format!("{name}:ent:{i}"));
+                let fid = FragmentId::new(&eid, 0);
+                match *spec {
+                    Ok(tag) => {
+                        let text = format!("TAG:{tag}");
+                        fragments.push(PreparedFragment {
+                            model: qwen_cfg.reference.to_owned(),
+                            entity_id: eid,
+                            fragment_id: fid,
+                            fts_text: text.clone(),
+                            embedding_content: vec![Content::Text(text)],
+                        });
+                        expected.push(expected_vec_for_text(tag));
+                    }
+                    Err((marker, kind)) => {
+                        let bytes = vec![marker; 32];
+                        let sha = sha256_hex(&bytes);
+                        blobs.push(ExtractedBlob {
+                            sha256: sha.clone(),
+                            bytes,
+                        });
+                        fragments.push(PreparedFragment {
+                            model: qwen_cfg.reference.to_owned(),
+                            entity_id: eid,
+                            fragment_id: fid,
+                            fts_text: String::new(),
+                            embedding_content: vec![Content::MediaRef(MediaEntityRef {
+                                occurrence_id: format!("{name}:occ:{i}"),
+                                kind,
+                                blob_sha256: sha,
+                                mime: "image/png".to_owned(),
+                                width: 16,
+                                height: 16,
+                                byte_size: 32,
+                                proxy_text: None,
+                            })],
+                        });
+                        expected.push(expected_vec_for_image(marker));
+                    }
+                }
+            }
+            (
+                PreparedFile {
+                    file: record,
+                    entities: Vec::new(),
+                    fragments,
+                    graph: FileGraphResult::default(),
+                    media_blobs: blobs,
+                },
+                expected,
+            )
+        };
+
+        let (file_a, exp_a) = make_file(
+            1,
+            "alpha.docx",
+            &[
+                Ok(101),
+                Err((11, WordMediaKind::Image)),
+                Err((12, WordMediaKind::Image)),
+                Err((13, WordMediaKind::Formula)),
+                Err((14, WordMediaKind::Image)),
+                Err((15, WordMediaKind::Image)),
+                Err((16, WordMediaKind::Formula)),
+            ],
+        );
+        let (file_b, exp_b) = make_file(
+            2,
+            "beta.docx",
+            &[
+                Err((21, WordMediaKind::Image)),
+                Ok(202),
+                Err((22, WordMediaKind::Image)),
+                Err((23, WordMediaKind::Formula)),
+                Err((24, WordMediaKind::Image)),
+                Err((25, WordMediaKind::Image)),
+            ],
+        );
+        let (file_c, exp_c) = make_file(
+            3,
+            "gamma.docx",
+            &[
+                Err((31, WordMediaKind::Formula)),
+                Err((32, WordMediaKind::Formula)),
+                Err((33, WordMediaKind::Image)),
+                Ok(303),
+            ],
+        );
+
+        let batch = embed_prepared_files(
+            vec![file_a, file_b, file_c],
+            &runtime,
+            Arc::new(scheduler),
+            None,
+            None,
+        )
+        .await
+        .expect("cross-file Qwen mixed batch must succeed");
+
+        assert_eq!(batch.outcomes.len(), 3);
+        let sent_batches = http.batch_sizes.lock().expect("lock").clone();
+        assert!(
+            sent_batches.len() >= 2,
+            "§4.1: 14 images across 3 files must split across >=2 Qwen HTTP sub-batches, got {sent_batches:?}"
+        );
+        assert_eq!(sent_batches.iter().sum::<usize>(), 17);
+
+        let expected_per_file = [
+            ("alpha.docx", exp_a),
+            ("beta.docx", exp_b),
+            ("gamma.docx", exp_c),
+        ];
+        for (outcome, (expected_name, expected_vecs)) in
+            batch.outcomes.into_iter().zip(expected_per_file)
+        {
+            let EmbeddedFileOutcome::Success { file, vectors, .. } = outcome else {
+                panic!("expected Success for {expected_name}");
+            };
+            assert_eq!(file.file.relative_path().as_os_str(), expected_name);
+            assert_eq!(
+                vectors, expected_vecs,
+                "§4.1: cross-file Qwen mixed batch vector misalignment for {expected_name}"
+            );
+        }
     }
 }

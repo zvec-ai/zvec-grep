@@ -8,6 +8,11 @@ use encoding_rs::{Encoding, GB18030, UTF_8, UTF_16BE, UTF_16LE};
 
 use crate::error::{OoxmlError, Result};
 
+/// Maximum byte budget for an XML declaration prolog (`<?xml ... ?>`) before rejection (D24).
+/// If an XML part begins with `<?xml` and does not close with `?>` within this budget, decoding
+/// MUST fail explicitly rather than falling back to UTF-8 as if no declaration existed.
+const MAX_XML_DECL_BYTES: usize = 64 * 1024;
+
 /// Result of decoding a raw XML part into a bounded UTF-8 `String`.
 #[derive(Debug)]
 pub struct DecodedXml {
@@ -32,8 +37,8 @@ pub fn decode_xml_bytes(raw: &[u8], part: &str, max_utf8_bytes: usize) -> Result
     // 2. Determine physical encoding candidate before verifying any `<?xml encoding="..."?>` decl.
     let (effective_encoding, diagnostic) = match bom_encoding {
         Some(enc) => {
-            // Check declared encoding (if present) for conflict against BOM.
-            if let Some(decl) = sniff_declared_encoding(payload, enc) {
+            // Check declared encoding (if present) for conflict against BOM (strict prolog budget, D24).
+            if let Some(decl) = parse_declared_encoding(payload, enc, part)? {
                 verify_encoding_compatible(enc, &decl, part)?;
             }
             (enc, None)
@@ -41,18 +46,18 @@ pub fn decode_xml_bytes(raw: &[u8], part: &str, max_utf8_bytes: usize) -> Result
         None => {
             // No BOM: check UTF-16 without BOM (`0x00 0x3C` or `0x3C 0x00`).
             if raw.len() >= 4 && raw[0] == 0x00 && raw[1] == b'<' && raw[2] == 0x00 {
-                if let Some(decl) = sniff_declared_encoding(raw, UTF_16BE) {
+                if let Some(decl) = parse_declared_encoding(raw, UTF_16BE, part)? {
                     verify_encoding_compatible(UTF_16BE, &decl, part)?;
                 }
                 (UTF_16BE, None)
             } else if raw.len() >= 4 && raw[0] == b'<' && raw[1] == 0x00 && raw[3] == 0x00 {
-                if let Some(decl) = sniff_declared_encoding(raw, UTF_16LE) {
+                if let Some(decl) = parse_declared_encoding(raw, UTF_16LE, part)? {
                     verify_encoding_compatible(UTF_16LE, &decl, part)?;
                 }
                 (UTF_16LE, None)
             } else {
                 // ASCII-compatible stream (UTF-8 default, or explicit GBK/GB18030/ISO-8859-1).
-                match sniff_declared_encoding(raw, UTF_8) {
+                match parse_declared_encoding(raw, UTF_8, part)? {
                     None => (UTF_8, None),
                     Some(decl) => resolve_ascii_compatible_declaration(&decl, part)?,
                 }
@@ -97,10 +102,21 @@ fn detect_bom(raw: &[u8]) -> (Option<&'static Encoding>, &[u8]) {
     }
 }
 
-fn sniff_declared_encoding(payload: &[u8], rough_encoding: &'static Encoding) -> Option<String> {
-    // Scan up to 64 KiB for the XML declaration prolog (closes D24: handles long whitespace/prolog
-    // beyond 512 bytes and parses attributes cleanly without substring collisions).
-    let max_scan = payload.len().min(64 * 1024);
+/// Incrementally parse an XML declaration prolog (`<?xml ... ?>`) bounded by `MAX_XML_DECL_BYTES`.
+///
+/// Unlike a fixed-prefix sniffer that returns `None` when `?>` falls beyond the scan window,
+/// this function distinguishes:
+/// - No `<?xml` declaration at the start of the part -> `Ok(None)`
+/// - Leading whitespace or an unclosed `<?xml` prolog exceeding `MAX_XML_DECL_BYTES` -> explicit
+///   `Err(OoxmlError::BudgetExceeded { kind: "xml_declaration_bytes", .. })` (NEVER silently
+///   treated as "no encoding declared" -> UTF-8 fallback! — D24)
+/// - Malformed / unterminated `<?xml` declaration -> explicit `Err(OoxmlError::EncodingError)`
+fn parse_declared_encoding(
+    payload: &[u8],
+    rough_encoding: &'static Encoding,
+    part: &str,
+) -> Result<Option<String>> {
+    let max_scan = payload.len().min(MAX_XML_DECL_BYTES);
     let prefix_len = if rough_encoding == UTF_16LE || rough_encoding == UTF_16BE {
         max_scan & !1
     } else {
@@ -113,35 +129,79 @@ fn sniff_declared_encoding(payload: &[u8], rough_encoding: &'static Encoding) ->
         cow.into_owned()
     };
     let trimmed = prefix_str.trim_start();
-    let rest = trimmed.strip_prefix("<?xml")?;
+    if trimmed.is_empty() {
+        // Pure whitespace over the entire declaration budget while more bytes follow -> cannot
+        // prove whether an encoding declaration exists past the budget; reject explicitly (D24).
+        if payload.len() > prefix_len {
+            return Err(OoxmlError::BudgetExceeded {
+                kind: "xml_declaration_bytes",
+                limit: MAX_XML_DECL_BYTES as u64,
+                observed: payload.len() as u64,
+            });
+        }
+        return Ok(None);
+    }
+    let Some(rest) = trimmed.strip_prefix("<?xml") else {
+        return Ok(None);
+    };
     // Next character after `<?xml` must be XML whitespace (not `<?xml-stylesheet` etc.).
     if !rest.chars().next().is_some_and(char::is_whitespace) {
-        return None;
+        return Ok(None);
     }
-    let end = rest.find("?>")?;
+    let Some(end) = rest.find("?>") else {
+        if payload.len() > prefix_len {
+            return Err(OoxmlError::BudgetExceeded {
+                kind: "xml_declaration_bytes",
+                limit: MAX_XML_DECL_BYTES as u64,
+                observed: payload.len() as u64,
+            });
+        }
+        return Err(OoxmlError::EncodingError {
+            part: part.to_owned(),
+            detail: "unterminated XML declaration prolog".to_owned(),
+        });
+    };
     let mut cursor = &rest[..end];
     // Tokenize XML declaration pseudo-attributes: `name = "val"` or `name = 'val'`.
     loop {
         cursor = cursor.trim_start();
         if cursor.is_empty() {
-            return None;
+            return Ok(None);
         }
         let name_end = cursor
             .find(|c: char| c.is_whitespace() || c == '=')
             .unwrap_or(cursor.len());
         let name = &cursor[..name_end];
-        cursor = cursor[name_end..].trim_start();
-        let after_eq = cursor.strip_prefix('=')?;
-        cursor = after_eq.trim_start();
-        let quote = cursor.chars().next()?;
-        if quote != '"' && quote != '\'' {
-            return None;
+        if name.is_empty() {
+            return Err(OoxmlError::EncodingError {
+                part: part.to_owned(),
+                detail: "malformed XML declaration attribute".to_owned(),
+            });
         }
+        cursor = cursor[name_end..].trim_start();
+        let Some(after_eq) = cursor.strip_prefix('=') else {
+            return Err(OoxmlError::EncodingError {
+                part: part.to_owned(),
+                detail: format!("missing '=' after XML declaration attribute '{name}'"),
+            });
+        };
+        cursor = after_eq.trim_start();
+        let Some(quote) = cursor.chars().next().filter(|&c| c == '"' || c == '\'') else {
+            return Err(OoxmlError::EncodingError {
+                part: part.to_owned(),
+                detail: format!("unquoted XML declaration attribute '{name}'"),
+            });
+        };
         let quoted_body = &cursor[quote.len_utf8()..];
-        let close = quoted_body.find(quote)?;
+        let Some(close) = quoted_body.find(quote) else {
+            return Err(OoxmlError::EncodingError {
+                part: part.to_owned(),
+                detail: format!("unclosed quote in XML declaration attribute '{name}'"),
+            });
+        };
         let value = &quoted_body[..close];
         if name == "encoding" {
-            return Some(value.trim().to_owned());
+            return Ok(Some(value.trim().to_owned()));
         }
         cursor = &quoted_body[close + quote.len_utf8()..];
     }

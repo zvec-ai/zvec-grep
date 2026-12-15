@@ -292,6 +292,32 @@ pub(crate) fn collect_live_blob_hashes<'a>(
     live
 }
 
+/// Production deferred blob GC: collects the complete live set (published files, active
+/// read-session pins via `active_pinned_hashes`, and pending staged/backup generations)
+/// and sweeps unreferenced orphan blobs (S04 / T15 / T27).
+pub(crate) fn run_workspace_blob_gc(
+    layout: &crate::domain::WorkspaceLayout,
+    storage_dir: &Path,
+    published_files: &[FileRecord],
+) -> EngineResult<BlobGcStats> {
+    let blob_store = BlobStore::new(storage_dir);
+    if !blob_store.blobs_dir().exists() {
+        return Ok(BlobGcStats::default());
+    }
+    let pending_dirs: Vec<&Path> = [layout.staged_index_dir(), layout.backup_index_dir()]
+        .into_iter()
+        .filter(|dir| *dir != storage_dir && dir.exists())
+        .collect();
+    let active_pins = active_pinned_hashes(blob_store.blobs_dir());
+    let live = collect_live_blob_hashes(
+        published_files,
+        std::iter::empty(),
+        active_pins.iter().map(String::as_str),
+        &pending_dirs,
+    );
+    blob_store.sweep_orphans(&live)
+}
+
 #[must_use]
 pub(crate) fn is_valid_sha256_hex(value: &str) -> bool {
     value.len() == 64
