@@ -1460,6 +1460,259 @@ fn d01_strict_monotonic_anchors_two_anchor_inversion_same_page_dup_and_list_mark
     assert_eq!(body2_agg.verified_pages, vec![1]);
 }
 
+#[test]
+#[allow(clippy::too_many_lines)]
+fn d01_r3_partial_alignment_advances_cursor_and_rejects_short_cjk_substrings() {
+    // 1. Exact R3 counterexample (2-paragraph):
+    //    Para 1 = "missingprefix VerifiedTail" (prefix lost in PDF, VerifiedTail uniquely on p.8)
+    //    Para 2 = "Budget" (missing on p.9, uniquely in TOC on p.2)
+    //    Para 1's verified tail MUST advance global cursor to p.8 so Para 2's p.2 TOC hit is
+    //    rejected as backward inversion -> DocumentGuardRejected + Para 2 Unavailable!
+    let doc2_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p><w:r><w:t>missingprefix VerifiedTail</w:t></w:r></w:p>
+    <w:p><w:r><w:t>Budget</w:t></w:r></w:p>
+  </w:body>
+</w:document>"#;
+    let doc2 = build_docx(doc2_xml, None, None, &[]);
+    let parsed2 = zg_ooxml::parse_docx(&doc2, &zg_ooxml::OoxmlLimits::default()).expect("doc2");
+    let mut pages2 = vec!["cover".to_owned(); 9];
+    pages2[1] = "Table of Contents: Budget .... 9".to_owned(); // p.2
+    pages2[7] = "VerifiedTail".to_owned(); // p.8 (missingprefix dropped)
+    pages2[8] = "blank page nine".to_owned(); // p.9 (Budget missing)
+    let res2 = align_document_with_page_texts(&parsed2.document, &pages2, "mock-pdf:v1", false);
+    assert!(
+        matches!(
+            res2.document_status,
+            crate::domain::WordDocumentPaginationStatus::Unavailable {
+                reason: WordPageUnavailableReason::DocumentGuardRejected,
+                ..
+            }
+        ),
+        "D01-R3: partial alignment on p.8 followed by p.2 TOC must reject document: {:?}",
+        res2.document_status
+    );
+    assert!(
+        matches!(res2.location_for_block(2), LocalPageLocation::Unavailable { .. }),
+        "D01-R3: Budget must never receive page 2"
+    );
+
+    // 2. Exact R3 counterexample in a multi-paragraph document (document remains Verified for
+    //    p.3..p.8, Para 7 has partial alignment [Unavailable, VerifiedSpan([8])] AND advances cursor
+    //    to p.8 so Para 8 "Budget" is locally rejected as Unavailable, NEVER page 2!).
+    let doc8_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p><w:r><w:t>Anchor paragraph alpha three</w:t></w:r></w:p>
+    <w:p><w:r><w:t>Anchor paragraph beta four</w:t></w:r></w:p>
+    <w:p><w:r><w:t>Anchor paragraph gamma five</w:t></w:r></w:p>
+    <w:p><w:r><w:t>Anchor paragraph delta six</w:t></w:r></w:p>
+    <w:p><w:r><w:t>Anchor paragraph epsilon seven</w:t></w:r></w:p>
+    <w:p><w:r><w:t>Anchor paragraph zeta seven tail</w:t></w:r></w:p>
+    <w:p><w:r><w:t>missingprefix VerifiedTail</w:t></w:r></w:p>
+    <w:p><w:r><w:t>Budget</w:t></w:r></w:p>
+  </w:body>
+</w:document>"#;
+    let doc8 = build_docx(doc8_xml, None, None, &[]);
+    let parsed8 = zg_ooxml::parse_docx(&doc8, &zg_ooxml::OoxmlLimits::default()).expect("doc8");
+    let pages8 = vec![
+        "Cover".to_owned(),
+        "TOC: Budget .... 9".to_owned(),
+        "Anchor paragraph alpha three".to_owned(),
+        "Anchor paragraph beta four".to_owned(),
+        "Anchor paragraph gamma five".to_owned(),
+        "Anchor paragraph delta six".to_owned(),
+        "Anchor paragraph epsilon seven\nAnchor paragraph zeta seven tail".to_owned(),
+        "VerifiedTail".to_owned(),
+        "Unextracted body where Budget vanished".to_owned(),
+    ];
+    let res8 = align_document_with_page_texts(&parsed8.document, &pages8, "mock-pdf:v1", false);
+    assert!(
+        matches!(
+            res8.document_status,
+            crate::domain::WordDocumentPaginationStatus::Verified { page_count: 9, .. }
+        ),
+        "D01-R3: document with 7/8 monotonic anchors stays Verified: {:?}",
+        res8.document_status
+    );
+    assert!(
+        matches!(
+            res8.location_for_block(8),
+            LocalPageLocation::Unavailable {
+                reason: WordPageUnavailableReason::LocalAlignmentFailed
+            }
+        ),
+        "D01-R3: Budget after partially-aligned p.8 tail MUST stay Unavailable (never p.2): {:?}",
+        res8.location_for_block(8)
+    );
+    let prepared8 = WordPreparedSource {
+        document: parsed8.document,
+        pagination: res8,
+        normalized_images: HashMap::new(),
+        rendered_formulas: HashMap::new(),
+        derivation_fingerprint: "d01-r3-partial".to_owned(),
+        derived_status: FileDerivedStatus::Complete,
+        warnings: Vec::new(),
+    };
+    let extracted8 = extract_word(&prepared8, ChunkOptions::default(), false).expect("extract8");
+    let Content::Text(ref text8) = extracted8.fragments[0].content else {
+        panic!("text8");
+    };
+    let Some(EntitySourceMap::Word(ref map8)) = extracted8.fragments[0].source_map else {
+        panic!("map8");
+    };
+    let tail_off = text8.find("VerifiedTail").expect("tail");
+    let tail_agg = map8
+        .locate_for_match_in_text(text8, tail_off..tail_off + "VerifiedTail".len())
+        .expect("tail loc")
+        .into_aggregate();
+    assert_eq!(tail_agg.verified_pages, vec![8]);
+    let miss_off = text8.find("missingprefix").expect("miss");
+    let miss_agg = map8
+        .locate_for_match_in_text(text8, miss_off..miss_off + "missingprefix".len())
+        .expect("miss loc")
+        .into_aggregate();
+    assert!(miss_agg.verified_pages.is_empty());
+    let budget_off = text8.find("Budget").expect("budget");
+    let budget_agg = map8
+        .locate_for_match_in_text(text8, budget_off..budget_off + "Budget".len())
+        .expect("budget loc")
+        .into_aggregate();
+    assert!(
+        budget_agg.verified_pages.is_empty(),
+        "D01-R3: Budget in final WordSourceMap must NOT inherit page 2: {budget_agg:?}"
+    );
+
+    // 3. Exact R3 short CJK substring counterexample:
+    //    Paragraph "税" (1 CJK char = 3 UTF-8 bytes) MUST NOT match inside "税率" on page 3,
+    //    nor standalone without adjacent same-page anchors, and ONLY aligns when uniquely bounded
+    //    inside the exact same-page window between adjacent verified prose blocks.
+    let cjk_sub_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p><w:r><w:t>前一段中文验证锚点内容</w:t></w:r></w:p>
+    <w:p><w:r><w:t>税</w:t></w:r></w:p>
+    <w:p><w:r><w:t>后一段中文验证锚点内容</w:t></w:r></w:p>
+  </w:body>
+</w:document>"#;
+    let cjk_docx = build_docx(cjk_sub_xml, None, None, &[]);
+    let cjk_parsed = zg_ooxml::parse_docx(&cjk_docx, &zg_ooxml::OoxmlLimits::default()).expect("cjk");
+
+    // 3a. "税" inside compound word "税率变化" between same-page neighbors -> STILL Unavailable!
+    let cjk_compound_pages = vec![
+        "封面内容".to_owned(),
+        "目录内容".to_owned(),
+        "前一段中文验证锚点内容 税率变化 后一段中文验证锚点内容".to_owned(),
+    ];
+    let cjk_compound_res = align_document_with_page_texts(
+        &cjk_parsed.document,
+        &cjk_compound_pages,
+        "mock-pdf:v1",
+        false,
+    );
+    assert!(
+        matches!(
+            cjk_compound_res.location_for_block(2),
+            LocalPageLocation::Unavailable {
+                reason: WordPageUnavailableReason::LocalAlignmentFailed
+            }
+        ),
+        "D01-R3: single CJK char '税' MUST NOT match inside '税率变化': {:?}",
+        cjk_compound_res.location_for_block(2)
+    );
+
+    // 3b. Standalone unbracketed "税" (neighbors on different pages) -> Unavailable even if "税" is spaced on p.3!
+    let cjk_unbracketed_pages = vec![
+        "前一段中文验证锚点内容".to_owned(),
+        "关于 税 的说明".to_owned(),
+        "后一段中文验证锚点内容".to_owned(),
+    ];
+    let cjk_unbracketed_res = align_document_with_page_texts(
+        &cjk_parsed.document,
+        &cjk_unbracketed_pages,
+        "mock-pdf:v1",
+        false,
+    );
+    assert!(
+        matches!(
+            cjk_unbracketed_res.location_for_block(2),
+            LocalPageLocation::Unavailable {
+                reason: WordPageUnavailableReason::LocalAlignmentFailed
+            }
+        ),
+        "D01-R3: unbracketed 1-char CJK '税' must stay Unavailable: {:?}",
+        cjk_unbracketed_res.location_for_block(2)
+    );
+
+    // 3c. Positive control: uniquely bounded "税" strictly between same-page verified neighbors -> VerifiedSpan([3])!
+    let cjk_bracketed_pages = vec![
+        "封面内容".to_owned(),
+        "目录内容".to_owned(),
+        "前一段中文验证锚点内容 税 后一段中文验证锚点内容".to_owned(),
+    ];
+    let cjk_bracketed_res = align_document_with_page_texts(
+        &cjk_parsed.document,
+        &cjk_bracketed_pages,
+        "mock-pdf:v1",
+        false,
+    );
+    assert!(
+        matches!(
+            cjk_bracketed_res.location_for_block(2),
+            LocalPageLocation::VerifiedSpan { ref pages, .. } if pages == &[3]
+        ),
+        "D01-R3: uniquely bounded '税' strictly between same-page neighbors should verify on p.3: {:?}",
+        cjk_bracketed_res.location_for_block(2)
+    );
+
+    // 4. Partially aligned numbered paragraph: prefix lost so `para_start_anchor` is None;
+    //    even if "1." appears before "VerifiedTail" on p.8, list marker MUST stay Unavailable
+    //    (only `para_start_anchor` may verify a list marker, never a mid-paragraph partial tail!).
+    let num_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:abstractNum w:abstractNumId="1">
+    <w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/></w:lvl>
+  </w:abstractNum>
+  <w:num w:numId="9"><w:abstractNumId w:val="1"/></w:num>
+</w:numbering>"#;
+    let num_rels = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rNum" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering" Target="numbering.xml"/>
+</Relationships>"#;
+    let partial_num_doc = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="9"/></w:numPr></w:pPr><w:r><w:t>missingprefix VerifiedTail</w:t></w:r></w:p>
+  </w:body>
+</w:document>"#;
+    let partial_num_bytes = build_docx(
+        partial_num_doc,
+        None,
+        Some(num_rels),
+        &[("word/numbering.xml", num_xml.as_bytes())],
+    );
+    let partial_num_parsed =
+        zg_ooxml::parse_docx(&partial_num_bytes, &zg_ooxml::OoxmlLimits::default()).expect("pnum");
+    let partial_num_pages = vec!["1. VerifiedTail".to_owned()];
+    let partial_num_res = align_document_with_page_texts(
+        &partial_num_parsed.document,
+        &partial_num_pages,
+        "mock-pdf:v1",
+        false,
+    );
+    assert!(
+        matches!(
+            partial_num_res.location_for_list_marker(1),
+            LocalPageLocation::Unavailable {
+                reason: WordPageUnavailableReason::LocalAlignmentFailed
+            }
+        ),
+        "D01-R3: list marker on partially aligned paragraph must NOT match mid-paragraph tail: {:?}",
+        partial_num_res.location_for_list_marker(1)
+    );
+}
+
 #[tokio::test]
 async fn d14_single_column_vmerge_continue_row_preserves_cell_metadata() {
     // D14 counterexample: 1-column table where Row 1 is a pure empty `vMerge continue` row.

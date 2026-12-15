@@ -39,6 +39,12 @@ const MAX_FONT_FINGERPRINT_FILES: usize = 8_192;
 const MAX_FONT_FINGERPRINT_DEPTH: usize = 4;
 /// Minimum normalized character count for an independent sub-span match inside a split block (D01).
 const MIN_SUBSPAN_ALIGN_CHARS: usize = 8;
+/// Minimum non-whitespace character count for a single-token non-CJK block to align standalone
+/// without adjacent same-page neighbor anchors (D01).
+const MIN_STANDALONE_ALIGN_CHARS: usize = 6;
+/// Minimum non-whitespace character count for a CJK block to align standalone without adjacent
+/// same-page neighbor anchors (D01).
+const MIN_STANDALONE_CJK_ALIGN_CHARS: usize = 4;
 
 /// Verified or unavailable sub-span inside a single paragraph's raw text (D01 / D02 / T04).
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -58,6 +64,40 @@ pub(crate) struct RenderedMediaProof {
     /// Map from `MediaOccurrence::occurrence_id` -> verified physical 1-based page where the
     /// rendered object was observed in layout output.
     pub surviving_inline_pages: HashMap<String, u32>,
+}
+
+type PageCursor = (u32, usize);
+
+#[derive(Clone, Copy, Debug, Default)]
+struct UnitCursorSpan {
+    first: Option<PageCursor>,
+    last: Option<PageCursor>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum BlockFlowKind {
+    /// Top-level linear document prose (monotonically ordered; eligible for neighbor-bracket pass).
+    MainProse,
+    /// Table cell inside main document flow (monotonically bounded at block level, not linear across sibling cells).
+    MainSubcontainer,
+    /// Footnote / endnote / non-floating textbox outside primary reading flow.
+    Secondary,
+    /// Floating textbox / anchored frame with independent layout placement.
+    Floating,
+}
+
+impl BlockFlowKind {
+    const fn is_floating(self) -> bool {
+        matches!(self, Self::Floating)
+    }
+
+    const fn is_main_flow(self) -> bool {
+        matches!(self, Self::MainProse | Self::MainSubcontainer)
+    }
+
+    const fn is_linear_main_prose(self) -> bool {
+        matches!(self, Self::MainProse)
+    }
 }
 
 /// Result of paginating one parsed [`WordDocument`].
@@ -911,13 +951,15 @@ pub(crate) fn align_document_with_page_texts_and_media_proof(
     let mut block_subspans: HashMap<u32, Vec<AlignedSubSpan>> = HashMap::new();
     let mut list_marker_locations: HashMap<u32, LocalPageLocation> = HashMap::new();
     let mut media_locations: HashMap<String, LocalPageLocation> = HashMap::new();
-    let mut last_verified_cursor: (u32, usize) = (1, 0);
-    let mut last_heading_cursor: (u32, usize) = (1, 0);
+    let mut unit_cursors: Vec<UnitCursorSpan> = vec![UnitCursorSpan::default(); block_texts.len()];
+    let mut last_verified_cursor: PageCursor = (1, 0);
+    let mut last_heading_cursor: PageCursor = (1, 0);
     let mut unique_hits = 0usize;
     let mut inversions = 0usize;
 
-    for unit in &block_texts {
-        if unit.is_floating {
+    // --- Pass 1: Align blocks with strong standalone structural identity (D01) ---
+    for (unit_idx, unit) in block_texts.iter().enumerate() {
+        if unit.flow.is_floating() {
             block_locations.insert(
                 unit.block_id,
                 LocalPageLocation::Unavailable {
@@ -926,7 +968,7 @@ pub(crate) fn align_document_with_page_texts_and_media_proof(
             );
             continue;
         }
-        if unit.norm_text.is_empty() {
+        if unit.norm_text.is_empty() || !has_strong_standalone_identity(&unit.norm_text) {
             block_locations.insert(
                 unit.block_id,
                 LocalPageLocation::Unavailable {
@@ -936,25 +978,14 @@ pub(crate) fn align_document_with_page_texts_and_media_proof(
             continue;
         }
 
-        let min_cursor = unit.is_main_flow.then_some(last_verified_cursor);
+        let min_cursor = unit.flow.is_main_flow().then_some(last_verified_cursor);
         let alignment = align_unit_subspans(&unit.raw_text, &norm_pages, min_cursor);
 
         // Track structural anchor progression ONLY on primary reading flow (not footnotes/endnotes).
-        if unit.is_main_flow {
-            if let Some((inv_p, _inv_off)) = alignment.backward_unique_anchor {
-                unique_hits += 1;
-                inversions += 1;
-                if unit.is_heading && inv_p < last_heading_cursor.0 {
-                    return WordPaginationResult::unavailable(
-                        WordPageUnavailableReason::DocumentGuardRejected,
-                        Some(format!(
-                            "heading anchor page inversion (heading landed on p.{inv_p} after p.{})",
-                            last_heading_cursor.0
-                        )),
-                        false,
-                    );
-                }
-            } else if let Some((first_p, first_off)) = alignment.first_anchor {
+        // Advance `last_verified_cursor` whenever ANY verified sub-span lands in this unit — even if
+        // the paragraph prefix failed alignment and `para_start_anchor` is `None` (D01).
+        if unit.flow.is_main_flow() {
+            if let Some((first_p, first_off)) = alignment.first_verified_anchor {
                 unique_hits += 1;
                 if unit.is_heading {
                     if (first_p, first_off) < last_heading_cursor {
@@ -974,14 +1005,33 @@ pub(crate) fn align_document_with_page_texts_and_media_proof(
                 {
                     last_verified_cursor = end_cursor;
                 }
+            } else if let Some((inv_p, _inv_off)) = alignment.backward_unique_anchor {
+                unique_hits += 1;
+                inversions += 1;
+                if unit.is_heading && inv_p < last_heading_cursor.0 {
+                    return WordPaginationResult::unavailable(
+                        WordPageUnavailableReason::DocumentGuardRejected,
+                        Some(format!(
+                            "heading anchor page inversion (heading landed on p.{inv_p} after p.{})",
+                            last_heading_cursor.0
+                        )),
+                        false,
+                    );
+                }
             }
         }
 
-        // Independently verify paragraph list marker right before the verified body anchor (D01).
+        unit_cursors[unit_idx] = UnitCursorSpan {
+            first: alignment.first_verified_anchor,
+            last: alignment.last_end_cursor,
+        };
+
+        // Independently verify paragraph list marker right before the verified paragraph-start
+        // body anchor (`para_start_anchor`, NEVER a mid-paragraph partial sub-span — D01).
         if let Some(ref marker) = unit.list_marker {
             let marker_loc = verify_list_marker_at_anchor(
                 marker,
-                alignment.first_anchor,
+                alignment.para_start_anchor,
                 &norm_pages,
             );
             list_marker_locations.insert(unit.block_id, marker_loc);
@@ -1002,6 +1052,69 @@ pub(crate) fn align_document_with_page_texts_and_media_proof(
             )),
             false,
         );
+    }
+
+    // --- Pass 2: Neighbor-bracket verification for short linear main-flow blocks (D01) ---
+    // Short text / single CJK chars lack standalone structural identity and may only receive a
+    // verified page when uniquely bounded inside the exact same-page byte window strictly between
+    // the immediately adjacent verified linear prose blocks.
+    for (unit_idx, unit) in block_texts.iter().enumerate() {
+        if !unit.flow.is_linear_main_prose()
+            || unit.norm_text.is_empty()
+            || has_strong_standalone_identity(&unit.norm_text)
+        {
+            continue;
+        }
+        let Some(prev_idx) = unit_idx.checked_sub(1) else {
+            continue;
+        };
+        let next_idx = unit_idx + 1;
+        let (Some(prev_unit), Some(next_unit)) =
+            (block_texts.get(prev_idx), block_texts.get(next_idx))
+        else {
+            continue;
+        };
+        if !prev_unit.flow.is_linear_main_prose() || !next_unit.flow.is_linear_main_prose() {
+            continue;
+        }
+        let (Some((prev_p, prev_end)), Some((next_p, next_start))) =
+            (unit_cursors[prev_idx].last, unit_cursors[next_idx].first)
+        else {
+            continue;
+        };
+        if prev_p != next_p || prev_end > next_start {
+            continue;
+        }
+        let Some(page_text) = prev_p
+            .checked_sub(1)
+            .and_then(|idx| norm_pages.get(idx as usize))
+        else {
+            continue;
+        };
+        if let Some(match_start) =
+            find_unique_bounded_in_window(page_text, prev_end, next_start, &unit.norm_text)
+        {
+            let loc = LocalPageLocation::VerifiedSpan {
+                pages: vec![prev_p],
+                method: WordPageLocatorMethod::DirectLayout,
+            };
+            block_locations.insert(unit.block_id, loc.clone());
+            block_subspans.insert(
+                unit.block_id,
+                vec![AlignedSubSpan {
+                    raw_range: 0..unit.raw_text.len(),
+                    location: loc,
+                }],
+            );
+            if let Some(ref marker) = unit.list_marker {
+                let marker_loc = verify_list_marker_at_anchor(
+                    marker,
+                    Some((prev_p, match_start)),
+                    &norm_pages,
+                );
+                list_marker_locations.insert(unit.block_id, marker_loc);
+            }
+        }
     }
 
     // --- Layer 2: Media occurrence alignment ---
@@ -1073,7 +1186,7 @@ fn verify_list_marker_at_anchor(
             || before_marker
                 .chars()
                 .next_back()
-                .is_some_and(|ch| !ch.is_ascii_alphanumeric());
+                .is_some_and(|ch| !ch.is_alphanumeric());
         if left_boundary_ok {
             return LocalPageLocation::VerifiedSpan {
                 pages: vec![page_1based],
@@ -1091,9 +1204,8 @@ struct BlockAlignmentUnit {
     raw_text: String,
     norm_text: String,
     list_marker: Option<String>,
-    is_floating: bool,
+    flow: BlockFlowKind,
     is_heading: bool,
-    is_main_flow: bool,
     inline_media: Vec<WordMediaAnchor>,
     formula_occ_ids: Vec<String>,
 }
@@ -1103,25 +1215,38 @@ fn collect_block_alignment_units(doc: &WordDocument) -> Vec<BlockAlignmentUnit> 
     super::traversal::collect_canonical_leaves(doc)
         .into_iter()
         .map(|leaf| match leaf.kind {
-            super::traversal::CanonicalLeafKind::Paragraph(p) => BlockAlignmentUnit {
-                block_id: leaf.block_id,
-                raw_text: p.text.clone(),
-                norm_text: normalize_for_align(&p.text),
-                list_marker: p.list_marker.clone(),
-                is_floating: leaf.is_floating,
-                is_heading: leaf.is_main_flow && !p.in_subcontainer && p.heading_level.is_some(),
-                is_main_flow: leaf.is_main_flow,
-                inline_media: p.media.clone(),
-                formula_occ_ids: Vec::new(),
-            },
+            super::traversal::CanonicalLeafKind::Paragraph(p) => {
+                let flow = if leaf.is_floating {
+                    BlockFlowKind::Floating
+                } else if !leaf.is_main_flow {
+                    BlockFlowKind::Secondary
+                } else if p.in_subcontainer {
+                    BlockFlowKind::MainSubcontainer
+                } else {
+                    BlockFlowKind::MainProse
+                };
+                BlockAlignmentUnit {
+                    block_id: leaf.block_id,
+                    raw_text: p.text.clone(),
+                    norm_text: normalize_for_align(&p.text),
+                    list_marker: p.list_marker.clone(),
+                    flow,
+                    is_heading: flow.is_linear_main_prose() && p.heading_level.is_some(),
+                    inline_media: p.media.clone(),
+                    formula_occ_ids: Vec::new(),
+                }
+            }
             super::traversal::CanonicalLeafKind::Formula(f) => BlockAlignmentUnit {
                 block_id: leaf.block_id,
                 raw_text: String::new(),
                 norm_text: String::new(),
                 list_marker: None,
-                is_floating: false,
+                flow: if leaf.is_main_flow {
+                    BlockFlowKind::MainProse
+                } else {
+                    BlockFlowKind::Secondary
+                },
                 is_heading: false,
-                is_main_flow: leaf.is_main_flow,
                 inline_media: Vec::new(),
                 formula_occ_ids: vec![f.occurrence_id.clone()],
             },
@@ -1132,12 +1257,39 @@ fn collect_block_alignment_units(doc: &WordDocument) -> Vec<BlockAlignmentUnit> 
 struct UnitAlignmentOutcome {
     summary: LocalPageLocation,
     subspans: Vec<AlignedSubSpan>,
-    /// Start `(page_1based, page_byte_offset)` of the earliest accepted direct match in this unit.
-    first_anchor: Option<(u32, usize)>,
+    /// Start `(page_1based, page_byte_offset)` ONLY when character 0 of the paragraph aligned
+    /// directly without a leading gap (used exclusively for list-marker verification — D01).
+    para_start_anchor: Option<(u32, usize)>,
+    /// Start `(page_1based, page_byte_offset)` of the earliest accepted direct match anywhere in
+    /// this unit (including partial alignments where the paragraph prefix failed — D01).
+    first_verified_anchor: Option<(u32, usize)>,
     /// End `(page_1based, page_byte_offset_end)` of the latest accepted direct match in this unit.
     last_end_cursor: Option<(u32, usize)>,
     /// Set when a globally unique occurrence was rejected locally because it preceded `min_cursor` (D01).
     backward_unique_anchor: Option<(u32, usize)>,
+}
+
+/// Whether `norm_text` carries sufficient character-level structural identity to align standalone
+/// without adjacent same-page neighbor anchors (D01).
+fn has_strong_standalone_identity(norm_text: &str) -> bool {
+    let mut non_ws_chars = 0usize;
+    let mut cjk_chars = 0usize;
+    for ch in norm_text.chars() {
+        if !ch.is_whitespace() {
+            non_ws_chars += 1;
+            if is_cjk_char(ch) {
+                cjk_chars += 1;
+            }
+        }
+    }
+    if non_ws_chars >= MIN_STANDALONE_ALIGN_CHARS {
+        return true;
+    }
+    if cjk_chars >= MIN_STANDALONE_CJK_ALIGN_CHARS {
+        return true;
+    }
+    let token_count = norm_text.split_whitespace().count();
+    token_count >= 2 && non_ws_chars >= 5
 }
 
 /// Align one paragraph's raw text against normalized physical page texts with reversible
@@ -1167,14 +1319,15 @@ fn align_unit_subspans(
                 raw_range: 0..raw_text.len(),
                 location: loc,
             }],
-            first_anchor: None,
+            para_start_anchor: None,
+            first_verified_anchor: None,
             last_end_cursor: None,
             backward_unique_anchor: backward,
         }
     };
 
     let (norm_text, norm_char_bytes, raw_spans) = normalize_with_raw_map(raw_text);
-    if norm_text.len() < 3 || raw_spans.is_empty() {
+    if !has_strong_standalone_identity(&norm_text) || raw_spans.is_empty() {
         return unavailable_outcome(None);
     }
 
@@ -1197,7 +1350,8 @@ fn align_unit_subspans(
                 raw_range: 0..raw_text.len(),
                 location: loc,
             }],
-            first_anchor: Some((page, offset)),
+            para_start_anchor: Some((page, offset)),
+            first_verified_anchor: Some((page, offset)),
             last_end_cursor: Some((page, offset.saturating_add(norm_text.len()))),
             backward_unique_anchor: None,
         };
@@ -1222,7 +1376,8 @@ fn align_unit_subspans(
     let mut any_unaligned = false;
     let mut prev_page: Option<u32> = None;
     let mut cur_cursor: Option<(u32, usize)> = min_cursor;
-    let mut first_anchor: Option<(u32, usize)> = None;
+    let mut para_start_anchor: Option<(u32, usize)> = None;
+    let mut first_verified_anchor: Option<(u32, usize)> = None;
     let mut last_end_cursor: Option<(u32, usize)> = None;
     let mut backward_unique_anchor: Option<(u32, usize)> = None;
     let mut pending_gap: Option<std::ops::Range<usize>> = None;
@@ -1296,8 +1451,11 @@ fn align_unit_subspans(
                 );
             }
             verified_page_set.insert(page);
-            if first_anchor.is_none() && !any_unaligned && start_char == 0 {
-                first_anchor = Some((page, off));
+            if para_start_anchor.is_none() && !any_unaligned && start_char == 0 {
+                para_start_anchor = Some((page, off));
+            }
+            if first_verified_anchor.is_none() {
+                first_verified_anchor = Some((page, off));
             }
             let end_c = (page, off.saturating_add(cand_len));
             last_end_cursor = Some(end_c);
@@ -1357,7 +1515,8 @@ fn align_unit_subspans(
     UnitAlignmentOutcome {
         summary: summary_loc,
         subspans,
-        first_anchor,
+        para_start_anchor,
+        first_verified_anchor,
         last_end_cursor,
         backward_unique_anchor: None,
     }
@@ -1375,24 +1534,48 @@ fn push_merged_subspan(out: &mut Vec<AlignedSubSpan>, next: AlignedSubSpan) {
 
 fn is_bounded_match(page: &str, start: usize, end: usize) -> bool {
     let needle = &page[start..end];
-    let first_is_alnum = needle.chars().next().is_some_and(|c| c.is_ascii_alphanumeric());
-    let last_is_alnum = needle
-        .chars()
-        .next_back()
-        .is_some_and(|c| c.is_ascii_alphanumeric());
+    let first_is_alnum = needle.chars().next().is_some_and(char::is_alphanumeric);
+    let last_is_alnum = needle.chars().next_back().is_some_and(char::is_alphanumeric);
     let left_ok = !first_is_alnum
         || start == 0
         || !page[..start]
             .chars()
             .next_back()
-            .is_some_and(|c| c.is_ascii_alphanumeric());
+            .is_some_and(char::is_alphanumeric);
     let right_ok = !last_is_alnum
         || end == page.len()
         || !page[end..]
             .chars()
             .next()
-            .is_some_and(|c| c.is_ascii_alphanumeric());
+            .is_some_and(char::is_alphanumeric);
     left_ok && right_ok
+}
+
+fn find_unique_bounded_in_window(
+    page: &str,
+    win_start: usize,
+    win_end: usize,
+    needle: &str,
+) -> Option<usize> {
+    if needle.is_empty() || win_start > win_end || win_end > page.len() {
+        return None;
+    }
+    if !page.is_char_boundary(win_start) || !page.is_char_boundary(win_end) {
+        return None;
+    }
+    let slice = &page[win_start..win_end];
+    let mut found: Option<usize> = None;
+    for (rel_start, _) in slice.match_indices(needle) {
+        let abs_start = win_start + rel_start;
+        let abs_end = abs_start + needle.len();
+        if is_bounded_match(page, abs_start, abs_end) {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(abs_start);
+        }
+    }
+    found
 }
 
 fn page_contains_any_bounded(needle: &str, norm_pages: &[String]) -> bool {
@@ -1463,15 +1646,8 @@ const fn is_cjk_char(ch: char) -> bool {
 }
 
 fn unique_matching_page(probe: &str, norm_pages: &[String]) -> Option<u32> {
-    let mut found = BTreeSet::new();
-    for (idx, page) in norm_pages.iter().enumerate() {
-        if page.contains(probe)
-            && let Ok(p) = u32::try_from(idx + 1)
-        {
-            found.insert(p);
-        }
-    }
-    (found.len() == 1).then(|| *found.iter().next().expect("single match"))
+    let occs = find_occurrences(probe, norm_pages);
+    (occs.len() == 1).then(|| occs[0].0)
 }
 
 /// Evaluate the strict 8-condition same-page `wp:inline` bracket whitelist (v2.2 C1 / D09).
