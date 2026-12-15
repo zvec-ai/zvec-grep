@@ -14,6 +14,7 @@ use super::{IndexStore, ResolutionSnapshot, RuleCaches, is_type_scope};
 #[derive(Default)]
 pub(super) struct TypeCache {
     identities: HashMap<(u32, String), (u32, String)>,
+    normalized_scopes: HashMap<(u32, String), String>,
     imports: HashMap<u32, Arc<Imports>>,
     modules: HashMap<u32, Module>,
     crate_directories: HashMap<String, Option<String>>,
@@ -49,6 +50,8 @@ fn identity_inner(
     caches: &mut RuleCaches,
     remaining: usize,
 ) -> crate::EngineResult<(u32, String)> {
+    let scope = normalize_impl_scope(store, snapshot, file, scope, caches)?;
+    let scope = scope.as_str();
     let key = (file, scope.to_owned());
     if let Some(identity) = caches.rust_types.identities.get(&key) {
         return Ok(identity.clone());
@@ -175,6 +178,146 @@ fn declares_type(
             )
         })
     }))
+}
+
+/// Renames an impl block's own type parameters to positional placeholders.
+///
+/// Two impl blocks of one generic type name their parameters independently:
+/// `impl<T> Bucket<T>` and `impl<U> Bucket<U>` both implement `Bucket`'s single
+/// type parameter. The written names say nothing about specialization, while
+/// concrete arguments (`impl Bucket<u32>`) still distinguish identities.
+fn normalize_impl_scope(
+    store: &IndexStore,
+    snapshot: &ResolutionSnapshot,
+    file: u32,
+    scope: &str,
+    caches: &mut RuleCaches,
+) -> crate::EngineResult<String> {
+    let Some(at) = scope.find('<') else {
+        return Ok(scope.to_owned());
+    };
+    let cache_key = (file, scope.to_owned());
+    if let Some(normalized) = caches.rust_types.normalized_scopes.get(&cache_key) {
+        return Ok(normalized.clone());
+    }
+    let ids = snapshot
+        .lookup_candidates(scope)
+        .unwrap_or_default()
+        .iter()
+        .filter(|hit| {
+            hit.file_id == file
+                && hit.qualified_name == scope
+                && hit.symbol_type.is_some_and(is_type_scope)
+        })
+        .map(|hit| EntityId::from_string(hit.entity_id.clone()))
+        .collect::<Vec<_>>();
+    let mut normalized = scope.to_owned();
+    if !ids.is_empty() {
+        let metadata = store.read_snapshot(|view| view.fetch_code_metadata(&ids))?;
+        if let Some(signature) = metadata.values().find_map(|(_, metadata)| {
+            metadata
+                .signature
+                .as_deref()
+                .filter(|signature| signature.trim_start().starts_with("impl"))
+        }) {
+            let params = impl_type_parameters(signature);
+            if !params.is_empty() {
+                let (head, arguments) = scope.split_at(at);
+                let mut rendered = String::with_capacity(arguments.len());
+                let mut token = String::new();
+                for character in arguments.chars() {
+                    if character.is_alphanumeric() || character == '_' {
+                        token.push(character);
+                    } else {
+                        flush_type_parameter(&mut rendered, &mut token, &params);
+                        rendered.push(character);
+                    }
+                }
+                flush_type_parameter(&mut rendered, &mut token, &params);
+                normalized = format!("{head}{rendered}");
+            }
+        }
+    }
+    caches
+        .rust_types
+        .normalized_scopes
+        .insert(cache_key, normalized.clone());
+    Ok(normalized)
+}
+
+fn flush_type_parameter(rendered: &mut String, token: &mut String, params: &[String]) {
+    if token.is_empty() {
+        return;
+    }
+    match params.iter().position(|param| param == token) {
+        Some(index) => rendered.push_str(&format!("${index}")),
+        None => rendered.push_str(token),
+    }
+    token.clear();
+}
+
+/// Type parameter names an `impl<...>` header declares, in order.
+fn impl_type_parameters(signature: &str) -> Vec<String> {
+    let rest = signature
+        .trim_start()
+        .trim_start_matches("impl")
+        .trim_start();
+    let Some(rest) = rest.strip_prefix('<') else {
+        return Vec::new();
+    };
+    let mut depth = 1usize;
+    let mut end = None;
+    for (index, character) in rest.char_indices() {
+        match character {
+            '<' => depth += 1,
+            '>' => {
+                depth -= 1;
+                if depth == 0 {
+                    end = Some(index);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let Some(end) = end else {
+        return Vec::new();
+    };
+    let inside = &rest[..end];
+    let mut params = Vec::new();
+    let mut start = 0usize;
+    let mut depth = 0usize;
+    for (index, character) in inside.char_indices() {
+        match character {
+            '<' => depth += 1,
+            '>' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                push_type_parameter(&inside[start..index], &mut params);
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    push_type_parameter(&inside[start..], &mut params);
+    params
+}
+
+fn push_type_parameter(part: &str, params: &mut Vec<String>) {
+    let head = part.split([':', '=']).next().unwrap_or("").trim();
+    let name = if let Some(rest) = head.strip_prefix("const ") {
+        rest.trim().split_whitespace().next()
+    } else {
+        Some(head)
+    };
+    if let Some(name) = name
+        && !name.is_empty()
+        && !name.starts_with('\'')
+        && name
+            .chars()
+            .all(|character| character.is_alphanumeric() || character == '_')
+    {
+        params.push(name.to_owned());
+    }
 }
 
 fn glob_identity(

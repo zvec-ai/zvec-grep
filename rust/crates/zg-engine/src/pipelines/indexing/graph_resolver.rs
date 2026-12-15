@@ -352,6 +352,55 @@ impl ResolutionSweep {
     }
 }
 
+/// Whether the body owning the reference binds `name` itself at that
+/// position: a parameter or a local the body declares before the call owns
+/// the spelling there, so a bare call reads that binding rather than the
+/// member or function the name also spells elsewhere.
+///
+/// The binding's scope end keeps the evidence local: a name declared in a
+/// sibling block that has already closed is not in scope at the call site.
+fn local_binding_shadows(
+    store: &IndexStore,
+    stored: &StoredPendingRef,
+    caches: &mut RuleCaches,
+) -> crate::EngineResult<bool> {
+    let reference = &stored.reference;
+    let bindings = match caches.declared_bindings.entry(reference.owner_id.clone()) {
+        Entry::Occupied(entry) => entry.into_mut(),
+        Entry::Vacant(entry) => entry.insert(store.declared_bindings(&reference.owner_id)?),
+    };
+    Ok(bindings.iter().any(|binding| {
+        binding.name == stored.name_tail
+            && (binding.line as usize, binding.column as usize)
+                <= (reference.line, reference.column)
+            && binding
+                .scope_end
+                .is_none_or(|end| (reference.line, reference.column) < end)
+    }))
+}
+
+/// The outcome a bare C/C++ call has when the owning body binds its name: the
+/// call reads that binding, so every member rule below must leave it alone.
+///
+/// A binding is evidence only for a call that spells the bare name: a member
+/// call (`x.f()`) names the receiver's member, and a language without implicit
+/// members states its bindings explicitly at every use.
+fn binding_shadowed_outcome(
+    store: &IndexStore,
+    stored: &StoredPendingRef,
+    caches: &mut RuleCaches,
+) -> crate::EngineResult<Option<Outcome>> {
+    let reference = &stored.reference;
+    if reference.ref_kind != GraphEdgeKind::Calls
+        || reference.receiver_name.is_some()
+        || !matches!(stored.language.as_str(), "c" | "cpp")
+        || !local_binding_shadows(store, stored, caches)?
+    {
+        return Ok(None);
+    }
+    Ok(Some(Outcome::Deferred))
+}
+
 /// Runs the path and binding rules in precedence order, then hands the
 /// reference to the name rules.
 ///
@@ -405,10 +454,7 @@ fn classify(
     {
         return Ok(Outcome::Deferred);
     }
-    if is_unresolvable_import(snapshot, stored, &mut caches.module_paths) {
-        return Ok(Outcome::Failed);
-    }
-    if let Some(resolution) = resolve_import(snapshot, stored, &mut caches.importing_paths) {
+    if let Some(resolution) = resolve_import(snapshot, stored, caches) {
         // The batch applies after the loop, so fold this sweep's fresh import
         // targets into the in-memory scope for bare names.
         record_import_scope(snapshot, stored, &resolution, &mut caches.importing_files);
@@ -416,6 +462,9 @@ fn classify(
             resolution,
             rule: Rule::Import,
         });
+    }
+    if is_unresolvable_import(snapshot, stored, &mut caches.module_paths) {
+        return Ok(Outcome::Failed);
     }
     if stored.reference.ref_kind == GraphEdgeKind::Imports
         && !matches!(stored.language.as_str(), "rust" | "java")
@@ -521,7 +570,7 @@ fn name_hits<'s>(
     if stored.language == "csharp" {
         return Ok(Some(visible));
     }
-    Ok(Some(prefer_definitions(visible)))
+    Ok(Some(prefer_definitions(snapshot, visible)))
 }
 
 /// Runs the name-index rules: receivers, qualified names, uniqueness, and the
@@ -575,6 +624,13 @@ fn classify_names(
             rule: Rule::Receiver,
         });
     }
+    if let Some(outcome) = binding_shadowed_outcome(store, stored, caches)? {
+        // A body that binds the name itself owns every bare call of it: the
+        // parameter of `void run(std::function<void()> cb)` is what `cb()`
+        // calls, so neither the member the class imports with `using` nor the
+        // one it inherits may answer ahead of that binding.
+        return Ok(outcome);
+    }
     if let Some(resolution) = resolve_using_member(store, snapshot, stored, caches)? {
         // A using-declaration in the owner's class states which base member a
         // bare name reaches; the class's own scope answers before the
@@ -583,6 +639,12 @@ fn classify_names(
             resolution,
             rule: Rule::Receiver,
         });
+    }
+    if let Some(outcome) = resolve_implicit_this_member(store, snapshot, stored, caches)? {
+        // A bare call written in a class body reads the class's own members
+        // through the implicit `this` before the namespaces around it — unless
+        // the body binds that name itself, which leaves the call unresolved.
+        return Ok(outcome);
     }
     if let Some(resolution) = resolve_object_member(store, snapshot, stored, caches)? {
         // The receiver is an object literal whose own property table says
@@ -798,13 +860,9 @@ fn linkage_reachable<'s>(
     {
         return Ok(hits);
     }
-    if let Entry::Vacant(entry) = caches.include_closures.entry(stored.file_id) {
-        entry.insert(include_closure(
-            store,
-            snapshot,
-            &stored.language,
-            stored.file_id,
-        )?);
+    if !caches.include_closures.contains_key(&stored.file_id) {
+        let closure = include_closure(store, snapshot, &stored.language, stored.file_id, caches)?;
+        caches.include_closures.insert(stored.file_id, closure);
     }
     let Some(closure) = caches.include_closures.get(&stored.file_id) else {
         return Ok(hits);
@@ -837,6 +895,7 @@ fn include_closure(
     snapshot: &ResolutionSnapshot,
     language: &str,
     file_id: u32,
+    caches: &mut RuleCaches,
 ) -> crate::EngineResult<HashSet<u32>> {
     let mut reachable = HashSet::new();
     let mut frontier = vec![file_id];
@@ -845,8 +904,13 @@ fn include_closure(
         let path = snapshot.file_path(current).map(str::to_owned);
         for reference in store.import_references(current)? {
             if let Some(path) = path.as_deref()
-                && let Some(target) =
-                    import_target_file(snapshot, language, path, &reference.specifier)
+                && let Some(target) = import_target_file_in(
+                    snapshot,
+                    language,
+                    path,
+                    &reference.specifier,
+                    Some(caches),
+                )
             {
                 targets.push(target);
             }
@@ -859,6 +923,71 @@ fn include_closure(
         }
     }
     Ok(reachable)
+}
+
+/// The candidates the translation unit of `file` can see: the file itself and
+/// everything its include chain reaches.
+///
+/// A C++ unit reads a class through the headers it includes, so two files
+/// declaring one qualified name are two classes: the one the unit never pulls
+/// in (a benchmark tool's namesake beside the header's class, say) is not what
+/// its calls reach.
+///
+/// # Errors
+/// Propagates graph storage failures of the include-chain read.
+fn unit_hits<'a>(
+    store: &IndexStore,
+    snapshot: &ResolutionSnapshot,
+    caches: &mut RuleCaches,
+    language: &str,
+    file: u32,
+    hits: &[&'a NameIndexEntry],
+) -> crate::EngineResult<Vec<&'a NameIndexEntry>> {
+    if hits.len() < 2 {
+        return Ok(hits.to_vec());
+    }
+    if !caches.include_closures.contains_key(&file) {
+        let closure = include_closure(store, snapshot, language, file, caches)?;
+        caches.include_closures.insert(file, closure);
+    }
+    let Some(closure) = caches.include_closures.get(&file) else {
+        return Ok(hits.to_vec());
+    };
+    Ok(hits
+        .iter()
+        .filter(|hit| hit.file_id == file || closure.contains(&hit.file_id))
+        .copied()
+        .collect())
+}
+
+/// Whether the translation unit of `file` reads `declared`: itself always, any
+/// other file only through its include chain.
+///
+/// A body written out-of-line belongs to the class whose header its own unit
+/// includes, so this is the evidence that separates one target's implementation
+/// from the namesake class another target declares.
+///
+/// # Errors
+/// Propagates graph storage failures of the include-chain read.
+fn unit_includes(
+    store: &IndexStore,
+    snapshot: &ResolutionSnapshot,
+    caches: &mut RuleCaches,
+    language: &str,
+    file: u32,
+    declared: u32,
+) -> crate::EngineResult<bool> {
+    if file == declared {
+        return Ok(true);
+    }
+    if !caches.include_closures.contains_key(&file) {
+        let closure = include_closure(store, snapshot, language, file, caches)?;
+        caches.include_closures.insert(file, closure);
+    }
+    Ok(caches
+        .include_closures
+        .get(&file)
+        .is_some_and(|closure| closure.contains(&declared)))
 }
 
 /// Narrows the candidates to the ones declared in a scope enclosing the
@@ -1145,13 +1274,20 @@ fn language_compatible_formats(
 /// The pair therefore also needs agreement on the parameters themselves, and
 /// when that evidence is missing both candidates stay, leaving the reference
 /// ambiguous instead of pointing at the wrong implementation.
+/// Two files may also declare one class name, and their members are different
+/// members: a body in the namesake class supersedes nothing in the class the
+/// reference names, so the pair needs the same declaring class as well.
 /// Call this after the language gate, never on the whole name index: shrinking
 /// the shared set would let an unrelated language's definition erase the only
 /// candidate a reference can bind.
-fn prefer_definitions<T: Borrow<NameIndexEntry>>(hits: Vec<T>) -> Vec<T> {
-    /// One definition's evidence: its counted parameters and the normalized
-    /// parameter list that tells its overload apart.
-    type Evidence = (Option<u32>, Option<String>);
+fn prefer_definitions<T: Borrow<NameIndexEntry>>(
+    snapshot: &ResolutionSnapshot,
+    hits: Vec<T>,
+) -> Vec<T> {
+    /// One definition's evidence: its counted parameters, the normalized
+    /// parameter list that tells its overload apart and the file declaring the
+    /// class it belongs to.
+    type Evidence = (Option<u32>, Option<String>, Option<u32>);
     // Without a bodyless declaration there is nothing to supersede. Most
     // names only have definitions; avoid rebuilding their parameter map for
     // every reference to the same name.
@@ -1165,7 +1301,11 @@ fn prefer_definitions<T: Borrow<NameIndexEntry>>(hits: Vec<T>) -> Vec<T> {
             defined
                 .entry(hit.qualified_name.clone())
                 .or_default()
-                .push((hit.arity, hit.parameters.clone()));
+                .push((
+                    hit.arity,
+                    hit.parameters.clone(),
+                    member_class_file(snapshot, hit),
+                ));
         }
     }
     if defined.is_empty() {
@@ -1174,19 +1314,37 @@ fn prefer_definitions<T: Borrow<NameIndexEntry>>(hits: Vec<T>) -> Vec<T> {
     hits.into_iter()
         .filter(|hit| {
             let hit: &NameIndexEntry = hit.borrow();
-            !hit.is_declaration
-                || !defined.get(&hit.qualified_name).is_some_and(|definitions| {
-                    definitions.iter().any(|(arity, parameters)| {
-                        same_symbol(
-                            hit.arity,
-                            hit.parameters.as_deref(),
-                            *arity,
-                            parameters.as_deref(),
-                        )
-                    })
-                })
+            if !hit.is_declaration {
+                return true;
+            }
+            let Some(definitions) = defined.get(&hit.qualified_name) else {
+                return true;
+            };
+            let declaring = member_class_file(snapshot, hit);
+            !definitions.iter().any(|(arity, parameters, defined_in)| {
+                same_symbol(
+                    hit.arity,
+                    hit.parameters.as_deref(),
+                    *arity,
+                    parameters.as_deref(),
+                ) && !matches!(
+                    (declaring, *defined_in),
+                    (Some(declared), Some(defined)) if declared != defined
+                )
+            })
         })
         .collect()
+}
+
+/// The file declaring the class a member's qualified name spells, when the
+/// workspace places one there. Two classes may share a qualified name, and the
+/// members of one are not the members of the other; a spelling with no class
+/// in it (`foo`, `ns::foo`) leaves the identity to the qualified name alone.
+fn member_class_file(snapshot: &ResolutionSnapshot, hit: &NameIndexEntry) -> Option<u32> {
+    let (scope, _) = hit.qualified_name.rsplit_once("::")?;
+    // The reference language is not threaded here: the caller already gated the
+    // candidate set, and an unknown reference format keeps every class candidate.
+    class_declaration_file(snapshot, scope, Some(hit.file_id), "")
 }
 
 /// Whether one qualified name's declaration and definition describe the same
@@ -1355,13 +1513,13 @@ fn compatible_arity(left: Option<u32>, right: Option<u32>) -> bool {
 fn resolve_import(
     snapshot: &ResolutionSnapshot,
     stored: &StoredPendingRef,
-    importing_paths: &mut HashMap<u32, Option<String>>,
+    caches: &mut RuleCaches,
 ) -> Option<Resolution> {
     let reference = &stored.reference;
     if reference.ref_kind != GraphEdgeKind::Imports {
         return None;
     }
-    let path = match importing_paths.entry(stored.file_id) {
+    let path = match caches.importing_paths.entry(stored.file_id) {
         Entry::Occupied(entry) => entry.get().clone(),
         Entry::Vacant(entry) => entry
             .insert(snapshot.file_path(stored.file_id).map(str::to_owned))
@@ -1371,17 +1529,82 @@ fn resolve_import(
         // A file without a persisted path cannot anchor a relative specifier.
         return None;
     };
-    let file_id = import_target_file(
+    let file_id = import_target_file_in(
         snapshot,
         &stored.language,
         &path,
         reference.ref_name.as_str(),
+        Some(caches),
     )?;
     Some(Resolution {
         ref_id: stored.id,
         target_id: format!("f{file_id}"),
         provenance: EdgeProvenance::ImportScoped,
     })
+}
+
+/// Candidate workspace-relative module bases a TS/JS non-relative specifier
+/// names through the nearest tsconfig: `paths` mappings first, then `baseUrl`.
+///
+/// The nearest config is authoritative: `Some(empty)` means it placed nothing
+/// (or was invalid and must not expose an outer config), while `None` means
+/// no ancestor carries a tsconfig at all.
+fn typescript_config_bases(
+    caches: &mut RuleCaches,
+    importing_path: &str,
+    specifier: &str,
+) -> Option<Vec<String>> {
+    for directory in Path::new(importing_path)
+        .parent()
+        .into_iter()
+        .flat_map(Path::ancestors)
+    {
+        let directory = directory.to_string_lossy().replace('\\', "/");
+        let config_path = format!("{directory}/tsconfig.json")
+            .trim_start_matches('/')
+            .to_owned();
+        let config = match module_config::typescript(caches, &config_path) {
+            Ok(Some(config)) => config,
+            Ok(None) => continue,
+            Err(()) => return Some(Vec::new()),
+        };
+        // Exact mappings win, then the matching wildcard with longest prefix.
+        let mapping = config
+            .paths
+            .iter()
+            .flat_map(|paths| paths.iter())
+            .filter_map(|(pattern, targets)| {
+                if pattern == specifier {
+                    return Some((usize::MAX, "", targets));
+                }
+                let (prefix, suffix) = pattern.split_once('*')?;
+                let capture = specifier.strip_prefix(prefix)?.strip_suffix(suffix)?;
+                Some((prefix.len(), capture, targets))
+            })
+            .max_by_key(|(priority, _, _)| *priority);
+        if let Some((_, capture, targets)) = mapping {
+            let base = config
+                .base_url
+                .as_deref()
+                .unwrap_or(&config.paths_directory);
+            return Some(
+                targets
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(serde_json::Value::as_str)
+                    .filter_map(|target| join_specifier(base, &target.replace('*', capture)))
+                    .collect(),
+            );
+        }
+        if let Some(base_url) = &config.base_url
+            && let Some(base) = join_specifier(base_url, specifier)
+        {
+            return Some(vec![base]);
+        }
+        return Some(Vec::new());
+    }
+    None
 }
 
 /// The file one import specifier addresses, relative to the importing file's
@@ -1395,6 +1618,18 @@ pub(super) fn import_target_file(
     language: &str,
     importing_path: &str,
     specifier: &str,
+) -> Option<u32> {
+    import_target_file_in(snapshot, language, importing_path, specifier, None)
+}
+
+/// [`import_target_file`] with per-sweep configuration caches: TS/JS bare
+/// specifiers follow the importing file's nearest tsconfig `paths`/`baseUrl`.
+fn import_target_file_in(
+    snapshot: &ResolutionSnapshot,
+    language: &str,
+    importing_path: &str,
+    specifier: &str,
+    mut caches: Option<&mut RuleCaches>,
 ) -> Option<u32> {
     let bases = match (language, specifier) {
         // A dotted Python specifier addresses the workspace root
@@ -1418,6 +1653,12 @@ pub(super) fn import_target_file(
                 _ => vec![relative],
             }
         }
+        ("typescript" | "javascript", specifier) => match caches.as_deref_mut() {
+            Some(caches) => {
+                typescript_config_bases(caches, importing_path, specifier).unwrap_or_default()
+            }
+            None => Vec::new(),
+        },
         _ => return None,
     };
     bases
@@ -1583,8 +1824,7 @@ fn resolve_alias_bound(
         stored,
         binding.imported.as_deref().expect("imported binding"),
         binding,
-        &mut caches.importing_paths,
-        &mut caches.alias_targets,
+        caches,
     ))
 }
 
@@ -1623,8 +1863,7 @@ fn resolve_namespace_bound(
         stored,
         &stored.name_tail,
         binding,
-        &mut caches.importing_paths,
-        &mut caches.alias_targets,
+        caches,
     ))
 }
 
@@ -1672,10 +1911,9 @@ fn bind_in_module(
     stored: &StoredPendingRef,
     imported: &str,
     binding: &AliasBinding,
-    importing_paths: &mut HashMap<u32, Option<String>>,
-    targets: &mut HashMap<(String, String), Option<u32>>,
+    caches: &mut RuleCaches,
 ) -> Option<Resolution> {
-    let target_file = alias_target_file(snapshot, stored, binding, importing_paths, targets)?;
+    let target_file = alias_target_file(snapshot, stored, binding, caches)?;
     let Some(raw_hits) = snapshot.lookup_candidates(imported) else {
         // Hidden candidates must not turn the binding into a seemingly
         // unique match against an unfinished snapshot.
@@ -1688,7 +1926,7 @@ fn bind_in_module(
     // A module may hold a prototype and the definition of one symbol; the
     // definition stands for both, so the uniqueness check below must not see
     // two candidates for it.
-    let scoped = prefer_definitions(scoped);
+    let scoped = prefer_definitions(snapshot, scoped);
     if let [hit] = scoped.as_slice() {
         return Some(Resolution {
             ref_id: stored.id,
@@ -1746,7 +1984,7 @@ fn follow_overwrite<'a>(
         .iter()
         .filter(|candidate| candidate.file_id == hit.file_id)
         .collect();
-    match prefer_definitions(scoped).as_slice() {
+    match prefer_definitions(snapshot, scoped).as_slice() {
         [target] => Some(*target),
         _ => None,
     }
@@ -1769,7 +2007,7 @@ fn follow_alias<'a>(
         .iter()
         .filter(|candidate| candidate.file_id == hit.file_id)
         .collect();
-    match prefer_definitions(scoped).as_slice() {
+    match prefer_definitions(snapshot, scoped).as_slice() {
         [target] => Some(*target),
         _ => None,
     }
@@ -2101,8 +2339,70 @@ fn load_alias_bindings_in(
                 specifier: reference.specifier.clone(),
             });
         }
+        if language == "python" {
+            bindings.extend(python_submodule_bindings(raw_text, &reference.specifier));
+        }
     }
     Ok(bindings)
+}
+
+/// Python `from pkg import mod` binds the submodule `pkg.mod` as the local
+/// name `mod` when the package does not define that attribute itself. The
+/// dotted submodule path is what a receiver call (`mod.work()`) has to scope
+/// to, so these entries become namespace bindings whose specifier addresses
+/// `pkg/mod.py`. A name that is really a function or class in `pkg` finds no
+/// module file and keeps the regular rules.
+fn python_submodule_bindings(statement: &str, specifier: &str) -> Vec<AliasBinding> {
+    let statement = without_line_comments(statement, "#");
+    let statement = statement.as_ref().trim();
+    let Some(rest) = statement.strip_prefix("from ") else {
+        return Vec::new();
+    };
+    let Some((module, names)) = rest.split_once(" import ") else {
+        return Vec::new();
+    };
+    // Relative modules address the importing package's path, which the alias
+    // target rule does not place; leave them to the import/path rules.
+    if module.trim() != specifier || specifier.starts_with('.') {
+        return Vec::new();
+    }
+    let names = names.trim();
+    let names = names
+        .strip_prefix('(')
+        .map_or(names, |inner| inner.strip_suffix(')').unwrap_or(inner));
+    let mut bindings = Vec::new();
+    for entry in names.split(',') {
+        let entry = entry.trim();
+        if entry.is_empty() || entry == "*" {
+            continue;
+        }
+        let (imported, local) = entry
+            .split_once(" as ")
+            .map_or((entry, entry), |(imported, local)| {
+                (imported.trim(), local.trim())
+            });
+        if imported.is_empty()
+            || local.is_empty()
+            || imported == "*"
+            || !is_python_identifier(imported)
+            || !is_python_identifier(local)
+        {
+            continue;
+        }
+        bindings.push(AliasBinding {
+            local: local.to_owned(),
+            imported: None,
+            specifier: format!("{specifier}.{imported}"),
+        });
+    }
+    bindings
+}
+
+fn is_python_identifier(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|character| character.is_alphanumeric() || character == '_')
 }
 
 /// Parses an import statement into aliased `(local, imported)` pairs and
@@ -2262,16 +2562,14 @@ fn alias_target_file(
     snapshot: &ResolutionSnapshot,
     stored: &StoredPendingRef,
     binding: &AliasBinding,
-    importing_paths: &mut HashMap<u32, Option<String>>,
-    targets: &mut HashMap<(String, String), Option<u32>>,
+    caches: &mut RuleCaches,
 ) -> Option<u32> {
     alias_target_file_in(
         snapshot,
         stored.language.as_str(),
         stored.file_id,
         binding,
-        importing_paths,
-        targets,
+        caches,
     )
 }
 
@@ -2283,18 +2581,27 @@ fn alias_target_file_in(
     language: &str,
     file_id: u32,
     binding: &AliasBinding,
-    importing_paths: &mut HashMap<u32, Option<String>>,
-    targets: &mut HashMap<(String, String), Option<u32>>,
+    caches: &mut RuleCaches,
 ) -> Option<u32> {
-    let base = alias_target_base_in(snapshot, language, file_id, binding, importing_paths)?;
-    match targets.entry((language.to_owned(), base.clone())) {
-        Entry::Occupied(entry) => *entry.get(),
-        Entry::Vacant(entry) => *entry.insert(alias_target_at(snapshot, language, &base)),
+    let bases = alias_target_base_in(snapshot, language, file_id, binding, caches)?;
+    for base in bases {
+        let target = match caches
+            .alias_targets
+            .entry((language.to_owned(), base.clone()))
+        {
+            Entry::Occupied(entry) => *entry.get(),
+            Entry::Vacant(entry) => *entry.insert(alias_target_at(snapshot, language, &base)),
+        };
+        if target.is_some() {
+            return target;
+        }
     }
+    None
 }
 
-/// Workspace-relative module path a binding addresses, before extension
-/// probing: TS/JS specifiers join the importing file's directory, while
+/// Workspace-relative module paths a binding addresses, before extension
+/// probing: TS/JS relative specifiers join the importing file's directory and
+/// bare specifiers follow the nearest tsconfig's `paths`/`baseUrl`, while
 /// Python's dotted paths and Rust's leading module segment address the
 /// workspace root. `None` for specifiers no rule can place.
 fn alias_target_base_in(
@@ -2302,22 +2609,35 @@ fn alias_target_base_in(
     language: &str,
     file_id: u32,
     binding: &AliasBinding,
-    importing_paths: &mut HashMap<u32, Option<String>>,
-) -> Option<String> {
-    let module: String = match language {
+    caches: &mut RuleCaches,
+) -> Option<Vec<String>> {
+    match language {
         "typescript" | "javascript" => {
-            if binding.specifier != "."
-                && !binding.specifier.starts_with("./")
-                && !binding.specifier.starts_with("../")
+            let path = match caches.importing_paths.entry(file_id) {
+                Entry::Occupied(entry) => entry.get().clone(),
+                Entry::Vacant(entry) => entry
+                    .insert(snapshot.file_path(file_id).map(str::to_owned))
+                    .clone(),
+            };
+            if binding.specifier == "."
+                || binding.specifier.starts_with("./")
+                || binding.specifier.starts_with("../")
             {
-                return None;
+                let module = if matches!(binding.specifier.as_str(), "." | "./") {
+                    "./index"
+                } else {
+                    binding.specifier.as_str()
+                };
+                let relative = join_specifier(importing_dir(&path?), module)?;
+                return Some(vec![relative]);
             }
-            if matches!(binding.specifier.as_str(), "." | "./") {
-                "./index".to_owned()
-            } else {
-                binding.specifier.clone()
-            }
+            let path = path?;
+            return typescript_config_bases(caches, &path, &binding.specifier)
+                .filter(|bases| !bases.is_empty());
         }
+        _ => {}
+    }
+    let module: String = match language {
         "python" => {
             if binding.specifier.starts_with('.') {
                 return None;
@@ -2336,19 +2656,8 @@ fn alias_target_base_in(
         }
         _ => return None,
     };
-    match language {
-        "typescript" | "javascript" => {
-            let path = match importing_paths.entry(file_id) {
-                Entry::Occupied(entry) => entry.get().clone(),
-                Entry::Vacant(entry) => entry
-                    .insert(snapshot.file_path(file_id).map(str::to_owned))
-                    .clone(),
-            };
-            join_specifier(importing_dir(&path?), &module)
-        }
-        // Python and Rust specifiers address the workspace root.
-        _ => Some(module),
-    }
+    // Python and Rust specifiers address the workspace root.
+    Some(vec![module])
 }
 
 /// Probes one normalized module base for the indexed file behind it: the
@@ -2418,42 +2727,61 @@ impl ClassScope {
 /// qualified name extraction builds from the declaring breadcrumb. A candidate
 /// whose declaring class is a namesake declared in another file is not a member
 /// of `scope` at all, however equal the two names look.
+///
+/// # Errors
+/// Propagates graph storage failures of the include-chain read.
 fn declarations_in<'a>(
+    store: &IndexStore,
     snapshot: &ResolutionSnapshot,
+    caches: &mut RuleCaches,
+    language: &str,
     hits: &[&'a NameIndexEntry],
     scope: &ClassScope,
-    language: &str,
-) -> Vec<&'a NameIndexEntry> {
+) -> crate::EngineResult<Vec<&'a NameIndexEntry>> {
     // A candidate spelling the scope exactly needs no normalization, which is
     // the common case, so the scope's own head is only computed once a
     // candidate disagrees and the template arguments have to be stripped from
     // both sides before they can be compared.
+    let mut found = Vec::new();
     let mut scope_head: Option<String> = None;
-    hits.iter()
-        .filter(|hit| {
-            let Some((declaring, _)) = hit.qualified_name.rsplit_once("::") else {
-                return false;
-            };
-            // A class template's name is one name however its arguments are
-            // spelled: `omt_node<omtdata_t, true>::get_marked` is a member of
-            // `omt_node`, the scope the bound type names.
-            if declaring != scope.name {
-                let scope_head = scope_head.get_or_insert_with(|| type_head(&scope.name));
-                if type_head(declaring) != **scope_head {
-                    return false;
-                }
+    for hit in hits {
+        let Some((declaring, _)) = hit.qualified_name.rsplit_once("::") else {
+            continue;
+        };
+        // A class template's name is one name however its arguments are
+        // spelled: `omt_node<omtdata_t, true>::get_marked` is a member of
+        // `omt_node`, the scope the bound type names.
+        if declaring != scope.name {
+            let scope_head = scope_head.get_or_insert_with(|| type_head(&scope.name));
+            if type_head(declaring) != **scope_head {
+                continue;
             }
-            // A scope the name index places nowhere keeps every candidate: the
-            // comparison has nothing to expect, and asking for each candidate's
-            // declaring file would scan for an answer the match discards.
-            let Some(expected) = scope.declared_in else {
-                return true;
-            };
-            class_declaration_file(snapshot, declaring, Some(hit.file_id), language)
-                .is_none_or(|actual| actual == expected)
-        })
-        .copied()
-        .collect()
+        }
+        // A scope the name index places nowhere keeps every candidate: the
+        // comparison has nothing to expect, and asking for each candidate's
+        // declaring file would scan for an answer the match discards.
+        let Some(expected) = scope.declared_in else {
+            found.push(*hit);
+            continue;
+        };
+        let keep = match class_declaration_file(snapshot, declaring, Some(hit.file_id), language) {
+            Some(actual) => actual == expected,
+            // The body is written where the index cannot place its class:
+            // an out-of-line definition in a `.cc` that reads its header.
+            // Only a unit that reads the declaring file defines that
+            // class's member; a body in a namesake class's unit belongs to
+            // the other class, and keeping it here would let it displace
+            // the declaration this scope owns.
+            None if language == "cpp" => {
+                unit_includes(store, snapshot, caches, language, hit.file_id, expected)?
+            }
+            None => true,
+        };
+        if keep {
+            found.push(*hit);
+        }
+    }
+    Ok(found)
 }
 
 /// The resolution a member rule writes: the declaring scope came from the
@@ -2470,26 +2798,63 @@ fn member_resolution(stored: &StoredPendingRef, hit: &NameIndexEntry) -> Resolut
 /// caller orders by precedence: the receiver's own class first, then its
 /// bases by distance. The closest scope declaring the member decides, since
 /// an override hides the declaration its base would contribute — the one
-/// declaration there binds, while several (overloads this rule cannot
-/// separate) leave the call to the rules below rather than binding an
-/// ancestor the override replaced.
+/// member there binds, while several (overloads this rule cannot separate)
+/// leave the call to the rules below rather than binding an ancestor the
+/// override replaced.
+///
+/// A class read through a header and an implementation file offers both
+/// spellings of one member, and the pair is one symbol: it is settled before
+/// the overload count, which would otherwise see two members accepting the
+/// same call and decline.
+///
+/// # Errors
+/// Propagates graph storage failures of the include-chain read.
 fn bind_nearest_member(
+    store: &IndexStore,
     snapshot: &ResolutionSnapshot,
+    caches: &mut RuleCaches,
     stored: &StoredPendingRef,
     hits: &[&NameIndexEntry],
     scopes: &[ClassScope],
-) -> Option<Resolution> {
+) -> crate::EngineResult<Option<Resolution>> {
     // The lazy receiver walk answers through `member_in_scope`; reading a
     // ready-made list through the same lookup keeps one rule for "stop at the
     // nearest scope that declares it" on both paths.
     for scope in scopes {
-        match member_in_scope(snapshot, stored, hits, scope) {
-            MemberLookup::Bound(resolution) => return Some(resolution),
-            MemberLookup::Ambiguous => return None,
+        match member_in_scope(store, snapshot, caches, stored, hits, scope)? {
+            MemberLookup::Bound(resolution) => return Ok(Some(resolution)),
+            MemberLookup::Ambiguous => return Ok(None),
             MemberLookup::Absent => {}
         }
     }
-    None
+    Ok(None)
+}
+
+/// Narrows several same-named members of one scope — a C++ overload set — to
+/// the one whose parameter count the call site matches.
+///
+/// The count is the only evidence this rule reads, so two overloads that both
+/// accept the call stay unbound rather than letting the walk pick one. A
+/// language without overloads keeps the conservative answer: several members
+/// of one name there are a rebinding, not a set to choose from.
+fn choose_overload(stored: &StoredPendingRef, found: &[&NameIndexEntry]) -> Option<Resolution> {
+    if stored.reference.ref_kind != GraphEdgeKind::Calls
+        || !matches!(stored.language.as_str(), "c" | "cpp")
+    {
+        return None;
+    }
+    let arity = stored
+        .reference
+        .arity
+        .and_then(|arity| u32::try_from(arity).ok());
+    let mut matching = found
+        .iter()
+        .filter(|hit| compatible_arity(arity, hit.arity));
+    let hit = matching.next()?;
+    if matching.next().is_some() {
+        return None;
+    }
+    Some(member_resolution(stored, hit))
 }
 
 /// What one scope says about the member a call names.
@@ -2508,16 +2873,26 @@ enum MemberLookup {
 }
 
 fn member_in_scope(
+    store: &IndexStore,
     snapshot: &ResolutionSnapshot,
+    caches: &mut RuleCaches,
     stored: &StoredPendingRef,
     hits: &[&NameIndexEntry],
     scope: &ClassScope,
-) -> MemberLookup {
-    match declarations_in(snapshot, hits, scope, &stored.language).as_slice() {
-        [] => MemberLookup::Absent,
-        [hit] => MemberLookup::Bound(member_resolution(stored, hit)),
-        _ => MemberLookup::Ambiguous,
+) -> crate::EngineResult<MemberLookup> {
+    let found = declarations_in(store, snapshot, caches, &stored.language, hits, scope)?;
+    if found.is_empty() {
+        return Ok(MemberLookup::Absent);
     }
+    if let [hit] = found.as_slice() {
+        return Ok(MemberLookup::Bound(member_resolution(stored, hit)));
+    }
+    Ok(
+        match choose_overload(stored, &prefer_definitions(snapshot, found)) {
+            Some(resolution) => MemberLookup::Bound(resolution),
+            None => MemberLookup::Ambiguous,
+        },
+    )
 }
 
 /// Binds a member call across the hierarchy `caller` heads, reading `scopes`
@@ -2530,18 +2905,28 @@ fn member_in_scope(
 /// `Child, A, Grand, B` while this walk offers `Child, A, B, Grand` and would
 /// bind `B.save` over `Grand.save`. Where the walk cannot reproduce that
 /// order it declines to choose between the bases.
+///
+/// # Errors
+/// Propagates graph storage failures of the include-chain read.
+// The walk's evidence is what each caller already holds: the store, snapshot
+// and caches of one pass, the pending reference, its candidates, the caller's
+// own scope, the scopes to search and whether the hierarchy branched. Folding
+// them into a struct would only relocate the verbosity to every call site.
+#[allow(clippy::too_many_arguments)]
 fn bind_hierarchy_member(
+    store: &IndexStore,
     snapshot: &ResolutionSnapshot,
+    caches: &mut RuleCaches,
     stored: &StoredPendingRef,
     hits: &[&NameIndexEntry],
     caller: Option<&ClassScope>,
     scopes: &[ClassScope],
     branched: bool,
-) -> Option<Resolution> {
+) -> crate::EngineResult<Option<Resolution>> {
     if branched && stored.language == "python" {
-        return bind_sole_declaration(snapshot, stored, hits, caller, scopes);
+        return bind_sole_declaration(store, snapshot, caches, stored, hits, caller, scopes);
     }
-    bind_nearest_member(snapshot, stored, hits, scopes)
+    bind_nearest_member(store, snapshot, caches, stored, hits, scopes)
 }
 
 /// Binds a member call whose language searches the hierarchy in an order this
@@ -2551,18 +2936,23 @@ fn bind_hierarchy_member(
 /// one base declares is reached by every order too, so both still bind. Only
 /// several bases declaring it make the answer a function of the order, which
 /// stays pending rather than binding the base the walk happens to reach first.
+///
+/// # Errors
+/// Propagates graph storage failures of the include-chain read.
 fn bind_sole_declaration(
+    store: &IndexStore,
     snapshot: &ResolutionSnapshot,
+    caches: &mut RuleCaches,
     stored: &StoredPendingRef,
     hits: &[&NameIndexEntry],
     caller: Option<&ClassScope>,
     scopes: &[ClassScope],
-) -> Option<Resolution> {
+) -> crate::EngineResult<Option<Resolution>> {
     if let Some(caller) = caller {
-        match declarations_in(snapshot, hits, caller, &stored.language).as_slice() {
+        match declarations_in(store, snapshot, caches, &stored.language, hits, caller)?.as_slice() {
             [] => {}
-            [hit] => return Some(member_resolution(stored, hit)),
-            _ => return None,
+            [hit] => return Ok(Some(member_resolution(stored, hit))),
+            _ => return Ok(None),
         }
     }
     let mut declaration: Option<&NameIndexEntry> = None;
@@ -2570,18 +2960,18 @@ fn bind_sole_declaration(
         if caller.is_some_and(|caller| caller.same_as(scope)) {
             continue;
         }
-        match declarations_in(snapshot, hits, scope, &stored.language).as_slice() {
+        match declarations_in(store, snapshot, caches, &stored.language, hits, scope)?.as_slice() {
             [] => {}
             [hit] => {
                 if declaration.is_some() {
-                    return None;
+                    return Ok(None);
                 }
                 declaration = Some(hit);
             }
-            _ => return None,
+            _ => return Ok(None),
         }
     }
-    declaration.map(|hit| member_resolution(stored, hit))
+    Ok(declaration.map(|hit| member_resolution(stored, hit)))
 }
 
 /// Resolves a receiver call that names the enclosing instance (`self`,
@@ -2658,21 +3048,23 @@ fn resolve_receiver_class(
             &stored.language,
             remaining,
         )?;
-        return Ok(bind_hierarchy_member(
+        return bind_hierarchy_member(
+            store,
             snapshot,
+            caches,
             stored,
             hits,
             (!superclass).then_some(&root),
             &scopes,
             branched,
-        ));
+        );
     }
     // Every other language reads the same walk nearest first and stops at the
     // first scope declaring the member, so expanding the whole chain before
     // asking only pays for bases the answer never reaches. Expand a level,
     // ask, and expand again only when the level answered nothing.
     if !superclass {
-        match member_in_scope(snapshot, stored, hits, &root) {
+        match member_in_scope(store, snapshot, caches, stored, hits, &root)? {
             MemberLookup::Bound(resolution) => return Ok(Some(resolution)),
             MemberLookup::Ambiguous => return Ok(None),
             MemberLookup::Absent => {}
@@ -2694,7 +3086,7 @@ fn resolve_receiver_class(
             return Ok(None);
         }
         for scope in &next {
-            match member_in_scope(snapshot, stored, hits, scope) {
+            match member_in_scope(store, snapshot, caches, stored, hits, scope)? {
                 MemberLookup::Bound(resolution) => return Ok(Some(resolution)),
                 MemberLookup::Ambiguous => return Ok(None),
                 MemberLookup::Absent => {}
@@ -2828,14 +3220,79 @@ fn resolve_receiver_typed(
         &stored.language,
         8,
     )?;
-    Ok(bind_hierarchy_member(
+    bind_hierarchy_member(
+        store,
         snapshot,
+        caches,
         stored,
         hits,
         Some(&root),
         &scopes,
         branched,
-    ))
+    )
+}
+
+/// A bare call written inside a class body reaches that class's own member
+/// through the implicit `this`.
+///
+/// `v2()` in `S0::v1` is `this->v2()`: the enclosing class answers before its
+/// bases, and both answer before the namespaces around them. The rule reads
+/// the candidate list before the bare-name gates discard members, because a
+/// member is exactly what those gates cannot address; a name no class in the
+/// caller's hierarchy declares falls through to them unchanged.
+///
+/// The using-declaration rule runs first: a name one of those declarations
+/// brings in is a member of the class itself, which outranks anything the
+/// hierarchy walk would find under the same spelling.
+///
+/// A binding the body declares at the call site outranks the member, though:
+/// `S::run(std::function<void()> cb)` calling `cb()` calls the parameter, not
+/// `S::cb`. What such a binding holds is not in the graph, so the call stays
+/// unresolved instead of naming the member the spelling coincides with.
+///
+/// # Errors
+/// Propagates graph storage failures of the inheritance walk.
+fn resolve_implicit_this_member(
+    store: &IndexStore,
+    snapshot: &ResolutionSnapshot,
+    stored: &StoredPendingRef,
+    caches: &mut RuleCaches,
+) -> crate::EngineResult<Option<Outcome>> {
+    let reference = &stored.reference;
+    if reference.ref_kind != GraphEdgeKind::Calls
+        || reference.receiver_name.is_some()
+        || !matches!(stored.language.as_str(), "c" | "cpp")
+    {
+        return Ok(None);
+    }
+    if local_binding_shadows(store, stored, caches)? {
+        return Ok(Some(Outcome::Deferred));
+    }
+    // A call site outside any class scope has no implicit `this`; one owned by
+    // a namespace function (`ns::helper`) has no class to read first either,
+    // which the hierarchy walk below answers by finding no scope.
+    if snapshot
+        .entity_record(&reference.owner_id)
+        .is_none_or(|owner| !owner.qualified_name.contains("::"))
+    {
+        return Ok(None);
+    }
+    let Some(candidates) = snapshot.lookup_candidates(&stored.name_tail) else {
+        return Ok(None);
+    };
+    let callable: Vec<&NameIndexEntry> = candidates
+        .iter()
+        .filter(|hit| is_callable_symbol(hit))
+        .collect();
+    if callable.is_empty() {
+        return Ok(None);
+    }
+    let scopes = owner_class_scopes(store, snapshot, stored, caches)?;
+    let resolution = bind_nearest_member(store, snapshot, caches, stored, &callable, &scopes)?;
+    Ok(resolution.map(|resolution| Outcome::Resolved {
+        resolution,
+        rule: Rule::Receiver,
+    }))
 }
 
 /// A bare call a using-declaration of the owner's class brings into scope.
@@ -2922,6 +3379,16 @@ fn resolve_undeclared_type_member(
         return None;
     }
     let head = type_head(&pointee_type(bound_type));
+    // Nobody may add declarations to `std`, so a member read through a
+    // standard-library type belongs to the library whatever the workspace
+    // happens to declare: `saved_key_.clear()` on a `std::string` is not
+    // `leveldb::Slice::clear`, and `Statistics::load` is not
+    // `std::atomic<bool>::load`. Generated types are the case this rule serves,
+    // and they never spell `std`.
+    let head = head.strip_prefix("::").unwrap_or(&head);
+    if head == "std" || head.starts_with("std::") {
+        return None;
+    }
     let tail = head.rsplit("::").next()?;
     // The index answers `Some([])` for a name nothing declares; `None` is a
     // snapshot that still hides some of it, which is not evidence of absence.
@@ -3352,13 +3819,10 @@ fn translation_unit_bindings(
 ) -> crate::EngineResult<Vec<String>> {
     let mut files = vec![stored.file_id];
     if matches!(stored.language.as_str(), "c" | "cpp") {
-        if let Entry::Vacant(entry) = caches.include_closures.entry(stored.file_id) {
-            entry.insert(include_closure(
-                store,
-                snapshot,
-                &stored.language,
-                stored.file_id,
-            )?);
+        if !caches.include_closures.contains_key(&stored.file_id) {
+            let closure =
+                include_closure(store, snapshot, &stored.language, stored.file_id, caches)?;
+            caches.include_closures.insert(stored.file_id, closure);
         }
         if let Some(closure) = caches.include_closures.get(&stored.file_id) {
             let mut included: Vec<u32> = closure.iter().copied().collect();
@@ -3425,6 +3889,44 @@ fn unit_spelled_hits<'a>(
     }
     visible = spelled_under(&hits, &aliased);
     Ok(if visible.is_empty() { hits } else { visible })
+}
+
+/// The candidates the reference's translation unit can see.
+///
+/// A C++ unit sees a type through the headers it includes, so two files
+/// declaring one qualified name are two classes: the one the unit never pulls
+/// in (a benchmark tool's namesake beside the header's class, say) is not what
+/// its calls reach. Only the included files and the unit's own stay candidates;
+/// a unit that includes none of them — a header reached through a build-system
+/// path the index cannot follow — keeps the candidates whole rather than
+/// losing the answer.
+///
+/// # Errors
+/// Propagates graph storage failures of the include-chain read.
+fn unit_visible_hits<'a>(
+    store: &IndexStore,
+    snapshot: &ResolutionSnapshot,
+    stored: &StoredPendingRef,
+    hits: Vec<&'a NameIndexEntry>,
+    caches: &mut RuleCaches,
+) -> crate::EngineResult<Vec<&'a NameIndexEntry>> {
+    if !matches!(stored.language.as_str(), "c" | "cpp") || hits.len() < 2 {
+        return Ok(hits);
+    }
+    let visible = unit_hits(
+        store,
+        snapshot,
+        caches,
+        &stored.language,
+        stored.file_id,
+        &hits,
+    )?;
+    // Narrowing to nothing states no evidence either way, and narrowing nothing
+    // is no narrowing at all.
+    if visible.is_empty() || visible.len() == hits.len() {
+        return Ok(hits);
+    }
+    Ok(visible)
 }
 
 /// The binding name extraction records for a `using namespace` directive.
@@ -3522,7 +4024,7 @@ fn owner_class_scopes(
             continue;
         };
         let declared_in = declared_in_of(&spelled, Some(stored.file_id));
-        let Some(entity) = entity_of(spelled, Some(stored.file_id)) else {
+        let Some(entity) = entity_of(snapshot, spelled, Some(stored.file_id)) else {
             continue;
         };
         let root = ClassScope {
@@ -3776,8 +4278,19 @@ fn type_root_scope_in(
     // means where the call is written: inside `namespace ui`, `Widget` is
     // `ui::Widget` even when another file's namespace declares a namesake.
     let candidates = match compatible_candidates(snapshot, tail, &stored.language) {
-        Some(hits) if global => Some(global_spelled_under(&hits, &head)),
-        Some(hits) if head.contains("::") => Some(spelled_under(&hits, &head)),
+        Some(hits) if global => {
+            // The spelling states the name exactly, but it still states no
+            // file: two classes may spell one qualified name, and only the one
+            // the unit's includes reach answers its calls.
+            let hits = global_spelled_under(&hits, &head);
+            Some(unit_visible_hits(store, snapshot, stored, hits, caches)?)
+        }
+        Some(hits) if head.contains("::") => {
+            // A qualified spelling names one class by scope alone, so the same
+            // visibility the bare name reads decides between namesakes.
+            let hits = spelled_under(&hits, &head);
+            Some(unit_visible_hits(store, snapshot, stored, hits, caches)?)
+        }
         Some(hits) => {
             // A class the call is written in answers the name before the
             // namespaces around it do; the enclosing-scope reading applies
@@ -3786,6 +4299,9 @@ fn type_root_scope_in(
                 Some(nested) => nested,
                 None => enclosing_scope_hits(snapshot, stored, hits),
             };
+            // Two files may spell one class name; the unit's own includes say
+            // which of them its calls reach.
+            let hits = unit_visible_hits(store, snapshot, stored, hits, caches)?;
             Some(unit_spelled_hits(
                 store, snapshot, stored, &head, hits, caches,
             )?)
@@ -4270,7 +4786,7 @@ fn resolve_object_member(
         .iter()
         .filter(|candidate| candidate.file_id == holder.file_id)
         .collect();
-    Ok(match prefer_definitions(scoped).as_slice() {
+    Ok(match prefer_definitions(snapshot, scoped).as_slice() {
         [target] => Some(Resolution {
             ref_id: stored.id,
             target_id: target.entity_id.clone(),
@@ -4310,7 +4826,10 @@ fn unique_receiver<'a>(
     receiver: &str,
     language: &str,
 ) -> Option<&'a NameIndexEntry> {
-    let preferred = prefer_definitions(compatible_candidates(snapshot, receiver, language)?);
+    let preferred = prefer_definitions(
+        snapshot,
+        compatible_candidates(snapshot, receiver, language)?,
+    );
     match preferred.as_slice() {
         [holder] => Some(*holder),
         _ => None,
@@ -4347,14 +4866,9 @@ fn imported_binding_target<'a>(
     let [binding] = matched.as_slice() else {
         return Ok(None);
     };
-    let Some(target_file) = alias_target_file_in(
-        snapshot,
-        stored.language.as_str(),
-        file_id,
-        binding,
-        &mut caches.importing_paths,
-        &mut caches.alias_targets,
-    ) else {
+    let Some(target_file) =
+        alias_target_file_in(snapshot, stored.language.as_str(), file_id, binding, caches)
+    else {
         return Ok(None);
     };
     let Some(imported) = binding.imported.as_deref() else {
@@ -4367,10 +4881,32 @@ fn imported_binding_target<'a>(
         .iter()
         .filter(|hit| hit.file_id == target_file)
         .collect();
-    Ok(match prefer_definitions(scoped).as_slice() {
+    Ok(match prefer_definitions(snapshot, scoped).as_slice() {
         [hit] => Some(*hit),
         _ => None,
     })
+}
+
+/// The one candidate an unqualified base clause names inside `class_scope`:
+/// the class is read in the scope enclosing the derived class first, so
+/// `u::Z1: Z0` names `u::Z0` even while a `Z0` outside `u` shares the spelling.
+/// A qualified clause, or several classes in that scope, keeps the hierarchy
+/// unknown.
+fn enclosing_scope_hit<'a>(
+    class_scope: &str,
+    lookup: &str,
+    candidates: &[&'a NameIndexEntry],
+) -> Option<&'a NameIndexEntry> {
+    if lookup.contains("::") {
+        return None;
+    }
+    let (parent, _) = class_scope.rsplit_once("::")?;
+    let qualified = format!("{parent}::{lookup}");
+    let mut matching = candidates
+        .iter()
+        .filter(|hit| hit.qualified_name == qualified);
+    let hit = *matching.next()?;
+    matching.next().is_none().then_some(hit)
 }
 
 /// Appends every base class reachable from `root` through extends/implements
@@ -4456,9 +4992,18 @@ fn expand_base_level(
             // Hidden candidates must not turn an ambiguous base name into
             // a seemingly unique ancestor.
             let candidates = prefer_definitions(
+                snapshot,
                 compatible_candidates(snapshot, &lookup, language).unwrap_or_default(),
             );
-            if let [hit] = candidates.as_slice() {
+            let hit = match candidates.as_slice() {
+                [] => None,
+                [hit] => Some(*hit),
+                // A namesake elsewhere in the workspace must not hide the
+                // base: an unqualified clause is read in the scope that
+                // encloses the derived class.
+                _ => enclosing_scope_hit(&scope.name, &lookup, &candidates),
+            };
+            if let Some(hit) = hit {
                 declared.push(hit.entity_id.clone());
             }
         }
@@ -4503,6 +5048,7 @@ fn class_entity_in(
     language: &str,
 ) -> Option<String> {
     entity_of(
+        snapshot,
         spelled_candidates(snapshot, class_scope, language)?,
         file_hint,
     )
@@ -4536,7 +5082,11 @@ fn spelled_candidates<'a>(
 /// The entity the candidates `spelled` narrow to, preferring a type
 /// declaration over a scope carrying the name over and a definition over a
 /// prototype. A hint file outranks the workspace whenever it spells the name.
-fn entity_of(spelled: Vec<&NameIndexEntry>, file_hint: Option<u32>) -> Option<String> {
+fn entity_of(
+    snapshot: &ResolutionSnapshot,
+    spelled: Vec<&NameIndexEntry>,
+    file_hint: Option<u32>,
+) -> Option<String> {
     let declared: Vec<&NameIndexEntry> = spelled
         .iter()
         .copied()
@@ -4553,7 +5103,8 @@ fn entity_of(spelled: Vec<&NameIndexEntry>, file_hint: Option<u32>) -> Option<St
         .filter(|hit| file_hint == Some(hit.file_id))
         .collect();
     let matched = if in_file.is_empty() { matched } else { in_file };
-    match prefer_definitions(matched).as_slice() {
+    let matched = prefer_definitions(snapshot, matched);
+    match matched.as_slice() {
         [hit] => Some(hit.entity_id.clone()),
         _ => None,
     }
@@ -4611,7 +5162,7 @@ fn class_placement(
     };
     ClassPlacement {
         declared_in: declared_in_of(&spelled, file_hint),
-        entity: entity_of(spelled, None),
+        entity: entity_of(snapshot, spelled, None),
     }
 }
 

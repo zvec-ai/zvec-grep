@@ -653,6 +653,12 @@ fn type_import_matches(
             return false;
         }
         // A nearer tsconfig is authoritative, including its explicit inheritance.
+        if let Some(base_url) = &config.base_url
+            && let Some(base) = super::join_specifier(base_url, specifier)
+            && let Some(target_file) = super::alias_target_at(snapshot, "typescript", &base)
+        {
+            return target_file == candidate.file_id;
+        }
         break;
     }
     let Some(path) = snapshot.file_path(candidate.file_id) else {
@@ -888,16 +894,16 @@ pub(super) fn resolve(
         };
         owner = next;
     }
-    resolve_member(store, snapshot, stored, hits, &owner, caches)
+    resolve_member(store, snapshot, stored, caches, hits, &owner)
 }
 
 fn resolve_member(
     store: &IndexStore,
     snapshot: &ResolutionSnapshot,
     stored: &StoredPendingRef,
+    caches: &mut RuleCaches,
     hits: &[&NameIndexEntry],
     owner: &NameIndexEntry,
-    caches: &mut RuleCaches,
 ) -> crate::EngineResult<Option<Resolution>> {
     let own: Vec<_> = hits
         .iter()
@@ -950,14 +956,16 @@ fn resolve_member(
         })
         .copied()
         .collect();
-    Ok(bind_hierarchy_member(
+    bind_hierarchy_member(
+        store,
         snapshot,
+        caches,
         stored,
         &hierarchy_hits,
         Some(&root),
         &scopes,
         branched,
-    ))
+    )
 }
 
 fn named_import(
@@ -983,14 +991,8 @@ fn named_import(
             imported: Some(original.clone()),
             specifier: import.specifier.clone(),
         };
-        return Ok(alias_target_file(
-            snapshot,
-            &context,
-            &binding,
-            &mut caches.importing_paths,
-            &mut caches.alias_targets,
-        )
-        .map(|target| (target, original)));
+        return Ok(alias_target_file(snapshot, &context, &binding, caches)
+            .map(|target| (target, original)));
     }
     Ok(None)
 }

@@ -3470,3 +3470,46 @@ fn a_tree_within_the_walk_bound_still_names_its_entities() {
         "an ordinary tree still builds its graph"
     );
 }
+
+#[test]
+fn free_top_level_code_records_references_on_the_file_scope() {
+    use super::graph::FILE_SCOPE_INDEX;
+    use crate::domain::GraphEdgeKind;
+
+    // A spec-style module has no declarations the walk bounds: imports sit
+    // above a top-level `describe(...)` whose callback carries the only
+    // bindings and calls. Those references belong to the file scope, and a
+    // graph with only pending references must survive assembly.
+    let source = test_source(
+        &[FileFormat::TypeScript],
+        "fixture.spec.ts",
+        concat!(
+            "import { TrashService } from \"src/services/trash.service\";\n",
+            "\n",
+            "describe(TrashService.name, () => {\n",
+            "  let sut: TrashService;\n",
+            "  it(\"works\", async () => {\n",
+            "    await sut.handleQueueEmptyTrash();\n",
+            "  });\n",
+            "});\n",
+        ),
+    );
+    let extracted = extract_for_indexing(source, ChunkOptions::default()).expect("extracts");
+    let graph = extracted.graph.expect("free code still builds a graph");
+    assert!(graph.resolved.is_empty());
+    assert!(graph.pending.iter().any(|edge| {
+        edge.ref_kind == GraphEdgeKind::Imports && edge.ref_name == "src/services/trash.service"
+    }));
+    assert!(graph.pending.iter().any(|edge| {
+        edge.ref_kind == GraphEdgeKind::Declares
+            && edge.owner_index == FILE_SCOPE_INDEX
+            && edge.ref_name == "sut"
+            && edge.bound_type.as_deref() == Some("TrashService")
+    }));
+    assert!(graph.pending.iter().any(|edge| {
+        edge.ref_kind == GraphEdgeKind::Calls
+            && edge.owner_index == FILE_SCOPE_INDEX
+            && edge.ref_name == "handleQueueEmptyTrash"
+            && edge.receiver_name.as_deref() == Some("sut")
+    }));
+}

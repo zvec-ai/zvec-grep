@@ -82,10 +82,11 @@ fn file_edges(
         }
     }
     for edge in &graph.resolved {
-        if let (Some(source), Some(target)) = (
-            node_id(entities, edge.source_index),
-            node_id(entities, edge.target_index),
-        ) {
+        let source = match edge.source_index {
+            FILE_SCOPE_INDEX => Some(file_scope.to_owned()),
+            ordinal => node_id(entities, ordinal),
+        };
+        if let (Some(source), Some(target)) = (source, node_id(entities, edge.target_index)) {
             let mut metadata = BTreeMap::new();
             insert_ref_metadata(
                 &mut metadata,
