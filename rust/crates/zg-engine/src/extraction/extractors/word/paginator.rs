@@ -318,12 +318,21 @@ impl LibreOfficePdfPaginator {
     pub(crate) fn available_permits(&self) -> usize {
         self.semaphore.available_permits()
     }
+
+    #[cfg(test)]
+    pub(crate) fn semaphore(&self) -> Arc<Semaphore> {
+        Arc::clone(&self.semaphore)
+    }
 }
 
-/// Probe `soffice --version` with a strict wall-clock timeout and bounded stdout capture (D08).
+/// Probe `soffice --version` with a strict wall-clock timeout covering BOTH child exit AND
+/// bounded stdout capture so a descendant inheriting the stdout pipe can never block forever (D08).
 pub(crate) fn probe_soffice_version(bin: &Path, timeout: Duration) -> Option<String> {
     use std::io::Read as _;
     use std::process::{Command, Stdio};
+    use std::sync::mpsc;
+
+    const MAX_VERSION_STDOUT_BYTES: usize = 1024;
 
     let mut child = Command::new(bin)
         .arg("--version")
@@ -332,27 +341,99 @@ pub(crate) fn probe_soffice_version(bin: &Path, timeout: Duration) -> Option<Str
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
+    let stdout = child.stdout.take();
+    let (tx, rx) = mpsc::channel::<Vec<u8>>();
+    if let Some(mut stdout) = stdout {
+        // Read stdout on a dedicated helper thread with a hard byte cap so waiting for EOF
+        // after `child.try_wait()` stays strictly bounded by `deadline` even if a wrapper
+        // spawns a long-lived descendant that inherits the stdout pipe FD.
+        let _ = std::thread::Builder::new()
+            .name("zg-soffice-version-stdout".to_owned())
+            .spawn(move || {
+                let mut remaining = MAX_VERSION_STDOUT_BYTES;
+                let mut chunk = [0u8; 256];
+                while remaining > 0 {
+                    let want = chunk.len().min(remaining);
+                    match stdout.read(&mut chunk[..want]) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            remaining -= n;
+                            if tx.send(chunk[..n].to_vec()).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+    } else {
+        drop(tx);
+    }
+
     let deadline = std::time::Instant::now() + timeout;
+    let mut buf = Vec::new();
+    let mut stdout_closed = false;
+
+    let drain_ready = |buf: &mut Vec<u8>, stdout_closed: &mut bool| {
+        while !*stdout_closed {
+            match rx.try_recv() {
+                Ok(chunk) => buf.extend_from_slice(&chunk),
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    *stdout_closed = true;
+                    break;
+                }
+            }
+        }
+    };
+
     loop {
+        drain_ready(&mut buf, &mut stdout_closed);
         match child.try_wait() {
             Ok(Some(status)) => {
                 if !status.success() {
                     return None;
                 }
-                let mut buf = Vec::new();
-                if let Some(stdout) = child.stdout.take() {
-                    let _ = stdout.take(1024).read_to_end(&mut buf);
+                while !stdout_closed && buf.len() < MAX_VERSION_STDOUT_BYTES {
+                    let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now())
+                    else {
+                        return None;
+                    };
+                    if remaining.is_zero() {
+                        return None;
+                    }
+                    match rx.recv_timeout(remaining) {
+                        Ok(chunk) => buf.extend_from_slice(&chunk),
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        Err(mpsc::RecvTimeoutError::Timeout) => return None,
+                    }
                 }
                 let text = String::from_utf8_lossy(&buf).trim().to_owned();
                 return (!text.is_empty()).then_some(text);
             }
             Ok(None) => {
-                if std::time::Instant::now() >= deadline {
+                let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now())
+                else {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                };
+                if remaining.is_zero() {
                     let _ = child.kill();
                     let _ = child.wait();
                     return None;
                 }
-                std::thread::sleep(Duration::from_millis(20));
+                let slice = Duration::from_millis(15).min(remaining);
+                if stdout_closed {
+                    std::thread::sleep(slice);
+                } else {
+                    match rx.recv_timeout(slice) {
+                        Ok(chunk) => buf.extend_from_slice(&chunk),
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(mpsc::RecvTimeoutError::Disconnected) => {
+                            stdout_closed = true;
+                        }
+                    }
+                }
             }
             Err(_) => {
                 let _ = child.kill();
@@ -520,6 +601,26 @@ fn dir_total_bytes(dir: &Path) -> u64 {
     total
 }
 
+/// Acquire a pagination concurrency permit within the unified single-document `deadline` and
+/// cancellation budget so saturated timed-out workers can never starve or hang subsequent docs (D08).
+pub(crate) async fn acquire_permit_bounded(
+    semaphore: &Arc<Semaphore>,
+    deadline: tokio::time::Instant,
+    signal: &CancellationToken,
+) -> Result<tokio::sync::OwnedSemaphorePermit, &'static str> {
+    tokio::select! {
+        biased;
+        () = signal.cancelled() => Err("cancelled"),
+        res = tokio::time::timeout_at(deadline, semaphore.clone().acquire_owned()) => {
+            match res {
+                Ok(Ok(permit)) => Ok(permit),
+                Ok(Err(_)) => Err("closed"),
+                Err(_) => Err("timeout"),
+            }
+        }
+    }
+}
+
 /// Execute blocking PDF page extraction while keeping `permit` (and scratch dir) owned inside the
 /// blocking worker closure so a timeout NEVER prematurely releases concurrency capacity (D08).
 pub(crate) async fn run_blocking_with_held_permit<T, F>(
@@ -537,6 +638,7 @@ where
         work()
     });
     tokio::select! {
+        biased;
         () = signal.cancelled() => Err("cancelled"),
         res = tokio::time::timeout_at(deadline, task) => {
             match res {
@@ -599,16 +701,28 @@ impl WordPaginatorPort for LibreOfficePdfPaginator {
             );
         };
 
-        let Ok(permit) = self.semaphore.clone().acquire_owned().await else {
-            return WordPaginationResult::unavailable(
-                WordPageUnavailableReason::LayoutFailed,
-                Some("paginator concurrency semaphore closed".to_owned()),
-                true,
-            );
-        };
-
-        // Single end-to-end deadline covering subprocess conversion AND PDF read/extraction (D08).
+        // Single end-to-end deadline covering permit acquisition, staging, subprocess conversion,
+        // AND PDF read/extraction while remaining cancellation-aware throughout (D08).
         let deadline = tokio::time::Instant::now() + self.config.timeout;
+
+        let permit = match acquire_permit_bounded(&self.semaphore, deadline, &signal).await {
+            Ok(permit) => permit,
+            Err("cancelled") => {
+                return WordPaginationResult::unavailable(
+                    WordPageUnavailableReason::LayoutFailed,
+                    Some("pagination cancelled".to_owned()),
+                    true,
+                );
+            }
+            Err("timeout") => return timeout_unavailable(path, self.config.timeout),
+            Err(_) => {
+                return WordPaginationResult::unavailable(
+                    WordPageUnavailableReason::LayoutFailed,
+                    Some("paginator concurrency semaphore closed".to_owned()),
+                    true,
+                );
+            }
+        };
 
         let tmp = match tempfile::tempdir() {
             Ok(dir) => dir,
@@ -635,6 +749,17 @@ impl WordPaginatorPort for LibreOfficePdfPaginator {
                 Some(format!("stage docx for pagination: {err}")),
                 true,
             );
+        }
+
+        if signal.is_cancelled() {
+            return WordPaginationResult::unavailable(
+                WordPageUnavailableReason::LayoutFailed,
+                Some("pagination cancelled".to_owned()),
+                true,
+            );
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return timeout_unavailable(path, self.config.timeout);
         }
 
         let user_install = format!("-env:UserInstallation={}", file_url(&profile_dir));
@@ -763,6 +888,17 @@ impl WordPaginatorPort for LibreOfficePdfPaginator {
                 )),
                 true,
             );
+        }
+
+        if signal.is_cancelled() {
+            return WordPaginationResult::unavailable(
+                WordPageUnavailableReason::LayoutFailed,
+                Some("pagination cancelled".to_owned()),
+                true,
+            );
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return timeout_unavailable(path, self.config.timeout);
         }
 
         // Enforce remaining total single-document deadline over PDF read + PDFium/liteparse

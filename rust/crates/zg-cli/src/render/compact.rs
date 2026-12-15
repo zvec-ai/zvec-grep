@@ -1,6 +1,9 @@
 //! The original compact per-hit layout used within each query group.
 
-use std::io::{self, Write};
+use std::{
+    collections::BTreeMap,
+    io::{self, Write},
+};
 
 use zg_engine::api::context::result::{
     ContentRange, ContextItem, ContextItemStatus, EntityMetadata, WordPageCompleteness,
@@ -16,6 +19,18 @@ use super::media_plan::{
     MediaDeliveryPlan, MediaDeliveryStatus, PlannedMediaEntry, write_media_line,
 };
 
+/// Optional per-item structured truncation overrides applied BEFORE `preview_pages` projection
+/// and media-line rendering so budgeted MCP/CLI outputs never emit stale `preview_pages` or
+/// split media handles mid-token (S07 / S08).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct CompactRenderOverrides {
+    /// Per-item `(group_idx, item_idx)` cap on visible UTF-8 source bytes in compact preview.
+    pub item_max_source_bytes: BTreeMap<(usize, usize), usize>,
+    /// Per-item `(group_idx, item_idx)` cap on complete media lines rendered.
+    pub item_max_media: BTreeMap<(usize, usize), usize>,
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn write_items(
     writer: &mut impl Write,
     items: &[ContextItem],
@@ -24,6 +39,7 @@ pub(super) fn write_items(
     theme: StatusTheme,
     group_idx: usize,
     media_plan: Option<&MediaDeliveryPlan>,
+    overrides: Option<&CompactRenderOverrides>,
 ) -> io::Result<()> {
     if items.is_empty() {
         return writeln!(writer, "No matches.");
@@ -58,6 +74,7 @@ pub(super) fn write_items(
             group_idx,
             index,
             media_plan,
+            overrides,
         )?;
         if options.trace {
             if let Some(score) = item.score {
@@ -84,7 +101,7 @@ pub(super) fn write_item_preview(
     highlighter: &QueryHighlighter,
     theme: StatusTheme,
 ) -> io::Result<()> {
-    write_item_preview_with_plan(writer, item, options, highlighter, theme, 0, 0, None)
+    write_item_preview_with_plan(writer, item, options, highlighter, theme, 0, 0, None, None)
 }
 
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
@@ -97,6 +114,7 @@ pub(super) fn write_item_preview_with_plan(
     group_idx: usize,
     item_idx: usize,
     media_plan: Option<&MediaDeliveryPlan>,
+    overrides: Option<&CompactRenderOverrides>,
 ) -> io::Result<()> {
     if options.workspace_status != crate::WorkspaceStatus::Hidden
         && item.status == ContextItemStatus::PossiblyStale
@@ -104,10 +122,16 @@ pub(super) fn write_item_preview_with_plan(
         writeln!(writer, "{} possibly_stale", theme.metadata_label("status:"))?;
     }
     let short = options.preview == PreviewMode::Short;
-    let max_lines = if short { 10 } else { usize::MAX };
     let first = item.content_range.start_line();
-    let preview = compact_preview(item, short);
-    let preview_truncated = preview.truncated_before || preview.truncated_after;
+    let mut preview = compact_preview(item, short);
+    if let Some(max_source_bytes) = overrides
+        .and_then(|o| o.item_max_source_bytes.get(&(group_idx, item_idx)))
+        .copied()
+    {
+        preview = preview.truncate_to_source_bytes(item, max_source_bytes);
+    }
+    let preview_truncated =
+        preview.truncated_before || preview.truncated_after || preview.truncated_between_windows;
     match &item.range {
         ContentRange::Pdf { pages, .. } => {
             writeln!(
@@ -243,7 +267,12 @@ pub(super) fn write_item_preview_with_plan(
     if short && preview.from > 0 && first.is_none() {
         writeln!(writer, "  …")?;
     }
-    for (offset, bounded) in &preview.lines {
+    let mut prev_window: Option<usize> = None;
+    for ((offset, bounded), meta) in preview.lines.iter().zip(preview.line_meta.iter()) {
+        if prev_window.is_some_and(|w| w != meta.window_index) {
+            writeln!(writer, "  …")?;
+        }
+        prev_window = Some(meta.window_index);
         let line = highlighter.highlight(&bounded.text);
         if let Some(first) = first {
             writeln!(writer, "  {}: {line}", first + offset)?;
@@ -251,10 +280,15 @@ pub(super) fn write_item_preview_with_plan(
             writeln!(writer, "  {line}")?;
         }
     }
-    if short && preview.total_lines > preview.from.saturating_add(max_lines) {
+    if preview.lines_truncated_after {
         writeln!(writer, "  …")?;
     }
-    for (media_idx, media) in item.media.iter().enumerate() {
+    let media_limit = overrides
+        .and_then(|o| o.item_max_media.get(&(group_idx, item_idx)))
+        .copied()
+        .unwrap_or(item.media.len())
+        .min(item.media.len());
+    for (media_idx, media) in item.media.iter().enumerate().take(media_limit) {
         let fallback_entry = PlannedMediaEntry {
             index: Some(media_idx + 1),
             status: MediaDeliveryStatus::AvailableByHandle {
@@ -265,6 +299,14 @@ pub(super) fn write_item_preview_with_plan(
             .and_then(|plan| plan.get(group_idx, item_idx, media_idx))
             .unwrap_or(&fallback_entry);
         write_media_line(writer, media, entry, "", theme)?;
+    }
+    if item.media.len() > media_limit {
+        let omitted = item.media.len() - media_limit;
+        let noun = if omitted == 1 { "entry" } else { "entries" };
+        writeln!(
+            writer,
+            "  [... {omitted} media {noun} omitted to fit serialized response budget]"
+        )?;
     }
     Ok(())
 }

@@ -29,8 +29,8 @@ pub use messages::{MessageKind, write_error_message, write_error_report, write_m
 pub use paths::output_path;
 pub use progress::IndexProgressDisplay;
 pub use render::{
-    MediaDeliveryPlan, MediaDeliveryStatus, PlannedMediaEntry, format_unavailable_reasons,
-    format_word_pages, format_word_section, rg_warnings,
+    CompactRenderOverrides, MediaDeliveryPlan, MediaDeliveryStatus, PlannedMediaEntry,
+    format_unavailable_reasons, format_word_pages, format_word_section, rg_warnings,
 };
 pub use setup::{
     IndexCancellation, ModelSelection, SetupAuthorizationDecision, prompt_setup_authorization,
@@ -86,8 +86,8 @@ pub use path_lookup::{write_path_lookup_result, write_path_lookup_with_terminals
 pub use render::{
     HelpTopicError, help_text, print_help, write_context_result, write_context_status,
     write_context_status_with_options, write_context_with_options,
-    write_context_with_options_and_media_plan, write_file_paths, write_index_incompatible_error,
-    write_relationships, write_warning,
+    write_context_with_options_and_media_plan, write_context_with_options_media_plan_and_overrides,
+    write_file_paths, write_index_incompatible_error, write_relationships, write_warning,
 };
 
 #[derive(Debug, Parser)]

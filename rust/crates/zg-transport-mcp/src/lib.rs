@@ -2702,102 +2702,352 @@ fn search_result_to_tool_result_with_budget(
         );
         result.meta = Some(rmcp::model::MetaObject(metadata));
     }
-    enforce_serialized_tool_result_budget(result, max_serialized_response_bytes)
+    fit_search_result_to_budget(
+        reply,
+        preview,
+        None,
+        result,
+        max_serialized_response_bytes,
+    )
 }
 
-/// Unconditionally enforce `max_serialized_response_bytes` on the ACTUAL serialized
-/// `CallToolResult` JSON, even after all images are removed or on zero-media replies (S08 / T26).
+fn serialized_tool_result_len(result: &CallToolResult) -> usize {
+    serde_json::to_vec(result).map_or(usize::MAX, |bytes| bytes.len())
+}
+
+fn count_result_items(reply: &ContextResult) -> usize {
+    if reply.group_results.is_empty() {
+        reply.items.len()
+    } else {
+        reply
+            .group_results
+            .iter()
+            .map(|group| group.items.len())
+            .sum()
+    }
+}
+
+/// Keep the first `keep_items` complete items across `items` or `group_results` while preserving
+/// original `group_idx` coordinates for `MediaDeliveryPlan` lookups. Returns `(sliced, omitted)`.
+fn slice_context_result_items(reply: &ContextResult, keep_items: usize) -> (ContextResult, usize) {
+    let mut sliced = reply.clone();
+    sliced.stage_traces.clear();
+    if sliced.group_results.is_empty() {
+        let total = sliced.items.len();
+        let keep = keep_items.min(total);
+        sliced.items.truncate(keep);
+        (sliced, total - keep)
+    } else {
+        let mut remaining = keep_items;
+        let mut omitted = 0usize;
+        for group in &mut sliced.group_results {
+            if remaining == 0 {
+                omitted += group.items.len();
+                group.items.clear();
+            } else if group.items.len() <= remaining {
+                remaining -= group.items.len();
+            } else {
+                omitted += group.items.len() - remaining;
+                group.items.truncate(remaining);
+                remaining = 0;
+            }
+        }
+        (sliced, omitted)
+    }
+}
+
+fn first_result_item(
+    reply: &ContextResult,
+) -> Option<(usize, usize, &zg_engine::api::context::result::ContextItem)> {
+    if reply.group_results.is_empty() {
+        reply.items.first().map(|item| (0, 0, item))
+    } else {
+        reply
+            .group_results
+            .iter()
+            .enumerate()
+            .find_map(|(g_idx, group)| group.items.first().map(|item| (g_idx, 0, item)))
+    }
+}
+
+fn append_budget_notice(
+    text: &mut String,
+    omitted_items: usize,
+    max_serialized_response_bytes: usize,
+) {
+    if !text.ends_with('\n') {
+        text.push('\n');
+    }
+    if omitted_items > 0 {
+        let noun = if omitted_items == 1 {
+            "result"
+        } else {
+            "results"
+        };
+        text.push_str(&format!(
+            "... [{omitted_items} additional {noun} omitted; response truncated to fit {max_serialized_response_bytes}-byte serialized budget]"
+        ));
+    } else {
+        text.push_str(&format!(
+            "... [response truncated to fit {max_serialized_response_bytes}-byte serialized budget]"
+        ));
+    }
+}
+
+/// Structure-aware enforcement of `max_serialized_response_bytes` on the ACTUAL serialized
+/// `CallToolResult` JSON, preserving S07 `preview_pages` provenance and complete media handles
+/// (never raw-byte chopping formatted text containing `preview_pages:` or `handle=`, S07 / S08).
 ///
 /// Degradation ladder:
 /// 1. Drop optional `zg_stage_trace` metadata.
-/// 2. Strip the redundant trailing `\nattached_media:\n...` block if present.
-/// 3. Binary-search the longest UTF-8 char-boundary prefix of the primary text block plus an
-///    explicit truncation notice that fits within `max_serialized_response_bytes`.
-fn enforce_serialized_tool_result_budget(
+/// 2. Drop non-text blocks and the redundant trailing `\nattached_media:\n...` summary block.
+/// 3. Trim complete trailing result items wholesale (binary search on kept item count).
+/// 4. On the single remaining item that still exceeds budget:
+///    a. Trim complete trailing media records wholesale (never split mid-handle).
+///    b. Structurally truncate `CompactPreview` visible UTF-8 source bytes and re-render so
+///       `preview_pages` is recomputed from the final visible source spans (with and without
+///       optional `extraction_warnings`).
+/// 5. Extreme tiny-budget fallback emitting only a clean truncation notice (zero stale pages/handles).
+#[allow(clippy::too_many_lines)]
+fn fit_search_result_to_budget(
+    reply: &ContextResult,
+    preview: SearchPreview,
+    media_plan: Option<&zg_cli::MediaDeliveryPlan>,
     mut result: CallToolResult,
     max_serialized_response_bytes: usize,
 ) -> CallToolResult {
-    let serialized_len = |res: &CallToolResult| -> usize {
-        serde_json::to_vec(res).map_or(usize::MAX, |bytes| bytes.len())
-    };
-    if serialized_len(&result) <= max_serialized_response_bytes {
+    if serialized_tool_result_len(&result) <= max_serialized_response_bytes {
         return result;
     }
 
     // Step 1: Drop optional stage trace metadata first so agent-visible search text stays intact.
     if result.meta.is_some() {
         result.meta = None;
-        if serialized_len(&result) <= max_serialized_response_bytes {
+        if serialized_tool_result_len(&result) <= max_serialized_response_bytes {
             return result;
         }
     }
 
-    // Step 2: Drop any non-text blocks if still over budget.
+    // Step 2: Drop any non-text blocks and the redundant trailing `attached_media:` summary
+    // (per-item media lines already retain complete handles and locations).
     if result.content.len() > 1 {
         result.content.truncate(1);
-        if serialized_len(&result) <= max_serialized_response_bytes {
+        if serialized_tool_result_len(&result) <= max_serialized_response_bytes {
             return result;
         }
     }
-
-    // Step 3: Strip the redundant trailing `attached_media:` block from text if present.
     if let Some(ContentBlock::Text(text_block)) = result.content.first_mut()
         && let Some(idx) = text_block.text.find("\nattached_media:\n")
     {
         text_block.text.truncate(idx);
-        text_block
-            .text
-            .push_str("\n[attached_media summary omitted to fit serialized response budget]\n");
-        if serialized_len(&result) <= max_serialized_response_bytes {
+        text_block.text.push_str(&format!(
+            "\n[attached_media summary omitted; response truncated to fit {max_serialized_response_bytes}-byte serialized budget]\n"
+        ));
+        if serialized_tool_result_len(&result) <= max_serialized_response_bytes {
             return result;
         }
     }
 
-    // Step 4: Binary-search the longest UTF-8 prefix + explicit truncation notice that fits.
-    let notice = format!(
-        "\n... [response truncated to fit {max_serialized_response_bytes}-byte serialized budget]"
-    );
-    if let Some(ContentBlock::Text(text_block)) = result.content.first() {
-        let full = text_block.text.clone();
-        let mut lo = 0usize;
-        let mut hi = full.len();
-        let mut best_end = 0usize;
-        let mut found = false;
+    // Step 3: Prefer trimming complete trailing result items wholesale before shortening any item.
+    let total_items = count_result_items(reply);
+    if total_items > 1 {
+        let render_kept = |keep: usize| -> CallToolResult {
+            let (sliced, omitted_items) = slice_context_result_items(reply, keep);
+            let mut text = search_format::format_search_result_with_overrides(
+                &sliced, preview, media_plan, None, true,
+            );
+            append_budget_notice(&mut text, omitted_items, max_serialized_response_bytes);
+            CallToolResult::success(vec![ContentBlock::text(text)])
+        };
+        let mut lo = 1usize;
+        let mut hi = total_items - 1;
+        let mut best: Option<CallToolResult> = None;
         while lo <= hi {
             let mid = lo + (hi - lo) / 2;
-            let mut end = mid;
-            while end > 0 && !full.is_char_boundary(end) {
-                end -= 1;
-            }
-            let candidate_text = format!("{}{notice}", &full[..end]);
-            let candidate = CallToolResult::success(vec![ContentBlock::text(candidate_text)]);
-            if serialized_len(&candidate) <= max_serialized_response_bytes {
-                best_end = end;
-                found = true;
-                if mid == full.len() {
-                    break;
-                }
+            let candidate = render_kept(mid);
+            if serialized_tool_result_len(&candidate) <= max_serialized_response_bytes {
+                best = Some(candidate);
                 lo = mid + 1;
             } else {
-                if mid == 0 {
+                if mid <= 1 {
                     break;
                 }
                 hi = mid - 1;
             }
         }
-        if found {
-            let truncated_text = format!("{}{notice}", &full[..best_end]);
-            return CallToolResult::success(vec![ContentBlock::text(truncated_text)]);
+        if let Some(fitted) = best {
+            return fitted;
         }
     }
 
-    // Step 5: Extreme minimal budget fallback.
-    let short_notice = CallToolResult::success(vec![ContentBlock::text("[truncated]")]);
-    if serialized_len(&short_notice) <= max_serialized_response_bytes {
-        short_notice
-    } else {
-        CallToolResult::success(Vec::new())
+    // Step 4: Only the first item remains and still exceeds budget.
+    if total_items >= 1 {
+        let (single_reply, omitted_items) = slice_context_result_items(reply, 1);
+        if let Some((g_idx, i_idx, item)) = first_result_item(&single_reply) {
+            let render_single = |overrides: &zg_cli::CompactRenderOverrides,
+                                 include_warnings: bool|
+             -> CallToolResult {
+                let mut text = search_format::format_search_result_with_overrides(
+                    &single_reply,
+                    preview,
+                    media_plan,
+                    Some(overrides),
+                    include_warnings,
+                );
+                append_budget_notice(&mut text, omitted_items, max_serialized_response_bytes);
+                CallToolResult::success(vec![ContentBlock::text(text)])
+            };
+
+            // Step 4a: First trim complete trailing media records wholesale (never split mid-handle).
+            if !item.media.is_empty() {
+                let mut lo = 0usize;
+                let mut hi = item.media.len() - 1;
+                let mut best: Option<CallToolResult> = None;
+                while lo <= hi {
+                    let mid = lo + (hi - lo) / 2;
+                    let mut overrides = zg_cli::CompactRenderOverrides::default();
+                    overrides.item_max_media.insert((g_idx, i_idx), mid);
+                    let candidate = render_single(&overrides, true);
+                    if serialized_tool_result_len(&candidate) <= max_serialized_response_bytes {
+                        best = Some(candidate);
+                        lo = mid + 1;
+                    } else {
+                        if mid == 0 {
+                            break;
+                        }
+                        hi = mid - 1;
+                    }
+                }
+                if let Some(fitted) = best {
+                    return fitted;
+                }
+            }
+
+            // Step 4b: Structurally shorten `CompactPreview` visible UTF-8 source bytes and
+            // re-render so `preview_pages` is recomputed strictly from the final visible spans.
+            // Two-phase search avoids the 3-byte trailing `"..."` non-monotonic step at line ends:
+            // phase 1 finds the maximum count of complete lines; phase 2 extends into the next
+            // line only when a truncated prefix strictly fits within budget.
+            let base_preview = zg_cli::preview::compact_preview(
+                item,
+                matches!(preview, SearchPreview::Short),
+            );
+            let boundaries = base_preview.line_boundary_source_bytes();
+            let search_preview = |include_warnings: bool| -> Option<CallToolResult> {
+                let make_overrides = |src_cap: Option<usize>| {
+                    let mut overrides = zg_cli::CompactRenderOverrides::default();
+                    if !item.media.is_empty() {
+                        overrides.item_max_media.insert((g_idx, i_idx), 0);
+                    }
+                    if let Some(cap) = src_cap {
+                        overrides.item_max_source_bytes.insert((g_idx, i_idx), cap);
+                    }
+                    overrides
+                };
+
+                // When warnings are shed, check if the full preview now fits before shrinking text.
+                if !include_warnings {
+                    let full_candidate = render_single(&make_overrides(None), false);
+                    if serialized_tool_result_len(&full_candidate) <= max_serialized_response_bytes
+                    {
+                        return Some(full_candidate);
+                    }
+                }
+
+                // Phase 1: Binary-search complete line prefixes (`0..boundaries.len() - 1`).
+                // Full preview (`boundaries.len() - 1`) already exceeded budget above.
+                let mut best_line_count: Option<usize> = None;
+                let mut best: Option<CallToolResult> = None;
+                let max_complete_lines = boundaries.len().saturating_sub(2);
+                if !boundaries.is_empty() {
+                    let mut lo = 0usize;
+                    let mut hi = max_complete_lines;
+                    while lo <= hi {
+                        let mid_lines = lo + (hi - lo) / 2;
+                        let cap = boundaries[mid_lines];
+                        let candidate =
+                            render_single(&make_overrides(Some(cap)), include_warnings);
+                        if serialized_tool_result_len(&candidate) <= max_serialized_response_bytes {
+                            best_line_count = Some(mid_lines);
+                            best = Some(candidate);
+                            lo = mid_lines + 1;
+                        } else {
+                            if mid_lines == 0 {
+                                break;
+                            }
+                            hi = mid_lines - 1;
+                        }
+                    }
+                }
+                if best.is_none() {
+                    // Explicit zero-source check guards against minor non-monotonicity when
+                    // `preview_pages` switches between concise and `evidence:...` labels.
+                    let zero_candidate = render_single(&make_overrides(Some(0)), include_warnings);
+                    if serialized_tool_result_len(&zero_candidate) <= max_serialized_response_bytes
+                    {
+                        best_line_count = Some(0);
+                        best = Some(zero_candidate);
+                    }
+                }
+
+                // Phase 2: Extend into the single next line `(base_cap + 1)..next_cap` where
+                // every candidate carries `"..."` so serialized size is monotonic.
+                if let Some(kept_lines) = best_line_count
+                    && kept_lines + 1 < boundaries.len()
+                {
+                    let base_cap = boundaries[kept_lines];
+                    let next_cap = boundaries[kept_lines + 1];
+                    if base_cap + 1 < next_cap {
+                        let mut lo = base_cap + 1;
+                        let mut hi = next_cap - 1;
+                        while lo <= hi {
+                            let mid = lo + (hi - lo) / 2;
+                            let candidate =
+                                render_single(&make_overrides(Some(mid)), include_warnings);
+                            if serialized_tool_result_len(&candidate)
+                                <= max_serialized_response_bytes
+                            {
+                                best = Some(candidate);
+                                lo = mid + 1;
+                            } else {
+                                if mid <= base_cap + 1 {
+                                    break;
+                                }
+                                hi = mid - 1;
+                            }
+                        }
+                    }
+                }
+                best
+            };
+
+            if let Some(fitted) = search_preview(true) {
+                return fitted;
+            }
+            if let Some(fitted) = search_preview(false) {
+                return fitted;
+            }
+        }
     }
+
+    // Step 5: Extreme minimal budget fallback (never emits stale `preview_pages` or half handles).
+    let freshness = search_format::freshness_label(reply);
+    let candidates = [
+        format!(
+            "freshness: {freshness}\n... [response truncated to fit {max_serialized_response_bytes}-byte serialized budget]"
+        ),
+        format!(
+            "... [response truncated to fit {max_serialized_response_bytes}-byte serialized budget]"
+        ),
+        "[truncated]".to_owned(),
+    ];
+    for text in candidates {
+        let candidate = CallToolResult::success(vec![ContentBlock::text(text)]);
+        if serialized_tool_result_len(&candidate) <= max_serialized_response_bytes {
+            return candidate;
+        }
+    }
+    CallToolResult::success(Vec::new())
 }
 
 fn reply_has_media(reply: &ContextResult) -> bool {
@@ -3226,8 +3476,14 @@ async fn search_result_with_media_to_tool_result_with_budget(
         final_result = build_search_tool_result_with_plan(reply, preview, &plan, &image_blocks);
     }
 
-    // S08: Unconditional final serialized JSON check even when ALL images have been dropped!
-    enforce_serialized_tool_result_budget(final_result, max_serialized_response_bytes)
+    // S08 / S07: Structure-aware final serialized JSON enforcement even when ALL images have been dropped!
+    fit_search_result_to_budget(
+        reply,
+        preview,
+        Some(&plan),
+        final_result,
+        max_serialized_response_bytes,
+    )
 }
 
 #[cfg(test)]
@@ -5567,5 +5823,587 @@ mod tests {
             text_only_block.text
         );
         engine.close();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn s08_s07_r3_budget_recomputes_preview_pages_across_lines_windows_and_never_splits_handles()
+    {
+        use rmcp::model::CallToolResult;
+        use zg_engine::api::context::result::{
+            ContentRange, ContextCoverage, ContextDiagnostics, ContextItem, ContextItemKind,
+            ContextItemStatus, ContextMediaItem, ContextPageSpan, ContextResult, ContextSource,
+            LocalPageLocation, MatchedBy, MediaLocation, MediaRenderStatus, WordMediaKind,
+            WordPageCompleteness, WordPageLocatorMethod,
+        };
+
+        let make_word_item = |rank: usize,
+                              rel: &str,
+                              pages: Vec<u32>,
+                              content: String,
+                              spans: Vec<ContextPageSpan>,
+                              windows: Vec<ContentRange>,
+                              media: Vec<ContextMediaItem>| {
+            let len = content.len();
+            let range = ContentRange::Word {
+                verified_pages: pages,
+                coarse_evidence_pages: Vec::new(),
+                completeness: WordPageCompleteness::Complete,
+                unavailable_reasons: Vec::new(),
+                start_byte_offset: 0,
+                end_byte_offset: len,
+            };
+            ContextItem {
+                kind: ContextItemKind::IndexedEntity,
+                rank,
+                absolute_path: PathBuf::from(format!("/ws/{rel}")),
+                relative_path: PathBuf::from(rel),
+                range: range.clone(),
+                excerpt_range: None,
+                content_range: range,
+                match_ranges: Vec::new(),
+                content_windows: windows,
+                pdf_boxes: Vec::new(),
+                source_page_spans: spans,
+                media,
+                retrieval_evidence: Vec::new(),
+                embedding_truncated: false,
+                content,
+                outline: None,
+                content_role: None,
+                status: ContextItemStatus::Fresh,
+                score: Some(1.0),
+                matched_by: MatchedBy::Fts,
+                metadata: None,
+                entity_id: None,
+                container: None,
+                trace: None,
+                query_groups: Vec::new(),
+                selection_reason: None,
+                coverage_group: None,
+            }
+        };
+
+        let wrap_reply = |items: Vec<ContextItem>| ContextResult {
+            query: "budget".to_owned(),
+            freshness: Some("fresh".to_owned()),
+            background_refresh: None,
+            indexing: None,
+            root: PathBuf::from("/ws"),
+            source: ContextSource::Index,
+            coverage: ContextCoverage::RankedSample,
+            workspace_index: None,
+            items,
+            group_results: Vec::new(),
+            stage_traces: Vec::new(),
+            diagnostics: ContextDiagnostics::default(),
+        };
+
+        let extract_text = |res: &CallToolResult| -> String {
+            let ContentBlock::Text(tb) = &res.content[0] else {
+                panic!("expected text block");
+            };
+            tb.text.clone()
+        };
+
+        // 1. Cross-page multi-line Word preview (pages 8,9): when budget fits only page 8,
+        //    `preview_pages` MUST recompute to `8` (NEVER stale `preview_pages: 8,9`)!
+        let p8 = "PageEightLineAlpha visible content on page eight.";
+        let p9 = format!(
+            "PageNineLineBeta trailing content on page nine that exceeds the serialized budget: {}",
+            "page_nine_extra_payload ".repeat(12)
+        );
+        let multi_line_content = format!("{p8}\n{p9}");
+        let multi_line_item = make_word_item(
+            1,
+            "report.docx",
+            vec![8, 9],
+            multi_line_content.clone(),
+            vec![
+                ContextPageSpan {
+                    start_byte: 0,
+                    end_byte: p8.len(),
+                    location: LocalPageLocation::VerifiedSpan {
+                        pages: vec![8],
+                        method: WordPageLocatorMethod::DirectLayout,
+                    },
+                },
+                ContextPageSpan {
+                    start_byte: p8.len() + 1,
+                    end_byte: multi_line_content.len(),
+                    location: LocalPageLocation::VerifiedSpan {
+                        pages: vec![9],
+                        method: WordPageLocatorMethod::DirectLayout,
+                    },
+                },
+            ],
+            Vec::new(),
+            Vec::new(),
+        );
+        let multi_line_reply = wrap_reply(vec![multi_line_item.clone()]);
+        let full_multi_len = serde_json::to_vec(&super::search_result_to_tool_result_with_budget(
+            &multi_line_reply,
+            super::SearchPreview::Full,
+            usize::MAX,
+        ))
+        .expect("json")
+        .len();
+        // Exact target size with page-8-only override + budget notice -> budget sits right at page 8 end
+        // (cannot fit any character from page 9).
+        let mut p8_only_ov = zg_cli::CompactRenderOverrides::default();
+        p8_only_ov.item_max_source_bytes.insert((0, 0), p8.len());
+        let mut p8_only_text = super::search_format::format_search_result_with_overrides(
+            &multi_line_reply,
+            super::SearchPreview::Full,
+            None,
+            Some(&p8_only_ov),
+            true,
+        );
+        super::append_budget_notice(&mut p8_only_text, 0, 999);
+        let cap_page8 = serde_json::to_vec(&CallToolResult::success(vec![ContentBlock::text(
+            p8_only_text,
+        )]))
+        .expect("json")
+        .len();
+        assert!(cap_page8 < full_multi_len);
+
+        let trimmed_p8 = super::search_result_to_tool_result_with_budget(
+            &multi_line_reply,
+            super::SearchPreview::Full,
+            cap_page8,
+        );
+        assert!(serde_json::to_vec(&trimmed_p8).expect("json").len() <= cap_page8);
+        let p8_out = extract_text(&trimmed_p8);
+        assert!(p8_out.contains("PageEightLineAlpha"), "{p8_out}");
+        assert!(!p8_out.contains("PageNine"), "{p8_out}");
+        assert!(
+            p8_out.contains("preview_pages: 8\n"),
+            "S07/S08: recomputed preview_pages MUST be 8 only, got:\n{p8_out}"
+        );
+        assert!(!p8_out.contains("preview_pages: 8,9"), "{p8_out}");
+
+        // Giving a slightly larger budget that admits the start of page 9 updates `preview_pages` to `8,9`.
+        let trimmed_p8_plus = super::search_result_to_tool_result_with_budget(
+            &multi_line_reply,
+            super::SearchPreview::Full,
+            cap_page8 + 16,
+        );
+        assert!(serde_json::to_vec(&trimmed_p8_plus).expect("json").len() <= cap_page8 + 16);
+        let p8_plus_out = extract_text(&trimmed_p8_plus);
+        assert!(p8_plus_out.contains("PageNine"), "{p8_plus_out}");
+        assert!(
+            p8_plus_out.contains("preview_pages: 8,9\n"),
+            "S07/S08: once page 9 bytes become visible, preview_pages must reflect 8,9:\n{p8_plus_out}"
+        );
+
+        // 2a. Cross-page SINGLE LINE with two page spans: budget falls inside page-8 half -> `preview_pages: 8`!
+        let seg8 = "SingleLinePage8PrefixTextHere";
+        let seg9 = format!(
+            "SingleLinePage9SuffixTextMuchLongerSoBudgetCutsInsidePage8Half {}",
+            "page_nine_single_line_tail ".repeat(10)
+        );
+        let split_single = format!("{seg8} {seg9}");
+        let split_single_item = make_word_item(
+            1,
+            "single_split.docx",
+            vec![8, 9],
+            split_single.clone(),
+            vec![
+                ContextPageSpan {
+                    start_byte: 0,
+                    end_byte: seg8.len(),
+                    location: LocalPageLocation::VerifiedSpan {
+                        pages: vec![8],
+                        method: WordPageLocatorMethod::DirectLayout,
+                    },
+                },
+                ContextPageSpan {
+                    start_byte: seg8.len() + 1,
+                    end_byte: split_single.len(),
+                    location: LocalPageLocation::VerifiedSpan {
+                        pages: vec![9],
+                        method: WordPageLocatorMethod::DirectLayout,
+                    },
+                },
+            ],
+            Vec::new(),
+            Vec::new(),
+        );
+        let split_single_reply = wrap_reply(vec![split_single_item]);
+        let mut s2a_ov = zg_cli::CompactRenderOverrides::default();
+        s2a_ov.item_max_source_bytes.insert((0, 0), 20);
+        let mut s2a_probe = super::search_format::format_search_result_with_overrides(
+            &split_single_reply,
+            super::SearchPreview::Full,
+            None,
+            Some(&s2a_ov),
+            true,
+        );
+        super::append_budget_notice(&mut s2a_probe, 0, 999);
+        let cap_2a = serde_json::to_vec(&CallToolResult::success(vec![ContentBlock::text(
+            s2a_probe,
+        )]))
+        .expect("json")
+        .len()
+            + 2;
+        let res_2a = super::search_result_to_tool_result_with_budget(
+            &split_single_reply,
+            super::SearchPreview::Full,
+            cap_2a,
+        );
+        assert!(serde_json::to_vec(&res_2a).expect("json").len() <= cap_2a);
+        let out_2a = extract_text(&res_2a);
+        assert!(out_2a.contains("SingleLinePage8"), "{out_2a}");
+        assert!(!out_2a.contains("SingleLinePage9"), "{out_2a}");
+        assert!(
+            out_2a.contains("preview_pages: 8\n"),
+            "S07/S08: split cross-page single line truncated inside page 8 MUST show preview_pages: 8:\n{out_2a}"
+        );
+
+        // 2b. Atomic cross-page SINGLE LINE (`VerifiedSpan([8, 9])`): budget falls mid-line ->
+        //     proper sub-span conservatively downgrades to `preview_pages: evidence:8,9`!
+        let atomic_line = format!(
+            "AtomicCrossPageSingleLineCoveringPagesEightAndNineWithLongerTrailingPayload {}",
+            "atomic_span_tail_segment ".repeat(10)
+        );
+        let atomic_item = make_word_item(
+            1,
+            "single_atomic.docx",
+            vec![8, 9],
+            atomic_line.clone(),
+            vec![ContextPageSpan {
+                start_byte: 0,
+                end_byte: atomic_line.len(),
+                location: LocalPageLocation::VerifiedSpan {
+                    pages: vec![8, 9],
+                    method: WordPageLocatorMethod::DirectLayout,
+                },
+            }],
+            Vec::new(),
+            Vec::new(),
+        );
+        let atomic_reply = wrap_reply(vec![atomic_item]);
+        let mut s2b_ov = zg_cli::CompactRenderOverrides::default();
+        s2b_ov.item_max_source_bytes.insert((0, 0), 28);
+        let mut s2b_probe = super::search_format::format_search_result_with_overrides(
+            &atomic_reply,
+            super::SearchPreview::Full,
+            None,
+            Some(&s2b_ov),
+            true,
+        );
+        super::append_budget_notice(&mut s2b_probe, 0, 999);
+        let cap_2b = serde_json::to_vec(&CallToolResult::success(vec![ContentBlock::text(
+            s2b_probe,
+        )]))
+        .expect("json")
+        .len()
+            + 2;
+        let res_2b = super::search_result_to_tool_result_with_budget(
+            &atomic_reply,
+            super::SearchPreview::Full,
+            cap_2b,
+        );
+        assert!(serde_json::to_vec(&res_2b).expect("json").len() <= cap_2b);
+        let out_2b = extract_text(&res_2b);
+        assert!(out_2b.contains("AtomicCrossPageSingleLine"), "{out_2b}");
+        assert!(!out_2b.contains("TrailingPayload"), "{out_2b}");
+        assert!(
+            out_2b.contains("preview_pages: evidence:8,9\n"),
+            "S07/S08: proper sub-span of atomic multi-page line MUST downgrade to evidence:8,9:\n{out_2b}"
+        );
+
+        // 3. Multi-window (`content_windows`) item: Window 0 on page 2, omitted page 5 gap,
+        //    Window 1 spanning pages 9 & 10.
+        let win0 = "WindowZeroPageTwoContent";
+        let gap5 = "MiddleOmittedPageFiveBodyGapText";
+        let win1_p9 = "WindowOnePageNineFirstHalf";
+        let win1_p10 = format!(
+            "WindowOnePageTenSecondHalfMuchLongerPayloadText {}",
+            "window_one_page_ten_tail ".repeat(10)
+        );
+        let win_content = format!("{win0}\n{gap5}\n{win1_p9} {win1_p10}");
+        let w0_start = 0;
+        let w0_end = win0.len();
+        let g5_start = w0_end + 1;
+        let g5_end = g5_start + gap5.len();
+        let w1_start = g5_end + 1;
+        let w1_p9_end = w1_start + win1_p9.len();
+        let w1_p10_start = w1_p9_end + 1;
+        let w1_end = win_content.len();
+        let multi_win_item = make_word_item(
+            1,
+            "windows.docx",
+            vec![2, 5, 9, 10],
+            win_content,
+            vec![
+                ContextPageSpan {
+                    start_byte: w0_start,
+                    end_byte: w0_end,
+                    location: LocalPageLocation::VerifiedSpan {
+                        pages: vec![2],
+                        method: WordPageLocatorMethod::DirectLayout,
+                    },
+                },
+                ContextPageSpan {
+                    start_byte: g5_start,
+                    end_byte: g5_end,
+                    location: LocalPageLocation::VerifiedSpan {
+                        pages: vec![5],
+                        method: WordPageLocatorMethod::DirectLayout,
+                    },
+                },
+                ContextPageSpan {
+                    start_byte: w1_start,
+                    end_byte: w1_p9_end,
+                    location: LocalPageLocation::VerifiedSpan {
+                        pages: vec![9],
+                        method: WordPageLocatorMethod::DirectLayout,
+                    },
+                },
+                ContextPageSpan {
+                    start_byte: w1_p10_start,
+                    end_byte: w1_end,
+                    location: LocalPageLocation::VerifiedSpan {
+                        pages: vec![10],
+                        method: WordPageLocatorMethod::DirectLayout,
+                    },
+                },
+            ],
+            vec![
+                ContentRange::Word {
+                    verified_pages: vec![2],
+                    coarse_evidence_pages: Vec::new(),
+                    completeness: WordPageCompleteness::Complete,
+                    unavailable_reasons: Vec::new(),
+                    start_byte_offset: w0_start,
+                    end_byte_offset: w0_end,
+                },
+                ContentRange::Word {
+                    verified_pages: vec![9, 10],
+                    coarse_evidence_pages: Vec::new(),
+                    completeness: WordPageCompleteness::Complete,
+                    unavailable_reasons: Vec::new(),
+                    start_byte_offset: w1_start,
+                    end_byte_offset: w1_end,
+                },
+            ],
+            Vec::new(),
+        );
+        let multi_win_reply = wrap_reply(vec![multi_win_item]);
+
+        // 3a. Budget cuts right before Window 1 -> only Window 0 visible, `preview_pages: 2`!
+        let mut w0_only_ov = zg_cli::CompactRenderOverrides::default();
+        w0_only_ov.item_max_source_bytes.insert((0, 0), win0.len());
+        let mut w0_probe = super::search_format::format_search_result_with_overrides(
+            &multi_win_reply,
+            super::SearchPreview::Full,
+            None,
+            Some(&w0_only_ov),
+            true,
+        );
+        super::append_budget_notice(&mut w0_probe, 0, 999);
+        let cap_w0 = serde_json::to_vec(&CallToolResult::success(vec![ContentBlock::text(
+            w0_probe,
+        )]))
+        .expect("json")
+        .len();
+        let res_w0 = super::search_result_to_tool_result_with_budget(
+            &multi_win_reply,
+            super::SearchPreview::Full,
+            cap_w0,
+        );
+        assert!(serde_json::to_vec(&res_w0).expect("json").len() <= cap_w0);
+        let out_w0 = extract_text(&res_w0);
+        assert!(out_w0.contains("WindowZeroPageTwoContent"), "{out_w0}");
+        assert!(!out_w0.contains("WindowOnePageNine"), "{out_w0}");
+        assert!(
+            out_w0.contains("preview_pages: 2\n"),
+            "S07/S08: budget dropping 2nd window MUST recompute preview_pages: 2:\n{out_w0}"
+        );
+
+        // 3b. Budget cuts mid-Window 1 (inside page-9 half) -> `preview_pages: 2,9` (NEVER 10)!
+        let mut w1_half_ov = zg_cli::CompactRenderOverrides::default();
+        w1_half_ov
+            .item_max_source_bytes
+            .insert((0, 0), win0.len() + win1_p9.len() - 4);
+        let mut w1_probe = super::search_format::format_search_result_with_overrides(
+            &multi_win_reply,
+            super::SearchPreview::Full,
+            None,
+            Some(&w1_half_ov),
+            true,
+        );
+        super::append_budget_notice(&mut w1_probe, 0, 999);
+        let cap_w1_half = serde_json::to_vec(&CallToolResult::success(vec![ContentBlock::text(
+            w1_probe,
+        )]))
+        .expect("json")
+        .len();
+        let res_w1_half = super::search_result_to_tool_result_with_budget(
+            &multi_win_reply,
+            super::SearchPreview::Full,
+            cap_w1_half,
+        );
+        assert!(serde_json::to_vec(&res_w1_half).expect("json").len() <= cap_w1_half);
+        let out_w1_half = extract_text(&res_w1_half);
+        assert!(out_w1_half.contains("WindowZeroPageTwoContent"), "{out_w1_half}");
+        assert!(out_w1_half.contains("WindowOnePageNine"), "{out_w1_half}");
+        assert!(!out_w1_half.contains("WindowOnePageTen"), "{out_w1_half}");
+        assert!(
+            out_w1_half.contains("preview_pages: 2,9\n"),
+            "S07/S08: budget mid-2nd-window MUST recompute preview_pages: 2,9 (never 10):\n{out_w1_half}"
+        );
+
+        // 4. Budget falling in the MIDDLE of a media handle MUST drop the whole media record
+        //    rather than truncating mid-handle!
+        let handle1 = format!("zgmv1.alpha_handle_token_{}_end", "1".repeat(80));
+        let handle2 = format!("zgmv1.beta_handle_token_{}_end", "2".repeat(80));
+        let mk_media = |occ: &str, caption: &str, handle: &str, sha_char: char, page: u32| {
+            ContextMediaItem {
+                occurrence_id: occ.to_owned(),
+                kind: WordMediaKind::Image,
+                handle: Some(handle.to_owned()),
+                workspace_root: Some(PathBuf::from("/ws")),
+                blob_sha256: Some(sha_char.to_string().repeat(64)),
+                mime: Some("image/png".to_owned()),
+                width: Some(64),
+                height: Some(64),
+                byte_size: Some(512),
+                alt_text: None,
+                title: None,
+                caption: Some(caption.to_owned()),
+                formula_linear: None,
+                formula_label: None,
+                location: MediaLocation::Word(LocalPageLocation::VerifiedSpan {
+                    pages: vec![page],
+                    method: WordPageLocatorMethod::DirectLayout,
+                }),
+                render_status: MediaRenderStatus::Ready,
+                projection_status: None,
+            }
+        };
+        let handle_item = make_word_item(
+            1,
+            "handles.docx",
+            vec![4],
+            "Short body text referencing two figures.".to_owned(),
+            vec![ContextPageSpan {
+                start_byte: 0,
+                end_byte: "Short body text referencing two figures.".len(),
+                location: LocalPageLocation::VerifiedSpan {
+                    pages: vec![4],
+                    method: WordPageLocatorMethod::DirectLayout,
+                },
+            }],
+            Vec::new(),
+            vec![
+                mk_media("doc_occ:0", "Figure 1", &handle1, 'a', 4),
+                mk_media("doc_occ:1", "Figure 2", &handle2, 'b', 4),
+            ],
+        );
+        let handle_reply = wrap_reply(vec![handle_item]);
+        let full_handle_res = super::search_result_to_tool_result_with_budget(
+            &handle_reply,
+            super::SearchPreview::Full,
+            usize::MAX,
+        );
+        let full_handle_len = serde_json::to_vec(&full_handle_res).expect("json").len();
+        // Place budget squarely inside handle2 (e.g. 20 bytes shorter than full response).
+        let cap_mid_handle2 = full_handle_len - 20;
+        let res_mid_h2 = super::search_result_to_tool_result_with_budget(
+            &handle_reply,
+            super::SearchPreview::Full,
+            cap_mid_handle2,
+        );
+        assert!(serde_json::to_vec(&res_mid_h2).expect("json").len() <= cap_mid_handle2);
+        let out_mid_h2 = extract_text(&res_mid_h2);
+        assert!(
+            out_mid_h2.contains(&handle1),
+            "S08: intact 1st media handle must remain complete:\n{out_mid_h2}"
+        );
+        assert!(
+            !out_mid_h2.contains("zgmv1.beta"),
+            "S08: 2nd media record MUST be omitted wholesale, NEVER split mid-handle:\n{out_mid_h2}"
+        );
+        assert!(
+            out_mid_h2.contains("1 media entry omitted to fit serialized response budget"),
+            "{out_mid_h2}"
+        );
+
+        // Place budget inside handle1 -> BOTH media omitted wholesale, zero half-handles!
+        let mut zero_media_ov = zg_cli::CompactRenderOverrides::default();
+        zero_media_ov.item_max_media.insert((0, 0), 0);
+        let mut zero_media_probe = super::search_format::format_search_result_with_overrides(
+            &handle_reply,
+            super::SearchPreview::Full,
+            None,
+            Some(&zero_media_ov),
+            true,
+        );
+        super::append_budget_notice(&mut zero_media_probe, 0, 999);
+        let cap_mid_handle1 = serde_json::to_vec(&CallToolResult::success(vec![
+            ContentBlock::text(zero_media_probe),
+        ]))
+        .expect("json")
+        .len()
+            + 20;
+        let res_mid_h1 = super::search_result_to_tool_result_with_budget(
+            &handle_reply,
+            super::SearchPreview::Full,
+            cap_mid_handle1,
+        );
+        assert!(serde_json::to_vec(&res_mid_h1).expect("json").len() <= cap_mid_handle1);
+        let out_mid_h1 = extract_text(&res_mid_h1);
+        assert!(!out_mid_h1.contains("zgmv1.alpha"), "{out_mid_h1}");
+        assert!(!out_mid_h1.contains("zgmv1.beta"), "{out_mid_h1}");
+        assert!(
+            out_mid_h1.contains("2 media entries omitted to fit serialized response budget"),
+            "{out_mid_h1}"
+        );
+        assert!(out_mid_h1.contains("Short body text referencing two figures."), "{out_mid_h1}");
+
+        // 5. Multi-item reply prioritizes dropping complete trailing result items wholesale.
+        let item1 = make_word_item(
+            1,
+            "first.docx",
+            vec![3],
+            "First hit concise summary on page three.".to_owned(),
+            vec![ContextPageSpan {
+                start_byte: 0,
+                end_byte: "First hit concise summary on page three.".len(),
+                location: LocalPageLocation::VerifiedSpan {
+                    pages: vec![3],
+                    method: WordPageLocatorMethod::DirectLayout,
+                },
+            }],
+            Vec::new(),
+            Vec::new(),
+        );
+        let mut item2 = multi_line_item;
+        item2.rank = 2;
+        let two_item_reply = wrap_reply(vec![item1, item2]);
+        let two_full_len = serde_json::to_vec(&super::search_result_to_tool_result_with_budget(
+            &two_item_reply,
+            super::SearchPreview::Full,
+            usize::MAX,
+        ))
+        .expect("json")
+        .len();
+        let cap_one_item = two_full_len - 40;
+        let res_one_item = super::search_result_to_tool_result_with_budget(
+            &two_item_reply,
+            super::SearchPreview::Full,
+            cap_one_item,
+        );
+        assert!(serde_json::to_vec(&res_one_item).expect("json").len() <= cap_one_item);
+        let out_one_item = extract_text(&res_one_item);
+        assert!(out_one_item.contains("first.docx"), "{out_one_item}");
+        assert!(out_one_item.contains("First hit concise summary"), "{out_one_item}");
+        assert!(!out_one_item.contains("report.docx"), "{out_one_item}");
+        assert!(
+            out_one_item.contains("1 additional result omitted"),
+            "S08: trailing result must be omitted wholesale with explicit count:\n{out_one_item}"
+        );
     }
 }

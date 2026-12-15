@@ -3,7 +3,9 @@ mod context;
 mod media_plan;
 mod relationships;
 
-pub use compact::{format_unavailable_reasons, format_word_pages, format_word_section};
+pub use compact::{
+    CompactRenderOverrides, format_unavailable_reasons, format_word_pages, format_word_section,
+};
 pub use media_plan::{MediaDeliveryPlan, MediaDeliveryStatus, PlannedMediaEntry};
 pub use relationships::write_relationships;
 
@@ -486,25 +488,47 @@ pub fn write_context_with_options(
     if result.source == ContextSource::Rg {
         return write_rg_context_result(writer, result, theme.color, |value| value);
     }
-    context::write(&mut writer, result, options, terminal, None)
+    context::write(&mut writer, result, options, terminal, None, None)
 }
 
 /// Writes context using an explicit response-level [`MediaDeliveryPlan`] (S08 / T16 / T17).
 /// # Errors
 /// Returns the underlying writer error.
 pub fn write_context_with_options_and_media_plan(
-    mut writer: impl Write,
+    writer: impl Write,
     result: &ContextResult,
     options: crate::OutputOptions,
     terminal: bool,
     media_plan: &MediaDeliveryPlan,
+) -> io::Result<()> {
+    write_context_with_options_media_plan_and_overrides(
+        writer,
+        result,
+        options,
+        terminal,
+        Some(media_plan),
+        None,
+    )
+}
+
+/// Writes context using an optional response-level [`MediaDeliveryPlan`] and per-item
+/// [`CompactRenderOverrides`] applied structurally before `preview_pages` calculation (S07 / S08).
+/// # Errors
+/// Returns the underlying writer error.
+pub fn write_context_with_options_media_plan_and_overrides(
+    mut writer: impl Write,
+    result: &ContextResult,
+    options: crate::OutputOptions,
+    terminal: bool,
+    media_plan: Option<&MediaDeliveryPlan>,
+    overrides: Option<&CompactRenderOverrides>,
 ) -> io::Result<()> {
     use zg_engine::api::context::result::ContextSource;
     let theme = StatusTheme::new(options.color, terminal);
     if result.source == ContextSource::Rg {
         return write_rg_context_result(writer, result, theme.color, |value| value);
     }
-    context::write(&mut writer, result, options, terminal, Some(media_plan))
+    context::write(&mut writer, result, options, terminal, media_plan, overrides)
 }
 
 #[derive(Debug, Error)]

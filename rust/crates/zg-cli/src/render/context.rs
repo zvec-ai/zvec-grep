@@ -26,8 +26,9 @@ use crate::{
     theme::StatusTheme,
 };
 
-use super::media_plan::{
-    MediaDeliveryPlan, MediaDeliveryStatus, PlannedMediaEntry, write_media_line,
+use super::{
+    compact::CompactRenderOverrides,
+    media_plan::{MediaDeliveryPlan, MediaDeliveryStatus, PlannedMediaEntry, write_media_line},
 };
 
 pub(super) fn write(
@@ -36,6 +37,7 @@ pub(super) fn write(
     options: OutputOptions,
     terminal: bool,
     explicit_media_plan: Option<&MediaDeliveryPlan>,
+    overrides: Option<&CompactRenderOverrides>,
 ) -> io::Result<()> {
     let theme = StatusTheme::new(options.color, terminal);
     let default_plan;
@@ -62,6 +64,7 @@ pub(super) fn write(
             theme,
             0,
             media_plan,
+            overrides,
         );
     }
     let groups = result
@@ -98,6 +101,7 @@ pub(super) fn write(
             theme,
             index,
             media_plan,
+            overrides,
         )?;
     }
     Ok(())
@@ -136,6 +140,7 @@ fn query_divider(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_items(
     writer: &mut impl Write,
     items: &[ContextItem],
@@ -144,6 +149,7 @@ fn write_items(
     theme: StatusTheme,
     group_idx: usize,
     media_plan: &MediaDeliveryPlan,
+    overrides: Option<&CompactRenderOverrides>,
 ) -> io::Result<()> {
     if matches!(options.preview, PreviewMode::Short | PreviewMode::Full) {
         return super::compact::write_items(
@@ -154,6 +160,7 @@ fn write_items(
             theme,
             group_idx,
             Some(media_plan),
+            overrides,
         );
     }
     if items.is_empty() {

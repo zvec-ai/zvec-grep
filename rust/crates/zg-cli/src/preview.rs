@@ -19,23 +19,244 @@ pub struct BoundedLine {
     pub truncated_after: bool,
 }
 
+/// Source byte anchor and window provenance for a single [`CompactPreview`] line (S07 / S08).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CompactLineMeta {
+    /// Starting UTF-8 byte offset of the raw source line inside `ContextItem::content`.
+    pub line_start_in_content: usize,
+    /// Zero-based window index inside `ContextItem::visible_content_windows()`.
+    pub window_index: usize,
+}
+
 /// Compact preview lines paired with exact visible UTF-8 byte spans in `ContextItem::content`
-/// so CLI and MCP can project accurate `preview_pages` after truncation (S07 / T17).
+/// so CLI and MCP can project accurate `preview_pages` after truncation (S07 / T17 / S08).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CompactPreview {
     pub from: usize,
     pub total_lines: usize,
     pub truncated_before: bool,
     pub truncated_after: bool,
+    pub truncated_between_windows: bool,
+    pub lines_truncated_after: bool,
     pub lines: Vec<(usize, BoundedLine)>,
+    pub line_meta: Vec<CompactLineMeta>,
     pub visible_byte_spans: Vec<Range<usize>>,
+}
+
+impl CompactPreview {
+    /// Total visible UTF-8 source bytes covered by all lines in this preview.
+    #[must_use]
+    pub fn total_visible_source_bytes(&self) -> usize {
+        self.lines
+            .iter()
+            .map(|(_, bounded)| bounded.visible_in_line.len())
+            .sum()
+    }
+
+    /// Cumulative visible UTF-8 source byte counts at every complete line boundary (`[0, l0, l0+l1, ...]`).
+    #[must_use]
+    pub fn line_boundary_source_bytes(&self) -> Vec<usize> {
+        let mut out = Vec::with_capacity(self.lines.len() + 1);
+        out.push(0);
+        let mut acc = 0usize;
+        for (_, bounded) in &self.lines {
+            acc = acc.saturating_add(bounded.visible_in_line.len());
+            out.push(acc);
+        }
+        out
+    }
+
+    /// Structurally truncate this preview to at most `max_source_bytes` of visible UTF-8 source
+    /// bytes, preserving char boundaries, dropping trailing lines/windows wholesale, and
+    /// recomputing exact `visible_byte_spans` so callers can re-project `preview_pages` (S07 / S08).
+    #[must_use]
+    pub fn truncate_to_source_bytes(
+        &self,
+        item: &ContextItem,
+        max_source_bytes: usize,
+    ) -> Self {
+        if max_source_bytes >= self.total_visible_source_bytes() {
+            return self.clone();
+        }
+        if max_source_bytes == 0 {
+            return Self {
+                from: self.from,
+                total_lines: self.total_lines,
+                truncated_before: self.truncated_before,
+                truncated_after: true,
+                truncated_between_windows: false,
+                lines_truncated_after: !self.lines.is_empty(),
+                lines: Vec::new(),
+                line_meta: Vec::new(),
+                visible_byte_spans: Vec::new(),
+            };
+        }
+
+        let mut new_lines = Vec::new();
+        let mut new_meta = Vec::new();
+        let mut visible_byte_spans = Vec::new();
+        let mut used = 0usize;
+        let mut lines_truncated_after = self.lines_truncated_after;
+
+        for (idx, ((offset, bounded), meta)) in
+            self.lines.iter().zip(self.line_meta.iter()).enumerate()
+        {
+            if used >= max_source_bytes {
+                lines_truncated_after = true;
+                break;
+            }
+            let src_start = meta.line_start_in_content + bounded.visible_in_line.start;
+            let src_end = meta.line_start_in_content + bounded.visible_in_line.end;
+            let seg_len = src_end.saturating_sub(src_start);
+            if used.saturating_add(seg_len) <= max_source_bytes {
+                new_lines.push((*offset, bounded.clone()));
+                new_meta.push(*meta);
+                if src_start < src_end {
+                    visible_byte_spans.push(src_start..src_end);
+                }
+                used = used.saturating_add(seg_len);
+                continue;
+            }
+
+            let rem = max_source_bytes - used;
+            if let Some(source_seg) = item.content.get(src_start..src_end) {
+                let mut keep_len = rem.min(source_seg.len());
+                while keep_len > 0 && !source_seg.is_char_boundary(keep_len) {
+                    keep_len -= 1;
+                }
+                if keep_len > 0 {
+                    let prefix = if bounded.truncated_before { "..." } else { "" };
+                    let text = format!("{prefix}{}...", &source_seg[..keep_len]);
+                    let vis_start = bounded.visible_in_line.start;
+                    let new_bounded = BoundedLine {
+                        text,
+                        visible_in_line: vis_start..(vis_start + keep_len),
+                        truncated_before: bounded.truncated_before,
+                        truncated_after: true,
+                    };
+                    new_lines.push((*offset, new_bounded));
+                    new_meta.push(*meta);
+                    visible_byte_spans.push(src_start..(src_start + keep_len));
+                    if idx + 1 < self.lines.len() {
+                        lines_truncated_after = true;
+                    }
+                } else {
+                    lines_truncated_after = true;
+                }
+            } else {
+                lines_truncated_after = true;
+            }
+            break;
+        }
+
+        let has_multiple_windows = new_meta
+            .windows(2)
+            .any(|pair| pair[0].window_index != pair[1].window_index);
+
+        Self {
+            from: self.from,
+            total_lines: self.total_lines,
+            truncated_before: self.truncated_before,
+            truncated_after: true,
+            truncated_between_windows: self.truncated_between_windows && has_multiple_windows,
+            lines_truncated_after,
+            lines: new_lines,
+            line_meta: new_meta,
+            visible_byte_spans,
+        }
+    }
 }
 
 /// Computes compact preview lines (`short` = 10-line bounded window with 160-char line capping,
 /// `full` = all lines untruncated) together with their exact visible UTF-8 byte spans in `content`.
 #[must_use]
+#[allow(clippy::too_many_lines)]
 pub fn compact_preview(item: &ContextItem, short: bool) -> CompactPreview {
     let max_lines = if short { 10 } else { usize::MAX };
+    if !item.content_windows.is_empty() {
+        let mut rendered = Vec::new();
+        let mut line_meta = Vec::new();
+        let mut visible_byte_spans = Vec::new();
+        let mut line_truncated_before = false;
+        let mut line_truncated_after = false;
+        let mut total_window_lines = 0usize;
+        let mut first_win_start: Option<usize> = None;
+        let mut last_win_end: Option<usize> = None;
+        let mut prev_win_end: Option<usize> = None;
+        let mut has_window_gap = false;
+
+        for (win_idx, (_, byte_range, window_text)) in item.visible_content_windows().enumerate() {
+            if first_win_start.is_none() {
+                first_win_start = Some(byte_range.start);
+            }
+            if let Some(prev_end) = prev_win_end
+                && byte_range.start > prev_end
+            {
+                has_window_gap = true;
+            }
+            prev_win_end = Some(byte_range.end);
+            last_win_end = Some(byte_range.end);
+
+            let base_line_offset = item
+                .content
+                .get(..byte_range.start)
+                .map_or(0, |prefix| prefix.bytes().filter(|&b| b == b'\n').count());
+            for (rel_idx, (rel_start, line)) in
+                lines_with_byte_offsets(window_text).into_iter().enumerate()
+            {
+                total_window_lines += 1;
+                if rendered.len() >= max_lines {
+                    continue;
+                }
+                let offset = base_line_offset + rel_idx;
+                let line_start = byte_range.start + rel_start;
+                let bounded = if short {
+                    short_source_line_with_span(item, offset, line)
+                } else {
+                    BoundedLine {
+                        text: line.to_owned(),
+                        visible_in_line: 0..line.len(),
+                        truncated_before: false,
+                        truncated_after: false,
+                    }
+                };
+                line_truncated_before |= bounded.truncated_before;
+                line_truncated_after |= bounded.truncated_after;
+                let vis_start = line_start + bounded.visible_in_line.start;
+                let vis_end = line_start + bounded.visible_in_line.end;
+                if vis_start < vis_end {
+                    visible_byte_spans.push(vis_start..vis_end);
+                }
+                rendered.push((offset, bounded));
+                line_meta.push(CompactLineMeta {
+                    line_start_in_content: line_start,
+                    window_index: win_idx,
+                });
+            }
+        }
+
+        let lines_truncated_after = short && total_window_lines > rendered.len();
+        let truncated_before = first_win_start.is_some_and(|s| s > 0) || line_truncated_before;
+        let truncated_after = last_win_end.is_some_and(|e| e < item.content.len())
+            || lines_truncated_after
+            || line_truncated_after;
+        let has_multiple_windows = line_meta
+            .windows(2)
+            .any(|pair| pair[0].window_index != pair[1].window_index);
+
+        return CompactPreview {
+            from: 0,
+            total_lines: total_window_lines,
+            truncated_before,
+            truncated_after,
+            truncated_between_windows: has_window_gap && has_multiple_windows,
+            lines_truncated_after,
+            lines: rendered,
+            line_meta,
+            visible_byte_spans,
+        };
+    }
+
     let first = item.content_range.start_line();
     let lines = lines_with_byte_offsets(&item.content);
     let total_lines = lines.len();
@@ -69,6 +290,7 @@ pub fn compact_preview(item: &ContextItem, short: bool) -> CompactPreview {
     };
 
     let mut rendered = Vec::new();
+    let mut line_meta = Vec::new();
     let mut visible_byte_spans = Vec::new();
     let mut line_truncated_before = false;
     let mut line_truncated_after = false;
@@ -92,15 +314,23 @@ pub fn compact_preview(item: &ContextItem, short: bool) -> CompactPreview {
             visible_byte_spans.push(vis_start..vis_end);
         }
         rendered.push((offset, bounded));
+        line_meta.push(CompactLineMeta {
+            line_start_in_content: line_start,
+            window_index: 0,
+        });
     }
+
+    let lines_truncated_after = short && total_lines > from.saturating_add(max_lines);
 
     CompactPreview {
         from,
         total_lines,
         truncated_before: (short && from > 0) || line_truncated_before,
-        truncated_after: (short && total_lines > from.saturating_add(max_lines))
-            || line_truncated_after,
+        truncated_after: lines_truncated_after || line_truncated_after,
+        truncated_between_windows: false,
+        lines_truncated_after,
         lines: rendered,
+        line_meta,
         visible_byte_spans,
     }
 }
@@ -444,5 +674,102 @@ mod tests {
             truncate_utf16(&format!("{}😀bc", "a".repeat(157)), 160),
             format!("{}😀...", "a".repeat(157))
         );
+    }
+
+    #[test]
+    fn compact_preview_truncation_preserves_utf8_boundaries_and_recomputes_window_spans() {
+        use std::path::PathBuf;
+        use zg_engine::api::context::result::{
+            ContextItemKind, ContextItemStatus, ContextPageSpan, LocalPageLocation, MatchedBy,
+            WordPageCompleteness, WordPageLocatorMethod,
+        };
+
+        let p8 = "第八页中文内容";
+        let p9 = "第九页后续内容";
+        let content = format!("{p8}\n{p9}");
+        let range = ContentRange::Word {
+            verified_pages: vec![8, 9],
+            coarse_evidence_pages: Vec::new(),
+            completeness: WordPageCompleteness::Complete,
+            unavailable_reasons: Vec::new(),
+            start_byte_offset: 0,
+            end_byte_offset: content.len(),
+        };
+        let item = ContextItem {
+            kind: ContextItemKind::IndexedEntity,
+            rank: 1,
+            absolute_path: PathBuf::from("/ws/cn.docx"),
+            relative_path: PathBuf::from("cn.docx"),
+            range: range.clone(),
+            excerpt_range: None,
+            content_range: range,
+            match_ranges: Vec::new(),
+            content_windows: Vec::new(),
+            pdf_boxes: Vec::new(),
+            source_page_spans: vec![
+                ContextPageSpan {
+                    start_byte: 0,
+                    end_byte: p8.len(),
+                    location: LocalPageLocation::VerifiedSpan {
+                        pages: vec![8],
+                        method: WordPageLocatorMethod::DirectLayout,
+                    },
+                },
+                ContextPageSpan {
+                    start_byte: p8.len() + 1,
+                    end_byte: content.len(),
+                    location: LocalPageLocation::VerifiedSpan {
+                        pages: vec![9],
+                        method: WordPageLocatorMethod::DirectLayout,
+                    },
+                },
+            ],
+            media: Vec::new(),
+            retrieval_evidence: Vec::new(),
+            embedding_truncated: false,
+            content: content.clone(),
+            outline: None,
+            content_role: None,
+            status: ContextItemStatus::Fresh,
+            score: Some(1.0),
+            matched_by: MatchedBy::Fts,
+            metadata: None,
+            entity_id: None,
+            container: None,
+            trace: None,
+            query_groups: Vec::new(),
+            selection_reason: None,
+            coverage_group: None,
+        };
+
+        let full = compact_preview(&item, false);
+        assert_eq!(full.line_boundary_source_bytes(), vec![0, p8.len(), p8.len() + p9.len()]);
+
+        // Cut inside multi-byte UTF-8 character of page 8 (`p8.len() - 1` is mid-char).
+        let mid_cn = full.truncate_to_source_bytes(&item, 7);
+        assert_eq!(mid_cn.lines.len(), 1);
+        assert_eq!(mid_cn.lines[0].1.text, "第八...");
+        assert_eq!(mid_cn.visible_byte_spans, vec![0..6]);
+        let agg = item
+            .locate_preview_pages(&mid_cn.visible_byte_spans)
+            .expect("pages");
+        assert_eq!(agg.verified_pages, vec![8]);
+
+        // Cut at exact page 8 boundary: keeps full line without `...`, drops page 9 cleanly.
+        let p8_exact = full.truncate_to_source_bytes(&item, p8.len());
+        assert_eq!(p8_exact.lines.len(), 1);
+        assert_eq!(p8_exact.lines[0].1.text, p8);
+        assert!(p8_exact.lines_truncated_after);
+        assert_eq!(p8_exact.visible_byte_spans, vec![0..p8.len()]);
+        let agg8 = item
+            .locate_preview_pages(&p8_exact.visible_byte_spans)
+            .expect("pages");
+        assert_eq!(agg8.verified_pages, vec![8]);
+
+        // Cut to 0 bytes -> empty spans -> locate_preview_pages returns None (zero stale pages).
+        let zero = full.truncate_to_source_bytes(&item, 0);
+        assert!(zero.lines.is_empty());
+        assert!(zero.visible_byte_spans.is_empty());
+        assert!(item.locate_preview_pages(&zero.visible_byte_spans).is_none());
     }
 }

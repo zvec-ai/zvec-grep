@@ -2303,3 +2303,208 @@ async fn d20_installed_font_change_and_effective_media_budget_invalidate_fingerp
         "D20: prepared file derivation_fingerprint MUST equal effective capability_fingerprint"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn d08_r3_version_probe_inherited_stdout_and_saturated_permit_wait_bounded_and_cancellable() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::sync::{
+        Condvar, Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
+    use std::time::{Duration, Instant};
+
+    use super::paginator::{
+        LibreOfficePaginatorConfig, LibreOfficePdfPaginator, WordPaginatorPort,
+        probe_soffice_version, run_blocking_with_held_permit,
+    };
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    // 1. Wrapper exits immediately after spawning a descendant that inherits stdout FD:
+    //    `probe_soffice_version` MUST return within `timeout` instead of blocking on stdout EOF (D08-R3).
+    let descendant_script = tmp.path().join("fake_soffice_descendant.sh");
+    std::fs::write(
+        &descendant_script,
+        "#!/bin/sh\n(sleep 3) &\necho \"LibreOffice 24.8.0\"\nexit 0\n",
+    )
+    .expect("write descendant script");
+    std::fs::set_permissions(&descendant_script, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod descendant");
+    let probe_started = Instant::now();
+    let probed = probe_soffice_version(&descendant_script, Duration::from_millis(150));
+    assert!(
+        probed.is_none(),
+        "D08-R3: version probe must abort cleanly when descendant keeps stdout open past deadline"
+    );
+    assert!(
+        probe_started.elapsed() < Duration::from_secs(1),
+        "D08-R3: version probe must NOT block on inherited stdout pipe, took {:?}",
+        probe_started.elapsed()
+    );
+
+    // 1b. Normal clean `--version` probe still returns the trimmed version string promptly.
+    let ok_script = tmp.path().join("fake_soffice_ok.sh");
+    std::fs::write(&ok_script, "#!/bin/sh\necho \"LibreOffice 24.8.1.2\"\n")
+        .expect("write ok script");
+    std::fs::set_permissions(&ok_script, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod ok");
+    assert_eq!(
+        probe_soffice_version(&ok_script, Duration::from_secs(2)).as_deref(),
+        Some("LibreOffice 24.8.1.2")
+    );
+
+    // 2. Two blocking PDF workers exceed their deadlines while still running (correctly holding
+    //    both permits). A 3rd document calling `paginate()` MUST hit LayoutTimeout within its own
+    //    deadline, and a 4th document cancelled via CancellationToken MUST return immediately (D08-R3).
+    let paginator = LibreOfficePdfPaginator::new(LibreOfficePaginatorConfig {
+        enabled: true,
+        soffice_path: Some(ok_script),
+        timeout: Duration::from_millis(160),
+        max_concurrency: 2,
+        enable_inline_bracket: false,
+        max_pdf_bytes: 1024 * 1024,
+        version_probe_timeout: Duration::from_millis(200),
+        font_dirs_override: Some(Vec::new()),
+    });
+    let sem = paginator.semaphore();
+    let release_gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let workers_done = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let worker_active = Arc::new(AtomicBool::new(false));
+
+    // Occupy BOTH permits with timed-out blocking workers that remain in-flight until released.
+    for _ in 0..2 {
+        let permit = sem.clone().acquire_owned().await.expect("permit");
+        let gate = Arc::clone(&release_gate);
+        let done = Arc::clone(&workers_done);
+        let active = Arc::clone(&worker_active);
+        let sig = CancellationToken::new();
+        let res = run_blocking_with_held_permit(
+            permit,
+            tokio::time::Instant::now() + Duration::from_millis(30),
+            &sig,
+            move || {
+                active.store(true, Ordering::SeqCst);
+                let (lock, cvar) = &*gate;
+                let mut released = lock.lock().expect("lock");
+                while !*released {
+                    let (guard, timeout_res) = cvar
+                        .wait_timeout(released, Duration::from_secs(5))
+                        .expect("wait");
+                    released = guard;
+                    if timeout_res.timed_out() {
+                        break;
+                    }
+                }
+                done.fetch_add(1, Ordering::SeqCst);
+            },
+        )
+        .await;
+        assert_eq!(res, Err("timeout"));
+    }
+    assert_eq!(
+        paginator.available_permits(),
+        0,
+        "D08-R3: both permits must stay held while timed-out workers are still running"
+    );
+
+    let doc_xml = r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Third doc</w:t></w:r></w:p></w:body></w:document>"#;
+    let docx = build_docx(doc_xml, None, None, &[]);
+    let parsed = zg_ooxml::parse_docx(&docx, &zg_ooxml::OoxmlLimits::default()).expect("parse");
+
+    // 2a. 3rd document waits for permit -> bounded by single-document deadline (`LayoutTimeout`).
+    let third_started = Instant::now();
+    let third = paginator
+        .paginate(
+            &SourcePath::new("third.docx").expect("path"),
+            &docx,
+            &parsed.document,
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(
+        third_started.elapsed() < Duration::from_secs(1),
+        "D08-R3: saturated permit wait must time out near config.timeout, took {:?}",
+        third_started.elapsed()
+    );
+    assert!(
+        matches!(
+            third.document_status,
+            crate::domain::WordDocumentPaginationStatus::Unavailable {
+                reason: WordPageUnavailableReason::LayoutTimeout,
+                ..
+            }
+        ),
+        "D08-R3: expected LayoutTimeout when permit wait exceeds deadline, got {:?}",
+        third.document_status
+    );
+    assert_eq!(
+        paginator.available_permits(),
+        0,
+        "D08-R3: original workers' permits must still be held"
+    );
+
+    // 2b. 4th document cancelled while waiting for permit -> aborts immediately on cancellation.
+    let cancel_paginator = LibreOfficePdfPaginator::new(LibreOfficePaginatorConfig {
+        enabled: true,
+        soffice_path: Some(tmp.path().join("fake_soffice_ok.sh")),
+        timeout: Duration::from_secs(10),
+        max_concurrency: 1,
+        enable_inline_bracket: false,
+        max_pdf_bytes: 1024 * 1024,
+        version_probe_timeout: Duration::from_millis(200),
+        font_dirs_override: Some(Vec::new()),
+    });
+    let _held = cancel_paginator
+        .semaphore()
+        .acquire_owned()
+        .await
+        .expect("hold permit");
+    let cancel_token = CancellationToken::new();
+    let cancel_trigger = cancel_token.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        cancel_trigger.cancel();
+    });
+    let fourth_started = Instant::now();
+    let fourth = cancel_paginator
+        .paginate(
+            &SourcePath::new("fourth.docx").expect("path"),
+            &docx,
+            &parsed.document,
+            cancel_token,
+        )
+        .await;
+    assert!(
+        fourth_started.elapsed() < Duration::from_secs(1),
+        "D08-R3: permit wait must respect CancellationToken promptly, took {:?}",
+        fourth_started.elapsed()
+    );
+    assert!(
+        matches!(
+            fourth.document_status,
+            crate::domain::WordDocumentPaginationStatus::Unavailable {
+                reason: WordPageUnavailableReason::LayoutFailed,
+                detail: Some(ref d),
+            } if d.contains("cancelled")
+        ),
+        "D08-R3: expected cancelled LayoutFailed, got {:?}",
+        fourth.document_status
+    );
+
+    // Release both original blocking workers and verify both permits return cleanly.
+    {
+        let (lock, cvar) = &*release_gate;
+        *lock.lock().expect("lock") = true;
+        cvar.notify_all();
+    }
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while paginator.available_permits() < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("both permits released after workers exit");
+    assert_eq!(workers_done.load(Ordering::SeqCst), 2);
+}
