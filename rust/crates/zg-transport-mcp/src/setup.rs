@@ -23,6 +23,7 @@ use zg_engine::{
         context::ContextOptions,
         index::{
             IndexOptions,
+            embedding::EmbeddingScene,
             options::EmbeddingModelSpec,
             setup::{IndexSetup, IndexSetupOptions},
         },
@@ -37,6 +38,11 @@ use crate::{
 
 #[derive(Clone)]
 pub(crate) struct SetupCall(pub(crate) CallToolRequestParams);
+
+fn has_published_manifest(root: &Path) -> bool {
+    zg_engine::workspace_location::resolve(root)
+        .is_ok_and(|storage| storage.join("manifest.json").is_file())
+}
 
 pub(crate) fn is_setup_state(request: &CallToolRequestParams) -> bool {
     request
@@ -58,15 +64,45 @@ struct Pending {
 }
 
 #[derive(Clone)]
+struct ModelForm {
+    root: PathBuf,
+    setup: IndexSetup,
+    code_filters: Option<Vec<String>>,
+    auto_code_filter: bool,
+}
+
+impl ModelForm {
+    fn new(root: PathBuf, setup: IndexSetup) -> Result<Self, EngineError> {
+        Ok(Self {
+            root,
+            code_filters: setup.suggested_code_filters()?,
+            setup,
+            auto_code_filter: true,
+        })
+    }
+
+    fn apply_code_choice(&mut self, answer: &Value) -> Result<Option<bool>, EngineError> {
+        if self.code_filters.is_none() {
+            return Ok(None);
+        }
+        // Clients may omit an unchanged optional field. Preserve the displayed
+        // choice, including when returning from the remote authorization form.
+        if let Some(value) = answer.get("autoCodeFilter") {
+            self.auto_code_filter = value
+                .as_bool()
+                .ok_or_else(|| EngineError::invalid_argument("autoCodeFilter must be a boolean"))?;
+        }
+        Ok(Some(self.auto_code_filter))
+    }
+}
+
+#[derive(Clone)]
 enum Phase {
-    Model {
-        root: PathBuf,
-        setup: IndexSetup,
-    },
+    Model(ModelForm),
     Authorization {
         options: Box<IndexOptions>,
         target: IndexAuthorization,
-        setup: IndexSetup,
+        model_form: ModelForm,
     },
 }
 
@@ -96,7 +132,7 @@ impl SetupState {
             requested
                 .ancestors()
                 .find(|root| {
-                    !root.join(".zvec-grep/manifest.json").is_file()
+                    !has_published_manifest(root)
                         && provider.runtime_snapshot(root).is_some_and(|snapshot| {
                             matches!(
                                 snapshot.job_state,
@@ -109,7 +145,7 @@ impl SetupState {
         if requested
             .ancestors()
             .take_while(|path| *path != root)
-            .any(|path| path.join(".zvec-grep/manifest.json").is_file())
+            .any(has_published_manifest)
         {
             return None;
         }
@@ -177,7 +213,8 @@ impl SetupState {
                 root: Some(info.root.clone()), model_cache: request.model_cache.clone(),
                 signal: Some(context.ct.clone()), ..Default::default()
             }).await?;
-            self.drive(engine, provider, &request, context, Phase::Model { root: info.root, setup }, None).await
+            let model_form = ModelForm::new(info.root, setup)?;
+            self.drive(engine, provider, &request, context, Phase::Model(model_form), None).await
         }.await;
         Ok(result.unwrap_or_else(|error| error_result(&error).into()))
     }
@@ -260,7 +297,9 @@ impl SetupState {
                     .ok_or_else(|| EngineError::invalid_argument("Missing index setup response"))?
             };
             match phase {
-                Phase::Model { root, setup } => {
+                Phase::Model(mut model_form) => {
+                    let auto_code_filter = model_form.apply_code_choice(&answer)?;
+                    let setup = &model_form.setup;
                     let reference =
                         answer.get("model").and_then(Value::as_str).ok_or_else(|| {
                             EngineError::invalid_argument("Select a supported embedding model")
@@ -273,7 +312,9 @@ impl SetupState {
                             EngineError::invalid_argument("Selected embedding model is unavailable")
                         })?;
                     let options = IndexOptions {
-                        root: Some(root),
+                        root: Some(model_form.root.clone()),
+                        auto_code_filter,
+                        embedding_default: setup.selection.clone(),
                         embedding: Some(EmbeddingModelSpec {
                             reference: reference.to_owned(),
                             revision: None,
@@ -290,7 +331,7 @@ impl SetupState {
                         phase = Phase::Authorization {
                             options: Box::new(options),
                             target,
-                            setup,
+                            model_form,
                         };
                     } else {
                         return self.submit(provider, options, context).await;
@@ -299,13 +340,10 @@ impl SetupState {
                 Phase::Authorization {
                     options,
                     target,
-                    setup,
+                    model_form,
                 } => {
                     if answer.get("decision").and_then(Value::as_str) == Some("back") {
-                        phase = Phase::Model {
-                            root: target.root,
-                            setup,
-                        };
+                        phase = Phase::Model(model_form);
                         continue;
                     }
                     let options = Self::approve(engine, *options, target, &answer).await?;
@@ -490,27 +528,12 @@ fn choice_property(
 
 fn form(phase: &Phase, version: Option<&ProtocolVersion>) -> (String, Value) {
     match phase {
-        Phase::Model { root, setup } => {
-            let analysis = setup
-                .selection
-                .as_ref()
-                .and_then(|selection| selection.analysis.as_ref())
-                .map(|analysis| {
-                    format!(
-                        "\nWorkspace: {}. Recommended: {}.",
-                        match analysis.scene {
-                            zg_engine::api::index::embedding::EmbeddingScene::Code =>
-                                "code-dominant",
-                            zg_engine::api::index::embedding::EmbeddingScene::Text =>
-                                "text-dominant",
-                            zg_engine::api::index::embedding::EmbeddingScene::Mixed => "mixed",
-                            zg_engine::api::index::embedding::EmbeddingScene::Unknown =>
-                                "undetermined",
-                        },
-                        analysis.recommended_model
-                    )
-                })
-                .unwrap_or_default();
+        Phase::Model(ModelForm {
+            root,
+            setup,
+            code_filters,
+            auto_code_filter,
+        }) => {
             let choices = setup.models.iter().filter(|model| model.available()).map(|model| json!({
                 "const": model.reference,
                 "title": format!("{} · {} · {}", if model.local { "Local" } else { "Remote" }, model.reference,
@@ -534,12 +557,43 @@ fn form(phase: &Phase, version: Option<&ProtocolVersion>) -> (String, Value) {
                         .find(|model| model.available())
                         .map(|model| model.reference.clone())
                 });
+            let message = format!(
+                "No index found in {}. Select an embedding model to create a persistent index in the background.",
+                zg_cli::output_path(root).display()
+            );
+            let mut model =
+                choice_property("Embedding model", &choices, default.as_deref(), version);
+            if let Some(analysis) = setup
+                .selection
+                .as_ref()
+                .and_then(|selection| selection.analysis.as_ref())
+            {
+                let workspace = match analysis.scene {
+                    EmbeddingScene::Code => "Code-dominant workspace",
+                    EmbeddingScene::Text => "Text-dominant workspace",
+                    EmbeddingScene::Mixed => "Mixed workspace",
+                    EmbeddingScene::Unknown => "Workspace type undetermined",
+                };
+                model["description"] = json!(format!(
+                    "{workspace}. Recommended model: {}.",
+                    analysis.recommended_model
+                ));
+            }
+            let mut properties = json!({"model": model});
+            if let Some(filters) = code_filters {
+                properties["autoCodeFilter"] = json!({
+                    "type": "boolean",
+                    "title": "Enable code identifier splitting (Recommended)",
+                    "description": format!(
+                        "Let searches for 'user' match 'getUserName' and 'get_user_name'.\n⚠️ This adds 'code' to the workspace FTS filters [{}].",
+                        filters.join(", ")
+                    ),
+                    "default": auto_code_filter
+                });
+            }
             (
-                format!(
-                    "No index found in {}. Select an embedding model to create a persistent index in the background. Local models run on this server. Remote models require a separate authorization step. Cancel to exit without creating an index.{analysis}",
-                    zg_cli::output_path(root).display()
-                ),
-                json!({"type": "object", "properties": {"model": choice_property("Embedding model", &choices, default.as_deref(), version)}, "required": ["model"]}),
+                message,
+                json!({"type": "object", "properties": properties, "required": ["model"]}),
             )
         }
         Phase::Authorization { target, .. } => (

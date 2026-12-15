@@ -477,6 +477,27 @@ fn build_matcher(
     })
 }
 
+fn filter_internal_paths(
+    walker: &mut WalkBuilder,
+    root: &Path,
+    follow: bool,
+) -> Result<(), EngineError> {
+    let filter_root = root.to_path_buf();
+    let storage = crate::workspace::location::StorageExclusions::new(root)?;
+    walker.filter_entry(move |entry| {
+        if storage.contains(entry.path(), follow) {
+            return false;
+        }
+        let path = entry
+            .path()
+            .strip_prefix(&filter_root)
+            .unwrap_or_else(|_| entry.path());
+        !is_hard_ignored_path(path)
+    });
+
+    Ok(())
+}
+
 fn build_walker(
     root: &Path,
     request: &LexicalSearchRequest,
@@ -502,14 +523,7 @@ fn build_walker(
         .max_filesize(request.options.max_file_size_bytes)
         .same_file_system(request.options.matching.one_file_system);
 
-    let filter_root = root.to_path_buf();
-    walker.filter_entry(move |entry| {
-        let path = entry
-            .path()
-            .strip_prefix(&filter_root)
-            .unwrap_or_else(|_| entry.path());
-        !is_hard_ignored_path(path)
-    });
+    filter_internal_paths(&mut walker, root, request.options.follow)?;
 
     let options = &request.options.matching;
     if request.options.no_ignore {

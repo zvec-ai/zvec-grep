@@ -101,14 +101,8 @@ fn empty_native_pages_do_not_create_placeholder_entities() {
         serde_json::json!({"page_number":1,"page_width":612.0,"page_height":792.0,"text_items":[]}),
     )
     .expect("page");
-    let source = finish(
-        vec![page],
-        vec![],
-        SourcePath::new("scan.pdf").expect("path"),
-        &CancellationToken::new(),
-    )
-    .expect("empty conversion");
-    assert!(source.text.text.is_empty());
+    let source = finish(vec![page], vec![], &CancellationToken::new()).expect("empty conversion");
+    assert!(source.text.is_empty());
     assert!(source.source_map.parts.is_empty());
 }
 
@@ -142,13 +136,7 @@ fn source_boxes_use_native_page_coordinates_after_projection() {
         },
     ];
     let expected = parser().parse_from_pages(vec![page.clone()], vec![]);
-    let source = finish(
-        vec![page],
-        vec![],
-        SourcePath::new("geometry.pdf").expect("path"),
-        &CancellationToken::new(),
-    )
-    .expect("conversion");
+    let source = finish(vec![page], vec![], &CancellationToken::new()).expect("conversion");
     let blocks = expected.pages[0].blocks.as_ref().expect("public blocks");
     assert!(!source.source_map.parts.is_empty());
     for part in &source.source_map.parts {

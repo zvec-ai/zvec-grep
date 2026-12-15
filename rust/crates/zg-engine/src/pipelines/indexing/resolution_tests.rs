@@ -67,11 +67,11 @@ fn index_source_with_graph(
         .expect("reserve file ID")[0];
     let formats = formats_for_path(std::path::Path::new(path));
     let source = TextSource {
-        relative_path: relative_path.clone(),
-        formats: formats.clone(),
-        text: text.to_owned(),
+        relative_path: relative_path.as_path(),
+        formats: &formats,
+        text,
     };
-    let extracted = extract_for_indexing(&source, ChunkOptions::default()).expect("extraction");
+    let extracted = extract_for_indexing(source, ChunkOptions::default()).expect("extraction");
     let bound = bind_entities(id, extracted.fragments).expect("bound entities");
     let mut graph = extracted
         .graph

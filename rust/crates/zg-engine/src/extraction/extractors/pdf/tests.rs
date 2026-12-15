@@ -10,8 +10,8 @@ async fn pdf_conversion_honors_cancellation_before_native_work() {
     signal.cancel();
     let result = service
         .convert(
-            SourcePath::new("cancelled.pdf").expect("valid test fixture"),
-            Arc::from(&b"invalid PDF"[..]),
+            &SourcePath::new("cancelled.pdf").expect("valid test fixture"),
+            b"invalid PDF".to_vec(),
             signal,
             None,
         )
@@ -33,8 +33,8 @@ async fn pdf_corruption_does_not_download_or_load_models() {
         PdfExtractionService::new(models.clone(), crate::models::LayoutModelConfig::default());
     let result = service
         .convert(
-            SourcePath::new("invalid.pdf").expect("valid test fixture"),
-            Arc::from(&b"invalid PDF"[..]),
+            &SourcePath::new("invalid.pdf").expect("valid test fixture"),
+            b"invalid PDF".to_vec(),
             tokio_util::sync::CancellationToken::new(),
             None,
         )
@@ -62,8 +62,8 @@ async fn pdf_native_layout_smoke() {
     let started = std::time::Instant::now();
     let result = service
         .convert(
-            SourcePath::new("sample.pdf").expect("valid test fixture"),
-            std::fs::read(input).expect("valid test fixture").into(),
+            &SourcePath::new("sample.pdf").expect("valid test fixture"),
+            std::fs::read(input).expect("valid test fixture"),
             tokio_util::sync::CancellationToken::new(),
             None,
         )
@@ -75,18 +75,17 @@ async fn pdf_native_layout_smoke() {
         "real layout smoke must not silently fall back: {:?}",
         result.warnings
     );
-    assert!(!result.text.text.is_empty());
+    assert!(!result.text.is_empty());
     result
         .source_map
-        .validate(&result.text.text)
+        .validate(&result.text)
         .expect("valid test fixture");
     let entities = extract(&result, ChunkOptions::default()).expect("valid test fixture");
     assert!(!entities.is_empty());
     if let Some(output) = std::env::var_os("ZG_PDF_OUTPUT") {
         let output = std::path::PathBuf::from(output);
         std::fs::create_dir_all(&output).expect("valid test fixture");
-        std::fs::write(output.join("conversion.md"), &result.text.text)
-            .expect("valid test fixture");
+        std::fs::write(output.join("conversion.md"), &result.text).expect("valid test fixture");
         std::fs::write(
             output.join("provenance.json"),
             serde_json::to_vec_pretty(&result.source_map).expect("valid test fixture"),
@@ -137,11 +136,7 @@ fn source(pieces: &[(u32, &str)]) -> PdfMarkdownSource {
             text_len: text.len(),
             parts,
         },
-        text: TextSource {
-            relative_path: SourcePath::new("manual.pdf").expect("path"),
-            formats: vec![FileFormat::Pdf],
-            text,
-        },
+        text,
     }
 }
 
@@ -231,7 +226,7 @@ fn pdf_markdown_fragments_retain_exact_utf8_source_mapping() {
         [2]
     );
     for fragment in &entities[0].fragments {
-        let Range::Byte(range) = &fragment.range else {
+        let Range::Byte(range) = fragment else {
             continue;
         };
         let start = usize::try_from(range.start_offset()).expect("start");

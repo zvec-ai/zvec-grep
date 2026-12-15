@@ -22,7 +22,10 @@ impl IndexOperationProvider for ExistingIndex {
         panic!("existing indexes must never trigger initialization");
     }
 
-    async fn drop_index(&self, _: InfoOptions) -> Result<bool, EngineError> {
+    async fn drop_index(
+        &self,
+        _: InfoOptions,
+    ) -> Result<zg_engine::api::info::DropResult, EngineError> {
         panic!("unexpected drop");
     }
 
@@ -122,7 +125,10 @@ impl IndexOperationProvider for Jobs {
         })
     }
 
-    async fn drop_index(&self, _: InfoOptions) -> Result<bool, EngineError> {
+    async fn drop_index(
+        &self,
+        _: InfoOptions,
+    ) -> Result<zg_engine::api::info::DropResult, EngineError> {
         panic!("setup must never drop an index")
     }
 
@@ -182,7 +188,25 @@ impl ClientHandler for Client {
         };
         let schema = json!(requested_schema);
         let properties = schema["properties"].as_object().expect("form properties");
-        for property in properties.values() {
+        for (name, property) in properties {
+            if name == "autoCodeFilter" {
+                assert_eq!(property["type"], "boolean");
+                assert_eq!(property["default"], true);
+                assert_eq!(
+                    property["title"],
+                    "Enable code identifier splitting (Recommended)"
+                );
+                let description = property["description"]
+                    .as_str()
+                    .expect("filter description");
+                assert!(
+                    description.contains("getUserName") && description.contains("get_user_name")
+                );
+                assert!(description.contains(
+                    "⚠️ This adds 'code' to the workspace FTS filters [code, lowercase]."
+                ));
+                continue;
+            }
             if self.version < ProtocolVersion::V_2025_11_25 {
                 assert!(property["enum"].is_array(), "legacy choices: {property}");
                 assert!(
@@ -205,7 +229,7 @@ impl ClientHandler for Client {
 
 fn request(root: &Path) -> CallToolRequestParams {
     CallToolRequestParams::new("zvec_grep_search").with_arguments(
-        json!({"root": root, "fts": "needle"})
+        json!({"root": root, "fts": ["needle"]})
             .as_object()
             .expect("arguments")
             .clone(),
@@ -268,10 +292,14 @@ fn in_isolated_model_cache(test_name: &str) -> bool {
     // The MCP request has no model-cache override. Set it only in a child
     // process so parallel tests never mutate or scan the real CI model cache.
     let cache = tempfile::tempdir().expect("isolated model cache");
+    let home = tempfile::tempdir().expect("isolated configuration");
     let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
         .args(["--exact", test_name, "--nocapture"])
         .env(FIXTURE_ENV, cache.path())
         .env("ZVEC_GREP_MODEL_CACHE", cache.path())
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .env_remove("ZVEC_GREP_EMBEDDING")
         .output()
         .expect("isolated setup test");
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -308,20 +336,19 @@ fn model_and_authorization_forms_follow_the_negotiated_protocol() {
         supports_embedding_defaults: true,
         selection: None,
     };
-    let model = Phase::Model {
-        root: root.clone(),
-        setup: setup.clone(),
-    };
+    let model_form = ModelForm::new(root.clone(), setup).expect("model form");
+    let model = Phase::Model(model_form.clone());
     let authorization = Phase::Authorization {
         options: Box::default(),
         target: IndexAuthorization {
+            index_dir: None,
             workspace_roots: vec![root.clone()],
             root,
             model: "qwen/text-embedding-v4".into(),
             endpoint: "https://embedding.example.test/v1".into(),
             endpoint_host: "embedding.example.test".into(),
         },
-        setup,
+        model_form,
     };
     for version in [
         None,
@@ -382,9 +409,57 @@ fn model_and_authorization_forms_follow_the_negotiated_protocol() {
             }
             if field == "model" {
                 assert_eq!(property["default"], "qwen/text-embedding-v4");
+                assert!(property.get("description").is_none());
+                assert!(
+                    wire["requestedSchema"]["properties"]
+                        .get("autoCodeFilter")
+                        .is_none()
+                );
             }
         }
     }
+}
+
+#[tokio::test]
+async fn code_filter_choice_is_validated_and_preserved_when_revisiting_the_form() {
+    if !in_isolated_model_cache(
+        "setup::tests::code_filter_choice_is_validated_and_preserved_when_revisiting_the_form",
+    ) {
+        return;
+    }
+    let root = tempfile::tempdir().expect("workspace");
+    std::fs::write(root.path().join("lib.rs"), "fn example() {}").expect("code");
+    let setup = ZvecGrep::new()
+        .index_setup(IndexSetupOptions {
+            root: Some(root.path().into()),
+            ..Default::default()
+        })
+        .await
+        .expect("setup");
+    let mut model = ModelForm::new(root.path().into(), setup).expect("model form");
+    let omitted = json!({"model": "local/potion-code-16m-v2"});
+    assert_eq!(
+        model.apply_code_choice(&omitted).expect("default"),
+        Some(true)
+    );
+    assert!(
+        model
+            .apply_code_choice(&json!({"autoCodeFilter": "false"}))
+            .is_err()
+    );
+    let choice = model
+        .apply_code_choice(&json!({"autoCodeFilter": false}))
+        .expect("opt out");
+    assert_eq!(choice, Some(false));
+    let (_, schema) = form(
+        &Phase::Model(model.clone()),
+        Some(&ProtocolVersion::V_2026_07_28),
+    );
+    assert_eq!(schema["properties"]["autoCodeFilter"]["default"], false);
+    assert_eq!(
+        model.apply_code_choice(&omitted).expect("revisited"),
+        Some(false)
+    );
 }
 
 #[tokio::test]
@@ -472,10 +547,7 @@ async fn modern_setup_accepts_key_reordering_binds_arguments_and_rejects_replay(
         let mut original = request(root.path());
         original.arguments.as_mut().expect("arguments").insert(
             "globs".into(),
-            json!([
-                {"pattern": "*.rs", "caseInsensitive": false},
-                {"pattern": "!target/**", "caseInsensitive": false}
-            ]),
+            json!([{"pattern":"*.rs"}, {"pattern":"!target/**"}]),
         );
         let CallToolResponse::InputRequired(required) = client
             .call_tool_once(original.clone())
@@ -494,13 +566,6 @@ async fn modern_setup_accepts_key_reordering_binds_arguments_and_rejects_replay(
         retry.arguments = retry
             .arguments
             .map(|arguments| arguments.into_iter().rev().collect());
-        for rule in retry.arguments.as_mut().expect("arguments")["globs"]
-            .as_array_mut()
-            .expect("rules")
-        {
-            let fields = rule.as_object().expect("rule").clone();
-            *rule = Value::Object(fields.into_iter().rev().collect());
-        }
         assert_ne!(
             serde_json::to_vec(&retry.arguments).expect("reordered arguments"),
             serde_json::to_vec(&original.arguments).expect("original arguments"),
@@ -511,11 +576,11 @@ async fn modern_setup_accepts_key_reordering_binds_arguments_and_rejects_replay(
             .arguments
             .as_mut()
             .expect("args")
-            .insert("fts".into(), json!("changed"));
+            .insert("fts".into(), json!(["changed"]));
         assert!(client.call_tool_once(changed).await.is_err());
         let mut changed_value = retry.clone();
-        changed_value.arguments.as_mut().expect("arguments")["globs"][0]["caseInsensitive"] =
-            true.into();
+        changed_value.arguments.as_mut().expect("arguments")["globs"][0]["pattern"] =
+            json!("*.toml");
         let mut changed_array = retry.clone();
         changed_array.arguments.as_mut().expect("arguments")["globs"]
             .as_array_mut()
@@ -677,6 +742,7 @@ async fn legacy_forms_can_select_models_and_unsupported_clients_receive_instruct
             (ProtocolVersion::V_2025_11_25, false),
         ] {
             let root = tempfile::tempdir().expect("workspace");
+            std::fs::write(root.path().join("lib.rs"), "fn example() {}").expect("code");
             let jobs = Arc::new(Jobs::default());
             let server = ZvecGrepMcpServer::build_with_index_operations(
                 Arc::new(ZvecGrep::new()),
@@ -694,7 +760,8 @@ async fn legacy_forms_can_select_models_and_unsupported_clients_receive_instruct
                     .await
             });
             let mut selection = ElicitResult::new(ElicitationAction::Accept);
-            selection.content = Some(json!({"model": "local/potion-code-16m-v2"}));
+            selection.content =
+                Some(json!({"model": "local/potion-code-16m-v2", "autoCodeFilter": false}));
             let client = Client {
                 version,
                 answers: Mutex::new(VecDeque::from([selection])),
@@ -709,7 +776,9 @@ async fn legacy_forms_can_select_models_and_unsupported_clients_receive_instruct
                 .expect("search");
             if forms {
                 assert_eq!(value(response)["status"], "indexing");
-                assert_eq!(jobs.0.lock().expect("jobs").len(), 1);
+                let submitted = jobs.0.lock().expect("jobs");
+                assert_eq!(submitted.len(), 1);
+                assert_eq!(submitted[0].auto_code_filter, Some(false));
             } else {
                 let CallToolResponse::Complete(result) = response else {
                     panic!("instructions");
@@ -771,10 +840,7 @@ async fn http_setup_selects_and_authorizes_without_generic_credentials() {
         .expect("valid test fixture");
     let root = tempfile::tempdir().expect("valid test fixture");
     let (_, schema) = form(
-        &Phase::Model {
-            root: root.path().into(),
-            setup,
-        },
+        &Phase::Model(ModelForm::new(root.path().into(), setup).expect("model form")),
         Some(&ProtocolVersion::V_2026_07_28),
     );
     assert_eq!(schema["properties"]["model"]["default"], "http/anonymous");

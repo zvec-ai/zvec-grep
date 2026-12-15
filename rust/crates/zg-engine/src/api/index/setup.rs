@@ -32,6 +32,30 @@ pub struct IndexSetup {
     pub selection: Option<super::embedding::EmbeddingSelection>,
 }
 
+impl IndexSetup {
+    /// Previews automatic identifier splitting for a first build using the model
+    /// recommendation's workspace analysis. Existing filter order is never changed.
+    ///
+    /// # Errors
+    /// Returns an error if the global FTS defaults cannot be read.
+    pub fn suggested_code_filters(&self) -> crate::EngineResult<Option<Vec<String>>> {
+        let analysis = self
+            .selection
+            .as_ref()
+            .and_then(|choice| choice.analysis.as_ref());
+        if analysis.is_none_or(|analysis| analysis.scene != super::embedding::EmbeddingScene::Code)
+        {
+            return Ok(None);
+        }
+        let mut fts = crate::config::fts_defaults()?;
+        if fts.has_code_filter() {
+            return Ok(None);
+        }
+        fts.prepend_code_filter();
+        Ok(Some(fts.filters))
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[expect(
     clippy::struct_excessive_bools,

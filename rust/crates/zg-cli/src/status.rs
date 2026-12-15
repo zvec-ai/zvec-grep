@@ -1,4 +1,4 @@
-//! Compact workspace status: coverage, embedding, full-text search, and storage.
+//! Compact workspace status: coverage, embedding, full-text search, and index directory.
 
 use std::{
     borrow::Cow,
@@ -47,9 +47,9 @@ pub fn write_info_with_options(
     write_status_field(
         &mut writer,
         theme,
-        "Storage",
+        "Index dir",
         &[theme.path(&human_text(
-            &storage_path(&result.index_path, &result.root),
+            &storage_path(&result.home, &result.root),
             terminal,
         ))],
     )
@@ -314,7 +314,7 @@ mod tests {
     fn ready_status_contains_only_the_four_requested_fields() {
         let bar = crate::progress::gradient_bar(20, 20, false, unicode_supported());
         let expected = format!(
-            "  Coverage    {bar} 100%  1,132 / 1,132 files\n\n  Embedding   qwen/text-embedding-v4\n              1,024 dimensions · cosine\n  FTS         tokenizer=jieba filters=lowercase\n\n  Storage     .zvec-grep/index\n"
+            "  Coverage    {bar} 100%  1,132 / 1,132 files\n\n  Embedding   qwen/text-embedding-v4\n              1,024 dimensions · cosine\n  FTS         tokenizer=jieba filters=lowercase\n\n  Index dir   .zvec-grep\n"
         );
         assert_eq!(render(&ready(), ColorMode::Never), expected);
         let mut bytes = Vec::new();
@@ -363,7 +363,7 @@ mod tests {
     #[test]
     fn terminal_status_sanitizes_dynamic_fields_without_rewriting_redirected_output() {
         let mut info = ready();
-        info.index_path = "/storage/\x1b[2J\nindex".into();
+        info.home = "/storage/\x1b[2J\nindex".into();
         let embedding = info
             .workspace_index
             .as_mut()
@@ -477,7 +477,7 @@ mod tests {
         let output = render(&info, ColorMode::Never);
         assert_eq!(
             output,
-            "  Coverage    Unavailable (index not configured)\n\n  Embedding   Not configured\n  FTS         Not configured\n\n  Storage     .zvec-grep/index\n"
+            "  Coverage    Unavailable (index not configured)\n\n  Embedding   Not configured\n  FTS         Not configured\n\n  Index dir   .zvec-grep\n"
         );
     }
 
@@ -518,5 +518,26 @@ mod tests {
         assert!(output.contains("FTS         Not configured"));
         assert!(!output.contains("Roots"));
         assert!(!output.contains("max-depth"));
+    }
+
+    #[test]
+    fn external_index_dir_and_status_help_match_configured_directory() {
+        let mut info = ready();
+        info.home = "/cache/app-index".into();
+        info.index_path = "/cache/app-index/index".into();
+        let output = render(&info, ColorMode::Never);
+        assert!(
+            output.ends_with("\n\n  Index dir   /cache/app-index\n"),
+            "{output}"
+        );
+        assert!(!output.contains("/cache/app-index/index"), "{output}");
+
+        let help = crate::help_text(Some("status")).expect("status help");
+        assert!(
+            help.contains(
+                "Shows Coverage, Embedding, FTS, and Index dir for the nearest workspace."
+            ),
+            "{help}"
+        );
     }
 }

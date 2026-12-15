@@ -15,13 +15,14 @@ use crate::{
     api::{
         index::{
             IndexOptions, IndexResult,
+            embedding::EmbeddingScene,
             options::EmbeddingModelSpec,
             progress::{
                 DETAIL_SAVING_INDEX, IndexProgress, IndexProgressPhase, IndexProgressReporter,
             },
         },
         info::{
-            InfoOptions, InfoResult,
+            DropResult, InfoOptions, InfoResult,
             result::{
                 IndexCompatibility, IndexStats, InfoSource, WorkspaceIndexInfo,
                 WorkspaceIndexPolicy,
@@ -29,7 +30,7 @@ use crate::{
         },
     },
     domain::{
-        FileRecord, IndexDescriptor, IndexState, Workspace, WorkspaceLayout,
+        FileRecord, FtsConfigUpdate, IndexDescriptor, IndexState, Workspace, WorkspaceLayout,
         model::{Device, EncryptedApiKey, HttpAuth, HttpEmbeddingConfig, ModelConfig},
     },
     models::{
@@ -43,8 +44,8 @@ use crate::{
         credentials::{decrypt_api_key, delete_credentials_key, encrypt_api_key},
         find_nearest_workspace,
         index::{
-            discard_build, drop_index_storage, prepare_build, publish_build, recover_build,
-            recover_build_for_rebuild,
+            cleanup_committed_build, commit_build, discard_build, drop_index_storage,
+            prepare_build, recover_build, recover_build_for_rebuild,
         },
         lock::{LockGuard, LockMode, LockWait},
         manifest::{
@@ -58,8 +59,8 @@ use super::{
     embedding_policy,
     input_budget::embedding_input_budget,
     pipeline::{
-        IndexEmbeddingRuntime, IndexingContext, get_workspace_index_status, index_workspace,
-        workspace_index_status_from_files,
+        IndexEmbeddingRuntime, IndexingContext, TimedScan, get_workspace_index_status,
+        index_workspace_with_snapshot, workspace_index_status_from_files,
     },
 };
 
@@ -99,11 +100,22 @@ impl WorkspaceIndexService {
         mut options: IndexOptions,
     ) -> Result<IndexResult, EngineError> {
         normalize_model_paths(&mut options)?;
+        crate::workspace::location::prepare_index(&mut options)?;
         let requested_root = resolve_directory(options.root.as_deref())?;
-        let layout = WorkspaceLayout::new(&requested_root)?;
+        let layout = WorkspaceLayout::at(
+            options
+                .expected_index_dir
+                .clone()
+                .expect("prepared index location"),
+        )?;
         options.root = Some(requested_root.clone());
         if options.require_existing_index && !layout.has_manifest()? {
             return Err(missing_refresh_index(&requested_root));
+        }
+        if options.index_dir.is_some() || layout.storage_dir() == requested_root.join(".zvec-grep")
+        {
+            std::fs::create_dir_all(layout.storage_dir())
+                .map_err(|error| EngineError::from_io("create index directory", &error))?;
         }
         let home_lock = Arc::new(
             LockWait::new(options.signal.as_ref(), options.lock_timeout_ms)?
@@ -119,6 +131,8 @@ impl WorkspaceIndexService {
                 )
                 .await?,
         );
+        // Revalidate after waiting for another process using this same storage directory.
+        crate::workspace::location::prepare_index(&mut options)?;
         // Check the on-disk version before any recovery or storage mutation.
         let manifest = inspect_workspace_manifest(&requested_root, &layout)?;
         let existing = index_workspace_from_manifest(&requested_root, manifest, &options)?;
@@ -131,22 +145,74 @@ impl WorkspaceIndexService {
             Some(config) => config,
             None => crate::config::fts_defaults()?,
         };
-        let fts = match &options.fts {
+        let mut fts = match &options.fts {
             Some(update) => update.apply(&base_fts)?,
             None => base_fts.clone(),
         };
-        if options.rebuild || !has_previous_fts || options.fts.is_some() {
-            crate::storage::validate_fts(&fts)?;
+        let rebuilding =
+            options.rebuild || !existing.as_ref().is_some_and(Workspace::index_enabled);
+        // A refresh inherits the saved filters unless a list or language preset was supplied.
+        let resolve_filters = rebuilding
+            || options
+                .fts
+                .as_ref()
+                .is_some_and(FtsConfigUpdate::specifies_filters);
+        let auto_code =
+            resolve_filters && options.auto_code_filter != Some(false) && !fts.has_code_filter();
+        // Validate selection before recovery, storage, or model mutations.
+        options.scan.normalize_ignore_paths(&requested_root)?;
+        let scan = resolve_scan(existing.as_ref().map(Workspace::scan), &options)?;
+        crate::file_selection::ScanPolicy::new(&requested_root, &scan)?;
+        let (selection, mut snapshot) = embedding_policy::select_for_index(
+            self.scanner.as_ref(),
+            &requested_root,
+            &scan,
+            existing.as_ref(),
+            &options,
+        )
+        .await?;
+        let mut code_warning = None;
+        if auto_code {
+            // Interactive setup can choose a different model without changing
+            // the workspace that was analyzed for the recommendation.
+            let analysis = selection.analysis.as_ref().or_else(|| {
+                options
+                    .embedding_default
+                    .as_ref()
+                    .filter(|_| existing.is_none())
+                    .and_then(|choice| choice.analysis.as_ref())
+            });
+            let scene = if let Some(analysis) = analysis {
+                analysis.scene
+            } else {
+                // An explicit or saved model needs no recommendation. Reuse
+                // this discovery for indexing without changing model progress.
+                let (analysis, files) = embedding_policy::analyze(
+                    self.scanner.as_ref(),
+                    &requested_root,
+                    &scan,
+                    options.signal.clone(),
+                )
+                .await?;
+                snapshot = Some(files);
+                analysis.scene
+            };
+            if scene == EmbeddingScene::Code {
+                fts.prepend_code_filter();
+                code_warning = rebuilding.then(|| format!(
+                    "Code-dominant workspace detected. Automatically added 'code' to workspace FTS filters [{}]. Use --no-auto-code-filter to disable automatic insertion.",
+                    fts.filters.join(", ")
+                ));
+            }
         }
         if !options.rebuild && has_previous_fts && options.fts.is_some() {
             base_fts.ensure_index_compatible(&fts).map_err(|error| {
                 error.with_help("Repeat the FTS options with `zg --index --rebuild` to change the workspace analysis.")
             })?;
         }
-        // Validate selection before recovery, storage, or model mutations.
-        options.scan.normalize_ignore_paths(&requested_root)?;
-        let scan = resolve_scan(existing.as_ref().map(Workspace::scan), &options)?;
-        crate::file_selection::ScanPolicy::new(&requested_root, &scan)?;
+        if rebuilding || options.fts.is_some() {
+            crate::storage::validate_fts(&fts)?;
+        }
         if options.rebuild {
             recover_build_for_rebuild(&layout)?;
         } else {
@@ -162,36 +228,31 @@ impl WorkspaceIndexService {
         // model: it is applied only by an explicit rebuild, and a plain refresh
         // is rejected by the descriptor compatibility check below.
         let graph = resolve_graph_indexing(existing.as_ref(), &options);
-        let rebuilding =
-            options.rebuild || !existing.as_ref().is_some_and(Workspace::index_enabled);
         if options.reset_paths
             || options.scan != crate::api::index::options::ScanRulesUpdate::default()
         {
             // A changed selection can admit files outside a watcher's narrow change scope.
             options.changes.clear();
         }
-        let selection =
-            embedding_policy::select(&requested_root, &scan, existing.as_ref(), &options).await?;
-        if options.embedding.is_none() {
-            if let Some(reporter) = options.on_progress.take() {
-                let explanation = selection.clone();
-                // Daemon clients consume coalesced snapshots. Keep the decision on
-                // every event, including completion, rather than a lossy one-off event.
-                let reporter = IndexProgressReporter::new(move |mut progress| {
+        if (options.embedding.is_none() || code_warning.is_some())
+            && let Some(reporter) = options.on_progress.take()
+        {
+            let explanation = options.embedding.is_none().then(|| selection.clone());
+            let warning = code_warning.as_deref().map(Arc::<str>::from);
+            // Daemon clients consume coalesced snapshots. Keep setup decisions on
+            // every event, including completion, rather than a lossy one-off event.
+            let reporter = IndexProgressReporter::new(move |mut progress| {
+                if let Some(explanation) = &explanation {
                     progress.embedding.get_or_insert_default().selection =
                         Some(explanation.clone());
-                    reporter.report(progress);
-                });
-                reporter.report(IndexProgress {
-                    phase: IndexProgressPhase::Scanning,
-                    files_total: None,
-                    files_indexed: None,
-                    files_failed: None,
-                    detail: None,
-                    embedding: None,
-                });
-                options.on_progress = Some(reporter);
-            }
+                }
+                progress.setup_warning.clone_from(&warning);
+                reporter.report(progress);
+            });
+            reporter.report(IndexProgress::scanning());
+            options.on_progress = Some(reporter);
+        }
+        if options.embedding.is_none() {
             // Freeze this operation's choice before acquiring models. Auto device
             // and absent runtime overrides preserve the saved workspace settings.
             options.embedding = Some(EmbeddingModelSpec {
@@ -242,7 +303,12 @@ impl WorkspaceIndexService {
         )?;
         if rebuilding {
             options.changes.clear();
-            prepare_build(&workspace)?;
+            if let Err(error) = prepare_build(&workspace) {
+                if existing.is_none() && !layout.has_manifest().unwrap_or(true) {
+                    let _ = delete_credentials_key(&layout);
+                }
+                return Err(error);
+            }
         }
         let extractor = crate::extraction::ExtractionService::new(models.clone(), extraction_cache);
         let result = self
@@ -253,18 +319,42 @@ impl WorkspaceIndexService {
                 extractor,
                 &options,
                 Arc::clone(&home_lock),
+                // A full discovery snapshot includes diagnostics outside a scoped refresh.
+                snapshot.filter(|_| options.changes.is_empty()),
             )
             .await;
         if result.is_err() && rebuilding {
             let _ = discard_build(&workspace);
         }
-        let (indexed, completed) = result?;
+        let (mut indexed, completed) = result?;
+        indexed.warnings.extend(code_warning);
         let now = epoch_millis();
+        let existing_default = existing.as_ref().is_some_and(Workspace::index_enabled)
+            && layout.storage_dir() == requested_root.join(".zvec-grep");
+        let wait = LockWait::new(options.signal.as_ref(), options.lock_timeout_ms)?;
+        let publication = crate::workspace::location::publish(
+            &requested_root,
+            &layout,
+            &options,
+            existing_default,
+            &wait,
+            || {
+                if rebuilding {
+                    commit_build(workspace.clone(), now)
+                } else {
+                    workspace.record_update(now);
+                    write_workspace_manifest(workspace.layout().manifest_path(), &workspace)
+                }
+            },
+        )
+        .await;
+        if publication.is_err() && rebuilding {
+            // A losing registration owns only its unpublished generation, never another index.
+            let _ = discard_build(&workspace);
+        }
+        publication?;
         if rebuilding {
-            publish_build(workspace, now)?;
-        } else {
-            workspace.record_update(now);
-            write_workspace_manifest(workspace.layout().manifest_path(), &workspace)?;
+            cleanup_committed_build(&layout);
         }
         if let (Some(reporter), Some(progress)) = (&options.on_progress, completed) {
             reporter.report(progress);
@@ -275,7 +365,7 @@ impl WorkspaceIndexService {
     /// Opens the pass storage, runs the pipeline, sweeps cross-file references,
     /// and publishes. The steps are order-dependent — storage closes before the
     /// manifest selects the new generation — so they stay visible in one place.
-    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     async fn run_index(
         &self,
         workspace: &Workspace,
@@ -284,6 +374,7 @@ impl WorkspaceIndexService {
         extractor: crate::extraction::ExtractionService,
         options: &IndexOptions,
         home_lock: Arc<LockGuard>,
+        snapshot: Option<TimedScan>,
     ) -> Result<(IndexResult, Option<IndexProgress>), EngineError> {
         let storage_path = if rebuilding {
             workspace.layout().staged_index_dir()
@@ -333,7 +424,7 @@ impl WorkspaceIndexService {
             let reporter = reporter.clone();
             let completion = Arc::clone(&completion);
             crate::api::index::progress::IndexProgressReporter::new(move |progress| {
-                if progress.phase == crate::api::index::progress::IndexProgressPhase::Done {
+                if progress.phase == IndexProgressPhase::Done {
                     *completion
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(progress);
@@ -342,17 +433,21 @@ impl WorkspaceIndexService {
                 }
             })
         });
-        let result = index_workspace(&IndexingContext {
-            workspace,
-            storage: &writer.session.storage,
-            scanner: self.scanner.as_ref(),
-            extractor: &extractor,
-            embedding_models: &embedding_models,
-            embedding_concurrency: options.embedding_concurrency,
-            on_progress: pipeline_progress,
-            signal: options.signal.clone(),
-            changes: &options.changes,
-        })
+        // Keep the indexing future out of the stack frame of queries that refresh.
+        let result = Box::pin(index_workspace_with_snapshot(
+            &IndexingContext {
+                workspace,
+                storage: &writer.session.storage,
+                scanner: self.scanner.as_ref(),
+                extractor: &extractor,
+                embedding_models: &embedding_models,
+                embedding_concurrency: options.embedding_concurrency,
+                on_progress: pipeline_progress,
+                signal: options.signal.clone(),
+                changes: &options.changes,
+            },
+            snapshot,
+        ))
         .await;
         // Cross-file resolution runs once per pass, after every file snapshot is
         // durable. A failed sweep degrades to "still pending": unresolved
@@ -412,7 +507,7 @@ impl WorkspaceIndexService {
             // manifest still take time. Keep that work visible without reporting
             // Done before the active generation is durable.
             reporter.report(IndexProgress {
-                phase: crate::api::index::progress::IndexProgressPhase::Finalizing,
+                phase: IndexProgressPhase::Finalizing,
                 detail: Some(DETAIL_SAVING_INDEX.to_owned()),
                 ..progress.clone()
             });
@@ -499,7 +594,7 @@ impl WorkspaceIndexService {
         let Some((source_root, layout)) = find_nearest_workspace(&requested_root)? else {
             return Ok(unindexed_info(
                 &requested_root,
-                &WorkspaceLayout::new(&requested_root)?,
+                &crate::workspace::location::unindexed_layout(&requested_root)?,
                 WorkspaceIndexPolicy::Uninitialized,
             ));
         };
@@ -592,31 +687,130 @@ impl WorkspaceIndexService {
         })
     }
 
-    pub(crate) async fn drop_index(&self, options: &InfoOptions) -> Result<bool, EngineError> {
-        let root = resolve_directory(options.root.as_deref())?;
-        let layout = WorkspaceLayout::new(&root)?;
-        if !layout.has_index_data()? && !file_exists(layout.credentials_key_path())? {
-            return Ok(false);
+    pub(crate) async fn drop_index(
+        &self,
+        options: &InfoOptions,
+    ) -> Result<DropResult, EngineError> {
+        let root = crate::workspace::location::resolve_drop_root(options.root.as_deref())?;
+        let missing_source = !directory_exists(&root)?;
+        let (layout, registered) = crate::workspace::location::drop_layout(&root)?;
+        if !layout.has_index_data()? && !file_exists(layout.credentials_key_path())? && !registered
+        {
+            return Ok(false.into());
         }
-        let _lock = LockWait::new(None, None)?
-            .acquire(&root, &layout, LockMode::Exclusive, "index.drop")
-            .await?;
-        // Corrupt metadata must not prevent explicit cleanup.
-        let has_data = layout.has_index_data()?;
-        if has_data {
-            drop_index_storage(&layout)?;
-            delete_workspace_manifest(&layout)?;
+        let wait = LockWait::new(None, None)?;
+        loop {
+            if directory_exists(layout.storage_dir())? {
+                let _lock = wait.acquire_write(&layout, "index.drop").await?;
+                crate::workspace::location::verify_drop_target(&root, &layout)?;
+                // Hold authorization.lock across destructive cleanup and unregistration so
+                // concurrent `zg --auth grant` cannot write grants back into dropped external
+                // storage, and invalid grant entries fail before deleting index data.
+                let auth_lock = if registered {
+                    Some(crate::authorization::lock_for_drop(&layout)?)
+                } else {
+                    None
+                };
+                // Delete index data only while holding the storage-local write lock,
+                // so the global config lock only covers updating workspaceStorage.
+                let has_data = layout.has_index_data()?;
+                if has_data {
+                    drop_index_storage(&layout)?;
+                    delete_workspace_manifest(&layout)?;
+                }
+                let removed_key = delete_credentials_key(&layout)?;
+                if registered {
+                    crate::authorization::remove_locked_grants(&layout)?;
+                }
+                let removed_data = has_data || removed_key;
+                let removed_mapping = if registered {
+                    crate::workspace::location::unregister_storage(&root, &layout, &wait).await?
+                } else {
+                    false
+                };
+                drop(auth_lock);
+                return Ok(DropResult {
+                    removed: removed_data || removed_mapping,
+                    removed_data,
+                    removed_mapping,
+                    missing_source,
+                    root: Some(root),
+                    storage_dir: removed_mapping.then(|| layout.storage_dir().to_path_buf()),
+                });
+            }
+            if !registered {
+                return Ok(false.into());
+            }
+            // A missing external directory has no storage to lock or recreate.
+            // Never delete data without holding the storage-local write lock; if the
+            // directory reappears while still owned by `root`, retry the same target
+            // through the locked path without following any subsequent relocation.
+            match crate::workspace::location::unregister_missing_storage(&root, &layout, &wait)
+                .await?
+            {
+                crate::workspace::location::MissingStorageUnregister::Removed => {
+                    return Ok(DropResult {
+                        removed: true,
+                        removed_data: false,
+                        removed_mapping: true,
+                        missing_source,
+                        root: Some(root),
+                        storage_dir: Some(layout.storage_dir().to_path_buf()),
+                    });
+                }
+                crate::workspace::location::MissingStorageUnregister::StorageReappeared => {
+                    wait.wait_for_retry(layout.storage_dir(), "index.drop")
+                        .await?;
+                }
+            }
         }
-        let removed_key = delete_credentials_key(&layout)?;
-        Ok(has_data || removed_key)
     }
+}
+
+/// Validate explicit storage requests before registration; execution validates again under its lock.
+pub(crate) fn validate_location_options(options: &mut IndexOptions) -> Result<(), EngineError> {
+    normalize_model_paths(options)?;
+    let root = resolve_directory(options.root.as_deref())?;
+    let layout = crate::workspace::location::candidate(&root, options.index_dir.as_deref())?;
+    let manifest = inspect_workspace_manifest(&root, &layout)?;
+    let existing = index_workspace_from_manifest(&root, manifest, options)?;
+    validate_index_rules(&root, existing.as_ref(), options)?;
+    Ok(())
+}
+
+fn validate_index_rules(
+    root: &Path,
+    existing: Option<&Workspace>,
+    options: &mut IndexOptions,
+) -> Result<(crate::domain::FtsConfig, crate::domain::ScanRules), EngineError> {
+    let previous_fts = existing
+        .and_then(|workspace| workspace.index().descriptor())
+        .map(IndexDescriptor::fts);
+    let has_previous_fts = previous_fts.is_some();
+    let base_fts = match previous_fts {
+        Some(config) => config,
+        None => crate::config::fts_defaults()?,
+    };
+    let fts = match &options.fts {
+        Some(update) => update.apply(&base_fts)?,
+        None => base_fts.clone(),
+    };
+    if options.rebuild || !has_previous_fts || options.fts.is_some() {
+        crate::storage::validate_fts(&fts)?;
+    }
+    // Effective filter compatibility is checked after automatic code analysis at writer admission.
+    // Validate selection before recovery, storage, or model mutations.
+    options.scan.normalize_ignore_paths(root)?;
+    let scan = resolve_scan(existing.map(Workspace::scan), options)?;
+    crate::file_selection::ScanPolicy::new(root, &scan)?;
+    Ok((fts, scan))
 }
 
 pub(crate) async fn resolve_index_embedding(
     mut options: IndexOptions,
 ) -> Result<crate::api::index::embedding::EmbeddingSelection, EngineError> {
     let root = resolve_directory(options.root.as_deref())?;
-    let layout = WorkspaceLayout::new(&root)?;
+    let layout = crate::workspace::location::candidate(&root, options.index_dir.as_deref())?;
     let manifest = inspect_workspace_manifest(&root, &layout)?;
     let existing = index_workspace_from_manifest(&root, manifest, &options)?;
     options.scan.normalize_ignore_paths(&root)?;
@@ -882,6 +1076,7 @@ fn acquire_model(
             &endpoint,
             options.allow_remote,
             &options.authorized_remote,
+            options.index_dir.as_deref(),
         )?;
         (http.http, Some(endpoint))
     } else {
@@ -903,6 +1098,7 @@ fn acquire_model(
                 &endpoint,
                 options.allow_remote,
                 &options.authorized_remote,
+                options.index_dir.as_deref(),
             )?;
             Some(endpoint)
         };
@@ -1923,6 +2119,7 @@ mod tests {
                 })
                 .await
                 .expect("missing index should be an idempotent no-op")
+                .removed
         );
     }
 
@@ -1970,13 +2167,25 @@ mod tests {
             root: Some(root.path().to_owned()),
             ..Default::default()
         };
-        assert!(service.drop_index(&options).await.expect("finish drop"));
+        assert!(
+            service
+                .drop_index(&options)
+                .await
+                .expect("finish drop")
+                .removed
+        );
         assert!(!layout.credentials_key_path().exists());
         assert_eq!(
             std::fs::read(layout.authorization_path()).expect("consent"),
             b"consent"
         );
-        assert!(!service.drop_index(&options).await.expect("repeat drop"));
+        assert!(
+            !service
+                .drop_index(&options)
+                .await
+                .expect("repeat drop")
+                .removed
+        );
     }
 
     #[tokio::test]
@@ -1999,6 +2208,7 @@ mod tests {
                 .drop_index(&options)
                 .await
                 .expect("drop orphaned storage")
+                .removed
         );
         assert!(!storage.exists());
         assert!(
@@ -2006,6 +2216,7 @@ mod tests {
                 .drop_index(&options)
                 .await
                 .expect("empty container is not an index")
+                .removed
         );
     }
 
@@ -2337,7 +2548,7 @@ mod tests {
         .expect("active");
         let published = build_target(&active);
         super::prepare_build(&published).expect("build");
-        super::publish_build(published.clone(), super::epoch_millis())
+        crate::workspace::index::publish_build(published.clone(), super::epoch_millis())
             .expect("publish completed build");
         service
             .index(
@@ -2417,6 +2628,7 @@ mod tests {
                 })
                 .await
                 .expect("drop incomplete build")
+                .removed
         );
         assert!(!layout.has_build_record().expect("build record"));
         assert!(!active.layout().index_dir().exists());
@@ -2467,6 +2679,93 @@ mod tests {
                 device: Device::Cpu,
             }),
             ..IndexOptions::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn auto_code_filter_shares_one_walk_and_skips_unneeded_analysis() {
+        use std::sync::{Arc, Mutex};
+        use zg_host_native::{
+            HostError, NativeScanner, ReadBatchRequest, ScanRequest, ScanSnapshot, SourceFile,
+            TaskControl, WorkspaceScannerPort,
+        };
+
+        #[derive(Default)]
+        struct Walks(Mutex<Vec<bool>>);
+
+        #[async_trait::async_trait]
+        impl WorkspaceScannerPort for Walks {
+            async fn discover(
+                &self,
+                request: &ScanRequest,
+                control: &TaskControl,
+            ) -> Result<ScanSnapshot, HostError> {
+                // Only analysis runs before the staged index has been prepared.
+                let layout = WorkspaceLayout::new(&request.roots[0].path).expect("layout");
+                self.0
+                    .lock()
+                    .expect("walks")
+                    .push(layout.has_build_record().expect("build record"));
+                NativeScanner::new().discover(request, control).await
+            }
+
+            async fn read_batch(
+                &self,
+                request: &ReadBatchRequest,
+                control: &TaskControl,
+            ) -> Result<Vec<SourceFile>, HostError> {
+                NativeScanner::new().read_batch(request, control).await
+            }
+        }
+
+        let walks = Arc::new(Walks::default());
+        let mut service = WorkspaceIndexService::new();
+        service.scanner = walks.clone();
+        let models = ModelRuntimeManager::new();
+        for (filters, opt_out, automatic_model, preflight, expect_analysis) in [
+            (vec!["lowercase"], false, false, false, true),
+            (vec!["lowercase"], false, true, false, true),
+            (vec!["lowercase"], false, true, true, false),
+            (vec!["lowercase"], false, false, true, false),
+            (vec!["lowercase", "code"], false, false, false, false),
+            (vec!["lowercase"], true, false, false, false),
+        ] {
+            let root = tempdir().expect("workspace");
+            std::fs::write(root.path().join("lib.rs"), "  \n").expect("code");
+            let mut options = empty_index_options(root.path());
+            options.fts = Some(
+                crate::domain::FtsConfigUpdate::new(
+                    None,
+                    Some(filters.iter().copied().map(String::from).collect()),
+                    None,
+                )
+                .expect("filter override"),
+            );
+            options.auto_code_filter = opt_out.then_some(false);
+            if automatic_model {
+                options.embedding = None;
+            }
+            if preflight {
+                options.embedding_default = Some(
+                    super::resolve_index_embedding(IndexOptions {
+                        embedding: None,
+                        ..options.clone()
+                    })
+                    .await
+                    .expect("preflight"),
+                );
+            }
+            let result = service.index(&models, options).await.expect("build");
+            assert_eq!(result.files_scanned, 1);
+            assert_eq!(
+                !result.warnings.is_empty(),
+                !opt_out && !filters.contains(&"code")
+            );
+            assert_eq!(
+                std::mem::take(&mut *walks.0.lock().expect("walks")),
+                [!expect_analysis],
+                "{filters:?} opt_out={opt_out} automatic_model={automatic_model} preflight={preflight}"
+            );
         }
     }
 
@@ -3136,6 +3435,7 @@ mod tests {
                 })
                 .await
                 .expect("drop moved workspace")
+                .removed
         );
         assert!(!moved.join(".zvec-grep/manifest.json").exists());
 
@@ -3580,6 +3880,7 @@ mod tests {
                 })
                 .await
                 .expect("no index to drop")
+                .removed
         );
         service
             .index(&models, empty_index_options(directory.path()))
@@ -4010,7 +4311,13 @@ mod tests {
         assert!(rebuilt.created_epoch_ms() >= manifest.created_epoch_ms());
         assert_ne!(rebuilt.storage_generation(), manifest.storage_generation());
 
-        assert!(service.drop_index(&info_options).await.expect("drop index"));
+        assert!(
+            service
+                .drop_index(&info_options)
+                .await
+                .expect("drop index")
+                .removed
+        );
         assert!(
             !super::directory_exists(rebuilt.layout().index_dir()).expect("storage was deleted")
         );

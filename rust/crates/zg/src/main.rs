@@ -188,11 +188,16 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
     if let Some(warning) = positional_warning {
         report_warning(&warning);
     }
-    let error_presentation = match &plan {
+    let (error_presentation, explicit_index_dir) = match &plan {
+        CliPlan::Index {
+            output,
+            operation: IndexOperation::Build(options),
+            ..
+        } => (Some(*output), options.index_dir.clone()),
         CliPlan::Query { output, .. }
         | CliPlan::Status { output, .. }
-        | CliPlan::Index { output, .. } => Some(*output),
-        _ => None,
+        | CliPlan::Index { output, .. } => (Some(*output), None),
+        _ => (None, None),
     };
     if !matches!(plan, CliPlan::Server(ServerPlan::Run(_))) {
         init_tracing(
@@ -211,6 +216,7 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
         zg_cli::write_index_incompatible_error(
             io::stderr().lock(),
             &report,
+            explicit_index_dir.as_deref(),
             output,
             zg_cli::stderr_supports_ansi(),
         )?;
@@ -850,7 +856,8 @@ async fn ensure_query_index(
     engine.close();
     progress.finish();
     drop(cancellation);
-    let result = result?;
+    let mut result = result?;
+    progress.remove_reported_warnings(&mut result.warnings);
     zg_cli::write_index_with_options(io::stderr().lock(), &info.root, &result, None, output, ansi)?;
     Ok(true)
 }
@@ -1179,7 +1186,7 @@ async fn execute_index(
                 output.color,
             );
             let reporter = progress.reporter();
-            let result = if server {
+            let mut result = if server {
                 let home = zg_daemon::resolve_home(home.map(Path::to_owned))?;
                 zg_daemon::index_with_progress(&home, *request, &reporter).await?
             } else {
@@ -1202,6 +1209,15 @@ async fn execute_index(
             )
             .await?;
             progress.finish();
+            progress.remove_reported_warnings(&mut result.warnings);
+            if output.debug {
+                eprintln!("Index diagnostics: {}", serde_json::to_string(&result)?);
+            }
+            // Explicit indexing has a separate stderr channel. Do not repeat
+            // notices in the summary written to stdout.
+            for warning in result.warnings.drain(..) {
+                report_warning(&warning);
+            }
             zg_cli::write_index_with_options(
                 zg_cli::stdout(),
                 &info.root,
@@ -1210,12 +1226,6 @@ async fn execute_index(
                 output,
                 zg_cli::stdout_supports_ansi(),
             )?;
-            if output.debug {
-                eprintln!("Index diagnostics: {}", serde_json::to_string(&result)?);
-            }
-            for warning in &result.warnings {
-                report_warning(warning);
-            }
             if result.files_failed > 0 {
                 if zg_cli::stdout_supports_ansi() && !output.debug {
                     return Ok(ExitCode::FAILURE);
@@ -1250,7 +1260,7 @@ async fn execute_index(
             zg_cli::write_index_drop_with_options(
                 zg_cli::stdout(),
                 &root,
-                removed,
+                &removed,
                 output.color,
                 zg_cli::stdout_supports_ansi(),
             )?;

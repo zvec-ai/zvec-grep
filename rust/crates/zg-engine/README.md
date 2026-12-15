@@ -88,9 +88,22 @@ or replace a built-in one, give its complete configuration in
 on the caller before dispatch to Direct or Server mode. MCP expands `ftsLang`
 using the server user's mappings. zvec validates the resolved analyzer.
 
-Indexes persist the three resolved fields. Queries, watcher refreshes, and
-ordinary rebuilds use the saved analysis even after defaults or mappings
-change. After an index version mismatch, a rebuild uses the current FTS defaults.
+On first build and rebuild, code-dominant workspaces automatically prepend
+`code` to the resolved filters, including explicit lists and language presets.
+Splitting identifiers before lowercasing preserves camel-case boundaries.
+The same scan rules and weights apply to embedding recommendations. Code
+must account for at least 60% of combined code and document bytes, capped at
+64 KiB per file. An existing `code` filter keeps its position. Automatic
+insertion emits a warning and leaves global defaults unchanged.
+Use `--no-auto-code-filter` (MCP `autoCodeFilter: false`) to skip insertion.
+To remove the filter, supply a replacement list when rebuilding, for example
+`zg --index --rebuild --fts-filter lowercase --no-auto-code-filter`. An empty
+list together with the opt-out disables all filters.
+
+Indexes persist the three resolved fields. Queries and refreshes use the saved
+analysis even after defaults or mappings change. Rebuilds of compatible indexes
+start from the saved analysis. After an index version mismatch, a rebuild uses
+the current FTS defaults.
 To change an index, supply the new analysis on the rebuild request, for example
 `zg --index /path/to/docs --rebuild --fts-lang en`. Use `zg --status` to see
 the saved analysis.
@@ -222,7 +235,7 @@ this boundary when setup submits a background build.
 | [API](src/api/mod.rs) and [service](src/service.rs) | Public options and results; operation dispatch behind `ZvecGrep`. |
 | [Domain](src/domain/README.md) | defines shared data types for workspaces, sources, content, entities, and metadata. |
 | [File selection](src/file_selection/README.md) | Scan/watch policies and query filters. |
-| [Extraction](src/extraction/mod.rs) and [lexical search](src/lexical/mod.rs) | File preparation, source-preserving extraction and direct ripgrep search; [PDF](src/extraction/pdf/README.md) conversion and provenance. |
+| [Extraction](src/extraction/mod.rs) and [lexical search](src/lexical/mod.rs) | File preparation, source-preserving extraction and direct ripgrep search; [PDF](src/extraction/extractors/pdf/README.md) conversion and provenance. |
 | [Pipelines](src/pipelines/README.md) | Indexing, indexed retrieval, and direct search; [ranking](src/pipelines/indexed_search/ranking/README.md) combines retrieval evidence. |
 | [Models](src/models/mod.rs) | Model catalogs, embedding and layout backends, downloads, and reusable runtimes. |
 | [Storage](src/storage/mod.rs) and [workspace](src/workspace/README.md) | Collection schemas and operations; workspace discovery, manifests, locks, and publication. |
