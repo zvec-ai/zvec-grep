@@ -139,14 +139,20 @@ pub(crate) fn extract(
             .filter_map(|(i, p)| p.doc_byte_offset.map(|off| (off, i)))
             .collect();
         anchored_occ_indices.sort_by_key(|&(off, idx)| (off, idx));
+        let mut claimed_occs = vec![false; assembled.occurrences.len()];
         let section_spans: Vec<WordSectionUnit> = if assembled.headings.is_empty() {
-            // Untitled-document fallback (R3-B1 / T10): partition non-overlapping paragraphs
-            // into section-sized `WordUnitKind::Body` units — NEVER yields 0 entities when text exists!
+            // Untitled-document fallback (R3-B1 / T10 / D15): partition on atomic table/row and
+            // paragraph boundaries so fitting table rows are NEVER split across body entities!
             let body_unit_budget = max_chars.saturating_mul(4).max(max_chars);
-            partition_untitled_body(&assembled.text, &assembled.parts, body_unit_budget)
-                .into_iter()
-                .map(|span| (span, None, None, None, WordUnitKind::Body))
-                .collect()
+            partition_untitled_body(
+                &assembled.text,
+                &assembled.parts,
+                &assembled.tables,
+                body_unit_budget,
+            )
+            .into_iter()
+            .map(|span| (span, None, None, None, WordUnitKind::Body))
+            .collect()
         } else {
             split_sections(&assembled.text, &assembled.headings)?
                 .into_iter()
@@ -161,7 +167,7 @@ pub(crate) fn extract(
         };
 
         for (span, heading, level, scope, unit_kind) in section_spans {
-            let trimmed_span = trim_byte_span(&assembled.text, span);
+            let trimmed_span = trim_byte_span(&assembled.text, span.clone());
             if trimmed_span.start >= trimmed_span.end {
                 continue;
             }
@@ -185,17 +191,23 @@ pub(crate) fn extract(
             source_map.validate(&section_text)?;
 
             // Collect media occurrences anchored inside this section span via binary search (D27),
-            // attaching focused nearby paragraph span references rather than whole-section spans (D16).
+            // attaching focused nearby paragraph span references via pre-indexed paragraph spans (D16 / D27).
             let sec_path = format_section_path(scope.as_deref(), heading.as_deref());
+            let section_para_spans = split_paragraph_spans(&section_text);
             let mut attached_media = Vec::new();
-            let occ_lo = anchored_occ_indices.partition_point(|&(off, _)| off < trimmed_span.start);
+            let occ_lo = anchored_occ_indices.partition_point(|&(off, _)| off < span.start);
             for &(off, occ_idx) in &anchored_occ_indices[occ_lo..] {
-                if off > trimmed_span.end {
+                if off > span.end {
                     break;
                 }
+                if claimed_occs[occ_idx] {
+                    continue;
+                }
+                claimed_occs[occ_idx] = true;
                 let pos_occ = &mut assembled.occurrences[occ_idx];
                 let local_off = off.saturating_sub(trimmed_span.start).min(section_text.len());
-                let ctx_span = focused_context_span(&section_text, local_off);
+                let ctx_span =
+                    focused_context_span_indexed(&section_text, &section_para_spans, local_off);
                 if !ctx_span.is_empty()
                     && !pos_occ.occurrence.context_span_refs.contains(&ctx_span)
                 {
@@ -208,8 +220,13 @@ pub(crate) fn extract(
             }
 
             // Rebase ALL overlapping structured tables (including multi-table sections, merges,
-            // and nested child tables) into entity-local coordinates (D14).
-            let section_tables = rebase_tables(&assembled.tables, &trimmed_span, section_text.len());
+            // cross-entity logical headers, and nested child tables) into entity-local coordinates (D14 / D15).
+            let section_tables = rebase_tables(
+                &assembled.tables,
+                &assembled.text,
+                &trimmed_span,
+                section_text.len(),
+            );
             let top_level_tables: Vec<&WordTableMeta> = section_tables
                 .iter()
                 .filter(|t| t.parent_cell.is_none())
@@ -321,12 +338,17 @@ pub(crate) fn extract(
             .unwrap_or((None, None, None));
         let note_sec_path = format_section_path(scope.as_deref(), heading.as_deref());
 
+        let note_para_spans = split_paragraph_spans(&note_text);
         let mut attached_media = Vec::new();
         for &(occ_idx, local_off_raw) in &note.occurrence_indices {
             if let Some(pos_occ) = assembled.occurrences.get_mut(occ_idx) {
                 let local_off = local_off_raw
                     .map(|off| off.saturating_sub(trimmed_span.start).min(note_text.len()));
-                let ctx_span = focused_context_span(&note_text, local_off.unwrap_or(0));
+                let ctx_span = focused_context_span_indexed(
+                    &note_text,
+                    &note_para_spans,
+                    local_off.unwrap_or(0),
+                );
                 if !ctx_span.is_empty()
                     && !pos_occ.occurrence.context_span_refs.contains(&ctx_span)
                 {
@@ -338,7 +360,7 @@ pub(crate) fn extract(
                 attached_media.push(to_attached_media(&pos_occ.occurrence, local_off));
             }
         }
-        let note_tables = rebase_tables(&note.tables, &trimmed_span, note_text.len());
+        let note_tables = rebase_tables(&note.tables, &note.text, &trimmed_span, note_text.len());
         let note_hyperlinks: Vec<WordEntityHyperlink> = note
             .hyperlinks
             .iter()
@@ -422,7 +444,15 @@ pub(crate) fn extract(
                     byte_size,
                     proxy_text: proxy_text.clone(),
                 };
-                let pages = occ.location.to_aggregate().into_coarse_only();
+                let pages = occ
+                    .location
+                    .to_word_aggregate()
+                    .unwrap_or_else(|| {
+                        crate::domain::PageLocateAggregate::unavailable(
+                            crate::domain::WordPageUnavailableReason::LocalAlignmentFailed,
+                        )
+                    })
+                    .into_coarse_only();
                 let range = Range::Word(Arc::new(WordRange {
                     unit_ordinal,
                     pages,
@@ -505,11 +535,16 @@ fn emit_text_media_proxy(
         WordMediaKind::Formula => WordFieldOrigin::FormulaLinear,
         WordMediaKind::Image => WordFieldOrigin::AltText,
     };
+    let word_loc = occ.location.as_word().cloned().unwrap_or(
+        LocalPageLocation::Unavailable {
+            reason: crate::domain::WordPageUnavailableReason::LocalAlignmentFailed,
+        },
+    );
     let part = WordSourcePart {
         range: 0..proxy_text.len(),
         block_id: *unit_ordinal + 1,
         origin,
-        location: occ.location.clone(),
+        location: word_loc.clone(),
     };
     let source_map = WordSourceMap {
         document_start: 0,
@@ -517,7 +552,7 @@ fn emit_text_media_proxy(
         document_pagination: pagination_status.clone(),
         parts: vec![part],
     };
-    let pages = occ.location.to_aggregate();
+    let pages = word_loc.to_aggregate();
     let range = Range::Word(Arc::new(WordRange {
         unit_ordinal: *unit_ordinal,
         pages,
@@ -603,7 +638,11 @@ fn to_attached_media(
         caption: occ.caption.clone(),
         formula_linear: occ.formula_linear.clone(),
         formula_label: occ.formula_label.clone(),
-        location: occ.location.clone(),
+        location: occ.location.as_word().cloned().unwrap_or(
+            LocalPageLocation::Unavailable {
+                reason: crate::domain::WordPageUnavailableReason::LocalAlignmentFailed,
+            },
+        ),
         render_status: occ.render_status.clone(),
         anchor_byte_offset,
     }
@@ -803,11 +842,10 @@ fn visit_top_blocks(
             }
             WordBlock::Formula(formula) => {
                 let bid = ctx.block_cursor.next_formula_id(formula);
-                let anchor_offset = if ctx.text.is_empty() {
-                    None
-                } else {
-                    Some(ctx.text.len())
-                };
+                // Preserve offset 0 even at document start so subsequent prose/captions bind
+                // context_span_refs and section_entity_id (D16; pure formula-only docs still
+                // skip the text-section loop when `assembled.text` stays empty!).
+                let anchor_offset = Some(ctx.text.len());
                 register_formula_occurrence(formula, anchor_offset, ctx);
                 let _ = bid;
             }
@@ -849,7 +887,9 @@ fn emit_paragraph(
             body_text_start: cite_off,
             leading_trim,
             trimmed_len: 0,
-            fallback_offset: (!ctx.text.is_empty()).then_some(cite_off),
+            // Preserve `Some(0)` at document start so leading standalone images still anchor into
+            // the opening section / adjacent forward caption when subsequent text exists (D16)!
+            fallback_offset: Some(cite_off),
         };
     }
 
@@ -1073,8 +1113,8 @@ struct CollectedCell {
     col_span: u32,
     merged_master: Option<(u32, u32)>,
     segments: Vec<CellSegment>,
-    /// Cell-relative `(anchor, byte_offset)` (D16).
-    media: Vec<(WordMediaAnchor, usize)>,
+    /// Cell-relative `(anchor, byte_offset, adjacent_caption)` (D16).
+    media: Vec<(WordMediaAnchor, usize, Option<String>)>,
     /// Cell-relative `(formula, byte_offset)` (D16).
     formulas: Vec<(WordFormulaBlock, usize)>,
     hyperlinks: Vec<(usize, usize, String)>,
@@ -1150,7 +1190,7 @@ fn emit_table(table: &WordTable, ctx: &mut AssembleCtx<'_, '_>) {
         .any(|row| row.cells.iter().any(CollectedCell::has_visible_text));
 
     if !any_visible_row {
-        let fallback_offset = (!ctx.text.is_empty()).then_some(ctx.text.len());
+        let fallback_offset = Some(ctx.text.len());
         for row in &collected_rows {
             for cell in &row.cells {
                 register_cell_attachments(cell, fallback_offset, ctx);
@@ -1171,9 +1211,22 @@ fn emit_table(table: &WordTable, ctx: &mut AssembleCtx<'_, '_>) {
     for row in &collected_rows {
         let row_has_text = row.cells.iter().any(CollectedCell::has_visible_text);
         if !row_has_text {
-            let off = Some(ctx.text.len());
+            // D14: Record zero-length structured cell metadata EVEN for pure vertical-merge
+            // continuation rows or empty rows so continuation coordinates & `merged_master`
+            // are never dropped!
+            let anchor_off = ctx.text.len();
             for cell in &row.cells {
-                register_cell_attachments(cell, off, ctx);
+                cell_metas.push(WordTableCellMeta {
+                    row_index: cell.row_index,
+                    col_index: cell.col_index,
+                    row_span: cell.row_span,
+                    col_span: cell.col_span,
+                    merged_master: cell.merged_master,
+                    is_logical_header: row.is_logical_header,
+                    start: anchor_off,
+                    end: anchor_off,
+                });
+                register_cell_attachments(cell, Some(anchor_off), ctx);
             }
             continue;
         }
@@ -1332,10 +1385,10 @@ fn register_cell_attachments(
             byte_offset: base + rel_off,
         });
     }
-    for (anchor, rel_off) in &cell.media {
+    for (anchor, rel_off, nearby_caption) in &cell.media {
         if !anchor.hidden {
             let off = cell_doc_start.map(|b| b + *rel_off);
-            register_image_anchor(anchor, off, None, ctx);
+            register_image_anchor(anchor, off, nearby_caption.as_deref(), ctx);
         }
     }
     for (formula, rel_off) in &cell.formulas {
@@ -1352,10 +1405,13 @@ fn collect_cell_segments(
     block_cursor: &mut traversal::CanonicalBlockCursor<'_>,
     out: &mut CollectedCell,
 ) {
-    for b in blocks {
+    for (block_idx, b) in blocks.iter().enumerate() {
         match b {
             WordBlock::Paragraph(p) => {
                 let bid = block_cursor.next_paragraph_id(p);
+                let nearby_caption = (!p.media.is_empty())
+                    .then(|| detect_adjacent_caption(blocks, block_idx))
+                    .flatten();
                 let leading_trim = p.text.len().saturating_sub(p.text.trim_start().len());
                 let trimmed = p.text.trim();
                 let cell_byte_before = out.current_byte_len();
@@ -1468,7 +1524,7 @@ fn collect_cell_segments(
                             .para_byte_offset
                             .saturating_sub(leading_trim)
                             .min(trimmed.len());
-                    out.media.push((anchor.clone(), rel));
+                    out.media.push((anchor.clone(), rel, nearby_caption.clone()));
                 }
             }
             WordBlock::Table(nested) => {
@@ -1640,7 +1696,7 @@ fn register_image_anchor(
             formula_label: None,
             section_entity_id: None,
             context_span_refs: Vec::new(),
-            location,
+            location: crate::domain::MediaLocation::Word(location),
             render_status,
             source_part: Some(anchor.part_path.clone()),
         },
@@ -1707,7 +1763,7 @@ fn register_formula_occurrence(
             formula_label: formula.label.clone(),
             section_entity_id: None,
             context_span_refs: Vec::new(),
-            location,
+            location: crate::domain::MediaLocation::Word(location),
             render_status,
             source_part: None,
         },
@@ -1717,26 +1773,89 @@ fn register_formula_occurrence(
 }
 
 /// Partition an untitled document's canonical text into non-overlapping `WordUnitKind::Body`
-/// spans aligned on source-part (paragraph/table) boundaries (R3-B1 / T10).
+/// spans respecting complete table and logical row boundaries (R3-B1 / T10 / D15).
+///
+/// Guarantees:
+/// - A whole table fitting within `max_chars` is kept intact in one entity.
+/// - A table exceeding `max_chars` is split strictly BETWEEN whole `row_spans` (NEVER splitting
+///   a fitting table row mid-row across two body entities!).
 fn partition_untitled_body(
     text: &str,
     parts: &[WordSourcePart],
+    tables: &[AssembledTableInfo],
     max_chars: usize,
 ) -> Vec<ByteSpan<usize>> {
     if parts.is_empty() {
         return Vec::new();
     }
-    let mut spans = Vec::new();
-    let mut cur_start = parts[0].range.start;
-    let mut cur_end = parts[0].range.end;
+    let mut top_tables: Vec<&AssembledTableInfo> = tables
+        .iter()
+        .filter(|t| t.parent_cell.is_none() && t.doc_span.end > t.doc_span.start)
+        .collect();
+    top_tables.sort_by_key(|t| (t.doc_span.start, t.doc_span.end));
 
-    for part in &parts[1..] {
-        let candidate_len = utf16_len(&text[cur_start..part.range.end]);
+    // Build ordered atomic partition units: whole tables (when fitting), whole table rows
+    // (when table exceeds `max_chars`), and paragraph/part spans outside tables.
+    let mut units: Vec<ByteSpan<usize>> = Vec::new();
+    let mut t_idx = 0usize;
+    let mut p_idx = 0usize;
+
+    while p_idx < parts.len() {
+        while t_idx < top_tables.len() && top_tables[t_idx].doc_span.end <= parts[p_idx].range.start
+        {
+            t_idx += 1;
+        }
+        if let Some(table) = top_tables.get(t_idx)
+            && parts[p_idx].range.start >= table.doc_span.start
+            && parts[p_idx].range.start < table.doc_span.end
+        {
+            if utf16_len(&text[table.doc_span.clone()]) <= max_chars || table.row_spans.is_empty() {
+                units.push(table.doc_span.clone());
+            } else {
+                for (_, _, rr) in &table.row_spans {
+                    if rr.end > rr.start {
+                        units.push(rr.clone());
+                    }
+                }
+            }
+            while p_idx < parts.len() && parts[p_idx].range.end <= table.doc_span.end {
+                p_idx += 1;
+            }
+            t_idx += 1;
+            continue;
+        }
+        // Group consecutive parts sharing the same `block_id` (same paragraph) outside tables.
+        let bid = parts[p_idx].block_id;
+        let u_start = parts[p_idx].range.start;
+        let mut u_end = parts[p_idx].range.end;
+        p_idx += 1;
+        while p_idx < parts.len() && parts[p_idx].block_id == bid && bid != 0 {
+            if top_tables
+                .get(t_idx)
+                .is_some_and(|t| parts[p_idx].range.start >= t.doc_span.start)
+            {
+                break;
+            }
+            u_end = parts[p_idx].range.end;
+            p_idx += 1;
+        }
+        units.push(u_start..u_end);
+    }
+
+    if units.is_empty() {
+        return Vec::new();
+    }
+
+    let mut spans = Vec::new();
+    let mut cur_start = units[0].start;
+    let mut cur_end = units[0].end;
+    for unit in &units[1..] {
+        let candidate_len = utf16_len(&text[cur_start..unit.end]);
         if candidate_len > max_chars && cur_end > cur_start {
             spans.push(cur_start..cur_end);
-            cur_start = part.range.start;
+            cur_start = unit.start;
         }
-        cur_end = part.range.end;
+        cur_end = unit.end;
     }
     if cur_end > cur_start {
         spans.push(cur_start..cur_end);
@@ -1803,14 +1922,17 @@ fn detect_adjacent_caption(blocks: &[WordBlock], idx: usize) -> Option<String> {
     None
 }
 
-fn looks_like_caption(s: &str) -> bool {
-    let lower = s.trim().to_ascii_lowercase();
+pub(super) fn looks_like_caption(s: &str) -> bool {
+    let t = s.trim();
+    let lower = t.to_ascii_lowercase();
     lower.starts_with("figure ")
         || lower.starts_with("fig.")
         || lower.starts_with("fig ")
+        || lower.starts_with("diagram ")
+        || lower.starts_with("chart ")
         || lower.starts_with("table ")
-        || s.trim().starts_with("图")
-        || s.trim().starts_with("表")
+        || t.starts_with('图')
+        || t.starts_with('表')
 }
 
 /// Format display section breadcrumb (`scope → heading`).
@@ -1823,14 +1945,9 @@ fn format_section_path(scope: Option<&str>, heading: Option<&str>) -> Option<Str
     }
 }
 
-/// Compute a focused UTF-8 byte span around `local_offset` (containing paragraph plus at most
-/// one adjacent paragraph on either side, bounded to `MAX_CONTEXT_SPAN_REF_BYTES` — D16).
-fn focused_context_span(text: &str, local_offset: usize) -> ByteSpan<usize> {
-    if text.is_empty() {
-        return 0..0;
-    }
-    let anchor = clamp_to_char_boundary(text, local_offset.min(text.len()));
-    let mut para_spans: Vec<ByteSpan<usize>> = Vec::new();
+/// Pre-index non-empty `\n\n`-delimited paragraph byte spans ONCE per section (D27).
+fn split_paragraph_spans(text: &str) -> Vec<ByteSpan<usize>> {
+    let mut para_spans = Vec::new();
     let mut cursor = 0usize;
     for chunk in text.split("\n\n") {
         let end = cursor + chunk.len();
@@ -1839,20 +1956,33 @@ fn focused_context_span(text: &str, local_offset: usize) -> ByteSpan<usize> {
         }
         cursor = (end + 2).min(text.len());
     }
+    para_spans
+}
+
+/// Compute a focused UTF-8 byte span around `local_offset` using pre-indexed paragraph spans
+/// and O(log P) binary search (D16 / D27).
+fn focused_context_span_indexed(
+    text: &str,
+    para_spans: &[ByteSpan<usize>],
+    local_offset: usize,
+) -> ByteSpan<usize> {
+    if text.is_empty() {
+        return 0..0;
+    }
     if para_spans.is_empty() {
         return 0..text.len();
     }
-    let target_idx = para_spans
-        .iter()
-        .enumerate()
-        .min_by_key(|(_, span)| {
-            if anchor < span.start {
-                span.start - anchor
-            } else {
-                anchor.saturating_sub(span.end)
-            }
-        })
-        .map_or(0, |(i, _)| i);
+    let anchor = clamp_to_char_boundary(text, local_offset.min(text.len()));
+    let pos = para_spans.partition_point(|span| span.end < anchor);
+    let target_idx = if pos >= para_spans.len() {
+        para_spans.len() - 1
+    } else if pos > 0 {
+        let prev_dist = anchor.saturating_sub(para_spans[pos - 1].end);
+        let cur_dist = para_spans[pos].start.saturating_sub(anchor);
+        if prev_dist < cur_dist { pos - 1 } else { pos }
+    } else {
+        0
+    };
 
     let mut span = para_spans[target_idx].clone();
     if target_idx > 0 {
@@ -1894,9 +2024,15 @@ fn clamp_to_char_boundary_floor(text: &str, mut idx: usize) -> usize {
     idx
 }
 
-/// Rebase structured [`AssembledTableInfo`] records into entity-local [`WordTableMeta`] (D14).
+/// Rebase structured [`AssembledTableInfo`] records into entity-local [`WordTableMeta`] (D14 / D15).
+///
+/// When a long table is partitioned across untitled body entities, any continuation entity whose
+/// span excludes the original logical header rows preserves a bounded `logical_header_text` copy
+/// from `full_text` so continuation chunks retain their vector header prefix without losing header
+/// provenance (D15).
 fn rebase_tables(
     all_tables: &[AssembledTableInfo],
+    full_text: &str,
     span: &ByteSpan<usize>,
     section_len: usize,
 ) -> Vec<WordTableMeta> {
@@ -1918,6 +2054,24 @@ fn rebase_tables(
             let he = (hr.end.min(span.end) - span.start).min(section_len);
             (he > hs).then_some((hs, he))
         });
+        let logical_header_text = if header_range.is_none() {
+            t.header_doc_span.as_ref().and_then(|hr| {
+                let raw = full_text.get(hr.clone())?.trim();
+                if raw.is_empty() {
+                    return None;
+                }
+                let fitted = if utf16_len(raw) <= MAX_TABLE_HEADER_VECTOR_PREFIX_CHARS {
+                    raw.to_owned()
+                } else {
+                    take_utf16(raw, MAX_TABLE_HEADER_VECTOR_PREFIX_CHARS)
+                        .trim_end()
+                        .to_owned()
+                };
+                (!fitted.is_empty()).then_some(fitted)
+            })
+        } else {
+            None
+        };
         let row_ranges = t
             .row_spans
             .iter()
@@ -1954,6 +2108,7 @@ fn rebase_tables(
             start: s,
             end: e,
             header_range,
+            logical_header_text,
             row_ranges,
             cells,
         });
@@ -1985,8 +2140,10 @@ fn word_structure_fragments(
         .collect();
     top_tables.sort_by_key(|t| (t.start, t.end));
 
-    // Fast path: entire entity fits in one fragment with no multi-chunk table header prefix needed.
-    if utf16_len(section_text) <= content_max {
+    // Fast path: entire entity fits in one fragment with no cross-entity table header prefix needed.
+    if utf16_len(section_text) <= content_max
+        && !top_tables.iter().any(|t| t.logical_header_text.is_some())
+    {
         return vec![ExtractedFragment::from_range(Range::Full)];
     }
 
@@ -2010,7 +2167,7 @@ fn word_structure_fragments(
                 );
             }
         }
-        chunk_table_segment(section_text, table, content_max, &mut fragments);
+        chunk_table_segment(section_text, source_map, table, content_max, &mut fragments);
         cursor = table.end;
     }
 
@@ -2060,14 +2217,17 @@ fn make_byte_fragment(
 }
 
 fn single_verified_page_at(source_map: &WordSourceMap, byte_offset: usize) -> Option<u32> {
-    source_map
-        .parts
-        .iter()
-        .find(|p| p.range.start <= byte_offset && byte_offset < p.range.end)
-        .and_then(|p| match &p.location {
+    // D27: `source_map.parts` are strictly sorted by range -> O(log K) lookup instead of linear scan!
+    let idx = source_map.parts.partition_point(|p| p.range.end <= byte_offset);
+    let part = source_map.parts.get(idx)?;
+    if part.range.start <= byte_offset && byte_offset < part.range.end {
+        match &part.location {
             LocalPageLocation::VerifiedSpan { pages, .. } if pages.len() == 1 => Some(pages[0]),
             _ => None,
-        })
+        }
+    } else {
+        None
+    }
 }
 
 #[allow(clippy::too_many_lines)]
@@ -2094,12 +2254,15 @@ fn chunk_prose_segment(
         let p_end = para_cursor + para.len();
         let trimmed = trim_byte_span(section_text, para_cursor..p_end);
         if trimmed.end > trimmed.start {
-            // Check whether verified single-page parts split this paragraph cleanly.
+            // Check whether verified single-page parts split this paragraph cleanly (O(log K) start — D27).
             let mut sub_cursor = trimmed.start;
             let mut last_page = single_verified_page_at(source_map, sub_cursor);
-            for part in &source_map.parts {
-                if part.range.end <= trimmed.start || part.range.start >= trimmed.end {
-                    continue;
+            let part_start_idx = source_map
+                .parts
+                .partition_point(|p| p.range.end <= trimmed.start);
+            for part in &source_map.parts[part_start_idx..] {
+                if part.range.start >= trimmed.end {
+                    break;
                 }
                 let ps = part.range.start.max(trimmed.start);
                 let page = match &part.location {
@@ -2196,35 +2359,55 @@ fn chunk_prose_segment(
 #[allow(clippy::too_many_lines)]
 fn chunk_table_segment(
     section_text: &str,
+    source_map: &WordSourceMap,
     table: &WordTableMeta,
     content_max: usize,
     out: &mut Vec<ExtractedFragment>,
 ) {
     let table_span = table.start..table.end;
+
+    // Bound logical table header `vector_prefix` ONCE per table, supporting both entity-local
+    // `header_range` AND cross-entity `logical_header_text` carried from an earlier partition (D15).
+    let bounded_header_prefix: Option<String> = table
+        .header_range
+        .and_then(|(hs, he)| section_text.get(hs..he))
+        .or(table.logical_header_text.as_deref())
+        .and_then(|raw| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let budget = MAX_TABLE_HEADER_VECTOR_PREFIX_CHARS.min((content_max / 3).max(64));
+            let fitted = if utf16_len(trimmed) <= budget {
+                trimmed.to_owned()
+            } else {
+                take_utf16(trimmed, budget).trim_end().to_owned()
+            };
+            (!fitted.is_empty()).then_some(fitted)
+        });
+
+    let cross_entity_header = table.header_range.is_none() && table.logical_header_text.is_some();
     if utf16_len(&section_text[table_span.clone()]) <= content_max {
-        if let Some(frag) = make_byte_fragment(table_span.start, table_span.end, None) {
+        let prefix = if cross_entity_header {
+            bounded_header_prefix
+        } else {
+            None
+        };
+        if let Some(frag) = make_byte_fragment(table_span.start, table_span.end, prefix) {
             out.push(frag);
         }
         return;
     }
 
-    // Bound logical table header `vector_prefix` ONCE per table before cloning (D15).
-    let bounded_header_prefix: Option<String> = table.header_range.and_then(|(hs, he)| {
-        let raw = section_text.get(hs..he)?.trim();
-        if raw.is_empty() {
-            return None;
-        }
-        let budget = MAX_TABLE_HEADER_VECTOR_PREFIX_CHARS.min((content_max / 3).max(64));
-        let fitted = if utf16_len(raw) <= budget {
-            raw.to_owned()
-        } else {
-            take_utf16(raw, budget).trim_end().to_owned()
-        };
-        (!fitted.is_empty()).then_some(fitted)
-    });
-
     if table.row_ranges.is_empty() {
-        push_fallback_text_fragments(section_text, table_span, content_max, 0, None, out);
+        push_fallback_text_fragments(
+            section_text,
+            table_span,
+            content_max,
+            0,
+            cross_entity_header.then_some(()).and(bounded_header_prefix.as_deref()),
+            out,
+        );
         return;
     }
 
@@ -2260,14 +2443,25 @@ fn chunk_table_segment(
             }
         } else {
             for &(ri, rs, re) in &header_rows {
-                emit_single_table_row(section_text, table, ri, rs, re, content_max, None, out);
+                emit_single_table_row(
+                    section_text,
+                    source_map,
+                    table,
+                    ri,
+                    rs,
+                    re,
+                    content_max,
+                    None,
+                    out,
+                );
             }
         }
     }
 
     // 2. Pack remaining whole body rows strictly AFTER the header (ZERO header duplication in FTS!),
-    //    attaching the bounded `vector_prefix` only to continuation body fragments!
-    let continuation_prefix = if header_rows.is_empty() {
+    //    attaching the bounded `vector_prefix` to continuation body fragments (both intra-entity
+    //    and cross-entity partitioned tables — D15)!
+    let continuation_prefix = if header_rows.is_empty() && !cross_entity_header {
         None
     } else {
         bounded_header_prefix
@@ -2277,6 +2471,7 @@ fn chunk_table_segment(
         if utf16_len(&section_text[row_start..row_end]) > content_max {
             emit_single_table_row(
                 section_text,
+                source_map,
                 table,
                 row_id,
                 row_start,
@@ -2307,10 +2502,12 @@ fn chunk_table_segment(
     }
 }
 
-/// Degrade a single oversized table row: cell spans -> line/UTF-8 fallback (D15).
+/// Degrade a single oversized table row strictly along structural boundaries:
+/// whole row -> whole cells -> cell-internal paragraphs (`block_id` groups) -> UTF-8 boundary (D15).
 #[allow(clippy::too_many_arguments)]
 fn emit_single_table_row(
     section_text: &str,
+    source_map: &WordSourceMap,
     table: &WordTableMeta,
     row_index: u32,
     row_start: usize,
@@ -2348,11 +2545,11 @@ fn emit_single_table_row(
         let cs = row_cells[ci].start;
         let mut ce = row_cells[ci].end;
         if utf16_len(&section_text[cs..ce]) > content_max {
-            push_fallback_text_fragments(
+            emit_oversized_table_cell(
                 section_text,
+                source_map,
                 cs..ce,
                 content_max,
-                0,
                 vector_prefix,
                 out,
             );
@@ -2370,6 +2567,95 @@ fn emit_single_table_row(
             }
         }
         if let Some(frag) = make_byte_fragment(cs, ce, vector_prefix.map(str::to_owned)) {
+            out.push(frag);
+        }
+    }
+}
+
+/// Degrade an oversized table cell by grouping its internal paragraphs (`WordSourcePart::block_id`)
+/// before ever falling back to UTF-8 character splitting (D15).
+fn emit_oversized_table_cell(
+    section_text: &str,
+    source_map: &WordSourceMap,
+    cell_span: ByteSpan<usize>,
+    content_max: usize,
+    vector_prefix: Option<&str>,
+    out: &mut Vec<ExtractedFragment>,
+) {
+    let start_idx = source_map
+        .parts
+        .partition_point(|p| p.range.end <= cell_span.start);
+    let mut cell_paras: Vec<ByteSpan<usize>> = Vec::new();
+    let mut cur_bid: Option<u32> = None;
+    let mut cur_span: Option<ByteSpan<usize>> = None;
+
+    for part in &source_map.parts[start_idx..] {
+        if part.range.start >= cell_span.end {
+            break;
+        }
+        if part.origin == WordFieldOrigin::SyntheticSeparator || part.block_id == 0 {
+            continue;
+        }
+        let s = part.range.start.max(cell_span.start);
+        let e = part.range.end.min(cell_span.end);
+        if s >= e {
+            continue;
+        }
+        if cur_bid == Some(part.block_id) {
+            if let Some(span) = cur_span.as_mut() {
+                span.end = span.end.max(e);
+            }
+        } else {
+            if let Some(done) = cur_span.take() {
+                cell_paras.push(done);
+            }
+            cur_bid = Some(part.block_id);
+            cur_span = Some(s..e);
+        }
+    }
+    if let Some(done) = cur_span.take() {
+        cell_paras.push(done);
+    }
+
+    if cell_paras.len() <= 1 {
+        push_fallback_text_fragments(
+            section_text,
+            cell_span,
+            content_max,
+            0,
+            vector_prefix,
+            out,
+        );
+        return;
+    }
+
+    let mut pi = 0usize;
+    while pi < cell_paras.len() {
+        let p_start = cell_paras[pi].start;
+        let mut p_end = cell_paras[pi].end;
+        if utf16_len(&section_text[p_start..p_end]) > content_max {
+            push_fallback_text_fragments(
+                section_text,
+                p_start..p_end,
+                content_max,
+                0,
+                vector_prefix,
+                out,
+            );
+            pi += 1;
+            continue;
+        }
+        pi += 1;
+        while pi < cell_paras.len() {
+            let next_end = cell_paras[pi].end;
+            if utf16_len(&section_text[p_start..next_end]) <= content_max {
+                p_end = next_end;
+                pi += 1;
+            } else {
+                break;
+            }
+        }
+        if let Some(frag) = make_byte_fragment(p_start, p_end, vector_prefix.map(str::to_owned)) {
             out.push(frag);
         }
     }

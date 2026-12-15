@@ -14,7 +14,7 @@ use zg_ooxml::media::render_preview_image;
 
 use crate::{
     EngineError, EngineResult,
-    domain::{FileId, LocalPageLocation, MediaKind, Workspace},
+    domain::{FileId, LocalPageLocation, MediaKind, MediaLocation, Workspace},
     pipelines::{
         indexed_search::writer::WriterContexts,
         read_access::{ReadSource, acquire_read_source},
@@ -125,7 +125,7 @@ pub struct ReadMediaResult {
     /// Nearby prose context hydrated from the owning entity via `context_span_refs` (D16).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nearby_context: Option<String>,
-    pub location: LocalPageLocation,
+    pub location: MediaLocation,
 }
 
 fn media_error(code: MediaReadErrorCode, message: impl Into<String>) -> EngineError {
@@ -585,7 +585,7 @@ pub(crate) fn context_media_for_entity(
                 caption: m.caption.clone(),
                 formula_linear: m.formula_linear.clone(),
                 formula_label: m.formula_label.clone(),
-                location: m.location.clone(),
+                location: MediaLocation::Word(m.location.clone()),
                 render_status: m.render_status.clone(),
             });
         }
@@ -604,13 +604,13 @@ pub(crate) fn context_media_for_entity(
                 if let Range::Word(wr) = entity.source_range()
                     && !wr.pages.coarse_evidence_pages.is_empty()
                 {
-                    LocalPageLocation::CoarseEvidenceOnly {
+                    MediaLocation::Word(LocalPageLocation::CoarseEvidenceOnly {
                         pages: wr.pages.coarse_evidence_pages.clone(),
                         reason: crate::domain::WordPageUnavailableReason::LocalAlignmentFailed,
-                    }
+                    })
                 } else {
-                    LocalPageLocation::Unavailable {
-                        reason: crate::domain::WordPageUnavailableReason::LayoutEngineUnavailable,
+                    MediaLocation::Unavailable {
+                        reason: "location_unavailable".to_owned(),
                     }
                 }
             },
@@ -757,9 +757,9 @@ mod tests {
             formula_label: None,
             section_entity_id: None,
             context_span_refs: Vec::new(),
-            location: LocalPageLocation::Unavailable {
+            location: MediaLocation::Word(LocalPageLocation::Unavailable {
                 reason: WordPageUnavailableReason::PaginationDisabled,
-            },
+            }),
             render_status: MediaRenderStatus::Ready,
             source_part: None,
         }]);
@@ -1040,9 +1040,9 @@ mod tests {
             formula_label: Some("(9)".to_owned()),
             section_entity_id: Some(entity_id.as_str().to_owned()),
             context_span_refs: std::iter::once(target_off..section_text.len()).collect(),
-            location: LocalPageLocation::Unavailable {
+            location: MediaLocation::Word(LocalPageLocation::Unavailable {
                 reason: WordPageUnavailableReason::PaginationDisabled,
-            },
+            }),
             render_status: MediaRenderStatus::Ready,
             source_part: None,
         }]);

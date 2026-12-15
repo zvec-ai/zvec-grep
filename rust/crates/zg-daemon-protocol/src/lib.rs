@@ -528,10 +528,12 @@ mod tests {
             formula_label: Some("(1)".into()),
             section_path: Some("Physics → Energy".into()),
             nearby_context: Some("Energy equivalence derivation:".into()),
-            location: LocalPageLocation::VerifiedSpan {
-                pages: vec![8],
-                method: WordPageLocatorMethod::DirectLayout,
-            },
+            location: zg_engine::api::context::result::MediaLocation::Word(
+                LocalPageLocation::VerifiedSpan {
+                    pages: vec![8],
+                    method: WordPageLocatorMethod::DirectLayout,
+                },
+            ),
         }));
         let encoded_reply = serde_json::to_value(&reply).expect("serialize read_media reply");
         assert_eq!(encoded_reply["kind"], "read_media");

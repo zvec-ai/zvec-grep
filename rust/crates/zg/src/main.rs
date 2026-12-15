@@ -2163,10 +2163,12 @@ mod query_authorization_tests {
             caption: None,
             formula_linear: None,
             formula_label: None,
-            location: LocalPageLocation::VerifiedSpan {
-                pages: vec![1],
-                method: WordPageLocatorMethod::DirectLayout,
-            },
+            location: zg_engine::api::context::result::MediaLocation::Word(
+                LocalPageLocation::VerifiedSpan {
+                    pages: vec![1],
+                    method: WordPageLocatorMethod::DirectLayout,
+                },
+            ),
             render_status: MediaRenderStatus::Ready,
         };
         let make_item = |rank: usize, path: &str, media: Vec<ContextMediaItem>| ContextItem {
@@ -2240,10 +2242,12 @@ mod query_authorization_tests {
                     formula_label: None,
                     section_path: None,
                     nearby_context: None,
-                    location: LocalPageLocation::VerifiedSpan {
-                        pages: vec![1],
-                        method: WordPageLocatorMethod::DirectLayout,
-                    },
+                    location: zg_engine::api::context::result::MediaLocation::Word(
+                        LocalPageLocation::VerifiedSpan {
+                            pages: vec![1],
+                            method: WordPageLocatorMethod::DirectLayout,
+                        },
+                    ),
                 })
             }
         })

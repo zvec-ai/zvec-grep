@@ -3027,9 +3027,9 @@ mod tests {
                 formula_label: None,
                 section_entity_id: Some("sec-arch-review".to_owned()),
                 context_span_refs: std::iter::once(0..40).collect(),
-                location: LocalPageLocation::Unavailable {
+                location: crate::domain::MediaLocation::Word(LocalPageLocation::Unavailable {
                     reason: WordPageUnavailableReason::LayoutEngineUnavailable,
-                },
+                }),
                 render_status: MediaRenderStatus::Ready,
                 source_part: Some(format!("word/media/chart_{i}.png")),
             });
@@ -3176,9 +3176,9 @@ mod tests {
                 formula_label: Some(format!("({i})")),
                 section_entity_id: Some("sec-formulas".to_owned()),
                 context_span_refs: std::iter::once(0..40).collect(),
-                location: LocalPageLocation::Unavailable {
+                location: crate::domain::MediaLocation::Word(LocalPageLocation::Unavailable {
                     reason: WordPageUnavailableReason::LayoutEngineUnavailable,
-                },
+                }),
                 render_status: MediaRenderStatus::Ready,
                 source_part: None,
             });
@@ -3329,9 +3329,9 @@ mod tests {
                 formula_label: None,
                 section_entity_id: Some("sec-topo".to_owned()),
                 context_span_refs: Vec::new(),
-                location: LocalPageLocation::Unavailable {
+                location: crate::domain::MediaLocation::Word(LocalPageLocation::Unavailable {
                     reason: WordPageUnavailableReason::LayoutEngineUnavailable,
-                },
+                }),
                 render_status: MediaRenderStatus::Ready,
                 source_part: Some(format!("word/media/topo_{i}.png")),
             });

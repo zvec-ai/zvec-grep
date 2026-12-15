@@ -576,9 +576,11 @@ fn t30_freshness_stays_fresh_when_word_extraction_warnings_exist() {
         render_status: MediaRenderStatus::Failed {
             reason: "unsupported macro".into(),
         },
-        location: LocalPageLocation::Unavailable {
-            reason: WordPageUnavailableReason::LayoutEngineUnavailable,
-        },
+        location: zg_engine::api::context::result::MediaLocation::Word(
+            LocalPageLocation::Unavailable {
+                reason: WordPageUnavailableReason::LayoutEngineUnavailable,
+            },
+        ),
         handle: None,
     });
 

@@ -2704,14 +2704,21 @@ fn reply_has_media(reply: &ContextResult) -> bool {
             .any(|group| group.items.iter().any(|item| !item.media.is_empty()))
 }
 
-fn format_media_location(location: &zg_engine::api::context::result::LocalPageLocation) -> String {
-    let agg = location.to_aggregate();
-    zg_cli::format_word_pages(
-        &agg.verified_pages,
-        &agg.coarse_evidence_pages,
-        agg.completeness,
-        &agg.unavailable_reasons,
-    )
+fn format_media_location(location: &zg_engine::api::context::result::MediaLocation) -> String {
+    match location {
+        zg_engine::api::context::result::MediaLocation::Word(loc) => {
+            let agg = loc.to_aggregate();
+            zg_cli::format_word_pages(
+                &agg.verified_pages,
+                &agg.coarse_evidence_pages,
+                agg.completeness,
+                &agg.unavailable_reasons,
+            )
+        }
+        zg_engine::api::context::result::MediaLocation::Unavailable { reason } => {
+            format!("unavailable ({reason})")
+        }
+    }
 }
 
 fn media_result_to_tool_result(media: &ReadMediaResult) -> CallToolResult {

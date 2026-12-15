@@ -1459,3 +1459,400 @@ fn d01_strict_monotonic_anchors_two_anchor_inversion_same_page_dup_and_list_mark
         .into_aggregate();
     assert_eq!(body2_agg.verified_pages, vec![1]);
 }
+
+#[tokio::test]
+async fn d14_single_column_vmerge_continue_row_preserves_cell_metadata() {
+    // D14 counterexample: 1-column table where Row 1 is a pure empty `vMerge continue` row.
+    // Its structured `WordTableCellMeta` MUST still be preserved with `merged_master == Some((0, 0))`!
+    let doc_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:tbl>
+      <w:tr>
+        <w:tc><w:tcPr><w:vMerge w:val="restart"/></w:tcPr><w:p><w:r><w:t>VerticalMaster</w:t></w:r></w:p></w:tc>
+      </w:tr>
+      <w:tr>
+        <w:tc><w:tcPr><w:vMerge/></w:tcPr><w:p/></w:tc>
+      </w:tr>
+      <w:tr>
+        <w:tc><w:p><w:r><w:t>RowTwoValue</w:t></w:r></w:p></w:tc>
+      </w:tr>
+    </w:tbl>
+  </w:body>
+</w:document>"#;
+    let bytes = build_docx(doc_xml, None, None, &[]);
+    let svc = WordExtractionService::with_ports(
+        Arc::new(DisabledWordPaginator),
+        Arc::new(LatexRustFormulaRenderer::new()),
+    );
+    let WordPrepareOutcome::Prepared(prepared) = svc
+        .prepare(
+            &SourcePath::new("vmerge_single_col.docx").expect("path"),
+            bytes,
+            false,
+            None,
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("prepare")
+    else {
+        panic!("expected prepared");
+    };
+    let out = extract_word(&prepared, ChunkOptions::default(), false).expect("extract");
+    let Some(EntityMetadata::Word(meta)) = out.fragments[0].metadata.as_ref() else {
+        panic!("expected word metadata");
+    };
+    assert_eq!(meta.tables.len(), 1);
+    let tbl = &meta.tables[0];
+    let master = tbl
+        .cells
+        .iter()
+        .find(|c| c.row_index == 0 && c.col_index == 0)
+        .expect("master cell");
+    assert_eq!(master.row_span, 2);
+    assert_eq!(master.merged_master, None);
+
+    let cont = tbl
+        .cells
+        .iter()
+        .find(|c| c.row_index == 1 && c.col_index == 0)
+        .expect("D14: pure vMerge continue row cell metadata MUST be preserved");
+    assert_eq!(cont.merged_master, Some((0, 0)));
+    assert_eq!(cont.start, cont.end);
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn d15_untitled_long_table_row_partition_cross_entity_header_and_cell_para_split() {
+    // D15 counterexample:
+    // 1. Untitled document with a long table that exceeds one `Body` partition budget ->
+    //    must split strictly on whole row boundaries and propagate `logical_header_text` +
+    //    `vector_prefix` into continuation `Body` entities!
+    // 2. Oversized table cell with 3 distinct paragraphs -> must degrade along cell-internal
+    //    paragraph (`block_id`) boundaries before arbitrary UTF-8 byte chopping!
+    let mut rows = String::from(
+        r"<w:tr><w:trPr><w:tblHeader/></w:trPr>
+            <w:tc><w:p><w:r><w:t>ServiceKey</w:t></w:r></w:p></w:tc>
+            <w:tc><w:p><w:r><w:t>OwnerTeam</w:t></w:r></w:p></w:tc>
+          </w:tr>",
+    );
+    for i in 0..14 {
+        use std::fmt::Write as _;
+        let _ = write!(
+            rows,
+            r"<w:tr>
+                <w:tc><w:p><w:r><w:t>svc-{i:02}</w:t></w:r></w:p></w:tc>
+                <w:tc><w:p><w:r><w:t>platform-reliability-team-{i:02}</w:t></w:r></w:p></w:tc>
+              </w:tr>"
+        );
+    }
+    // Add one row with an oversized 3-paragraph cell (> 96 chars total, each paragraph < 60 chars).
+    rows.push_str(
+        r"<w:tr>
+            <w:tc><w:p><w:r><w:t>svc-big</w:t></w:r></w:p></w:tc>
+            <w:tc>
+              <w:p><w:r><w:t>AlphaCellPara first distinct note here.</w:t></w:r></w:p>
+              <w:p><w:r><w:t>BetaCellPara second distinct note here.</w:t></w:r></w:p>
+              <w:p><w:r><w:t>GammaCellPara third distinct note here.</w:t></w:r></w:p>
+            </w:tc>
+          </w:tr>",
+    );
+    let doc_xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p><w:r><w:t>Untitled table preface paragraph.</w:t></w:r></w:p>
+    <w:tbl>{rows}</w:tbl>
+  </w:body>
+</w:document>"#
+    );
+    let bytes = build_docx(&doc_xml, None, None, &[]);
+    let svc = WordExtractionService::with_ports(
+        Arc::new(DisabledWordPaginator),
+        Arc::new(LatexRustFormulaRenderer::new()),
+    );
+    let WordPrepareOutcome::Prepared(prepared) = svc
+        .prepare(
+            &SourcePath::new("untitled_long_table.docx").expect("path"),
+            bytes,
+            false,
+            None,
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("prepare")
+    else {
+        panic!("expected prepared");
+    };
+    let out = extract_word(
+        &prepared,
+        ChunkOptions {
+            max_chunk_chars: Some(96),
+            chunk_overlap_chars: Some(0),
+        },
+        false,
+    )
+    .expect("extract");
+
+    let body_entities: Vec<_> = out
+        .fragments
+        .iter()
+        .filter(|e| {
+            matches!(
+                &e.metadata,
+                Some(EntityMetadata::Word(w)) if w.unit_kind == WordUnitKind::Body
+            )
+        })
+        .collect();
+    assert!(
+        body_entities.len() >= 2,
+        "D15: untitled long table must partition into >=2 Body entities, got {}",
+        body_entities.len()
+    );
+
+    let mut saw_continuation_header_prefix = false;
+    let mut saw_para_aligned_big_cell = false;
+    for ent in &body_entities {
+        let Content::Text(ref text) = ent.content else {
+            panic!("text");
+        };
+        let Some(EntityMetadata::Word(ref meta)) = ent.metadata else {
+            panic!("word meta");
+        };
+        for tbl in &meta.tables {
+            // Every row in every partition must remain a complete row (`| ... |`), NEVER split mid-row!
+            for &(_, _, rs, re) in &tbl.row_ranges {
+                let row_slice = &text[rs..re];
+                assert!(
+                    row_slice.starts_with("| ") && row_slice.ends_with(" |"),
+                    "D15: table row split mid-row across Body partitions: {row_slice:?}"
+                );
+            }
+            if tbl.header_range.is_none() && !tbl.row_ranges.is_empty() {
+                let hdr = tbl
+                    .logical_header_text
+                    .as_deref()
+                    .expect("D15: continuation Body entity MUST retain logical_header_text");
+                assert!(hdr.contains("ServiceKey") && hdr.contains("OwnerTeam"));
+                if ent.fragments.iter().any(|f| {
+                    f.vector_prefix
+                        .as_deref()
+                        .is_some_and(|p| p.contains("ServiceKey") && p.contains("OwnerTeam"))
+                }) {
+                    saw_continuation_header_prefix = true;
+                }
+            }
+        }
+        if text.contains("AlphaCellPara") {
+            // Check fragments covering the oversized 3-paragraph cell: each paragraph must stay
+            // intact inside a fragment (not chopped mid-token by raw UTF-8 splitting!).
+            let frag_slices: Vec<&str> = ent
+                .fragments
+                .iter()
+                .filter_map(|f| match f.range {
+                    Range::Byte(ref r) => {
+                        let s = usize::try_from(r.start_offset()).ok()?;
+                        let e = usize::try_from(r.end_offset()).ok()?;
+                        text.get(s..e)
+                    }
+                    _ => Some(text.as_str()),
+                })
+                .collect();
+            assert!(
+                frag_slices.iter().any(|s| s.contains("AlphaCellPara first distinct note here."))
+                    && frag_slices.iter().any(|s| s.contains("BetaCellPara second distinct note here."))
+                    && frag_slices.iter().any(|s| s.contains("GammaCellPara third distinct note here.")),
+                "D15: oversized multi-paragraph cell must degrade along paragraph boundaries: {frag_slices:?}"
+            );
+            saw_para_aligned_big_cell = true;
+        }
+    }
+    assert!(
+        saw_continuation_header_prefix,
+        "D15: continuation Body entity fragments must carry logical header vector_prefix"
+    );
+    assert!(
+        saw_para_aligned_big_cell,
+        "D15: expected to verify oversized multi-paragraph table cell"
+    );
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn d16_table_cell_caption_and_document_start_media_ownership() {
+    let png = sample_png_bytes();
+    // Case A + B combined:
+    // - Document starts at byte 0 with a standalone image paragraph BEFORE any text, followed by
+    //   "Figure 1: System Overview" -> must attach to section/body entity 0 with caption & context span!
+    // - Table cell contains an image paragraph followed by "图 2 内部部署结构" inside the SAME cell ->
+    //   must bind caption onto the table-cell image occurrence!
+    let doc_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+            xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+            xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
+            xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+            xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture">
+  <w:body>
+    <w:p><w:r><w:drawing><wp:inline><wp:docPr id="1" name="LeadImg"/>
+      <a:graphic><a:graphicData><pic:pic><pic:blipFill><a:blip r:embed="rIdImg1"/></pic:blipFill></pic:pic></a:graphicData></a:graphic>
+    </wp:inline></w:drawing></w:r></w:p>
+    <w:p><w:r><w:t>Figure 1: System Overview</w:t></w:r></w:p>
+    <w:tbl>
+      <w:tr>
+        <w:tc>
+          <w:p><w:r><w:drawing><wp:inline><wp:docPr id="2" name="CellImg"/>
+            <a:graphic><a:graphicData><pic:pic><pic:blipFill><a:blip r:embed="rIdImg2"/></pic:blipFill></pic:pic></a:graphicData></a:graphic>
+          </wp:inline></w:drawing></w:r></w:p>
+          <w:p><w:r><w:t>图 2 内部部署结构</w:t></w:r></w:p>
+        </w:tc>
+      </w:tr>
+    </w:tbl>
+  </w:body>
+</w:document>"#;
+    let rels = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rIdImg1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/lead.png"/>
+  <Relationship Id="rIdImg2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/cell.png"/>
+</Relationships>"#;
+    let bytes = build_docx(
+        doc_xml,
+        None,
+        Some(rels),
+        &[("word/media/lead.png", &png), ("word/media/cell.png", &png)],
+    );
+    let svc = WordExtractionService::with_ports(
+        Arc::new(DisabledWordPaginator),
+        Arc::new(LatexRustFormulaRenderer::new()),
+    );
+    let WordPrepareOutcome::Prepared(prepared) = svc
+        .prepare(
+            &SourcePath::new("leading_and_cell_media.docx").expect("path"),
+            bytes,
+            false,
+            None,
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("prepare")
+    else {
+        panic!("expected prepared");
+    };
+    let out = extract_word(&prepared, ChunkOptions::default(), false).expect("extract");
+    assert_eq!(out.media_occurrences.len(), 2);
+
+    // Leading image at document start (offset 0) MUST bind to body entity 0 and capture forward caption!
+    let lead_occ = &out.media_occurrences[0];
+    assert_eq!(
+        lead_occ.caption.as_deref(),
+        Some("Figure 1: System Overview")
+    );
+    assert!(
+        !lead_occ.context_span_refs.is_empty(),
+        "D16: leading image at offset 0 must bind context_span_refs to body entity 0"
+    );
+
+    // Table-cell image MUST bind adjacent Chinese caption inside the same cell!
+    let cell_occ = &out.media_occurrences[1];
+    assert_eq!(
+        cell_occ.caption.as_deref(),
+        Some("图 2 内部部署结构"),
+        "D16: table cell image must capture adjacent cell caption"
+    );
+
+    // Body entity 0 must attach BOTH media occurrences!
+    let body_ent = out
+        .fragments
+        .iter()
+        .find(|e| matches!(&e.metadata, Some(EntityMetadata::Word(w)) if w.unit_kind == WordUnitKind::Body))
+        .expect("body entity");
+    let Some(EntityMetadata::Word(body_meta)) = body_ent.metadata.as_ref() else {
+        panic!("word meta");
+    };
+    assert_eq!(
+        body_meta.attached_media.len(),
+        2,
+        "D16: both leading image and table-cell image must attach to enclosing body entity"
+    );
+
+    // Text-only mode must emit retrieval-only proxies for both captioned images!
+    let proxy_texts: Vec<&str> = out
+        .fragments
+        .iter()
+        .filter_map(|e| match (&e.metadata, &e.content) {
+            (Some(EntityMetadata::Word(w)), Content::Text(t)) if w.retrieval_only => {
+                Some(t.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(proxy_texts.iter().any(|t| t.contains("Figure 1: System Overview")));
+    assert!(proxy_texts.iter().any(|t| t.contains("图 2 内部部署结构")));
+
+    // Case C: Pure image-only document (no text anywhere) still emits 0 text entities & stays FileRoot!
+    let img_only_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+            xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+            xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
+            xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+            xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture">
+  <w:body>
+    <w:p><w:r><w:drawing><wp:inline><wp:docPr id="1" name="OnlyImg"/>
+      <a:graphic><a:graphicData><pic:pic><pic:blipFill><a:blip r:embed="rIdImg1"/></pic:blipFill></pic:pic></a:graphicData></a:graphic>
+    </wp:inline></w:drawing></w:r></w:p>
+  </w:body>
+</w:document>"#;
+    let img_only_bytes = build_docx(
+        img_only_xml,
+        None,
+        Some(rels),
+        &[("word/media/lead.png", &png)],
+    );
+    let WordPrepareOutcome::Prepared(prep_only) = svc
+        .prepare(
+            &SourcePath::new("img_only.docx").expect("path"),
+            img_only_bytes,
+            false,
+            None,
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("prepare only")
+    else {
+        panic!("expected prepared");
+    };
+    let out_only = extract_word(&prep_only, ChunkOptions::default(), false).expect("extract only");
+    assert!(out_only.fragments.is_empty());
+    assert_eq!(out_only.media_occurrences.len(), 1);
+    assert_eq!(out_only.media_occurrences[0].section_entity_id, None);
+    assert!(out_only.media_occurrences[0].context_span_refs.is_empty());
+}
+
+#[test]
+fn d27_media_location_format_neutral_round_trip() {
+    use crate::domain::{MediaLocation, WordPageLocatorMethod};
+
+    let word_loc = MediaLocation::Word(LocalPageLocation::VerifiedSpan {
+        pages: vec![3],
+        method: WordPageLocatorMethod::DirectLayout,
+    });
+    let json = serde_json::to_string(&word_loc).expect("serialize");
+    let decoded: MediaLocation = serde_json::from_str(&json).expect("deserialize");
+    assert_eq!(decoded, word_loc);
+    assert!(decoded.as_word().is_some());
+    assert_eq!(
+        decoded.to_word_aggregate().expect("agg").verified_pages,
+        vec![3]
+    );
+
+    let unavail = MediaLocation::Unavailable {
+        reason: "non_word_format".to_owned(),
+    };
+    let decoded_u: MediaLocation =
+        serde_json::from_str(&serde_json::to_string(&unavail).expect("ser")).expect("de");
+    assert_eq!(decoded_u, unavail);
+    assert!(decoded_u.as_word().is_none());
+}

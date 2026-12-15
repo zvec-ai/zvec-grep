@@ -338,9 +338,9 @@ mod tests {
             formula_label: None,
             section_entity_id: None,
             context_span_refs: Vec::new(),
-            location: LocalPageLocation::Unavailable {
+            location: crate::domain::MediaLocation::Word(LocalPageLocation::Unavailable {
                 reason: WordPageUnavailableReason::PaginationDisabled,
-            },
+            }),
             render_status: MediaRenderStatus::Ready,
             source_part: None,
         }]);

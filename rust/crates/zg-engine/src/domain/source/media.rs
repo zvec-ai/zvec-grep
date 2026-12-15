@@ -15,6 +15,39 @@ use crate::{EngineError, EngineResult};
 
 use super::word::LocalPageLocation;
 
+/// Format-neutral location discriminator for persisted and returned media occurrences (D27).
+///
+/// Decouples shared media metadata and read APIs from Word-specific pagination types so future
+/// Office formats (`PowerPoint` slides, Excel sheet ranges) extend this enum without breaking
+/// the common media layer.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "format", rename_all = "snake_case")]
+pub enum MediaLocation {
+    Word(LocalPageLocation),
+    Unavailable { reason: String },
+}
+
+impl MediaLocation {
+    #[must_use]
+    pub const fn as_word(&self) -> Option<&LocalPageLocation> {
+        match self {
+            Self::Word(loc) => Some(loc),
+            Self::Unavailable { .. } => None,
+        }
+    }
+
+    #[must_use]
+    pub fn to_word_aggregate(&self) -> Option<super::word::PageLocateAggregate> {
+        self.as_word().map(LocalPageLocation::to_aggregate)
+    }
+}
+
+impl From<LocalPageLocation> for MediaLocation {
+    fn from(value: LocalPageLocation) -> Self {
+        Self::Word(value)
+    }
+}
+
 /// Kind of embedded visual media extracted from a rich document (Word, `PowerPoint`, Excel).
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -65,7 +98,7 @@ pub struct MediaOccurrence {
     pub section_entity_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub context_span_refs: Vec<Range<usize>>,
-    pub location: LocalPageLocation,
+    pub location: MediaLocation,
     pub render_status: MediaRenderStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_part: Option<String>,

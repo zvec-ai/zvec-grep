@@ -180,13 +180,20 @@ pub(crate) fn write_media_line(
     } else {
         format!(" {desc}")
     };
-    let agg = media.location.to_aggregate();
-    let pages = format_word_pages(
-        &agg.verified_pages,
-        &agg.coarse_evidence_pages,
-        agg.completeness,
-        &agg.unavailable_reasons,
-    );
+    let pages = match &media.location {
+        zg_engine::api::context::result::MediaLocation::Word(loc) => {
+            let agg = loc.to_aggregate();
+            format_word_pages(
+                &agg.verified_pages,
+                &agg.coarse_evidence_pages,
+                agg.completeness,
+                &agg.unavailable_reasons,
+            )
+        }
+        zg_engine::api::context::result::MediaLocation::Unavailable { reason } => {
+            format!("unavailable ({reason})")
+        }
+    };
     let handle_tail = media
         .handle
         .as_deref()

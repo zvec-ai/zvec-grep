@@ -2034,10 +2034,12 @@ mod output_tests {
             formula_linear: Some("x^2 + y^2 = r^2".into()),
             formula_label: Some("(1)".into()),
             render_status: MediaRenderStatus::Ready,
-            location: LocalPageLocation::VerifiedSpan {
-                pages: vec![9],
-                method: WordPageLocatorMethod::DirectLayout,
-            },
+            location: zg_engine::api::context::result::MediaLocation::Word(
+                LocalPageLocation::VerifiedSpan {
+                    pages: vec![9],
+                    method: WordPageLocatorMethod::DirectLayout,
+                },
+            ),
             handle: Some("zgmv1.signed.handle".into()),
         }];
 
@@ -2172,10 +2174,12 @@ mod output_tests {
             caption: Some(format!("Caption {occ}")),
             formula_linear: None,
             formula_label: None,
-            location: LocalPageLocation::VerifiedSpan {
-                pages: vec![9],
-                method: WordPageLocatorMethod::DirectLayout,
-            },
+            location: zg_engine::api::context::result::MediaLocation::Word(
+                LocalPageLocation::VerifiedSpan {
+                    pages: vec![9],
+                    method: WordPageLocatorMethod::DirectLayout,
+                },
+            ),
             render_status: MediaRenderStatus::Ready,
         };
 

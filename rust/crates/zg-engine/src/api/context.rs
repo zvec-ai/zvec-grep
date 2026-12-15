@@ -369,9 +369,9 @@ pub mod options {
 /// Values returned by [`crate::ZvecGrep::context`].
 pub mod result {
     pub use crate::domain::{
-        CodeMetadata, EntityMetadata, LocalPageLocation, MarkdownMetadata, MediaRenderStatus,
-        PageLocateAggregate, WordAttachedMedia, WordDocumentPaginationStatus, WordFieldOrigin,
-        WordMediaKind, WordMetadata, WordPageCompleteness, WordPageLocatorMethod,
+        CodeMetadata, EntityMetadata, LocalPageLocation, MarkdownMetadata, MediaLocation,
+        MediaRenderStatus, PageLocateAggregate, WordAttachedMedia, WordDocumentPaginationStatus,
+        WordFieldOrigin, WordMediaKind, WordMetadata, WordPageCompleteness, WordPageLocatorMethod,
         WordPageUnavailableReason, WordUnitKind,
     };
 
@@ -678,7 +678,7 @@ pub mod result {
         pub formula_linear: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub formula_label: Option<String>,
-        pub location: LocalPageLocation,
+        pub location: MediaLocation,
         pub render_status: MediaRenderStatus,
     }
 

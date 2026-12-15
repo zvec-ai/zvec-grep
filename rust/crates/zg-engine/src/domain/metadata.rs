@@ -373,6 +373,10 @@ pub struct WordTableMeta {
     /// Entity-local UTF-8 byte range of contiguous logical header rows (if any).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub header_range: Option<(usize, usize)>,
+    /// Bounded logical header text carried across entity partitions when a long table spans
+    /// multiple untitled body entities so continuation fragments retain vector header context (D15).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logical_header_text: Option<String>,
     /// Entity-local rendered row ranges `(row_index, is_logical_header, start, end)`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub row_ranges: Vec<(u32, bool, usize, usize)>,

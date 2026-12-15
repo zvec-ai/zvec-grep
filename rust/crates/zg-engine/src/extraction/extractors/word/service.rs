@@ -321,17 +321,6 @@ fn collect_formulas(doc: &WordDocument, out: &mut Vec<WordFormulaBlock>) {
 }
 
 fn collect_semantic_media_parts(doc: &WordDocument) -> HashSet<String> {
-    fn looks_like_caption(text: &str) -> bool {
-        let t = text.trim();
-        let lower = t.to_ascii_lowercase();
-        lower.starts_with("figure ")
-            || lower.starts_with("fig.")
-            || lower.starts_with("fig ")
-            || lower.starts_with("diagram ")
-            || lower.starts_with("chart ")
-            || t.starts_with('图')
-    }
-
     fn visit(blocks: &[WordBlock], out: &mut HashSet<String>) {
         for (i, b) in blocks.iter().enumerate() {
             match b {
@@ -341,10 +330,10 @@ fn collect_semantic_media_parts(doc: &WordDocument) -> HashSet<String> {
                             .checked_sub(1)
                             .and_then(|idx| blocks.get(idx))
                             .is_some_and(|prev| {
-                                matches!(prev, WordBlock::Paragraph(pp) if looks_like_caption(&pp.text))
+                                matches!(prev, WordBlock::Paragraph(pp) if super::looks_like_caption(&pp.text))
                             })
                             || blocks.get(i + 1).is_some_and(|next| {
-                                matches!(next, WordBlock::Paragraph(np) if looks_like_caption(&np.text))
+                                matches!(next, WordBlock::Paragraph(np) if super::looks_like_caption(&np.text))
                             });
                         for anchor in &p.media {
                             if !anchor.hidden
