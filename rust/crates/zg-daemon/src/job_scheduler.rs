@@ -17,7 +17,7 @@ use uuid::Uuid;
 use zg_engine::{
     EngineError, ErrorReport,
     api::index::{IndexOptions, IndexResult, options::ScanRulesUpdate},
-    api::info::InfoOptions,
+    api::info::{DropResult, InfoOptions},
 };
 
 const MAX_PERSISTED_ERROR_CHARS: usize = 512;
@@ -29,8 +29,8 @@ const MAX_RETAINED_FINISHED_JOBS: usize = 256;
 pub(crate) trait IndexExecutor: Send + Sync {
     async fn index(&self, options: IndexOptions) -> Result<IndexResult, EngineError>;
 
-    async fn drop_index(&self, _options: InfoOptions) -> Result<bool, EngineError> {
-        Ok(false)
+    async fn drop_index(&self, _options: InfoOptions) -> Result<DropResult, EngineError> {
+        Ok(false.into())
     }
 }
 
@@ -153,6 +153,7 @@ struct ScheduledJob {
     options: Mutex<Option<IndexOptions>>,
     cancellation: CancellationToken,
     explicit_fts: bool,
+    storage_directory: Option<PathBuf>,
     shared: AtomicBool,
     result: Mutex<Option<IndexResult>>,
     finished: AtomicBool,
@@ -214,6 +215,11 @@ impl IndexJobScheduler {
             if !tail.cancellation.is_cancelled()
                 && !tail.explicit_fts
                 && !has_fts_update(&options)
+                && tail.storage_directory
+                    == options
+                        .expected_index_dir
+                        .clone()
+                        .or_else(|| options.index_dir.clone())
                 && (!needs_followup || snapshot.state == JobState::Queued)
             {
                 // Once another caller relies on a job, request cancellation must not stop it.
@@ -462,6 +468,10 @@ fn create_job(
             error: None,
         }),
         explicit_fts: has_fts_update(&options),
+        storage_directory: options
+            .expected_index_dir
+            .clone()
+            .or_else(|| options.index_dir.clone()),
         options: Mutex::new(Some(options)),
         cancellation: CancellationToken::new(),
         shared: AtomicBool::new(reason == JobReason::Watch),
@@ -2406,6 +2416,7 @@ mod tests {
     #[test]
     fn merged_refresh_preserves_target_scoped_once_consent() {
         let target = zg_engine::authorization::IndexAuthorization {
+            index_dir: None,
             root: std::env::temp_dir(),
             workspace_roots: vec![std::env::temp_dir()],
             model: "qwen/text-embedding-v4".into(),

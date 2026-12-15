@@ -185,16 +185,12 @@ fn status_shows_only_four_fields_and_respects_explicit_color_policy() {
         .lines()
         .filter_map(|line| line.strip_prefix("  "))
         .filter(|line| !line.starts_with(' '))
-        .filter_map(|line| line.split_whitespace().next())
+        .filter_map(|line| line.get(..12).map(str::trim_end))
         .collect::<Vec<_>>();
-    assert_eq!(fields, ["Coverage", "Embedding", "FTS", "Storage"]);
+    assert_eq!(fields, ["Coverage", "Embedding", "FTS", "Index dir"]);
     assert!(plain.contains("  Embedding   Not configured\n"), "{plain}");
     assert!(plain.contains("  FTS         Not configured\n"), "{plain}");
-    let storage = std::path::Path::new(".zvec-grep").join("index");
-    assert!(
-        plain.contains(&format!("\n  Storage     {}", storage.display())),
-        "{plain}"
-    );
+    assert!(plain.contains("\n  Index dir   .zvec-grep\n"), "{plain}");
     assert!(!plain.contains("\u{1b}["), "{plain}");
     assert!(!plain.contains("Root:"), "{plain}");
     assert!(!plain.contains("Index path:"), "{plain}");
@@ -213,11 +209,11 @@ fn status_shows_only_four_fields_and_respects_explicit_color_policy() {
     let colored = run("always", true);
     assert!(colored.contains("index not configured"), "{colored:?}");
     assert!(
-        colored.contains(&format!("\u{1b}[36m{}\u{1b}[0m", storage.display())),
+        colored.contains("\u{1b}[36m.zvec-grep\u{1b}[0m"),
         "{colored:?}"
     );
     assert!(
-        colored.contains("\u{1b}[2mStorage     \u{1b}[0m"),
+        colored.contains("\u{1b}[2mIndex dir   \u{1b}[0m"),
         "{colored:?}"
     );
     assert!(
