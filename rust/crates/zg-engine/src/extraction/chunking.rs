@@ -1,21 +1,14 @@
-use crate::utils::utf16_len;
-
-use super::ExtractedEntityFragment;
 use crate::domain::{ByteRange, Range};
-use crate::utils::{byte_offset_at_utf16_ceil, byte_offset_at_utf16_floor};
+use crate::utils::{byte_offset_at_utf16_ceil, byte_offset_at_utf16_floor, utf16_len};
 
 /// Select exact source ranges, retaining delimiters and surrounding whitespace.
 /// Whitespace-only ranges remain in the entity without creating embedding inputs.
-pub(super) fn text_fragments(
-    text: &str,
-    max_chars: usize,
-    overlap_chars: usize,
-) -> Vec<ExtractedEntityFragment> {
+pub(super) fn text_fragments(text: &str, max_chars: usize, overlap_chars: usize) -> Vec<Range> {
     if text.trim().is_empty() {
         return Vec::new();
     }
     if utf16_len(text) <= max_chars {
-        return vec![ExtractedEntityFragment { range: Range::Full }];
+        return vec![Range::Full];
     }
     let mut fragments = Vec::new();
     let mut start = 0;
@@ -33,11 +26,9 @@ pub(super) fn text_fragments(
         }
         let end = start + count;
         if !text[start..end].trim().is_empty() {
-            fragments.push(ExtractedEntityFragment {
-                range: Range::Byte(
-                    ByteRange::new(start as u64, end as u64).expect("ordered byte offsets"),
-                ),
-            });
+            fragments.push(Range::Byte(
+                ByteRange::new(start as u64, end as u64).expect("ordered byte offsets"),
+            ));
         }
         if end == text.len() {
             break;

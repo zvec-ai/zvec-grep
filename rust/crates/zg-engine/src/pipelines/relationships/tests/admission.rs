@@ -275,6 +275,7 @@ async fn relationship_queries_never_borrow_unpublished_generations() {
             Some(uuid::Uuid::new_v4().to_string()),
             1,
             1,
+            manifest.model_cache_dir().map(ToOwned::to_owned),
             manifest.index().clone(),
         )
         .expect("unpublished workspace");
@@ -364,13 +365,14 @@ async fn disabled_workspaces_reject_old_graphs_before_read_admission() {
         manifest.storage_generation().map(str::to_owned),
         1,
         1,
+        manifest.model_cache_dir().map(ToOwned::to_owned),
         IndexState::Enabled(Box::new(
             IndexDescriptor::new(
-                schema(),
-                BTreeMap::new(),
-                BTreeMap::new(),
-                false,
                 FtsConfig::default(),
+                BTreeMap::new(),
+                BTreeMap::new(),
+                schema(),
+                false,
             )
             .expect("graph-disabled descriptor"),
         )),

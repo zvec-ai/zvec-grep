@@ -191,7 +191,7 @@ fn prepare_writer_context(
     writer: &super::writer::WriterSession,
 ) -> Result<Option<Vec<ModelRuntimeLease>>, EngineError> {
     let workspace = &writer.workspace;
-    let acquired = if uses_vectors(request) {
+    let acquired = if request.uses_vectors() {
         let schema = workspace
             .index()
             .descriptor()
@@ -222,20 +222,13 @@ fn prepare_writer_context(
     Ok(Some(acquired))
 }
 
-fn uses_vectors(request: &super::context::NormalizedContextRequest) -> bool {
-    request
-        .routes
-        .iter()
-        .any(|route| route.mode == crate::api::context::options::ContextRouteMode::Vector)
-}
-
 fn query_models(
     models: &ModelRuntimeManager,
     workspace: &Workspace,
     options: &ContextOptions,
     request: &super::context::NormalizedContextRequest,
 ) -> Result<Vec<ModelRuntimeLease>, EngineError> {
-    if !uses_vectors(request) {
+    if !request.uses_vectors() {
         return Ok(Vec::new());
     }
     let model = acquire_search_model(models, workspace, options)?;
@@ -346,7 +339,7 @@ fn search_model_request(
     let runtime = workspace
         .index()
         .descriptor()
-        .and_then(|index| index.embedding_configs().get(&reference))
+        .and_then(|index| index.embedding_config(&reference))
         .cloned()
         .unwrap_or_default();
     let config = crate::config::read()?;
@@ -417,10 +410,10 @@ fn search_model_request(
             } else {
                 None
             },
-            cache_dir,
         },
         None,
-    ))
+    )
+    .with_cache_dir(cache_dir))
 }
 
 #[track_caller]

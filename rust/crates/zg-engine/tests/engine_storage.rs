@@ -22,7 +22,7 @@ use zg_engine::{
             options::{ContextRoute, ContextRouteMode, QueryFilter, RefreshPolicy, SymbolType},
             result::{ContextItem, ContextItemStatus, EntityMetadata},
         },
-        index::{IndexOptions, options::WorkspaceChange},
+        index::{FtsConfigUpdate, IndexOptions, options::WorkspaceChange},
         info::InfoOptions,
         relationships::RelationshipOptions,
     },
@@ -55,6 +55,38 @@ fn symbol_names(items: &[ContextItem]) -> Vec<&str> {
             _ => panic!("expected a code symbol"),
         })
         .collect()
+}
+
+#[tokio::test]
+async fn auto_code_filter_splits_identifiers_after_reopening_the_index() -> TestResult {
+    let temporary = tempdir()?;
+    let root = temporary.path();
+    let server = EmbeddingServer::start()?;
+    configure_remote_model(root, server.address)?;
+    fs::write(root.join("camel.rs"), "fn getUserName() {}\n")?;
+    fs::write(root.join("snake.rs"), "fn get_user_name() {}\n")?;
+    let engine = ZvecGrep::new();
+    let mut options = index_options(root);
+    options.rebuild = true;
+    options.fts = Some(FtsConfigUpdate::new(
+        Some("standard".into()),
+        Some(vec!["lowercase".into()]),
+        None,
+    )?);
+    let result = engine.index(options).await?;
+    assert_eq!(result.warnings.len(), 1);
+    assert!(result.warnings[0].contains("[code, lowercase]"));
+    engine.close();
+
+    let reopened = ZvecGrep::new();
+    for query in ["user", "getusername"] {
+        assert_eq!(
+            fts_paths(&reopened, root, query).await?,
+            [PathBuf::from("camel.rs"), PathBuf::from("snake.rs")],
+            "{query}"
+        );
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -1252,7 +1284,7 @@ async fn public_engine_persists_searches_updates_and_drops_real_storage() -> Tes
         .fts
         .as_ref()
         .expect("FTS info");
-    assert_eq!(fts.tokenizer, "jieba", "the fixture has a pre-FTS manifest");
+    assert_eq!(fts.tokenizer, "jieba");
     assert_eq!(fts.filters, ["lowercase"]);
     assert_eq!(info.status.as_ref().expect("status").files_indexed, 3);
     assert_eq!(

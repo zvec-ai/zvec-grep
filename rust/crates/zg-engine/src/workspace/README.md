@@ -40,9 +40,8 @@ cached separately.
   unrelated storage failures remain errors.
 - **Compatibility.** `indexVersion` determines index compatibility.
   The current format is v3, with PDF source mappings. Incompatible indexes
-  require `zg --index --rebuild`. Rebuilding a readable v2 manifest preserves
-  embedding, scan and graph settings; explicit options override saved settings.
-  Unreadable settings must be supplied again.
+  require `zg --index --rebuild`. Supply any custom index settings again.
+  The rebuild applies new-index defaults to omitted options.
 
 ## Read and write coordination
 

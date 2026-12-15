@@ -11,7 +11,7 @@ use crate::{
     domain::{Workspace, WorkspaceLayout},
     storage::IndexStore,
     utils::{
-        atomic_write, directory_exists, ensure_directory, reject_symlink, sha256_hex,
+        atomic_write, directory_exists, ensure_directory, file_exists, reject_symlink, sha256_hex,
         sync_directory,
     },
 };
@@ -103,6 +103,13 @@ fn recover_build_with(
 
 /// Start a new attempt only after recovering the previous one.
 pub(crate) fn prepare_build(target: &Workspace) -> Result<(), EngineError> {
+    prepare_build_with(target, sync_directory)
+}
+
+fn prepare_build_with(
+    target: &Workspace,
+    sync: impl Fn(&Path) -> Result<(), EngineError>,
+) -> Result<(), EngineError> {
     let generation = target.storage_generation().ok_or_else(|| {
         EngineError::invalid_argument(format!(
             "workspace {}: preparing an index build requires an enabled index",
@@ -127,11 +134,15 @@ pub(crate) fn prepare_build(target: &Workspace) -> Result<(), EngineError> {
         had_index: directory_exists(target.layout().index_dir())?,
         publishing: false,
     };
+    if record.previous_manifest.is_none() {
+        // The workspace lock may already have created .zvec-grep during this first build.
+        sync(target.source_root())?;
+    }
     ensure_directory(target.layout().temp_dir())?;
     write_record(target.layout(), &record)?;
-    sync_directory(target.layout().storage_dir())?;
+    sync(target.layout().storage_dir())?;
     if let Err(error) = ensure_directory(target.layout().staged_index_dir())
-        .and_then(|()| sync_directory(target.layout().temp_dir()))
+        .and_then(|()| sync(target.layout().temp_dir()))
     {
         let _ = discard_build(target);
         return Err(error);
@@ -294,7 +305,9 @@ fn write_record(layout: &WorkspaceLayout, record: &BuildRecord) -> Result<(), En
 }
 
 fn read_optional(path: &Path) -> Result<Option<Vec<u8>>, EngineError> {
-    reject_symlink(path)?;
+    if !file_exists(path)? {
+        return Ok(None);
+    }
     match fs::read(path) {
         Ok(bytes) => Ok(Some(bytes)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -354,14 +367,21 @@ mod tests {
         let root = fs::canonicalize(root).expect("canonical fixture root");
         Workspace::new(
             &root,
-            WorkspaceLayout::new(root.join(".zvec-grep")).expect("layout"),
+            WorkspaceLayout::new(&root).expect("layout"),
             crate::domain::ScanRules::default(),
             crate::workspace::CURRENT_INDEX_VERSION,
             Some(Uuid::new_v4().to_string()),
             1,
             2,
+            None,
             IndexState::Enabled(Box::new(
                 IndexDescriptor::new(
+                    crate::domain::FtsConfig::default(),
+                    std::collections::BTreeMap::from([(
+                        "local/example".into(),
+                        crate::domain::model::ModelConfig::default(),
+                    )]),
+                    std::collections::BTreeMap::new(),
                     EmbeddingModelInfo::new(
                         crate::domain::model::ModelInfo::new(
                             "local",
@@ -379,13 +399,7 @@ mod tests {
                         None,
                     )
                     .expect("embedding model"),
-                    std::collections::BTreeMap::new(),
-                    std::collections::BTreeMap::from([(
-                        "local/example".into(),
-                        crate::domain::model::ModelConfig::default(),
-                    )]),
                     false,
-                    crate::domain::FtsConfig::default(),
                 )
                 .expect("index descriptor"),
             )),
@@ -409,6 +423,7 @@ mod tests {
             Some(Uuid::new_v4().to_string()),
             active.created_epoch_ms(),
             active.updated_epoch_ms(),
+            active.model_cache_dir().map(ToOwned::to_owned),
             active.index().clone(),
         )
         .expect("build target")
@@ -419,6 +434,23 @@ mod tests {
         prepare_build(&build).expect("stage");
         fs::write(build.layout().staged_index_dir().join("new"), "new data").expect("new data");
         build
+    }
+
+    #[test]
+    fn first_build_requires_a_durable_workspace_directory() {
+        let directory = tempdir().expect("workspace");
+        let build = manifest(directory.path());
+        fs::create_dir_all(build.layout().locks_dir()).expect("lock directory");
+        let error = prepare_build_with(&build, |path| {
+            if path == build.source_root() {
+                return Err(EngineError::storage_failure("source root sync failed"));
+            }
+            sync_directory(path)
+        })
+        .expect_err("first build must sync the parent of .zvec-grep");
+        assert_eq!(error.message(), "source root sync failed");
+        assert!(!build.layout().build_record_path().exists());
+        prepare_build(&build).expect("retry with a successful directory sync");
     }
 
     #[test]
@@ -506,7 +538,7 @@ mod tests {
                 active.layout().index_dir(),
             )
             .expect("install");
-            let _reader = LockWait::new(None, None)
+            let _reader = LockWait::new(None, Some(0))
                 .expect("wait")
                 .acquire(
                     active.source_root(),
@@ -515,7 +547,7 @@ mod tests {
                     "test.read",
                 )
                 .await
-                .expect("recovered read");
+                .expect("uncontended recovery admits the reader without waiting");
             assert_eq!(active.layout().index_dir().join("old").exists(), had_index);
             assert!(!active.layout().index_dir().join("new").exists());
             assert!(!active.layout().has_build_record().expect("build record"));
@@ -646,7 +678,7 @@ mod tests {
         .expect("backup");
         let moved = directory.path().join("moved");
         fs::rename(&original, &moved).expect("move workspace");
-        let layout = WorkspaceLayout::new(moved.join(".zvec-grep")).expect("layout");
+        let layout = WorkspaceLayout::new(&moved).expect("layout");
         recover_build(&layout).expect("recover relocated index");
         assert!(layout.index_dir().join("old").exists());
         assert!(!layout.temp_dir().exists());
@@ -829,28 +861,21 @@ mod tests {
 
     fn with_api_key(workspace: &Workspace, api_key: &str) -> Workspace {
         let index = workspace.index().descriptor().expect("index");
-        let mut configs = index.embedding_configs().clone();
-        configs.insert(
-            "local/example".into(),
-            crate::domain::model::ModelConfig {
-                api_key: Some(
-                    crate::workspace::credentials::encrypt_api_key(
-                        workspace.layout(),
-                        "local/example",
-                        api_key,
-                    )
-                    .expect("encrypted key"),
-                ),
-                endpoint: None,
-                ..Default::default()
-            },
+        let reference = index.default_embedding_model().model().reference();
+        let mut config = index
+            .embedding_config(&reference)
+            .expect("model config")
+            .clone();
+        config.api_key = Some(
+            crate::workspace::credentials::encrypt_api_key(workspace.layout(), &reference, api_key)
+                .expect("encrypted key"),
         );
         let index = crate::domain::IndexDescriptor::new(
-            index.default_embedding_model().clone(),
-            index.embedding_routes().clone(),
-            configs,
-            index.graph_indexing(),
             index.fts(),
+            std::collections::BTreeMap::from([(reference, config)]),
+            index.embedding_routes().clone(),
+            index.default_embedding_model().clone(),
+            index.graph(),
         )
         .expect("descriptor");
         crate::domain::Workspace::new(
@@ -861,6 +886,7 @@ mod tests {
             workspace.storage_generation().map(str::to_owned),
             workspace.created_epoch_ms(),
             workspace.updated_epoch_ms(),
+            workspace.model_cache_dir().map(ToOwned::to_owned),
             crate::domain::IndexState::Enabled(Box::new(index)),
         )
         .expect("workspace")
@@ -898,7 +924,8 @@ mod tests {
                 .index()
                 .descriptor()
                 .expect("indexed workspace")
-                .embedding_configs()["local/example"]
+                .embedding_config("local/example")
+                .expect("model config")
                 .api_key
                 .as_ref()
                 .map(|key| crate::workspace::credentials::decrypt_api_key(
@@ -924,7 +951,8 @@ mod tests {
                 .index()
                 .descriptor()
                 .expect("indexed workspace")
-                .embedding_configs()["local/example"]
+                .embedding_config("local/example")
+                .expect("model config")
                 .api_key
                 .as_ref()
                 .map(|key| crate::workspace::credentials::decrypt_api_key(
@@ -936,6 +964,17 @@ mod tests {
                 .expect("decrypt"),
             Some("replacement-key".into())
         );
+    }
+
+    #[test]
+    fn recovery_requires_a_regular_build_record() {
+        let directory = tempdir().expect("workspace");
+        let layout = WorkspaceLayout::new(directory.path()).expect("layout");
+        fs::create_dir_all(layout.build_record_path()).expect("directory at build record path");
+
+        let error = needs_recovery(&layout).expect_err("file required");
+        assert_eq!(error.code(), EngineError::INVALID_ARGUMENT);
+        assert!(error.message().contains("expected a regular file"));
     }
 
     #[test]

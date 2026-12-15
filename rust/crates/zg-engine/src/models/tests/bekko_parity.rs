@@ -9,7 +9,7 @@ use std::env;
 use crate::{
     domain::{
         Content,
-        model::{Device, EmbeddingPurpose, ModelConfig},
+        model::{Device, EmbeddingPurpose},
     },
     models::{
         backends::TransformersEmbeddingModel,
@@ -52,11 +52,8 @@ fn reference_model() -> TransformersEmbeddingModel {
             max_input_tokens: entry.max_input_tokens,
             max_batch_size: entry.max_batch_size,
         },
-        ModelConfig {
-            cache_dir: env::var_os("ZVEC_GREP_MODEL_CACHE").map(Into::into),
-            device: Some(Device::Cpu),
-            ..ModelConfig::default()
-        },
+        env::var_os("ZVEC_GREP_MODEL_CACHE").map(Into::into),
+        Some(Device::Cpu),
         ModelComputeRuntime::shared(),
         1,
     )

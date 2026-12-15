@@ -54,15 +54,17 @@ impl Config {
     pub fn acquire(&self, manager: &ModelRuntimeManager) -> Arc<ModelRuntimeLease> {
         Arc::new(
             manager
-                .acquire(ModelRuntimeRequest::new(
-                    &self.reference,
-                    ModelConfig {
-                        cache_dir: Some(self.cache.clone()),
-                        device: Some(self.device),
-                        ..Default::default()
-                    },
-                    None,
-                ))
+                .acquire(
+                    ModelRuntimeRequest::new(
+                        &self.reference,
+                        ModelConfig {
+                            device: Some(self.device),
+                            ..Default::default()
+                        },
+                        None,
+                    )
+                    .with_cache_dir(Some(self.cache.clone())),
+                )
                 .expect("runtime acquisition"),
         )
     }

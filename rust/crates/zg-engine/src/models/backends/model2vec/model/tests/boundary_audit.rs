@@ -59,10 +59,7 @@ async fn model2vec_local_boundary_audit() {
         assert_ne!(hello, tail);
         let model = Model2VecEmbeddingModel::new(
             entry,
-            ModelConfig {
-                cache_dir: Some(cache.clone()),
-                ..Default::default()
-            },
+            Some(cache.clone()),
             crate::models::runtime::ModelComputeRuntime::shared(),
         );
         model

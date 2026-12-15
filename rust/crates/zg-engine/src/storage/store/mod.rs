@@ -13,7 +13,8 @@ use serde::{Deserialize, Serialize};
 use crate::{
     EngineError, EngineResult,
     domain::{
-        Entity, EntityId, EntityMetadata, FileId, FileIndexStatus, FileRecord, Language, Range,
+        Entity, EntityId, EntityMetadata, FileId, FileIndexStatus, FileRecord, IndexLayout,
+        Language, Range,
     },
     utils::{
         atomic_write as write_record, directory_exists, ensure_directory, file_exists,
@@ -89,7 +90,6 @@ pub(crate) struct IndexedSourceEntity {
 struct SchemaRecord {
     path_encoding: PathEncoding,
     embeddings: Vec<EmbeddingModelInfo>,
-    #[serde(default = "crate::domain::FtsConfig::jieba_lowercase")]
     fts: crate::domain::FtsConfig,
 }
 
@@ -140,7 +140,7 @@ fn validate_models(embeddings: &[EmbeddingModelInfo]) -> EngineResult<()> {
                 "embedding model references must be unique",
             ));
         }
-        let collection = fragments::fragment_collection_name(embedding);
+        let collection = IndexLayout::fragment_collection_name(embedding);
         if !collections.insert(collection.clone()) {
             return Err(EngineError::invalid_argument(format!(
                 "embedding models share index collection {collection}; use different models"
@@ -201,10 +201,11 @@ impl IndexStore {
                 "workspace storage is already open",
             ));
         }
-        let (mut lock, mut schema, new_storage) = prepare_storage(&path, options.clone())?;
-        let optimize_marker = path.join("optimize.pending");
+        let layout = IndexLayout::new(&path);
+        let (mut lock, mut schema, new_storage) = prepare_storage(layout, options.clone())?;
+        let optimize_marker = layout.optimize_marker_path();
         let needs_optimize = file_exists(&optimize_marker)?;
-        let graph_path = path.join("graph").join("graph.sqlite");
+        let graph_path = layout.graph_db_path();
         let graph = if graph_enabled {
             let mode = if read_only {
                 OpenMode::ReadOnly
@@ -222,7 +223,7 @@ impl IndexStore {
                 // replacement graph cannot restore their missing relationships.
                 let graph = graph?;
                 if new_storage {
-                    sync_directory(&path.join("graph"))?;
+                    sync_directory(&layout.graph_dir())?;
                 }
                 Ok(graph)
             }
@@ -230,12 +231,12 @@ impl IndexStore {
             Err(graph_disabled())
         }
         .map_err(EngineError::into_report);
-        let tables = open_tables(&path, &schema, read_only);
+        let tables = open_tables(layout, &schema, read_only);
         let (files, directories, entities, fragments) = match tables {
             Err(error) if read_only && error.code() == WAL_RECOVERY_REQUIRED => {
                 // open_tables has dropped every partial native reader.
-                (lock, schema) = recover_wal(&path, options, lock)?;
-                open_tables(&path, &schema, true)?
+                (lock, schema) = recover_wal(layout, options, lock)?;
+                open_tables(layout, &schema, true)?
             }
             result => result?,
         };
@@ -287,7 +288,7 @@ impl IndexStore {
             ));
         }
         // The caller's workspace write lock prevents new opens while this inner lock is closed.
-        drop(acquire_storage_lock(&home, false)?);
+        drop(acquire_storage_lock(IndexLayout::new(&home), false)?);
         fs::remove_dir_all(&path)
             .map_err(|error| io_error("delete workspace storage", &path, &error))?;
         if let Some(parent) = home.parent() {
@@ -618,34 +619,34 @@ impl IndexStore {
 }
 
 fn open_tables(
-    path: &Path,
+    layout: IndexLayout<'_>,
     schema: &SchemaRecord,
     read_only: bool,
 ) -> EngineResult<(Files, Directories, Entities, Fragments)> {
     Ok((
-        Files::open(path, read_only)?,
-        Directories::open(path, read_only)?,
-        Entities::open(path, read_only)?,
-        Fragments::open(path, &schema.embeddings, &schema.fts, read_only)?,
+        Files::open(layout, read_only)?,
+        Directories::open(layout, read_only)?,
+        Entities::open(layout, read_only)?,
+        Fragments::open(layout, &schema.embeddings, &schema.fts, read_only)?,
     ))
 }
 
 fn recover_wal(
-    path: &Path,
+    layout: IndexLayout<'_>,
     options: WorkspaceIndexStorageOptions,
     shared_lock: File,
 ) -> EngineResult<(File, SchemaRecord)> {
     // Keep the caller's workspace read lock to prevent publication, but release
     // shared storage access before taking the exclusive recovery lock.
     drop(shared_lock);
-    let recovery_lock = acquire_storage_lock(path, false)?;
-    let (schema, _) = load_schema(path, options.clone())?;
-    for name in collection_names(&schema.embeddings) {
-        recover_collection(&path.join(name))?;
+    let recovery_lock = acquire_storage_lock(layout, false)?;
+    let (schema, _) = load_schema(layout, options.clone())?;
+    for collection in layout.collection_dirs(&schema.embeddings) {
+        recover_collection(&collection)?;
     }
     drop(recovery_lock);
     // Do not retain an exclusive lock in a long-lived cached read session.
-    let (lock, schema, _) = prepare_storage(path, options)?;
+    let (lock, schema, _) = prepare_storage(layout, options)?;
     Ok((lock, schema))
 }
 
@@ -910,10 +911,10 @@ fn validate_vector(vector: &[f32], schema: &EmbeddingModelInfo) -> EngineResult<
 
 /// Returns the model and analysis schema and whether this call initialized an empty store.
 fn load_schema(
-    path: &Path,
+    layout: IndexLayout<'_>,
     options: WorkspaceIndexStorageOptions,
 ) -> EngineResult<(SchemaRecord, bool)> {
-    let descriptor = path.join("schema.json");
+    let descriptor = layout.schema_path();
     if file_exists(&descriptor)? {
         let schema = read_json::<SchemaRecord>(&descriptor)
             .map_err(|error| {
@@ -926,11 +927,9 @@ fn load_schema(
             embeddings, fts, ..
         } = &options
         {
-            if &schema.fts != fts {
-                return Err(EngineError::invalid_argument(
-                    "FTS configuration changed; rebuild the index",
-                ));
-            }
+            schema.fts.ensure_index_compatible(fts).map_err(|error| {
+                error.with_help("Rebuild the index with `zg --index --rebuild`.")
+            })?;
             if schema.embeddings.len() != embeddings.len() {
                 return Err(EngineError::invalid_argument(
                     "embedding model set changed; rebuild the index",
@@ -948,9 +947,12 @@ fn load_schema(
                 })?;
             }
         }
-        for collection in collection_names(&schema.embeddings) {
-            let collection_path = path.join(&collection);
+        for collection_path in layout.collection_dirs(&schema.embeddings) {
             if !directory_exists(&collection_path)? {
+                let collection = collection_path
+                    .strip_prefix(layout.root())
+                    .unwrap_or(&collection_path)
+                    .display();
                 return Err(EngineError::storage_failure(format!(
                     "index collection {collection} is missing; rebuild the index"
                 )));
@@ -958,12 +960,14 @@ fn load_schema(
         }
         return Ok((schema, false));
     }
+    let path = layout.root();
+    let lock_path = layout.lock_path();
     if fs::read_dir(path)
         .map_err(|error| io_error("inspect storage directory", path, &error))?
         .find(|entry| {
             entry
                 .as_ref()
-                .map_or(true, |entry| entry.file_name() != "storage.lock")
+                .map_or(true, |entry| entry.path() != lock_path)
         })
         .transpose()
         .map_err(|error| io_error("inspect storage entry", path, &error))?
@@ -981,23 +985,12 @@ fn load_schema(
             "workspace storage schema does not exist",
         ));
     };
-    validate_models(&embeddings)?;
     let schema = SchemaRecord::new(&embeddings, fts);
     write_record(
         &descriptor,
         &serde_json::to_vec(&schema).map_err(|error| json_error(&error))?,
     )?;
     Ok((schema, true))
-}
-
-fn collection_names(schema: &[EmbeddingModelInfo]) -> impl Iterator<Item = String> + '_ {
-    [
-        "files".to_owned(),
-        "directories".to_owned(),
-        "entities".to_owned(),
-    ]
-    .into_iter()
-    .chain(schema.iter().map(fragments::fragment_collection_name))
 }
 
 fn registry() -> EngineResult<MutexGuard<'static, HashMap<PathBuf, Weak<SharedStore>>>> {
@@ -1017,16 +1010,16 @@ fn lock_state(shared: &SharedStore) -> EngineResult<MutexGuard<'_, StoreState>> 
 }
 
 fn prepare_storage(
-    path: &Path,
+    layout: IndexLayout<'_>,
     options: WorkspaceIndexStorageOptions,
 ) -> EngineResult<(File, SchemaRecord, bool)> {
-    let lock = acquire_storage_lock(path, options.is_read_only())?;
-    let (schema, new_storage) = load_schema(path, options)?;
+    let lock = acquire_storage_lock(layout, options.is_read_only())?;
+    let (schema, new_storage) = load_schema(layout, options)?;
     Ok((lock, schema, new_storage))
 }
 
-fn acquire_storage_lock(home: &Path, shared: bool) -> EngineResult<File> {
-    let path = home.join("storage.lock");
+fn acquire_storage_lock(layout: IndexLayout<'_>, shared: bool) -> EngineResult<File> {
+    let path = layout.lock_path();
     reject_symlink(&path)?;
     let file = OpenOptions::new()
         .create(true)
@@ -1040,7 +1033,7 @@ fn acquire_storage_lock(home: &Path, shared: bool) -> EngineResult<File> {
     } else {
         file.try_lock()
     };
-    result.map_err(|error| storage_lock_error(home, error))?;
+    result.map_err(|error| storage_lock_error(layout.root(), error))?;
     Ok(file)
 }
 

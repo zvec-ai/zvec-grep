@@ -40,7 +40,7 @@ pub(crate) async fn query(
     if !workspace
         .index()
         .descriptor()
-        .is_some_and(IndexDescriptor::graph_indexing)
+        .is_some_and(IndexDescriptor::graph)
     {
         return Err(workspace_error(
             EngineError::unsupported("graph support is disabled")

@@ -999,6 +999,7 @@ async fn watcher_updates_do_not_reuse_previous_ready_completion_counts() {
         running.on_progress.expect("progress reporter").report(
             zg_engine::api::index::progress::IndexProgress {
                 phase: zg_engine::api::index::progress::IndexProgressPhase::Indexing,
+                setup_warning: None,
                 files_total: Some(1),
                 files_indexed: Some(0),
                 files_failed: Some(0),
@@ -1314,6 +1315,7 @@ async fn concurrent_waiters_receive_progress_before_shared_refresh_finishes() {
         .expect("scheduler reporter")
         .report(IndexProgress {
             phase: IndexProgressPhase::Indexing,
+            setup_warning: None,
             files_total: Some(7),
             files_indexed: Some(2),
             files_failed: Some(0),

@@ -17,7 +17,6 @@ from datetime import datetime, timezone
 
 HERE = Path(__file__).resolve().parent
 SUITES = ("readoc", "opendataloader")
-TEST = "extraction::pdf::tests::pdf_native_layout_smoke"
 BASELINE = "d7184bed79b54c2024a8c105ded04d643c508ae1"
 
 
@@ -98,9 +97,8 @@ def prepare(args):
                         "--cache-dir", str(args.cache_dir.resolve() / suite)], check=True)
 
 
-def extract(binary, sample, output, env, timeout):
+def extract(command, sample, output, env, timeout):
     output.mkdir(parents=True)
-    command = [str(binary), "--exact", TEST, "--ignored", "--nocapture"]
     row = {"id": sample["id"], "input_sha256": sha256(sample["pdf"]), "command": command}
     expected = sample.get("sha256", sample.get("pdf_sha256"))
     if not expected or row["input_sha256"] != expected:
@@ -140,9 +138,11 @@ def run(args):
     env = {**os.environ, **build.get("runtime_env", {}),
            "ZG_PDF_MODEL_CACHE": str(model_cache)}
     # A renamed/removed test must not silently report success with zero tests.
-    listing = subprocess.check_output([str(binary), "--list"], env=env, text=True)
-    if f"{TEST}: test" not in listing:
-        raise RuntimeError(f"Required production extraction entry point is absent: {TEST}")
+    test_name = build["test_name"]
+    listing = subprocess.check_output([str(binary), "--list", "--ignored"], env=env, text=True)
+    if f"{test_name}: test" not in listing.splitlines():
+        raise RuntimeError(f"Required production extraction entry point is absent: {test_name}")
+    command = [str(binary), "--exact", test_name, "--ignored", "--nocapture"]
     report = {
         "schema": 2, "started_at": timestamp(), "build": build, "model_cache": str(model_cache),
         "binary_sha256": sha256(binary), "harness_sha256": sha256(__file__),
@@ -153,7 +153,7 @@ def run(args):
                         "packages": sorted(f"{d.metadata['Name']}=={d.version}" for d in importlib.metadata.distributions())},
         "protocol": {
             "repetitions": 1, "order": list(SUITES), "timeout_seconds_per_document": args.timeout,
-            "entry_point": TEST, "failure_policy": "Retain failed documents as missing predictions; official scorers use empty text. Never drop them from the fixed corpus.",
+            "entry_point": "pdf_native_layout_smoke", "failure_policy": "Retain failed documents as missing predictions; official scorers use empty text. Never drop them from the fixed corpus.",
             "warmup": "One first READoc PDF before measurement, to populate disk model cache; retained separately. Each measured PDF runs in a fresh process with model initialization.",
             "conversion_time": "Sum of successful Rust elapsed_ms: file read + model initialization + LiteParse + page rendering + PP-S + Markdown assembly. Excludes process startup, entity extraction, writes and scoring. Failed conversions have no Rust timing.",
             "process_time": "Sum of wall time for every measured subprocess, including failures, process startup, model initialization, entity extraction and artifact writes; excludes warmup, build, downloads and scoring.",
@@ -161,7 +161,7 @@ def run(args):
     }
     write_json(output / "summary.json", report)
     first_manifest = read_json(args.cache_dir / "readoc" / "manifest.json")
-    report["warmup"] = extract(binary, first_manifest["samples"][0], output / "warmup", env, args.timeout)
+    report["warmup"] = extract(command, first_manifest["samples"][0], output / "warmup", env, args.timeout)
     if not report["warmup"]["success"]:
         report["errors"].append("Warmup failed; measured documents are still retained and attempted.")
     try:
@@ -188,7 +188,7 @@ def run(args):
         }
         report["suites"][suite] = suite_report
         for index, sample in enumerate(samples, 1):
-            row = extract(binary, sample, suite_output / "documents" / sample["id"], env, args.timeout)
+            row = extract(command, sample, suite_output / "documents" / sample["id"], env, args.timeout)
             if row["success"]:
                 shutil.copyfile(suite_output / "documents" / sample["id"] / "conversion.md",
                                 predictions / f"{sample['id']}.md")

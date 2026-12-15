@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     domain::{Content, FileFormat, Range as EntityRange},
-    extraction::{ChunkOptions, markdown, test_source},
+    extraction::{ChunkOptions, extract, test_source},
 };
 
 fn part<L>(text_range: Range<usize>, location: L) -> SourcePart<L> {
@@ -240,7 +240,7 @@ fn markdown_entities_can_be_remapped_without_changing_the_extraction_path() {
             ),
         ];
         let text = blocks.concat();
-        let source = test_source(FileFormat::Markdown, "converted.md", &text);
+        let source = test_source(&[FileFormat::Markdown], "converted.md", &text);
         let map = SegmentSourceMap::new(
             &text,
             vec![
@@ -249,8 +249,8 @@ fn markdown_entities_can_be_remapped_without_changing_the_extraction_path() {
             ],
         )
         .expect("source map");
-        let entities = markdown::extract(
-            &source,
+        let entities = extract(
+            source,
             ChunkOptions {
                 max_chunk_chars: Some(48),
                 chunk_overlap_chars: Some(5),
@@ -276,12 +276,12 @@ fn markdown_entities_can_be_remapped_without_changing_the_extraction_path() {
             assert_eq!(selected.text(), content);
             assert!(!selected.parts().is_empty());
             for fragment in &entity.fragments {
-                let local = if let EntityRange::Byte(range) = &fragment.range {
+                let local = if let EntityRange::Byte(range) = fragment {
                     usize::try_from(range.start_offset()).expect("start")
                         ..usize::try_from(range.end_offset()).expect("end")
                 } else {
                     assert!(
-                        matches!(&fragment.range, EntityRange::Full),
+                        matches!(fragment, EntityRange::Full),
                         "Markdown fragments must keep entity-relative byte coordinates"
                     );
                     0..content.len()

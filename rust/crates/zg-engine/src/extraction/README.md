@@ -1,14 +1,13 @@
 # Heading-based extraction
 
-`sectioning::split_sections` is the shared, format-independent section splitter.
+The Markdown extractor uses [`split_sections`](extractors/markdown/sections.rs) to split text at headings.
 It accepts UTF-8 text and recognized headings in source order, and returns
 non-overlapping content ranges, heading references, and ancestor titles. It has
 no filesystem access, format detection, parser dependency, or storage effects.
 
-Each format adapter supplies a heading's title, positive level, section start,
-and preceding section end. Usually the two offsets are equal. An adapter can
-exclude the whitespace between them when its format requires it. Markdown
-excludes exactly the LF before a heading, retaining CR in CRLF input to preserve
+Markdown supplies each heading's title, positive level, section start,
+and preceding section end. Using separate offsets lets Markdown exclude
+exactly the LF before a heading, retaining CR in CRLF input to preserve
 existing entity content, coordinates, and IDs. Offsets are validated before
 slicing; separators cannot discard non-whitespace content.
 
@@ -70,11 +69,13 @@ document interval, and source parts as selecting it directly from the full map.
 
 ### Compatibility with PDF extraction
 
-The PDF adapter builds transient Markdown and a `PdfSourceMap`. Only whitespace
-separators may lack a source location. The adapter runs
-`markdown::extract` and uses each entity's text range to slice the map and
-resolve its PDF pages and blocks. See [PDF extraction](pdf/README.md) for
-coordinate conventions and failure handling.
+The PDF adapter builds one `SegmentSourceMap` over the transient Markdown and
+its PDF blocks. For each entity from `markdown::extract`, it maps the entity's
+text range and stores the rebased parts and original Markdown offset in a
+`PdfSourceMap`. Only whitespace separators may lack a source location.
+`PdfSourceMap::locate` resolves entity-local ranges to physical pages and
+regions. See [PDF extraction](extractors/pdf/README.md) for coordinate conventions and
+failure handling.
 
 ## Verification
 

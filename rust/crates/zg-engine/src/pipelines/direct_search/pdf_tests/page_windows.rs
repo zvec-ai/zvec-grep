@@ -5,14 +5,8 @@ use crate::{
         context::options::{ContextRoute, ContextRouteMode},
         index::progress::IndexProgressReporter,
     },
-    domain::{
-        FileFormat,
-        model::{EmbeddingResult, ModelProgress},
-    },
-    extraction::{
-        ExtractionService, TextSource,
-        pdf::{PdfExtractionError, PdfExtractionPort, PdfMarkdownSource},
-    },
+    domain::model::{EmbeddingResult, ModelProgress},
+    extraction::{ExtractionService, PdfExtractionError, PdfExtractionPort, PdfMarkdownSource},
     models::{EmbeddingConcurrencyDefaults, EmbeddingOptions, EmbeddingPrepareOptions, ModelError},
     pipelines::indexing::pipeline::{IndexEmbeddingRuntime, IndexingContext, index_workspace},
     workspace::manifest::read_workspace_manifest,
@@ -29,8 +23,8 @@ struct SurveyPages;
 impl PdfExtractionPort for SurveyPages {
     async fn convert(
         &self,
-        path: SourcePath,
-        _: Arc<[u8]>,
+        _: &SourcePath,
+        _: Vec<u8>,
         _: CancellationToken,
         _: Option<Arc<dyn Fn(ModelProgress) + Send + Sync>>,
     ) -> Result<PdfMarkdownSource, PdfExtractionError> {
@@ -65,11 +59,7 @@ impl PdfExtractionPort for SurveyPages {
                 text_len: text.len(),
                 parts,
             },
-            text: TextSource {
-                relative_path: path,
-                formats: vec![FileFormat::Pdf],
-                text,
-            },
+            text,
             warnings: Vec::new(),
         })
     }
@@ -113,7 +103,7 @@ impl IndexEmbeddingRuntime for FixtureEmbedding {
 
 async fn index_survey(root: &Path) {
     fs::write(root.join("survey.pdf"), b"%PDF-1.7\nsurvey fixture").expect("source PDF");
-    let layout = WorkspaceLayout::new(root.join(".zvec-grep")).expect("layout");
+    let layout = WorkspaceLayout::new(root).expect("layout");
     let workspace = read_workspace_manifest(root, &layout)
         .expect("manifest")
         .expect("workspace");

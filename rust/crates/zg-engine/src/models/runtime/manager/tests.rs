@@ -14,9 +14,8 @@ use crate::domain::model::EmbeddingPurpose;
 #[test]
 fn layout_leases_share_sessions_without_evicting_the_embedding_slot() {
     let cache = tempfile::tempdir().expect("isolated cache");
-    let manager = ModelRuntimeManager::with_factory(|_, _, _, _, _| {
-        Ok(Arc::new(ConcurrentFixtureModel::new()))
-    });
+    let manager =
+        ModelRuntimeManager::with_factory(|_, _, _, _| Ok(Arc::new(ConcurrentFixtureModel::new())));
     let embedding = manager
         .acquire(ModelRuntimeRequest::new(
             "local/fixture",
@@ -267,7 +266,7 @@ async fn native_work_retains_admission_and_runtime_after_caller_is_dropped() {
     });
     let manager = ModelRuntimeManager::with_factory({
         let fixture = Arc::clone(&fixture);
-        move |_, _, _, _sessions, _llama| Ok(Arc::clone(&fixture) as Arc<dyn EmbeddingModel>)
+        move |_, _, _sessions, _llama| Ok(Arc::clone(&fixture) as Arc<dyn EmbeddingModel>)
     });
     let lease = manager
         .acquire(ModelRuntimeRequest::new(
@@ -308,7 +307,7 @@ async fn native_work_retains_admission_after_cancellation_or_failure_until_settl
         });
         let manager = ModelRuntimeManager::with_factory({
             let fixture = Arc::clone(&fixture);
-            move |_, _, _, _sessions, _llama| Ok(Arc::clone(&fixture) as Arc<dyn EmbeddingModel>)
+            move |_, _, _sessions, _llama| Ok(Arc::clone(&fixture) as Arc<dyn EmbeddingModel>)
         });
         let lease = manager
             .acquire(ModelRuntimeRequest::new(
@@ -476,7 +475,7 @@ fn prefetch_fixture() -> (ModelRuntimeManager, Arc<PrefetchFixtureModel>) {
     let fixture = Arc::new(PrefetchFixtureModel::new());
     let manager = ModelRuntimeManager::with_factory({
         let fixture = Arc::clone(&fixture);
-        move |_, _, _, _sessions, _llama| Ok(Arc::clone(&fixture) as Arc<dyn EmbeddingModel>)
+        move |_, _, _sessions, _llama| Ok(Arc::clone(&fixture) as Arc<dyn EmbeddingModel>)
     });
     manager.set_server_pool_capacity(4).expect("server pool");
     (manager, fixture)
@@ -710,7 +709,7 @@ fn fixture_cache(policy: CachePolicy) -> (ModelRuntimeManager, Arc<AtomicUsize>)
     let creations = Arc::new(AtomicUsize::new(0));
     let count = Arc::clone(&creations);
     let manager = ModelRuntimeManager::with_policy(
-        Arc::new(move |_, _, _, _sessions, _llama| {
+        Arc::new(move |_, _, _sessions, _llama| {
             count.fetch_add(1, Ordering::AcqRel);
             Ok(Arc::new(ProgressFixtureModel::new()))
         }),
@@ -735,7 +734,11 @@ fn reap_at(manager: &ModelRuntimeManager, now: Instant) {
 }
 
 fn idle_since(manager: &ModelRuntimeManager, reference: &str) -> Instant {
-    let key = ModelRuntimeKey::new(reference, &ModelConfig::default());
+    let key = ModelRuntimeKey::for_request(&ModelRuntimeRequest::new(
+        reference,
+        ModelConfig::default(),
+        None,
+    ));
     manager.lock_state().entries[&key]
         .idle_since
         .expect("idle model")
@@ -948,7 +951,7 @@ impl Drop for DisposalFixture {
 fn maintenance_expires_idle_models_without_another_request_or_tokio_runtime() {
     let (disposed, observed) = mpsc::channel();
     let manager = ModelRuntimeManager::with_policy(
-        Arc::new(move |_, _, _, _sessions, _llama| {
+        Arc::new(move |_, _, _sessions, _llama| {
             let disposed = disposed.clone();
             Ok(Arc::new(DisposalFixture {
                 inner: ProgressFixtureModel::new(),
@@ -980,7 +983,7 @@ fn maintenance_expires_idle_models_without_another_request_or_tokio_runtime() {
 #[test]
 fn dropping_the_manager_releases_idle_models_without_waiting_for_the_ttl() {
     let (disposed, observed) = mpsc::channel();
-    let manager = ModelRuntimeManager::with_factory(move |_, _, _, _sessions, _llama| {
+    let manager = ModelRuntimeManager::with_factory(move |_, _, _sessions, _llama| {
         let disposed = disposed.clone();
         Ok(Arc::new(DisposalFixture {
             inner: ProgressFixtureModel::new(),
@@ -1006,10 +1009,10 @@ fn slow_model_disposal_does_not_hold_the_cache_lock() {
     let (entered, observed) = mpsc::channel();
     let (release, wait_for_release) = mpsc::channel();
     let gate = Arc::new(Mutex::new(wait_for_release));
-    let manager = ModelRuntimeManager::with_factory(move |reference, _, _, _sessions, _llama| {
+    let manager = ModelRuntimeManager::with_factory(move |request, _, _sessions, _llama| {
         let entered = entered.clone();
         let gate = Arc::clone(&gate);
-        let blocks = reference == "first";
+        let blocks = request.reference == "first";
         Ok(Arc::new(DisposalFixture {
             inner: ProgressFixtureModel::new(),
             on_drop: Box::new(move || {
@@ -1081,7 +1084,7 @@ fn invalid_model_info_is_rejected_before_caching_or_leasing() {
     ] {
         let creations = Arc::new(AtomicUsize::new(0));
         let observed_creations = Arc::clone(&creations);
-        let manager = ModelRuntimeManager::with_factory(move |_, _, _, _sessions, _llama| {
+        let manager = ModelRuntimeManager::with_factory(move |_, _, _sessions, _llama| {
             let mut model = ConcurrentFixtureModel::new();
             if observed_creations.fetch_add(1, Ordering::AcqRel) == 0 {
                 let mut data = serde_json::to_value(&model.info).expect("metadata");
@@ -1122,7 +1125,7 @@ async fn reuses_one_runtime_and_allows_shared_concurrent_embeddings() {
     let manager = ModelRuntimeManager::with_factory({
         let creations = Arc::clone(&creations);
         let fixture = Arc::clone(&fixture);
-        move |_reference, _options, _compute, _sessions, _llama| {
+        move |_request, _compute, _sessions, _llama| {
             creations.fetch_add(1, Ordering::AcqRel);
             Ok(Arc::clone(&fixture) as Arc<dyn EmbeddingModel>)
         }
@@ -1221,11 +1224,10 @@ async fn forwards_preparation_progress_to_both_callbacks_with_effective_concurre
     use crate::domain::model::ModelProgress;
 
     let fixture = Arc::new(ProgressFixtureModel::new());
-    let manager = ModelRuntimeManager::with_factory(
-        move |_reference, _options, _compute, _sessions, _llama| {
+    let manager =
+        ModelRuntimeManager::with_factory(move |_request, _compute, _sessions, _llama| {
             Ok(Arc::clone(&fixture) as Arc<dyn EmbeddingModel>)
-        },
-    );
+        });
     let lease = manager
         .acquire(ModelRuntimeRequest::new(
             "local/fixture",
@@ -1300,7 +1302,7 @@ async fn native_batches_share_admission_across_independent_leases() {
         let fixture = Arc::new(GatedFixtureModel::new());
         let manager = ModelRuntimeManager::with_factory({
             let fixture = Arc::clone(&fixture);
-            move |_, _, _, _sessions, _llama| Ok(Arc::clone(&fixture) as Arc<dyn EmbeddingModel>)
+            move |_, _, _sessions, _llama| Ok(Arc::clone(&fixture) as Arc<dyn EmbeddingModel>)
         });
         let request =
             || ModelRuntimeRequest::new(reference, ModelConfig::default(), Some(requested));
@@ -1383,7 +1385,7 @@ async fn user_concurrency_limits_tasks_without_splitting_the_shared_runtime() {
     let fixture = Arc::new(GatedFixtureModel::new());
     let manager = ModelRuntimeManager::with_factory({
         let fixture = Arc::clone(&fixture);
-        move |_reference, _options, _compute, _sessions, _llama| {
+        move |_request, _compute, _sessions, _llama| {
             Ok(Arc::clone(&fixture) as Arc<dyn EmbeddingModel>)
         }
     });
@@ -1432,7 +1434,7 @@ async fn cancelled_task_does_not_wait_for_an_operation_permit() {
     let fixture = Arc::new(GatedFixtureModel::new());
     let manager = ModelRuntimeManager::with_factory({
         let fixture = Arc::clone(&fixture);
-        move |_reference, _options, _compute, _sessions, _llama| {
+        move |_request, _compute, _sessions, _llama| {
             Ok(Arc::clone(&fixture) as Arc<dyn EmbeddingModel>)
         }
     });
@@ -1476,7 +1478,7 @@ async fn cancelled_task_does_not_wait_for_an_operation_permit() {
 #[tokio::test]
 async fn dropping_an_embedding_future_releases_activity_but_keeps_its_model_lease() {
     let fixture = Arc::new(GatedFixtureModel::new());
-    let manager = ModelRuntimeManager::with_factory(move |_, _, _, _sessions, _llama| {
+    let manager = ModelRuntimeManager::with_factory(move |_, _, _sessions, _llama| {
         Ok(Arc::clone(&fixture) as Arc<dyn EmbeddingModel>)
     });
     let lease = acquire_fixture(&manager, "first");
@@ -1581,10 +1583,17 @@ fn llama_server_caps_requests_reuses_runtimes_and_shares_capacity_across_models(
     let recorded = Arc::new(StdMutex::new(Vec::new()));
     let mut manager = ModelRuntimeManager::with_factory({
         let recorded = Arc::clone(&recorded);
-        move |reference, options, compute, sessions, llama| {
+        move |request, compute, sessions, llama| {
             let resources = Arc::clone(llama.as_ref().expect("llama resource configuration"));
             recorded.lock().expect("recorded resources").push(resources);
-            create_embedding_model(reference, Some(options), compute, sessions, llama)
+            create_embedding_model(
+                &request.reference,
+                Some(request.options),
+                request.cache_dir,
+                compute,
+                sessions,
+                llama,
+            )
         }
     });
     Arc::get_mut(&mut manager.inner)
@@ -1736,12 +1745,11 @@ fn transformer_server_pool_caps_requests_and_is_reused_without_loading_assets() 
 fn rejects_zero_user_concurrency_before_constructing_a_runtime() {
     let creations = Arc::new(AtomicUsize::new(0));
     let captured = Arc::clone(&creations);
-    let manager = ModelRuntimeManager::with_factory(
-        move |_reference, _options, _compute, _sessions, _llama| {
+    let manager =
+        ModelRuntimeManager::with_factory(move |_request, _compute, _sessions, _llama| {
             captured.fetch_add(1, Ordering::AcqRel);
             Ok(Arc::new(ProgressFixtureModel::new()) as Arc<dyn EmbeddingModel>)
-        },
-    );
+        });
 
     for reference in ["local/fixture", "local/all-minilm-l6-v2"] {
         let error = manager
@@ -1759,10 +1767,9 @@ fn rejects_zero_user_concurrency_before_constructing_a_runtime() {
 
 #[tokio::test]
 async fn large_remote_overrides_do_not_overflow_runtime_admission() {
-    let manager =
-        ModelRuntimeManager::with_factory(|_reference, _options, _compute, _sessions, _llama| {
-            Ok(Arc::new(ProgressFixtureModel::new()) as Arc<dyn EmbeddingModel>)
-        });
+    let manager = ModelRuntimeManager::with_factory(|_request, _compute, _sessions, _llama| {
+        Ok(Arc::new(ProgressFixtureModel::new()) as Arc<dyn EmbeddingModel>)
+    });
     let lease = manager
         .acquire(ModelRuntimeRequest::new(
             "qwen/text-embedding-v4",
@@ -1787,41 +1794,43 @@ async fn large_remote_overrides_do_not_overflow_runtime_admission() {
 
 #[test]
 fn runtime_key_separates_resource_affecting_options_without_storing_api_keys() {
-    let base = ModelRuntimeKey::new(
-        "local/fixture",
-        &ModelConfig {
-            api_key: Some("secret-a".to_owned()),
+    let key = |secret: &str| {
+        let config = ModelConfig {
+            api_key: Some(secret.to_owned()),
             endpoint: Some("https://example.test/a".to_owned()),
-            cache_dir: Some(PathBuf::from("/cache/a")),
             http: None,
             device: Some(Device::Cpu),
-        },
-    );
-    let same = ModelRuntimeKey::new(
-        "local/fixture",
-        &ModelConfig {
-            api_key: Some("secret-a".to_owned()),
-            endpoint: Some("https://example.test/a".to_owned()),
-            cache_dir: Some(PathBuf::from("/cache/a")),
-            http: None,
-            device: Some(Device::Cpu),
-        },
-    );
-    let different = ModelRuntimeKey::new(
-        "local/fixture",
-        &ModelConfig {
-            api_key: Some("secret-b".to_owned()),
-            endpoint: Some("https://example.test/a".to_owned()),
-            cache_dir: Some(PathBuf::from("/cache/a")),
-            http: None,
-            device: Some(Device::Cpu),
-        },
-    );
+        };
+        ModelRuntimeKey::for_request(&ModelRuntimeRequest::new("local/fixture", config, None))
+    };
+    let base = key("secret-a");
+    let same = key("secret-a");
+    let different = key("secret-b");
 
     assert!(base == same);
     assert!(base != different);
     assert_eq!(base.api_key_fingerprint, same.api_key_fingerprint);
     assert_ne!(base.api_key_fingerprint, different.api_key_fingerprint);
+}
+
+#[test]
+fn embedding_runtimes_are_shared_only_for_the_same_cache_dir() {
+    let (manager, creations) = fixture_cache(CachePolicy::default());
+    let request = |cache_dir: &str| {
+        ModelRuntimeRequest::new("local/fixture", ModelConfig::default(), None)
+            .with_cache_dir(Some(PathBuf::from(cache_dir)))
+    };
+    let first = manager.acquire(request("cache-a")).expect("first runtime");
+    let same = manager.acquire(request("cache-a")).expect("same cache");
+    let different = manager
+        .acquire(request("cache-b"))
+        .expect("different cache");
+
+    assert!(first.matches_query_request(&request("cache-a")));
+    assert!(!first.matches_query_request(&request("cache-b")));
+    assert!(Arc::ptr_eq(&first.inner.entry, &same.inner.entry));
+    assert!(!Arc::ptr_eq(&first.inner.entry, &different.inner.entry));
+    assert_eq!(creations.load(Ordering::Acquire), 2);
 }
 
 #[test]

@@ -62,11 +62,8 @@ async fn nul_input_is_rejected_without_loading_or_replacing_the_runtime() {
     let cache = tempfile::tempdir().expect("isolated cache");
     let model = LlamaCppEmbeddingModel::new(
         entry("local/embeddinggemma-300m"),
-        ModelConfig {
-            cache_dir: Some(cache.path().to_owned()),
-            device: Some(Device::Metal),
-            ..ModelConfig::default()
-        },
+        Some(cache.path().to_owned()),
+        Some(Device::Metal),
         ModelComputeRuntime::for_test(2),
         test_resources(8),
     );
@@ -393,10 +390,8 @@ fn fixed_capacity_caps_requests_on_cpu_and_gpu() {
     for device in [Device::Cpu, Device::Metal, Device::Cuda] {
         let model = LlamaCppEmbeddingModel::new(
             entry("local/embeddinggemma-300m"),
-            ModelConfig {
-                device: Some(device),
-                ..ModelConfig::default()
-            },
+            None,
+            Some(device),
             ModelComputeRuntime::shared(),
             test_resources(8),
         );
@@ -434,11 +429,8 @@ async fn embeddinggemma_batches_preserve_vectors_and_context_limits(device: Devi
         .expect("ZVEC_GREP_TEST_MODEL_CACHE must point at the model cache");
     let model = LlamaCppEmbeddingModel::new(
         entry("local/embeddinggemma-300m"),
-        ModelConfig {
-            cache_dir: Some(cache),
-            device: Some(device),
-            ..ModelConfig::default()
-        },
+        Some(cache),
+        Some(device),
         ModelComputeRuntime::shared(),
         test_resources(8),
     );
@@ -675,11 +667,8 @@ async fn cached_embeddinggemma_cpu_two_contexts_preserve_vectors_and_recover() {
         .expect("model cache");
     let model = LlamaCppEmbeddingModel::new(
         entry("local/embeddinggemma-300m"),
-        ModelConfig {
-            cache_dir: Some(cache),
-            device: Some(Device::Cpu),
-            ..ModelConfig::default()
-        },
+        Some(cache),
+        Some(Device::Cpu),
         ModelComputeRuntime::shared(),
         test_resources(8),
     );
@@ -853,11 +842,8 @@ async fn embeddinggemma_handles_long_inputs_and_reuse(device: Device) {
         .expect("ZVEC_GREP_TEST_MODEL_CACHE must point at the model cache");
     let model = LlamaCppEmbeddingModel::new(
         entry("local/embeddinggemma-300m"),
-        ModelConfig {
-            cache_dir: Some(cache),
-            device: Some(device),
-            ..ModelConfig::default()
-        },
+        Some(cache),
+        Some(device),
         ModelComputeRuntime::shared(),
         test_resources(8),
     );
@@ -942,11 +928,8 @@ async fn cached_embeddinggemma_runs_real_llama_cpp_inference() {
         .expect("ZVEC_GREP_TEST_MODEL_CACHE must point at the model cache");
     let model = LlamaCppEmbeddingModel::new(
         entry("local/embeddinggemma-300m"),
-        ModelConfig {
-            cache_dir: Some(cache),
-            device: Some(Device::Cpu),
-            ..ModelConfig::default()
-        },
+        Some(cache),
+        Some(Device::Cpu),
         crate::models::runtime::ModelComputeRuntime::shared(),
         test_resources(8),
     );
@@ -1029,11 +1012,8 @@ async fn cached_embeddinggemma_uses_cuda() {
     // Keep the CPU model alive while loading the GPU model: no plugin unloading.
     let cpu = LlamaCppEmbeddingModel::new(
         entry("local/embeddinggemma-300m"),
-        ModelConfig {
-            cache_dir: Some(cache.clone()),
-            device: Some(Device::Cpu),
-            ..ModelConfig::default()
-        },
+        Some(cache.clone()),
+        Some(Device::Cpu),
         crate::models::runtime::ModelComputeRuntime::shared(),
         test_resources(8),
     );
@@ -1054,11 +1034,8 @@ async fn cached_embeddinggemma_uses_cuda() {
     );
     let model = LlamaCppEmbeddingModel::new(
         entry("local/embeddinggemma-300m"),
-        ModelConfig {
-            cache_dir: Some(cache),
-            device: Some(Device::Cuda),
-            ..ModelConfig::default()
-        },
+        Some(cache),
+        Some(Device::Cuda),
         crate::models::runtime::ModelComputeRuntime::shared(),
         test_resources(8),
     );
@@ -1088,11 +1065,8 @@ async fn cached_embeddinggemma_uses_metal_and_supports_concurrency() {
         .expect("ZVEC_GREP_TEST_MODEL_CACHE must point at the model cache");
     let model = LlamaCppEmbeddingModel::new(
         entry("local/embeddinggemma-300m"),
-        ModelConfig {
-            cache_dir: Some(cache),
-            device: Some(Device::Metal),
-            ..ModelConfig::default()
-        },
+        Some(cache),
+        Some(Device::Metal),
         crate::models::runtime::ModelComputeRuntime::shared(),
         test_resources(8),
     );
@@ -1145,11 +1119,8 @@ async fn cached_qwen3_runs_real_llama_cpp_inference() {
         .expect("ZVEC_GREP_TEST_MODEL_CACHE must point at the model cache");
     let model = LlamaCppEmbeddingModel::new(
         entry("local/qwen3-embedding-0.6b"),
-        ModelConfig {
-            cache_dir: Some(cache),
-            device: Some(Device::Cpu),
-            ..ModelConfig::default()
-        },
+        Some(cache),
+        Some(Device::Cpu),
         crate::models::runtime::ModelComputeRuntime::shared(),
         test_resources(8),
     );
@@ -1197,11 +1168,8 @@ async fn invalid_input_preserves_shared_gpu_runtime(device: Device) {
     for reference in ["local/embeddinggemma-300m", "local/qwen3-embedding-0.6b"] {
         let model = LlamaCppEmbeddingModel::new(
             entry(reference),
-            ModelConfig {
-                cache_dir: Some(cache.clone()),
-                device: Some(device),
-                ..ModelConfig::default()
-            },
+            Some(cache.clone()),
+            Some(device),
             ModelComputeRuntime::for_test(2),
             test_resources(8),
         );

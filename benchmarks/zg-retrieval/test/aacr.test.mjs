@@ -77,19 +77,18 @@ test("AACR model identity follows model file contents across mirrors", async (t)
   assert.deepEqual(await aacrModelArtifactManifest(cache), manifest);
 });
 
-test("AACR reuses pilot contracts for seven inputs and their reviewed targets", async () => {
+test("AACR reuses pilot contracts for its pinned inputs and reviewed targets", async () => {
   const pilot = await loadPilot("aacr");
+  assert.equal(pilot.lock.suite, "aacr");
   assert.deepEqual(
     pilot.lock.tasks.map((t) => t.id),
-    ["Q02", "Q03", "Q04", "Q05", "Q07", "Q09", "E01"],
+    ["Q02", "Q03", "Q04", "Q05", "Q07", "Q09", "E01", "Q100", "Q42", "Q213"],
   );
-  assert.equal(pilotCorpusIds(pilot).length, 4);
+  assert.equal(pilotCorpusIds(pilot).length, 7);
   assert.deepEqual(pilot.modes, ["hybrid", "fts", "vector"]);
-  // Seven queries, three modes and five calls per question and mode.
-  assert.equal(pilot.modes.length * pilot.lock.tasks.length * 5, 105);
   assert.deepEqual(
     Object.values(pilot.gold.tasks).map((t) => t.targets.length),
-    [6, 4, 4, 1, 4, 1, 4],
+    [6, 4, 4, 1, 4, 1, 4, 1, 10, 1],
   );
   const review = JSON.parse(
     await readFile(
@@ -97,6 +96,13 @@ test("AACR reuses pilot contracts for seven inputs and their reviewed targets", 
     ),
   );
   assert.match(review.evidence_archive.sha256, /^[a-f0-9]{64}$/);
+  for (const id of ["Q100", "Q42", "Q213"]) {
+    const task = pilot.lock.tasks.find((task) => task.id === id);
+    const { query_origin, evidence_archive } = review.queries[id];
+    assert.equal(sha256(query_origin.tool_input), query_origin.sha256);
+    assert.equal(JSON.parse(query_origin.tool_input).query, task.query);
+    assert.match(evidence_archive.sha256, /^[a-f0-9]{64}$/);
+  }
   for (const task of pilot.lock.tasks) {
     assert.deepEqual(
       review.queries[task.id].target_ids,
@@ -241,7 +247,7 @@ test("shared verification rejects changed evidence bytes", async (t) => {
   await assert.rejects(verifyPilotGoldSources(labels, group), /Changed Gold/);
 });
 
-test("lookup control cannot lift semantic quality or alter native ranks", async () => {
+test("lookup controls cannot lift semantic quality or alter native ranks", async () => {
   const pilot = await loadPilot("aacr");
   const rows = pilot.lock.tasks.map((task) => {
     const entry = pilot.gold.tasks[task.id];
@@ -269,11 +275,18 @@ test("lookup control cannot lift semantic quality or alter native ranks", async 
       qa_quality_mean: summarizePilotEntity(calls, entry),
     };
   });
-  const result = summarizePilotRows(rows, ["hybrid"], 7)[0];
-  assert.equal(result.completed, 7);
+  const result = summarizePilotRows(
+    rows,
+    ["hybrid"],
+    pilot.lock.tasks.length,
+  )[0];
+  assert.equal(result.completed, pilot.lock.tasks.length);
+  assert.equal(result.qa_retrieval.planned_tasks, 8);
   assert.equal(result.metrics.file_hit_at_10, 0);
-  assert.equal(result.lookup_control.metrics.file_hit_at_10, 1);
-  assert.equal(result.measurements.latency_sample_count, 35);
+  assert.deepEqual(Object.keys(result.lookup_controls), ["Q09", "Q213"]);
+  assert.equal(result.lookup_controls.Q09.file_recall_at_10, 1);
+  assert.equal(result.lookup_controls.Q213.file_recall_at_10, 1);
+  assert.equal(result.measurements.latency_sample_count, 5 * rows.length);
   const entry = pilot.gold.tasks.Q09;
   const target = entry.targets[0];
   const items = [
@@ -357,7 +370,7 @@ async function successfulAacrReport() {
     ),
     rows,
     failures: [],
-    summary: summarizePilotRows(rows, pilot.modes, 7),
+    summary: summarizePilotRows(rows, pilot.modes, pilot.lock.tasks.length),
     breakdown: summarizePilotBreakdown(pilot, rows),
   };
 }
@@ -368,9 +381,12 @@ test("combined reports bind the control role and Gold identity to frozen inputs"
   const check = async () =>
     (await buildCombined({ aacr: report, candidateCommit })).pilots.aacr;
   assert.equal((await check()).status, "success");
-  rows.find((row) => row.task_id === "Q09").evaluation_role = "semantic";
-  assert.match((await check()).error, /Changed query role/);
-  rows.find((row) => row.task_id === "Q09").evaluation_role = "lookup_control";
+  for (const taskId of ["Q09", "Q213"]) {
+    const row = rows.find((row) => row.task_id === taskId);
+    row.evaluation_role = "semantic";
+    assert.match((await check()).error, /Changed query role/);
+    row.evaluation_role = "lookup_control";
+  }
   report.qa_gold.sha256 = "0".repeat(64);
   assert.match((await check()).error, /Gold changed/);
 });
@@ -412,11 +428,12 @@ test("successful AACR aggregates require pinned source audits and query corpus b
       error,
     );
   }
-  const [row, ...otherRows] = report.rows;
-  await rejects(
-    { rows: [{ ...row, corpus_id: first }, ...otherRows] },
-    /Wrong AACR corpus for Q02/,
+  const wrongCorpus = report.rows.map((row) =>
+    row.task_id === "Q100" && row.mode === "hybrid"
+      ? { ...row, corpus_id: first }
+      : row,
   );
+  await rejects({ rows: wrongCorpus }, /Wrong AACR corpus for Q100/);
 });
 
 test("remote AACR reports leave the model artifact identity unavailable", async () => {

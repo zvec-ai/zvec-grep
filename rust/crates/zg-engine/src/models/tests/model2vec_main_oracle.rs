@@ -4,10 +4,7 @@ use serde::Deserialize;
 use tempfile::TempDir;
 
 use crate::{
-    domain::{
-        Content,
-        model::{EmbeddingPurpose, ModelConfig},
-    },
+    domain::{Content, model::EmbeddingPurpose},
     models::{backends::create_embedding_model, spi::EmbeddingOptions},
 };
 
@@ -37,10 +34,8 @@ async fn model2vec_matches_the_main_typescript_vector_bit_for_bit() {
         .map_or_else(|| temporary_cache.path().to_path_buf(), PathBuf::from);
     let model = create_embedding_model(
         &oracle.reference,
-        Some(ModelConfig {
-            cache_dir: Some(cache_dir),
-            ..ModelConfig::default()
-        }),
+        None,
+        Some(cache_dir),
         crate::models::runtime::ModelComputeRuntime::shared(),
         1,
         None,

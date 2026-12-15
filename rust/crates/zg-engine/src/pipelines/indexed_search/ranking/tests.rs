@@ -25,6 +25,7 @@ fn code(kind: SymbolType, name: &str, scope: Option<&str>) -> CodeMetadata {
         arity: None,
         is_exported: false,
         is_declaration: false,
+        is_conditional: false,
         package: None,
         has_internal_linkage: false,
         declares_type: false,
@@ -405,11 +406,11 @@ fn assert_extracted_selection(
     use crate::extraction::{ChunkOptions, TextSource, extract_for_indexing};
 
     let source = TextSource {
-        relative_path: SourcePath::new(path).expect("fixture path"),
-        formats: vec![format],
-        text: source.to_owned(),
+        relative_path: std::path::Path::new(path),
+        formats: &[format],
+        text: source,
     };
-    let extracted = extract_for_indexing(&source, ChunkOptions::default()).expect("extraction");
+    let extracted = extract_for_indexing(source, ChunkOptions::default()).expect("extraction");
     let mut hits = Vec::new();
     for entity in extracted.fragments {
         let Some(EntityMetadata::Code(ref code)) = entity.metadata else {

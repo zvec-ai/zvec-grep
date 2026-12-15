@@ -124,16 +124,18 @@ fn create_benchmark_model(
     concurrency: usize,
 ) -> ModelRuntimeLease {
     manager
-        .acquire(ModelRuntimeRequest::new(
-            model_reference,
-            ModelConfig {
-                api_key: env::var("DASHSCOPE_API_KEY").ok(),
-                cache_dir: cache,
-                device,
-                ..ModelConfig::default()
-            },
-            Some(concurrency),
-        ))
+        .acquire(
+            ModelRuntimeRequest::new(
+                model_reference,
+                ModelConfig {
+                    api_key: env::var("DASHSCOPE_API_KEY").ok(),
+                    device,
+                    ..ModelConfig::default()
+                },
+                Some(concurrency),
+            )
+            .with_cache_dir(cache),
+        )
         .expect("benchmark model runtime should be acquired")
 }
 
