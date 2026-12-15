@@ -257,7 +257,7 @@ impl SymbolIndex {
             if metadata.is_conditional {
                 index.conditional_entities.insert(entity_id.clone());
             }
-            let Some(name) = metadata.symbol_name else {
+            let Some(name) = metadata.symbol_name.clone() else {
                 continue;
             };
             let qualified_name = match &metadata.scope {
@@ -269,6 +269,7 @@ impl SymbolIndex {
             let is_csharp = metadata
                 .language
                 .is_some_and(|language| language.as_str() == "csharp");
+            let is_getter = javascript_getter_entity(&metadata, signature, &name);
             let entry = NameIndexEntry {
                 entity_id: entity_id.clone(),
                 file_id: file_id.get(),
@@ -287,6 +288,7 @@ impl SymbolIndex {
                         && signature.is_some_and(|signature| {
                             csharp_constructor_signature(signature, &name)
                         })),
+                is_getter,
                 is_csharp_struct: is_csharp
                     && metadata.declares_type
                     && signature.is_some_and(csharp_struct_signature),
@@ -341,6 +343,7 @@ impl SymbolIndex {
                     is_exported: metadata.is_exported,
                     arity,
                     is_declaration: metadata.is_declaration,
+                    is_getter,
                 },
             );
         }
@@ -354,6 +357,35 @@ impl SymbolIndex {
         }
         Ok(index)
     }
+}
+
+/// Whether a TypeScript/JavaScript entity is an accessor getter.
+fn javascript_getter_entity(
+    metadata: &crate::domain::CodeMetadata,
+    signature: Option<&str>,
+    name: &str,
+) -> bool {
+    metadata
+        .language
+        .is_some_and(|language| matches!(language.as_str(), "typescript" | "javascript"))
+        && metadata.symbol_type == Some(SymbolType::Function)
+        && signature.is_some_and(|signature| javascript_getter_signature(signature, name))
+}
+
+/// Whether a JavaScript/TypeScript signature declares an accessor getter for
+/// `name`: `get value()` or `public get value()`. A plain `get()` method has no
+/// word before the name and is not an accessor.
+fn javascript_getter_signature(signature: &str, name: &str) -> bool {
+    let head = signature
+        .split(['(', '<'])
+        .next()
+        .unwrap_or_default()
+        .trim();
+    let mut words = head.split_whitespace().collect::<Vec<_>>();
+    let Some(last) = words.pop() else {
+        return false;
+    };
+    last == name && words.contains(&"get")
 }
 
 /// The parameter list a signature states, normalized for comparison: the

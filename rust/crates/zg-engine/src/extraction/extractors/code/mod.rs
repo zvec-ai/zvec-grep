@@ -643,9 +643,24 @@ fn walk_entity_node<'tree>(
         } else {
             None
         };
+        // JS/TS constructor calls belong to the enclosing class: the class
+        // is the callable the hierarchy surfaces, while the constructor entity
+        // keeps its field bindings for `this.field` resolution.
+        let call_owner_index = if matches!(format, FileFormat::TypeScript | FileFormat::JavaScript)
+            && entity.node.kind() == "method_definition"
+            && entity
+                .node
+                .parent()
+                .is_some_and(|parent| parent.kind() == "class_body")
+            && adapter.extract_name(entity.node, source).as_deref() == Some("constructor")
+        {
+            graph_context.current_scope_index().unwrap_or(entity_index)
+        } else {
+            entity_index
+        };
         scan_call_edges(
             entity.node,
-            entity_index,
+            call_owner_index,
             source,
             format,
             graph_context,

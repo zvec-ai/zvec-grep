@@ -696,6 +696,14 @@ fn call_type(
     Ok(None)
 }
 
+/// The type a receiver names when it is a temporary construction (`C().g()`).
+/// The extractor spells the marker; anything else is a variable binding.
+fn temporary_receiver(receiver: &str) -> Option<&str> {
+    receiver
+        .strip_prefix("construct:(")
+        .and_then(|rest| rest.strip_suffix(')'))
+}
+
 pub(super) fn resolve_receiver(
     store: &IndexStore,
     snapshot: &ResolutionSnapshot,
@@ -709,12 +717,20 @@ pub(super) fn resolve_receiver(
         return Ok(None);
     };
     let context = Context::reference(snapshot, stored);
-    let active = binding(store, caches, &context, receiver)?;
-    if active.is_none() {
-        return Ok(None);
-    }
-    let Some(ty) = variable_type(store, snapshot, caches, &context, receiver, 16)? else {
-        return Ok(Some(Outcome::Deferred));
+    let ty = if let Some(ty) = temporary_receiver(receiver) {
+        let Some(ty) = materialize(store, snapshot, caches, &context, ty, 16)? else {
+            return Ok(Some(Outcome::Deferred));
+        };
+        ty
+    } else {
+        let active = binding(store, caches, &context, receiver)?;
+        if active.is_none() {
+            return Ok(None);
+        }
+        let Some(ty) = variable_type(store, snapshot, caches, &context, receiver, 16)? else {
+            return Ok(Some(Outcome::Deferred));
+        };
+        ty
     };
     let arrow = stored
         .reference
