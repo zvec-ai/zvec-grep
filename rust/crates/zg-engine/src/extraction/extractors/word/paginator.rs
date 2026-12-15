@@ -327,6 +327,7 @@ impl LibreOfficePdfPaginator {
 
 /// Probe `soffice --version` with a strict wall-clock timeout covering BOTH child exit AND
 /// bounded stdout capture so a descendant inheriting the stdout pipe can never block forever (D08).
+#[allow(clippy::too_many_lines)]
 pub(crate) fn probe_soffice_version(bin: &Path, timeout: Duration) -> Option<String> {
     use std::io::Read as _;
     use std::process::{Command, Stdio};
@@ -394,10 +395,7 @@ pub(crate) fn probe_soffice_version(bin: &Path, timeout: Duration) -> Option<Str
                     return None;
                 }
                 while !stdout_closed && buf.len() < MAX_VERSION_STDOUT_BYTES {
-                    let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now())
-                    else {
-                        return None;
-                    };
+                    let remaining = deadline.checked_duration_since(std::time::Instant::now())?;
                     if remaining.is_zero() {
                         return None;
                     }

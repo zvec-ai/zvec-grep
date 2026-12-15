@@ -2775,6 +2775,8 @@ fn append_budget_notice(
     omitted_items: usize,
     max_serialized_response_bytes: usize,
 ) {
+    use std::fmt::Write as _;
+
     if !text.ends_with('\n') {
         text.push('\n');
     }
@@ -2784,13 +2786,15 @@ fn append_budget_notice(
         } else {
             "results"
         };
-        text.push_str(&format!(
+        let _ = write!(
+            text,
             "... [{omitted_items} additional {noun} omitted; response truncated to fit {max_serialized_response_bytes}-byte serialized budget]"
-        ));
+        );
     } else {
-        text.push_str(&format!(
+        let _ = write!(
+            text,
             "... [response truncated to fit {max_serialized_response_bytes}-byte serialized budget]"
-        ));
+        );
     }
 }
 
@@ -2803,10 +2807,10 @@ fn append_budget_notice(
 /// 2. Drop non-text blocks and the redundant trailing `\nattached_media:\n...` summary block.
 /// 3. Trim complete trailing result items wholesale (binary search on kept item count).
 /// 4. On the single remaining item that still exceeds budget:
-///    a. Trim complete trailing media records wholesale (never split mid-handle).
-///    b. Structurally truncate `CompactPreview` visible UTF-8 source bytes and re-render so
-///       `preview_pages` is recomputed from the final visible source spans (with and without
-///       optional `extraction_warnings`).
+///    - Trim complete trailing media records wholesale (never split mid-handle).
+///    - Structurally truncate `CompactPreview` visible UTF-8 source bytes and re-render so
+///      `preview_pages` is recomputed from the final visible source spans (with and without
+///      optional `extraction_warnings`).
 /// 5. Extreme tiny-budget fallback emitting only a clean truncation notice (zero stale pages/handles).
 #[allow(clippy::too_many_lines)]
 fn fit_search_result_to_budget(
@@ -2839,10 +2843,13 @@ fn fit_search_result_to_budget(
     if let Some(ContentBlock::Text(text_block)) = result.content.first_mut()
         && let Some(idx) = text_block.text.find("\nattached_media:\n")
     {
+        use std::fmt::Write as _;
+
         text_block.text.truncate(idx);
-        text_block.text.push_str(&format!(
-            "\n[attached_media summary omitted; response truncated to fit {max_serialized_response_bytes}-byte serialized budget]\n"
-        ));
+        let _ = writeln!(
+            text_block.text,
+            "\n[attached_media summary omitted; response truncated to fit {max_serialized_response_bytes}-byte serialized budget]"
+        );
         if serialized_tool_result_len(&result) <= max_serialized_response_bytes {
             return result;
         }
@@ -5826,7 +5833,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_lines, clippy::similar_names)]
     async fn s08_s07_r3_budget_recomputes_preview_pages_across_lines_windows_and_never_splits_handles()
     {
         use rmcp::model::CallToolResult;

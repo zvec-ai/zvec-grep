@@ -31,6 +31,7 @@ pub struct CompactLineMeta {
 /// Compact preview lines paired with exact visible UTF-8 byte spans in `ContextItem::content`
 /// so CLI and MCP can project accurate `preview_pages` after truncation (S07 / T17 / S08).
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct CompactPreview {
     pub from: usize,
     pub total_lines: usize,
@@ -235,10 +236,10 @@ pub fn compact_preview(item: &ContextItem, short: bool) -> CompactPreview {
             }
         }
 
-        let lines_truncated_after = short && total_window_lines > rendered.len();
+        let dropped_trailing_lines = short && total_window_lines > rendered.len();
         let truncated_before = first_win_start.is_some_and(|s| s > 0) || line_truncated_before;
         let truncated_after = last_win_end.is_some_and(|e| e < item.content.len())
-            || lines_truncated_after
+            || dropped_trailing_lines
             || line_truncated_after;
         let has_multiple_windows = line_meta
             .windows(2)
@@ -250,7 +251,7 @@ pub fn compact_preview(item: &ContextItem, short: bool) -> CompactPreview {
             truncated_before,
             truncated_after,
             truncated_between_windows: has_window_gap && has_multiple_windows,
-            lines_truncated_after,
+            lines_truncated_after: dropped_trailing_lines,
             lines: rendered,
             line_meta,
             visible_byte_spans,
@@ -320,15 +321,15 @@ pub fn compact_preview(item: &ContextItem, short: bool) -> CompactPreview {
         });
     }
 
-    let lines_truncated_after = short && total_lines > from.saturating_add(max_lines);
+    let dropped_trailing_lines = short && total_lines > from.saturating_add(max_lines);
 
     CompactPreview {
         from,
         total_lines,
         truncated_before: (short && from > 0) || line_truncated_before,
-        truncated_after: lines_truncated_after || line_truncated_after,
+        truncated_after: dropped_trailing_lines || line_truncated_after,
         truncated_between_windows: false,
-        lines_truncated_after,
+        lines_truncated_after: dropped_trailing_lines,
         lines: rendered,
         line_meta,
         visible_byte_spans,

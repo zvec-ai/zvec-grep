@@ -740,9 +740,8 @@ pub fn preflight_docx_media_bytes(bytes: &[u8], limits: OoxmlLimits) -> DocxMedi
     for (part_path, part_rels) in &parts_to_scan {
         let decoded = match package.read_xml_part(part_path) {
             Ok(Some(xml)) => xml,
-            Ok(None) => continue,
             Err(OoxmlError::BudgetExceeded { .. }) => return DocxMediaPreflight::Uncertain,
-            Err(_) => continue,
+            Ok(None) | Err(_) => continue,
         };
         match scan_xml_part_for_media(
             &decoded.text,
@@ -760,6 +759,7 @@ pub fn preflight_docx_media_bytes(bytes: &[u8], limits: OoxmlLimits) -> DocxMedi
     DocxMediaPreflight::Absent
 }
 
+#[allow(clippy::too_many_lines)]
 fn scan_xml_part_for_media(
     xml: &str,
     part_path: &str,

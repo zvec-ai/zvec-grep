@@ -2891,9 +2891,11 @@ mod tests {
             image_inputs: AtomicUsize,
         }
 
+        type ObservedIndexOutcome = Result<(), (String, String)>;
+
         struct ObservingZvecGrepExecutor {
             inner: super::ZvecGrepIndexExecutor,
-            outcomes: Arc<Mutex<Vec<Result<(), (String, String)>>>>,
+            outcomes: Arc<Mutex<Vec<ObservedIndexOutcome>>>,
         }
 
         #[async_trait]
