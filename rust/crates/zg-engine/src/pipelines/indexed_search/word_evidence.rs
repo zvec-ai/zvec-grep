@@ -10,8 +10,8 @@ use crate::{
         result::{ContentRange, ContextRetrievalEvidence},
     },
     domain::{
-        Content, EntityMetadata, FtsConfig, PageLocateAggregate, Range, WordPageCompleteness,
-        WordPageUnavailableReason,
+        Content, EntityMetadata, FtsConfig, PageLocateAggregate, Range, WordFieldOrigin,
+        WordPageCompleteness, WordPageUnavailableReason, WordSourceMap,
     },
 };
 
@@ -199,6 +199,8 @@ fn evaluate_single_evidence(
 
     // 3. Vector route OR non-verbatim field OR retrieval-only proxy -> coarse evidence ONLY (T05).
     if ev.path == ContextRouteMode::Vector || is_retrieval_only_entity || is_non_verbatim_field {
+        let resolved_origin =
+            field_origin.or_else(|| resolve_unique_origin_in_span(map, text, frag_start..frag_end));
         let coarse_agg = map
             .locate_in_text(text, frag_start..frag_end)?
             .into_aggregate()
@@ -212,7 +214,7 @@ fn evaluate_single_evidence(
             occurrence_id: is_retrieval_only_entity
                 .then(|| first_attached_occurrence_id(entity))
                 .flatten(),
-            field_origin,
+            field_origin: resolved_origin,
             match_ranges: Vec::new(),
             matched_pages: Vec::new(),
             evidence_pages: coarse_agg.coarse_evidence_pages.clone(),
@@ -222,16 +224,23 @@ fn evaluate_single_evidence(
         return Ok((entry, Some(coarse_agg), Some(doc_bounds)));
     }
 
-    // 4. FTS route on verbatim Word text: analyzer-aligned exact UTF-8 re-verification (D03).
+    // 4. FTS route on verbatim Word text: analyzer-aligned exact UTF-8 re-verification (D03 / D04).
     let frag_slice = crate::utils::slice_text(text, frag_start, frag_end)?;
     if let Some(verified_spans) =
         locate_verified_fts_spans(frag_slice, frag_start, &ev.query, fts_config)
     {
         let mut agg: Option<PageLocateAggregate> = None;
         let mut match_ranges = Vec::with_capacity(verified_spans.len());
+        let mut non_synthetic_spans = Vec::with_capacity(verified_spans.len());
         let mut span_min = usize::MAX;
         let mut span_max = 0usize;
+        let mut saw_synthetic_only = false;
         for span in verified_spans {
+            // Never allow matches that land inside or cross synthetic framing separators (D04).
+            if span_overlaps_synthetic(map, &span) {
+                saw_synthetic_only = true;
+                continue;
+            }
             let outcome = map.locate_for_match_in_text(text, span.clone())?;
             if matches!(outcome, crate::domain::WordLocateOutcome::NoTextEvidence) {
                 continue;
@@ -239,6 +248,7 @@ fn evaluate_single_evidence(
             let span_agg = outcome.into_aggregate();
             span_min = span_min.min(map.document_start + span.start);
             span_max = span_max.max(map.document_start + span.end);
+            non_synthetic_spans.push(span.clone());
             match_ranges.push(ContentRange::Word {
                 verified_pages: span_agg.verified_pages.clone(),
                 coarse_evidence_pages: span_agg.coarse_evidence_pages.clone(),
@@ -253,6 +263,9 @@ fn evaluate_single_evidence(
             }
         }
         if let Some(final_agg) = agg {
+            // Derive actual matched field origin from intersecting WordSourcePart spans (D04).
+            let resolved_origin = resolve_origin_for_spans(map, text, &non_synthetic_spans)
+                .or(field_origin);
             let entry = ContextRetrievalEvidence {
                 original_query_group_id,
                 route_id: ev.route_id.clone(),
@@ -260,7 +273,7 @@ fn evaluate_single_evidence(
                 query: ev.query.clone(),
                 fragment_id: ev.fragment.id.as_str().to_owned(),
                 occurrence_id: None,
-                field_origin,
+                field_origin: resolved_origin,
                 match_ranges,
                 matched_pages: final_agg.verified_pages.clone(),
                 evidence_pages: final_agg.coarse_evidence_pages.clone(),
@@ -270,9 +283,28 @@ fn evaluate_single_evidence(
             let bounds = (span_min <= span_max).then_some((span_min, span_max));
             return Ok((entry, Some(final_agg), bounds));
         }
+        if saw_synthetic_only {
+            let entry = ContextRetrievalEvidence {
+                original_query_group_id,
+                route_id: ev.route_id.clone(),
+                route_mode: ev.path,
+                query: ev.query.clone(),
+                fragment_id: ev.fragment.id.as_str().to_owned(),
+                occurrence_id: None,
+                field_origin: None,
+                match_ranges: Vec::new(),
+                matched_pages: Vec::new(),
+                evidence_pages: Vec::new(),
+                completeness: Some(WordPageCompleteness::Unavailable),
+                unavailable_reasons: vec![WordPageUnavailableReason::NoTextEvidence],
+            };
+            return Ok((entry, None, None));
+        }
     }
 
     // 5. Conservative fallback when FTS terms cannot be reliably re-verified in exact UTF-8 (T04④ / D03).
+    let resolved_origin =
+        field_origin.or_else(|| resolve_unique_origin_in_span(map, text, frag_start..frag_end));
     let coarse_agg = map
         .locate_in_text(text, frag_start..frag_end)?
         .into_aggregate()
@@ -284,7 +316,7 @@ fn evaluate_single_evidence(
         query: ev.query.clone(),
         fragment_id: ev.fragment.id.as_str().to_owned(),
         occurrence_id: None,
-        field_origin,
+        field_origin: resolved_origin,
         match_ranges: Vec::new(),
         matched_pages: Vec::new(),
         evidence_pages: coarse_agg.coarse_evidence_pages.clone(),
@@ -292,6 +324,60 @@ fn evaluate_single_evidence(
         unavailable_reasons: coarse_agg.unavailable_reasons.clone(),
     };
     Ok((entry, Some(coarse_agg), Some(doc_bounds)))
+}
+
+fn span_overlaps_synthetic(map: &WordSourceMap, span: &ByteSpan<usize>) -> bool {
+    map.parts.iter().any(|part| {
+        part.origin == WordFieldOrigin::SyntheticSeparator
+            && part.range.start < span.end
+            && span.start < part.range.end
+    })
+}
+
+fn resolve_origin_for_spans(
+    map: &WordSourceMap,
+    text: &str,
+    spans: &[ByteSpan<usize>],
+) -> Option<WordFieldOrigin> {
+    let mut first: Option<WordFieldOrigin> = None;
+    for part in &map.parts {
+        if part.origin == WordFieldOrigin::SyntheticSeparator {
+            continue;
+        }
+        let overlaps = spans.iter().any(|span| {
+            let s = span.start.max(part.range.start);
+            let e = span.end.min(part.range.end);
+            s < e && !text[s..e].trim().is_empty()
+        });
+        if overlaps {
+            first.get_or_insert(part.origin);
+        }
+    }
+    first
+}
+
+fn resolve_unique_origin_in_span(
+    map: &WordSourceMap,
+    text: &str,
+    range: ByteSpan<usize>,
+) -> Option<WordFieldOrigin> {
+    let mut unique: Option<WordFieldOrigin> = None;
+    for part in &map.parts {
+        if part.origin == WordFieldOrigin::SyntheticSeparator {
+            continue;
+        }
+        let s = range.start.max(part.range.start);
+        let e = range.end.min(part.range.end);
+        if s >= e || text[s..e].trim().is_empty() {
+            continue;
+        }
+        match unique {
+            None => unique = Some(part.origin),
+            Some(prev) if prev == part.origin => {}
+            Some(_) => return None,
+        }
+    }
+    unique
 }
 
 fn first_attached_occurrence_id(entity: &crate::domain::Entity) -> Option<String> {
@@ -324,13 +410,16 @@ fn fragment_byte_span(range: &Range, text_len: usize) -> EngineResult<(usize, us
 
 /// Analyzer-aligned candidate-level exact UTF-8 span verifier for FTS queries (D03).
 ///
-/// Honors the workspace's actual [`FtsConfig`] (tokenizer and filters):
-/// - Case-sensitive when `"lowercase"` is NOT in `fts_config.filters` (`"Rust"` does NOT match `"rust"`!).
-/// - Conservatively returns `None` (downgrading to `coarse_evidence_pages`) whenever the configured
-///   analyzer uses stemming (`"stemmer"`), code-identifier splitting (`"code"`), non-mirrorable
-///   tokenizers (`"jieba"` for non-ASCII CJK segmentation, or unknown tokenizers/filters), or
-///   FTS query operators (`*`, `?`, `~`, boolean operators) whose offsets cannot be deterministically
-///   reproduced verbatim.
+/// Honors the workspace's actual [`FtsConfig`] (tokenizer, filters, and `extra_params`):
+/// - Conservatively returns `None` (downgrading to `coarse_evidence_pages`) whenever
+///   `extra_params` is non-empty, an unsupported filter (e.g. `"stemmer"`, `"code"`) or
+///   unknown tokenizer is configured, or FTS query syntax (`*`, `?`, `~`, `"`, `:`, `+`, `|`,
+///   leading `-`, boolean `AND`/`OR`/`NOT`) cannot be mirrored with proven equivalence.
+/// - `"whitespace"` tokenizes BOTH query and document strictly on `char::is_whitespace`, preserving
+///   punctuation-bearing tokens such as `alpha-beta` and non-ASCII whitespace boundaries identically
+///   to the FTS index (D03).
+/// - `"standard"` / `"default"` / `"jieba"` accept only unambiguous alphanumeric tokens whose
+///   segmentation matches the index tokenizer without CJK/punctuation split ambiguity.
 #[allow(clippy::too_many_lines)]
 pub(super) fn locate_verified_fts_spans(
     frag_slice: &str,
@@ -342,16 +431,21 @@ pub(super) fn locate_verified_fts_spans(
     if trimmed.is_empty() {
         return None;
     }
-    // Reject FTS query syntax whose match semantics cannot be reliably mirrored verbatim.
-    if trimmed
-        .chars()
-        .any(|c| matches!(c, '*' | '?' | '~' | '(' | ')' | '^' | '[' | ']'))
-    {
+    // Reject FTS query operators & phrase/field syntax whose semantics cannot be mirrored verbatim.
+    if trimmed.chars().any(|c| {
+        matches!(
+            c,
+            '*' | '?' | '~' | '(' | ')' | '^' | '[' | ']' | '"' | ':' | '+' | '|' | '\\'
+        )
+    }) {
         return None;
     }
 
     let default_cfg = FtsConfig::default();
     let cfg = fts_config.unwrap_or(&default_cfg);
+    if !cfg.extra_params.is_empty() {
+        return None;
+    }
     let tokenizer = cfg.tokenizer.as_str();
     if !matches!(tokenizer, "standard" | "whitespace" | "default" | "jieba") {
         return None;
@@ -367,120 +461,89 @@ pub(super) fn locate_verified_fts_spans(
         }
     }
 
-    let terms = extract_verifiable_terms(trimmed)?;
+    // Exact `"whitespace"` tokenizer path: split BOTH query and fragment text strictly on
+    // `char::is_whitespace` so tokens like `alpha-beta` or non-ASCII hyphenated words match
+    // verbatim token-for-token (D03).
+    if tokenizer == "whitespace" {
+        let query_tokens: Vec<&str> = tokenize_whitespace_with_spans(trimmed)
+            .into_iter()
+            .map(|(_, tok)| tok)
+            .collect();
+        if query_tokens.is_empty() {
+            return None;
+        }
+        for &q_tok in &query_tokens {
+            if matches!(q_tok, "AND" | "OR" | "NOT") || q_tok.starts_with('-') {
+                return None;
+            }
+            if case_insensitive && has_non_ascii_cased_letter(q_tok) {
+                return None;
+            }
+        }
+        let doc_tokens = tokenize_whitespace_with_spans(frag_slice);
+        let mut spans: Vec<ByteSpan<usize>> = Vec::new();
+        for &q_tok in &query_tokens {
+            let mut found_term = false;
+            for &(ref span, doc_tok) in &doc_tokens {
+                let matched = if case_insensitive {
+                    doc_tok.eq_ignore_ascii_case(q_tok)
+                } else {
+                    doc_tok == q_tok
+                };
+                if matched {
+                    found_term = true;
+                    spans.push((base_offset + span.start)..(base_offset + span.end));
+                }
+            }
+            if !found_term {
+                return None;
+            }
+        }
+        if spans.is_empty() {
+            return None;
+        }
+        spans.sort_by_key(|r| (r.start, r.end));
+        spans.dedup();
+        return Some(spans);
+    }
+
+    // `"standard"` / `"default"` / `"jieba"` path: accept ONLY unambiguous whitespace-separated
+    // pure alphanumeric words (no embedded hyphens/underscores/punctuation that might split
+    // differently from UAX #29 / jieba, no CJK compound segmentation ambiguity).
+    let terms = extract_strict_alnum_terms(trimmed)?;
     if terms.is_empty() {
         return None;
     }
-
-    // Under `jieba` tokenizer, non-ASCII/CJK compound segmentation cannot be mirrored by naive
-    // substring search (may false-match inside longer compound words); downgrade conservatively!
-    if tokenizer == "jieba" && terms.iter().any(|t| !t.is_ascii()) {
-        return None;
+    for term in &terms {
+        if tokenizer == "jieba" && !term.is_ascii() {
+            return None;
+        }
+        if case_insensitive && has_non_ascii_cased_letter(term) {
+            return None;
+        }
+        // Standard UAX #29 tokenizes each CJK ideograph individually, so multi-char CJK queries
+        // can match characters on different pages; downgrade conservatively!
+        if term.chars().any(is_cjk_ideograph) && term.chars().count() > 1 {
+            return None;
+        }
     }
 
-    let haystack = if case_insensitive {
-        fold_ascii_lowercase(frag_slice)
-    } else {
-        frag_slice.to_owned()
-    };
+    let doc_tokens = tokenize_alnum_with_spans(frag_slice);
     let mut spans: Vec<ByteSpan<usize>> = Vec::new();
-
     for term in &terms {
         let mut found_term = false;
-        if term.is_ascii() {
-            let needle = if case_insensitive {
-                term.to_ascii_lowercase()
+        for &(ref span, doc_tok) in &doc_tokens {
+            let matched = if case_insensitive {
+                doc_tok.eq_ignore_ascii_case(term)
             } else {
-                term.clone()
+                doc_tok == *term
             };
-            let mut search_from = 0usize;
-            while let Some(pos) = haystack[search_from..].find(&needle) {
-                let abs_start = search_from + pos;
-                let abs_end = abs_start + needle.len();
-                let left_ok = match tokenizer {
-                    "whitespace" => {
-                        abs_start == 0
-                            || frag_slice[..abs_start]
-                                .chars()
-                                .next_back()
-                                .is_some_and(char::is_whitespace)
-                    }
-                    _ => {
-                        abs_start == 0
-                            || !frag_slice[..abs_start]
-                                .chars()
-                                .next_back()
-                                .is_some_and(|c| c.is_alphanumeric() || c == '_')
-                    }
-                };
-                let right_ok = match tokenizer {
-                    "whitespace" => {
-                        abs_end == frag_slice.len()
-                            || frag_slice[abs_end..]
-                                .chars()
-                                .next()
-                                .is_some_and(char::is_whitespace)
-                    }
-                    _ => {
-                        abs_end == frag_slice.len()
-                            || !frag_slice[abs_end..]
-                                .chars()
-                                .next()
-                                .is_some_and(|c| c.is_alphanumeric() || c == '_')
-                    }
-                };
-                if left_ok && right_ok {
-                    found_term = true;
-                    spans.push((base_offset + abs_start)..(base_offset + abs_end));
-                }
-                search_from = abs_start + 1;
-                while search_from < frag_slice.len() && !frag_slice.is_char_boundary(search_from) {
-                    search_from += 1;
-                }
-            }
-        } else {
-            // Non-ASCII term under standard/whitespace tokenizer: require exact word boundaries
-            // (reject matches embedded inside a longer non-ASCII word — D03) and reject non-ASCII
-            // case-folding ambiguity when case_insensitive is enabled.
-            if case_insensitive && term.chars().any(|c| !c.is_ascii() && c.is_alphabetic() && (c.is_uppercase() || c.is_lowercase())) {
-                return None;
-            }
-            let needle = if case_insensitive {
-                fold_ascii_lowercase(term)
-            } else {
-                term.clone()
-            };
-            let mut search_from = 0usize;
-            while let Some(pos) = haystack[search_from..].find(&needle) {
-                let abs_start = search_from + pos;
-                let abs_end = abs_start + needle.len();
-                let left_ok = abs_start == 0
-                    || !frag_slice[..abs_start]
-                        .chars()
-                        .next_back()
-                        .is_some_and(char::is_alphanumeric);
-                let right_ok = abs_end == frag_slice.len()
-                    || !frag_slice[abs_end..]
-                        .chars()
-                        .next()
-                        .is_some_and(char::is_alphanumeric);
-                if frag_slice.is_char_boundary(abs_start)
-                    && frag_slice.is_char_boundary(abs_end)
-                    && left_ok
-                    && right_ok
-                {
-                    found_term = true;
-                    spans.push((base_offset + abs_start)..(base_offset + abs_end));
-                }
-                search_from = abs_start + term.chars().next().map_or(1, char::len_utf8);
-                while search_from < frag_slice.len() && !frag_slice.is_char_boundary(search_from) {
-                    search_from += 1;
-                }
+            if matched {
+                found_term = true;
+                spans.push((base_offset + span.start)..(base_offset + span.end));
             }
         }
         if !found_term {
-            // At least one query term matched outside exact verbatim boundaries (e.g. heading/scope
-            // injection or non-verbatim analyzer expansion) -> downgrade conservatively!
             return None;
         }
     }
@@ -493,39 +556,66 @@ pub(super) fn locate_verified_fts_spans(
     Some(spans)
 }
 
-fn extract_verifiable_terms(query: &str) -> Option<Vec<String>> {
-    let mut terms = Vec::new();
-    let mut current = String::new();
-    for ch in query.chars() {
-        if ch.is_alphanumeric() || ch == '_' {
-            current.push(ch);
-        } else if !current.is_empty() {
-            if matches!(current.as_str(), "AND" | "OR" | "NOT") {
-                return None;
+fn tokenize_whitespace_with_spans(input: &str) -> Vec<(ByteSpan<usize>, &str)> {
+    let mut out = Vec::new();
+    let mut start: Option<usize> = None;
+    for (idx, ch) in input.char_indices() {
+        if ch.is_whitespace() {
+            if let Some(s) = start.take() {
+                out.push((s..idx, &input[s..idx]));
             }
-            terms.push(std::mem::take(&mut current));
+        } else if start.is_none() {
+            start = Some(idx);
         }
     }
-    if !current.is_empty() {
-        if matches!(current.as_str(), "AND" | "OR" | "NOT") {
+    if let Some(s) = start {
+        out.push((s..input.len(), &input[s..]));
+    }
+    out
+}
+
+fn tokenize_alnum_with_spans(input: &str) -> Vec<(ByteSpan<usize>, &str)> {
+    let mut out = Vec::new();
+    let mut start: Option<usize> = None;
+    for (idx, ch) in input.char_indices() {
+        if ch.is_alphanumeric() || ch == '_' {
+            if start.is_none() {
+                start = Some(idx);
+            }
+        } else if let Some(s) = start.take() {
+            out.push((s..idx, &input[s..idx]));
+        }
+    }
+    if let Some(s) = start {
+        out.push((s..input.len(), &input[s..]));
+    }
+    out
+}
+
+fn extract_strict_alnum_terms(query: &str) -> Option<Vec<&str>> {
+    let mut terms = Vec::new();
+    for raw in query.split_whitespace() {
+        if matches!(raw, "AND" | "OR" | "NOT") {
             return None;
         }
-        terms.push(current);
+        if !raw.chars().all(char::is_alphanumeric) {
+            return None;
+        }
+        terms.push(raw);
     }
     Some(terms)
 }
 
-/// Lowercase ASCII bytes only, preserving exact 1-to-1 UTF-8 byte offsets with `input`.
-fn fold_ascii_lowercase(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for ch in input.chars() {
-        if ch.is_ascii_uppercase() {
-            out.push(ch.to_ascii_lowercase());
-        } else {
-            out.push(ch);
-        }
-    }
-    out
+fn has_non_ascii_cased_letter(s: &str) -> bool {
+    s.chars()
+        .any(|c| !c.is_ascii() && c.is_alphabetic() && (c.is_uppercase() || c.is_lowercase()))
+}
+
+const fn is_cjk_ideograph(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x3040..=0x30FF | 0xAC00..=0xD7AF
+    )
 }
 
 /// Losslessly merge an additional [`ContentRange`] into an existing `excerpt_range`
@@ -1342,6 +1432,341 @@ mod tests {
             "D01/T04: unaligned middle keyword must never receive exact page 3: {:?}",
             ev_missing.retrieval_evidence[0]
         );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn d03_whitespace_hyphen_non_ascii_extra_params_and_field_origin_resolution() {
+        // Exact D03-R2 counterexample: whitespace tokenizer + `alpha-beta` on p.8 vs `alpha beta` on p.9!
+        let p8 = "original alpha-beta value\n";
+        let p9 = "second alpha beta example\n";
+        let p10 = "前缀-中文-后缀 独立中文词\n";
+        let text = format!("{p8}{p9}{p10}");
+        let parts = vec![
+            WordSourcePart {
+                range: 0..p8.len(),
+                block_id: 1,
+                origin: WordFieldOrigin::Heading,
+                location: verified(8),
+            },
+            WordSourcePart {
+                range: p8.len()..p8.len() + p9.len(),
+                block_id: 2,
+                origin: WordFieldOrigin::Caption,
+                location: verified(9),
+            },
+            WordSourcePart {
+                range: p8.len() + p9.len()..text.len(),
+                block_id: 3,
+                origin: WordFieldOrigin::TableCell,
+                location: verified(10),
+            },
+        ];
+        // Fragment `field_origin` is intentionally `None` (matching real multi-part Word section fragments)!
+        let (entity, frags) = make_word_entity(
+            &text,
+            parts,
+            WordMetadata::default(),
+            vec![(Range::Full, None)],
+        );
+        let ws_cfg = FtsConfig {
+            tokenizer: "whitespace".into(),
+            filters: Vec::new(),
+            extra_params: serde_json::Map::new(),
+        };
+        let make_hit = |q: &str| SearchHit {
+            entity: entity.clone(),
+            file: dummy_file("ws.docx"),
+            evidence: vec![SearchEvidence {
+                fragment: frags[0].clone(),
+                path: ContextRouteMode::Fts,
+                route_id: "fts".to_owned(),
+                query: q.to_owned(),
+                original_group_id: Some("Q1".to_owned()),
+            }],
+            nested_excerpt: None,
+            covered_hits: Vec::new(),
+            rank: 1,
+            score: 1.0,
+            matched_by: MatchedBy::Fts,
+            trace: None,
+        };
+
+        // 1. `alpha-beta` MUST match ONLY page 8 (NEVER page 9!) and resolve `Heading` origin (D03 + D04)!
+        let ev_hyphen = build_word_hit_evidence(&make_hit("alpha-beta"), "Q1", Some(&ws_cfg))
+            .expect("ws hyphen");
+        assert_eq!(ev_hyphen.retrieval_evidence[0].matched_pages, vec![8]);
+        assert_eq!(
+            ev_hyphen.retrieval_evidence[0].field_origin,
+            Some(WordFieldOrigin::Heading),
+            "D04: matched_field_origin must be resolved from intersecting WordSourcePart"
+        );
+
+        // 2. Non-ASCII under `whitespace`: `"中文"` MUST NOT match inside `"前缀-中文-后缀"`,
+        //    whereas `"独立中文词"` matches exact page 10 and resolves `TableCell`!
+        let ev_cjk_sub = build_word_hit_evidence(&make_hit("中文"), "Q1", Some(&ws_cfg))
+            .expect("ws cjk substring");
+        assert!(
+            ev_cjk_sub.retrieval_evidence[0].matched_pages.is_empty(),
+            "D03: non-ASCII whitespace boundary must not match inside hyphenated token"
+        );
+        let ev_cjk_exact = build_word_hit_evidence(&make_hit("独立中文词"), "Q1", Some(&ws_cfg))
+            .expect("ws cjk exact");
+        assert_eq!(ev_cjk_exact.retrieval_evidence[0].matched_pages, vec![10]);
+        assert_eq!(
+            ev_cjk_exact.retrieval_evidence[0].field_origin,
+            Some(WordFieldOrigin::TableCell)
+        );
+
+        // 3. `Caption` hit resolves `WordFieldOrigin::Caption` even when fragment field_origin is None!
+        let ev_cap =
+            build_word_hit_evidence(&make_hit("example"), "Q1", Some(&ws_cfg)).expect("caption");
+        assert_eq!(ev_cap.retrieval_evidence[0].matched_pages, vec![9]);
+        assert_eq!(
+            ev_cap.retrieval_evidence[0].field_origin,
+            Some(WordFieldOrigin::Caption)
+        );
+
+        // 4. Non-empty `extra_params` conservatively downgrades to `evidence_pages` (D03)!
+        let mut extra = serde_json::Map::new();
+        extra.insert("custom_option".into(), serde_json::json!(true));
+        let extra_cfg = FtsConfig {
+            tokenizer: "standard".into(),
+            filters: vec!["lowercase".into()],
+            extra_params: extra,
+        };
+        let ev_extra =
+            build_word_hit_evidence(&make_hit("example"), "Q1", Some(&extra_cfg)).expect("extra");
+        assert!(ev_extra.retrieval_evidence[0].matched_pages.is_empty());
+        assert_eq!(ev_extra.retrieval_evidence[0].evidence_pages, vec![8, 9, 10]);
+
+        // 5. Under `standard` tokenizer, hyphenated query `alpha-beta` conservatively downgrades!
+        let ev_std_hyphen =
+            build_word_hit_evidence(&make_hit("alpha-beta"), "Q1", Some(&FtsConfig::default()))
+                .expect("std hyphen");
+        assert!(ev_std_hyphen.retrieval_evidence[0].matched_pages.is_empty());
+        assert_eq!(
+            ev_std_hyphen.retrieval_evidence[0].evidence_pages,
+            vec![8, 9, 10]
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn d03_real_index_store_fts_recall_end_to_end_word_evidence() {
+        use std::io::Write;
+        use std::path::PathBuf;
+        use crate::domain::{
+            ContentKind, FileIndexStatus, FileSnapshot, WorkspaceLayout,
+            model::{EmbeddingMetric, EmbeddingModelInfo, ModelInfo},
+        };
+        use crate::extraction::{
+            ChunkOptions, WordPreparedSource, align_document_with_page_texts, extract_word,
+        };
+        use crate::storage::{
+            IndexStore,
+            types::{IndexedFragment, WorkspaceIndexStorageOptions},
+        };
+
+        // End-to-end §4.1 row 4 test: real DOCX -> real pagination -> real `IndexStore` FTS
+        // indexing & `search_fts` recall -> `build_word_hit_evidence` under `whitespace` analyzer!
+        let doc_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:pPr><w:outlineLvl w:val="0"/></w:pPr>
+      <w:r><w:t>Deployment Spec</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:r><w:t>original alpha-beta value on page one</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:r><w:t>second alpha beta example on page two</w:t></w:r>
+    </w:p>
+  </w:body>
+</w:document>"#;
+        let content_types = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+</Types>"#;
+        let root_rels = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>"#;
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut cursor);
+            let opts = zip::write::SimpleFileOptions::default();
+            zip.start_file("[Content_Types].xml", opts).expect("ct");
+            zip.write_all(content_types.as_bytes()).expect("ct");
+            zip.start_file("_rels/.rels", opts).expect("rels");
+            zip.write_all(root_rels.as_bytes()).expect("rels");
+            zip.start_file("word/document.xml", opts).expect("doc");
+            zip.write_all(doc_xml.as_bytes()).expect("doc");
+            zip.finish().expect("finish");
+        }
+        let docx_bytes = cursor.into_inner();
+        let parsed = zg_ooxml::parse_docx(&docx_bytes, &zg_ooxml::OoxmlLimits::default())
+            .expect("parse docx");
+        let pdf_pages = vec![
+            "Deployment Spec\noriginal alpha-beta value on page one".to_owned(),
+            "second alpha beta example on page two".to_owned(),
+        ];
+        let pagination =
+            align_document_with_page_texts(&parsed.document, &pdf_pages, "mock-pdf:v1", false);
+        let prepared_word = WordPreparedSource {
+            document: parsed.document,
+            pagination,
+            normalized_images: std::collections::HashMap::new(),
+            rendered_formulas: std::collections::HashMap::new(),
+            derivation_fingerprint: "real-fts:v1".to_owned(),
+            derived_status: crate::domain::FileDerivedStatus::Complete,
+            warnings: Vec::new(),
+        };
+        let extracted =
+            extract_word(&prepared_word, ChunkOptions::default(), false).expect("extract");
+
+        let ws_cfg = FtsConfig {
+            tokenizer: "whitespace".into(),
+            filters: Vec::new(),
+            extra_params: serde_json::Map::new(),
+        };
+        let temp = tempfile::tempdir().expect("tempdir");
+        let layout = WorkspaceLayout::new(temp.path()).expect("layout");
+        std::fs::create_dir_all(layout.index_dir()).expect("index dir");
+        let schema = EmbeddingModelInfo::new(
+            ModelInfo::new("fixture", "word-fts", [ContentKind::Text], 32).expect("model"),
+            4,
+            EmbeddingMetric::Cosine,
+            None,
+            None,
+        )
+        .expect("schema");
+        let store = IndexStore::open(WorkspaceIndexStorageOptions::ReadWrite {
+            graph_enabled: false,
+            storage_path: layout.index_dir().into(),
+            embeddings: vec![schema.clone()],
+            fts: ws_cfg.clone(),
+        })
+        .expect("open store");
+
+        let file_id = store
+            .resolve_file_ids(&[PathBuf::from("spec.docx")])
+            .expect("file id")[0];
+        let mut entities = Vec::new();
+        let mut indexed_fragments = Vec::new();
+        for ext in extracted.fragments {
+            let eid = EntityId::new_with_entity_source_map(
+                file_id,
+                &ext.content,
+                &ext.source_range,
+                ext.source_map.as_ref(),
+            )
+            .expect("eid");
+            let mut efrags = Vec::new();
+            for (i, f) in ext.fragments.iter().enumerate() {
+                let fid = FragmentId::new(&eid, u32::try_from(i).expect("idx"));
+                let ef = EntityFragment {
+                    id: fid.clone(),
+                    range: f.range.clone(),
+                    field_origin: f.field_origin,
+                    vector_prefix: f.vector_prefix.clone(),
+                    embedding_truncated: false,
+                };
+                let Content::Text(ref full_text) = ext.content else {
+                    panic!("text");
+                };
+                let frag_text = match &f.range {
+                    Range::Full => full_text.as_str(),
+                    Range::Byte(br) => {
+                        &full_text[usize::try_from(br.start_offset()).expect("start")
+                            ..usize::try_from(br.end_offset()).expect("end")]
+                    }
+                    _ => unreachable!(),
+                };
+                indexed_fragments.push(IndexedFragment {
+                    entity_id: eid.clone(),
+                    fragment_id: fid,
+                    model: schema.model().reference(),
+                    vector: vec![1.0, 0.0, 0.0, 0.0],
+                    fts_text: frag_text.to_owned(),
+                });
+                efrags.push(ef);
+            }
+            let entity = Entity::new(
+                eid,
+                file_id,
+                ext.source_range,
+                ext.content,
+                ext.metadata,
+                efrags,
+            )
+            .expect("entity")
+            .with_source_map(ext.source_map)
+            .expect("map");
+            entities.push(entity);
+        }
+        let file = FileRecord::new(
+            file_id,
+            SourcePath::new("spec.docx").expect("path"),
+            FileSnapshot {
+                size_bytes: 100,
+                modified_epoch_ms: Some(1),
+                content_hash: Some("sha-real-fts".to_owned()),
+            },
+            FileIndexStatus::Indexed {
+                indexed_epoch_ms: 1,
+                entity_count: u64::try_from(entities.len()).expect("u64"),
+            },
+        )
+        .expect("file");
+        store
+            .replace_file(&file, &entities, &indexed_fragments)
+            .expect("replace");
+
+        // Real FTS recall through IndexStore!
+        let fts_hits = store
+            .search_fts("alpha-beta", 10, None)
+            .expect("real search_fts");
+        assert_eq!(fts_hits.len(), 1, "real whitespace FTS must recall alpha-beta");
+        let recalled_entity = store
+            .read_snapshot(|view| view.fetch_entities(&[fts_hits[0].entity_id.clone()]))
+            .expect("fetch entity")
+            .remove(&fts_hits[0].entity_id)
+            .expect("entity present");
+        let recalled_frag = recalled_entity
+            .fragments()
+            .iter()
+            .find(|f| f.id.as_str() == fts_hits[0].document_id)
+            .expect("fragment present")
+            .clone();
+
+        let hit = SearchHit {
+            entity: recalled_entity,
+            file,
+            evidence: vec![SearchEvidence {
+                fragment: recalled_frag,
+                path: ContextRouteMode::Fts,
+                route_id: "fts".to_owned(),
+                query: "alpha-beta".to_owned(),
+                original_group_id: Some("Q1".to_owned()),
+            }],
+            nested_excerpt: None,
+            covered_hits: Vec::new(),
+            rank: 1,
+            score: fts_hits[0].score,
+            matched_by: MatchedBy::Fts,
+            trace: None,
+        };
+        let summary = build_word_hit_evidence(&hit, "Q1", Some(&ws_cfg)).expect("evidence");
+        assert_eq!(summary.retrieval_evidence[0].matched_pages, vec![1]);
+        assert_eq!(
+            summary.retrieval_evidence[0].field_origin,
+            Some(WordFieldOrigin::Body)
+        );
+        store.close().expect("close");
     }
 }
 

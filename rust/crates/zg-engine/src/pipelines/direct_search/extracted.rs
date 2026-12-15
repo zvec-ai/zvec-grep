@@ -219,7 +219,21 @@ fn search_store(
                     .source_byte_offsets()
                     .ok_or_else(|| EngineError::internal("Extracted entity has no source offsets"))?
                     .0;
-                let hits = matcher.search(text, source_start, &mut state)?;
+                // Exclude synthetic Word table framing separators (`| `, ` | `, ` |`) before matching
+                // and limit accounting so `--rg -F '|'` / `'A | B'` never yield fake hits (D04).
+                let excluded_ranges: Vec<std::ops::Range<usize>> = entity
+                    .word_source_map()
+                    .map(|map| {
+                        map.parts
+                            .iter()
+                            .filter(|part| {
+                                part.origin == crate::domain::WordFieldOrigin::SyntheticSeparator
+                            })
+                            .map(|part| part.range.clone())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let hits = matcher.search(text, source_start, &excluded_ranges, &mut state)?;
                 if !hits.is_empty() {
                     result.matches.push(EntityMatches {
                         relative_path: path.strip_prefix(search_root).unwrap_or(path).to_path_buf(),

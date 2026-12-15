@@ -418,3 +418,240 @@ async fn t13_unindexed_docx_is_skipped_by_default_and_only_raw_grepped_with_text
         corrupt_diag.index_warnings
     );
 }
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn d04_rg_excludes_synthetic_table_pipes_before_matching_and_limits() {
+    use crate::domain::{PageLocateAggregate, WordPageUnavailableReason};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    let layout = WorkspaceLayout::new(root).expect("layout");
+    fs::create_dir_all(layout.index_dir()).expect("index dir");
+    let docx_path = root.join("table.docx");
+    fs::write(&docx_path, b"PK\x03\x04dummy-table").expect("write table.docx");
+
+    let schema = EmbeddingModelInfo::new(
+        ModelInfo::new("fixture", "word-rg-table", [ContentKind::Text], 32).expect("model"),
+        3,
+        EmbeddingMetric::Cosine,
+        None,
+        None,
+    )
+    .expect("schema");
+    let fts = FtsConfig::default();
+    let store = IndexStore::open(WorkspaceIndexStorageOptions::ReadWrite {
+        graph_enabled: false,
+        storage_path: layout.index_dir().into(),
+        embeddings: vec![schema.clone()],
+        fts: fts.clone(),
+    })
+    .expect("store");
+
+    let file_id = store
+        .resolve_file_ids(&[PathBuf::from("table.docx")])
+        .expect("id")[0];
+
+    // Canonical table row with SyntheticSeparator framing pipes: `| AlphaCell | BetaCell |`
+    let row_text = "| AlphaCell | BetaCell |";
+    let parts = vec![
+        WordSourcePart {
+            range: 0..2,
+            block_id: 0,
+            origin: WordFieldOrigin::SyntheticSeparator,
+            location: LocalPageLocation::Unavailable {
+                reason: WordPageUnavailableReason::LocalAlignmentFailed,
+            },
+        },
+        WordSourcePart {
+            range: 2..11,
+            block_id: 1,
+            origin: WordFieldOrigin::TableCell,
+            location: LocalPageLocation::VerifiedSpan {
+                pages: vec![4],
+                method: WordPageLocatorMethod::DirectLayout,
+            },
+        },
+        WordSourcePart {
+            range: 11..14,
+            block_id: 0,
+            origin: WordFieldOrigin::SyntheticSeparator,
+            location: LocalPageLocation::Unavailable {
+                reason: WordPageUnavailableReason::LocalAlignmentFailed,
+            },
+        },
+        WordSourcePart {
+            range: 14..22,
+            block_id: 2,
+            origin: WordFieldOrigin::TableCell,
+            location: LocalPageLocation::VerifiedSpan {
+                pages: vec![4],
+                method: WordPageLocatorMethod::DirectLayout,
+            },
+        },
+        WordSourcePart {
+            range: 22..24,
+            block_id: 0,
+            origin: WordFieldOrigin::SyntheticSeparator,
+            location: LocalPageLocation::Unavailable {
+                reason: WordPageUnavailableReason::LocalAlignmentFailed,
+            },
+        },
+    ];
+    let source_map = Arc::new(WordSourceMap {
+        document_start: 0,
+        text_len: row_text.len(),
+        document_pagination: WordDocumentPaginationStatus::Verified {
+            backend: "mock:v1".to_owned(),
+            page_count: 5,
+        },
+        parts,
+    });
+    let source_range = Range::Word(Arc::new(WordRange {
+        unit_ordinal: 0,
+        pages: PageLocateAggregate {
+            verified_pages: vec![4],
+            coarse_evidence_pages: Vec::new(),
+            completeness: WordPageCompleteness::Complete,
+            unavailable_reasons: Vec::new(),
+        },
+    }));
+    let content = Content::Text(row_text.to_owned());
+    let entity_id = EntityId::new(file_id, &content, &source_range).expect("entity id");
+    let frag_id = FragmentId::new(&entity_id, 0);
+    let entity = Entity::new(
+        entity_id.clone(),
+        file_id,
+        source_range,
+        content,
+        Some(EntityMetadata::Word(WordMetadata {
+            heading: Some("Metrics Table".to_owned()),
+            level: Some(1),
+            unit_kind: WordUnitKind::Section,
+            ..WordMetadata::default()
+        })),
+        vec![EntityFragment {
+            id: frag_id.clone(),
+            range: Range::Full,
+            field_origin: None,
+            vector_prefix: None,
+            embedding_truncated: false,
+        }],
+    )
+    .expect("entity")
+    .with_source_map(Some(source_map))
+    .expect("source map");
+
+    let file = FileRecord::new(
+        file_id,
+        SourcePath::new("table.docx").expect("path"),
+        FileSnapshot {
+            size_bytes: fs::metadata(&docx_path).expect("meta").len(),
+            modified_epoch_ms: Some(0),
+            content_hash: Some(crate::utils::sha256_hex(
+                &fs::read(&docx_path).expect("read"),
+            )),
+        },
+        FileIndexStatus::Indexed {
+            indexed_epoch_ms: 0,
+            entity_count: 1,
+        },
+    )
+    .expect("file");
+    store
+        .replace_file(
+            &file,
+            &[entity],
+            &[IndexedFragment {
+                entity_id,
+                fragment_id: frag_id,
+                model: schema.model().reference(),
+                vector: vec![1.0, 0.0, 0.0],
+                fts_text: row_text.to_owned(),
+            }],
+        )
+        .expect("replace");
+    store.close().expect("close");
+
+    let workspace = Workspace::new(
+        root,
+        layout.clone(),
+        ScanRules::default(),
+        CURRENT_INDEX_VERSION,
+        Some(uuid::Uuid::new_v4().to_string()),
+        1,
+        1,
+        None,
+        IndexState::Enabled(Box::new(
+            IndexDescriptor::new(fts, BTreeMap::new(), BTreeMap::new(), schema, false)
+                .expect("descriptor"),
+        )),
+    )
+    .expect("workspace");
+    write_workspace_manifest(layout.manifest_path(), &workspace).expect("manifest");
+
+    let svc = DirectSearchService::new();
+
+    // 1. `--rg -F '|'` MUST return ZERO hits (never match synthetic table pipes)!
+    let pipe_res = svc
+        .context(ContextOptions {
+            root: Some(root.to_path_buf()),
+            query: Some("|".to_owned()),
+            rg: true,
+            rg_options: RgOptions {
+                fixed_strings: true,
+                max_count: Some(1),
+                ..RgOptions::default()
+            },
+            ..ContextOptions::default()
+        })
+        .await
+        .expect("rg pipe");
+    assert!(
+        pipe_res.items.is_empty(),
+        "D04: `--rg -F '|'` must not match synthetic table pipes: {:?}",
+        pipe_res.items
+    );
+
+    // 2. `--rg -F 'AlphaCell | BetaCell'` MUST return ZERO hits (cannot cross synthetic separator)!
+    let cross_res = svc
+        .context(ContextOptions {
+            root: Some(root.to_path_buf()),
+            query: Some("AlphaCell | BetaCell".to_owned()),
+            rg: true,
+            rg_options: RgOptions {
+                fixed_strings: true,
+                ..RgOptions::default()
+            },
+            ..ContextOptions::default()
+        })
+        .await
+        .expect("rg cross pipe");
+    assert!(
+        cross_res.items.is_empty(),
+        "D04: `--rg -F 'AlphaCell | BetaCell'` must not cross synthetic separator: {:?}",
+        cross_res.items
+    );
+
+    // 3. `--rg -F 'AlphaCell'` with `max_count = 1` STILL returns the real cell hit on page 4!
+    let real_res = svc
+        .context(ContextOptions {
+            root: Some(root.to_path_buf()),
+            query: Some("AlphaCell".to_owned()),
+            rg: true,
+            rg_options: RgOptions {
+                fixed_strings: true,
+                max_count: Some(1),
+                ..RgOptions::default()
+            },
+            ..ContextOptions::default()
+        })
+        .await
+        .expect("rg real cell");
+    assert_eq!(real_res.items.len(), 1);
+    assert_eq!(real_res.items[0].match_ranges.len(), 1);
+    assert!(matches!(
+        real_res.items[0].match_ranges[0],
+        ContentRange::Word { ref verified_pages, .. } if verified_pages == &[4]
+    ));
+}

@@ -59,6 +59,7 @@ impl ExtractedMatcher {
         &self,
         text: &str,
         source_offset: u64,
+        excluded_ranges: &[std::ops::Range<usize>],
         state: &mut ExtractedFileState,
     ) -> Result<Vec<LexicalMatch>, EngineError> {
         check_cancelled(&self.request)?;
@@ -80,6 +81,7 @@ impl ExtractedMatcher {
             count: state.count,
             source_matches: Some(&mut positions),
             count_truncated: &self.truncated,
+            excluded_ranges,
         };
         build_searcher(&self.request)
             .search_slice(&self.matcher, text.as_bytes(), &mut sink)

@@ -62,6 +62,9 @@ pub(crate) struct WordPaginationResult {
     /// (splits cross-page paragraphs into single-page `WordSourcePart`s and isolates unaligned
     /// gaps inside partially matched blocks — D01 / D02).
     pub block_subspans: HashMap<u32, Vec<AlignedSubSpan>>,
+    /// Independently verified page locations for generated paragraph list markers (`1.`, `•`, etc.)
+    /// keyed by canonical block ID (D01: unverified list markers never inherit body text pages).
+    pub list_marker_locations: HashMap<u32, LocalPageLocation>,
     /// Per-occurrence localized page status keyed by `MediaOccurrence::occurrence_id`.
     pub media_locations: HashMap<String, LocalPageLocation>,
     /// Non-fatal pagination warnings (surfaced cleanly in diagnostics, separate from freshness).
@@ -81,9 +84,24 @@ impl WordPaginationResult {
             document_status: WordDocumentPaginationStatus::Unavailable { reason, detail },
             block_locations: HashMap::new(),
             block_subspans: HashMap::new(),
+            list_marker_locations: HashMap::new(),
             media_locations: HashMap::new(),
             warnings: Vec::new(),
             transient_degraded,
+        }
+    }
+
+    pub(crate) fn location_for_list_marker(&self, block_id: u32) -> LocalPageLocation {
+        if let Some(loc) = self.list_marker_locations.get(&block_id) {
+            return loc.clone();
+        }
+        match &self.document_status {
+            WordDocumentPaginationStatus::Verified { .. } => LocalPageLocation::Unavailable {
+                reason: WordPageUnavailableReason::LocalAlignmentFailed,
+            },
+            WordDocumentPaginationStatus::Unavailable { reason, .. } => {
+                LocalPageLocation::Unavailable { reason: *reason }
+            }
         }
     }
 
@@ -638,9 +656,10 @@ pub(crate) fn align_document_with_page_texts_and_media_proof(
 
     let mut block_locations: HashMap<u32, LocalPageLocation> = HashMap::new();
     let mut block_subspans: HashMap<u32, Vec<AlignedSubSpan>> = HashMap::new();
+    let mut list_marker_locations: HashMap<u32, LocalPageLocation> = HashMap::new();
     let mut media_locations: HashMap<String, LocalPageLocation> = HashMap::new();
-    let mut last_verified_page = 1u32;
-    let mut last_heading_page = 1u32;
+    let mut last_verified_cursor: (u32, usize) = (1, 0);
+    let mut last_heading_cursor: (u32, usize) = (1, 0);
     let mut unique_hits = 0usize;
     let mut inversions = 0usize;
 
@@ -664,48 +683,65 @@ pub(crate) fn align_document_with_page_texts_and_media_proof(
             continue;
         }
 
-        let (loc, subspans) = align_unit_subspans(
-            &unit.raw_text,
-            &norm_pages,
-            if unit.is_main_flow {
-                last_verified_page
-            } else {
-                1
-            },
-        );
+        let min_cursor = unit.is_main_flow.then_some(last_verified_cursor);
+        let alignment = align_unit_subspans(&unit.raw_text, &norm_pages, min_cursor);
+
         // Track structural anchor progression ONLY on primary reading flow (not footnotes/endnotes).
-        if unit.is_main_flow
-            && let Some(first_p) = first_verified_page(&loc, &subspans)
-        {
-            unique_hits += 1;
-            if unit.is_heading {
-                // Layer 1 structural heading anchor consistency guard (D01):
-                // inverted top-level heading order immediately invalidates document alignment!
-                if first_p < last_heading_page {
+        if unit.is_main_flow {
+            if let Some((inv_p, _inv_off)) = alignment.backward_unique_anchor {
+                unique_hits += 1;
+                inversions += 1;
+                if unit.is_heading && inv_p < last_heading_cursor.0 {
                     return WordPaginationResult::unavailable(
                         WordPageUnavailableReason::DocumentGuardRejected,
                         Some(format!(
-                            "heading anchor page inversion (heading landed on p.{first_p} after p.{last_heading_page})"
+                            "heading anchor page inversion (heading landed on p.{inv_p} after p.{})",
+                            last_heading_cursor.0
                         )),
                         false,
                     );
                 }
-                last_heading_page = first_p;
-            }
-            if first_p < last_verified_page {
-                inversions += 1;
-            } else if let Some(last_p) = last_verified_page_of(&loc, &subspans) {
-                last_verified_page = last_p;
+            } else if let Some((first_p, first_off)) = alignment.first_anchor {
+                unique_hits += 1;
+                if unit.is_heading {
+                    if (first_p, first_off) < last_heading_cursor {
+                        return WordPaginationResult::unavailable(
+                            WordPageUnavailableReason::DocumentGuardRejected,
+                            Some(format!(
+                                "heading anchor order inversion (heading landed on p.{first_p} after p.{})",
+                                last_heading_cursor.0
+                            )),
+                            false,
+                        );
+                    }
+                    last_heading_cursor = (first_p, first_off);
+                }
+                if let Some(end_cursor) = alignment.last_end_cursor
+                    && end_cursor >= last_verified_cursor
+                {
+                    last_verified_cursor = end_cursor;
+                }
             }
         }
-        if !subspans.is_empty() {
-            block_subspans.insert(unit.block_id, subspans);
+
+        // Independently verify paragraph list marker right before the verified body anchor (D01).
+        if let Some(ref marker) = unit.list_marker {
+            let marker_loc = verify_list_marker_at_anchor(
+                marker,
+                alignment.first_anchor,
+                &norm_pages,
+            );
+            list_marker_locations.insert(unit.block_id, marker_loc);
         }
-        block_locations.insert(unit.block_id, loc);
+
+        if !alignment.subspans.is_empty() {
+            block_subspans.insert(unit.block_id, alignment.subspans);
+        }
+        block_locations.insert(unit.block_id, alignment.summary);
     }
 
-    // Systematic order inversion check across ≥3 uniquely matched body anchors (D01).
-    if unique_hits >= 3 && inversions * 5 > unique_hits {
+    // Systematic order inversion check across ≥2 uniquely matched main-flow anchors (D01).
+    if unique_hits >= 2 && inversions * 5 > unique_hits {
         return WordPaginationResult::unavailable(
             WordPageUnavailableReason::DocumentGuardRejected,
             Some(format!(
@@ -745,40 +781,63 @@ pub(crate) fn align_document_with_page_texts_and_media_proof(
         },
         block_locations,
         block_subspans,
+        list_marker_locations,
         media_locations,
         warnings: Vec::new(),
         transient_degraded: false,
     }
 }
 
-fn first_verified_page(loc: &LocalPageLocation, subspans: &[AlignedSubSpan]) -> Option<u32> {
-    if let LocalPageLocation::VerifiedSpan { pages, .. } = loc
-        && let Some(&p) = pages.first()
-    {
-        return Some(p);
+/// Independently verify that `list_marker` actually appears in the normalized PDF page text
+/// immediately preceding the paragraph's verified body text anchor (D01).
+fn verify_list_marker_at_anchor(
+    marker: &str,
+    first_anchor: Option<(u32, usize)>,
+    norm_pages: &[String],
+) -> LocalPageLocation {
+    let norm_marker = normalize_for_align(marker);
+    let Some((page_1based, body_off)) = first_anchor else {
+        return LocalPageLocation::Unavailable {
+            reason: WordPageUnavailableReason::LocalAlignmentFailed,
+        };
+    };
+    if norm_marker.is_empty() {
+        return LocalPageLocation::Unavailable {
+            reason: WordPageUnavailableReason::LocalAlignmentFailed,
+        };
     }
-    subspans.iter().find_map(|s| match &s.location {
-        LocalPageLocation::VerifiedSpan { pages, .. } => pages.first().copied(),
-        _ => None,
-    })
-}
-
-fn last_verified_page_of(loc: &LocalPageLocation, subspans: &[AlignedSubSpan]) -> Option<u32> {
-    if let LocalPageLocation::VerifiedSpan { pages, .. } = loc
-        && let Some(&p) = pages.last()
-    {
-        return Some(p);
+    let Some(page_text) = page_1based
+        .checked_sub(1)
+        .and_then(|idx| norm_pages.get(idx as usize))
+    else {
+        return LocalPageLocation::Unavailable {
+            reason: WordPageUnavailableReason::LocalAlignmentFailed,
+        };
+    };
+    let prefix = page_text[..body_off.min(page_text.len())].trim_end();
+    if let Some(before_marker) = prefix.strip_suffix(norm_marker.as_str()) {
+        let left_boundary_ok = before_marker.is_empty()
+            || before_marker
+                .chars()
+                .next_back()
+                .is_some_and(|ch| !ch.is_ascii_alphanumeric());
+        if left_boundary_ok {
+            return LocalPageLocation::VerifiedSpan {
+                pages: vec![page_1based],
+                method: WordPageLocatorMethod::DirectLayout,
+            };
+        }
     }
-    subspans.iter().rev().find_map(|s| match &s.location {
-        LocalPageLocation::VerifiedSpan { pages, .. } => pages.last().copied(),
-        _ => None,
-    })
+    LocalPageLocation::Unavailable {
+        reason: WordPageUnavailableReason::LocalAlignmentFailed,
+    }
 }
 
 struct BlockAlignmentUnit {
     block_id: u32,
     raw_text: String,
     norm_text: String,
+    list_marker: Option<String>,
     is_floating: bool,
     is_heading: bool,
     is_main_flow: bool,
@@ -795,6 +854,7 @@ fn collect_block_alignment_units(doc: &WordDocument) -> Vec<BlockAlignmentUnit> 
                 block_id: leaf.block_id,
                 raw_text: p.text.clone(),
                 norm_text: normalize_for_align(&p.text),
+                list_marker: p.list_marker.clone(),
                 is_floating: leaf.is_floating,
                 is_heading: leaf.is_main_flow && !p.in_subcontainer && p.heading_level.is_some(),
                 is_main_flow: leaf.is_main_flow,
@@ -805,6 +865,7 @@ fn collect_block_alignment_units(doc: &WordDocument) -> Vec<BlockAlignmentUnit> 
                 block_id: leaf.block_id,
                 raw_text: String::new(),
                 norm_text: String::new(),
+                list_marker: None,
                 is_floating: false,
                 is_heading: false,
                 is_main_flow: leaf.is_main_flow,
@@ -815,62 +876,83 @@ fn collect_block_alignment_units(doc: &WordDocument) -> Vec<BlockAlignmentUnit> 
         .collect()
 }
 
+struct UnitAlignmentOutcome {
+    summary: LocalPageLocation,
+    subspans: Vec<AlignedSubSpan>,
+    /// Start `(page_1based, page_byte_offset)` of the earliest accepted direct match in this unit.
+    first_anchor: Option<(u32, usize)>,
+    /// End `(page_1based, page_byte_offset_end)` of the latest accepted direct match in this unit.
+    last_end_cursor: Option<(u32, usize)>,
+    /// Set when a globally unique occurrence was rejected locally because it preceded `min_cursor` (D01).
+    backward_unique_anchor: Option<(u32, usize)>,
+}
+
 /// Align one paragraph's raw text against normalized physical page texts with reversible
-/// UTF-8 byte mapping (D01 & D02).
+/// UTF-8 byte mapping, intra-page offset tracking, and strict local monotonicity (D01 & D02).
 ///
 /// Strict guarantees:
-/// 1. Full unique single-page match -> single `VerifiedSpan([p])`.
-/// 2. Ambiguous multi-page duplicate of the full text -> `Unavailable(LocalAlignmentFailed)`.
-/// 3. Split / partial matches NEVER promote head+tail probes to cover unmatched middle text:
-///    only contiguous token runs that actually match a unique page receive `VerifiedSpan([p])`,
-///    while any unmatched interior/edge gap stays `Unavailable(LocalAlignmentFailed)`!
+/// 1. Full globally unique occurrence (unique page AND unique intra-page offset) at `>= min_cursor`
+///    -> single `VerifiedSpan([p])`.
+/// 2. Multi-page OR same-page duplicate occurrences -> `Unavailable(LocalAlignmentFailed)`.
+/// 3. Candidate occurring strictly BEFORE `min_cursor` (e.g. missing body present only in TOC on p.2)
+///    -> rejected locally as `Unavailable(LocalAlignmentFailed)` and reported to Layer 1 inversion guard.
+/// 4. Split / partial matches verify contiguous token runs with identical global uniqueness and
+///    strict local `(page, byte_offset)` monotonicity; unmatched gaps stay strictly `Unavailable`.
 #[allow(clippy::too_many_lines)]
 fn align_unit_subspans(
     raw_text: &str,
     norm_pages: &[String],
-    min_page: u32,
-) -> (LocalPageLocation, Vec<AlignedSubSpan>) {
+    min_cursor: Option<(u32, usize)>,
+) -> UnitAlignmentOutcome {
+    let unavailable_outcome = |backward: Option<(u32, usize)>| {
+        let loc = LocalPageLocation::Unavailable {
+            reason: WordPageUnavailableReason::LocalAlignmentFailed,
+        };
+        UnitAlignmentOutcome {
+            summary: loc.clone(),
+            subspans: vec![AlignedSubSpan {
+                raw_range: 0..raw_text.len(),
+                location: loc,
+            }],
+            first_anchor: None,
+            last_end_cursor: None,
+            backward_unique_anchor: backward,
+        }
+    };
+
     let (norm_text, norm_char_bytes, raw_spans) = normalize_with_raw_map(raw_text);
     if norm_text.len() < 3 || raw_spans.is_empty() {
-        let loc = LocalPageLocation::Unavailable {
-            reason: WordPageUnavailableReason::LocalAlignmentFailed,
-        };
-        return (
-            loc.clone(),
-            vec![AlignedSubSpan {
-                raw_range: 0..raw_text.len(),
-                location: loc,
-            }],
-        );
+        return unavailable_outcome(None);
     }
 
-    let matching_pages = find_matching_pages(&norm_text, norm_pages);
-    if matching_pages.len() == 1 {
+    let occurrences = find_occurrences(&norm_text, norm_pages);
+    if occurrences.len() == 1 {
+        let (page, offset) = occurrences[0];
+        if let Some(min_c) = min_cursor
+            && (page, offset) < min_c
+        {
+            // Locally reject backward-only occurrence (e.g. body missing on p.9, TOC copy on p.2 — D01)!
+            return unavailable_outcome(Some((page, offset)));
+        }
         let loc = LocalPageLocation::VerifiedSpan {
-            pages: matching_pages,
+            pages: vec![page],
             method: WordPageLocatorMethod::DirectLayout,
         };
-        return (
-            loc.clone(),
-            vec![AlignedSubSpan {
+        return UnitAlignmentOutcome {
+            summary: loc.clone(),
+            subspans: vec![AlignedSubSpan {
                 raw_range: 0..raw_text.len(),
                 location: loc,
             }],
-        );
-    }
-    if matching_pages.len() > 1 {
-        // Repeated identical text across multiple pages without unique structural disambiguation
-        // MUST NOT guess a single page (v2.2 §4.2)!
-        let loc = LocalPageLocation::Unavailable {
-            reason: WordPageUnavailableReason::LocalAlignmentFailed,
+            first_anchor: Some((page, offset)),
+            last_end_cursor: Some((page, offset.saturating_add(norm_text.len()))),
+            backward_unique_anchor: None,
         };
-        return (
-            loc.clone(),
-            vec![AlignedSubSpan {
-                raw_range: 0..raw_text.len(),
-                location: loc,
-            }],
-        );
+    }
+    if occurrences.len() > 1 {
+        // Repeated identical text (across pages OR multiple times on the same page) without unique
+        // structural disambiguation MUST NOT guess a position (v2.2 §4.2 / D01)!
+        return unavailable_outcome(None);
     }
 
     // Full text did not match any single page -> verify contiguous sub-spans greedily on token
@@ -879,23 +961,17 @@ fn align_unit_subspans(
     let norm_chars: Vec<char> = norm_text.chars().collect();
     let tokens = split_align_tokens(&norm_chars);
     if tokens.is_empty() {
-        let loc = LocalPageLocation::Unavailable {
-            reason: WordPageUnavailableReason::LocalAlignmentFailed,
-        };
-        return (
-            loc.clone(),
-            vec![AlignedSubSpan {
-                raw_range: 0..raw_text.len(),
-                location: loc,
-            }],
-        );
+        return unavailable_outcome(None);
     }
 
     let mut subspans: Vec<AlignedSubSpan> = Vec::new();
     let mut verified_page_set: BTreeSet<u32> = BTreeSet::new();
     let mut any_unaligned = false;
     let mut prev_page: Option<u32> = None;
-    let mut cur_min_page = min_page;
+    let mut cur_cursor: Option<(u32, usize)> = min_cursor;
+    let mut first_anchor: Option<(u32, usize)> = None;
+    let mut last_end_cursor: Option<(u32, usize)> = None;
+    let mut backward_unique_anchor: Option<(u32, usize)> = None;
     let mut pending_gap: Option<std::ops::Range<usize>> = None;
 
     let mut tok_idx = 0usize;
@@ -904,7 +980,7 @@ fn align_unit_subspans(
         let start_byte = norm_char_bytes[start_char];
 
         // Binary-search for the longest contiguous token run starting at `tok_idx` that occurs
-        // in at least one PDF page.
+        // on at least one PDF page at a valid token boundary.
         let mut lo = tok_idx;
         let mut hi = tokens.len();
         let mut best_end_tok: Option<usize> = None;
@@ -913,7 +989,7 @@ fn align_unit_subspans(
             let end_char = tokens[mid].1;
             let end_byte = norm_char_bytes[end_char];
             let candidate = &norm_text[start_byte..end_byte];
-            if page_contains_any(candidate, norm_pages) {
+            if page_contains_any_bounded(candidate, norm_pages) {
                 best_end_tok = Some(mid);
                 lo = mid + 1;
             } else {
@@ -929,24 +1005,29 @@ fn align_unit_subspans(
             }
             let end_byte = norm_char_bytes[end_char];
             let candidate = &norm_text[start_byte..end_byte];
-            let pages = find_matching_pages(candidate, norm_pages);
-            if pages.len() != 1 {
+            let occs = find_occurrences(candidate, norm_pages);
+            if occs.len() != 1 {
                 return None;
             }
-            let p = pages[0];
-            // Enforce monotonic contiguous progression inside a split paragraph.
-            if let Some(prev) = prev_page {
-                if p < prev || p > prev.saturating_add(2) {
-                    return None;
+            let (p, off) = occs[0];
+            // Enforce strict local `(page, byte_offset)` monotonicity against prior anchors (D01).
+            if let Some(min_c) = cur_cursor
+                && (p, off) < min_c
+            {
+                if backward_unique_anchor.is_none() && prev_page.is_none() {
+                    backward_unique_anchor = Some((p, off));
                 }
-            } else if p < cur_min_page && cur_min_page > 1 {
-                // Allow first anchor to report inversion up to Layer 1 only if entire paragraph
-                // has no forward candidate; still verify page is globally unique above.
+                return None;
             }
-            Some((end_tok, end_char, p))
+            if let Some(prev) = prev_page
+                && p > prev.saturating_add(2)
+            {
+                return None;
+            }
+            Some((end_tok, end_char, p, off, candidate.len()))
         });
 
-        if let Some((end_tok, end_char, page)) = accepted {
+        if let Some((end_tok, end_char, page, off, cand_len)) = accepted {
             let seg_raw_start = raw_spans[start_char].0;
             let seg_raw_end = raw_spans[end_char - 1].1;
             if let Some(gap) = pending_gap.take() {
@@ -962,8 +1043,13 @@ fn align_unit_subspans(
                 );
             }
             verified_page_set.insert(page);
+            if first_anchor.is_none() && !any_unaligned && start_char == 0 {
+                first_anchor = Some((page, off));
+            }
+            let end_c = (page, off.saturating_add(cand_len));
+            last_end_cursor = Some(end_c);
             prev_page = Some(page);
-            cur_min_page = page;
+            cur_cursor = Some(end_c);
             push_merged_subspan(
                 &mut subspans,
                 AlignedSubSpan {
@@ -1000,16 +1086,7 @@ fn align_unit_subspans(
     }
 
     if verified_page_set.is_empty() {
-        let loc = LocalPageLocation::Unavailable {
-            reason: WordPageUnavailableReason::LocalAlignmentFailed,
-        };
-        return (
-            loc.clone(),
-            vec![AlignedSubSpan {
-                raw_range: 0..raw_text.len(),
-                location: loc,
-            }],
-        );
+        return unavailable_outcome(backward_unique_anchor);
     }
 
     let pages: Vec<u32> = verified_page_set.into_iter().collect();
@@ -1024,7 +1101,13 @@ fn align_unit_subspans(
             reason: WordPageUnavailableReason::LocalAlignmentFailed,
         }
     };
-    (summary_loc, subspans)
+    UnitAlignmentOutcome {
+        summary: summary_loc,
+        subspans,
+        first_anchor,
+        last_end_cursor,
+        backward_unique_anchor: None,
+    }
 }
 
 fn push_merged_subspan(out: &mut Vec<AlignedSubSpan>, next: AlignedSubSpan) {
@@ -1037,20 +1120,64 @@ fn push_merged_subspan(out: &mut Vec<AlignedSubSpan>, next: AlignedSubSpan) {
     out.push(next);
 }
 
-fn page_contains_any(needle: &str, norm_pages: &[String]) -> bool {
-    norm_pages.iter().any(|p| p.contains(needle))
+fn is_bounded_match(page: &str, start: usize, end: usize) -> bool {
+    let needle = &page[start..end];
+    let first_is_alnum = needle.chars().next().is_some_and(|c| c.is_ascii_alphanumeric());
+    let last_is_alnum = needle
+        .chars()
+        .next_back()
+        .is_some_and(|c| c.is_ascii_alphanumeric());
+    let left_ok = !first_is_alnum
+        || start == 0
+        || !page[..start]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_ascii_alphanumeric());
+    let right_ok = !last_is_alnum
+        || end == page.len()
+        || !page[end..]
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric());
+    left_ok && right_ok
 }
 
-fn find_matching_pages(needle: &str, norm_pages: &[String]) -> Vec<u32> {
-    let mut matching_pages = Vec::new();
-    for (idx, page) in norm_pages.iter().enumerate() {
-        if page.contains(needle)
-            && let Ok(p) = u32::try_from(idx + 1)
-        {
-            matching_pages.push(p);
+fn page_contains_any_bounded(needle: &str, norm_pages: &[String]) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    for page in norm_pages {
+        for (start, _) in page.match_indices(needle) {
+            if is_bounded_match(page, start, start + needle.len()) {
+                return true;
+            }
         }
     }
-    matching_pages
+    false
+}
+
+/// Find all bounded `(page_1based, page_byte_offset)` occurrences of `needle` across `norm_pages`,
+/// preserving duplicate occurrences on the same page so ambiguous repeats are rejected (D01).
+fn find_occurrences(needle: &str, norm_pages: &[String]) -> Vec<(u32, usize)> {
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for (idx, page) in norm_pages.iter().enumerate() {
+        let Ok(p) = u32::try_from(idx + 1) else {
+            continue;
+        };
+        for (start, _) in page.match_indices(needle) {
+            if is_bounded_match(page, start, start + needle.len()) {
+                out.push((p, start));
+                // Once >= 2 global occurrences exist, uniqueness is already falsified; stop scanning early.
+                if out.len() >= 2 {
+                    return out;
+                }
+            }
+        }
+    }
+    out
 }
 
 fn split_align_tokens(chars: &[char]) -> Vec<(usize, usize)> {

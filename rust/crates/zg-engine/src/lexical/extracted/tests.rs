@@ -28,7 +28,7 @@ fn stop_on_nonmatch_carries_contiguous_matches_across_entities_and_resets_per_fi
         ] {
             found.extend(
                 matcher
-                    .search(text, offset, &mut state)
+                    .search(text, offset, &[], &mut state)
                     .expect("entity search"),
             );
             offset += text.len() as u64;
@@ -47,13 +47,13 @@ fn stop_on_nonmatch_keeps_the_stop_after_a_gap_inside_an_entity() {
     let matcher = matcher("hit", false, false);
     let mut state = ExtractedFileState::default();
     let first = matcher
-        .search("prefix\nhit\ngap\n", 0, &mut state)
+        .search("prefix\nhit\ngap\n", 0, &[], &mut state)
         .expect("first");
     assert_eq!(first.len(), 1);
     assert!(state.stopped);
     assert!(
         matcher
-            .search("hit\n", 15, &mut state)
+            .search("hit\n", 15, &[], &mut state)
             .expect("next")
             .is_empty()
     );
@@ -74,7 +74,7 @@ fn stop_on_nonmatch_handles_crlf_inverted_and_zero_width_matches() {
             .into_iter()
             .map(|text| {
                 let found = matcher
-                    .search(text, offset, &mut state)
+                    .search(text, offset, &[], &mut state)
                     .expect("search")
                     .len();
                 offset += text.len() as u64;
@@ -105,13 +105,13 @@ fn overlapping_entities_deduplicate_before_max_count_but_keep_distinct_positions
         let mut state = ExtractedFileState::default();
         assert_eq!(
             matcher
-                .search("hit\n", 10, &mut state)
+                .search("hit\n", 10, &[], &mut state)
                 .expect("valid test fixture")
                 .len(),
             1
         );
         let found = matcher
-            .search("hit\nhit\nhit\n", 10, &mut state)
+            .search("hit\nhit\nhit\n", 10, &[], &mut state)
             .expect("valid test fixture");
         assert_eq!(found.len(), 1, "{pattern}");
         assert_eq!(found[0].content_range.start_byte_offset(), 4);
@@ -126,21 +126,21 @@ fn overlapping_prefix_does_not_trigger_stop_on_nonmatch() {
     let mut state = ExtractedFileState::default();
     assert_eq!(
         matcher
-            .search("prefix\nhit\n", 0, &mut state)
+            .search("prefix\nhit\n", 0, &[], &mut state)
             .expect("valid test fixture")
             .len(),
         1
     );
     assert!(
         matcher
-            .search("prefix\nhit\n", 0, &mut state)
+            .search("prefix\nhit\n", 0, &[], &mut state)
             .expect("valid test fixture")
             .is_empty()
     );
     assert!(!state.stopped);
     assert_eq!(
         matcher
-            .search("hit\n", 11, &mut state)
+            .search("hit\n", 11, &[], &mut state)
             .expect("valid test fixture")
             .len(),
         1

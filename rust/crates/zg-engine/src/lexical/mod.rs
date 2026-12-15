@@ -700,6 +700,7 @@ fn search_file(
             count: 0,
             source_matches: None,
             count_truncated,
+            excluded_ranges: &[],
         };
         match decoded {
             Some(text) => searcher.search_slice(matcher, text.as_bytes(), sink),
@@ -725,6 +726,28 @@ struct MatchSink<'a, 's> {
     count: usize,
     source_matches: Option<&'a mut extracted::SourceMatches<'s>>,
     count_truncated: &'a AtomicBool,
+    /// Sorted, non-overlapping entity-local byte ranges (e.g. Word `SyntheticSeparator`) excluded
+    /// from matching BEFORE hit counting, `max_count` limiting, and result collection (D04).
+    excluded_ranges: &'a [std::ops::Range<usize>],
+}
+
+fn overlaps_excluded(
+    excluded: &[std::ops::Range<usize>],
+    abs_start: usize,
+    abs_end: usize,
+) -> bool {
+    if excluded.is_empty() {
+        return false;
+    }
+    let idx = excluded.partition_point(|r| r.end <= abs_start);
+    let Some(cand) = excluded.get(idx) else {
+        return false;
+    };
+    if abs_start == abs_end {
+        cand.start <= abs_start && abs_start < cand.end
+    } else {
+        cand.start < abs_end
+    }
 }
 
 impl Sink for MatchSink<'_, '_> {
@@ -770,6 +793,14 @@ impl Sink for MatchSink<'_, '_> {
         let multiline = searcher.multi_line_with_matcher(self.matcher);
         self.matcher
             .find_iter(bytes, |found| {
+                // Reject matches overlapping synthetic framing separators before grouping/counting (D04).
+                if overlaps_excluded(
+                    self.excluded_ranges,
+                    line_offset + found.start(),
+                    line_offset + found.end(),
+                ) {
+                    return true;
+                }
                 // Multiline matching may report several matches on the same line.
                 // Keep one source span per overlapping group of matching lines,
                 // so max-count has the same line-based meaning as ripgrep.
@@ -872,7 +903,7 @@ impl MatchSink<'_, '_> {
             return Ok(false);
         }
         let match_ranges = self
-            .match_ranges(text, line_starts, content_start, content_end)?
+            .match_ranges(text, line_starts, line_offset, content_start, content_end)?
             .into_iter()
             .map(map_range)
             .collect::<io::Result<Vec<_>>>()?;
@@ -890,6 +921,7 @@ impl MatchSink<'_, '_> {
         &self,
         text: &str,
         line_starts: &[usize],
+        line_offset: usize,
         start: usize,
         end: usize,
     ) -> io::Result<Vec<TextRange>> {
@@ -906,6 +938,11 @@ impl MatchSink<'_, '_> {
                 if found.start() < found.end()
                     && text.is_char_boundary(found.start())
                     && text.is_char_boundary(found.end())
+                    && !overlaps_excluded(
+                        self.excluded_ranges,
+                        line_offset + found.start(),
+                        line_offset + found.end(),
+                    )
                 {
                     matches.push(found);
                 }

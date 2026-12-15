@@ -963,39 +963,48 @@ fn emit_paragraph_subspan_parts(
     end: usize,
     ctx: &mut AssembleCtx<'_, '_>,
 ) {
+    let emit_marker = |ctx: &mut AssembleCtx<'_, '_>| {
+        if body_text_start > start {
+            // Independently verified list marker location (D01): never blindly inherits body text pages!
+            let marker_loc = ctx.source.pagination.location_for_list_marker(block_id);
+            ctx.parts.push(WordSourcePart {
+                range: start..body_text_start,
+                block_id,
+                origin,
+                location: marker_loc,
+            });
+            return true;
+        }
+        false
+    };
+
     let Some(subspans) = ctx.source.pagination.subspans_for_block(block_id) else {
-        ctx.parts.push(WordSourcePart {
-            range: start..end,
-            block_id,
-            origin,
-            location: fallback_location.clone(),
-        });
+        let _ = emit_marker(ctx);
+        if end > body_text_start {
+            ctx.parts.push(WordSourcePart {
+                range: body_text_start..end,
+                block_id,
+                origin,
+                location: fallback_location.clone(),
+            });
+        }
         return;
     };
     if subspans.is_empty() {
-        ctx.parts.push(WordSourcePart {
-            range: start..end,
-            block_id,
-            origin,
-            location: fallback_location.clone(),
-        });
+        let _ = emit_marker(ctx);
+        if end > body_text_start {
+            ctx.parts.push(WordSourcePart {
+                range: body_text_start..end,
+                block_id,
+                origin,
+                location: fallback_location.clone(),
+            });
+        }
         return;
     }
 
     let trim_end = leading_trim + trimmed_len;
-    let mut emitted_any = false;
-    if body_text_start > start {
-        let marker_loc = subspans
-            .first()
-            .map_or_else(|| fallback_location.clone(), |s| s.location.clone());
-        ctx.parts.push(WordSourcePart {
-            range: start..body_text_start,
-            block_id,
-            origin,
-            location: marker_loc,
-        });
-        emitted_any = true;
-    }
+    let mut emitted_any = emit_marker(ctx);
 
     let mut cursor = body_text_start;
     for sub in subspans {

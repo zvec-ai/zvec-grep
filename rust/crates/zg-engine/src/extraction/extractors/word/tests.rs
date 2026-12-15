@@ -1237,3 +1237,225 @@ async fn d14_d15_d16_structured_tables_whole_row_chunking_and_focused_media_refs
         }
     }
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn d01_strict_monotonic_anchors_two_anchor_inversion_same_page_dup_and_list_marker() {
+    // 1. TOC counterexample: p1 = "first verified paragraph" on p.8, p2 = "Budget" missing on p.9
+    //    but present uniquely in TOC on p.2 -> p2 MUST NOT receive VerifiedSpan([2])!
+    let toc_doc_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p><w:r><w:t>first verified paragraph</w:t></w:r></w:p>
+    <w:p><w:r><w:t>Budget</w:t></w:r></w:p>
+  </w:body>
+</w:document>"#;
+    let toc_docx = build_docx(toc_doc_xml, None, None, &[]);
+    let toc_parsed = zg_ooxml::parse_docx(&toc_docx, &zg_ooxml::OoxmlLimits::default()).expect("toc");
+    let mut toc_pages = vec!["cover".to_owned(); 9];
+    toc_pages[1] = "Table of Contents: Budget .... 9".to_owned(); // page 2
+    toc_pages[7] = "first verified paragraph".to_owned(); // page 8
+    toc_pages[8] = "unextracted body text".to_owned(); // page 9 (Budget missing)
+    let toc_res =
+        align_document_with_page_texts(&toc_parsed.document, &toc_pages, "mock-pdf:v1", false);
+    assert!(
+        matches!(
+            toc_res.document_status,
+            crate::domain::WordDocumentPaginationStatus::Unavailable {
+                reason: WordPageUnavailableReason::DocumentGuardRejected,
+                ..
+            }
+        ),
+        "D01: 2-anchor TOC backward inversion must trigger DocumentGuardRejected: {:?}",
+        toc_res.document_status
+    );
+    assert!(
+        matches!(
+            toc_res.location_for_block(2),
+            LocalPageLocation::Unavailable { .. }
+        ),
+        "D01: 'Budget' must never receive false page 2: {:?}",
+        toc_res.location_for_block(2)
+    );
+
+    // 2. Multi-anchor document where 6 valid paragraphs progress p.3..p.8, and paragraph 7 ("Budget")
+    //    appears ONLY earlier in TOC p.2 -> document remains valid for p.3..p.8 while "Budget" is
+    //    strictly rejected locally as Unavailable (NEVER page 2!).
+    let multi_doc_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p><w:r><w:t>Verified paragraph alpha three</w:t></w:r></w:p>
+    <w:p><w:r><w:t>Verified paragraph beta four</w:t></w:r></w:p>
+    <w:p><w:r><w:t>Verified paragraph gamma five</w:t></w:r></w:p>
+    <w:p><w:r><w:t>Verified paragraph delta six</w:t></w:r></w:p>
+    <w:p><w:r><w:t>Verified paragraph epsilon seven</w:t></w:r></w:p>
+    <w:p><w:r><w:t>Verified paragraph zeta eight</w:t></w:r></w:p>
+    <w:p><w:r><w:t>Budget</w:t></w:r></w:p>
+  </w:body>
+</w:document>"#;
+    let multi_docx = build_docx(multi_doc_xml, None, None, &[]);
+    let multi_parsed =
+        zg_ooxml::parse_docx(&multi_docx, &zg_ooxml::OoxmlLimits::default()).expect("multi");
+    let multi_pages = vec![
+        "Cover page".to_owned(),
+        "TOC entry: Budget .... 9".to_owned(),
+        "Verified paragraph alpha three".to_owned(),
+        "Verified paragraph beta four".to_owned(),
+        "Verified paragraph gamma five".to_owned(),
+        "Verified paragraph delta six".to_owned(),
+        "Verified paragraph epsilon seven".to_owned(),
+        "Verified paragraph zeta eight".to_owned(),
+        "Blank body where Budget was omitted".to_owned(),
+    ];
+    let multi_res = align_document_with_page_texts(
+        &multi_parsed.document,
+        &multi_pages,
+        "mock-pdf:v1",
+        false,
+    );
+    assert!(matches!(
+        multi_res.document_status,
+        crate::domain::WordDocumentPaginationStatus::Verified { page_count: 9, .. }
+    ));
+    assert!(
+        matches!(
+            multi_res.location_for_block(6),
+            LocalPageLocation::VerifiedSpan { ref pages, .. } if pages == &[8]
+        ),
+        "p6 must stay verified on page 8"
+    );
+    assert!(
+        matches!(
+            multi_res.location_for_block(7),
+            LocalPageLocation::Unavailable {
+                reason: WordPageUnavailableReason::LocalAlignmentFailed
+            }
+        ),
+        "D01: backward-only 'Budget' must be locally rejected as Unavailable, NEVER page 2: {:?}",
+        multi_res.location_for_block(7)
+    );
+
+    // 3. Same-page duplicate phrase MUST be rejected as Unavailable (ambiguous intra-page anchor)!
+    let dup_doc_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p><w:r><w:t>Repeated phrase alpha</w:t></w:r></w:p>
+    <w:p><w:r><w:t>Unique paragraph beta</w:t></w:r></w:p>
+  </w:body>
+</w:document>"#;
+    let dup_docx = build_docx(dup_doc_xml, None, None, &[]);
+    let dup_parsed =
+        zg_ooxml::parse_docx(&dup_docx, &zg_ooxml::OoxmlLimits::default()).expect("dup");
+    let dup_pages = vec![
+        "Repeated phrase alpha. Unique paragraph beta. Repeated phrase alpha.".to_owned(),
+    ];
+    let dup_res =
+        align_document_with_page_texts(&dup_parsed.document, &dup_pages, "mock-pdf:v1", false);
+    assert!(
+        matches!(
+            dup_res.location_for_block(1),
+            LocalPageLocation::Unavailable {
+                reason: WordPageUnavailableReason::LocalAlignmentFailed
+            }
+        ),
+        "D01: same-page duplicate phrase must return Unavailable: {:?}",
+        dup_res.location_for_block(1)
+    );
+    assert!(matches!(
+        dup_res.location_for_block(2),
+        LocalPageLocation::VerifiedSpan { ref pages, .. } if pages == &[1]
+    ));
+
+    // 4. Independent list-marker verification: verified when marker precedes body text in PDF,
+    //    strictly Unavailable when PDF omits the generated numbering prefix!
+    let numbering_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:abstractNum w:abstractNumId="1">
+    <w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/></w:lvl>
+  </w:abstractNum>
+  <w:num w:numId="5"><w:abstractNumId w:abstractNumId="1"/><w:abstractNumId w:val="1"/></w:num>
+</w:numbering>"#;
+    // Use clean valid numbering XML without duplicate attribute:
+    let numbering_xml = numbering_xml.replace(r#"<w:abstractNumId w:abstractNumId="1"/>"#, "");
+    let list_doc_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="5"/></w:numPr></w:pPr><w:r><w:t>First numbered item present</w:t></w:r></w:p>
+    <w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="5"/></w:numPr></w:pPr><w:r><w:t>Second item without rendered marker</w:t></w:r></w:p>
+  </w:body>
+</w:document>"#;
+    let rels = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rNum" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering" Target="numbering.xml"/>
+</Relationships>"#;
+    let list_docx = build_docx(
+        list_doc_xml,
+        None,
+        Some(rels),
+        &[("word/numbering.xml", numbering_xml.as_bytes())],
+    );
+    let list_parsed =
+        zg_ooxml::parse_docx(&list_docx, &zg_ooxml::OoxmlLimits::default()).expect("list");
+    let list_pages = vec![
+        "1. First numbered item present\nSecond item without rendered marker".to_owned(),
+    ];
+    let list_res =
+        align_document_with_page_texts(&list_parsed.document, &list_pages, "mock-pdf:v1", false);
+    assert!(
+        matches!(
+            list_res.location_for_list_marker(1),
+            LocalPageLocation::VerifiedSpan { ref pages, .. } if pages == &[1]
+        ),
+        "D01: list marker '1.' verified in PDF must yield VerifiedSpan([1]): {:?}",
+        list_res.location_for_list_marker(1)
+    );
+    assert!(
+        matches!(
+            list_res.location_for_list_marker(2),
+            LocalPageLocation::Unavailable {
+                reason: WordPageUnavailableReason::LocalAlignmentFailed
+            }
+        ),
+        "D01: unrendered list marker '2.' must NOT inherit body page 1: {:?}",
+        list_res.location_for_list_marker(2)
+    );
+
+    // Also verify end-to-end extraction places Unavailable on the '2. ' prefix while keeping body text on page 1!
+    let prepared = WordPreparedSource {
+        document: list_parsed.document,
+        pagination: list_res,
+        normalized_images: HashMap::new(),
+        rendered_formulas: HashMap::new(),
+        derivation_fingerprint: "list-test".to_owned(),
+        derived_status: FileDerivedStatus::Complete,
+        warnings: Vec::new(),
+    };
+    let extracted = extract_word(&prepared, ChunkOptions::default(), false).expect("extract list");
+    let ent = &extracted.fragments[0];
+    let Content::Text(ref text) = ent.content else {
+        panic!("text");
+    };
+    let Some(EntitySourceMap::Word(ref map)) = ent.source_map else {
+        panic!("word source map");
+    };
+    let marker2_off = text.find("2. ").expect("2. marker");
+    let marker2_agg = map
+        .locate_for_match_in_text(text, marker2_off..marker2_off + 2)
+        .expect("marker2 loc")
+        .into_aggregate();
+    assert!(
+        marker2_agg.verified_pages.is_empty(),
+        "D01: unverified list marker '2.' must never yield exact verified page: {marker2_agg:?}"
+    );
+    let body2_off = text
+        .find("Second item without rendered marker")
+        .expect("body2");
+    let body2_agg = map
+        .locate_for_match_in_text(
+            text,
+            body2_off..body2_off + "Second item without rendered marker".len(),
+        )
+        .expect("body2 loc")
+        .into_aggregate();
+    assert_eq!(body2_agg.verified_pages, vec![1]);
+}
