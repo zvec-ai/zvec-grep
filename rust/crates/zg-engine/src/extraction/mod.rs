@@ -23,7 +23,7 @@ pub(crate) use types::ExtractionOutput;
 pub(crate) use types::TextSource;
 
 // Embedding inputs.
-pub(crate) use embedding_input::vector_content_for_fragment;
+pub(crate) use embedding_input::{vector_content_for_fragment, vector_metadata_text};
 
 // Code outlines.
 pub(crate) use extractors::code::code_outline;

@@ -30,7 +30,8 @@ use crate::models::{
     runtime::ModelComputeRuntime,
     spi::{
         EmbeddingConcurrencyDefaults, EmbeddingModel, EmbeddingOptions, EmbeddingPrepareOptions,
-        ModelError, ModelExecutionStats, input_text, validate_inputs, validate_result,
+        IndexChunker, ModelError, ModelExecutionStats, input_text, validate_inputs,
+        validate_result,
     },
 };
 
@@ -235,10 +236,41 @@ impl TransformersEmbeddingModel {
     }
 }
 
+impl IndexChunker for TransformersEmbeddingModel {
+    fn max_padded_tokens(&self) -> usize {
+        // Jina materializes a 12-head relative-position bias quadratic in
+        // sequence length. Bound both the longest row and padded batch size.
+        2_048
+    }
+
+    fn split(
+        &self,
+        prefix: &str,
+        text: &str,
+        signal: Option<&CancellationToken>,
+    ) -> Result<Vec<(std::ops::Range<usize>, usize)>, ModelError> {
+        let loaded = lock_std_mutex(&self.state)
+            .clone()
+            .ok_or_else(|| ModelError::internal("Index chunking requires a prepared model"))?;
+        super::split::split_text(
+            &loaded.tokenizers.probe,
+            prefix,
+            text,
+            self.max_padded_tokens(),
+            signal,
+        )
+    }
+}
+
 #[async_trait]
 impl EmbeddingModel for TransformersEmbeddingModel {
     fn info(&self) -> &EmbeddingModelInfo {
         &self.info
+    }
+
+    fn index_chunker(&self) -> Option<&dyn IndexChunker> {
+        // Keep fragment boundaries stable across devices and CPU fallback.
+        (self.entry.reference == "local/jina-embeddings-v2-base-code").then_some(self)
     }
 
     fn concurrency_defaults(&self) -> EmbeddingConcurrencyDefaults {

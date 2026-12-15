@@ -11,7 +11,7 @@ pub(crate) fn vector_content_for_fragment(
     max_chars: Option<usize>,
 ) -> Vec<Content> {
     let mut contents = vec![content.clone()];
-    let metadata = vector_metadata_text(metadata, metadata_budget(max_chars));
+    let metadata = vector_metadata_text(metadata, max_chars);
     if !metadata.is_empty() {
         if let Some(Content::Text(text) | Content::Code(text)) = contents.first_mut() {
             *text = format!("{metadata}\n{text}");
@@ -27,7 +27,7 @@ pub(super) fn chunk_options_for_metadata(
     chunk_overlap_chars: usize,
     metadata: Option<&EntityMetadata>,
 ) -> (usize, usize) {
-    let metadata_text = vector_metadata_text(metadata, metadata_budget(Some(max_chunk_chars)));
+    let metadata_text = vector_metadata_text(metadata, Some(max_chunk_chars));
     let separator_chars = usize::from(!metadata_text.is_empty());
     let content_max = max_chunk_chars
         .saturating_sub(utf16_len(&metadata_text) + separator_chars)
@@ -47,7 +47,10 @@ fn fit_text_to_chars(value: &str, max_chars: usize) -> String {
     format!("{prefix}...")
 }
 
-fn vector_metadata_text(metadata: Option<&EntityMetadata>, max_chars: Option<usize>) -> String {
+pub(crate) fn vector_metadata_text(
+    metadata: Option<&EntityMetadata>,
+    max_chunk_chars: Option<usize>,
+) -> String {
     let Some(metadata) = metadata else {
         return String::new();
     };
@@ -87,9 +90,8 @@ fn vector_metadata_text(metadata: Option<&EntityMetadata>, max_chars: Option<usi
     };
 
     let text = lines.into_iter().flatten().collect::<Vec<_>>().join("\n");
-    max_chars.map_or(text.clone(), |limit| fit_text_to_chars(&text, limit))
-}
-
-fn metadata_budget(max_chars: Option<usize>) -> Option<usize> {
-    max_chars.map(|value| value / 4)
+    match max_chunk_chars {
+        Some(limit) => fit_text_to_chars(&text, limit / 4),
+        None => text,
+    }
 }
