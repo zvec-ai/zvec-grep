@@ -122,10 +122,14 @@ impl Default for Freshness {
 impl WorkspaceRuntime {
     pub(super) fn observe_scan_for_refresh(&self, scan: Arc<ScanRules>) {
         let mut state = lock(&self.freshness);
-        let current = state
-            .pending_scan
-            .as_deref()
-            .or_else(|| state.watch.as_ref().map(|watch| &watch.scan));
+        let current = state.pending_scan.as_deref().or_else(|| {
+            // A recovered session cannot prove continuous coverage after a gap.
+            state
+                .watch
+                .as_ref()
+                .filter(|watch| watch.session.registration_intact())
+                .map(|watch| &watch.scan)
+        });
         if current != Some(scan.as_ref()) {
             state.pending_scan = Some(scan);
         }

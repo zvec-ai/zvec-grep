@@ -142,6 +142,13 @@ impl WorkspaceRuntime {
     }
 }
 
+enum RefreshMode {
+    Wait,
+    Background,
+    // The detached worker waits for admission but can use the caller's consent only once.
+    BackgroundRepair,
+}
+
 struct WatcherHandle {
     configured_job: Option<uuid::Uuid>,
     barrier: mpsc::Sender<oneshot::Sender<()>>,
@@ -460,7 +467,7 @@ impl WorkspaceRuntimeManager {
                 tokio::spawn(async move {
                     loop {
                         let result = manager
-                            .refresh_runtime(&runtime, options.clone(), true)
+                            .refresh_runtime(&runtime, &mut options, RefreshMode::BackgroundRepair)
                             .await;
                         let mut state = lock(&runtime.freshness);
                         if let Err(error) = result {
@@ -475,17 +482,23 @@ impl WorkspaceRuntimeManager {
                 return Ok(true);
             }
         }
-        Box::pin(self.refresh_runtime(&runtime, options, wait)).await
+        let mode = if wait {
+            RefreshMode::Wait
+        } else {
+            RefreshMode::Background
+        };
+        Box::pin(self.refresh_runtime(&runtime, &mut options, mode)).await
     }
 
     // Keep admission, draining, and completion in one sequence.
     async fn refresh_runtime(
         &self,
         runtime: &RuntimeActivity,
-        mut options: IndexOptions,
-        wait: bool,
+        options: &mut IndexOptions,
+        mode: RefreshMode,
     ) -> Result<bool, EngineError> {
         let root = &runtime.canonical_root;
+        let wait = !matches!(mode, RefreshMode::Background);
         let reporter = options.on_progress.take();
         let mut scheduled = false;
         loop {
@@ -543,6 +556,10 @@ impl WorkspaceRuntimeManager {
             let submitted = runtime
                 .submit_tracked(&self.inner.scheduler, options.clone(), JobReason::Watch)
                 .map_err(|error| WorkspaceRuntimeError::from(error).into_engine_error())?;
+            if matches!(mode, RefreshMode::BackgroundRepair) {
+                // Later recovery epochs belong to the watcher, even across worker retries.
+                *options = index_template(options);
+            }
             scheduled = true;
             {
                 let manager = self.clone();
@@ -1104,6 +1121,16 @@ impl WorkspaceRuntimeManager {
         }
         // Prepare the new policy before retiring the current session. A failed
         // initialization leaves the previous watcher running.
+        if pending_scan.is_some() && watcher.is_some() && !session.registration_intact() {
+            // A native session may be retrying registration even though creation succeeded.
+            cancellation.cancel();
+            session.close().await?;
+            return Err(HostError::storage_failure(
+                "workspace watcher",
+                "replacement watcher could not register the workspace",
+            )
+            .into());
+        }
         if let Some(previous) = watcher.take() {
             previous.cancellation.cancel();
             if let Err(error) = previous.session.close().await {
