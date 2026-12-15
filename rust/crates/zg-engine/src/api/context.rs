@@ -658,6 +658,11 @@ pub mod result {
         pub kind: WordMediaKind,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub handle: Option<String>,
+        /// Canonical root of the workspace that owns and signed this media handle (S05).
+        /// Essential when a cross-workspace search (`--rg` from a parent directory) merges items
+        /// from multiple independent workspaces so media reads and exports route to the owning root.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub workspace_root: Option<PathBuf>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub blob_sha256: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]

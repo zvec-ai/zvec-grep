@@ -260,13 +260,32 @@ pub(super) fn context_items(
     matches: Vec<EntityMatches>,
     request: &LexicalSearchRequest,
 ) -> EngineResult<Vec<ContextItem>> {
-    // S05: Hoist read-only media handle signer ONCE per response across all matched entities.
-    let signer = matches
-        .first()
-        .and_then(|m| crate::api::media::MediaHandleSigner::from_workspace_read_only(m.workspace.as_deref()));
+    // S05: Cache read-only media handle signers keyed by `(canonical_source_root, storage_generation)`
+    // so cross-workspace `--rg` results sign each item strictly with its own owning workspace key
+    // and identity rather than reusing the first matched workspace's signer.
+    let mut signers: std::collections::HashMap<
+        (PathBuf, Option<String>),
+        Option<crate::api::media::MediaHandleSigner>,
+    > = std::collections::HashMap::new();
     matches
         .into_iter()
-        .map(|matched| context_item(request, matched, signer.as_ref()))
+        .map(|matched| {
+            let signer_key = matched.workspace.as_deref().map(|ws| {
+                let canon = std::fs::canonicalize(ws.source_root())
+                    .unwrap_or_else(|_| ws.source_root().to_path_buf());
+                (canon, ws.storage_generation().map(str::to_owned))
+            });
+            let signer = signer_key.and_then(|key| {
+                let ws_ref = matched.workspace.as_deref();
+                signers
+                    .entry(key)
+                    .or_insert_with(|| {
+                        crate::api::media::MediaHandleSigner::from_workspace_read_only(ws_ref)
+                    })
+                    .as_ref()
+            });
+            context_item(request, matched, signer)
+        })
         .collect()
 }
 

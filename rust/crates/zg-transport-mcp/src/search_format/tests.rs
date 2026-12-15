@@ -582,6 +582,7 @@ fn t30_freshness_stays_fresh_when_word_extraction_warnings_exist() {
             },
         ),
         handle: None,
+        workspace_root: None,
     });
 
     let formatted = format_search_result(&reply, SearchPreview::Short);

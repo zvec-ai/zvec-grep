@@ -2041,6 +2041,7 @@ mod output_tests {
                 },
             ),
             handle: Some("zgmv1.signed.handle".into()),
+            workspace_root: None,
         }];
 
         let mut buf = Vec::new();
@@ -2164,6 +2165,7 @@ mod output_tests {
             occurrence_id: occ.to_owned(),
             kind: WordMediaKind::Image,
             handle: Some(handle.to_owned()),
+            workspace_root: None,
             blob_sha256: Some(sha.to_owned()),
             mime: Some("image/png".to_owned()),
             width: Some(120),

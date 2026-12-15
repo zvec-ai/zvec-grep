@@ -775,8 +775,12 @@ where
         {
             continue;
         }
+        let owner_root = media
+            .workspace_root
+            .clone()
+            .unwrap_or_else(|| result.root.clone());
         let payload = match fetcher(zg_engine::api::media::ReadMediaOptions {
-            root: Some(result.root.clone()),
+            root: Some(owner_root),
             handle: handle.to_owned(),
             rendition: zg_engine::api::media::MediaRendition::Persisted,
             max_bytes: None,
@@ -2149,10 +2153,11 @@ mod query_authorization_tests {
         };
 
         let dir = tempfile::tempdir().expect("export tempdir");
-        let make_media = |occ: &str, sha: &str, handle: &str| ContextMediaItem {
+        let make_media = |occ: &str, sha: &str, handle: &str, ws_root: Option<&str>| ContextMediaItem {
             occurrence_id: occ.to_owned(),
             kind: WordMediaKind::Image,
             handle: Some(handle.to_owned()),
+            workspace_root: ws_root.map(PathBuf::from),
             blob_sha256: Some(sha.to_owned()),
             mime: Some("image/png".to_owned()),
             width: Some(64),
@@ -2210,8 +2215,16 @@ mod query_authorization_tests {
             coverage: ContextCoverage::RankedSample,
             workspace_index: None,
             items: vec![
-                make_item(1, "a.docx", vec![make_media("occ-bad", "sha-1", "h-bad")]),
-                make_item(2, "b.docx", vec![make_media("occ-good", "sha-2", "h-good")]),
+                make_item(
+                    1,
+                    "a.docx",
+                    vec![make_media("occ-bad", "sha-1", "h-bad", Some("/ws/sub_a"))],
+                ),
+                make_item(
+                    2,
+                    "b.docx",
+                    vec![make_media("occ-good", "sha-2", "h-good", Some("/ws/sub_b"))],
+                ),
             ],
             group_results: Vec::new(),
             stage_traces: Vec::new(),
@@ -2219,10 +2232,13 @@ mod query_authorization_tests {
         };
 
         let mut stderr_buf = Vec::new();
-        export_result_media_with_fetcher(&result, dir.path(), &mut stderr_buf, |opts| async move {
-            if opts.handle == "h-bad" {
-                Err("[media:missing] blob gone".to_owned())
-            } else {
+        let mut seen_roots = Vec::new();
+        export_result_media_with_fetcher(&result, dir.path(), &mut stderr_buf, |opts| {
+            seen_roots.push((opts.handle.clone(), opts.root.clone()));
+            async move {
+                if opts.handle == "h-bad" {
+                    Err("[media:missing] blob gone".to_owned())
+                } else {
                 Ok(ReadMediaResult {
                     relative_path: PathBuf::from("b.docx"),
                     occurrence_id: "occ-good".into(),
@@ -2249,10 +2265,20 @@ mod query_authorization_tests {
                         },
                     ),
                 })
+                }
             }
         })
         .await
         .expect("export continues despite single-blob failure");
+
+        assert_eq!(
+            seen_roots,
+            vec![
+                ("h-bad".to_owned(), Some(PathBuf::from("/ws/sub_a"))),
+                ("h-good".to_owned(), Some(PathBuf::from("/ws/sub_b"))),
+            ],
+            "S05: CLI media export must route each media handle to its owning workspace_root"
+        );
 
         let log = String::from_utf8(stderr_buf).expect("utf8");
         assert!(

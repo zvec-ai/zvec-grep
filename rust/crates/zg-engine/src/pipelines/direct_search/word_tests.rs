@@ -655,3 +655,319 @@ async fn d04_rg_excludes_synthetic_table_pipes_before_matching_and_limits() {
         ContentRange::Word { ref verified_pages, .. } if verified_pages == &[4]
     ));
 }
+
+#[tokio::test]
+#[allow(clippy::too_many_lines, clippy::similar_names)]
+async fn s05_cross_workspace_rg_signs_each_workspace_independently() {
+    use crate::api::media::{MediaRendition, ReadMediaOptions, read_media_sync};
+    use crate::domain::{
+        MediaLocation, MediaOccurrence, MediaRenderStatus, WordAttachedMedia, WordMediaKind,
+    };
+    use crate::storage::{blobs::BlobStore, media_handle::load_or_create_media_key};
+
+    let parent = tempfile::tempdir().expect("parent");
+    let parent_root = fs::canonicalize(parent.path()).expect("canon parent");
+
+    let build_sub_ws = |name: &str, init_key: bool| -> (std::path::PathBuf, WorkspaceLayout, String) {
+        let ws_root = parent_root.join(name);
+        fs::create_dir_all(&ws_root).expect("mkdir ws");
+        let docx_path = ws_root.join(format!("{name}.docx"));
+        fs::write(&docx_path, b"PK\x03\x04stub-docx").expect("docx");
+
+        let layout = WorkspaceLayout::new(&ws_root).expect("layout");
+        fs::create_dir_all(layout.storage_dir()).expect("storage");
+        let fts = FtsConfig::default();
+        let schema = EmbeddingModelInfo::new(
+            ModelInfo::new("test", "m", [ContentKind::Text], 8).expect("model"),
+            3,
+            EmbeddingMetric::Cosine,
+            Some(512),
+            None,
+        )
+        .expect("schema");
+        let store = IndexStore::open(WorkspaceIndexStorageOptions::ReadWrite {
+            graph_enabled: false,
+            storage_path: layout.index_dir().into(),
+            embeddings: vec![schema.clone()],
+            fts: fts.clone(),
+        })
+        .expect("store");
+
+        let mut img = image::RgbaImage::new(8, 8);
+        let shade = if name == "ws_a" { 40 } else { 200 };
+        for p in img.pixels_mut() {
+            *p = image::Rgba([shade, 100, 150, 255]);
+        }
+        let mut png_cur = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut png_cur, image::ImageFormat::Png)
+            .expect("png");
+        let png = png_cur.into_inner();
+        let sha = crate::utils::sha256_hex(&png);
+        BlobStore::new(layout.index_dir())
+            .write_blob(&sha, &png)
+            .expect("blob");
+
+        let text = format!("Shared cross_ws_needle inside {name}");
+        let file_id = store
+            .resolve_file_ids(&[PathBuf::from(format!("{name}.docx"))])
+            .expect("file id")[0];
+        let source_map = WordSourceMap {
+            document_start: 0,
+            text_len: text.len(),
+            document_pagination: WordDocumentPaginationStatus::Verified {
+                backend: "mock".to_owned(),
+                page_count: 1,
+            },
+            parts: vec![WordSourcePart {
+                range: 0..text.len(),
+                block_id: 1,
+                origin: WordFieldOrigin::Body,
+                location: LocalPageLocation::VerifiedSpan {
+                    pages: vec![1],
+                    method: WordPageLocatorMethod::DirectLayout,
+                },
+            }],
+        };
+        let range = Range::Word(Arc::new(WordRange {
+            unit_ordinal: 0,
+            pages: source_map.locate(0..text.len()).expect("loc").into_aggregate(),
+        }));
+        let content = Content::Text(text.clone());
+        let entity_id = EntityId::new(file_id, &content, &range).expect("eid");
+        let frag_id = FragmentId::new(&entity_id, 0);
+        let occ_id = format!("occ:{name}");
+        let entity = Entity::new(
+            entity_id.clone(),
+            file_id,
+            range,
+            content,
+            Some(EntityMetadata::Word(WordMetadata {
+                heading: Some(format!("Section {name}")),
+                level: Some(1),
+                unit_kind: WordUnitKind::Section,
+                attached_media: vec![WordAttachedMedia {
+                    occurrence_id: occ_id.clone(),
+                    kind: WordMediaKind::Image,
+                    blob_sha256: Some(sha.clone()),
+                    mime: Some("image/png".to_owned()),
+                    width: Some(8),
+                    height: Some(8),
+                    byte_size: Some(png.len() as u64),
+                    alt_text: Some(format!("Img {name}")),
+                    title: None,
+                    caption: None,
+                    formula_linear: None,
+                    formula_label: None,
+                    location: LocalPageLocation::VerifiedSpan {
+                        pages: vec![1],
+                        method: WordPageLocatorMethod::DirectLayout,
+                    },
+                    render_status: MediaRenderStatus::Ready,
+                    anchor_byte_offset: Some(0),
+                }],
+                ..WordMetadata::default()
+            })),
+            vec![EntityFragment::simple(frag_id.clone(), Range::Full)],
+        )
+        .expect("ent")
+        .with_source_map(Some(Arc::new(source_map)))
+        .expect("map");
+
+        let mut file = FileRecord::new(
+            file_id,
+            SourcePath::new(format!("{name}.docx")).expect("rel"),
+            FileSnapshot {
+                size_bytes: fs::metadata(&docx_path).expect("meta").len(),
+                modified_epoch_ms: Some(0),
+                content_hash: Some(crate::utils::sha256_hex(
+                    &fs::read(&docx_path).expect("read"),
+                )),
+            },
+            FileIndexStatus::Indexed {
+                indexed_epoch_ms: 0,
+                entity_count: 1,
+            },
+        )
+        .expect("file");
+        file.set_media_occurrences(vec![MediaOccurrence {
+            occurrence_id: occ_id,
+            kind: WordMediaKind::Image,
+            blob_sha256: Some(sha.clone()),
+            mime: Some("image/png".to_owned()),
+            width: Some(8),
+            height: Some(8),
+            byte_size: Some(png.len() as u64),
+            alt_text: Some(format!("Img {name}")),
+            title: None,
+            caption: None,
+            formula_linear: None,
+            formula_label: None,
+            section_entity_id: Some(entity_id.as_str().to_owned()),
+            context_span_refs: std::iter::once(0..text.len()).collect(),
+            location: MediaLocation::Word(LocalPageLocation::VerifiedSpan {
+                pages: vec![1],
+                method: WordPageLocatorMethod::DirectLayout,
+            }),
+            render_status: MediaRenderStatus::Ready,
+            source_part: None,
+        }]);
+        store
+            .replace_file(
+                &file,
+                &[entity],
+                &[IndexedFragment {
+                    entity_id,
+                    fragment_id: frag_id,
+                    model: schema.model().reference(),
+                    vector: vec![1.0, 0.0, 0.0],
+                    fts_text: text,
+                }],
+            )
+            .expect("replace");
+        store.close().expect("close");
+
+        let workspace = Workspace::new(
+            &ws_root,
+            layout.clone(),
+            ScanRules::default(),
+            CURRENT_INDEX_VERSION,
+            Some(uuid::Uuid::new_v4().to_string()),
+            1,
+            1,
+            None,
+            IndexState::Enabled(Box::new(
+                IndexDescriptor::new(fts, BTreeMap::new(), BTreeMap::new(), schema, false)
+                    .expect("desc"),
+            )),
+        )
+        .expect("ws");
+        write_workspace_manifest(layout.manifest_path(), &workspace).expect("manifest");
+        if init_key {
+            load_or_create_media_key(&layout).expect("init key");
+        }
+        (ws_root, layout, sha)
+    };
+
+    // Phase 1: `ws_a` has NO `media.key`, `ws_b` HAS its own `media.key`.
+    let (ws_a_root, ws_a_layout, _) = build_sub_ws("ws_a", false);
+    let (ws_b_root, _, sha_b) = build_sub_ws("ws_b", true);
+
+    let svc = DirectSearchService::new();
+    let res1 = svc
+        .context(ContextOptions {
+            root: Some(parent_root.clone()),
+            query: Some("cross_ws_needle".to_owned()),
+            rg: true,
+            ..ContextOptions::default()
+        })
+        .await
+        .expect("rg across parent dir");
+    assert_eq!(res1.items.len(), 2, "must match both ws_a and ws_b");
+    let item_a1 = res1
+        .items
+        .iter()
+        .find(|i| i.absolute_path.starts_with(&ws_a_root))
+        .expect("ws_a item");
+    let item_b1 = res1
+        .items
+        .iter()
+        .find(|i| i.absolute_path.starts_with(&ws_b_root))
+        .expect("ws_b item");
+    assert!(
+        item_a1.media[0].handle.is_none(),
+        "S05: ws_a without media.key must not produce a handle"
+    );
+    assert!(
+        !ws_a_layout.media_key_path().exists(),
+        "S05: query must NOT create media.key in ws_a"
+    );
+    let handle_b1 = item_b1.media[0]
+        .handle
+        .as_deref()
+        .expect("S05: ws_b MUST produce a valid handle even when ws_a lacks a key");
+    assert_eq!(
+        item_b1.media[0].workspace_root.as_deref(),
+        Some(ws_b_root.as_path()),
+        "S05: ws_b media must carry its own workspace_root"
+    );
+    let read_b1 = read_media_sync(
+        &ReadMediaOptions {
+            root: item_b1.media[0].workspace_root.clone(),
+            handle: handle_b1.to_owned(),
+            rendition: MediaRendition::Persisted,
+            max_bytes: None,
+            max_dimension: None,
+        },
+        None,
+    )
+    .expect("S05: reading ws_b handle against ws_b root must succeed");
+    assert_eq!(read_b1.blob_sha256, sha_b);
+
+    // Phase 2: Now BOTH `ws_a` and `ws_b` have distinct media signing keys -> each signs with its OWN key!
+    load_or_create_media_key(&ws_a_layout).expect("init ws_a key");
+    let res2 = svc
+        .context(ContextOptions {
+            root: Some(parent_root),
+            query: Some("cross_ws_needle".to_owned()),
+            rg: true,
+            ..ContextOptions::default()
+        })
+        .await
+        .expect("rg across parent dir phase 2");
+    assert_eq!(res2.items.len(), 2);
+    let item_a2 = res2
+        .items
+        .iter()
+        .find(|i| i.absolute_path.starts_with(&ws_a_root))
+        .expect("ws_a item 2");
+    let item_b2 = res2
+        .items
+        .iter()
+        .find(|i| i.absolute_path.starts_with(&ws_b_root))
+        .expect("ws_b item 2");
+    let handle_a2 = item_a2.media[0].handle.as_deref().expect("ws_a handle");
+    let handle_b2 = item_b2.media[0].handle.as_deref().expect("ws_b handle");
+    assert_eq!(
+        item_a2.media[0].workspace_root.as_deref(),
+        Some(ws_a_root.as_path())
+    );
+    assert_eq!(
+        item_b2.media[0].workspace_root.as_deref(),
+        Some(ws_b_root.as_path())
+    );
+    read_media_sync(
+        &ReadMediaOptions {
+            root: Some(ws_a_root.clone()),
+            handle: handle_a2.to_owned(),
+            rendition: MediaRendition::Persisted,
+            max_bytes: None,
+            max_dimension: None,
+        },
+        None,
+    )
+    .expect("ws_a handle reads against ws_a");
+    read_media_sync(
+        &ReadMediaOptions {
+            root: Some(ws_b_root.clone()),
+            handle: handle_b2.to_owned(),
+            rendition: MediaRendition::Persisted,
+            max_bytes: None,
+            max_dimension: None,
+        },
+        None,
+    )
+    .expect("ws_b handle reads against ws_b");
+    let cross_err = read_media_sync(
+        &ReadMediaOptions {
+            root: Some(ws_a_root),
+            handle: handle_b2.to_owned(),
+            rendition: MediaRendition::Persisted,
+            max_bytes: None,
+            max_dimension: None,
+        },
+        None,
+    )
+    .expect_err("S05: ws_b handle MUST NOT authorize against ws_a");
+    assert!(cross_err.message().contains("[media:unauthorized]"));
+}

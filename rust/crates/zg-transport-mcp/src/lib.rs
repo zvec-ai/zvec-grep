@@ -2679,7 +2679,16 @@ fn context_result_to_tool_result(reply: &ContextResult) -> CallToolResult {
     CallToolResult::success(vec![ContentBlock::text(rg_format::format(reply))])
 }
 
+#[cfg(test)]
 fn search_result_to_tool_result(reply: &ContextResult, preview: SearchPreview) -> CallToolResult {
+    search_result_to_tool_result_with_budget(reply, preview, MAX_SEARCH_SERIALIZED_RESPONSE_BYTES)
+}
+
+fn search_result_to_tool_result_with_budget(
+    reply: &ContextResult,
+    preview: SearchPreview,
+    max_serialized_response_bytes: usize,
+) -> CallToolResult {
     let mut result = CallToolResult::success(vec![ContentBlock::text(
         search_format::format_search_result(reply, preview),
     )]);
@@ -2693,7 +2702,102 @@ fn search_result_to_tool_result(reply: &ContextResult, preview: SearchPreview) -
         );
         result.meta = Some(rmcp::model::MetaObject(metadata));
     }
-    result
+    enforce_serialized_tool_result_budget(result, max_serialized_response_bytes)
+}
+
+/// Unconditionally enforce `max_serialized_response_bytes` on the ACTUAL serialized
+/// `CallToolResult` JSON, even after all images are removed or on zero-media replies (S08 / T26).
+///
+/// Degradation ladder:
+/// 1. Drop optional `zg_stage_trace` metadata.
+/// 2. Strip the redundant trailing `\nattached_media:\n...` block if present.
+/// 3. Binary-search the longest UTF-8 char-boundary prefix of the primary text block plus an
+///    explicit truncation notice that fits within `max_serialized_response_bytes`.
+fn enforce_serialized_tool_result_budget(
+    mut result: CallToolResult,
+    max_serialized_response_bytes: usize,
+) -> CallToolResult {
+    let serialized_len = |res: &CallToolResult| -> usize {
+        serde_json::to_vec(res).map_or(usize::MAX, |bytes| bytes.len())
+    };
+    if serialized_len(&result) <= max_serialized_response_bytes {
+        return result;
+    }
+
+    // Step 1: Drop optional stage trace metadata first so agent-visible search text stays intact.
+    if result.meta.is_some() {
+        result.meta = None;
+        if serialized_len(&result) <= max_serialized_response_bytes {
+            return result;
+        }
+    }
+
+    // Step 2: Drop any non-text blocks if still over budget.
+    if result.content.len() > 1 {
+        result.content.truncate(1);
+        if serialized_len(&result) <= max_serialized_response_bytes {
+            return result;
+        }
+    }
+
+    // Step 3: Strip the redundant trailing `attached_media:` block from text if present.
+    if let Some(ContentBlock::Text(text_block)) = result.content.first_mut()
+        && let Some(idx) = text_block.text.find("\nattached_media:\n")
+    {
+        text_block.text.truncate(idx);
+        text_block
+            .text
+            .push_str("\n[attached_media summary omitted to fit serialized response budget]\n");
+        if serialized_len(&result) <= max_serialized_response_bytes {
+            return result;
+        }
+    }
+
+    // Step 4: Binary-search the longest UTF-8 prefix + explicit truncation notice that fits.
+    let notice = format!(
+        "\n... [response truncated to fit {max_serialized_response_bytes}-byte serialized budget]"
+    );
+    if let Some(ContentBlock::Text(text_block)) = result.content.first() {
+        let full = text_block.text.clone();
+        let mut lo = 0usize;
+        let mut hi = full.len();
+        let mut best_end = 0usize;
+        let mut found = false;
+        while lo <= hi {
+            let mid = lo + (hi - lo) / 2;
+            let mut end = mid;
+            while end > 0 && !full.is_char_boundary(end) {
+                end -= 1;
+            }
+            let candidate_text = format!("{}{notice}", &full[..end]);
+            let candidate = CallToolResult::success(vec![ContentBlock::text(candidate_text)]);
+            if serialized_len(&candidate) <= max_serialized_response_bytes {
+                best_end = end;
+                found = true;
+                if mid == full.len() {
+                    break;
+                }
+                lo = mid + 1;
+            } else {
+                if mid == 0 {
+                    break;
+                }
+                hi = mid - 1;
+            }
+        }
+        if found {
+            let truncated_text = format!("{}{notice}", &full[..best_end]);
+            return CallToolResult::success(vec![ContentBlock::text(truncated_text)]);
+        }
+    }
+
+    // Step 5: Extreme minimal budget fallback.
+    let short_notice = CallToolResult::success(vec![ContentBlock::text("[truncated]")]);
+    if serialized_len(&short_notice) <= max_serialized_response_bytes {
+        short_notice
+    } else {
+        CallToolResult::success(Vec::new())
+    }
 }
 
 fn reply_has_media(reply: &ContextResult) -> bool {
@@ -2818,8 +2922,13 @@ fn build_search_tool_result_with_plan(
                     continue;
                 }
                 if let Some(handle) = media.handle.as_deref() {
+                    let root_hint = media
+                        .workspace_root
+                        .as_deref()
+                        .filter(|ws| *ws != reply.root.as_path())
+                        .map_or_else(String::new, |ws| format!(" root={}", ws.display()));
                     media_notes.push(format!(
-                        "  - [{}] {path_display} omitted ({reason}); call zvec_grep_read_media with handle={handle}",
+                        "  - [{}] {path_display} omitted ({reason}); call zvec_grep_read_media with handle={handle}{root_hint}",
                         media.occurrence_id,
                     ));
                 }
@@ -2874,7 +2983,11 @@ async fn search_result_with_media_to_tool_result_with_budget(
     max_serialized_response_bytes: usize,
 ) -> CallToolResult {
     if !reply_has_media(reply) {
-        return search_result_to_tool_result(reply, preview);
+        return search_result_to_tool_result_with_budget(
+            reply,
+            preview,
+            max_serialized_response_bytes,
+        );
     }
 
     let entries = zg_cli::MediaDeliveryPlan::iter_result_media(reply);
@@ -2980,8 +3093,12 @@ async fn search_result_with_media_to_tool_result_with_budget(
             );
             continue;
         }
+        let owner_root = media
+            .workspace_root
+            .clone()
+            .unwrap_or_else(|| reply.root.clone());
         let read_opts = ReadMediaOptions {
-            root: Some(reply.root.clone()),
+            root: Some(owner_root),
             handle: handle.to_owned(),
             rendition: MediaRendition::Preview,
             max_bytes: Some(MAX_SEARCH_SINGLE_IMAGE_BYTES),
@@ -3109,7 +3226,8 @@ async fn search_result_with_media_to_tool_result_with_budget(
         final_result = build_search_tool_result_with_plan(reply, preview, &plan, &image_blocks);
     }
 
-    final_result
+    // S08: Unconditional final serialized JSON check even when ALL images have been dropped!
+    enforce_serialized_tool_result_budget(final_result, max_serialized_response_bytes)
 }
 
 #[cfg(test)]
@@ -5286,6 +5404,167 @@ mod tests {
 
         client.cancel().await.expect("close client");
         server_task.await.expect("server").expect("stop");
+        engine.close();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn s08_unconditional_serialized_budget_enforced_for_zero_image_and_no_media_replies() {
+        use zg_engine::api::context::{
+            result::{
+                ContentRange, ContextCoverage, ContextDiagnostics, ContextItem, ContextItemKind,
+                ContextItemStatus, ContextMediaItem, ContextResult, ContextSource,
+                LocalPageLocation, MatchedBy, MediaLocation, MediaRenderStatus, WordMediaKind,
+                WordPageLocatorMethod,
+            },
+            stage_trace::StageTrace,
+        };
+
+        let engine = ZvecGrep::new();
+        let big_body = "oversized_text_segment ".repeat(120);
+        let trace: StageTrace = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "group_id": "Q1",
+            "limit": 10,
+            "watched_paths": (0..40).map(|i| format!("docs/nested/module_{i}/spec.docx")).collect::<Vec<_>>(),
+            "index_observed": true,
+            "index_read_ms": 1.5,
+            "routes": {},
+            "sizes": { "merged": 10, "fused": 10, "loaded": 10, "selected": 1 },
+            "files": {}
+        }))
+        .expect("stage trace");
+
+        // 1. Media reply whose text + omitted handles + stage trace STILL exceed `tight_cap`
+        //    EVEN AFTER ALL attached images are dropped!
+        let mut media_item = ContextItem {
+            kind: ContextItemKind::IndexedEntity,
+            rank: 1,
+            absolute_path: PathBuf::from("/ws/huge.docx"),
+            relative_path: PathBuf::from("huge.docx"),
+            range: ContentRange::File,
+            excerpt_range: None,
+            content_range: ContentRange::File,
+            match_ranges: Vec::new(),
+            content_windows: Vec::new(),
+            pdf_boxes: Vec::new(),
+            source_page_spans: Vec::new(),
+            media: vec![ContextMediaItem {
+                occurrence_id: "occ:0".to_owned(),
+                kind: WordMediaKind::Image,
+                handle: Some("zgmv1.dummy.handle".to_owned()),
+                workspace_root: Some(PathBuf::from("/ws")),
+                blob_sha256: Some("a".repeat(64)),
+                mime: Some("image/png".to_owned()),
+                width: Some(128),
+                height: Some(128),
+                byte_size: Some(1024),
+                alt_text: Some("Diagram".to_owned()),
+                title: None,
+                caption: Some("Figure 1".to_owned()),
+                formula_linear: None,
+                formula_label: None,
+                location: MediaLocation::Word(LocalPageLocation::VerifiedSpan {
+                    pages: vec![1],
+                    method: WordPageLocatorMethod::DirectLayout,
+                }),
+                render_status: MediaRenderStatus::Ready,
+            }],
+            retrieval_evidence: Vec::new(),
+            embedding_truncated: false,
+            content: big_body.clone(),
+            outline: None,
+            content_role: None,
+            status: ContextItemStatus::Fresh,
+            score: Some(1.0),
+            matched_by: MatchedBy::Fts,
+            metadata: None,
+            entity_id: None,
+            container: None,
+            trace: None,
+            query_groups: Vec::new(),
+            selection_reason: None,
+            coverage_group: None,
+        };
+        let reply_with_media = ContextResult {
+            query: "oversized".to_owned(),
+            freshness: Some("fresh".to_owned()),
+            background_refresh: None,
+            indexing: None,
+            root: PathBuf::from("/ws"),
+            source: ContextSource::Index,
+            coverage: ContextCoverage::RankedSample,
+            workspace_index: None,
+            items: vec![media_item.clone()],
+            group_results: Vec::new(),
+            stage_traces: vec![trace.clone()],
+            diagnostics: ContextDiagnostics::default(),
+        };
+
+        let tight_cap = 512usize;
+        let budgeted_media = super::search_result_with_media_to_tool_result_with_budget(
+            &engine,
+            &reply_with_media,
+            super::SearchPreview::Full,
+            tight_cap,
+        )
+        .await;
+        let media_json_len = serde_json::to_vec(&budgeted_media).expect("json").len();
+        assert!(
+            media_json_len <= tight_cap,
+            "S08: final serialized CallToolResult ({media_json_len} B) MUST stay <= {tight_cap} B even with 0 images"
+        );
+        assert!(
+            budgeted_media
+                .content
+                .iter()
+                .all(|b| !matches!(b, ContentBlock::Image(_))),
+            "S08: all images must be omitted under tight budget"
+        );
+        assert!(
+            budgeted_media.meta.is_none(),
+            "S08: optional stage trace metadata must be shed before truncating text"
+        );
+        let ContentBlock::Text(text_block) = &budgeted_media.content[0] else {
+            panic!("text block expected");
+        };
+        assert!(
+            text_block.text.contains("response truncated to fit"),
+            "S08: truncated text must emit explicit truncation notice: {}",
+            text_block.text
+        );
+
+        // 2. Zero-media reply (`!reply_has_media`) whose text + trace exceeds `tight_cap` MUST
+        //    ALSO obey the hard serialized JSON budget!
+        media_item.media.clear();
+        let reply_no_media = ContextResult {
+            items: vec![media_item],
+            stage_traces: vec![trace],
+            ..reply_with_media
+        };
+        let budgeted_text_only = super::search_result_with_media_to_tool_result_with_budget(
+            &engine,
+            &reply_no_media,
+            super::SearchPreview::Full,
+            tight_cap,
+        )
+        .await;
+        let text_only_json_len = serde_json::to_vec(&budgeted_text_only)
+            .expect("json")
+            .len();
+        assert!(
+            text_only_json_len <= tight_cap,
+            "S08: zero-media CallToolResult ({text_only_json_len} B) MUST stay <= {tight_cap} B"
+        );
+        assert!(budgeted_text_only.meta.is_none());
+        let ContentBlock::Text(text_only_block) = &budgeted_text_only.content[0] else {
+            panic!("text block expected");
+        };
+        assert!(
+            text_only_block.text.contains("response truncated to fit"),
+            "S08: zero-media truncated text must emit explicit notice: {}",
+            text_only_block.text
+        );
         engine.close();
     }
 }

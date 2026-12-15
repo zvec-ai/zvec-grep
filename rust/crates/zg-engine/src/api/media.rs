@@ -490,6 +490,7 @@ fn hydrate_occurrence_context(
 /// NEVER creates `.zvec-grep/media.key` or writes to the workspace during queries!
 pub(crate) struct MediaHandleSigner {
     key: [u8; 32],
+    workspace_root: PathBuf,
     workspace_hash: String,
     storage_generation: String,
 }
@@ -507,8 +508,14 @@ impl MediaHandleSigner {
         Some(Self {
             key,
             workspace_hash: workspace_root_hash(&canonical),
+            workspace_root: canonical,
             storage_generation: generation,
         })
+    }
+
+    #[must_use]
+    pub(crate) fn workspace_root(&self) -> &std::path::Path {
+        &self.workspace_root
     }
 
     fn sign(&self, file_id: u32, file_revision: &str, occ_id: &str, sha: Option<&str>) -> Option<String> {
@@ -571,10 +578,15 @@ pub(crate) fn context_media_for_entity(
             });
         }
         for (_, m) in ordered {
+            let handle = sign(&m.occurrence_id, m.blob_sha256.as_deref());
+            let workspace_root = handle
+                .as_ref()
+                .and_then(|_| signer.map(|s| s.workspace_root().to_path_buf()));
             items.push(ContextMediaItem {
                 occurrence_id: m.occurrence_id.clone(),
                 kind: m.kind,
-                handle: sign(&m.occurrence_id, m.blob_sha256.as_deref()),
+                handle,
+                workspace_root,
                 blob_sha256: m.blob_sha256.clone(),
                 mime: m.mime.clone(),
                 width: m.width,
@@ -616,10 +628,15 @@ pub(crate) fn context_media_for_entity(
             },
             |o| o.location.clone(),
         );
+        let handle = sign(&media_ref.occurrence_id, Some(&media_ref.blob_sha256));
+        let workspace_root = handle
+            .as_ref()
+            .and_then(|_| signer.map(|s| s.workspace_root().to_path_buf()));
         items.push(ContextMediaItem {
             occurrence_id: media_ref.occurrence_id.clone(),
             kind: media_ref.kind,
-            handle: sign(&media_ref.occurrence_id, Some(&media_ref.blob_sha256)),
+            handle,
+            workspace_root,
             blob_sha256: Some(media_ref.blob_sha256.clone()),
             mime: Some(media_ref.mime.clone()),
             width: Some(media_ref.width),
