@@ -1856,3 +1856,197 @@ fn d27_media_location_format_neutral_round_trip() {
     assert_eq!(decoded_u, unavail);
     assert!(decoded_u.as_word().is_none());
 }
+
+#[cfg(unix)]
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn d08_version_probe_timeout_permit_retention_and_output_budget_watchdog() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::time::{Duration, Instant};
+
+    use super::paginator::{
+        LibreOfficePaginatorConfig, LibreOfficePdfPaginator, WordPaginatorPort,
+        probe_soffice_version, run_blocking_with_held_permit,
+    };
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    // 1. Hanging `--version` probe must time out and kill child promptly instead of blocking forever (D08).
+    let hang_script = tmp.path().join("fake_soffice_hang.sh");
+    std::fs::write(&hang_script, "#!/bin/sh\nsleep 15\n").expect("write hang script");
+    std::fs::set_permissions(&hang_script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let started = Instant::now();
+    let probed = probe_soffice_version(&hang_script, Duration::from_millis(120));
+    assert!(
+        probed.is_none(),
+        "D08: hanging --version probe must return None"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "D08: hanging --version probe must abort near timeout, took {:?}",
+        started.elapsed()
+    );
+
+    // 2. Blocking PDF parse timeout MUST keep semaphore permit held until blocking worker finishes (D08).
+    let sem = Arc::new(tokio::sync::Semaphore::new(1));
+    let permit = sem.clone().acquire_owned().await.expect("permit");
+    let worker_finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let wf_clone = Arc::clone(&worker_finished);
+    let signal = CancellationToken::new();
+    let res = run_blocking_with_held_permit(
+        permit,
+        tokio::time::Instant::now() + Duration::from_millis(60),
+        &signal,
+        move || {
+            std::thread::sleep(Duration::from_millis(320));
+            wf_clone.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok::<_, String>(vec!["late".to_owned()])
+        },
+    )
+    .await;
+    assert_eq!(res, Err("timeout"));
+    assert_eq!(
+        sem.available_permits(),
+        0,
+        "D08: concurrency permit MUST remain held while timed-out blocking worker is still running"
+    );
+    tokio::time::sleep(Duration::from_millis(420)).await;
+    assert!(worker_finished.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(
+        sem.available_permits(),
+        1,
+        "D08: permit must release once blocking worker actually completes"
+    );
+
+    // 3. In-flight output budget watchdog must kill runaway LibreOffice conversion BEFORE timeout (D08).
+    let bloat_script = tmp.path().join("fake_soffice_bloat.sh");
+    std::fs::write(
+        &bloat_script,
+        r#"#!/bin/sh
+outdir=""
+while [ $# -gt 0 ]; do
+  if [ "$1" = "--outdir" ]; then
+    shift
+    outdir="$1"
+  fi
+  shift
+done
+if [ -n "$outdir" ]; then
+  dd if=/dev/zero of="$outdir/input.pdf" bs=1024 count=32 2>/dev/null
+fi
+sleep 10
+"#,
+    )
+    .expect("write bloat script");
+    std::fs::set_permissions(&bloat_script, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod bloat");
+    let paginator = LibreOfficePdfPaginator::new(LibreOfficePaginatorConfig {
+        enabled: true,
+        soffice_path: Some(bloat_script),
+        timeout: Duration::from_secs(10),
+        max_concurrency: 1,
+        enable_inline_bracket: false,
+        max_pdf_bytes: 4096,
+        version_probe_timeout: Duration::from_millis(200),
+        font_dirs_override: Some(Vec::new()),
+    });
+    let doc_xml = r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Hello</w:t></w:r></w:p></w:body></w:document>"#;
+    let docx = build_docx(doc_xml, None, None, &[]);
+    let parsed = zg_ooxml::parse_docx(&docx, &zg_ooxml::OoxmlLimits::default()).expect("parse");
+    let watch_started = Instant::now();
+    let pag_res = paginator
+        .paginate(
+            &SourcePath::new("bloat.docx").expect("path"),
+            &docx,
+            &parsed.document,
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(
+        watch_started.elapsed() < Duration::from_secs(3),
+        "D08: output budget watchdog must kill runaway converter promptly, took {:?}",
+        watch_started.elapsed()
+    );
+    assert!(
+        matches!(
+            pag_res.document_status,
+            crate::domain::WordDocumentPaginationStatus::Unavailable {
+                reason: WordPageUnavailableReason::LayoutFailed,
+                detail: Some(ref d),
+            } if d.contains("exceeded safety limit")
+        ),
+        "D08: expected LayoutFailed from in-flight output budget watchdog, got {:?}",
+        pag_res.document_status
+    );
+    assert_eq!(paginator.available_permits(), 1);
+}
+
+#[tokio::test]
+async fn d20_installed_font_change_and_effective_media_budget_invalidate_fingerprint() {
+    use super::paginator::{
+        LibreOfficePaginatorConfig, LibreOfficePdfPaginator, WordPaginatorPort,
+        layout_environment_tag,
+    };
+
+    let font_dir = tempfile::tempdir().expect("font dir");
+    std::fs::write(font_dir.path().join("NotoSansCJK.ttf"), b"font-v1").expect("font1");
+    let tag_v1 = layout_environment_tag(Some(&[font_dir.path().to_path_buf()]));
+
+    // Install a new font file while all env vars, LibreOffice version, and DOCX bytes stay identical!
+    std::fs::write(font_dir.path().join("SourceHanSerif.otf"), b"font-v2-added").expect("font2");
+    let tag_v2 = layout_environment_tag(Some(&[font_dir.path().to_path_buf()]));
+    assert_ne!(
+        tag_v1, tag_v2,
+        "D20: installing a new font file MUST invalidate layout environment fingerprint"
+    );
+
+    let paginator = LibreOfficePdfPaginator::new(LibreOfficePaginatorConfig {
+        enabled: true,
+        soffice_path: None,
+        timeout: std::time::Duration::from_secs(30),
+        max_concurrency: 1,
+        enable_inline_bracket: false,
+        max_pdf_bytes: 128 * 1024 * 1024,
+        version_probe_timeout: std::time::Duration::from_millis(100),
+        font_dirs_override: Some(vec![font_dir.path().to_path_buf()]),
+    });
+    let fp_before = paginator.fingerprint_tag();
+    std::fs::write(font_dir.path().join("ExtraMath.ttf"), b"math-font-v3").expect("font3");
+    let fp_after = paginator.fingerprint_tag();
+    assert_ne!(
+        fp_before, fp_after,
+        "D20: paginator fingerprint_tag must reflect live installed font changes"
+    );
+
+    // Effective max_media_bytes (`min(requested, default)`) must enter BOTH fingerprint AND prepare()!
+    let svc = WordExtractionService::with_ports(
+        Arc::new(DisabledWordPaginator),
+        Arc::new(LatexRustFormulaRenderer::new()),
+    );
+    let fp_small = svc.capability_fingerprint(true, Some(256 * 1024));
+    let fp_large = svc.capability_fingerprint(true, Some(2 * 1024 * 1024));
+    assert_ne!(
+        fp_small, fp_large,
+        "D20: different effective model max_media_bytes must produce distinct derivation fingerprints"
+    );
+    let doc_xml = r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Budget check</w:t></w:r></w:p></w:body></w:document>"#;
+    let docx = build_docx(doc_xml, None, None, &[]);
+    let WordPrepareOutcome::Prepared(prep_small) = svc
+        .prepare(
+            &SourcePath::new("budget.docx").expect("path"),
+            docx,
+            true,
+            None,
+            Some(256 * 1024),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("prepare")
+    else {
+        panic!("expected prepared");
+    };
+    assert_eq!(
+        prep_small.derivation_fingerprint, fp_small,
+        "D20: prepared file derivation_fingerprint MUST equal effective capability_fingerprint"
+    );
+}

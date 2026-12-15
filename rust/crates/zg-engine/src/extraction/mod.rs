@@ -14,13 +14,17 @@ mod types;
 pub(crate) use service::ExtractionOperation;
 pub(crate) use service::ExtractionRequest;
 pub(crate) use service::ExtractionService;
+pub(crate) use service::PrepareOutcome;
 #[cfg(test)]
 pub(crate) use service::supports;
 pub(crate) use service::supports_path;
 
 // Extraction inputs and results.
 pub(crate) use extractors::extract;
-pub(crate) use extractors::word::WordExtractionService;
+#[cfg(test)]
+pub(crate) use extractors::word::{
+    WordExtractionPort, WordExtractionService, WordPrepareOutcome,
+};
 pub(crate) use extractors::word::bind_occurrence_section_ids;
 pub(crate) use types::ChunkOptions;
 pub(crate) use types::ExtractedBlob;

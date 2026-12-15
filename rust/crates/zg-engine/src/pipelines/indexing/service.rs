@@ -278,6 +278,13 @@ impl WorkspaceIndexService {
                     })
                 })?;
         }
+        let extractor = crate::extraction::ExtractionService::new(models.clone(), extraction_cache);
+        let word_image_model = descriptor.embedding_model_for(crate::domain::ContentKind::Image);
+        let word_derivation_fp = extractor.word_capability_fingerprint(
+            word_image_model.is_some(),
+            word_image_model.and_then(crate::domain::EmbeddingModelInfo::max_image_bytes),
+        );
+        let descriptor = descriptor.with_word_derivation_fingerprint(Some(word_derivation_fp));
         let mut workspace = index_workspace_state(
             &requested_root,
             &layout,
@@ -292,7 +299,6 @@ impl WorkspaceIndexService {
             options.changes.clear();
             prepare_build(&workspace)?;
         }
-        let extractor = crate::extraction::ExtractionService::new(models.clone(), extraction_cache);
         let result = self
             .run_index(
                 &workspace,
@@ -747,7 +753,8 @@ fn index_workspace_state(
         descriptor.embedding_routes().clone(),
         descriptor.default_embedding_model().clone(),
         descriptor.graph(),
-    )?;
+    )?
+    .with_word_derivation_fingerprint(descriptor.word_derivation_fingerprint().map(str::to_owned));
     Workspace::new(
         source_root,
         layout.clone(),

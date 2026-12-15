@@ -10,6 +10,7 @@ use super::{
 };
 use crate::{
     EngineError, ErrorReport,
+    api::index::result::SkippedFileReason,
     domain::{
         FileCategory, FileFormat, ImageContent, SourcePath, is_supported_word_source,
         model::ModelProgress,
@@ -60,8 +61,13 @@ impl ExtractionService {
         }
     }
 
-    pub(crate) fn word_capability_fingerprint(&self, multimodal_enabled: bool) -> String {
-        self.word.capability_fingerprint(multimodal_enabled)
+    pub(crate) fn word_capability_fingerprint(
+        &self,
+        multimodal_enabled: bool,
+        requested_max_media_bytes: Option<usize>,
+    ) -> String {
+        self.word
+            .capability_fingerprint(multimodal_enabled, requested_max_media_bytes)
     }
 
     #[cfg(test)]
@@ -99,17 +105,48 @@ pub(crate) struct ExtractionOperation<'a> {
     warnings: Vec<String>,
 }
 
-impl ExtractionOperation<'_> {
-    pub(crate) fn word_capability_fingerprint(&self, multimodal_enabled: bool) -> String {
-        self.service.word_capability_fingerprint(multimodal_enabled)
+/// Outcome of source preparation: either prepared content or a deterministic skip carrying an
+/// explicit [`SkippedFileReason`] (D21).
+pub(crate) enum PrepareOutcome {
+    Prepared(PreparedSource),
+    Skipped { reason: SkippedFileReason },
+}
+
+#[cfg(test)]
+impl PrepareOutcome {
+    pub(crate) fn is_some(&self) -> bool {
+        matches!(self, Self::Prepared(_))
     }
 
-    /// Prepares a source for extraction. Returns `Ok(None)` for binary content
-    /// at a text-typed path or for an empty image of a supported format.
+    pub(crate) fn is_none(&self) -> bool {
+        matches!(self, Self::Skipped { .. })
+    }
+
+    pub(crate) fn expect(self, msg: &str) -> PreparedSource {
+        match self {
+            Self::Prepared(source) => source,
+            Self::Skipped { reason } => panic!("{msg}: skipped ({reason:?})"),
+        }
+    }
+}
+
+impl ExtractionOperation<'_> {
+    pub(crate) fn word_capability_fingerprint(
+        &self,
+        multimodal_enabled: bool,
+        requested_max_media_bytes: Option<usize>,
+    ) -> String {
+        self.service
+            .word_capability_fingerprint(multimodal_enabled, requested_max_media_bytes)
+    }
+
+    /// Prepares a source for extraction. Returns [`PrepareOutcome::Skipped`] for binary content
+    /// at a text-typed path, empty images, or deterministically skipped Word containers (encrypted,
+    /// legacy CFB, unsupported content type).
     pub(crate) async fn prepare(
         &mut self,
         request: ExtractionRequest<'_>,
-    ) -> Result<Option<PreparedSource>, EngineError> {
+    ) -> Result<PrepareOutcome, EngineError> {
         let ExtractionRequest {
             path,
             formats,
@@ -138,9 +175,9 @@ impl ExtractionOperation<'_> {
             SourceKind::Pdf => self
                 .prepare_pdf(path, bytes, signal, on_progress)
                 .await
-                .map(Some),
-            SourceKind::Word => self
-                .prepare_word(
+                .map(PrepareOutcome::Prepared),
+            SourceKind::Word => {
+                self.prepare_word(
                     path,
                     bytes,
                     multimodal_enabled,
@@ -148,7 +185,8 @@ impl ExtractionOperation<'_> {
                     max_media_bytes,
                     signal,
                 )
-                .await,
+                .await
+            }
         }
     }
 
@@ -199,7 +237,7 @@ impl ExtractionOperation<'_> {
         max_raw_file_bytes: Option<u64>,
         max_media_bytes: Option<usize>,
         signal: CancellationToken,
-    ) -> Result<Option<PreparedSource>, EngineError> {
+    ) -> Result<PrepareOutcome, EngineError> {
         use crate::extraction::extractors::word::service::WordPrepareOutcome;
         // Per-document Word extraction failures (encrypted, corrupt, oversized, layout timeout)
         // NEVER insert into `self.failed`, preserving sibling documents in the same operation (T28).
@@ -220,11 +258,11 @@ impl ExtractionOperation<'_> {
                 for warning in std::mem::take(&mut word.warnings) {
                     self.record_warning(warning);
                 }
-                Ok(Some(PreparedSource::Word(word)))
+                Ok(PrepareOutcome::Prepared(PreparedSource::Word(word)))
             }
-            WordPrepareOutcome::Skipped { warning } => {
+            WordPrepareOutcome::Skipped { warning, reason } => {
                 self.record_warning(warning);
-                Ok(None)
+                Ok(PrepareOutcome::Skipped { reason })
             }
         }
     }
@@ -301,10 +339,12 @@ fn prepare_text(
     path: &SourcePath,
     formats: &[FileFormat],
     bytes: Vec<u8>,
-) -> Result<Option<PreparedSource>, EngineError> {
+) -> Result<PrepareOutcome, EngineError> {
     match decode_index_text(formats, bytes) {
-        Ok(text) => Ok(Some(PreparedSource::Text(text))),
-        Err(DecodeFailure::Binary) => Ok(None),
+        Ok(text) => Ok(PrepareOutcome::Prepared(PreparedSource::Text(text))),
+        Err(DecodeFailure::Binary) => Ok(PrepareOutcome::Skipped {
+            reason: SkippedFileReason::Binary,
+        }),
         Err(DecodeFailure::MalformedBom) => Err(EngineError::invalid_argument(format!(
             "cannot extract text from {}: malformed BOM-marked text",
             path.display()
@@ -315,13 +355,15 @@ fn prepare_text(
 fn prepare_image(
     format: FileFormat,
     bytes: Vec<u8>,
-) -> Result<Option<PreparedSource>, EngineError> {
+) -> Result<PrepareOutcome, EngineError> {
     if bytes.is_empty() {
-        return Ok(None);
+        return Ok(PrepareOutcome::Skipped {
+            reason: SkippedFileReason::Empty,
+        });
     }
     ImageContent::new(bytes, format)
         .map(PreparedSource::Image)
-        .map(Some)
+        .map(PrepareOutcome::Prepared)
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]

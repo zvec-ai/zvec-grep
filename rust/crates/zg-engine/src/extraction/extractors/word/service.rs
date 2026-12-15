@@ -13,6 +13,7 @@ use zg_ooxml::media::{
 use zg_ooxml::{OoxmlError, OoxmlLimits, WordBlock, WordDocument, WordFormulaBlock, parse_docx};
 
 use crate::EngineError;
+use crate::api::index::result::SkippedFileReason;
 use crate::domain::{FileDerivedStatus, SourcePath};
 
 use super::paginator::{LibreOfficePaginatorConfig, LibreOfficePdfPaginator, WordPaginationResult, WordPaginatorPort};
@@ -42,19 +43,54 @@ pub(crate) struct WordPreparedSource {
     pub warnings: Vec<String>,
 }
 
+/// Immutable snapshot of all effective Word derivation parameters that affect extracted
+/// structure, page alignment, formula rendering, or media projection (v2.2 §6.2 / D20).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct EffectiveWordDerivationConfig {
+    pub extractor_version: &'static str,
+    pub image_normalizer_version: &'static str,
+    pub paginator_tag: String,
+    pub formula_renderer_version: String,
+    pub effective_max_media_bytes: usize,
+    pub multimodal_enabled: bool,
+}
+
+impl EffectiveWordDerivationConfig {
+    #[must_use]
+    pub(crate) fn fingerprint(&self) -> String {
+        let raw = format!(
+            "{}|{}|{}|{}|max_media={}|mm={}",
+            self.extractor_version,
+            self.image_normalizer_version,
+            self.paginator_tag,
+            self.formula_renderer_version,
+            self.effective_max_media_bytes,
+            u8::from(self.multimodal_enabled)
+        );
+        crate::utils::sha256_hex(raw.as_bytes())
+    }
+}
+
 /// Outcome of preparing a Word (`.docx`) file: either prepared content or deterministic skip
 /// (e.g. encrypted OOXML, legacy `.doc` CFB, or unsupported content type — D21).
 #[derive(Clone, Debug)]
 pub(crate) enum WordPrepareOutcome {
     Prepared(Box<WordPreparedSource>),
-    Skipped { warning: String },
+    Skipped {
+        warning: String,
+        reason: SkippedFileReason,
+    },
 }
 
 /// Abstract port for asynchronous Word (`.docx`) preparation.
 #[async_trait]
 pub(crate) trait WordExtractionPort: Send + Sync {
-    /// Stable file-level derivation fingerprint component for the current engine capabilities.
-    fn capability_fingerprint(&self, multimodal_enabled: bool) -> String;
+    /// Stable file-level derivation fingerprint component for the effective workspace capabilities.
+    fn capability_fingerprint(
+        &self,
+        multimodal_enabled: bool,
+        requested_max_media_bytes: Option<usize>,
+    ) -> String;
 
     /// Parse `.docx`, normalize embedded images, render offline OMML formula PNGs, and
     /// run verifiable pagination with strict per-document failure isolation (T28).
@@ -105,15 +141,32 @@ impl WordExtractionService {
             max_media_bytes: DEFAULT_MAX_MEDIA_BYTES,
         }
     }
-    pub(crate) fn capability_fingerprint(&self, multimodal_enabled: bool) -> String {
-        let raw = format!(
-            "{WORD_EXTRACTION_VERSION}|{WORD_IMAGE_NORMALIZER_VERSION}|{}|{}|max_media={}|mm={}",
-            self.paginator.fingerprint_tag(),
-            self.formula_renderer.version(),
-            self.max_media_bytes,
-            u8::from(multimodal_enabled)
-        );
-        crate::utils::sha256_hex(raw.as_bytes())
+    #[must_use]
+    pub(crate) fn effective_derivation_config(
+        &self,
+        multimodal_enabled: bool,
+        requested_max_media_bytes: Option<usize>,
+    ) -> EffectiveWordDerivationConfig {
+        let effective_max_media_bytes = requested_max_media_bytes
+            .filter(|&b| b > 0)
+            .map_or(self.max_media_bytes, |m| m.min(self.max_media_bytes));
+        EffectiveWordDerivationConfig {
+            extractor_version: WORD_EXTRACTION_VERSION,
+            image_normalizer_version: WORD_IMAGE_NORMALIZER_VERSION,
+            paginator_tag: self.paginator.fingerprint_tag(),
+            formula_renderer_version: self.formula_renderer.version().to_owned(),
+            effective_max_media_bytes,
+            multimodal_enabled,
+        }
+    }
+
+    pub(crate) fn capability_fingerprint(
+        &self,
+        multimodal_enabled: bool,
+        requested_max_media_bytes: Option<usize>,
+    ) -> String {
+        self.effective_derivation_config(multimodal_enabled, requested_max_media_bytes)
+            .fingerprint()
     }
 }
 
@@ -126,15 +179,12 @@ impl Default for WordExtractionService {
 #[allow(clippy::too_many_lines)]
 #[async_trait]
 impl WordExtractionPort for WordExtractionService {
-    fn capability_fingerprint(&self, multimodal_enabled: bool) -> String {
-        let raw = format!(
-            "{WORD_EXTRACTION_VERSION}|{WORD_IMAGE_NORMALIZER_VERSION}|{}|{}|max_media={}|mm={}",
-            self.paginator.fingerprint_tag(),
-            self.formula_renderer.version(),
-            self.max_media_bytes,
-            u8::from(multimodal_enabled)
-        );
-        crate::utils::sha256_hex(raw.as_bytes())
+    fn capability_fingerprint(
+        &self,
+        multimodal_enabled: bool,
+        requested_max_media_bytes: Option<usize>,
+    ) -> String {
+        Self::capability_fingerprint(self, multimodal_enabled, requested_max_media_bytes)
     }
 
     #[allow(clippy::too_many_lines)]
@@ -157,10 +207,11 @@ impl WordExtractionPort for WordExtractionService {
         if let Some(max_raw) = max_raw_file_bytes {
             limits.max_raw_file_bytes = max_raw;
         }
-        // D19: Honor workspace embedding model `max_image_bytes` as single source of truth when tighter.
-        let max_media_bytes = requested_max_media_bytes
-            .filter(|&b| b > 0)
-            .map_or(self.max_media_bytes, |m| m.min(self.max_media_bytes));
+        // Construct ONE immutable effective derivation config so the actual image normalization
+        // budget and the recorded `derivation_fingerprint` can never diverge (D19 / D20).
+        let derivation =
+            self.effective_derivation_config(multimodal_enabled, requested_max_media_bytes);
+        let max_media_bytes = derivation.effective_max_media_bytes;
         let formula_renderer = Arc::clone(&self.formula_renderer);
         let path_display = path.display().to_string();
 
@@ -169,14 +220,17 @@ impl WordExtractionPort for WordExtractionService {
         let parsed_step = tokio::task::spawn_blocking(move || {
             let mut parsed = match parse_docx(&bytes_for_parse, &limits) {
                 Ok(parsed) => parsed,
-                // Deterministic encrypted/legacy/unsupported files become `Skipped` with diagnostic
-                // warning so unchanged files are not retried endlessly as `Failed` (D21).
+                // Deterministic encrypted/legacy/unsupported files become `Skipped` with an
+                // explicit skip reason so unchanged files are not retried endlessly (D21).
                 Err(
                     err @ (OoxmlError::EncryptedOoxml
                     | OoxmlError::LegacyCfb
                     | OoxmlError::UnsupportedContentType(_)),
                 ) => {
-                    return Ok::<_, EngineError>(Err(map_ooxml_skip_warning(&path_display, &err)));
+                    return Ok::<_, EngineError>(Err((
+                        map_ooxml_skip_warning(&path_display, &err),
+                        map_ooxml_skip_reason(&err),
+                    )));
                 }
                 Err(err) => return Err(map_ooxml_error(&path_display, err)),
             };
@@ -265,7 +319,9 @@ impl WordExtractionPort for WordExtractionService {
         let (document, normalized_images, rendered_formulas, mut warnings, permanent_partial) =
             match parsed_step {
                 Ok(prepared) => prepared,
-                Err(warning) => return Ok(WordPrepareOutcome::Skipped { warning }),
+                Err((warning, reason)) => {
+                    return Ok(WordPrepareOutcome::Skipped { warning, reason });
+                }
             };
 
         // Run verifiable pagination with strict per-document failure isolation (T28).
@@ -288,7 +344,7 @@ impl WordExtractionPort for WordExtractionService {
             pagination,
             normalized_images,
             rendered_formulas,
-            derivation_fingerprint: self.capability_fingerprint(multimodal_enabled),
+            derivation_fingerprint: derivation.fingerprint(),
             derived_status,
             warnings,
         })))
@@ -367,6 +423,16 @@ fn collect_semantic_media_parts(doc: &WordDocument) -> HashSet<String> {
         visit(&note.blocks, &mut out);
     }
     out
+}
+
+fn map_ooxml_skip_reason(err: &OoxmlError) -> SkippedFileReason {
+    match err {
+        OoxmlError::EncryptedOoxml => SkippedFileReason::Encrypted,
+        OoxmlError::LegacyCfb | OoxmlError::UnsupportedContentType(_) => {
+            SkippedFileReason::Unsupported
+        }
+        _ => SkippedFileReason::Binary,
+    }
 }
 
 fn map_ooxml_skip_warning(path_display: &str, err: &OoxmlError) -> String {

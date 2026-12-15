@@ -29,6 +29,14 @@ use crate::domain::{
 const MAX_PAGINATION_PDF_BYTES: u64 = 128 * 1024 * 1024;
 /// Maximum stderr bytes captured from an external pagination subprocess (D08).
 const MAX_PAGINATION_STDERR_BYTES: u64 = 64 * 1024;
+/// Maximum time allowed for `soffice --version` probing when computing derivation fingerprints (D08).
+const SOFFICE_VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Fixed `LibreOffice` Writer PDF export filter parameters (v2.2 §4.2 / D08 / D20).
+const LIBREOFFICE_PDF_EXPORT_FILTER: &str = r#"pdf:writer_pdf_Export:{"ExportBookmarks":{"type":"boolean","value":"true"},"IsSkipEmptyPages":{"type":"boolean","value":"false"}}"#;
+/// Maximum font files inspected when computing the installed font environment fingerprint (D20).
+const MAX_FONT_FINGERPRINT_FILES: usize = 8_192;
+/// Maximum directory depth walked when computing the installed font environment fingerprint (D20).
+const MAX_FONT_FINGERPRINT_DEPTH: usize = 4;
 /// Minimum normalized character count for an independent sub-span match inside a split block (D01).
 const MIN_SUBSPAN_ALIGN_CHARS: usize = 8;
 
@@ -197,18 +205,32 @@ pub(crate) struct LibreOfficePaginatorConfig {
     pub max_concurrency: usize,
     /// Opt-in 8-condition `wp:inline` same-page bracket whitelist (default `false` per v2.2 C1!).
     pub enable_inline_bracket: bool,
+    /// Maximum generated PDF byte size enforced both during conversion and before reading (D08).
+    pub max_pdf_bytes: u64,
+    /// Hard timeout on `soffice --version` probing during capability fingerprinting (D08).
+    pub version_probe_timeout: Duration,
+    /// Optional explicit font directory list overriding OS defaults for fingerprinting (D20).
+    pub font_dirs_override: Option<Vec<PathBuf>>,
 }
 
 impl Default for LibreOfficePaginatorConfig {
     fn default() -> Self {
         let enabled = std::env::var("ZG_WORD_ENABLE_LIBREOFFICE_PAGINATION")
             .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        let font_dirs_override = std::env::var_os("ZG_WORD_FONT_DIRS").map(|raw| {
+            std::env::split_paths(&raw)
+                .filter(|p| !p.as_os_str().is_empty())
+                .collect()
+        });
         Self {
             enabled,
             soffice_path: std::env::var_os("ZG_WORD_SOFFICE").map(PathBuf::from),
             timeout: Duration::from_secs(30),
             max_concurrency: 2,
             enable_inline_bracket: false,
+            max_pdf_bytes: MAX_PAGINATION_PDF_BYTES,
+            version_probe_timeout: SOFFICE_VERSION_PROBE_TIMEOUT,
+            font_dirs_override,
         }
     }
 }
@@ -247,22 +269,66 @@ impl LibreOfficePdfPaginator {
             let Some(bin) = self.discovered_soffice.as_deref() else {
                 return "none".to_owned();
             };
-            let output = std::process::Command::new(bin)
-                .arg("--version")
-                .output()
-                .ok()
-                .filter(|o| o.status.success())
-                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
-                .filter(|s| !s.is_empty());
-            output.unwrap_or_else(|| format!("bin:{}", bin.display()))
+            probe_soffice_version(bin, self.config.version_probe_timeout)
+                .unwrap_or_else(|| format!("bin:{}", bin.display()))
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn available_permits(&self) -> usize {
+        self.semaphore.available_permits()
     }
 }
 
-fn layout_environment_tag() -> String {
-    let vars = ["LANG", "LC_ALL", "FONTCONFIG_FILE", "FONTCONFIG_PATH"];
+/// Probe `soffice --version` with a strict wall-clock timeout and bounded stdout capture (D08).
+pub(crate) fn probe_soffice_version(bin: &Path, timeout: Duration) -> Option<String> {
+    use std::io::Read as _;
+    use std::process::{Command, Stdio};
+
+    let mut child = Command::new(bin)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return None;
+                }
+                let mut buf = Vec::new();
+                if let Some(stdout) = child.stdout.take() {
+                    let _ = stdout.take(1024).read_to_end(&mut buf);
+                }
+                let text = String::from_utf8_lossy(&buf).trim().to_owned();
+                return (!text.is_empty()).then_some(text);
+            }
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
+/// Compute a deterministic fingerprint of locale/fontconfig settings AND actual installed font files
+/// (sorted paths, sizes, and modification timestamps) so installing or upgrading fonts invalidates
+/// Word pagination derivation fingerprints even when env vars & `LibreOffice` version stay unchanged (D20).
+pub(crate) fn layout_environment_tag(font_dirs_override: Option<&[PathBuf]>) -> String {
     let mut raw = String::new();
-    for key in vars {
+    for key in ["LANG", "LC_ALL", "FONTCONFIG_FILE", "FONTCONFIG_PATH"] {
         if let Ok(val) = std::env::var(key) {
             raw.push_str(key);
             raw.push('=');
@@ -270,7 +336,176 @@ fn layout_environment_tag() -> String {
             raw.push(';');
         }
     }
-    crate::utils::sha256_hex(raw.as_bytes())[..12].to_owned()
+    let dirs = match font_dirs_override {
+        Some(custom) => custom.to_vec(),
+        None => default_font_directories(),
+    };
+    let mut entries: Vec<(String, u64, u64)> = Vec::new();
+    for dir in &dirs {
+        collect_font_entries(dir, dir, 0, &mut entries);
+        if entries.len() >= MAX_FONT_FINGERPRINT_FILES {
+            break;
+        }
+    }
+    entries.sort();
+    for (rel, size, mtime) in entries {
+        use std::fmt::Write as _;
+        let _ = write!(raw, "{rel}:{size}:{mtime};");
+    }
+    crate::utils::sha256_hex(raw.as_bytes())[..16].to_owned()
+}
+
+fn default_font_directories() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(fc_path) = std::env::var_os("FONTCONFIG_PATH") {
+        dirs.extend(std::env::split_paths(&fc_path).filter(|p| !p.as_os_str().is_empty()));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        dirs.push(PathBuf::from("/System/Library/Fonts"));
+        dirs.push(PathBuf::from("/Library/Fonts"));
+        if let Some(home) = std::env::var_os("HOME") {
+            dirs.push(PathBuf::from(home).join("Library/Fonts"));
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        dirs.push(PathBuf::from("/usr/share/fonts"));
+        dirs.push(PathBuf::from("/usr/local/share/fonts"));
+        if let Some(home) = std::env::var_os("HOME") {
+            let home_path = PathBuf::from(home);
+            dirs.push(home_path.join(".local/share/fonts"));
+            dirs.push(home_path.join(".fonts"));
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Some(windir) = std::env::var_os("WINDIR") {
+            dirs.push(PathBuf::from(windir).join("Fonts"));
+        }
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            dirs.push(PathBuf::from(local).join("Microsoft/Windows/Fonts"));
+        }
+    }
+    dirs
+}
+
+fn is_font_fingerprint_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "ttf"
+                    | "otf"
+                    | "ttc"
+                    | "otc"
+                    | "woff"
+                    | "woff2"
+                    | "pfb"
+                    | "pfa"
+                    | "bdf"
+                    | "pcf"
+                    | "conf"
+            )
+        })
+}
+
+fn collect_font_entries(
+    root: &Path,
+    dir: &Path,
+    depth: usize,
+    out: &mut Vec<(String, u64, u64)>,
+) {
+    if depth > MAX_FONT_FINGERPRINT_DEPTH || out.len() >= MAX_FONT_FINGERPRINT_FILES {
+        return;
+    }
+    let Ok(read_dir) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut children: Vec<PathBuf> = read_dir.filter_map(|e| e.ok().map(|d| d.path())).collect();
+    children.sort();
+    for path in children {
+        if out.len() >= MAX_FONT_FINGERPRINT_FILES {
+            break;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            collect_font_entries(root, &path, depth + 1, out);
+        } else if meta.is_file() && is_font_fingerprint_file(&path) {
+            let rel = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .into_owned();
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+            out.push((format!("{}::{rel}", root.display()), meta.len(), mtime));
+        }
+    }
+}
+
+/// Continuously monitors `out_dir` while `LibreOffice` converts a document and returns the observed
+/// byte count the moment it exceeds `max_bytes`, allowing immediate process termination (D08).
+async fn watch_output_budget(out_dir: &Path, max_bytes: u64) -> u64 {
+    loop {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let used = dir_total_bytes(out_dir);
+        if used > max_bytes {
+            return used;
+        }
+    }
+}
+
+fn dir_total_bytes(dir: &Path) -> u64 {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for entry in rd.flatten() {
+        if let Ok(meta) = entry.metadata()
+            && meta.is_file()
+        {
+            total = total.saturating_add(meta.len());
+        }
+    }
+    total
+}
+
+/// Execute blocking PDF page extraction while keeping `permit` (and scratch dir) owned inside the
+/// blocking worker closure so a timeout NEVER prematurely releases concurrency capacity (D08).
+pub(crate) async fn run_blocking_with_held_permit<T, F>(
+    permit: tokio::sync::OwnedSemaphorePermit,
+    deadline: tokio::time::Instant,
+    signal: &CancellationToken,
+    work: F,
+) -> Result<T, &'static str>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    let task = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        work()
+    });
+    tokio::select! {
+        () = signal.cancelled() => Err("cancelled"),
+        res = tokio::time::timeout_at(deadline, task) => {
+            match res {
+                Ok(Ok(value)) => Ok(value),
+                Ok(Err(_)) => Err("worker_failed"),
+                Err(_) => Err("timeout"),
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_lines)]
@@ -278,13 +513,15 @@ fn layout_environment_tag() -> String {
 impl WordPaginatorPort for LibreOfficePdfPaginator {
     fn fingerprint_tag(&self) -> String {
         if !self.config.enabled {
-            return "paginator:libreoffice-pdf:v2:disabled".to_owned();
+            return "paginator:libreoffice-pdf:v3:disabled".to_owned();
         }
         let version = self.resolve_soffice_version_tag();
-        let env_tag = layout_environment_tag();
+        let env_tag = layout_environment_tag(self.config.font_dirs_override.as_deref());
+        let filter_tag = &crate::utils::sha256_hex(LIBREOFFICE_PDF_EXPORT_FILTER.as_bytes())[..8];
         format!(
-            "paginator:libreoffice-pdf:v2:engine={version}:env={env_tag}:timeout={}s:bracket={}",
+            "paginator:libreoffice-pdf:v3:engine={version}:env={env_tag}:filter={filter_tag}:timeout={}s:maxpdf={}:bracket={}",
             self.config.timeout.as_secs(),
+            self.config.max_pdf_bytes,
             u8::from(self.config.enable_inline_bracket)
         )
     }
@@ -322,7 +559,7 @@ impl WordPaginatorPort for LibreOfficePdfPaginator {
             );
         };
 
-        let Ok(_permit) = self.semaphore.clone().acquire_owned().await else {
+        let Ok(permit) = self.semaphore.clone().acquire_owned().await else {
             return WordPaginationResult::unavailable(
                 WordPageUnavailableReason::LayoutFailed,
                 Some("paginator concurrency semaphore closed".to_owned()),
@@ -361,7 +598,7 @@ impl WordPaginatorPort for LibreOfficePdfPaginator {
         }
 
         let user_install = format!("-env:UserInstallation={}", file_url(&profile_dir));
-        let pdf_filter = r#"pdf:writer_pdf_Export:{"ExportBookmarks":{"type":"boolean","value":"true"},"IsSkipEmptyPages":{"type":"boolean","value":"false"}}"#;
+        let pdf_filter = LIBREOFFICE_PDF_EXPORT_FILTER;
 
         let mut cmd = tokio::process::Command::new(soffice);
         cmd.arg(user_install)
@@ -409,9 +646,22 @@ impl WordPaginatorPort for LibreOfficePdfPaginator {
         let (status, stderr_bytes) = tokio::select! {
             () = signal.cancelled() => {
                 let _ = child.kill().await;
+                let _ = child.wait().await;
                 return WordPaginationResult::unavailable(
                     WordPageUnavailableReason::LayoutFailed,
                     Some("pagination cancelled".to_owned()),
+                    true,
+                );
+            }
+            exceeded = watch_output_budget(&out_dir, self.config.max_pdf_bytes) => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return WordPaginationResult::unavailable(
+                    WordPageUnavailableReason::LayoutFailed,
+                    Some(format!(
+                        "generated PDF output ({exceeded}B) exceeded safety limit ({}B) during conversion",
+                        self.config.max_pdf_bytes
+                    )),
                     true,
                 );
             }
@@ -427,6 +677,7 @@ impl WordPaginatorPort for LibreOfficePdfPaginator {
                     }
                     Err(_) => {
                         let _ = child.kill().await;
+                        let _ = child.wait().await;
                         return timeout_unavailable(path, self.config.timeout);
                     }
                 }
@@ -463,48 +714,50 @@ impl WordPaginatorPort for LibreOfficePdfPaginator {
                 true,
             );
         }
-        if pdf_len > MAX_PAGINATION_PDF_BYTES {
+        if pdf_len > self.config.max_pdf_bytes {
             return WordPaginationResult::unavailable(
                 WordPageUnavailableReason::LayoutFailed,
                 Some(format!(
-                    "generated PDF size ({pdf_len}B) exceeds safety limit ({MAX_PAGINATION_PDF_BYTES}B)"
+                    "generated PDF size ({pdf_len}B) exceeds safety limit ({}B)",
+                    self.config.max_pdf_bytes
                 )),
                 true,
             );
         }
 
-        // Enforce remaining total single-document deadline over PDF read + PDFium/liteparse extraction (D08).
-        let extract_fut = tokio::task::spawn_blocking(move || {
-            let pdf_bytes = std::fs::read(&pdf_path).map_err(|err| format!("read generated PDF: {err}"))?;
+        // Enforce remaining total single-document deadline over PDF read + PDFium/liteparse
+        // extraction while holding `permit` and `tmp` inside the blocking closure until actual
+        // worker completion (D08).
+        let page_texts = match run_blocking_with_held_permit(permit, deadline, &signal, move || {
+            let _keep_tmp = tmp;
+            let pdf_bytes = std::fs::read(&pdf_path)
+                .map_err(|err| format!("read generated PDF: {err}"))?;
             extract_pdf_page_texts(&pdf_bytes)
-        });
-        let page_texts = tokio::select! {
-            () = signal.cancelled() => {
+        })
+        .await
+        {
+            Ok(Ok(pages)) => pages,
+            Ok(Err(detail)) => {
+                return WordPaginationResult::unavailable(
+                    WordPageUnavailableReason::LayoutFailed,
+                    Some(detail),
+                    true,
+                );
+            }
+            Err("cancelled") => {
                 return WordPaginationResult::unavailable(
                     WordPageUnavailableReason::LayoutFailed,
                     Some("pagination cancelled".to_owned()),
                     true,
                 );
             }
-            res = tokio::time::timeout_at(deadline, extract_fut) => {
-                match res {
-                    Ok(Ok(Ok(pages))) => pages,
-                    Ok(Ok(Err(detail))) => {
-                        return WordPaginationResult::unavailable(
-                            WordPageUnavailableReason::LayoutFailed,
-                            Some(detail),
-                            true,
-                        );
-                    }
-                    Ok(Err(join_err)) => {
-                        return WordPaginationResult::unavailable(
-                            WordPageUnavailableReason::LayoutFailed,
-                            Some(format!("PDF extraction worker failed: {join_err}")),
-                            true,
-                        );
-                    }
-                    Err(_) => return timeout_unavailable(path, self.config.timeout),
-                }
+            Err("timeout") => return timeout_unavailable(path, self.config.timeout),
+            Err(detail) => {
+                return WordPaginationResult::unavailable(
+                    WordPageUnavailableReason::LayoutFailed,
+                    Some(format!("PDF extraction worker failed: {detail}")),
+                    true,
+                );
             }
         };
 

@@ -56,6 +56,11 @@ pub(crate) struct IndexDescriptor {
     embedding_routes: BTreeMap<ContentKind, EmbeddingModelInfo>,
     default_embedding_model: EmbeddingModelInfo,
     graph: bool,
+    /// Published workspace-level expected Word derivation fingerprint (v2.2 §6.2 / D20).
+    /// Read-only status checks compare per-file fingerprints against this published workspace
+    /// expectation rather than the local query machine's runtime environment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    word_derivation_fingerprint: Option<String>,
 }
 
 impl IndexDescriptor {
@@ -73,6 +78,7 @@ impl IndexDescriptor {
             embedding_routes,
             default_embedding_model,
             graph,
+            word_derivation_fingerprint: None,
         };
         descriptor.validate_embedding_config()?;
         Ok(descriptor)
@@ -121,6 +127,15 @@ impl IndexDescriptor {
         self.graph
     }
 
+    pub(crate) fn word_derivation_fingerprint(&self) -> Option<&str> {
+        self.word_derivation_fingerprint.as_deref()
+    }
+
+    pub(crate) fn with_word_derivation_fingerprint(mut self, fingerprint: Option<String>) -> Self {
+        self.word_derivation_fingerprint = fingerprint;
+        self
+    }
+
     #[cfg(test)]
     pub(crate) fn set_graph(&mut self, enabled: bool) {
         self.graph = enabled;
@@ -153,6 +168,8 @@ impl<'de> Deserialize<'de> for IndexDescriptor {
             embedding_routes: BTreeMap<ContentKind, EmbeddingModelInfo>,
             default_embedding_model: EmbeddingModelInfo,
             graph: bool,
+            #[serde(default)]
+            word_derivation_fingerprint: Option<String>,
         }
 
         let fields = Fields::deserialize(deserializer)?;
@@ -163,6 +180,7 @@ impl<'de> Deserialize<'de> for IndexDescriptor {
             fields.default_embedding_model,
             fields.graph,
         )
+        .map(|desc| desc.with_word_derivation_fingerprint(fields.word_derivation_fingerprint))
         .map_err(serde::de::Error::custom)
     }
 }

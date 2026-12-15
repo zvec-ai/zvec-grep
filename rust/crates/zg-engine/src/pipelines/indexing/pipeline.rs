@@ -165,6 +165,7 @@ pub(super) struct TimedScan {
     pub elapsed: Duration,
 }
 
+#[allow(clippy::too_many_lines)]
 pub(super) async fn index_workspace_with_snapshot_and_auth(
     context: &IndexingContext<'_>,
     snapshot: Option<TimedScan>,
@@ -247,7 +248,15 @@ pub(super) async fn index_workspace_with_snapshot_and_auth(
         started.elapsed() + discovery_time,
         operation.timings,
     );
-    result.warnings = operation.extraction.into_warnings();
+    let mut warnings = operation.extraction.into_warnings();
+    for pass in &passes {
+        for warning in &pass.stats.warnings {
+            if !warnings.contains(warning) {
+                warnings.push(warning.clone());
+            }
+        }
+    }
+    result.warnings = warnings;
     let detail = if result.files_failed > 0 {
         "indexing completed with failed files"
     } else {
@@ -293,13 +302,14 @@ pub(super) async fn workspace_index_status_from_files(
     signal: Option<CancellationToken>,
     detailed: bool,
 ) -> Result<IndexStats, EngineError> {
-    let multimodal_enabled = workspace
+    // D20 / v2.2 §6.2: Status inspection compares per-file derivation fingerprints strictly
+    // against the workspace's PUBLISHED expected derivation configuration rather than probing
+    // the local query machine's runtime capabilities (avoiding false drift on machines without
+    // LibreOffice or with different installed fonts).
+    let expected_word_fp = workspace
         .index()
         .descriptor()
-        .and_then(|descriptor| descriptor.embedding_model_for(ContentKind::Image))
-        .is_some();
-    let expected_word_fp =
-        crate::extraction::WordExtractionService::new().capability_fingerprint(multimodal_enabled);
+        .and_then(IndexDescriptor::word_derivation_fingerprint);
     workspace_index_status_from_files_with_policy(
         workspace,
         stored_files,
@@ -307,7 +317,7 @@ pub(super) async fn workspace_index_status_from_files(
         signal,
         detailed,
         DerivationCheckPolicy {
-            expected_word_fingerprint: Some(expected_word_fp.as_str()),
+            expected_word_fingerprint: expected_word_fp,
             // D20: Status inspection detects derivation capability drift WITHOUT conflating
             // retryable `TransientDegraded` extraction health with a modified source file!
             retry_transient_degraded: false,
@@ -420,6 +430,8 @@ struct IndexWriteStats {
     /// Paths whose bytes held no indexable text, with bounded samples.
     skipped: Vec<SkippedFile>,
     skipped_counts: std::collections::BTreeMap<String, usize>,
+    /// Per-file/per-occurrence non-fatal warnings emitted during embedding isolation (D18).
+    warnings: Vec<String>,
 }
 
 #[derive(Default)]
@@ -527,9 +539,10 @@ async fn run_index_pass(
             .await
             .map_err(map_host_error)?,
     };
-    let expected_word_fp = operation
-        .extraction
-        .word_capability_fingerprint(workspace_supports_image_embedding(context));
+    let expected_word_fp = operation.extraction.word_capability_fingerprint(
+        workspace_supports_image_embedding(context),
+        workspace_max_image_bytes(context),
+    );
     let index_policy = DerivationCheckPolicy {
         expected_word_fingerprint: Some(expected_word_fp.as_str()),
         retry_transient_degraded: true,
@@ -1133,7 +1146,9 @@ fn apply_embedding_files(
                 file,
                 vectors,
                 truncated,
+                warnings,
             } => {
+                stats.warnings.extend(warnings);
                 let commit_started = Instant::now();
                 let detail = commit_file(
                     Some(context.workspace.layout()),
@@ -1259,7 +1274,9 @@ enum CandidateExtraction {
         extracted: Box<crate::extraction::ExtractionOutput>,
         chunk_options: crate::extraction::ChunkOptions,
     },
-    Skipped,
+    Skipped {
+        reason: SkippedFileReason,
+    },
 }
 
 fn workspace_supports_image_embedding(context: &IndexingContext<'_>) -> bool {
@@ -1288,7 +1305,7 @@ async fn extract_candidate(
     bytes: Vec<u8>,
 ) -> Result<CandidateExtraction, EngineError> {
     let multimodal_enabled = workspace_supports_image_embedding(context);
-    let Some(source) = extraction
+    let source = match extraction
         .prepare(ExtractionRequest {
             path,
             formats,
@@ -1303,8 +1320,11 @@ async fn extract_candidate(
                 .map(model_progress::for_extraction),
         })
         .await?
-    else {
-        return Ok(CandidateExtraction::Skipped);
+    {
+        crate::extraction::PrepareOutcome::Prepared(source) => source,
+        crate::extraction::PrepareOutcome::Skipped { reason } => {
+            return Ok(CandidateExtraction::Skipped { reason });
+        }
     };
     // The model is read after preparation, so a path with no text leaves the
     // index even when no embedding model is ready yet.
@@ -1337,8 +1357,10 @@ async fn prepare_candidate(
         modified_epoch_ms: file.snapshot().modified_epoch_ms,
         content_hash: Some(sha256_hex(&source.bytes)),
     })?;
-    let expected_word_fp =
-        extraction.word_capability_fingerprint(workspace_supports_image_embedding(context));
+    let expected_word_fp = extraction.word_capability_fingerprint(
+        workspace_supports_image_embedding(context),
+        workspace_max_image_bytes(context),
+    );
     let index_policy = DerivationCheckPolicy {
         expected_word_fingerprint: Some(expected_word_fp.as_str()),
         retry_transient_degraded: true,
@@ -1380,8 +1402,15 @@ async fn prepare_candidate(
             extracted,
             chunk_options,
         } => (*extracted, chunk_options),
-        CandidateExtraction::Skipped => {
-            return Ok(skipped_candidate(file));
+        CandidateExtraction::Skipped { reason } => {
+            // D21: Persist the effective derivation fingerprint on deterministically skipped
+            // `.docx` files (e.g. encrypted/legacy/unsupported containers) so subsequent runs
+            // with unchanged bytes do NOT re-enter extraction!
+            if is_phase1_supported_docx_path(file.relative_path().as_path()) {
+                file.set_derivation_fingerprint(Some(expected_word_fp));
+                file.set_derived_status(Some(FileDerivedStatus::Complete));
+            }
+            return Ok(skipped_candidate(file, reason));
         }
     };
     let bound = bind_indexed_entities(&file, extracted.fragments)?;
@@ -1712,13 +1741,10 @@ fn record_file_failed(stats: &mut IndexWriteStats, file: &FileRecord, reason: &s
     stats.failed_reasons.push(reason.to_owned());
 }
 
-/// A path whose bytes are binary content leaves the index instead of failing
-/// the workspace. Malformed text stays a failure, so it reaches `record_file_failed`.
-fn skipped_candidate(file: FileRecord) -> PreparedCandidate {
-    PreparedCandidate::Skipped {
-        file,
-        reason: SkippedFileReason::Binary,
-    }
+/// A path whose bytes are binary, empty, encrypted, or unsupported leaves the index instead of
+/// failing the workspace. Malformed text stays a failure, so it reaches `record_file_failed`.
+fn skipped_candidate(file: FileRecord, reason: SkippedFileReason) -> PreparedCandidate {
+    PreparedCandidate::Skipped { file, reason }
 }
 
 /// Keeps a skipped path in the index as a record with no content, so the next
@@ -1764,6 +1790,7 @@ enum EmbeddedFileOutcome {
         file: PreparedFile,
         vectors: Vec<Vec<f32>>,
         truncated: Vec<usize>,
+        warnings: Vec<String>,
     },
     Failed {
         file: PreparedFile,
@@ -1993,6 +2020,104 @@ fn record_permanent_partial(file: &mut FileRecord) {
     file.set_derived_status(Some(next));
 }
 
+fn entity_media_occurrence_id(entity: &Entity) -> Option<String> {
+    if let Content::MediaRef(m) = entity.content() {
+        return Some(m.occurrence_id.clone());
+    }
+    if let Some(crate::domain::EntityMetadata::Word(w)) = entity.metadata()
+        && let Some(first) = w.attached_media.first()
+    {
+        return Some(first.occurrence_id.clone());
+    }
+    None
+}
+
+/// Record a same-revision per-occurrence embedding degradation/failure alert directly on the
+/// persisted [`FileRecord::media_occurrences`] AND surface a traceable indexing warning (D18).
+fn record_occurrence_embed_diagnostic(
+    file: &mut FileRecord,
+    occ_id: Option<&str>,
+    detail: &str,
+    warnings: &mut Vec<String>,
+) {
+    let path_display = file.relative_path().display().to_string();
+    if let Some(occ_id) = occ_id {
+        let mut updated = file.media_occurrences().to_vec();
+        for occ in &mut updated {
+            if occ.occurrence_id == occ_id {
+                occ.render_status = crate::domain::MediaRenderStatus::Failed {
+                    reason: detail.to_owned(),
+                };
+            }
+        }
+        file.set_media_occurrences(updated);
+        warnings.push(format!(
+            "{path_display}: media occurrence '{occ_id}' {detail}"
+        ));
+    } else {
+        warnings.push(format!("{path_display}: media projection {detail}"));
+    }
+}
+
+/// Validate final `(entities, fragments, vectors)` structural invariants before atomic commit (D18).
+fn validate_rebuilt_projection_invariants(
+    entities: &[Entity],
+    fragments: &[PreparedFragment],
+    vectors: &[Vec<f32>],
+) -> Result<(), String> {
+    if fragments.len() != vectors.len() {
+        return Err(format!(
+            "fragment/vector count mismatch after isolation: fragments={} vectors={}",
+            fragments.len(),
+            vectors.len()
+        ));
+    }
+    let entity_map: HashMap<&EntityId, &Entity> =
+        entities.iter().map(|e| (e.id(), e)).collect();
+    let mut frag_counts: HashMap<&EntityId, usize> = HashMap::new();
+    for frag in fragments {
+        let Some(owner) = entity_map.get(&frag.entity_id) else {
+            return Err(format!(
+                "orphan fragment '{}' references missing entity '{}'",
+                frag.fragment_id.as_str(),
+                frag.entity_id.as_str()
+            ));
+        };
+        if !owner
+            .fragments()
+            .iter()
+            .any(|ef| ef.id == frag.fragment_id)
+        {
+            return Err(format!(
+                "fragment '{}' missing from owning entity '{}'",
+                frag.fragment_id.as_str(),
+                frag.entity_id.as_str()
+            ));
+        }
+        let has_media_ref = frag
+            .embedding_content
+            .iter()
+            .any(|c| matches!(c, Content::MediaRef(_)));
+        let owner_is_media_ref = matches!(owner.content(), Content::MediaRef(_));
+        if has_media_ref != owner_is_media_ref {
+            return Err(format!(
+                "projection content mismatch on entity '{}': owner_media_ref={owner_is_media_ref} frag_media_ref={has_media_ref}",
+                frag.entity_id.as_str()
+            ));
+        }
+        *frag_counts.entry(&frag.entity_id).or_default() += 1;
+    }
+    for entity in entities {
+        if frag_counts.get(&entity.id()).copied().unwrap_or(0) == 0 {
+            return Err(format!(
+                "entity '{}' retained with zero fragments after isolation",
+                entity.id().as_str()
+            ));
+        }
+    }
+    Ok(())
+}
+
 async fn embed_prepared_files(
     files: Vec<PreparedFile>,
     model: &dyn IndexEmbeddingRuntime,
@@ -2075,11 +2200,24 @@ async fn embed_single_file_with_isolation(
     )
     .await
     {
-        Ok(embedding) => Ok(EmbeddedFileOutcome::Success {
-            file,
-            vectors: embedding.vectors,
-            truncated: embedding.truncated,
-        }),
+        Ok(embedding) => {
+            if embedding.vectors.len() != file.fragments.len() {
+                return Ok(EmbeddedFileOutcome::Failed {
+                    reason: format!(
+                        "embedding returned {} vectors for {} fragments",
+                        embedding.vectors.len(),
+                        file.fragments.len()
+                    ),
+                    file,
+                });
+            }
+            Ok(EmbeddedFileOutcome::Success {
+                file,
+                vectors: embedding.vectors,
+                truncated: embedding.truncated,
+                warnings: Vec::new(),
+            })
+        }
         Err(error) if error.should_fail_fast() => Err(error),
         Err(error) if !file_has_isolatable_media_projections(&file) => {
             Ok(EmbeddedFileOutcome::Failed {
@@ -2098,6 +2236,11 @@ async fn embed_single_file_with_isolation(
                 .filter(|e| entity_is_media_projection(e))
                 .map(|e| e.id().clone())
                 .collect();
+            let entity_occ_ids: HashMap<EntityId, String> = file
+                .entities
+                .iter()
+                .filter_map(|e| entity_media_occurrence_id(e).map(|occ| (e.id().clone(), occ)))
+                .collect();
             let blob_refs: HashMap<&str, &[u8]> = file
                 .media_blobs
                 .iter()
@@ -2107,9 +2250,9 @@ async fn embed_single_file_with_isolation(
             let mut kept_fragments = Vec::with_capacity(file.fragments.len());
             let mut kept_vectors = Vec::with_capacity(file.fragments.len());
             let mut kept_truncated = Vec::new();
-            let mut dropped_entity_ids: std::collections::HashSet<EntityId> =
-                std::collections::HashSet::new();
-            let mut degraded_to_proxy: HashMap<EntityId, String> = HashMap::new();
+            let mut dropped_entity_reasons: HashMap<EntityId, String> = HashMap::new();
+            let mut degraded_to_proxy: HashMap<EntityId, (String, String)> = HashMap::new();
+            let mut isolation_warnings: Vec<String> = Vec::new();
 
             let raw_fragments = std::mem::take(&mut file.fragments);
             for mut frag in raw_fragments {
@@ -2135,19 +2278,29 @@ async fn embed_single_file_with_isolation(
                     progress.clone(),
                 )
                 .await;
-                match embed_res {
-                    Ok(emb) => {
-                        if let Some(vec) = emb.vectors.into_iter().next() {
-                            let new_idx = kept_fragments.len();
-                            if !emb.truncated.is_empty() {
-                                kept_truncated.push(new_idx);
-                            }
-                            kept_fragments.push(frag);
-                            kept_vectors.push(vec);
+                // Strict single-vector integrity check: an `Ok` response with != 1 vector is an
+                // explicit embedding integrity failure, NEVER silently skipped (D18).
+                let checked_embed = match embed_res {
+                    Ok(emb) if emb.vectors.len() == 1 => Ok(emb),
+                    Ok(emb) => Err(ModelError::internal(format!(
+                        "embedding returned {} vectors for 1 fragment",
+                        emb.vectors.len()
+                    ))),
+                    Err(err) => Err(err),
+                };
+                match checked_embed {
+                    Ok(mut emb) => {
+                        let vec = emb.vectors.remove(0);
+                        let new_idx = kept_fragments.len();
+                        if !emb.truncated.is_empty() {
+                            kept_truncated.push(new_idx);
                         }
+                        kept_fragments.push(frag);
+                        kept_vectors.push(vec);
                     }
                     Err(err) if err.should_fail_fast() => return Err(err),
                     Err(err) if is_media_proj => {
+                        let primary_reason = model_error_text(&err);
                         if let Some(mref) = media_ref {
                             // Step 1: Try same-model text proxy fallback if native proxy text exists.
                             let fallback = if let Some(proxy) = mref
@@ -2158,7 +2311,7 @@ async fn embed_single_file_with_isolation(
                             {
                                 let text_input = [Content::Text(proxy.to_owned())];
                                 let raw_fb = [text_input.as_slice()];
-                                embed_with_retry_lazy(
+                                match embed_with_retry_lazy(
                                     model,
                                     &raw_fb,
                                     &blob_refs,
@@ -2167,34 +2320,54 @@ async fn embed_single_file_with_isolation(
                                     progress.clone(),
                                 )
                                 .await
-                                .map(|emb| (emb, proxy.to_owned()))
+                                {
+                                    Ok(emb) if emb.vectors.len() == 1 => {
+                                        Ok((emb, proxy.to_owned()))
+                                    }
+                                    Ok(emb) => Err(ModelError::internal(format!(
+                                        "text proxy fallback returned {} vectors for 1 fragment",
+                                        emb.vectors.len()
+                                    ))),
+                                    Err(fb_err) => Err(fb_err),
+                                }
                             } else {
                                 Err(err)
                             };
                             match fallback {
-                                Ok((emb, proxy_owned)) => {
-                                    if let Some(vec) = emb.vectors.into_iter().next() {
-                                        let new_idx = kept_fragments.len();
-                                        if !emb.truncated.is_empty() {
-                                            kept_truncated.push(new_idx);
-                                        }
-                                        degraded_to_proxy
-                                            .insert(frag.entity_id.clone(), proxy_owned.clone());
-                                        frag.fts_text = proxy_owned;
-                                        kept_fragments.push(frag);
-                                        kept_vectors.push(vec);
+                                Ok((mut emb, proxy_owned)) => {
+                                    let vec = emb.vectors.remove(0);
+                                    let new_idx = kept_fragments.len();
+                                    if !emb.truncated.is_empty() {
+                                        kept_truncated.push(new_idx);
                                     }
+                                    degraded_to_proxy.insert(
+                                        frag.entity_id.clone(),
+                                        (proxy_owned.clone(), primary_reason),
+                                    );
+                                    frag.fts_text.clone_from(&proxy_owned);
+                                    frag.embedding_content = vec![Content::Text(proxy_owned)];
+                                    kept_fragments.push(frag);
+                                    kept_vectors.push(vec);
                                 }
                                 Err(fb_err) if fb_err.should_fail_fast() => return Err(fb_err),
-                                Err(_) => {
+                                Err(fb_err) => {
                                     // Step 2: Drop this media entity/fragment; keep file-level MediaOccurrence!
-                                    dropped_entity_ids.insert(frag.entity_id);
+                                    dropped_entity_reasons.insert(
+                                        frag.entity_id,
+                                        format!(
+                                            "embedding failed ({primary_reason}); fallback failed ({})",
+                                            model_error_text(&fb_err)
+                                        ),
+                                    );
                                 }
                             }
                         } else {
                             // Already-degraded text `MediaProxy` failed embedding -> isolate & drop it
                             // without failing the owning document's core prose (D18)!
-                            dropped_entity_ids.insert(frag.entity_id);
+                            dropped_entity_reasons.insert(
+                                frag.entity_id,
+                                format!("text proxy embedding failed ({primary_reason})"),
+                            );
                         }
                     }
                     Err(err) => {
@@ -2209,23 +2382,62 @@ async fn embed_single_file_with_isolation(
             }
 
             // Persist actual degraded projection identity (`MediaProxy` + `retrieval_only: true`)
-            // for any visual `MediaRef` that fell back to text proxy (D18).
+            // for any visual `MediaRef` that fell back to text proxy. If entity rebuild fails,
+            // atomically drop the entity + fragment instead of leaving mismatched state (D18).
             if !degraded_to_proxy.is_empty() {
+                let mut degraded_diagnostics: Vec<(Option<String>, String)> = Vec::new();
                 for entity in &mut file.entities {
-                    if let Some(proxy_text) = degraded_to_proxy.get(entity.id())
-                        && let Ok(rebuilt) = degrade_entity_to_text_proxy(entity, proxy_text)
-                    {
-                        *entity = rebuilt;
+                    if let Some((proxy_text, primary_reason)) = degraded_to_proxy.get(entity.id()) {
+                        let occ_id = entity_occ_ids.get(entity.id()).cloned();
+                        match degrade_entity_to_text_proxy(entity, proxy_text) {
+                            Ok(rebuilt) => {
+                                *entity = rebuilt;
+                                degraded_diagnostics.push((
+                                    occ_id,
+                                    format!(
+                                        "visual embedding degraded to text proxy: {primary_reason}"
+                                    ),
+                                ));
+                            }
+                            Err(rebuild_err) => {
+                                dropped_entity_reasons.insert(
+                                    entity.id().clone(),
+                                    format!(
+                                        "text proxy rebuild failed ({rebuild_err}) after visual embedding failure ({primary_reason})"
+                                    ),
+                                );
+                            }
+                        }
                     }
+                }
+                for (occ_id, detail) in degraded_diagnostics {
+                    record_occurrence_embed_diagnostic(
+                        &mut file.file,
+                        occ_id.as_deref(),
+                        &detail,
+                        &mut isolation_warnings,
+                    );
                 }
                 record_permanent_partial(&mut file.file);
             }
 
-            if dropped_entity_ids.is_empty() {
+            if dropped_entity_reasons.is_empty() {
                 file.fragments = kept_fragments;
             } else {
+                let mut drop_entries: Vec<(EntityId, String)> =
+                    dropped_entity_reasons.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                drop_entries.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
+                for (ent_id, reason) in &drop_entries {
+                    let occ_id = entity_occ_ids.get(ent_id).map(String::as_str);
+                    record_occurrence_embed_diagnostic(
+                        &mut file.file,
+                        occ_id,
+                        reason,
+                        &mut isolation_warnings,
+                    );
+                }
                 file.entities
-                    .retain(|e| !dropped_entity_ids.contains(e.id()));
+                    .retain(|e| !dropped_entity_reasons.contains_key(e.id()));
                 let kept_ids: std::collections::HashSet<&EntityId> =
                     file.entities.iter().map(Entity::id).collect();
                 let mut rebuilt_frags = Vec::with_capacity(kept_fragments.len());
@@ -2253,10 +2465,24 @@ async fn embed_single_file_with_isolation(
                 record_permanent_partial(&mut file.file);
             }
 
+            // Final invariant gate: guarantee every retained fragment matches its owning entity,
+            // projection content kind, and vector slot before committing (D18).
+            if let Err(invariant_err) = validate_rebuilt_projection_invariants(
+                &file.entities,
+                &file.fragments,
+                &kept_vectors,
+            ) {
+                return Ok(EmbeddedFileOutcome::Failed {
+                    file,
+                    reason: invariant_err,
+                });
+            }
+
             Ok(EmbeddedFileOutcome::Success {
                 file,
                 vectors: kept_vectors,
                 truncated: kept_truncated,
+                warnings: isolation_warnings,
             })
         }
     }
@@ -2297,6 +2523,7 @@ fn split_embedding(
                 file,
                 vectors: file_vectors,
                 truncated: file_truncated,
+                warnings: Vec::new(),
             }
         })
         .collect()
@@ -3095,6 +3322,7 @@ const fn skip_reason_key(reason: SkippedFileReason) -> &'static str {
         SkippedFileReason::TooLarge => "too_large",
         SkippedFileReason::Unsupported => "unsupported",
         SkippedFileReason::Binary => "binary",
+        SkippedFileReason::Encrypted => "encrypted",
     }
 }
 
@@ -6855,7 +7083,7 @@ mod tests {
         let extractor = crate::extraction::ExtractionService::with_word(word_svc);
 
         // 1. Initial index with paginator:v1 -> publishes fingerprint fp_v1!
-        let fp_v1 = extractor.word_capability_fingerprint(false);
+        let fp_v1 = extractor.word_capability_fingerprint(false, None);
         let res1 = index_workspace_with_snapshot_and_auth(
             &IndexingContext {
                 workspace: &ws,
@@ -6899,7 +7127,7 @@ mod tests {
 
         // 2. Upgrade paginator tag to paginator:v2 while DOCX content, size, AND mtime stay IDENTICAL!
         *paginator.tag.lock().expect("lock") = "paginator:v2".to_owned();
-        let fp_v2 = extractor.word_capability_fingerprint(false);
+        let fp_v2 = extractor.word_capability_fingerprint(false, None);
         assert_ne!(fp_v1, fp_v2);
 
         // Detailed status (even after SHA-256 content-hash re-check!) MUST detect derivation upgrade!
@@ -6948,7 +7176,7 @@ mod tests {
         //    TransientDegraded as a modified file, while explicit indexing DOES retry & recover!
         paginator.fail_transient.store(true, Ordering::SeqCst);
         *paginator.tag.lock().expect("lock") = "paginator:v3".to_owned();
-        let fp_v3 = extractor.word_capability_fingerprint(false);
+        let fp_v3 = extractor.word_capability_fingerprint(false, None);
         let _ = index_workspace_with_snapshot_and_auth(
             &IndexingContext {
                 workspace: &ws,
@@ -7597,5 +7825,783 @@ mod tests {
             Some(FileDerivedStatus::TransientDegraded),
             "S06: TransientDegraded must survive PermanentPartial media isolation"
         );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn d18_empty_vector_integrity_error_and_per_occurrence_diagnostics() {
+        use crate::domain::{
+            FileDerivedStatus, LocalPageLocation, MediaEntityRef, MediaLocation, MediaOccurrence,
+            MediaRenderStatus, WordDocumentPaginationStatus, WordFieldOrigin, WordMediaKind,
+            WordMetadata, WordPageUnavailableReason, WordRange, WordSourceMap, WordSourcePart,
+            WordUnitKind, model::ModelInfo,
+        };
+        use crate::extraction::ExtractedBlob;
+
+        // Mock model that returns 0 vectors for `ZERO_VEC_PROSE` (testing strict vector-count
+        // integrity failure!) and rejects `Content::Image` (forcing fallback + per-occurrence alert!).
+        struct ZeroVecAndVisualFailModel {
+            info: EmbeddingModelInfo,
+        }
+        #[async_trait]
+        impl IndexEmbeddingRuntime for ZeroVecAndVisualFailModel {
+            fn info(&self) -> &EmbeddingModelInfo {
+                &self.info
+            }
+            fn concurrency_defaults(&self) -> EmbeddingConcurrencyDefaults {
+                EmbeddingConcurrencyDefaults {
+                    initial: 1,
+                    maximum: 1,
+                }
+            }
+            async fn prepare(
+                &self,
+                _options: EmbeddingPrepareOptions,
+                _progress: Option<IndexProgressReporter>,
+            ) -> Result<(), ModelError> {
+                Ok(())
+            }
+            async fn embed(
+                &self,
+                contents: &[Vec<Content>],
+                _options: EmbeddingOptions,
+                _progress: Option<IndexProgressReporter>,
+            ) -> Result<EmbeddingResult, ModelError> {
+                if contents
+                    .iter()
+                    .any(|c| c.iter().any(|item| matches!(item, Content::Image(_))))
+                {
+                    return Err(ModelError::invalid_argument("visual rejected"));
+                }
+                if contents.len() == 1
+                    && contents[0]
+                        .iter()
+                        .any(|item| matches!(item, Content::Text(t) if t.contains("ZERO_VEC_PROSE")))
+                {
+                    return Ok(EmbeddingResult {
+                        vectors: Vec::new(),
+                        truncated: Vec::new(),
+                    });
+                }
+                Ok(EmbeddingResult {
+                    vectors: vec![vec![1.0, 0.0]; contents.len()],
+                    truncated: Vec::new(),
+                })
+            }
+        }
+
+        let model_info = EmbeddingModelInfo::new(
+            ModelInfo::new("test", "mm-d18", [ContentKind::Text, ContentKind::Image], 8)
+                .expect("model"),
+            2,
+            EmbeddingMetric::Cosine,
+            Some(512),
+            None,
+        )
+        .expect("schema");
+        let model = ZeroVecAndVisualFailModel { info: model_info };
+        let scheduler = EmbeddingScheduler::new(
+            resolve_embedding_policy(Some(1), model.concurrency_defaults()).expect("policy"),
+        );
+
+        let png = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+        let sha = sha256_hex(&png);
+
+        let build_prose = |fid: FileId, text: &str| {
+            let sm = WordSourceMap {
+                document_start: 0,
+                text_len: text.len(),
+                document_pagination: WordDocumentPaginationStatus::Unavailable {
+                    reason: WordPageUnavailableReason::PaginationDisabled,
+                    detail: None,
+                },
+                parts: vec![WordSourcePart {
+                    range: 0..text.len(),
+                    block_id: 1,
+                    origin: WordFieldOrigin::Body,
+                    location: LocalPageLocation::Unavailable {
+                        reason: WordPageUnavailableReason::PaginationDisabled,
+                    },
+                }],
+            };
+            let range = Range::Word(Arc::new(WordRange {
+                unit_ordinal: 0,
+                pages: crate::domain::PageLocateAggregate::unavailable(
+                    WordPageUnavailableReason::PaginationDisabled,
+                ),
+            }));
+            let content = Content::Text(text.to_owned());
+            let eid = EntityId::new(fid, &content, &range).expect("eid");
+            let frag = EntityFragment::simple(FragmentId::new(&eid, 0), Range::Full);
+            Entity::new(
+                eid,
+                fid,
+                range,
+                content,
+                Some(EntityMetadata::Word(WordMetadata {
+                    unit_kind: WordUnitKind::Section,
+                    ..WordMetadata::default()
+                })),
+                vec![frag],
+            )
+            .expect("ent")
+            .with_source_map(Some(crate::domain::EntitySourceMap::Word(Arc::new(sm))))
+            .expect("sm")
+        };
+
+        let make_media_ent = |fid: FileId, ord: u32, occ_id: &str, proxy: Option<&str>| {
+            let mref = MediaEntityRef {
+                occurrence_id: occ_id.to_owned(),
+                kind: WordMediaKind::Image,
+                blob_sha256: sha.clone(),
+                mime: "image/png".to_owned(),
+                width: 16,
+                height: 16,
+                byte_size: png.len() as u64,
+                proxy_text: proxy.map(str::to_owned),
+            };
+            let range = Range::Word(Arc::new(WordRange {
+                unit_ordinal: ord,
+                pages: crate::domain::PageLocateAggregate::unavailable(
+                    WordPageUnavailableReason::PaginationDisabled,
+                ),
+            }));
+            let content = Content::MediaRef(mref.clone());
+            let eid = EntityId::new(fid, &content, &range).expect("eid");
+            let frag = EntityFragment::simple(FragmentId::new(&eid, 0), Range::Full);
+            let ent = Entity::new(
+                eid,
+                fid,
+                range,
+                content,
+                Some(EntityMetadata::Word(WordMetadata {
+                    unit_kind: WordUnitKind::Media,
+                    ..WordMetadata::default()
+                })),
+                vec![frag],
+            )
+            .expect("ent");
+            (ent, mref)
+        };
+
+        let make_occ = |occ_id: &str| MediaOccurrence {
+            occurrence_id: occ_id.to_owned(),
+            kind: WordMediaKind::Image,
+            blob_sha256: Some(sha.clone()),
+            mime: Some("image/png".to_owned()),
+            width: Some(16),
+            height: Some(16),
+            byte_size: Some(png.len() as u64),
+            alt_text: None,
+            title: None,
+            caption: None,
+            formula_linear: None,
+            formula_label: None,
+            section_entity_id: None,
+            context_span_refs: Vec::new(),
+            location: MediaLocation::Word(LocalPageLocation::Unavailable {
+                reason: WordPageUnavailableReason::PaginationDisabled,
+            }),
+            render_status: MediaRenderStatus::Ready,
+            source_part: None,
+        };
+
+        // Case 1: Degraded visual fallback AND dropped media both persist traceable per-occurrence
+        // `MediaRenderStatus::Failed` + warnings on the same revision!
+        let mut rec = FileRecord::new(
+            FileId::new(41),
+            SourcePath::new("diag.docx").expect("path"),
+            FileSnapshot {
+                size_bytes: 64,
+                modified_epoch_ms: Some(1),
+                content_hash: Some(sha256_hex(b"diag")),
+            },
+            FileIndexStatus::NotIndexed,
+        )
+        .expect("rec");
+        rec.set_media_occurrences(vec![make_occ("occ:fb"), make_occ("occ:drop")]);
+        let prose = build_prose(rec.id(), "Core prose text");
+        let (ent_fb, mref_fb) = make_media_ent(rec.id(), 1, "occ:fb", Some("Fallback caption"));
+        let (ent_drop, mref_drop) = make_media_ent(rec.id(), 2, "occ:drop", None);
+        let prepared = PreparedFile {
+            file: rec,
+            entities: vec![prose.clone(), ent_fb.clone(), ent_drop.clone()],
+            fragments: vec![
+                PreparedFragment {
+                    model: "mm".to_owned(),
+                    entity_id: prose.id().clone(),
+                    fragment_id: prose.fragments()[0].id.clone(),
+                    fts_text: "Core prose text".to_owned(),
+                    embedding_content: vec![Content::Text("Core prose text".to_owned())],
+                },
+                PreparedFragment {
+                    model: "mm".to_owned(),
+                    entity_id: ent_fb.id().clone(),
+                    fragment_id: ent_fb.fragments()[0].id.clone(),
+                    fts_text: String::new(),
+                    embedding_content: vec![Content::MediaRef(mref_fb)],
+                },
+                PreparedFragment {
+                    model: "mm".to_owned(),
+                    entity_id: ent_drop.id().clone(),
+                    fragment_id: ent_drop.fragments()[0].id.clone(),
+                    fts_text: String::new(),
+                    embedding_content: vec![Content::MediaRef(mref_drop)],
+                },
+            ],
+            graph: FileGraphResult::default(),
+            media_blobs: vec![ExtractedBlob {
+                sha256: sha.clone(),
+                bytes: png.clone(),
+            }],
+        };
+        let EmbeddedFileOutcome::Success {
+            file: out_file,
+            vectors,
+            warnings,
+            ..
+        } = embed_single_file_with_isolation(prepared, &model, &scheduler, None, None)
+            .await
+            .expect("isolation")
+        else {
+            panic!("expected isolated success");
+        };
+        assert_eq!(out_file.entities.len(), 2);
+        assert_eq!(vectors.len(), 2);
+        assert_eq!(
+            out_file.file.derived_status(),
+            Some(FileDerivedStatus::PermanentPartial)
+        );
+        assert!(
+            warnings.iter().any(|w| w.contains("occ:fb")),
+            "D18: degraded fallback occurrence must emit traceable warning: {warnings:?}"
+        );
+        assert!(
+            warnings.iter().any(|w| w.contains("occ:drop")),
+            "D18: dropped media occurrence must emit traceable warning: {warnings:?}"
+        );
+        for occ in out_file.file.media_occurrences() {
+            assert!(
+                matches!(occ.render_status, MediaRenderStatus::Failed { .. }),
+                "D18: occurrence '{}' must persist traceable Failed render_status, got {:?}",
+                occ.occurrence_id,
+                occ.render_status
+            );
+        }
+
+        // Case 2a: Model returns Ok with 0 vectors for core prose at index 0 -> `embed_file`
+        // catches the wire contract violation and fails fast with a shared integrity error!
+        let rec2 = FileRecord::new(
+            FileId::new(42),
+            SourcePath::new("zero_vec.docx").expect("path"),
+            FileSnapshot {
+                size_bytes: 64,
+                modified_epoch_ms: Some(1),
+                content_hash: Some(sha256_hex(b"zero")),
+            },
+            FileIndexStatus::NotIndexed,
+        )
+        .expect("rec2");
+        let zero_prose = build_prose(rec2.id(), "ZERO_VEC_PROSE");
+        let (ent_m, mref_m) = make_media_ent(rec2.id(), 1, "occ:m", None);
+        let batch_zero_vec = PreparedFile {
+            file: rec2.clone(),
+            entities: vec![zero_prose.clone(), ent_m.clone()],
+            fragments: vec![
+                PreparedFragment {
+                    model: "mm".to_owned(),
+                    entity_id: zero_prose.id().clone(),
+                    fragment_id: zero_prose.fragments()[0].id.clone(),
+                    fts_text: "ZERO_VEC_PROSE".to_owned(),
+                    embedding_content: vec![Content::Text("ZERO_VEC_PROSE".to_owned())],
+                },
+                PreparedFragment {
+                    model: "mm".to_owned(),
+                    entity_id: ent_m.id().clone(),
+                    fragment_id: ent_m.fragments()[0].id.clone(),
+                    fts_text: String::new(),
+                    embedding_content: vec![Content::MediaRef(mref_m.clone())],
+                },
+            ],
+            graph: FileGraphResult::default(),
+            media_blobs: vec![ExtractedBlob {
+                sha256: sha.clone(),
+                bytes: png.clone(),
+            }],
+        };
+        let Err(err_2a) =
+            embed_single_file_with_isolation(batch_zero_vec, &model, &scheduler, None, None).await
+        else {
+            panic!("D18: 0-vector core prose in embed_file must fail fast with integrity error");
+        };
+        assert!(
+            model_error_text(&err_2a).contains("no vector"),
+            "D18: expected explicit missing-vector integrity error, got: {}",
+            model_error_text(&err_2a)
+        );
+
+        // Case 2b: Visual failure at index 0 triggers per-fragment isolation loop, then core prose
+        // at index 1 returns 0 vectors -> isolation loop MUST fail the file with explicit 0-vector
+        // integrity error, NEVER silently omitting the prose fragment!
+        let isolated_zero_vec = PreparedFile {
+            file: rec2,
+            entities: vec![ent_m.clone(), zero_prose.clone()],
+            fragments: vec![
+                PreparedFragment {
+                    model: "mm".to_owned(),
+                    entity_id: ent_m.id().clone(),
+                    fragment_id: ent_m.fragments()[0].id.clone(),
+                    fts_text: String::new(),
+                    embedding_content: vec![Content::MediaRef(mref_m)],
+                },
+                PreparedFragment {
+                    model: "mm".to_owned(),
+                    entity_id: zero_prose.id().clone(),
+                    fragment_id: zero_prose.fragments()[0].id.clone(),
+                    fts_text: "ZERO_VEC_PROSE".to_owned(),
+                    embedding_content: vec![Content::Text("ZERO_VEC_PROSE".to_owned())],
+                },
+            ],
+            graph: FileGraphResult::default(),
+            media_blobs: vec![ExtractedBlob {
+                sha256: sha,
+                bytes: png,
+            }],
+        };
+        let EmbeddedFileOutcome::Failed { reason, .. } =
+            embed_single_file_with_isolation(isolated_zero_vec, &model, &scheduler, None, None)
+                .await
+                .expect("isolation handles 0-vector core prose as file failure")
+        else {
+            panic!("D18: 0-vector core prose inside isolation loop MUST fail file integrity check");
+        };
+        assert!(
+            reason.contains("0 vectors"),
+            "D18: expected explicit 0-vector integrity error, got: {reason}"
+        );
+
+        // Case 3: Final invariant checker rejects visual entity paired with text-only fragment!
+        let mismatch_err = validate_rebuilt_projection_invariants(
+            std::slice::from_ref(&ent_m),
+            &[PreparedFragment {
+                model: "mm".to_owned(),
+                entity_id: ent_m.id().clone(),
+                fragment_id: ent_m.fragments()[0].id.clone(),
+                fts_text: "degraded".to_owned(),
+                embedding_content: vec![Content::Text("degraded".to_owned())],
+            }],
+            &[vec![1.0, 0.0]],
+        )
+        .expect_err("D18: invariant validator must reject MediaRef owner paired with Text fragment");
+        assert!(mismatch_err.contains("projection content mismatch"));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn d20_production_default_status_path_uses_published_workspace_derivation_config() {
+        use std::io::Write as _;
+
+        use crate::domain::{FtsConfig, IndexState, ScanRules, WorkspaceLayout, model::ModelInfo};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = std::fs::canonicalize(dir.path()).expect("canon");
+        let mut docx_buf = Vec::new();
+        {
+            let mut z = zip::ZipWriter::new(std::io::Cursor::new(&mut docx_buf));
+            let opts = zip::write::SimpleFileOptions::default();
+            z.start_file("[Content_Types].xml", opts).expect("ct");
+            z.write_all(br#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#).expect("w");
+            z.start_file("_rels/.rels", opts).expect("rels");
+            z.write_all(br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#).expect("w");
+            z.start_file("word/document.xml", opts).expect("doc");
+            z.write_all(br#"<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Published workspace config check.</w:t></w:r></w:p></w:body></w:document>"#).expect("w");
+            z.finish().expect("finish");
+        }
+        let docx_path = root.join("spec.docx");
+        std::fs::write(&docx_path, &docx_buf).expect("write docx");
+        let meta = std::fs::metadata(&docx_path).expect("meta");
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+
+        let layout = WorkspaceLayout::new(&root).expect("layout");
+        let schema = EmbeddingModelInfo::new(
+            ModelInfo::new("test", "m", [ContentKind::Text], 8).expect("model"),
+            2,
+            EmbeddingMetric::Cosine,
+            Some(512),
+            None,
+        )
+        .expect("schema");
+        let fts = FtsConfig::default();
+        let scanner = RecordingScanner::new();
+
+        let mut stored_file = FileRecord::new(
+            FileId::new(1),
+            SourcePath::new("spec.docx").expect("path"),
+            FileSnapshot {
+                size_bytes: docx_buf.len() as u64,
+                modified_epoch_ms: mtime,
+                content_hash: Some(sha256_hex(&docx_buf)),
+            },
+            FileIndexStatus::Indexed {
+                indexed_epoch_ms: 1,
+                entity_count: 1,
+            },
+        )
+        .expect("stored");
+        stored_file.set_derivation_fingerprint(Some("published-indexer-env-fp-v1".to_owned()));
+
+        // Case 1: Workspace manifest publishes `published-indexer-env-fp-v1` (which differs from
+        // this local query machine's default WordExtractionService!). Production default status
+        // path `workspace_index_status_from_files` MUST report 0 modified!
+        let ws_match = Workspace::new(
+            &root,
+            layout.clone(),
+            ScanRules::default(),
+            crate::workspace::CURRENT_INDEX_VERSION,
+            Some(uuid::Uuid::new_v4().to_string()),
+            1,
+            1,
+            None,
+            IndexState::Enabled(Box::new(
+                IndexDescriptor::new(
+                    fts.clone(),
+                    std::collections::BTreeMap::new(),
+                    std::collections::BTreeMap::new(),
+                    schema.clone(),
+                    false,
+                )
+                .expect("desc")
+                .with_word_derivation_fingerprint(Some("published-indexer-env-fp-v1".to_owned())),
+            )),
+        )
+        .expect("ws match");
+        let status_match = workspace_index_status_from_files(
+            &ws_match,
+            async { Ok(vec![stored_file.clone()]) },
+            &scanner,
+            None,
+            true,
+        )
+        .await
+        .expect("default status match");
+        assert_eq!(
+            status_match.files_modified, 0,
+            "D20 / §4.1: production default status path must trust published workspace config without false local drift"
+        );
+
+        // Case 2: Workspace manifest publishes upgraded `published-indexer-env-fp-v2` while file
+        // still holds `fp-v1`. Production default status path MUST detect 1 modified file!
+        let ws_upgraded = Workspace::new(
+            &root,
+            layout,
+            ScanRules::default(),
+            crate::workspace::CURRENT_INDEX_VERSION,
+            Some(uuid::Uuid::new_v4().to_string()),
+            1,
+            1,
+            None,
+            IndexState::Enabled(Box::new(
+                IndexDescriptor::new(
+                    fts,
+                    std::collections::BTreeMap::new(),
+                    std::collections::BTreeMap::new(),
+                    schema,
+                    false,
+                )
+                .expect("desc")
+                .with_word_derivation_fingerprint(Some("published-indexer-env-fp-v2".to_owned())),
+            )),
+        )
+        .expect("ws upgraded");
+        let status_drift = workspace_index_status_from_files(
+            &ws_upgraded,
+            async { Ok(vec![stored_file]) },
+            &scanner,
+            None,
+            true,
+        )
+        .await
+        .expect("default status drift");
+        assert_eq!(
+            status_drift.files_modified, 1,
+            "D20 / §4.1: production default status path must detect per-file lag behind published workspace config"
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn d21_encrypted_docx_skips_with_fingerprint_zero_reextract_and_retries_on_edit() {
+        use std::io::Write as _;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::domain::{FtsConfig, IndexState, ScanRules, WorkspaceLayout, model::ModelInfo};
+        use crate::extraction::{WordExtractionPort, WordPrepareOutcome};
+        use crate::storage::{IndexStore, types::WorkspaceIndexStorageOptions};
+
+        struct CountingWordPort {
+            inner: crate::extraction::WordExtractionService,
+            calls: Arc<AtomicUsize>,
+        }
+
+        #[async_trait::async_trait]
+        impl WordExtractionPort for CountingWordPort {
+            fn capability_fingerprint(
+                &self,
+                multimodal_enabled: bool,
+                requested_max_media_bytes: Option<usize>,
+            ) -> String {
+                self.inner
+                    .capability_fingerprint(multimodal_enabled, requested_max_media_bytes)
+            }
+
+            async fn prepare(
+                &self,
+                path: &SourcePath,
+                bytes: Vec<u8>,
+                multimodal_enabled: bool,
+                max_raw_file_bytes: Option<u64>,
+                max_media_bytes: Option<usize>,
+                signal: CancellationToken,
+            ) -> Result<WordPrepareOutcome, EngineError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                self.inner
+                    .prepare(
+                        path,
+                        bytes,
+                        multimodal_enabled,
+                        max_raw_file_bytes,
+                        max_media_bytes,
+                        signal,
+                    )
+                    .await
+            }
+        }
+
+        struct StubTextModel {
+            info: EmbeddingModelInfo,
+        }
+        #[async_trait]
+        impl IndexEmbeddingRuntime for StubTextModel {
+            fn info(&self) -> &EmbeddingModelInfo {
+                &self.info
+            }
+            fn concurrency_defaults(&self) -> EmbeddingConcurrencyDefaults {
+                EmbeddingConcurrencyDefaults {
+                    initial: 1,
+                    maximum: 1,
+                }
+            }
+            async fn prepare(
+                &self,
+                _options: EmbeddingPrepareOptions,
+                _progress: Option<IndexProgressReporter>,
+            ) -> Result<(), ModelError> {
+                Ok(())
+            }
+            async fn embed(
+                &self,
+                contents: &[Vec<Content>],
+                _options: EmbeddingOptions,
+                _progress: Option<IndexProgressReporter>,
+            ) -> Result<EmbeddingResult, ModelError> {
+                Ok(EmbeddingResult {
+                    vectors: vec![vec![1.0, 0.0]; contents.len()],
+                    truncated: Vec::new(),
+                })
+            }
+        }
+
+        // Construct a genuine MS-OFFCRYPTO encrypted OOXML CFB container (`EncryptionInfo` +
+        // `EncryptedPackage` directory streams in sector 0).
+        let mut encrypted_cfb = vec![0u8; 1024];
+        encrypted_cfb[..8].copy_from_slice(&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]);
+        encrypted_cfb[0x1E..0x20].copy_from_slice(&9u16.to_le_bytes()); // 512B sector
+        encrypted_cfb[0x30..0x34].copy_from_slice(&0u32.to_le_bytes()); // first dir sector = 0
+        let write_dir_entry = |buf: &mut [u8], slot: usize, name: &str| {
+            let entry = &mut buf[512 + slot * 128..512 + (slot + 1) * 128];
+            let utf16: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+            for (i, unit) in utf16.iter().enumerate() {
+                entry[i * 2..i * 2 + 2].copy_from_slice(&unit.to_le_bytes());
+            }
+            let byte_len = u16::try_from(utf16.len() * 2).expect("u16");
+            entry[0x40..0x42].copy_from_slice(&byte_len.to_le_bytes());
+            entry[0x42] = 2; // Stream object
+        };
+        write_dir_entry(&mut encrypted_cfb, 0, "EncryptionInfo");
+        write_dir_entry(&mut encrypted_cfb, 1, "EncryptedPackage");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = std::fs::canonicalize(dir.path()).expect("canon");
+        let doc_path = root.join("secret.docx");
+        std::fs::write(&doc_path, &encrypted_cfb).expect("write encrypted docx");
+
+        let layout = WorkspaceLayout::new(&root).expect("layout");
+        std::fs::create_dir_all(layout.storage_dir()).expect("storage");
+        let schema = EmbeddingModelInfo::new(
+            ModelInfo::new("test", "m", [ContentKind::Text], 8).expect("model"),
+            2,
+            EmbeddingMetric::Cosine,
+            Some(512),
+            None,
+        )
+        .expect("schema");
+        let fts = FtsConfig::default();
+        let store = IndexStore::open(WorkspaceIndexStorageOptions::ReadWrite {
+            graph_enabled: false,
+            storage_path: layout.index_dir().into(),
+            embeddings: vec![schema.clone()],
+            fts: fts.clone(),
+        })
+        .expect("store");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let inner_word = crate::extraction::WordExtractionService::new();
+        let expected_fp = inner_word.capability_fingerprint(false, None);
+        let extractor = crate::extraction::ExtractionService::with_word(CountingWordPort {
+            inner: inner_word,
+            calls: Arc::clone(&calls),
+        });
+        let ws = Workspace::new(
+            &root,
+            layout.clone(),
+            ScanRules::default(),
+            crate::workspace::CURRENT_INDEX_VERSION,
+            Some(uuid::Uuid::new_v4().to_string()),
+            1,
+            1,
+            None,
+            IndexState::Enabled(Box::new(
+                IndexDescriptor::new(
+                    fts,
+                    std::collections::BTreeMap::new(),
+                    std::collections::BTreeMap::new(),
+                    schema.clone(),
+                    false,
+                )
+                .expect("desc")
+                .with_word_derivation_fingerprint(Some(expected_fp.clone())),
+            )),
+        )
+        .expect("ws");
+        let scanner = RecordingScanner::new();
+        let model = StubTextModel { info: schema };
+
+        // Step 1: First index skips encrypted `.docx` with `SkippedFileReason::Encrypted` & persists fingerprint!
+        let res1 = index_workspace_with_snapshot_and_auth(
+            &IndexingContext {
+                workspace: &ws,
+                storage: &store,
+                scanner: &scanner,
+                extractor: &extractor,
+                embedding_models: &[&model],
+                embedding_concurrency: None,
+                on_progress: None,
+                signal: None,
+                changes: &[],
+            },
+            None,
+            None,
+        )
+        .await
+        .expect("first index");
+        assert_eq!(res1.files_failed, 0);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(res1.skipped_counts.get("encrypted").copied(), Some(1));
+        assert!(
+            res1.skipped
+                .iter()
+                .any(|s| s.reason == SkippedFileReason::Encrypted),
+            "D21: encrypted docx must report SkippedFileReason::Encrypted, got {:?}",
+            res1.skipped
+        );
+        let stored1 = store.list_files().expect("list1");
+        assert_eq!(stored1.len(), 1);
+        assert!(stored1[0].index_status().is_skipped());
+        assert_eq!(
+            stored1[0].derivation_fingerprint(),
+            Some(expected_fp.as_str()),
+            "D21: skipped docx must persist effective derivation_fingerprint"
+        );
+
+        // Step 2: Production default status check reports 0 modified / 0 added / 0 pending!
+        let status = workspace_index_status_from_files(
+            &ws,
+            async { Ok(stored1) },
+            &scanner,
+            None,
+            true,
+        )
+        .await
+        .expect("status");
+        assert_eq!(status.files_added, 0);
+        assert_eq!(status.files_modified, 0);
+        assert_eq!(status.files_pending, 0);
+
+        // Step 3: Second index with unchanged encrypted file performs ZERO re-extractions!
+        let res2 = index_workspace_with_snapshot_and_auth(
+            &IndexingContext {
+                workspace: &ws,
+                storage: &store,
+                scanner: &scanner,
+                extractor: &extractor,
+                embedding_models: &[&model],
+                embedding_concurrency: None,
+                on_progress: None,
+                signal: None,
+                changes: &[],
+            },
+            None,
+            None,
+        )
+        .await
+        .expect("second index");
+        assert_eq!(res2.files_unchanged, 1);
+        assert_eq!(res2.files_modified, 0);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "D21: unchanged skipped encrypted docx MUST NOT re-enter extraction"
+        );
+
+        // Step 4: Replace encrypted `.docx` with valid decrypted `.docx` -> retries & indexes!
+        let mut valid_docx = Vec::new();
+        {
+            let mut z = zip::ZipWriter::new(std::io::Cursor::new(&mut valid_docx));
+            let opts = zip::write::SimpleFileOptions::default();
+            z.start_file("[Content_Types].xml", opts).expect("ct");
+            z.write_all(br#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#).expect("w");
+            z.start_file("_rels/.rels", opts).expect("rels");
+            z.write_all(br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#).expect("w");
+            z.start_file("word/document.xml", opts).expect("doc");
+            z.write_all(br#"<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Decrypted contract clause now readable.</w:t></w:r></w:p></w:body></w:document>"#).expect("w");
+            z.finish().expect("finish");
+        }
+        std::fs::write(&doc_path, &valid_docx).expect("write valid docx");
+        let res3 = index_workspace_with_snapshot_and_auth(
+            &IndexingContext {
+                workspace: &ws,
+                storage: &store,
+                scanner: &scanner,
+                extractor: &extractor,
+                embedding_models: &[&model],
+                embedding_concurrency: None,
+                on_progress: None,
+                signal: None,
+                changes: &[],
+            },
+            None,
+            None,
+        )
+        .await
+        .expect("third index");
+        assert_eq!(res3.files_modified, 1);
+        assert_eq!(res3.files_failed, 0);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let stored3 = store.list_files().expect("list3");
+        assert!(stored3[0].index_status().is_indexed());
+        assert!(stored3[0].index_status().entity_count() >= 1);
     }
 }

@@ -44,6 +44,8 @@ pub(crate) use paginator::{
     align_document_with_page_texts_and_media_proof,
 };
 pub(crate) use service::{WordExtractionPort, WordExtractionService, WordPreparedSource};
+#[cfg(test)]
+pub(crate) use service::WordPrepareOutcome;
 
 const DEFAULT_WORD_CHUNK_CHARS: usize = 3_600;
 const DEFAULT_WORD_CHUNK_OVERLAP_CHARS: usize = 540;

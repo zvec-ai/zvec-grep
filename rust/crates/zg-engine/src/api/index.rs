@@ -868,6 +868,8 @@ pub mod result {
         Unsupported,
         /// The bytes hold binary content rather than text.
         Binary,
+        /// Password-protected or encrypted document container (D21).
+        Encrypted,
     }
 
     #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
