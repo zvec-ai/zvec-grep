@@ -1872,3 +1872,221 @@ fn d24_oversized_or_unterminated_xml_declaration_rejects_instead_of_utf8_fallbac
         "expected EncodingError for unterminated decl, got: {err:?}"
     );
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn s02_r3_docx_media_preflight_exact_opc_encoding_and_budget_semantics() {
+    use zg_ooxml::{
+        DocxMediaPreflight, preflight_docx_media_bytes, preflight_ooxml_limits,
+    };
+
+    let limits = preflight_ooxml_limits();
+
+    // 1. Plain prose containing substring "GeoMath" MUST return Absent (no false-positive raw byte match!).
+    let geomath_docx = make_docx(
+        "<w:p><w:r><w:t>GeoMath library computes spatial geodesics without OMML.</w:t></w:r></w:p>",
+        None,
+        None,
+        None,
+        "",
+        &[],
+    );
+    assert_eq!(
+        preflight_docx_media_bytes(&geomath_docx, limits.clone()),
+        DocxMediaPreflight::Absent,
+        "S02-R3: plain text containing 'GeoMath' must NOT trigger DocumentMedia preflight"
+    );
+
+    // 2. Unreferenced `word/media/unused.png` (no active relationship / <a:blip>) MUST return Absent!
+    let unreferenced_img_docx = make_docx(
+        "<w:p><w:r><w:t>Pure text with orphaned unused binary asset in ZIP.</w:t></w:r></w:p>",
+        None,
+        None,
+        None,
+        "",
+        &[("word/media/unused.png", b"\x89PNG\r\n\x1a\n")],
+    );
+    assert_eq!(
+        preflight_docx_media_bytes(&unreferenced_img_docx, limits.clone()),
+        DocxMediaPreflight::Absent,
+        "S02-R3: unreferenced word/media/unused.png must return Absent"
+    );
+
+    // 3. Hidden drawing (`wp:docPr hidden="1"`) even with valid relationship MUST return Absent!
+    let img_rel = r#"<Relationship Id="rIdImg1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/fig1.png"/>"#;
+    let hidden_drawing_body = r#"
+        <w:p><w:r><w:drawing>
+          <wp:inline>
+            <wp:docPr id="1" name="HiddenPic" hidden="1"/>
+            <a:graphic><a:graphicData><pic:pic><pic:blipFill>
+              <a:blip r:embed="rIdImg1"/>
+            </pic:blipFill></pic:pic></a:graphicData></a:graphic>
+          </wp:inline>
+        </w:drawing></w:r></w:p>
+    "#;
+    let hidden_img_docx = make_docx(
+        hidden_drawing_body,
+        None,
+        None,
+        None,
+        img_rel,
+        &[("word/media/fig1.png", b"\x89PNG\r\n\x1a\n")],
+    );
+    assert_eq!(
+        preflight_docx_media_bytes(&hidden_img_docx, limits.clone()),
+        DocxMediaPreflight::Absent,
+        "S02-R3: hidden drawing must return Absent"
+    );
+
+    // 4. Visible referenced drawing MUST return Present!
+    let visible_drawing_body = r#"
+        <w:p><w:r><w:drawing>
+          <wp:inline>
+            <wp:docPr id="2" name="VisiblePic"/>
+            <a:graphic><a:graphicData><pic:pic><pic:blipFill>
+              <a:blip r:embed="rIdImg1"/>
+            </pic:blipFill></pic:pic></a:graphicData></a:graphic>
+          </wp:inline>
+        </w:drawing></w:r></w:p>
+    "#;
+    let visible_img_docx = make_docx(
+        visible_drawing_body,
+        None,
+        None,
+        None,
+        img_rel,
+        &[("word/media/fig1.png", b"\x89PNG\r\n\x1a\n")],
+    );
+    assert_eq!(
+        preflight_docx_media_bytes(&visible_img_docx, limits.clone()),
+        DocxMediaPreflight::Present,
+        "S02-R3: referenced visible drawing must return Present"
+    );
+
+    // 5. UTF-16LE encoded main XML containing `<m:oMath>` MUST return Present!
+    let utf16_xml = r#"<?xml version="1.0" encoding="UTF-16"?>
+        <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+                    xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math">
+          <w:body>
+            <w:p><m:oMath><m:r><m:t>E=mc^2</m:t></m:r></m:oMath></w:p>
+          </w:body>
+        </w:document>"#;
+    let mut utf16_bytes = vec![0xFFu8, 0xFEu8];
+    for unit in utf16_xml.encode_utf16() {
+        utf16_bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    let utf16_docx = build_zip(&[
+        (
+            "[Content_Types].xml",
+            br#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#,
+        ),
+        (
+            "_rels/.rels",
+            br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#,
+        ),
+        ("word/document.xml", utf16_bytes.as_slice()),
+    ]);
+    assert_eq!(
+        preflight_docx_media_bytes(&utf16_docx, limits.clone()),
+        DocxMediaPreflight::Present,
+        "S02-R3: UTF-16LE encoded OMML formula must return Present"
+    );
+
+    // 6. Non-default main part path (`word/custom.xml` via `_rels/.rels`) with referenced image -> Present!
+    let custom_main_docx = build_zip(&[
+        (
+            "[Content_Types].xml",
+            br#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/custom.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#,
+        ),
+        (
+            "_rels/.rels",
+            br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/custom.xml"/></Relationships>"#,
+        ),
+        (
+            "word/_rels/custom.xml.rels",
+            br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdImg1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../assets/diagram.png"/></Relationships>"#,
+        ),
+        (
+            "word/custom.xml",
+            br#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body><w:p><w:r><w:drawing><wp:inline><wp:docPr id="1" name="Custom"/><a:graphic><a:graphicData><pic:pic><pic:blipFill><a:blip r:embed="rIdImg1"/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p></w:body></w:document>"#,
+        ),
+        ("assets/diagram.png", b"\x89PNG\r\n\x1a\n"),
+    ]);
+    assert_eq!(
+        preflight_docx_media_bytes(&custom_main_docx, limits.clone()),
+        DocxMediaPreflight::Present,
+        "S02-R3: non-default main part path with referenced image must return Present"
+    );
+
+    // 6b. VML `<w:pict>` with `<v:imagedata r:id="..."/>` MUST return Present; OLE graphicData returns Absent.
+    let vml_body = r#"
+        <w:p><w:r><w:pict>
+          <v:shape xmlns:v="urn:schemas-microsoft-com:vml">
+            <v:imagedata r:id="rIdImg1"/>
+          </v:shape>
+        </w:pict></w:r></w:p>
+    "#;
+    let vml_docx = make_docx(
+        vml_body,
+        None,
+        None,
+        None,
+        img_rel,
+        &[("word/media/fig1.png", b"\x89PNG\r\n\x1a\n")],
+    );
+    assert_eq!(
+        preflight_docx_media_bytes(&vml_docx, limits.clone()),
+        DocxMediaPreflight::Present,
+        "S02-R3: VML <w:pict> referenced image must return Present"
+    );
+    let ole_body = r#"
+        <w:p><w:r><w:drawing>
+          <wp:inline>
+            <wp:docPr id="3" name="OleObj"/>
+            <a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/presentationml/2006/ole"><pic:pic><pic:blipFill>
+              <a:blip r:embed="rIdImg1"/>
+            </pic:blipFill></pic:pic></a:graphicData></a:graphic>
+          </wp:inline>
+        </w:drawing></w:r></w:p>
+    "#;
+    let ole_docx = make_docx(
+        ole_body,
+        None,
+        None,
+        None,
+        img_rel,
+        &[("word/media/fig1.png", b"\x89PNG\r\n\x1a\n")],
+    );
+    assert_eq!(
+        preflight_docx_media_bytes(&ole_docx, limits),
+        DocxMediaPreflight::Absent,
+        "S02-R3: OLE graphicData preview image must return Absent"
+    );
+
+    // 7. Formula placed beyond preflight per-part / package-wide cumulative XML cap MUST return
+    //    `Uncertain` (never falsely `Absent`), deferring final consent to runtime hard gate!
+    let padded_formula_body = format!(
+        "<w:p><w:r><w:t>{}</w:t></w:r></w:p><w:p><m:oMath><m:r><m:t>x+1</m:t></m:r></m:oMath></w:p>",
+        "A".repeat(8192)
+    );
+    let padded_docx = make_docx(&padded_formula_body, None, None, None, "", &[]);
+    let tight_single = OoxmlLimits {
+        max_single_xml_bytes: 4096,
+        ..preflight_ooxml_limits()
+    };
+    assert_eq!(
+        preflight_docx_media_bytes(&padded_docx, tight_single),
+        DocxMediaPreflight::Uncertain,
+        "S02-R3: XML exceeding per-part preflight budget must return Uncertain"
+    );
+    let tight_cumulative = OoxmlLimits {
+        max_single_xml_bytes: 32 * 1024,
+        max_total_decompressed_bytes: 6000,
+        ..preflight_ooxml_limits()
+    };
+    assert_eq!(
+        preflight_docx_media_bytes(&padded_docx, tight_cumulative),
+        DocxMediaPreflight::Uncertain,
+        "S02-R3: package exceeding cumulative preflight decompression budget must return Uncertain"
+    );
+}

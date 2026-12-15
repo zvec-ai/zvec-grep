@@ -53,13 +53,28 @@ pub fn required_data_scopes_for_model(model: &str) -> Vec<AuthorizationDataScope
     }
 }
 
-/// Returns `true` if `root` appears to contain any media-bearing candidate files
-/// (standalone images, or `.docx` files whose OPC package actually contains `word/media/`
-/// assets or OMML math elements), bounded to keep preflight fast (S02-R2).
+/// Result of bounded workspace-level media preflight inspection for remote authorization (S02).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkspaceMediaPreflight {
+    /// Confirmed media-bearing file (standalone image, referenced DOCX drawing, or OMML math).
+    Present,
+    /// All inspected files within preflight budgets contain no media projections.
+    Absent,
+    /// At least one `.docx` or workspace scan cap reached preflight limits without finding
+    /// confirmed media; final media consent is enforced at runtime by [`RemoteMediaAuthGate`].
+    Uncertain,
+}
+
+/// Inspects `root` under bounded preflight budgets to classify whether the workspace contains
+/// confirmed media-bearing files (standalone images, or `.docx` files with referenced non-hidden
+/// drawings or OMML math elements — S02).
 ///
-/// Pure-text `.docx` files do NOT trigger premature `document_media` authorization at preflight;
-/// the runtime hard gate in indexing still blocks any media upload discovered later.
-fn workspace_contains_media_candidates(root: &Path) -> bool {
+/// Pure-text `.docx` files (including prose mentioning `"GeoMath"` or unreferenced `word/media/`
+/// entries) return [`WorkspaceMediaPreflight::Absent`] so authorization preflight does not
+/// prematurely demand `document_media` consent. Oversized `.docx` files return
+/// [`WorkspaceMediaPreflight::Uncertain`], deferring final enforcement to the runtime hard gate.
+#[must_use]
+pub fn workspace_media_preflight(root: &Path) -> WorkspaceMediaPreflight {
     const MAX_PREFLIGHT_ENTRIES: usize = 8_192;
     let walker = ignore::WalkBuilder::new(root)
         .hidden(false)
@@ -71,8 +86,10 @@ fn workspace_contains_media_candidates(root: &Path) -> bool {
                 .is_none_or(|name| name != ".git" && name != ".zvec-grep")
         })
         .build();
+    let mut saw_uncertain = false;
     for (seen, entry) in walker.enumerate() {
         if seen >= MAX_PREFLIGHT_ENTRIES {
+            saw_uncertain = true;
             break;
         }
         let Ok(entry) = entry else {
@@ -83,23 +100,33 @@ fn workspace_contains_media_candidates(root: &Path) -> bool {
         }
         let path = entry.path();
         if crate::domain::is_phase1_supported_docx_path(path) {
-            if zg_ooxml::docx_may_contain_media(path) {
-                return true;
+            match zg_ooxml::preflight_docx_media(path) {
+                zg_ooxml::DocxMediaPreflight::Present => return WorkspaceMediaPreflight::Present,
+                zg_ooxml::DocxMediaPreflight::Uncertain => saw_uncertain = true,
+                zg_ooxml::DocxMediaPreflight::Absent => {}
             }
         } else if crate::domain::FileFormat::from_path(path)
             .is_ok_and(|fmts| crate::domain::FileCategory::Image.matches_any(&fmts))
         {
-            return true;
+            return WorkspaceMediaPreflight::Present;
         }
     }
-    false
+    if saw_uncertain {
+        WorkspaceMediaPreflight::Uncertain
+    } else {
+        WorkspaceMediaPreflight::Absent
+    }
 }
 
-/// Required data scopes for `root` with `model`: only demands `DocumentMedia` when BOTH
-/// the model supports images AND the workspace contains media-bearing files (S02).
+/// Required data scopes for `root` with `model`: only demands `DocumentMedia` upfront when BOTH
+/// the model supports images AND workspace media preflight confirms media presence (S02).
+/// When preflight is [`WorkspaceMediaPreflight::Uncertain`], indexing starts under `TextCode`
+/// and enforces `DocumentMedia` via [`RemoteMediaAuthGate`] before any visual payload is uploaded.
 #[must_use]
 pub fn required_data_scopes_for_workspace(root: &Path, model: &str) -> Vec<AuthorizationDataScope> {
-    if matches!(remote_model_is_text(model), Ok(false)) && workspace_contains_media_candidates(root) {
+    if matches!(remote_model_is_text(model), Ok(false))
+        && workspace_media_preflight(root) == WorkspaceMediaPreflight::Present
+    {
         vec![
             AuthorizationDataScope::TextCode,
             AuthorizationDataScope::DocumentMedia,
@@ -1064,11 +1091,17 @@ mod tests {
             .env_remove("ZVEC_GREP_ENDPOINT")
             .output()
             .expect("isolated authorization test");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
             output.status.success(),
-            "{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
+            "isolated authorization test '{test_name}' failed:\n{stdout}\n{stderr}"
+        );
+        // S02-R3: Guard against `--exact <wrong_name>` silently matching 0 tests and exiting 0!
+        let expected_line = format!("test {test_name} ... ok");
+        assert!(
+            stdout.contains(&expected_line) && stdout.contains("test result: ok. 1 passed;"),
+            "isolated authorization subprocess did not execute target test '{test_name}' (possible misspelled test name!):\nstdout:\n{stdout}\nstderr:\n{stderr}"
         );
         None
     }
@@ -1899,12 +1932,20 @@ mod tests {
             vec![AuthorizationDataScope::TextCode]
         );
 
-        // 2. Adding a `.docx` containing embedded media triggers DocumentMedia requirement in preflight.
+        // 2. Adding a `.docx` containing a referenced embedded image triggers DocumentMedia requirement in preflight.
         {
             use std::io::Write as _;
             let mut buf = Vec::new();
             let mut z = zip::ZipWriter::new(std::io::Cursor::new(&mut buf));
             let opts = zip::write::SimpleFileOptions::default();
+            z.start_file("[Content_Types].xml", opts).expect("ct");
+            z.write_all(br#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="png" ContentType="image/png"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#).expect("w");
+            z.start_file("_rels/.rels", opts).expect("rels");
+            z.write_all(br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#).expect("w");
+            z.start_file("word/_rels/document.xml.rels", opts).expect("doc rels");
+            z.write_all(br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdImg1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/fig.png"/></Relationships>"#).expect("w");
+            z.start_file("word/document.xml", opts).expect("doc");
+            z.write_all(br#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body><w:p><w:r><w:drawing><wp:inline><wp:docPr id="1" name="Fig"/><a:graphic><a:graphicData><pic:pic><pic:blipFill><a:blip r:embed="rIdImg1"/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p></w:body></w:document>"#).expect("w");
             z.start_file("word/media/fig.png", opts).expect("media");
             z.write_all(b"\x89PNG\r\n\x1a\n").expect("png");
             z.finish().expect("finish");
@@ -2053,7 +2094,7 @@ mod tests {
         use std::io::Write as _;
 
         let Some(root) = isolated_authorization_root(
-            "authorization::tests::s02_r2_one_time_text_and_media_scopes_are_strictly_independent",
+            "authorization::tests::s02_r2_one_time_text_and_media_scopes_are_strictly_independent_and_pure_text_docx_preflight",
         ) else {
             return;
         };
@@ -2115,25 +2156,42 @@ mod tests {
             );
         }
 
-        // 2. Pure-text `.docx` workspace: preflight demands ONLY `TextCode`, never prematurely `DocumentMedia`!
-        let make_docx = |with_media: bool| -> Vec<u8> {
+        // 2. Pure-text `.docx` workspace (including prose containing "GeoMath" and an unreferenced
+        //    `word/media/unused.png`): preflight demands ONLY `TextCode`, never prematurely `DocumentMedia`!
+        let make_docx = |with_referenced_media: bool, with_unreferenced_media: bool| -> Vec<u8> {
             let mut buf = Vec::new();
             let mut z = zip::ZipWriter::new(std::io::Cursor::new(&mut buf));
             let opts = zip::write::SimpleFileOptions::default();
             z.start_file("[Content_Types].xml", opts).expect("ct");
-            z.write_all(br#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#).expect("w");
+            z.write_all(br#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="png" ContentType="image/png"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#).expect("w");
             z.start_file("_rels/.rels", opts).expect("rels");
             z.write_all(br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#).expect("w");
+            if with_referenced_media {
+                z.start_file("word/_rels/document.xml.rels", opts)
+                    .expect("doc rels");
+                z.write_all(br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdImg1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/fig1.png"/></Relationships>"#).expect("w");
+            }
             z.start_file("word/document.xml", opts).expect("doc");
-            z.write_all(br#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Pure text only</w:t></w:r></w:p></w:body></w:document>"#).expect("w");
-            if with_media {
+            if with_referenced_media {
+                z.write_all(br#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body><w:p><w:r><w:drawing><wp:inline><wp:docPr id="1" name="Fig1"/><a:graphic><a:graphicData><pic:pic><pic:blipFill><a:blip r:embed="rIdImg1"/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p></w:body></w:document>"#).expect("w");
                 z.start_file("word/media/fig1.png", opts).expect("media");
+                z.write_all(b"\x89PNG\r\n\x1a\n").expect("w");
+            } else {
+                z.write_all(br#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Pure text GeoMath mention only</w:t></w:r></w:p></w:body></w:document>"#).expect("w");
+            }
+            if with_unreferenced_media {
+                z.start_file("word/media/unused.png", opts).expect("unused");
                 z.write_all(b"\x89PNG\r\n\x1a\n").expect("w");
             }
             z.finish().expect("finish");
             buf
         };
-        fs::write(root.join("text_only.docx"), make_docx(false)).expect("write text docx");
+        fs::write(root.join("text_only.docx"), make_docx(false, true)).expect("write text docx");
+        assert_eq!(
+            workspace_media_preflight(&root),
+            WorkspaceMediaPreflight::Absent,
+            "S02-R3: GeoMath prose + unreferenced word/media/unused.png must be Absent"
+        );
         assert_eq!(
             required_data_scopes_for_workspace(&root, model),
             vec![AuthorizationDataScope::TextCode],
@@ -2164,8 +2222,12 @@ mod tests {
             vec![AuthorizationDataScope::TextCode]
         );
 
-        // 3. Adding an embedded-image `.docx` now demands `[TextCode, DocumentMedia]`.
-        fs::write(root.join("with_fig.docx"), make_docx(true)).expect("write media docx");
+        // 3. Adding a referenced embedded-image `.docx` now demands `[TextCode, DocumentMedia]`.
+        fs::write(root.join("with_fig.docx"), make_docx(true, false)).expect("write media docx");
+        assert_eq!(
+            workspace_media_preflight(&root),
+            WorkspaceMediaPreflight::Present
+        );
         assert_eq!(
             required_data_scopes_for_workspace(&root, model),
             vec![

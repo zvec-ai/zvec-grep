@@ -26,8 +26,11 @@ use crate::error::{OoxmlError, Result};
 use crate::limits::OoxmlLimits;
 use crate::opc::cfb::{CfbKind, classify_cfb};
 use crate::opc::content_types::{ContentTypes, parse_content_types};
-use crate::opc::rels::{PartRelationships, parse_relationships, rels_path_for_part};
-use crate::xml::XmlBudget;
+use crate::opc::rels::{PartRelationships, RelKind, parse_relationships, rels_path_for_part};
+use crate::xml::{
+    McAction, OoxmlNs, XmlBudget, XmlContext, attr_val, new_ns_reader, next_resolved_event,
+    parse_on_off_str, read_attrs,
+};
 
 /// Bounded read-only OPC container over an in-memory OOXML package.
 pub struct OpcPackage<'a> {
@@ -604,52 +607,332 @@ fn validate_zip_entry_name(name: &str) -> Result<String> {
     Ok(trimmed.to_ascii_lowercase())
 }
 
-/// Fast bounded preflight check: returns `true` when a `.docx` file's ZIP central directory
-/// contains `word/media/` assets or its main/note XML parts contain OMML (`oMath`) markup (S02-R2).
+/// Result of bounded `.docx` media preflight inspection for remote authorization planning (S02).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DocxMediaPreflight {
+    /// Confirmed presence of a referenced non-hidden image drawing or OMML math element
+    /// in the document's main or note XML parts.
+    Present,
+    /// Package was inspected cleanly within preflight budgets and contains no media/math projections
+    /// (or is not a valid Phase-1 `.docx` document that can emit media).
+    Absent,
+    /// Document exceeded preflight file, cumulative decompression, or XML event budgets;
+    /// callers should defer final `document_media` enforcement to the runtime hard gate.
+    Uncertain,
+}
+
+/// Default bounded resource limits for workspace authorization media preflight (S02).
 ///
-/// Pure-text `.docx` files return `false` so authorization preflight does not prematurely demand
-/// `document_media` consent; the runtime hard gate during indexing still blocks any media upload
-/// if media is extracted later.
+/// Enforces a strict package-wide cumulative decompressed XML budget (`8 MiB`), per-part XML cap
+/// (`4 MiB`), raw file cap (`16 MiB`), and XML event cap (`200,000`) so preflight stays fast on
+/// large workspaces while delegating oversized files to [`DocxMediaPreflight::Uncertain`].
+#[must_use]
+pub fn preflight_ooxml_limits() -> OoxmlLimits {
+    OoxmlLimits {
+        max_raw_file_bytes: 16 * 1024 * 1024,
+        max_single_xml_bytes: 4 * 1024 * 1024,
+        max_transcoded_utf8_bytes: 8 * 1024 * 1024,
+        max_total_decompressed_bytes: 8 * 1024 * 1024,
+        max_xml_events: 200_000,
+        ..OoxmlLimits::default()
+    }
+}
+
+/// Bounded, OPC- and XML-aware `.docx` media preflight check (S02).
+///
+/// Reuses [`OpcPackage`] part discovery (`_rels/.rels` -> `officeDocument`, including non-default
+/// and Strict OOXML main part paths), `[Content_Types].xml` validation, encoding transcoding
+/// (UTF-8 / UTF-16LE / UTF-16BE), `quick-xml` [`NsReader`] namespace resolution, and ISO/IEC 29500-3
+/// Markup Compatibility:
+/// - Plain prose containing `"GeoMath"` returns [`DocxMediaPreflight::Absent`].
+/// - Unreferenced `word/media/unused.png` without an active `<a:blip r:embed="..."/>` returns
+///   [`DocxMediaPreflight::Absent`].
+/// - UTF-16 encoded OMML (`<m:oMath>` / `<m:oMathPara>`) and non-default main part paths return
+///   [`DocxMediaPreflight::Present`].
+/// - Oversized packages or XML parts exceeding cumulative preflight budgets return
+///   [`DocxMediaPreflight::Uncertain`] so runtime authorization handles them safely.
+#[must_use]
+pub fn preflight_docx_media(path: &std::path::Path) -> DocxMediaPreflight {
+    preflight_docx_media_with_limits(path, preflight_ooxml_limits())
+}
+
+/// Variant of [`preflight_docx_media`] accepting custom [`OoxmlLimits`] (used for testing budgets).
+#[must_use]
+#[allow(clippy::too_many_lines)]
+pub fn preflight_docx_media_with_limits(
+    path: &std::path::Path,
+    limits: OoxmlLimits,
+) -> DocxMediaPreflight {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return DocxMediaPreflight::Absent;
+    };
+    if meta.len() > limits.max_raw_file_bytes {
+        return DocxMediaPreflight::Uncertain;
+    }
+    let Ok(file) = std::fs::File::open(path) else {
+        return DocxMediaPreflight::Absent;
+    };
+    let cap = usize::try_from(limits.max_raw_file_bytes).unwrap_or(16 * 1024 * 1024);
+    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0).min(cap));
+    if file
+        .take(limits.max_raw_file_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
+        return DocxMediaPreflight::Absent;
+    }
+    if (bytes.len() as u64) > limits.max_raw_file_bytes {
+        return DocxMediaPreflight::Uncertain;
+    }
+    preflight_docx_media_bytes(&bytes, limits)
+}
+
+/// Bounded in-memory `.docx` media preflight check (S02).
+#[must_use]
+#[allow(clippy::too_many_lines)]
+pub fn preflight_docx_media_bytes(bytes: &[u8], limits: OoxmlLimits) -> DocxMediaPreflight {
+    let mut xml_budget = XmlBudget::new(&limits);
+    let mut package = match OpcPackage::from_bytes(bytes, limits, &mut xml_budget) {
+        Ok(pkg) => pkg,
+        Err(OoxmlError::BudgetExceeded { .. }) => return DocxMediaPreflight::Uncertain,
+        Err(_) => return DocxMediaPreflight::Absent,
+    };
+
+    let main_part = match package
+        .root_relationships()
+        .resolve_first_internal(&RelKind::OfficeDocument)
+    {
+        Ok(Some(part)) => part,
+        Err(OoxmlError::BudgetExceeded { .. }) => return DocxMediaPreflight::Uncertain,
+        Ok(None) | Err(_) => return DocxMediaPreflight::Absent,
+    };
+    if package.content_types().validate_docx_main_part(&main_part).is_err() {
+        return DocxMediaPreflight::Absent;
+    }
+
+    let main_rels = match package.read_part_relationships(&main_part, &mut xml_budget) {
+        Ok(rels) => rels,
+        Err(OoxmlError::BudgetExceeded { .. }) => return DocxMediaPreflight::Uncertain,
+        Err(_) => return DocxMediaPreflight::Absent,
+    };
+
+    let mut parts_to_scan: Vec<(String, PartRelationships)> = Vec::with_capacity(3);
+    let footnotes_part = match main_rels.resolve_first_internal(&RelKind::Footnotes) {
+        Ok(opt) => opt,
+        Err(OoxmlError::BudgetExceeded { .. }) => return DocxMediaPreflight::Uncertain,
+        Err(_) => None,
+    };
+    let endnotes_part = match main_rels.resolve_first_internal(&RelKind::Endnotes) {
+        Ok(opt) => opt,
+        Err(OoxmlError::BudgetExceeded { .. }) => return DocxMediaPreflight::Uncertain,
+        Err(_) => None,
+    };
+    parts_to_scan.push((main_part, main_rels));
+    for note_part in [footnotes_part, endnotes_part].into_iter().flatten() {
+        let note_rels = match package.read_part_relationships(&note_part, &mut xml_budget) {
+            Ok(rels) => rels,
+            Err(OoxmlError::BudgetExceeded { .. }) => return DocxMediaPreflight::Uncertain,
+            Err(_) => PartRelationships::empty(&note_part),
+        };
+        parts_to_scan.push((note_part, note_rels));
+    }
+
+    for (part_path, part_rels) in &parts_to_scan {
+        let decoded = match package.read_xml_part(part_path) {
+            Ok(Some(xml)) => xml,
+            Ok(None) => continue,
+            Err(OoxmlError::BudgetExceeded { .. }) => return DocxMediaPreflight::Uncertain,
+            Err(_) => continue,
+        };
+        match scan_xml_part_for_media(
+            &decoded.text,
+            part_path,
+            part_rels,
+            &package,
+            &mut xml_budget,
+        ) {
+            DocxMediaPreflight::Present => return DocxMediaPreflight::Present,
+            DocxMediaPreflight::Uncertain => return DocxMediaPreflight::Uncertain,
+            DocxMediaPreflight::Absent => {}
+        }
+    }
+
+    DocxMediaPreflight::Absent
+}
+
+fn scan_xml_part_for_media(
+    xml: &str,
+    part_path: &str,
+    part_rels: &PartRelationships,
+    package: &OpcPackage<'_>,
+    xml_budget: &mut XmlBudget,
+) -> DocxMediaPreflight {
+    use quick_xml::events::Event;
+
+    let mut reader = new_ns_reader(xml);
+    let mut mc_ctx = XmlContext::default();
+    let mut skip_subtree_depth: Option<usize> = None;
+    let mut drawing_depth: Option<usize> = None;
+    let mut drawing_hidden = false;
+    let mut drawing_is_ole = false;
+    let mut drawing_has_blip = false;
+
+    loop {
+        let (ns, event) = match next_resolved_event(&mut reader, part_path, xml_budget) {
+            Ok(pair) => pair,
+            Err(OoxmlError::BudgetExceeded { .. }) => return DocxMediaPreflight::Uncertain,
+            Err(_) => return DocxMediaPreflight::Absent,
+        };
+        match event {
+            Event::Start(ref e) | Event::Empty(ref e) => {
+                let is_empty = matches!(event, Event::Empty(_));
+                let action = match mc_ctx.on_element(&reader, e, is_empty, part_path, xml_budget) {
+                    Ok(a) => a,
+                    Err(OoxmlError::BudgetExceeded { .. }) => {
+                        return DocxMediaPreflight::Uncertain;
+                    }
+                    Err(_) => return DocxMediaPreflight::Absent,
+                };
+                if action == McAction::Skip {
+                    continue;
+                }
+                if skip_subtree_depth.is_some() {
+                    continue;
+                }
+                let local = e.local_name();
+                let local_str = local.as_ref();
+                if ns == OoxmlNs::Word && matches!(local_str, "del" | "moveFrom" | "object") {
+                    if !is_empty {
+                        skip_subtree_depth = Some(mc_ctx.depth());
+                    }
+                    continue;
+                }
+                if ns == OoxmlNs::Math && matches!(local_str, "oMath" | "oMathPara") {
+                    return DocxMediaPreflight::Present;
+                }
+                if ns == OoxmlNs::Word
+                    && matches!(local_str, "drawing" | "pict")
+                    && !is_empty
+                    && drawing_depth.is_none()
+                {
+                    drawing_depth = Some(mc_ctx.depth());
+                    drawing_hidden = false;
+                    drawing_is_ole = false;
+                    drawing_has_blip = false;
+                    continue;
+                }
+                if drawing_depth.is_some() {
+                    if local_str == "oleObj" {
+                        drawing_is_ole = true;
+                    } else if ns == OoxmlNs::DrawingMain && local_str == "graphicData" {
+                        match read_attrs(&reader, e, part_path, xml_budget) {
+                            Ok(attrs) => {
+                                if let Some(uri) = attr_val(&attrs, OoxmlNs::None, "uri", true)
+                                    && uri.to_ascii_lowercase().contains("/ole")
+                                {
+                                    drawing_is_ole = true;
+                                }
+                            }
+                            Err(OoxmlError::BudgetExceeded { .. }) => {
+                                return DocxMediaPreflight::Uncertain;
+                            }
+                            Err(_) => {}
+                        }
+                    } else if ns == OoxmlNs::WpDrawing && local_str == "docPr" {
+                        match read_attrs(&reader, e, part_path, xml_budget) {
+                            Ok(attrs) => {
+                                if let Some(hidden) = attr_val(&attrs, OoxmlNs::None, "hidden", true)
+                                    && parse_on_off_str(hidden) == Some(true)
+                                {
+                                    drawing_hidden = true;
+                                }
+                            }
+                            Err(OoxmlError::BudgetExceeded { .. }) => {
+                                return DocxMediaPreflight::Uncertain;
+                            }
+                            Err(_) => {}
+                        }
+                    } else if ns == OoxmlNs::Decorative && local_str == "decorative" {
+                        match read_attrs(&reader, e, part_path, xml_budget) {
+                            Ok(attrs) => {
+                                if let Some(val) = attr_val(&attrs, OoxmlNs::None, "val", true)
+                                    && parse_on_off_str(val) == Some(true)
+                                {
+                                    drawing_hidden = true;
+                                }
+                            }
+                            Err(OoxmlError::BudgetExceeded { .. }) => {
+                                return DocxMediaPreflight::Uncertain;
+                            }
+                            Err(_) => {}
+                        }
+                    } else if ns == OoxmlNs::DrawingMain && local_str == "blip" {
+                        match read_attrs(&reader, e, part_path, xml_budget) {
+                            Ok(attrs) => {
+                                if let Some(rid) =
+                                    attr_val(&attrs, OoxmlNs::Relationships, "embed", false)
+                                    && let Some(rel) = part_rels.get(rid)
+                                    && rel.kind == RelKind::Image
+                                    && let Ok(Some(target)) = part_rels.resolve_internal_id(rid)
+                                    && package.has_part(&target)
+                                {
+                                    drawing_has_blip = true;
+                                }
+                            }
+                            Err(OoxmlError::BudgetExceeded { .. }) => {
+                                return DocxMediaPreflight::Uncertain;
+                            }
+                            Err(_) => {}
+                        }
+                    } else if ns == OoxmlNs::Vml && local_str == "imagedata" {
+                        match read_attrs(&reader, e, part_path, xml_budget) {
+                            Ok(attrs) => {
+                                if let Some(rid) =
+                                    attr_val(&attrs, OoxmlNs::Relationships, "id", false)
+                                        .or_else(|| attr_val(&attrs, OoxmlNs::None, "relid", true))
+                                    && let Some(rel) = part_rels.get(rid)
+                                    && rel.kind == RelKind::Image
+                                    && let Ok(Some(target)) = part_rels.resolve_internal_id(rid)
+                                    && package.has_part(&target)
+                                {
+                                    drawing_has_blip = true;
+                                }
+                            }
+                            Err(OoxmlError::BudgetExceeded { .. }) => {
+                                return DocxMediaPreflight::Uncertain;
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                }
+            }
+            Event::End(_) => {
+                let closing_depth = mc_ctx.depth();
+                if drawing_depth == Some(closing_depth) {
+                    if drawing_has_blip && !drawing_hidden && !drawing_is_ole {
+                        return DocxMediaPreflight::Present;
+                    }
+                    drawing_depth = None;
+                    drawing_hidden = false;
+                    drawing_is_ole = false;
+                    drawing_has_blip = false;
+                }
+                if skip_subtree_depth == Some(closing_depth) {
+                    skip_subtree_depth = None;
+                }
+                mc_ctx.on_end();
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+
+    DocxMediaPreflight::Absent
+}
+
+/// Convenience boolean wrapper around [`preflight_docx_media`]: returns `true` only when media or
+/// OMML math is confirmed [`DocxMediaPreflight::Present`].
 #[must_use]
 pub fn docx_may_contain_media(path: &std::path::Path) -> bool {
-    const MAX_SCAN_XML_BYTES: u64 = 4 * 1024 * 1024;
-    let Ok(file) = std::fs::File::open(path) else {
-        return false;
-    };
-    let Ok(mut archive) = ZipArchive::new(file) else {
-        return false;
-    };
-    let mut xml_candidates = Vec::new();
-    for idx in 0..archive.len() {
-        let Some(Ok(name)) = archive.name_for_index(idx) else {
-            continue;
-        };
-        let lower = name.trim_start_matches('/').to_ascii_lowercase();
-        if lower.starts_with("word/media/") && !lower.ends_with('/') {
-            return true;
-        }
-        if lower.starts_with("word/")
-            && std::path::Path::new(&lower)
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("xml"))
-            && !lower.contains("_rels/")
-            && (lower.contains("document")
-                || lower.contains("footnote")
-                || lower.contains("endnote"))
-        {
-            xml_candidates.push(idx);
-        }
-    }
-    for idx in xml_candidates {
-        let Ok(entry) = archive.by_index(idx) else {
-            continue;
-        };
-        let mut buf = Vec::new();
-        if entry.take(MAX_SCAN_XML_BYTES).read_to_end(&mut buf).is_ok()
-            && buf.windows(5).any(|w| w == b"oMath")
-        {
-            return true;
-        }
-    }
-    false
+    matches!(preflight_docx_media(path), DocxMediaPreflight::Present)
 }
