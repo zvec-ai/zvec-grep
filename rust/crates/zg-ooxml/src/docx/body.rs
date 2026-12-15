@@ -16,7 +16,7 @@ use std::fmt::Write as _;
 
 use quick_xml::events::Event;
 
-use crate::docx::math::{ParsedOmml, make_standalone_omml, parse_omml_fragment_with_mc};
+use crate::docx::math::{ParsedOmml, make_standalone_omml, parse_omml_fragment_with_context};
 use crate::docx::numbering::{NumberingDefs, NumberingTracker};
 use crate::docx::styles::{NumPr, StyleSheet};
 use crate::docx::table::{RawTableCell, RawTableRow, VMerge, finalize_table};
@@ -28,7 +28,7 @@ use crate::error::{OoxmlError, Result};
 use crate::limits::OoxmlLimits;
 use crate::opc::rels::PartRelationships;
 use crate::xml::{
-    McAction, McSnapshot, OoxmlNs, XmlBudget, XmlContext, attr_val, decode_text_event,
+    McAction, McSnapshot, OoxmlNs, XmlAttr, XmlBudget, XmlContext, attr_val, decode_text_event,
     new_ns_reader, next_resolved_event, parse_on_off_attr, parse_on_off_str, read_attrs,
 };
 
@@ -48,11 +48,11 @@ pub struct StoryContext<'a> {
     pub referenced_media_order: Vec<String>,
 }
 
-/// Rollback checkpoint for deleted table rows (`<w:trPr>/<w:del/>`) so dropped rows never
-/// leak numbering increments, media budgets, or table IDs into surviving content (D12).
-#[derive(Debug, Clone)]
+/// O(1) rollback checkpoint for deleted table rows (`<w:trPr>/<w:del/>`) so dropped rows never
+/// leak numbering increments, media budgets, or table IDs into surviving content (D12 / D26).
+#[derive(Debug, Clone, Copy)]
 struct RowCheckpoint {
-    numbering_tracker: NumberingTracker,
+    numbering_mark: usize,
     next_table_id: u32,
     next_media_ordinal: u32,
     image_occ_count: usize,
@@ -63,9 +63,10 @@ struct RowCheckpoint {
 }
 
 impl StoryContext<'_> {
-    fn snapshot_row(&self) -> RowCheckpoint {
+    fn snapshot_row(&mut self) -> RowCheckpoint {
+        let numbering_mark = self.numbering_tracker.begin_checkpoint();
         RowCheckpoint {
-            numbering_tracker: self.numbering_tracker.clone(),
+            numbering_mark,
             next_table_id: self.next_table_id,
             next_media_ordinal: self.next_media_ordinal,
             image_occ_count: self.image_occ_count,
@@ -76,8 +77,13 @@ impl StoryContext<'_> {
         }
     }
 
+    fn commit_row(&mut self, cp: RowCheckpoint) {
+        self.numbering_tracker.commit_checkpoint(cp.numbering_mark);
+    }
+
     fn restore_row(&mut self, cp: RowCheckpoint) {
-        self.numbering_tracker = cp.numbering_tracker;
+        self.numbering_tracker
+            .rollback_checkpoint(cp.numbering_mark);
         self.next_table_id = cp.next_table_id;
         self.next_media_ordinal = cp.next_media_ordinal;
         self.image_occ_count = cp.image_occ_count;
@@ -206,12 +212,22 @@ struct DrawingState {
 }
 
 /// Pending `<m:oMath>` encountered in a paragraph; resolved at paragraph end either as a
-/// standalone display formula block (D25) or spliced inline into paragraph text.
+/// standalone display formula block (D25) or spliced inline into paragraph text while preserving
+/// exact event-order adjacency with hyperlinks, media, and note references (D13).
 #[derive(Debug, Clone)]
 struct PendingInlineMath {
     parsed: ParsedOmml,
     xml_byte_range: (usize, usize),
     insert_byte: usize,
+    event_seq: u64,
+}
+
+/// Hyperlink span paired with monotonic paragraph event sequences for lossless inline-math splicing (D13).
+#[derive(Debug, Clone)]
+struct SequencedHyperlink {
+    link: WordHyperlink,
+    start_seq: u64,
+    end_seq: u64,
 }
 
 /// Active paragraph builder state.
@@ -227,10 +243,11 @@ struct ParagraphState {
     in_subcontainer: bool,
     has_seq_field: bool,
     text: String,
-    hyperlinks: Vec<WordHyperlink>,
-    media: Vec<WordMediaAnchor>,
-    footnote_refs: Vec<WordNoteRef>,
-    endnote_refs: Vec<WordNoteRef>,
+    next_event_seq: u64,
+    hyperlinks: Vec<SequencedHyperlink>,
+    media: Vec<(WordMediaAnchor, u64)>,
+    footnote_refs: Vec<(WordNoteRef, u64)>,
+    endnote_refs: Vec<(WordNoteRef, u64)>,
     display_formulas: Vec<WordFormulaBlock>,
     inline_maths: Vec<PendingInlineMath>,
     text_boxes: Vec<(Vec<WordBlock>, bool)>,
@@ -249,6 +266,7 @@ impl ParagraphState {
             in_subcontainer,
             has_seq_field: false,
             text: String::new(),
+            next_event_seq: 0,
             hyperlinks: Vec::new(),
             media: Vec::new(),
             footnote_refs: Vec::new(),
@@ -260,29 +278,41 @@ impl ParagraphState {
         }
     }
 
+    const fn alloc_seq(&mut self) -> u64 {
+        let seq = self.next_event_seq;
+        self.next_event_seq = self.next_event_seq.saturating_add(1);
+        seq
+    }
+
     /// Merge `next` paragraph into `self` when `self.para_mark_deleted` is true (per OOXML / v2.2 §3.3).
     fn merge_following(&mut self, next: Self) {
         let offset = self.text.len();
+        let seq_offset = self.next_event_seq;
+        self.next_event_seq = self.next_event_seq.saturating_add(next.next_event_seq);
         self.text.push_str(&next.text);
-        for mut link in next.hyperlinks {
-            link.text_range.0 += offset;
-            link.text_range.1 += offset;
-            self.hyperlinks.push(link);
+        for mut sl in next.hyperlinks {
+            sl.link.text_range.0 += offset;
+            sl.link.text_range.1 += offset;
+            sl.start_seq = sl.start_seq.saturating_add(seq_offset);
+            sl.end_seq = sl.end_seq.saturating_add(seq_offset);
+            self.hyperlinks.push(sl);
         }
-        for mut m in next.media {
+        for (mut m, seq) in next.media {
             m.para_byte_offset += offset;
-            self.media.push(m);
+            self.media.push((m, seq.saturating_add(seq_offset)));
         }
-        for mut r in next.footnote_refs {
+        for (mut r, seq) in next.footnote_refs {
             r.para_byte_offset += offset;
-            self.footnote_refs.push(r);
+            self.footnote_refs
+                .push((r, seq.saturating_add(seq_offset)));
         }
-        for mut r in next.endnote_refs {
+        for (mut r, seq) in next.endnote_refs {
             r.para_byte_offset += offset;
-            self.endnote_refs.push(r);
+            self.endnote_refs.push((r, seq.saturating_add(seq_offset)));
         }
         for mut m in next.inline_maths {
             m.insert_byte += offset;
+            m.event_seq = m.event_seq.saturating_add(seq_offset);
             self.inline_maths.push(m);
         }
         self.display_formulas.extend(next.display_formulas);
@@ -311,6 +341,7 @@ struct HyperlinkState {
     depth: usize,
     url: Option<String>,
     start_byte: usize,
+    start_seq: u64,
 }
 
 /// Captured raw byte subtree for OMML (`<m:oMathPara>` / `<m:oMath>`) and `<w:txbxContent>`.
@@ -355,8 +386,1246 @@ pub fn parse_story_blocks(
     )
 }
 
+/// Stateful single-pass `WordprocessingML` story parser decomposing container, paragraph,
+/// run, field, drawing, and table transitions into focused helpers (D26).
+#[allow(clippy::struct_excessive_bools)]
+struct StoryParser<'a, 'b> {
+    xml: &'a str,
+    part: &'a str,
+    part_rels: &'a PartRelationships,
+    budget: &'a mut XmlBudget,
+    story_ctx: &'a mut StoryContext<'b>,
+    require_document_root: bool,
+    in_subcontainer: bool,
+    seen_root: bool,
+    in_body: bool,
+    body_depth: Option<usize>,
+    root_blocks: Vec<WordBlock>,
+    root_pending_merge: Option<ParagraphState>,
+    para_ordinal: u32,
+    tables: Vec<TableFrame>,
+    sdts: Vec<SdtFrame>,
+    fields: Vec<FieldFrame>,
+    simple_field_toc_depth: Option<usize>,
+    simple_field_seq_depth: Option<usize>,
+    skip_subtree_depth: Option<usize>,
+    cur_para: Option<ParagraphState>,
+    in_ppr: bool,
+    in_ppr_rpr: bool,
+    in_ppr_num_pr: bool,
+    cur_ppr_num: NumPr,
+    cur_run: Option<RunState>,
+    cur_hyperlink: Option<HyperlinkState>,
+    cur_drawing: Option<DrawingState>,
+    capture: Option<RawCapture>,
+}
+
+impl<'a, 'b> StoryParser<'a, 'b> {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        xml: &'a str,
+        part: &'a str,
+        part_rels: &'a PartRelationships,
+        budget: &'a mut XmlBudget,
+        story_ctx: &'a mut StoryContext<'b>,
+        require_document_root: bool,
+        in_subcontainer: bool,
+    ) -> Self {
+        Self {
+            xml,
+            part,
+            part_rels,
+            budget,
+            story_ctx,
+            require_document_root,
+            in_subcontainer,
+            seen_root: false,
+            in_body: !require_document_root,
+            body_depth: None,
+            root_blocks: Vec::new(),
+            root_pending_merge: None,
+            para_ordinal: 0,
+            tables: Vec::new(),
+            sdts: Vec::new(),
+            fields: Vec::new(),
+            simple_field_toc_depth: None,
+            simple_field_seq_depth: None,
+            skip_subtree_depth: None,
+            cur_para: None,
+            in_ppr: false,
+            in_ppr_rpr: false,
+            in_ppr_num_pr: false,
+            cur_ppr_num: NumPr {
+                num_id: None,
+                ilvl: None,
+            },
+            cur_run: None,
+            cur_hyperlink: None,
+            cur_drawing: None,
+            capture: None,
+        }
+    }
+
+    fn run(mut self, initial_mc: McSnapshot) -> Result<Vec<WordBlock>> {
+        let mut reader = new_ns_reader(self.xml);
+        let mut ctx = XmlContext::with_mc_snapshot(initial_mc);
+
+        loop {
+            let pos_before = usize::try_from(reader.buffer_position()).unwrap_or(0);
+            let (ns, ev) = next_resolved_event(&mut reader, self.part, self.budget)?;
+            let pos_after = usize::try_from(reader.buffer_position()).unwrap_or(0);
+
+            match ev {
+                Event::Start(ref e) | Event::Empty(ref e) => {
+                    let is_empty = matches!(ev, Event::Empty(_));
+                    self.on_start_or_empty(&reader, &mut ctx, ns, e, is_empty, pos_before, pos_after)?;
+                }
+                Event::Text(_) | Event::CData(_) | Event::GeneralRef(_) => {
+                    self.on_text_event(&ctx, &ev)?;
+                }
+                Event::End(ref e) => {
+                    self.on_end_event(&mut ctx, ns, e, pos_before, pos_after)?;
+                }
+                Event::Eof => break,
+                _ => {}
+            }
+        }
+
+        // Main document XML MUST contain a `<w:document>` root (closes D24 empty main XML gap).
+        if self.require_document_root && !self.seen_root {
+            return Err(OoxmlError::XmlError {
+                part: self.part.to_owned(),
+                detail: "empty main document XML part (missing <w:document> root)".to_owned(),
+            });
+        }
+
+        // Release any unclosed row checkpoints cleanly on malformed XML before flushing.
+        for t in self.tables.iter_mut().rev() {
+            if let Some(cp) = t.cur_row_checkpoint.take() {
+                if t.cur_row.as_ref().is_some_and(|r| r.is_deleted) {
+                    self.story_ctx.restore_row(cp);
+                } else {
+                    self.story_ctx.commit_row(cp);
+                }
+            }
+        }
+
+        // Flush any trailing paragraph whose pilcrow was marked deleted at EOF.
+        flush_pending_merge(
+            &mut self.root_blocks,
+            &mut self.root_pending_merge,
+            &mut self.tables,
+            &mut self.para_ordinal,
+            self.story_ctx,
+        )?;
+
+        Ok(self.root_blocks)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn on_start_or_empty(
+        &mut self,
+        reader: &quick_xml::NsReader<&[u8]>,
+        ctx: &mut XmlContext,
+        ns: OoxmlNs,
+        e: &quick_xml::events::BytesStart<'_>,
+        is_empty: bool,
+        pos_before: usize,
+        pos_after: usize,
+    ) -> Result<()> {
+        // When capturing raw XML (`oMathPara`, `oMath`, or `txbxContent`), only track depth & budget.
+        if self.capture.is_some() {
+            let _ = ctx.on_element(reader, e, is_empty, self.part, self.budget)?;
+            return Ok(());
+        }
+
+        // Snapshot ancestor xmlns + MC BEFORE entering element in case we start a raw capture.
+        let parent_capture_env = if is_empty {
+            None
+        } else {
+            let local_raw = e.local_name();
+            let local_s = local_raw.as_ref();
+            if local_s == "oMathPara" || local_s == "oMath" || local_s == "txbxContent" {
+                Some((ctx.active_xmlns(), ctx.mc_snapshot()))
+            } else {
+                None
+            }
+        };
+
+        let action = ctx.on_element(reader, e, is_empty, self.part, self.budget)?;
+        let cur_depth = if is_empty { ctx.depth() + 1 } else { ctx.depth() };
+        if action != McAction::Process || self.skip_subtree_depth.is_some() {
+            return Ok(());
+        }
+
+        let local_name = e.local_name();
+        let local = local_name.as_ref();
+
+        if self.require_document_root && !self.seen_root {
+            self.seen_root = true;
+            if ns != OoxmlNs::Word || local != "document" {
+                return Err(OoxmlError::UnsupportedContentType(format!(
+                    "main XML root in '{}' is not WordprocessingML <w:document>",
+                    self.part
+                )));
+            }
+            return Ok(());
+        }
+
+        if self.require_document_root && !self.in_body {
+            if ns == OoxmlNs::Word && local == "body" && !is_empty {
+                self.in_body = true;
+                self.body_depth = Some(cur_depth);
+            }
+            return Ok(());
+        }
+
+        if self.try_start_capture(
+            ctx,
+            ns,
+            local,
+            is_empty,
+            cur_depth,
+            pos_before,
+            pos_after,
+            parent_capture_env,
+        ) {
+            return Ok(());
+        }
+
+        if self.try_handle_effective_skip(ns, local, is_empty, cur_depth) {
+            return Ok(());
+        }
+
+        let attrs = read_attrs(reader, e, self.part, self.budget)?;
+
+        if self.try_handle_sdt_start(ns, local, is_empty, cur_depth, &attrs) {
+            return Ok(());
+        }
+
+        if ns == OoxmlNs::Word && self.cur_para.is_none()
+            && self.handle_table_start(local, is_empty, cur_depth, &attrs)?
+        {
+            return Ok(());
+        }
+
+        if ns == OoxmlNs::Word && local == "p" && self.cur_para.is_none() {
+            let sub = self.in_subcontainer || !self.tables.is_empty();
+            let p = ParagraphState::new(cur_depth, sub);
+            if is_empty {
+                finish_paragraph(
+                    p,
+                    &mut self.root_blocks,
+                    &mut self.root_pending_merge,
+                    &mut self.tables,
+                    &mut self.para_ordinal,
+                    self.story_ctx,
+                )?;
+            } else {
+                self.cur_para = Some(p);
+            }
+            return Ok(());
+        }
+
+        if self.cur_para.is_some() {
+            if ns == OoxmlNs::Word && self.cur_run.is_none()
+                && self.handle_paragraph_child_start(local, is_empty, cur_depth, &attrs)
+            {
+                return Ok(());
+            }
+            if self.cur_run.is_some() {
+                self.handle_run_child_start(ns, local, is_empty, cur_depth, &attrs);
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_start_capture(
+        &mut self,
+        ctx: &XmlContext,
+        ns: OoxmlNs,
+        local: &str,
+        is_empty: bool,
+        cur_depth: usize,
+        pos_before: usize,
+        pos_after: usize,
+        parent_capture_env: Option<(HashMap<String, String>, McSnapshot)>,
+    ) -> bool {
+        if ns == OoxmlNs::Math && (local == "oMathPara" || local == "oMath") {
+            if !is_empty
+                && !is_in_field_instruction(&self.fields)
+                && !is_in_dynamic_toc(&self.fields, &self.sdts, self.simple_field_toc_depth)
+            {
+                let (active_xmlns, mc_snapshot) = parent_capture_env
+                    .unwrap_or_else(|| (ctx.active_xmlns(), ctx.mc_snapshot()));
+                self.capture = Some(RawCapture {
+                    kind: if local == "oMathPara" {
+                        CaptureKind::DisplayMathPara
+                    } else {
+                        CaptureKind::InlineOrStandaloneMath
+                    },
+                    depth: cur_depth,
+                    start_byte: pos_before,
+                    active_xmlns,
+                    mc_snapshot,
+                    is_floating: false,
+                });
+            } else if !is_empty {
+                self.skip_subtree_depth = Some(cur_depth);
+            }
+            return true;
+        }
+
+        if ns == OoxmlNs::Word && local == "txbxContent" {
+            if !is_empty
+                && !is_in_dynamic_toc(&self.fields, &self.sdts, self.simple_field_toc_depth)
+            {
+                let is_floating = self
+                    .cur_drawing
+                    .as_ref()
+                    .is_some_and(|d| d.placement == MediaPlacement::FloatingAnchor);
+                self.capture = Some(RawCapture {
+                    kind: CaptureKind::TextBoxContent,
+                    depth: cur_depth,
+                    start_byte: pos_after,
+                    active_xmlns: ctx.active_xmlns(),
+                    mc_snapshot: ctx.mc_snapshot(),
+                    is_floating,
+                });
+            } else if !is_empty {
+                self.skip_subtree_depth = Some(cur_depth);
+            }
+            return true;
+        }
+        false
+    }
+
+    /// Step 2 of the effective-view pipeline: distinguish property deletion markers
+    /// (`pPr/rPr/del`, `trPr/del`) from content revision deletions (`w:del`, `w:moveFrom`),
+    /// property history (`*PrChange`), OLE (`w:object`, `o:OLEObject`), ruby phonetic guide (`w:rt`),
+    /// and field metadata (`w:fldData`, `w:ffData`).
+    fn try_handle_effective_skip(
+        &mut self,
+        ns: OoxmlNs,
+        local: &str,
+        is_empty: bool,
+        cur_depth: usize,
+    ) -> bool {
+        if ns == OoxmlNs::Word {
+            if matches!(
+                local,
+                "rPrChange"
+                    | "pPrChange"
+                    | "tblPrChange"
+                    | "trPrChange"
+                    | "tcPrChange"
+                    | "sectPrChange"
+                    | "tblGridChange"
+                    | "object"
+                    | "moveFrom"
+                    | "rt"
+                    | "fldData"
+                    | "ffData"
+                    | "delText"
+            ) {
+                if !is_empty {
+                    self.skip_subtree_depth = Some(cur_depth);
+                }
+                return true;
+            }
+
+            if local == "del" {
+                if self.in_ppr_rpr {
+                    if let Some(p) = self.cur_para.as_mut() {
+                        p.para_mark_deleted = true;
+                    }
+                } else if self.tables.last().is_some_and(|t| t.in_tr_pr)
+                    && let Some(row) = self.tables.last_mut().and_then(|t| t.cur_row.as_mut())
+                {
+                    row.is_deleted = true;
+                }
+                if !is_empty {
+                    self.skip_subtree_depth = Some(cur_depth);
+                }
+                return true;
+            }
+        }
+
+        if ns == OoxmlNs::Office && local == "OLEObject" {
+            if !is_empty {
+                self.skip_subtree_depth = Some(cur_depth);
+            }
+            return true;
+        }
+        false
+    }
+
+    fn try_handle_sdt_start(
+        &mut self,
+        ns: OoxmlNs,
+        local: &str,
+        is_empty: bool,
+        cur_depth: usize,
+        attrs: &[XmlAttr],
+    ) -> bool {
+        if ns == OoxmlNs::Word && local == "sdt" && !is_empty {
+            self.sdts.push(SdtFrame {
+                depth: cur_depth,
+                in_pr: false,
+                is_toc: false,
+            });
+            return true;
+        }
+        if let Some(sdt) = self.sdts.last_mut() {
+            if ns == OoxmlNs::Word && local == "sdtPr" && !is_empty {
+                sdt.in_pr = true;
+                return true;
+            }
+            if sdt.in_pr {
+                if ns == OoxmlNs::Word
+                    && local == "docPartGallery"
+                    && let Some(val) = attr_val(attrs, OoxmlNs::Word, "val", true)
+                    && val.trim().eq_ignore_ascii_case("Table of Contents")
+                {
+                    sdt.is_toc = true;
+                }
+                return true;
+            }
+        }
+        false
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn handle_table_start(
+        &mut self,
+        local: &str,
+        is_empty: bool,
+        cur_depth: usize,
+        attrs: &[XmlAttr],
+    ) -> Result<bool> {
+        match local {
+            "tbl" if !is_empty => {
+                flush_pending_merge(
+                    &mut self.root_blocks,
+                    &mut self.root_pending_merge,
+                    &mut self.tables,
+                    &mut self.para_ordinal,
+                    self.story_ctx,
+                )?;
+                let tid = self.story_ctx.next_table_id;
+                self.story_ctx.next_table_id = self.story_ctx.next_table_id.saturating_add(1);
+                self.tables.push(TableFrame {
+                    depth: cur_depth,
+                    table_id: tid,
+                    declared_grid_cols: 0,
+                    rows: Vec::new(),
+                    cur_row: None,
+                    cur_row_checkpoint: None,
+                    in_tr_pr: false,
+                    cur_cell: None,
+                    in_tc_pr: false,
+                    pending_merge_para: None,
+                });
+                Ok(true)
+            }
+            "gridCol" if self.tables.last().is_some_and(|t| t.cur_row.is_none()) => {
+                if let Some(t) = self.tables.last_mut() {
+                    t.declared_grid_cols = t.declared_grid_cols.saturating_add(1);
+                }
+                Ok(true)
+            }
+            "tr" if self.tables.last().is_some_and(|t| t.cur_row.is_none()) && !is_empty => {
+                let cp = self.story_ctx.snapshot_row();
+                if let Some(t) = self.tables.last_mut() {
+                    t.cur_row_checkpoint = Some(cp);
+                    t.cur_row = Some(RawTableRow {
+                        is_header: false,
+                        is_deleted: false,
+                        grid_before: 0,
+                        grid_after: 0,
+                        cells: Vec::new(),
+                    });
+                }
+                Ok(true)
+            }
+            "trPr" if self.tables.last().is_some_and(|t| t.cur_row.is_some()) && !is_empty => {
+                if let Some(t) = self.tables.last_mut() {
+                    t.in_tr_pr = true;
+                }
+                Ok(true)
+            }
+            "tblHeader" if self.tables.last().is_some_and(|t| t.in_tr_pr) => {
+                if let Some(row) = self.tables.last_mut().and_then(|t| t.cur_row.as_mut()) {
+                    row.is_header = parse_on_off_attr(attrs, OoxmlNs::Word, "val");
+                }
+                Ok(true)
+            }
+            "gridBefore" if self.tables.last().is_some_and(|t| t.in_tr_pr) => {
+                if let (Some(row), Some(v)) = (
+                    self.tables.last_mut().and_then(|t| t.cur_row.as_mut()),
+                    attr_val(attrs, OoxmlNs::Word, "val", true)
+                        .and_then(|s| s.trim().parse::<u32>().ok()),
+                ) {
+                    let delta = v.saturating_sub(row.grid_before);
+                    if !row.is_deleted {
+                        self.story_ctx
+                            .charge_table_cells(usize::try_from(delta).unwrap_or(usize::MAX))?;
+                    }
+                    row.grid_before = v;
+                }
+                Ok(true)
+            }
+            "gridAfter" if self.tables.last().is_some_and(|t| t.in_tr_pr) => {
+                if let (Some(row), Some(v)) = (
+                    self.tables.last_mut().and_then(|t| t.cur_row.as_mut()),
+                    attr_val(attrs, OoxmlNs::Word, "val", true)
+                        .and_then(|s| s.trim().parse::<u32>().ok()),
+                ) {
+                    let delta = v.saturating_sub(row.grid_after);
+                    if !row.is_deleted {
+                        self.story_ctx
+                            .charge_table_cells(usize::try_from(delta).unwrap_or(usize::MAX))?;
+                    }
+                    row.grid_after = v;
+                }
+                Ok(true)
+            }
+            "tc" if self
+                .tables
+                .last()
+                .is_some_and(|t| t.cur_row.is_some() && t.cur_cell.is_none())
+                && !is_empty =>
+            {
+                if self
+                    .tables
+                    .last()
+                    .and_then(|t| t.cur_row.as_ref())
+                    .is_some_and(|r| r.is_deleted)
+                {
+                    self.skip_subtree_depth = Some(cur_depth);
+                    return Ok(true);
+                }
+                self.story_ctx.charge_table_cells(1)?;
+                if let Some(t) = self.tables.last_mut() {
+                    t.cur_cell = Some(RawTableCell {
+                        grid_span: 1,
+                        v_merge: None,
+                        blocks: Vec::new(),
+                    });
+                }
+                Ok(true)
+            }
+            "tcPr" if self.tables.last().is_some_and(|t| t.cur_cell.is_some()) && !is_empty => {
+                if let Some(t) = self.tables.last_mut() {
+                    t.in_tc_pr = true;
+                }
+                Ok(true)
+            }
+            "gridSpan" if self.tables.last().is_some_and(|t| t.in_tc_pr) => {
+                if let (Some(cell), Some(v)) = (
+                    self.tables.last_mut().and_then(|t| t.cur_cell.as_mut()),
+                    attr_val(attrs, OoxmlNs::Word, "val", true)
+                        .and_then(|s| s.trim().parse::<u32>().ok()),
+                ) {
+                    let effective = v.max(1);
+                    let delta = effective.saturating_sub(cell.grid_span);
+                    self.story_ctx
+                        .charge_table_cells(usize::try_from(delta).unwrap_or(usize::MAX))?;
+                    cell.grid_span = effective;
+                }
+                Ok(true)
+            }
+            "vMerge" if self.tables.last().is_some_and(|t| t.in_tc_pr) => {
+                if let Some(cell) = self.tables.last_mut().and_then(|t| t.cur_cell.as_mut()) {
+                    let vm = match attr_val(attrs, OoxmlNs::Word, "val", true) {
+                        Some("restart") => VMerge::Restart,
+                        _ => VMerge::Continue,
+                    };
+                    cell.v_merge = Some(vm);
+                }
+                Ok(true)
+            }
+            "cellDel" if self.tables.last().is_some_and(|t| t.in_tc_pr) => {
+                if !is_empty {
+                    self.skip_subtree_depth = Some(cur_depth);
+                }
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    fn handle_paragraph_child_start(
+        &mut self,
+        local: &str,
+        is_empty: bool,
+        cur_depth: usize,
+        attrs: &[XmlAttr],
+    ) -> bool {
+        match local {
+            "pPr" if !is_empty => {
+                self.in_ppr = true;
+                true
+            }
+            "pStyle" if self.in_ppr => {
+                if let (Some(p), Some(v)) = (
+                    self.cur_para.as_mut(),
+                    attr_val(attrs, OoxmlNs::Word, "val", true),
+                ) {
+                    p.style_id = Some(v.to_owned());
+                }
+                true
+            }
+            "outlineLvl" if self.in_ppr => {
+                if let (Some(p), Some(v)) = (
+                    self.cur_para.as_mut(),
+                    attr_val(attrs, OoxmlNs::Word, "val", true)
+                        .and_then(|s| s.trim().parse::<u8>().ok()),
+                ) {
+                    p.direct_outline_lvl = Some(v.min(9));
+                }
+                true
+            }
+            "numPr" if self.in_ppr && !is_empty => {
+                self.in_ppr_num_pr = true;
+                self.cur_ppr_num = NumPr {
+                    num_id: None,
+                    ilvl: None,
+                };
+                true
+            }
+            "numId" if self.in_ppr_num_pr => {
+                if let Some(v) = attr_val(attrs, OoxmlNs::Word, "val", true)
+                    .and_then(|s| s.trim().parse::<i64>().ok())
+                {
+                    self.cur_ppr_num.num_id = Some(v);
+                }
+                true
+            }
+            "ilvl" if self.in_ppr_num_pr => {
+                if let Some(v) = attr_val(attrs, OoxmlNs::Word, "val", true)
+                    .and_then(|s| s.trim().parse::<u8>().ok())
+                {
+                    self.cur_ppr_num.ilvl = Some(v);
+                }
+                true
+            }
+            "rPr" if self.in_ppr && !is_empty => {
+                self.in_ppr_rpr = true;
+                true
+            }
+            "fldSimple" if !is_empty => {
+                let instr = attr_val(attrs, OoxmlNs::Word, "instr", true).unwrap_or_default();
+                if is_toc_instruction(instr) && self.simple_field_toc_depth.is_none() {
+                    self.simple_field_toc_depth = Some(cur_depth);
+                }
+                if is_seq_instruction(instr) && self.simple_field_seq_depth.is_none() {
+                    self.simple_field_seq_depth = Some(cur_depth);
+                }
+                true
+            }
+            "hyperlink" if !is_empty && self.cur_hyperlink.is_none() => {
+                let rid = attr_val(attrs, OoxmlNs::Relationships, "id", false);
+                let url = rid
+                    .and_then(|id| self.part_rels.resolve_external_http_url(id))
+                    .map(str::to_owned);
+                let (start_byte, start_seq) = self
+                    .cur_para
+                    .as_mut()
+                    .map_or((0, 0), |p| (p.text.len(), p.alloc_seq()));
+                self.cur_hyperlink = Some(HyperlinkState {
+                    depth: cur_depth,
+                    url,
+                    start_byte,
+                    start_seq,
+                });
+                true
+            }
+            "r" if !is_empty => {
+                self.cur_run = Some(RunState {
+                    depth: cur_depth,
+                    ..RunState::default()
+                });
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn handle_drawing_child_start(
+        dr: &mut DrawingState,
+        ns: OoxmlNs,
+        local: &str,
+        is_empty: bool,
+        attrs: &[XmlAttr],
+    ) {
+        match (ns, local) {
+            (OoxmlNs::WpDrawing, "inline") => {
+                dr.placement = MediaPlacement::Inline;
+            }
+            (OoxmlNs::WpDrawing, "anchor") => {
+                dr.placement = MediaPlacement::FloatingAnchor;
+            }
+            (OoxmlNs::WpDrawing, "docPr") => {
+                if let Some(h) =
+                    attr_val(attrs, OoxmlNs::None, "hidden", true).and_then(parse_on_off_str)
+                {
+                    dr.hidden = h;
+                }
+                if let Some(d) = attr_val(attrs, OoxmlNs::None, "descr", true) {
+                    let t = d.trim();
+                    if !t.is_empty() {
+                        dr.alt_text = Some(t.to_owned());
+                    }
+                }
+                if let Some(t) = attr_val(attrs, OoxmlNs::None, "title", true) {
+                    let tr = t.trim();
+                    if !tr.is_empty() {
+                        dr.title = Some(tr.to_owned());
+                    }
+                }
+                if !is_empty {
+                    dr.in_doc_pr = true;
+                }
+            }
+            (OoxmlNs::Decorative, "decorative") if dr.in_doc_pr => {
+                dr.decorative = parse_on_off_attr(attrs, OoxmlNs::None, "val");
+            }
+            (OoxmlNs::DrawingMain, "graphicData") => {
+                if let Some(uri) = attr_val(attrs, OoxmlNs::None, "uri", true)
+                    && uri.to_ascii_lowercase().contains("/ole")
+                {
+                    dr.is_ole = true;
+                }
+            }
+            (OoxmlNs::DrawingMain, "blip") => {
+                if let Some(rid) = attr_val(attrs, OoxmlNs::Relationships, "embed", false) {
+                    dr.embed_rid = Some(rid.to_owned());
+                }
+            }
+            (OoxmlNs::Vml, "imagedata") => {
+                if let Some(rid) = attr_val(attrs, OoxmlNs::Relationships, "id", false)
+                    .or_else(|| attr_val(attrs, OoxmlNs::None, "relid", true))
+                {
+                    dr.embed_rid = Some(rid.to_owned());
+                }
+            }
+            (_, "oleObj") => {
+                dr.is_ole = true;
+            }
+            _ => {}
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn handle_run_child_start(
+        &mut self,
+        ns: OoxmlNs,
+        local: &str,
+        is_empty: bool,
+        cur_depth: usize,
+        attrs: &[XmlAttr],
+    ) {
+        if let Some(dr) = self.cur_drawing.as_mut() {
+            Self::handle_drawing_child_start(dr, ns, local, is_empty, attrs);
+            return;
+        }
+        if ns != OoxmlNs::Word {
+            return;
+        }
+        let Some(run) = self.cur_run.as_mut() else {
+            return;
+        };
+
+        let run_visible = |cur_para: Option<&ParagraphState>,
+                           run: &RunState,
+                           styles: &StyleSheet,
+                           fields: &[FieldFrame],
+                           sdts: &[SdtFrame],
+                           simple_field_toc_depth: Option<usize>| {
+            is_run_visible(
+                cur_para,
+                run,
+                styles,
+                fields,
+                sdts,
+                simple_field_toc_depth,
+            )
+        };
+
+        match local {
+            "rPr" if !is_empty => run.in_rpr = true,
+            "rStyle" if run.in_rpr => {
+                if let Some(v) = attr_val(attrs, OoxmlNs::Word, "val", true) {
+                    run.char_style_id = Some(v.to_owned());
+                }
+            }
+            "vanish" if run.in_rpr => {
+                run.direct_vanish = Some(parse_on_off_attr(attrs, OoxmlNs::Word, "val"));
+            }
+            // `<w:webHidden/>` is intentionally KEPT visible in print/paged view per v2.2 §3.3!
+            "fldChar" => {
+                if let Some(ft) = attr_val(attrs, OoxmlNs::Word, "fldCharType", true) {
+                    match ft {
+                        "begin" => self.fields.push(FieldFrame {
+                            in_result: false,
+                            instr: String::new(),
+                            is_toc: false,
+                            is_seq: false,
+                        }),
+                        "separate" => {
+                            if let Some(top) = self.fields.last_mut() {
+                                top.in_result = true;
+                                if is_toc_instruction(&top.instr) {
+                                    top.is_toc = true;
+                                }
+                                if is_seq_instruction(&top.instr) {
+                                    top.is_seq = true;
+                                }
+                            }
+                        }
+                        "end" => {
+                            let _ = self.fields.pop();
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            "instrText" if !is_empty => run.in_instr_text = true,
+            "t" if !is_empty => run.in_t = true,
+            "tab" => {
+                if run_visible(
+                    self.cur_para.as_ref(),
+                    run,
+                    self.story_ctx.styles,
+                    &self.fields,
+                    &self.sdts,
+                    self.simple_field_toc_depth,
+                ) && let Some(p) = self.cur_para.as_mut()
+                {
+                    p.text.push('\t');
+                }
+            }
+            "br" => {
+                if run_visible(
+                    self.cur_para.as_ref(),
+                    run,
+                    self.story_ctx.styles,
+                    &self.fields,
+                    &self.sdts,
+                    self.simple_field_toc_depth,
+                ) && let Some(p) = self.cur_para.as_mut()
+                {
+                    let br_type = attr_val(attrs, OoxmlNs::Word, "type", true);
+                    if matches!(br_type, Some("page" | "column")) {
+                        p.text.push('\u{000C}');
+                    } else {
+                        p.text.push('\n');
+                    }
+                }
+            }
+            "cr" => {
+                if run_visible(
+                    self.cur_para.as_ref(),
+                    run,
+                    self.story_ctx.styles,
+                    &self.fields,
+                    &self.sdts,
+                    self.simple_field_toc_depth,
+                ) && let Some(p) = self.cur_para.as_mut()
+                {
+                    p.text.push('\n');
+                }
+            }
+            "noBreakHyphen" => {
+                if run_visible(
+                    self.cur_para.as_ref(),
+                    run,
+                    self.story_ctx.styles,
+                    &self.fields,
+                    &self.sdts,
+                    self.simple_field_toc_depth,
+                ) && let Some(p) = self.cur_para.as_mut()
+                {
+                    p.text.push('-');
+                    p.has_non_formula_content = true;
+                }
+            }
+            // `<w:softHyphen/>` ignored per v2.2 §3.3.
+            "footnoteReference" => {
+                if run_visible(
+                    self.cur_para.as_ref(),
+                    run,
+                    self.story_ctx.styles,
+                    &self.fields,
+                    &self.sdts,
+                    self.simple_field_toc_depth,
+                ) && let (Some(p), Some(id)) = (
+                    self.cur_para.as_mut(),
+                    attr_val(attrs, OoxmlNs::Word, "id", true)
+                        .and_then(|s| s.trim().parse::<i64>().ok()),
+                ) {
+                    let para_byte_offset = p.text.len();
+                    let seq = p.alloc_seq();
+                    p.footnote_refs.push((
+                        WordNoteRef {
+                            id,
+                            para_byte_offset,
+                        },
+                        seq,
+                    ));
+                }
+            }
+            "endnoteReference" => {
+                if run_visible(
+                    self.cur_para.as_ref(),
+                    run,
+                    self.story_ctx.styles,
+                    &self.fields,
+                    &self.sdts,
+                    self.simple_field_toc_depth,
+                ) && let (Some(p), Some(id)) = (
+                    self.cur_para.as_mut(),
+                    attr_val(attrs, OoxmlNs::Word, "id", true)
+                        .and_then(|s| s.trim().parse::<i64>().ok()),
+                ) {
+                    let para_byte_offset = p.text.len();
+                    let seq = p.alloc_seq();
+                    p.endnote_refs.push((
+                        WordNoteRef {
+                            id,
+                            para_byte_offset,
+                        },
+                        seq,
+                    ));
+                }
+            }
+            "drawing" | "pict" if !is_empty => {
+                if run_visible(
+                    self.cur_para.as_ref(),
+                    run,
+                    self.story_ctx.styles,
+                    &self.fields,
+                    &self.sdts,
+                    self.simple_field_toc_depth,
+                ) {
+                    self.cur_drawing = Some(DrawingState {
+                        depth: cur_depth,
+                        placement: if local == "pict" {
+                            MediaPlacement::Vml
+                        } else {
+                            MediaPlacement::Inline
+                        },
+                        hidden: false,
+                        decorative: false,
+                        is_ole: false,
+                        alt_text: None,
+                        title: None,
+                        embed_rid: None,
+                        in_doc_pr: false,
+                    });
+                } else {
+                    self.skip_subtree_depth = Some(cur_depth);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn on_text_event(&mut self, ctx: &XmlContext, ev: &Event<'_>) -> Result<()> {
+        if self.capture.is_some()
+            || ctx.is_skipping()
+            || self.skip_subtree_depth.is_some()
+            || !self.in_body
+        {
+            return Ok(());
+        }
+        if let Some(run) = self.cur_run.as_ref() {
+            if run.in_instr_text {
+                if let Some(s) = decode_text_event(ev, self.part)?
+                    && let Some(top) = self.fields.last_mut()
+                {
+                    top.instr.push_str(&s);
+                }
+            } else if run.in_t
+                && is_run_visible(
+                    self.cur_para.as_ref(),
+                    run,
+                    self.story_ctx.styles,
+                    &self.fields,
+                    &self.sdts,
+                    self.simple_field_toc_depth,
+                )
+                && let Some(s) = decode_text_event(ev, self.part)?
+                && let Some(p) = self.cur_para.as_mut()
+            {
+                if !s.trim().is_empty() {
+                    p.has_non_formula_content = true;
+                    if self.fields.iter().any(|f| f.is_seq && f.in_result)
+                        || self.simple_field_seq_depth.is_some()
+                    {
+                        p.has_seq_field = true;
+                    }
+                }
+                p.text.push_str(&s);
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn on_end_event(
+        &mut self,
+        ctx: &mut XmlContext,
+        ns: OoxmlNs,
+        e: &quick_xml::events::BytesEnd<'_>,
+        pos_before: usize,
+        pos_after: usize,
+    ) -> Result<()> {
+        let ending_depth = ctx.depth();
+
+        // Finish active raw capture if returning to its start depth.
+        if let Some(cap) = self.capture.as_ref() {
+            let cap_depth = cap.depth;
+            let _ = ctx.on_end();
+            if ending_depth == cap_depth
+                && let Some(done) = self.capture.take()
+            {
+                handle_raw_capture(
+                    done,
+                    pos_before,
+                    pos_after,
+                    self.xml,
+                    self.part,
+                    self.part_rels,
+                    self.budget,
+                    self.story_ctx,
+                    self.cur_para.as_mut(),
+                )?;
+            }
+            return Ok(());
+        }
+
+        let active = ctx.on_end();
+        if let Some(skip_d) = self.skip_subtree_depth {
+            if ending_depth <= skip_d {
+                self.skip_subtree_depth = None;
+            }
+            return Ok(());
+        }
+        if !active {
+            return Ok(());
+        }
+
+        if let Some(bd) = self.body_depth
+            && ending_depth == bd
+        {
+            self.in_body = false;
+            self.body_depth = None;
+            return Ok(());
+        }
+
+        if let Some(sf_d) = self.simple_field_toc_depth
+            && ending_depth == sf_d
+        {
+            self.simple_field_toc_depth = None;
+        }
+        if let Some(sf_d) = self.simple_field_seq_depth
+            && ending_depth == sf_d
+        {
+            self.simple_field_seq_depth = None;
+        }
+
+        let local_name = e.local_name();
+        let local = local_name.as_ref();
+
+        if let Some(sdt) = self.sdts.last_mut() {
+            if ending_depth == sdt.depth {
+                self.sdts.pop();
+                return Ok(());
+            }
+            if sdt.in_pr && ns == OoxmlNs::Word && local == "sdtPr" {
+                sdt.in_pr = false;
+                return Ok(());
+            }
+            if sdt.in_pr {
+                return Ok(());
+            }
+        }
+
+        if let Some(dr) = self.cur_drawing.as_mut() {
+            if ns == OoxmlNs::WpDrawing && local == "docPr" {
+                dr.in_doc_pr = false;
+            }
+            if ending_depth == dr.depth
+                && let Some(done_dr) = self.cur_drawing.take()
+            {
+                finalize_drawing(
+                    done_dr,
+                    self.part_rels,
+                    self.cur_para.as_mut(),
+                    self.in_subcontainer || !self.tables.is_empty(),
+                    self.story_ctx,
+                )?;
+            }
+            return Ok(());
+        }
+
+        if let Some(run) = self.cur_run.as_mut() {
+            if ending_depth == run.depth {
+                self.cur_run = None;
+                return Ok(());
+            }
+            if ns == OoxmlNs::Word {
+                match local {
+                    "rPr" => run.in_rpr = false,
+                    "t" => run.in_t = false,
+                    "instrText" => run.in_instr_text = false,
+                    _ => {}
+                }
+            }
+            return Ok(());
+        }
+
+        if let Some(hl) = self.cur_hyperlink.as_ref()
+            && ending_depth == hl.depth
+        {
+            if let Some(done_hl) = self.cur_hyperlink.take()
+                && let (Some(url), Some(p)) = (done_hl.url, self.cur_para.as_mut())
+            {
+                let end_byte = p.text.len();
+                let end_seq = p.alloc_seq();
+                if end_byte > done_hl.start_byte || end_seq > done_hl.start_seq {
+                    p.hyperlinks.push(SequencedHyperlink {
+                        link: WordHyperlink {
+                            text_range: (done_hl.start_byte, end_byte),
+                            url,
+                        },
+                        start_seq: done_hl.start_seq,
+                        end_seq,
+                    });
+                }
+            }
+            return Ok(());
+        }
+
+        if let Some(p) = self.cur_para.as_mut() {
+            if ending_depth == p.depth {
+                self.in_ppr = false;
+                self.in_ppr_rpr = false;
+                self.in_ppr_num_pr = false;
+                if let Some(done_p) = self.cur_para.take() {
+                    finish_paragraph(
+                        done_p,
+                        &mut self.root_blocks,
+                        &mut self.root_pending_merge,
+                        &mut self.tables,
+                        &mut self.para_ordinal,
+                        self.story_ctx,
+                    )?;
+                }
+                return Ok(());
+            }
+            if ns == OoxmlNs::Word {
+                match local {
+                    "numPr" if self.in_ppr_num_pr => {
+                        self.in_ppr_num_pr = false;
+                        p.direct_num_pr = Some(self.cur_ppr_num);
+                    }
+                    "rPr" if self.in_ppr_rpr => self.in_ppr_rpr = false,
+                    "pPr" if self.in_ppr => {
+                        self.in_ppr = false;
+                        self.in_ppr_rpr = false;
+                        self.in_ppr_num_pr = false;
+                    }
+                    _ => {}
+                }
+            }
+            return Ok(());
+        }
+
+        self.handle_table_end(ns, local, ending_depth)
+    }
+
+    fn handle_table_end(&mut self, ns: OoxmlNs, local: &str, ending_depth: usize) -> Result<()> {
+        let Some(t) = self.tables.last_mut() else {
+            return Ok(());
+        };
+        if ending_depth == t.depth {
+            if let Some(mut done_t) = self.tables.pop() {
+                if let Some(cp) = done_t.cur_row_checkpoint.take() {
+                    if done_t.cur_row.as_ref().is_some_and(|r| r.is_deleted) {
+                        self.story_ctx.restore_row(cp);
+                    } else {
+                        self.story_ctx.commit_row(cp);
+                    }
+                }
+                if let Some(pm) = done_t.pending_merge_para.take()
+                    && let Some(cell) = done_t.cur_cell.as_mut()
+                {
+                    emit_paragraph_into(pm, &mut cell.blocks, &mut self.para_ordinal, self.story_ctx)?;
+                }
+                let resolved = finalize_table(
+                    done_t.table_id,
+                    done_t.declared_grid_cols,
+                    None,
+                    done_t.rows,
+                    self.story_ctx.limits.max_table_cells,
+                )?;
+                if let Some(parent_cell) = self.tables.last_mut().and_then(|pt| pt.cur_cell.as_mut()) {
+                    parent_cell.blocks.push(WordBlock::Table(resolved));
+                } else {
+                    self.root_blocks.push(WordBlock::Table(resolved));
+                }
+            }
+            return Ok(());
+        }
+        if ns == OoxmlNs::Word {
+            match local {
+                "tcPr" => t.in_tc_pr = false,
+                "tc" => {
+                    if let Some(pm) = t.pending_merge_para.take()
+                        && let Some(cell) = t.cur_cell.as_mut()
+                    {
+                        emit_paragraph_into(
+                            pm,
+                            &mut cell.blocks,
+                            &mut self.para_ordinal,
+                            self.story_ctx,
+                        )?;
+                    }
+                    if let (Some(cell), Some(row)) = (t.cur_cell.take(), t.cur_row.as_mut()) {
+                        row.cells.push(cell);
+                    }
+                }
+                "trPr" => t.in_tr_pr = false,
+                "tr" => {
+                    let cp = t.cur_row_checkpoint.take();
+                    if let Some(row) = t.cur_row.take() {
+                        if row.is_deleted {
+                            if let Some(cp) = cp {
+                                self.story_ctx.restore_row(cp);
+                            }
+                        } else {
+                            if let Some(cp) = cp {
+                                self.story_ctx.commit_row(cp);
+                            }
+                            t.rows.push(row);
+                        }
+                    } else if let Some(cp) = cp {
+                        self.story_ctx.commit_row(cp);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Parse a `WordprocessingML` XML story seeded with inherited Markup Compatibility declarations.
-#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 pub fn parse_story_blocks_with_mc(
     xml: &str,
     part: &str,
@@ -367,1052 +1636,16 @@ pub fn parse_story_blocks_with_mc(
     in_subcontainer: bool,
     initial_mc: McSnapshot,
 ) -> Result<Vec<WordBlock>> {
-    let mut reader = new_ns_reader(xml);
-    let mut ctx = XmlContext::with_mc_snapshot(initial_mc);
-
-    let mut seen_root = false;
-    let mut in_body = !require_document_root;
-    let mut body_depth: Option<usize> = None;
-
-    let mut root_blocks: Vec<WordBlock> = Vec::new();
-    let mut root_pending_merge: Option<ParagraphState> = None;
-    let mut para_ordinal = 0u32;
-
-    // Stacked containers
-    let mut tables: Vec<TableFrame> = Vec::new();
-    let mut sdts: Vec<SdtFrame> = Vec::new();
-    let mut fields: Vec<FieldFrame> = Vec::new();
-    let mut simple_field_toc_depth: Option<usize> = None;
-    let mut simple_field_seq_depth: Option<usize> = None;
-
-    // Subtree skip markers (separate from MC skip!)
-    // Covers: content revision deletions (`w:del`, `w:moveFrom`), property-change history (`*PrChange`),
-    // `<w:object>` (OLE attachments + VML preview icons), `<w:rt>` (ruby phonetic guide), `<w:fldData>`, `<w:ffData>`.
-    let mut skip_subtree_depth: Option<usize> = None;
-
-    // Paragraph & inline states
-    let mut cur_para: Option<ParagraphState> = None;
-    let mut in_ppr = false;
-    let mut in_ppr_rpr = false;
-    let mut in_ppr_num_pr = false;
-    let mut cur_ppr_num = NumPr {
-        num_id: None,
-        ilvl: None,
-    };
-    let mut cur_run: Option<RunState> = None;
-    let mut cur_hyperlink: Option<HyperlinkState> = None;
-    let mut cur_drawing: Option<DrawingState> = None;
-
-    let mut capture: Option<RawCapture> = None;
-
-    loop {
-        let pos_before = usize::try_from(reader.buffer_position()).unwrap_or(0);
-        let (ns, ev) = next_resolved_event(&mut reader, part, budget)?;
-        let pos_after = usize::try_from(reader.buffer_position()).unwrap_or(0);
-
-        match ev {
-            Event::Start(ref e) | Event::Empty(ref e) => {
-                let is_empty = matches!(ev, Event::Empty(_));
-
-                // When capturing raw XML (`oMathPara`, `oMath`, or `txbxContent`), only track depth & budget.
-                if let Some(ref cap) = capture {
-                    let action = ctx.on_element(&reader, e, is_empty, part, budget)?;
-                    let _ = (cap, action);
-                    continue;
-                }
-
-                // Snapshot ancestor xmlns + MC BEFORE entering element in case we start a raw capture.
-                let parent_capture_env = if is_empty {
-                    None
-                } else {
-                    let local_raw = e.local_name();
-                    let local_s = local_raw.as_ref();
-                    if local_s == "oMathPara" || local_s == "oMath" || local_s == "txbxContent" {
-                        Some((ctx.active_xmlns(), ctx.mc_snapshot()))
-                    } else {
-                        None
-                    }
-                };
-
-                let action = ctx.on_element(&reader, e, is_empty, part, budget)?;
-                let cur_depth = if is_empty { ctx.depth() + 1 } else { ctx.depth() };
-
-                if action != McAction::Process {
-                    continue;
-                }
-                if skip_subtree_depth.is_some() {
-                    continue;
-                }
-
-                let local_name = e.local_name();
-                let local = local_name.as_ref();
-
-                // Root validation for main document part.
-                if require_document_root && !seen_root {
-                    seen_root = true;
-                    if ns != OoxmlNs::Word || local != "document" {
-                        return Err(OoxmlError::UnsupportedContentType(format!(
-                            "main XML root in '{part}' is not WordprocessingML <w:document>"
-                        )));
-                    }
-                    continue;
-                }
-
-                if require_document_root && !in_body {
-                    if ns == OoxmlNs::Word && local == "body" && !is_empty {
-                        in_body = true;
-                        body_depth = Some(cur_depth);
-                    }
-                    continue;
-                }
-
-                // --- Math capture (`<m:oMathPara>` and `<m:oMath>`) ---
-                if ns == OoxmlNs::Math && (local == "oMathPara" || local == "oMath") {
-                    if !is_empty
-                        && !is_in_field_instruction(&fields)
-                        && !is_in_dynamic_toc(&fields, &sdts, simple_field_toc_depth)
-                    {
-                        let (active_xmlns, mc_snapshot) = parent_capture_env
-                            .unwrap_or_else(|| (ctx.active_xmlns(), ctx.mc_snapshot()));
-                        capture = Some(RawCapture {
-                            kind: if local == "oMathPara" {
-                                CaptureKind::DisplayMathPara
-                            } else {
-                                CaptureKind::InlineOrStandaloneMath
-                            },
-                            depth: cur_depth,
-                            start_byte: pos_before,
-                            active_xmlns,
-                            mc_snapshot,
-                            is_floating: false,
-                        });
-                    } else if !is_empty {
-                        skip_subtree_depth = Some(cur_depth);
-                    }
-                    continue;
-                }
-
-                // --- TextBox capture (`<w:txbxContent>`) ---
-                if ns == OoxmlNs::Word && local == "txbxContent" {
-                    if !is_empty && !is_in_dynamic_toc(&fields, &sdts, simple_field_toc_depth) {
-                        let is_floating = cur_drawing
-                            .as_ref()
-                            .is_some_and(|d| d.placement == MediaPlacement::FloatingAnchor);
-                        capture = Some(RawCapture {
-                            kind: CaptureKind::TextBoxContent,
-                            depth: cur_depth,
-                            start_byte: pos_after,
-                            active_xmlns: ctx.active_xmlns(),
-                            mc_snapshot: ctx.mc_snapshot(),
-                            is_floating,
-                        });
-                    } else if !is_empty {
-                        skip_subtree_depth = Some(cur_depth);
-                    }
-                    continue;
-                }
-
-                // --- Step 2: Distinguish property deletion markers from content deletion containers! ---
-                if ns == OoxmlNs::Word {
-                    // Property-change history & OLE & ruby phonetic guide & field metadata: always skip subtree!
-                    if matches!(
-                        local,
-                        "rPrChange"
-                            | "pPrChange"
-                            | "tblPrChange"
-                            | "trPrChange"
-                            | "tcPrChange"
-                            | "sectPrChange"
-                            | "tblGridChange"
-                            | "object"
-                            | "moveFrom"
-                            | "rt"
-                            | "fldData"
-                            | "ffData"
-                    ) {
-                        if !is_empty {
-                            skip_subtree_depth = Some(cur_depth);
-                        }
-                        continue;
-                    }
-
-                    // `<w:del>` has THREE distinct OOXML meanings depending on parent context!
-                    if local == "del" {
-                        if in_ppr_rpr {
-                            // (a) Deleted paragraph mark (`<w:pPr>/<w:rPr>/<w:del/>`): KEEP marker for paragraph merge!
-                            if let Some(p) = cur_para.as_mut() {
-                                p.para_mark_deleted = true;
-                            }
-                            if !is_empty {
-                                skip_subtree_depth = Some(cur_depth);
-                            }
-                            continue;
-                        }
-                        if tables.last().is_some_and(|t| t.in_tr_pr) {
-                            // (b) Deleted table row (`<w:trPr>/<w:del/>`): mark row deleted!
-                            if let Some(row) = tables.last_mut().and_then(|t| t.cur_row.as_mut()) {
-                                row.is_deleted = true;
-                            }
-                            if !is_empty {
-                                skip_subtree_depth = Some(cur_depth);
-                            }
-                            continue;
-                        }
-                        // (c) Content revision deletion container (`<w:del><w:r><w:delText>...`): skip entire subtree!
-                        if !is_empty {
-                            skip_subtree_depth = Some(cur_depth);
-                        }
-                        continue;
-                    }
-
-                    if local == "delText" {
-                        if !is_empty {
-                            skip_subtree_depth = Some(cur_depth);
-                        }
-                        continue;
-                    }
-                }
-
-                // Skip embedded `<o:OLEObject>` defensively if ever outside `<w:object>`.
-                if ns == OoxmlNs::Office && local == "OLEObject" {
-                    if !is_empty {
-                        skip_subtree_depth = Some(cur_depth);
-                    }
-                    continue;
-                }
-
-                let attrs = read_attrs(&reader, e, part, budget)?;
-
-                // --- Content Controls (`<w:sdt>` / `<w:sdtPr>` / `docPartGallery`) ---
-                if ns == OoxmlNs::Word && local == "sdt" && !is_empty {
-                    sdts.push(SdtFrame {
-                        depth: cur_depth,
-                        in_pr: false,
-                        is_toc: false,
-                    });
-                    continue;
-                }
-                if let Some(sdt) = sdts.last_mut() {
-                    if ns == OoxmlNs::Word && local == "sdtPr" && !is_empty {
-                        sdt.in_pr = true;
-                        continue;
-                    }
-                    if sdt.in_pr {
-                        if ns == OoxmlNs::Word && local == "docPartGallery"
-                            && let Some(val) = attr_val(&attrs, OoxmlNs::Word, "val", true)
-                                && val.trim().eq_ignore_ascii_case("Table of Contents") {
-                                    sdt.is_toc = true;
-                                }
-                        continue;
-                    }
-                }
-
-                // --- Tables (`<w:tbl>`, `<w:tblGrid>`, `<w:tr>`, `<w:trPr>`, `<w:tc>`, `<w:tcPr>`) ---
-                if ns == OoxmlNs::Word && cur_para.is_none() {
-                    match local {
-                        "tbl" if !is_empty => {
-                            // Flush any pending merged paragraph before entering a table!
-                            flush_pending_merge(
-                                &mut root_blocks,
-                                &mut root_pending_merge,
-                                &mut tables,
-                                &mut para_ordinal,
-                                story_ctx,
-                            )?;
-                            let tid = story_ctx.next_table_id;
-                            story_ctx.next_table_id = story_ctx.next_table_id.saturating_add(1);
-                            tables.push(TableFrame {
-                                depth: cur_depth,
-                                table_id: tid,
-                                declared_grid_cols: 0,
-                                rows: Vec::new(),
-                                cur_row: None,
-                                cur_row_checkpoint: None,
-                                in_tr_pr: false,
-                                cur_cell: None,
-                                in_tc_pr: false,
-                                pending_merge_para: None,
-                            });
-                            continue;
-                        }
-                        "gridCol" if tables.last().is_some_and(|t| t.cur_row.is_none()) => {
-                            if let Some(t) = tables.last_mut() {
-                                t.declared_grid_cols = t.declared_grid_cols.saturating_add(1);
-                            }
-                            continue;
-                        }
-                        "tr" if tables.last().is_some_and(|t| t.cur_row.is_none()) && !is_empty => {
-                            let cp = story_ctx.snapshot_row();
-                            if let Some(t) = tables.last_mut() {
-                                t.cur_row_checkpoint = Some(cp);
-                                t.cur_row = Some(RawTableRow {
-                                    is_header: false,
-                                    is_deleted: false,
-                                    grid_before: 0,
-                                    grid_after: 0,
-                                    cells: Vec::new(),
-                                });
-                            }
-                            continue;
-                        }
-                        "trPr" if tables.last().is_some_and(|t| t.cur_row.is_some()) && !is_empty => {
-                            if let Some(t) = tables.last_mut() {
-                                t.in_tr_pr = true;
-                            }
-                            continue;
-                        }
-                        "tblHeader" if tables.last().is_some_and(|t| t.in_tr_pr) => {
-                            if let Some(row) = tables.last_mut().and_then(|t| t.cur_row.as_mut()) {
-                                row.is_header = parse_on_off_attr(&attrs, OoxmlNs::Word, "val");
-                            }
-                            continue;
-                        }
-                        "gridBefore" if tables.last().is_some_and(|t| t.in_tr_pr) => {
-                            if let (Some(row), Some(v)) = (
-                                tables.last_mut().and_then(|t| t.cur_row.as_mut()),
-                                attr_val(&attrs, OoxmlNs::Word, "val", true)
-                                    .and_then(|s| s.trim().parse::<u32>().ok()),
-                            ) {
-                                let delta = v.saturating_sub(row.grid_before);
-                                if !row.is_deleted {
-                                    story_ctx.charge_table_cells(
-                                        usize::try_from(delta).unwrap_or(usize::MAX),
-                                    )?;
-                                }
-                                row.grid_before = v;
-                            }
-                            continue;
-                        }
-                        "gridAfter" if tables.last().is_some_and(|t| t.in_tr_pr) => {
-                            if let (Some(row), Some(v)) = (
-                                tables.last_mut().and_then(|t| t.cur_row.as_mut()),
-                                attr_val(&attrs, OoxmlNs::Word, "val", true)
-                                    .and_then(|s| s.trim().parse::<u32>().ok()),
-                            ) {
-                                let delta = v.saturating_sub(row.grid_after);
-                                if !row.is_deleted {
-                                    story_ctx.charge_table_cells(
-                                        usize::try_from(delta).unwrap_or(usize::MAX),
-                                    )?;
-                                }
-                                row.grid_after = v;
-                            }
-                            continue;
-                        }
-                        "tc" if tables.last().is_some_and(|t| t.cur_row.is_some() && t.cur_cell.is_none())
-                            && !is_empty =>
-                        {
-                            // Deleted table rows (`<w:trPr>/<w:del/>`) must have zero side effects
-                            // on numbering, media, or cell budgets (D12).
-                            if tables
-                                .last()
-                                .and_then(|t| t.cur_row.as_ref())
-                                .is_some_and(|r| r.is_deleted)
-                            {
-                                skip_subtree_depth = Some(cur_depth);
-                                continue;
-                            }
-                            story_ctx.charge_table_cells(1)?;
-                            if let Some(t) = tables.last_mut() {
-                                t.cur_cell = Some(RawTableCell {
-                                    grid_span: 1,
-                                    v_merge: None,
-                                    blocks: Vec::new(),
-                                });
-                            }
-                            continue;
-                        }
-                        "tcPr" if tables.last().is_some_and(|t| t.cur_cell.is_some()) && !is_empty => {
-                            if let Some(t) = tables.last_mut() {
-                                t.in_tc_pr = true;
-                            }
-                            continue;
-                        }
-                        "gridSpan" if tables.last().is_some_and(|t| t.in_tc_pr) => {
-                            if let (Some(cell), Some(v)) = (
-                                tables.last_mut().and_then(|t| t.cur_cell.as_mut()),
-                                attr_val(&attrs, OoxmlNs::Word, "val", true)
-                                    .and_then(|s| s.trim().parse::<u32>().ok()),
-                            ) {
-                                let effective = v.max(1);
-                                let delta = effective.saturating_sub(cell.grid_span);
-                                story_ctx.charge_table_cells(
-                                    usize::try_from(delta).unwrap_or(usize::MAX),
-                                )?;
-                                cell.grid_span = effective;
-                            }
-                            continue;
-                        }
-                        "vMerge" if tables.last().is_some_and(|t| t.in_tc_pr) => {
-                            if let Some(cell) = tables.last_mut().and_then(|t| t.cur_cell.as_mut())
-                            {
-                                let vm = match attr_val(&attrs, OoxmlNs::Word, "val", true) {
-                                    Some("restart") => VMerge::Restart,
-                                    _ => VMerge::Continue,
-                                };
-                                cell.v_merge = Some(vm);
-                            }
-                            continue;
-                        }
-                        "cellDel" if tables.last().is_some_and(|t| t.in_tc_pr) => {
-                            if !is_empty {
-                                skip_subtree_depth = Some(cur_depth);
-                            }
-                            continue;
-                        }
-                        _ => {}
-                    }
-                }
-
-                // --- Paragraph start (`<w:p>`) ---
-                if ns == OoxmlNs::Word && local == "p" && cur_para.is_none() {
-                    let sub = in_subcontainer || !tables.is_empty();
-                    let p = ParagraphState::new(cur_depth, sub);
-                    if is_empty {
-                        finish_paragraph(
-                            p,
-                            &mut root_blocks,
-                            &mut root_pending_merge,
-                            &mut tables,
-                            &mut para_ordinal,
-                            story_ctx,
-                        )?;
-                    } else {
-                        cur_para = Some(p);
-                    }
-                    continue;
-                }
-
-                // --- Inside a paragraph ---
-                if cur_para.is_some() {
-                    // Paragraph properties (`<w:pPr>`).
-                    if ns == OoxmlNs::Word && cur_run.is_none() {
-                        match local {
-                            "pPr" if !is_empty => {
-                                in_ppr = true;
-                                continue;
-                            }
-                            "pStyle" if in_ppr => {
-                                if let (Some(p), Some(v)) = (
-                                    cur_para.as_mut(),
-                                    attr_val(&attrs, OoxmlNs::Word, "val", true),
-                                ) {
-                                    p.style_id = Some(v.to_owned());
-                                }
-                                continue;
-                            }
-                            "outlineLvl" if in_ppr => {
-                                if let (Some(p), Some(v)) = (
-                                    cur_para.as_mut(),
-                                    attr_val(&attrs, OoxmlNs::Word, "val", true)
-                                        .and_then(|s| s.trim().parse::<u8>().ok()),
-                                ) {
-                                    p.direct_outline_lvl = Some(v.min(9));
-                                }
-                                continue;
-                            }
-                            "numPr" if in_ppr && !is_empty => {
-                                in_ppr_num_pr = true;
-                                cur_ppr_num = NumPr {
-                                    num_id: None,
-                                    ilvl: None,
-                                };
-                                continue;
-                            }
-                            "numId" if in_ppr_num_pr => {
-                                if let Some(v) = attr_val(&attrs, OoxmlNs::Word, "val", true)
-                                    .and_then(|s| s.trim().parse::<i64>().ok())
-                                {
-                                    cur_ppr_num.num_id = Some(v);
-                                }
-                                continue;
-                            }
-                            "ilvl" if in_ppr_num_pr => {
-                                if let Some(v) = attr_val(&attrs, OoxmlNs::Word, "val", true)
-                                    .and_then(|s| s.trim().parse::<u8>().ok())
-                                {
-                                    cur_ppr_num.ilvl = Some(v);
-                                }
-                                continue;
-                            }
-                            "rPr" if in_ppr && !is_empty => {
-                                in_ppr_rpr = true;
-                                continue;
-                            }
-                            "fldSimple" if !is_empty => {
-                                let instr = attr_val(&attrs, OoxmlNs::Word, "instr", true)
-                                    .unwrap_or_default();
-                                if is_toc_instruction(instr) && simple_field_toc_depth.is_none() {
-                                    simple_field_toc_depth = Some(cur_depth);
-                                }
-                                if is_seq_instruction(instr) && simple_field_seq_depth.is_none() {
-                                    simple_field_seq_depth = Some(cur_depth);
-                                }
-                                continue;
-                            }
-                            "hyperlink" if !is_empty && cur_hyperlink.is_none() => {
-                                let rid = attr_val(&attrs, OoxmlNs::Relationships, "id", false);
-                                let url = rid
-                                    .and_then(|id| part_rels.resolve_external_http_url(id))
-                                    .map(str::to_owned);
-                                let start_byte = cur_para.as_ref().map_or(0, |p| p.text.len());
-                                cur_hyperlink = Some(HyperlinkState {
-                                    depth: cur_depth,
-                                    url,
-                                    start_byte,
-                                });
-                                continue;
-                            }
-                            "r" if !is_empty => {
-                                cur_run = Some(RunState {
-                                    depth: cur_depth,
-                                    ..RunState::default()
-                                });
-                                continue;
-                            }
-                            _ => {}
-                        }
-                    }
-
-                    // --- Inside a run (`<w:r>`) ---
-                    if let Some(run) = cur_run.as_mut() {
-                        // Drawing / VML elements inside run
-                        if let Some(dr) = cur_drawing.as_mut() {
-                            match (ns, local) {
-                                (OoxmlNs::WpDrawing, "inline") => {
-                                    dr.placement = MediaPlacement::Inline;
-                                }
-                                (OoxmlNs::WpDrawing, "anchor") => {
-                                    dr.placement = MediaPlacement::FloatingAnchor;
-                                }
-                                (OoxmlNs::WpDrawing, "docPr") => {
-                                    if let Some(h) = attr_val(&attrs, OoxmlNs::None, "hidden", true)
-                                        .and_then(parse_on_off_str)
-                                    {
-                                        dr.hidden = h;
-                                    }
-                                    if let Some(d) = attr_val(&attrs, OoxmlNs::None, "descr", true) {
-                                        let t = d.trim();
-                                        if !t.is_empty() {
-                                            dr.alt_text = Some(t.to_owned());
-                                        }
-                                    }
-                                    if let Some(t) = attr_val(&attrs, OoxmlNs::None, "title", true) {
-                                        let tr = t.trim();
-                                        if !tr.is_empty() {
-                                            dr.title = Some(tr.to_owned());
-                                        }
-                                    }
-                                    if !is_empty {
-                                        dr.in_doc_pr = true;
-                                    }
-                                }
-                                (OoxmlNs::Decorative, "decorative") if dr.in_doc_pr => {
-                                    dr.decorative = parse_on_off_attr(&attrs, OoxmlNs::None, "val");
-                                }
-                                (OoxmlNs::DrawingMain, "graphicData") => {
-                                    if let Some(uri) = attr_val(&attrs, OoxmlNs::None, "uri", true)
-                                        && uri.to_ascii_lowercase().contains("/ole") {
-                                            dr.is_ole = true;
-                                        }
-                                }
-                                (OoxmlNs::DrawingMain, "blip") => {
-                                    // Embedded picture only (`r:embed`); skip external `r:link` per v2.2 §3.3!
-                                    if let Some(rid) =
-                                        attr_val(&attrs, OoxmlNs::Relationships, "embed", false)
-                                    {
-                                        dr.embed_rid = Some(rid.to_owned());
-                                    }
-                                }
-                                (OoxmlNs::Vml, "imagedata") => {
-                                    if let Some(rid) =
-                                        attr_val(&attrs, OoxmlNs::Relationships, "id", false)
-                                            .or_else(|| attr_val(&attrs, OoxmlNs::None, "relid", true))
-                                    {
-                                        dr.embed_rid = Some(rid.to_owned());
-                                    }
-                                }
-                                (_, "oleObj") => {
-                                    dr.is_ole = true;
-                                }
-                                _ => {}
-                            }
-                            continue;
-                        }
-
-                        if ns == OoxmlNs::Word {
-                            match local {
-                                "rPr" if !is_empty => run.in_rpr = true,
-                                "rStyle" if run.in_rpr => {
-                                    if let Some(v) = attr_val(&attrs, OoxmlNs::Word, "val", true) {
-                                        run.char_style_id = Some(v.to_owned());
-                                    }
-                                }
-                                "vanish" if run.in_rpr => {
-                                    run.direct_vanish =
-                                        Some(parse_on_off_attr(&attrs, OoxmlNs::Word, "val"));
-                                }
-                                // `<w:webHidden/>` is intentionally KEPT visible in print/paged view per v2.2 §3.3!
-                                "fldChar" => {
-                                    if let Some(ft) =
-                                        attr_val(&attrs, OoxmlNs::Word, "fldCharType", true)
-                                    {
-                                        match ft {
-                                            "begin" => fields.push(FieldFrame {
-                                                in_result: false,
-                                                instr: String::new(),
-                                                is_toc: false,
-                                                is_seq: false,
-                                            }),
-                                            "separate" => {
-                                                if let Some(top) = fields.last_mut() {
-                                                    top.in_result = true;
-                                                    if is_toc_instruction(&top.instr) {
-                                                        top.is_toc = true;
-                                                    }
-                                                    if is_seq_instruction(&top.instr) {
-                                                        top.is_seq = true;
-                                                    }
-                                                }
-                                            }
-                                            "end" => {
-                                                let _ = fields.pop();
-                                            }
-                                            _ => {}
-                                        }
-                                    }
-                                }
-                                "instrText" if !is_empty => {
-                                    run.in_instr_text = true;
-                                }
-                                "t" if !is_empty => {
-                                    run.in_t = true;
-                                }
-                                "tab" => {
-                                    if is_run_visible(
-                                        cur_para.as_ref(),
-                                        run,
-                                        story_ctx.styles,
-                                        &fields,
-                                        &sdts,
-                                        simple_field_toc_depth,
-                                    ) && let Some(p) = cur_para.as_mut()
-                                    {
-                                        p.text.push('\t');
-                                    }
-                                }
-                                "br" => {
-                                    if is_run_visible(
-                                        cur_para.as_ref(),
-                                        run,
-                                        story_ctx.styles,
-                                        &fields,
-                                        &sdts,
-                                        simple_field_toc_depth,
-                                    ) && let Some(p) = cur_para.as_mut()
-                                    {
-                                        // Preserve explicit page/column breaks (`\u{000C}`) for D09
-                                        // inline-bracket break detection instead of collapsing to `\n`.
-                                        let br_type = attr_val(&attrs, OoxmlNs::Word, "type", true);
-                                        if matches!(br_type, Some("page" | "column")) {
-                                            p.text.push('\u{000C}');
-                                        } else {
-                                            p.text.push('\n');
-                                        }
-                                    }
-                                }
-                                "cr" => {
-                                    if is_run_visible(
-                                        cur_para.as_ref(),
-                                        run,
-                                        story_ctx.styles,
-                                        &fields,
-                                        &sdts,
-                                        simple_field_toc_depth,
-                                    ) && let Some(p) = cur_para.as_mut()
-                                    {
-                                        p.text.push('\n');
-                                    }
-                                }
-                                "noBreakHyphen" => {
-                                    if is_run_visible(
-                                        cur_para.as_ref(),
-                                        run,
-                                        story_ctx.styles,
-                                        &fields,
-                                        &sdts,
-                                        simple_field_toc_depth,
-                                    ) && let Some(p) = cur_para.as_mut()
-                                    {
-                                        p.text.push('-');
-                                        p.has_non_formula_content = true;
-                                    }
-                                }
-                                // `<w:softHyphen/>` ignored per v2.2 §3.3.
-                                "footnoteReference" => {
-                                    if is_run_visible(
-                                        cur_para.as_ref(),
-                                        run,
-                                        story_ctx.styles,
-                                        &fields,
-                                        &sdts,
-                                        simple_field_toc_depth,
-                                    ) && let (Some(p), Some(id)) = (
-                                        cur_para.as_mut(),
-                                        attr_val(&attrs, OoxmlNs::Word, "id", true)
-                                            .and_then(|s| s.trim().parse::<i64>().ok()),
-                                    ) {
-                                        let para_byte_offset = p.text.len();
-                                        p.footnote_refs.push(WordNoteRef {
-                                            id,
-                                            para_byte_offset,
-                                        });
-                                    }
-                                }
-                                "endnoteReference" => {
-                                    if is_run_visible(
-                                        cur_para.as_ref(),
-                                        run,
-                                        story_ctx.styles,
-                                        &fields,
-                                        &sdts,
-                                        simple_field_toc_depth,
-                                    ) && let (Some(p), Some(id)) = (
-                                        cur_para.as_mut(),
-                                        attr_val(&attrs, OoxmlNs::Word, "id", true)
-                                            .and_then(|s| s.trim().parse::<i64>().ok()),
-                                    ) {
-                                        let para_byte_offset = p.text.len();
-                                        p.endnote_refs.push(WordNoteRef {
-                                            id,
-                                            para_byte_offset,
-                                        });
-                                    }
-                                }
-                                "drawing" | "pict" if !is_empty => {
-                                    if is_run_visible(
-                                        cur_para.as_ref(),
-                                        run,
-                                        story_ctx.styles,
-                                        &fields,
-                                        &sdts,
-                                        simple_field_toc_depth,
-                                    ) {
-                                        cur_drawing = Some(DrawingState {
-                                            depth: cur_depth,
-                                            placement: if local == "pict" {
-                                                MediaPlacement::Vml
-                                            } else {
-                                                MediaPlacement::Inline
-                                            },
-                                            hidden: false,
-                                            decorative: false,
-                                            is_ole: false,
-                                            alt_text: None,
-                                            title: None,
-                                            embed_rid: None,
-                                            in_doc_pr: false,
-                                        });
-                                    } else {
-                                        skip_subtree_depth = Some(cur_depth);
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                }
-            }
-            Event::Text(_) | Event::CData(_) | Event::GeneralRef(_) => {
-                if capture.is_some() || ctx.is_skipping() || skip_subtree_depth.is_some() || !in_body
-                {
-                    continue;
-                }
-                if let Some(run) = cur_run.as_ref() {
-                    if run.in_instr_text {
-                        if let Some(s) = decode_text_event(&ev, part)?
-                            && let Some(top) = fields.last_mut() {
-                                top.instr.push_str(&s);
-                            }
-                    } else if run.in_t
-                        && is_run_visible(
-                            cur_para.as_ref(),
-                            run,
-                            story_ctx.styles,
-                            &fields,
-                            &sdts,
-                            simple_field_toc_depth,
-                        )
-                        && let Some(s) = decode_text_event(&ev, part)?
-                        && let Some(p) = cur_para.as_mut()
-                    {
-                        if !s.trim().is_empty() {
-                            p.has_non_formula_content = true;
-                            if fields.iter().any(|f| f.is_seq && f.in_result)
-                                || simple_field_seq_depth.is_some()
-                            {
-                                p.has_seq_field = true;
-                            }
-                        }
-                        p.text.push_str(&s);
-                    }
-                }
-            }
-            Event::End(ref e) => {
-                let ending_depth = ctx.depth();
-
-                // Finish active raw capture if returning to its start depth.
-                if let Some(cap) = capture.as_ref() {
-                    let cap_depth = cap.depth;
-                    let _ = ctx.on_end();
-                    if ending_depth == cap_depth
-                        && let Some(done) = capture.take()
-                    {
-                        handle_raw_capture(
-                            done,
-                            pos_before,
-                            pos_after,
-                            xml,
-                            part,
-                            part_rels,
-                            budget,
-                            story_ctx,
-                            cur_para.as_mut(),
-                        )?;
-                    }
-                    continue;
-                }
-
-                let active = ctx.on_end();
-
-                if let Some(skip_d) = skip_subtree_depth {
-                    if ending_depth <= skip_d {
-                        skip_subtree_depth = None;
-                    }
-                    continue;
-                }
-
-                if !active {
-                    continue;
-                }
-
-                if let Some(bd) = body_depth
-                    && ending_depth == bd {
-                        in_body = false;
-                        body_depth = None;
-                        continue;
-                    }
-
-                if let Some(sf_d) = simple_field_toc_depth
-                    && ending_depth == sf_d
-                {
-                    simple_field_toc_depth = None;
-                }
-                if let Some(sf_d) = simple_field_seq_depth
-                    && ending_depth == sf_d
-                {
-                    simple_field_seq_depth = None;
-                }
-
-                let local_name = e.local_name();
-                let local = local_name.as_ref();
-
-                if let Some(sdt) = sdts.last_mut() {
-                    if ending_depth == sdt.depth {
-                        sdts.pop();
-                        continue;
-                    }
-                    if sdt.in_pr && ns == OoxmlNs::Word && local == "sdtPr" {
-                        sdt.in_pr = false;
-                        continue;
-                    }
-                    if sdt.in_pr {
-                        continue;
-                    }
-                }
-
-                // Close drawing
-                if let Some(dr) = cur_drawing.as_mut() {
-                    if ns == OoxmlNs::WpDrawing && local == "docPr" {
-                        dr.in_doc_pr = false;
-                    }
-                    if ending_depth == dr.depth
-                        && let Some(done_dr) = cur_drawing.take() {
-                            finalize_drawing(
-                                done_dr,
-                                part_rels,
-                                cur_para.as_mut(),
-                                in_subcontainer || !tables.is_empty(),
-                                story_ctx,
-                            )?;
-                        }
-                    continue;
-                }
-
-                // Close run
-                if let Some(run) = cur_run.as_mut() {
-                    if ending_depth == run.depth {
-                        cur_run = None;
-                        continue;
-                    }
-                    if ns == OoxmlNs::Word {
-                        match local {
-                            "rPr" => run.in_rpr = false,
-                            "t" => run.in_t = false,
-                            "instrText" => run.in_instr_text = false,
-                            _ => {}
-                        }
-                    }
-                    continue;
-                }
-
-                // Close hyperlink
-                if let Some(hl) = cur_hyperlink.as_ref()
-                    && ending_depth == hl.depth {
-                        if let Some(done_hl) = cur_hyperlink.take()
-                            && let (Some(url), Some(p)) = (done_hl.url, cur_para.as_mut()) {
-                                let end_byte = p.text.len();
-                                if end_byte > done_hl.start_byte {
-                                    p.hyperlinks.push(WordHyperlink {
-                                        text_range: (done_hl.start_byte, end_byte),
-                                        url,
-                                    });
-                                }
-                            }
-                        continue;
-                    }
-
-                // Close paragraph or pPr
-                if let Some(p) = cur_para.as_mut() {
-                    if ending_depth == p.depth {
-                        in_ppr = false;
-                        in_ppr_rpr = false;
-                        in_ppr_num_pr = false;
-                        if let Some(done_p) = cur_para.take() {
-                            finish_paragraph(
-                                done_p,
-                                &mut root_blocks,
-                                &mut root_pending_merge,
-                                &mut tables,
-                                &mut para_ordinal,
-                                story_ctx,
-                            )?;
-                        }
-                        continue;
-                    }
-                    if ns == OoxmlNs::Word {
-                        match local {
-                            "numPr" if in_ppr_num_pr => {
-                                in_ppr_num_pr = false;
-                                p.direct_num_pr = Some(cur_ppr_num);
-                            }
-                            "rPr" if in_ppr_rpr => in_ppr_rpr = false,
-                            "pPr" if in_ppr => {
-                                in_ppr = false;
-                                in_ppr_rpr = false;
-                                in_ppr_num_pr = false;
-                            }
-                            _ => {}
-                        }
-                    }
-                    continue;
-                }
-
-                // Close table / row / cell
-                if let Some(t) = tables.last_mut() {
-                    if ending_depth == t.depth {
-                        if let Some(mut done_t) = tables.pop() {
-                            if let Some(pm) = done_t.pending_merge_para.take() {
-                                // Flush orphan cell merge if malformed XML closed table abruptly.
-                                if let Some(cell) = done_t.cur_cell.as_mut() {
-                                    emit_paragraph_into(
-                                        pm,
-                                        &mut cell.blocks,
-                                        &mut para_ordinal,
-                                        story_ctx,
-                                    )?;
-                                }
-                            }
-                            let resolved = finalize_table(
-                                done_t.table_id,
-                                done_t.declared_grid_cols,
-                                None,
-                                done_t.rows,
-                                story_ctx.limits.max_table_cells,
-                            )?;
-                            if let Some(parent_cell) =
-                                tables.last_mut().and_then(|pt| pt.cur_cell.as_mut())
-                            {
-                                parent_cell.blocks.push(WordBlock::Table(resolved));
-                            } else {
-                                root_blocks.push(WordBlock::Table(resolved));
-                            }
-                        }
-                        continue;
-                    }
-                    if ns == OoxmlNs::Word {
-                        match local {
-                            "tcPr" => t.in_tc_pr = false,
-                            "tc" => {
-                                // Flush pending paragraph merge within this cell before closing cell!
-                                if let Some(pm) = t.pending_merge_para.take()
-                                    && let Some(cell) = t.cur_cell.as_mut()
-                                {
-                                    emit_paragraph_into(
-                                        pm,
-                                        &mut cell.blocks,
-                                        &mut para_ordinal,
-                                        story_ctx,
-                                    )?;
-                                }
-                                if let (Some(cell), Some(row)) =
-                                    (t.cur_cell.take(), t.cur_row.as_mut())
-                                {
-                                    row.cells.push(cell);
-                                }
-                            }
-                            "trPr" => t.in_tr_pr = false,
-                            "tr" => {
-                                let cp = t.cur_row_checkpoint.take();
-                                if let Some(row) = t.cur_row.take() {
-                                    if row.is_deleted {
-                                        // Roll back ALL side effects of deleted rows (D12).
-                                        if let Some(cp) = cp {
-                                            story_ctx.restore_row(cp);
-                                        }
-                                    } else {
-                                        t.rows.push(row);
-                                    }
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-            }
-            Event::Eof => break,
-            _ => {}
-        }
-    }
-
-    // Main document XML MUST contain a `<w:document>` root (closes D24 empty main XML gap).
-    if require_document_root && !seen_root {
-        return Err(OoxmlError::XmlError {
-            part: part.to_owned(),
-            detail: "empty main document XML part (missing <w:document> root)".to_owned(),
-        });
-    }
-
-    // Flush any trailing paragraph whose pilcrow was marked deleted at EOF.
-    flush_pending_merge(
-        &mut root_blocks,
-        &mut root_pending_merge,
-        &mut tables,
-        &mut para_ordinal,
+    StoryParser::new(
+        xml,
+        part,
+        part_rels,
+        budget,
         story_ctx,
-    )?;
-
-    Ok(root_blocks)
+        require_document_root,
+        in_subcontainer,
+    )
+    .run(initial_mc)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1453,7 +1686,25 @@ fn handle_raw_capture(
             if pos_after_end_tag >= done.start_byte && pos_after_end_tag <= xml.len() {
                 let raw_slice = &xml[done.start_byte..pos_after_end_tag];
                 let standalone = make_standalone_omml(raw_slice, &done.active_xmlns);
-                let parsed = parse_omml_fragment_with_mc(&standalone, part, budget, done.mc_snapshot)?;
+                let para_vanish = cur_para.as_deref().map_or(
+                    story_ctx.styles.doc_default_vanish,
+                    |p| story_ctx.styles.resolve_paragraph_style(p.style_id.as_deref()).vanish,
+                );
+                let parsed = parse_omml_fragment_with_context(
+                    &standalone,
+                    part,
+                    budget,
+                    done.mc_snapshot,
+                    story_ctx.styles,
+                    para_vanish,
+                )?;
+                // Drop completely vanished / empty equations from effective view (D10).
+                if parsed.linear_text.is_empty()
+                    && parsed.latex_equations.is_empty()
+                    && !parsed.has_unsupported_construct
+                {
+                    return Ok(());
+                }
                 if let Some(p) = cur_para
                     && let Some(occ_id) = story_ctx.alloc_formula_occurrence_id()?
                 {
@@ -1475,14 +1726,34 @@ fn handle_raw_capture(
             if pos_after_end_tag >= done.start_byte && pos_after_end_tag <= xml.len() {
                 let raw_slice = &xml[done.start_byte..pos_after_end_tag];
                 let standalone = make_standalone_omml(raw_slice, &done.active_xmlns);
-                let parsed = parse_omml_fragment_with_mc(&standalone, part, budget, done.mc_snapshot)?;
+                let para_vanish = cur_para.as_deref().map_or(
+                    story_ctx.styles.doc_default_vanish,
+                    |p| story_ctx.styles.resolve_paragraph_style(p.style_id.as_deref()).vanish,
+                );
+                let parsed = parse_omml_fragment_with_context(
+                    &standalone,
+                    part,
+                    budget,
+                    done.mc_snapshot,
+                    story_ctx.styles,
+                    para_vanish,
+                )?;
+                if parsed.linear_text.is_empty()
+                    && parsed.latex_equations.is_empty()
+                    && !parsed.has_unsupported_construct
+                {
+                    return Ok(());
+                }
                 if let Some(p) = cur_para {
-                    // Defer inline vs standalone display promotion until paragraph end (D25).
+                    // Defer inline vs standalone display promotion until paragraph end (D25),
+                    // stamping a monotonic paragraph event sequence for lossless adjacency (D13).
                     let insert_byte = p.text.len();
+                    let event_seq = p.alloc_seq();
                     p.inline_maths.push(PendingInlineMath {
                         parsed,
                         xml_byte_range: (done.start_byte, pos_after_end_tag),
                         insert_byte,
+                        event_seq,
                     });
                 }
             }
@@ -1543,7 +1814,8 @@ fn finalize_drawing(
         para_byte_offset: p.text.len(),
         in_independent_container,
     };
-    p.media.push(anchor);
+    let seq = p.alloc_seq();
+    p.media.push((anchor, seq));
     Ok(())
 }
 
@@ -1680,19 +1952,37 @@ fn emit_paragraph_into(
         (None, None)
     };
 
-    // Standalone `<m:oMath>` paragraph promotion (D25): if a paragraph contains a single `<m:oMath>`
-    // with no other prose (or only an equation label / SEQ number) and no drawings/notes/display formulas,
-    // promote it into a first-class display `WordBlock::Formula` so it gets rendered to PNG!
-    let pre_splice_trimmed = para.text.trim().to_owned();
-    if para.display_formulas.is_empty()
+    // Standalone `<m:oMath>` paragraph promotion (D25): promote ONLY when the paragraph holds a single
+    // `<m:oMath>` with no links/media/notes/display formulas AND surrounding text is either completely
+    // empty OR an unambiguous equation label lying exclusively BEFORE or AFTER the formula (never
+    // wrapping prose such as `"(see "` + `x` + `")"`!).
+    let standalone_label: Option<Option<String>> = if para.display_formulas.is_empty()
         && para.inline_maths.len() == 1
         && para.media.is_empty()
         && para.text_boxes.is_empty()
         && para.footnote_refs.is_empty()
         && para.endnote_refs.is_empty()
-        && (pre_splice_trimmed.is_empty()
-            || looks_like_formula_label(&pre_splice_trimmed, para.has_seq_field))
+        && para.hyperlinks.is_empty()
     {
+        let split_at = para.inline_maths[0].insert_byte.min(para.text.len());
+        let (before_raw, after_raw) = para.text.split_at(split_at);
+        let before = before_raw.trim();
+        let after = after_raw.trim();
+        match (before.is_empty(), after.is_empty()) {
+            (true, true) => Some(None),
+            (true, false) if looks_like_formula_label(after, para.has_seq_field) => {
+                Some(Some(after.to_owned()))
+            }
+            (false, true) if looks_like_formula_label(before, para.has_seq_field) => {
+                Some(Some(before.to_owned()))
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    if let Some(label) = standalone_label {
         let standalone = para.inline_maths.remove(0);
         if let Some(occ_id) = story_ctx.alloc_formula_occurrence_id()? {
             para.display_formulas.push(WordFormulaBlock {
@@ -1701,7 +1991,7 @@ fn emit_paragraph_into(
                 equation_count: standalone.parsed.equation_count.max(1),
                 linear_text: standalone.parsed.linear_text,
                 latex_equations: standalone.parsed.latex_equations,
-                label: (!pre_splice_trimmed.is_empty()).then_some(pre_splice_trimmed),
+                label,
                 has_unsupported_construct: standalone.parsed.has_unsupported_construct,
                 unsupported_reason: standalone.parsed.unsupported_reason,
                 xml_byte_range: standalone.xml_byte_range,
@@ -1709,7 +1999,8 @@ fn emit_paragraph_into(
             para.text.clear();
         }
     } else if !para.inline_maths.is_empty() {
-        // Splice remaining inline `<m:oMath>` linearizations into `para.text`, preserving exact byte offsets.
+        // Splice remaining inline `<m:oMath>` linearizations into `para.text`, shifting ONLY anchors
+        // and link endpoints whose recorded event sequence strictly follows the math event (D13).
         let mut delta = 0usize;
         for m in para.inline_maths.drain(..) {
             if m.parsed.linear_text.is_empty() {
@@ -1718,26 +2009,26 @@ fn emit_paragraph_into(
             let pos = (m.insert_byte + delta).min(para.text.len());
             let added = m.parsed.linear_text.len();
             para.text.insert_str(pos, &m.parsed.linear_text);
-            for link in &mut para.hyperlinks {
-                if link.text_range.0 > pos {
-                    link.text_range.0 += added;
+            for sl in &mut para.hyperlinks {
+                if sl.start_seq > m.event_seq {
+                    sl.link.text_range.0 += added;
                 }
-                if link.text_range.1 >= pos {
-                    link.text_range.1 += added;
+                if sl.end_seq > m.event_seq {
+                    sl.link.text_range.1 += added;
                 }
             }
-            for anchor in &mut para.media {
-                if anchor.para_byte_offset >= pos {
+            for (anchor, seq) in &mut para.media {
+                if *seq > m.event_seq {
                     anchor.para_byte_offset += added;
                 }
             }
-            for nref in &mut para.footnote_refs {
-                if nref.para_byte_offset >= pos {
+            for (nref, seq) in &mut para.footnote_refs {
+                if *seq > m.event_seq {
                     nref.para_byte_offset += added;
                 }
             }
-            for nref in &mut para.endnote_refs {
-                if nref.para_byte_offset >= pos {
+            for (nref, seq) in &mut para.endnote_refs {
+                if *seq > m.event_seq {
                     nref.para_byte_offset += added;
                 }
             }
@@ -1770,6 +2061,15 @@ fn emit_paragraph_into(
         };
         let ord = *para_ordinal;
         *para_ordinal = para_ordinal.saturating_add(1);
+        let hyperlinks = para
+            .hyperlinks
+            .into_iter()
+            .filter(|sl| sl.link.text_range.1 > sl.link.text_range.0)
+            .map(|sl| sl.link)
+            .collect();
+        let media = para.media.into_iter().map(|(a, _)| a).collect();
+        let footnote_refs = para.footnote_refs.into_iter().map(|(r, _)| r).collect();
+        let endnote_refs = para.endnote_refs.into_iter().map(|(r, _)| r).collect();
         out.push(WordBlock::Paragraph(WordParagraph {
             ordinal: ord,
             heading_level,
@@ -1777,10 +2077,10 @@ fn emit_paragraph_into(
             list_marker,
             list_level,
             text: para.text,
-            hyperlinks: para.hyperlinks,
-            media: para.media,
-            footnote_refs: para.footnote_refs,
-            endnote_refs: para.endnote_refs,
+            hyperlinks,
+            media,
+            footnote_refs,
+            endnote_refs,
             in_subcontainer: para.in_subcontainer,
         }));
     }
@@ -1803,31 +2103,87 @@ fn emit_paragraph_into(
     Ok(())
 }
 
+/// Strict equation-number label recognizer (D25): accepts bracketed equation numbers (`(1)`, `(2.1)`,
+/// `(A.3)`, `[3a]`, `（1.2）`, `【2】`), explicit prefixes (`Eq. (1)`, `Equation 3`, `式(1)`, `公式（2）`),
+/// or SEQ-field numeric cores — never arbitrary parenthesized prose such as `(see )` or `(note)`.
 fn looks_like_formula_label(s: &str, has_seq_field: bool) -> bool {
     let t = s.trim();
     if t.is_empty() || t.len() > 24 {
         return false;
     }
-    if (t.starts_with('(') && t.ends_with(')'))
-        || (t.starts_with('（') && t.ends_with('）'))
-        || (t.starts_with('[') && t.ends_with(']'))
-        || (t.starts_with('【') && t.ends_with('】'))
+    if let Some(inner) = strip_matching_brackets(t)
+        && is_equation_number_core(inner.trim())
     {
         return true;
     }
-    let lower = t.to_ascii_lowercase();
-    if (lower.starts_with("eq.") || lower.starts_with("eq ") || lower.starts_with("equation "))
-        && t.chars().any(|c| c.is_ascii_digit())
-    {
-        return true;
+    if let Some(rest) = strip_equation_prefix(t) {
+        let rest = rest.trim_start_matches([':', '：', '-', '–', '—', ' ']).trim();
+        let core = strip_matching_brackets(rest).map_or(rest, str::trim);
+        if is_equation_number_core(core) {
+            return true;
+        }
     }
-    if has_seq_field
-        && t.len() <= 16
-        && t.chars().any(|c| c.is_ascii_digit())
-        && t.chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '(' | ')' | '[' | ']' | ' '))
-    {
-        return true;
+    if has_seq_field {
+        let core = strip_matching_brackets(t).map_or(t, str::trim);
+        if is_equation_number_core(core) {
+            return true;
+        }
     }
     false
+}
+
+fn strip_matching_brackets(s: &str) -> Option<&str> {
+    if let Some(inner) = s.strip_prefix('(').and_then(|r| r.strip_suffix(')')) {
+        return Some(inner);
+    }
+    if let Some(inner) = s.strip_prefix('（').and_then(|r| r.strip_suffix('）')) {
+        return Some(inner);
+    }
+    if let Some(inner) = s.strip_prefix('[').and_then(|r| r.strip_suffix(']')) {
+        return Some(inner);
+    }
+    if let Some(inner) = s.strip_prefix('【').and_then(|r| r.strip_suffix('】')) {
+        return Some(inner);
+    }
+    None
+}
+
+fn strip_equation_prefix(s: &str) -> Option<&str> {
+    for cjk_prefix in ["公式", "式"] {
+        if let Some(rest) = s.strip_prefix(cjk_prefix) {
+            return Some(rest);
+        }
+    }
+    let lower = s.to_ascii_lowercase();
+    for ascii_prefix in ["equation ", "formula ", "eq.", "eq "] {
+        if lower.starts_with(ascii_prefix) {
+            return Some(&s[ascii_prefix.len()..]);
+        }
+    }
+    None
+}
+
+fn is_equation_number_core(core: &str) -> bool {
+    if core.is_empty() || core.len() > 16 {
+        return false;
+    }
+    let mut has_digit = false;
+    let mut run_letters = 0usize;
+    for ch in core.chars() {
+        if ch.is_ascii_digit() {
+            has_digit = true;
+            run_letters = 0;
+        } else if ch.is_ascii_alphabetic() {
+            run_letters += 1;
+            // Reject prose words (>= 3 consecutive letters like "see", "note", "fig").
+            if run_letters > 2 {
+                return false;
+            }
+        } else if matches!(ch, '.' | '-' | '_' | '\'') {
+            run_letters = 0;
+        } else {
+            return false;
+        }
+    }
+    has_digit
 }

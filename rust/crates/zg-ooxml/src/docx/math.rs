@@ -6,10 +6,11 @@ use std::hash::BuildHasher;
 
 use quick_xml::events::Event;
 
+use crate::docx::styles::StyleSheet;
 use crate::error::Result;
 use crate::xml::{
     McAction, McSnapshot, OoxmlNs, XmlBudget, XmlContext, attr_val, decode_text_event,
-    new_ns_reader, next_resolved_event, parse_on_off_attr, read_attrs,
+    new_ns_reader, next_resolved_event, parse_on_off_attr, parse_on_off_str, read_attrs,
 };
 
 /// Result of parsing a standalone OMML fragment (`<m:oMathPara>` or `<m:oMath>`).
@@ -124,13 +125,31 @@ fn escape_attr(s: &str) -> String {
         .replace('>', "&gt;")
 }
 
+/// OOXML fraction presentation type (`<m:fPr><m:type m:val="..."/>`, ECMA-376 §22.1.2.115).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FracKind {
+    /// Stacked horizontal bar (`bar`, default).
+    Bar,
+    /// Inline linear division (`lin`).
+    Linear,
+    /// Skewed diagonal fraction (`skw`, unsupported for high-fidelity PNG rendering).
+    Skewed,
+}
+
 /// Recursive OMML AST node for clean linearization & LaTeX generation.
 #[derive(Debug, Clone)]
 enum MathNode {
     Text(String),
     Frac {
+        kind: FracKind,
         num: Vec<MathNode>,
         den: Vec<MathNode>,
+    },
+    /// Stacked pair without a fraction bar (`<m:fPr><m:type m:val="noBar"/>`, e.g. binomial coefficients).
+    /// Kept strictly distinct from division so linearization/LaTeX never turn it into `(n)/(k)` or `\frac{n}{k}` (D06).
+    StackedNoBar {
+        top: Vec<MathNode>,
+        bottom: Vec<MathNode>,
     },
     Sup {
         base: Vec<MathNode>,
@@ -237,6 +256,7 @@ fn convert_omml_frame(f: &OmmlFrame, out: &mut Vec<MathNode>, unsupported: &mut 
             out.extend(convert_omml_children(&f.children, unsupported));
         }
         "f" => {
+            let frac_type = omml_prop_val(f, "fPr", "type");
             let num = omml_child(f, "num")
                 .map(|c| convert_omml_children(&c.children, unsupported))
                 .unwrap_or_default();
@@ -246,7 +266,49 @@ fn convert_omml_frame(f: &OmmlFrame, out: &mut Vec<MathNode>, unsupported: &mut 
             if num.is_empty() || den.is_empty() {
                 set_unsupported(unsupported, "OMML fraction <m:f> missing numerator or denominator");
             }
-            out.push(MathNode::Frac { num, den });
+            match frac_type {
+                None | Some("bar") => out.push(MathNode::Frac {
+                    kind: FracKind::Bar,
+                    num,
+                    den,
+                }),
+                Some("lin") => out.push(MathNode::Frac {
+                    kind: FracKind::Linear,
+                    num,
+                    den,
+                }),
+                Some("skw") => {
+                    set_unsupported(
+                        unsupported,
+                        "OMML skewed fraction (<m:fPr><m:type m:val=\"skw\"/>) is unsupported for PNG rendering",
+                    );
+                    out.push(MathNode::Frac {
+                        kind: FracKind::Skewed,
+                        num,
+                        den,
+                    });
+                }
+                Some("noBar") => {
+                    set_unsupported(
+                        unsupported,
+                        "OMML barless fraction (<m:fPr><m:type m:val=\"noBar\"/>) is unsupported for PNG rendering",
+                    );
+                    out.push(MathNode::StackedNoBar {
+                        top: num,
+                        bottom: den,
+                    });
+                }
+                Some(other) => {
+                    set_unsupported(
+                        unsupported,
+                        format!("unsupported OMML fraction type '{other}'"),
+                    );
+                    out.push(MathNode::StackedNoBar {
+                        top: num,
+                        bottom: den,
+                    });
+                }
+            }
         }
         "sSup" => {
             let base = omml_child(f, "e")
@@ -303,9 +365,16 @@ fn convert_omml_frame(f: &OmmlFrame, out: &mut Vec<MathNode>, unsupported: &mut 
             out.push(MathNode::PreSubSup { sub, sup, base });
         }
         "rad" => {
-            let deg = omml_child(f, "deg")
-                .map(|c| convert_omml_children(&c.children, unsupported))
-                .unwrap_or_default();
+            let deg_hide = omml_prop_val(f, "radPr", "degHide")
+                .and_then(parse_on_off_str)
+                .unwrap_or(false);
+            let deg = if deg_hide {
+                Vec::new()
+            } else {
+                omml_child(f, "deg")
+                    .map(|c| convert_omml_children(&c.children, unsupported))
+                    .unwrap_or_default()
+            };
             let base = omml_child(f, "e")
                 .map(|c| convert_omml_children(&c.children, unsupported))
                 .unwrap_or_default();
@@ -447,9 +516,19 @@ fn convert_omml_frame(f: &OmmlFrame, out: &mut Vec<MathNode>, unsupported: &mut 
             }
             out.push(MathNode::EqArr { rows });
         }
+        "phant" => {
+            // Per ECMA-376 §22.1.2.81, `<m:phant>` hides its contents by default (`m:show` defaults to false).
+            let show = omml_prop_val(f, "phantPr", "show")
+                .and_then(parse_on_off_str)
+                .unwrap_or(false);
+            set_unsupported(unsupported, "unsupported OMML element <phant>");
+            if show {
+                out.extend(convert_omml_children(&f.children, unsupported));
+            }
+        }
         "rPr" | "fPr" | "sSupPr" | "sSubPr" | "sSubSupPr" | "sPrePr" | "radPr" | "dPr"
         | "naryPr" | "funcPr" | "accPr" | "barPr" | "limLowPr" | "limUppPr" | "mPr"
-        | "eqArrPr" | "oMathParaPr" | "ctrlPr" | "argPr" | "boxPr" => {}
+        | "eqArrPr" | "oMathParaPr" | "ctrlPr" | "argPr" | "boxPr" | "phantPr" => {}
         other => {
             set_unsupported(unsupported, format!("unsupported OMML element <{other}>"));
             out.extend(convert_omml_children(&f.children, unsupported));
@@ -471,24 +550,68 @@ fn collect_omml_equations(
     }
 }
 
-/// Parse a standalone OMML XML fragment (`<m:oMathPara>` or `<m:oMath>`) using default MC context.
+/// Per-run effective visibility state tracked on `<m:r>` / `<w:r>` frames inside OMML (D10).
+#[derive(Debug, Default)]
+struct MathRunVis {
+    word_rpr_depth: Option<usize>,
+    char_style_id: Option<String>,
+    direct_vanish: Option<bool>,
+}
+
+/// Active OMML element frame on the parser stack.
+#[derive(Debug)]
+struct MathStackFrame {
+    xml_depth: usize,
+    frame: OmmlFrame,
+    run_vis: Option<MathRunVis>,
+}
+
+/// Parse a standalone OMML XML fragment (`<m:oMathPara>` or `<m:oMath>`) using default MC & style context.
 pub fn parse_omml_fragment(
     standalone_xml: &str,
     part: &str,
     budget: &mut XmlBudget,
 ) -> Result<ParsedOmml> {
-    parse_omml_fragment_with_mc(standalone_xml, part, budget, McSnapshot::default())
+    parse_omml_fragment_with_context(
+        standalone_xml,
+        part,
+        budget,
+        McSnapshot::default(),
+        &StyleSheet::default(),
+        false,
+    )
 }
 
-/// Parse a standalone OMML XML fragment enforcing ISO/IEC 29500-3 Markup Compatibility,
-/// content revision filtering (`w:del`/`w:moveFrom`/`*PrChange` skipped; `w:ins`/`w:moveTo`
-/// unwrapped), and `<w:rPr>/<w:vanish/>` run suppression (D10).
-#[allow(clippy::too_many_lines)]
+/// Parse a standalone OMML XML fragment enforcing ISO/IEC 29500-3 Markup Compatibility and revision filtering
+/// using an empty stylesheet and visible paragraph baseline.
 pub fn parse_omml_fragment_with_mc(
     standalone_xml: &str,
     part: &str,
     budget: &mut XmlBudget,
     mc_snapshot: McSnapshot,
+) -> Result<ParsedOmml> {
+    parse_omml_fragment_with_context(
+        standalone_xml,
+        part,
+        budget,
+        mc_snapshot,
+        &StyleSheet::default(),
+        false,
+    )
+}
+
+/// Parse a standalone OMML XML fragment enforcing ISO/IEC 29500-3 Markup Compatibility,
+/// content revision filtering (`w:del`/`w:moveFrom`/`*PrChange` skipped; `w:ins`/`w:moveTo`
+/// unwrapped), and full OOXML effective run visibility (`docDefaults` + paragraph style `para_vanish`
+/// + character style `<w:rStyle>` toggle chains + direct `<w:vanish>` override) (D10).
+#[allow(clippy::too_many_lines)]
+pub fn parse_omml_fragment_with_context(
+    standalone_xml: &str,
+    part: &str,
+    budget: &mut XmlBudget,
+    mc_snapshot: McSnapshot,
+    styles: &StyleSheet,
+    para_vanish: bool,
 ) -> Result<ParsedOmml> {
     let mut reader = new_ns_reader(standalone_xml);
     let mut ctx = XmlContext::with_mc_snapshot(mc_snapshot);
@@ -497,7 +620,7 @@ pub fn parse_omml_fragment_with_mc(
 
     // Each pushed frame tracks its XML depth in `ctx` so transparent wrappers (`w:ins`, `mc:Choice`, etc.)
     // do not misalign frame popping.
-    let mut stack: Vec<(usize, bool, OmmlFrame)> = Vec::new(); // (xml_depth, vanished_run, frame)
+    let mut stack: Vec<MathStackFrame> = Vec::new();
     let mut root_frames: Vec<OmmlFrame> = Vec::new();
     let mut skip_subtree_depth: Option<usize> = None;
 
@@ -536,21 +659,42 @@ pub fn parse_omml_fragment_with_mc(
                     if matches!(local.as_str(), "ins" | "moveTo") {
                         continue;
                     }
-                    // Detect `<w:rPr>/<w:vanish/>` on enclosing `<m:r>` run.
-                    if local == "vanish"
-                        && stack
-                            .last()
-                            .is_some_and(|(_, _, f)| f.tag == "rPr")
+                    // Direct `<w:rPr>` child on an enclosing `<m:r>` / `<w:r>` run (never `<m:ctrlPr>/<w:rPr>`).
+                    if local == "rPr"
+                        && let Some(top) = stack.last_mut()
+                        && let Some(vis) = top.run_vis.as_mut()
+                        && vis.word_rpr_depth.is_none()
                     {
-                        let xml_attrs = read_attrs(&reader, e, part, budget)?;
-                        let is_vanished = parse_on_off_attr(&xml_attrs, OoxmlNs::Word, "val");
-                        if let Some((_, run_vanished, _)) =
-                            stack.iter_mut().rev().find(|(_, _, f)| f.tag == "r")
-                        {
-                            *run_vanished = is_vanished;
+                        if !is_empty {
+                            vis.word_rpr_depth = Some(cur_depth);
                         }
                         continue;
                     }
+                    // Process `<w:rStyle>` and `<w:vanish>` inside `<w:rPr>` on `<m:r>` / `<w:r>`.
+                    if let Some(top) = stack.last_mut()
+                        && let Some(vis) = top.run_vis.as_mut()
+                        && vis.word_rpr_depth.is_some()
+                    {
+                        if local == "rStyle" {
+                            let xml_attrs = read_attrs(&reader, e, part, budget)?;
+                            if let Some(style_id) = attr_val(&xml_attrs, OoxmlNs::Word, "val", true)
+                            {
+                                vis.char_style_id = Some(style_id.to_owned());
+                            }
+                        } else if local == "vanish" {
+                            let xml_attrs = read_attrs(&reader, e, part, budget)?;
+                            vis.direct_vanish =
+                                Some(parse_on_off_attr(&xml_attrs, OoxmlNs::Word, "val"));
+                        }
+                        continue;
+                    }
+                } else if stack
+                    .last()
+                    .and_then(|top| top.run_vis.as_ref())
+                    .is_some_and(|vis| vis.word_rpr_depth.is_some())
+                {
+                    // Ignore non-Word extension metadata nested inside `<w:rPr>`.
+                    continue;
                 }
 
                 let xml_attrs = read_attrs(&reader, e, part, budget)?;
@@ -561,6 +705,7 @@ pub fn parse_omml_fragment_with_mc(
                 if let Some(v) = attr_val(&xml_attrs, OoxmlNs::Word, "val", true) {
                     attrs.entry("val".to_owned()).or_insert_with(|| v.to_owned());
                 }
+                let is_run = (ns == OoxmlNs::Math || ns == OoxmlNs::Word) && local == "r";
                 let tag = if ns == OoxmlNs::Math || ns == OoxmlNs::Word {
                     local
                 } else {
@@ -573,32 +718,35 @@ pub fn parse_omml_fragment_with_mc(
                     text: String::new(),
                 };
                 if is_empty {
-                    if let Some((_, _, parent)) = stack.last_mut() {
-                        parent.children.push(frame);
+                    if let Some(parent) = stack.last_mut() {
+                        parent.frame.children.push(frame);
                     } else {
                         root_frames.push(frame);
                     }
                 } else {
-                    stack.push((cur_depth, false, frame));
+                    stack.push(MathStackFrame {
+                        xml_depth: cur_depth,
+                        frame,
+                        run_vis: is_run.then(MathRunVis::default),
+                    });
                 }
             }
             Event::Text(_) | Event::CData(_) | Event::GeneralRef(_) => {
                 if ctx.is_skipping() || skip_subtree_depth.is_some() {
                     continue;
                 }
-                let run_is_vanished = stack
-                    .iter()
-                    .rev()
-                    .find(|(_, _, f)| f.tag == "r")
-                    .is_some_and(|(_, v, _)| *v);
-                if run_is_vanished {
+                if stack
+                    .last()
+                    .and_then(|top| top.run_vis.as_ref())
+                    .is_some_and(|vis| vis.word_rpr_depth.is_some())
+                {
                     continue;
                 }
                 if let Some(s) = decode_text_event(&ev, part)?
-                    && let Some((_, _, top)) = stack.last_mut()
-                    && top.tag == "t"
+                    && let Some(top) = stack.last_mut()
+                    && top.frame.tag == "t"
                 {
-                    top.text.push_str(&s);
+                    top.frame.text.push_str(&s);
                 }
             }
             Event::End(_) => {
@@ -613,16 +761,31 @@ pub fn parse_omml_fragment_with_mc(
                 if !active {
                     continue;
                 }
-                if stack.last().is_some_and(|(d, _, _)| *d == ending_depth)
-                    && let Some((_, vanished, done)) = stack.pop()
+                if let Some(top) = stack.last_mut()
+                    && let Some(vis) = top.run_vis.as_mut()
+                    && vis.word_rpr_depth == Some(ending_depth)
                 {
-                    if done.tag == "r" && vanished {
-                        continue;
+                    vis.word_rpr_depth = None;
+                    continue;
+                }
+                if stack.last().is_some_and(|top| top.xml_depth == ending_depth)
+                    && let Some(done) = stack.pop()
+                {
+                    if let Some(vis) = done.run_vis {
+                        let char_vanish =
+                            styles.resolve_character_vanish(vis.char_style_id.as_deref());
+                        if StyleSheet::resolve_run_vanish(
+                            para_vanish,
+                            char_vanish,
+                            vis.direct_vanish,
+                        ) {
+                            continue;
+                        }
                     }
-                    if let Some((_, _, parent)) = stack.last_mut() {
-                        parent.children.push(done);
+                    if let Some(parent) = stack.last_mut() {
+                        parent.frame.children.push(done.frame);
                     } else {
-                        root_frames.push(done);
+                        root_frames.push(done.frame);
                     }
                 }
             }
@@ -663,11 +826,19 @@ fn render_linear_seq(nodes: &[MathNode], out: &mut String) {
     for node in nodes {
         match node {
             MathNode::Text(s) => out.push_str(s),
-            MathNode::Frac { num, den } => {
+            MathNode::Frac { num, den, .. } => {
                 out.push('(');
                 render_linear_seq(num, out);
                 out.push_str(")/(");
                 render_linear_seq(den, out);
+                out.push(')');
+            }
+            MathNode::StackedNoBar { top, bottom } => {
+                // Barless stacked structure (e.g. binomial coefficient) — NEVER emit division `/` (D06).
+                out.push_str("stack(");
+                render_linear_seq(top, out);
+                out.push_str(", ");
+                render_linear_seq(bottom, out);
                 out.push(')');
             }
             MathNode::Sup { base, sup } => {
@@ -801,11 +972,28 @@ fn render_latex_seq(nodes: &[MathNode], out: &mut String) {
     for node in nodes {
         match node {
             MathNode::Text(s) => escape_latex_text(s, out),
-            MathNode::Frac { num, den } => {
-                out.push_str("\\frac{");
-                render_latex_seq(num, out);
-                out.push_str("}{");
-                render_latex_seq(den, out);
+            MathNode::Frac { kind, num, den } => match kind {
+                FracKind::Bar => {
+                    out.push_str("\\frac{");
+                    render_latex_seq(num, out);
+                    out.push_str("}{");
+                    render_latex_seq(den, out);
+                    out.push('}');
+                }
+                FracKind::Linear | FracKind::Skewed => {
+                    out.push('{');
+                    render_latex_seq(num, out);
+                    out.push_str("}/{");
+                    render_latex_seq(den, out);
+                    out.push('}');
+                }
+            },
+            MathNode::StackedNoBar { top, bottom } => {
+                // Barless stacked expression — NEVER emit `\frac` (D06).
+                out.push('{');
+                render_latex_seq(top, out);
+                out.push_str(" \\atop ");
+                render_latex_seq(bottom, out);
                 out.push('}');
             }
             MathNode::Sup { base, sup } => {

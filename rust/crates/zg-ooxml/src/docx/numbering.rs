@@ -247,14 +247,56 @@ impl NumberingDefs {
 }
 
 /// Stateful per-document list counter honoring per-`numId` isolation, `startOverride`, and `lvlRestart`.
+///
+/// Supports O(mutations) delta-undo checkpoints for deleted table rows (`<w:trPr>/<w:del/>`)
+/// instead of cloning the full counter `HashMap` on every row (D12 / D26).
 #[derive(Debug, Default, Clone)]
 pub struct NumberingTracker {
     /// Keyed strictly by `num_id` so independent `<w:num>` instances sharing one `abstractNumId`
     /// never bleed counters into each other (D12).
     counters: HashMap<i64, [Option<i64>; 9]>,
+    /// Undo log recording previous counter state for mutated `num_id`s while inside active checkpoints.
+    undo_log: Vec<(i64, Option<[Option<i64>; 9]>)>,
+    /// Nesting depth of active checkpoints (0 = no active checkpoint, zero undo-log overhead).
+    checkpoint_depth: usize,
 }
 
 impl NumberingTracker {
+    /// Begin an O(1) rollback checkpoint for speculative content (e.g. a table row that may be marked `<w:trPr>/<w:del/>`).
+    #[must_use]
+    pub fn begin_checkpoint(&mut self) -> usize {
+        self.checkpoint_depth = self.checkpoint_depth.saturating_add(1);
+        self.undo_log.len()
+    }
+
+    /// Commit an active checkpoint; drops accumulated undo history once outermost checkpoint closes.
+    pub fn commit_checkpoint(&mut self, _mark: usize) {
+        self.checkpoint_depth = self.checkpoint_depth.saturating_sub(1);
+        if self.checkpoint_depth == 0 {
+            self.undo_log.clear();
+        }
+    }
+
+    /// Roll back all counter mutations recorded since `mark` in reverse order.
+    pub fn rollback_checkpoint(&mut self, mark: usize) {
+        while self.undo_log.len() > mark {
+            if let Some((num_id, prev)) = self.undo_log.pop() {
+                match prev {
+                    Some(arr) => {
+                        self.counters.insert(num_id, arr);
+                    }
+                    None => {
+                        self.counters.remove(&num_id);
+                    }
+                }
+            }
+        }
+        self.checkpoint_depth = self.checkpoint_depth.saturating_sub(1);
+        if self.checkpoint_depth == 0 {
+            self.undo_log.clear();
+        }
+    }
+
     /// Advance counter for `(num_id, ilvl)` and render the list marker (e.g. `"1."`, `"1.1"`, `"5."`, `"•"`).
     /// Returns `None` if `num_id <= 0` (explicit cancel) or `num_id` is undefined.
     pub fn next_marker(&mut self, defs: &NumberingDefs, num_id: i64, ilvl: u8) -> Option<String> {
@@ -264,6 +306,10 @@ impl NumberingTracker {
         let _num = defs.nums.get(&num_id)?;
         let level_def = defs.resolve_level(num_id, ilvl)?;
 
+        if self.checkpoint_depth > 0 {
+            let prev = self.counters.get(&num_id).copied();
+            self.undo_log.push((num_id, prev));
+        }
         let arr = self.counters.entry(num_id).or_insert([None; 9]);
 
         // Advance current level.

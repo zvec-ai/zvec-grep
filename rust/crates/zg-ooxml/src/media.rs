@@ -107,11 +107,12 @@ pub fn normalize_embedded_image_with_options(
             "image has zero dimensions".to_owned(),
         ));
     }
-    if !allow_tiny_semantic && (width <= MIN_MEANINGFUL_DIM || height <= MIN_MEANINGFUL_DIM) {
-        return Err(ImageSkipReason::DecorativeSpacer { width, height });
-    }
     if u64::from(width).saturating_mul(u64::from(height)) > MAX_DECODED_PIXELS {
         return Err(ImageSkipReason::PixelBudgetExceeded { width, height });
+    }
+    if !allow_tiny_semantic && width <= MIN_MEANINGFUL_DIM && height <= MIN_MEANINGFUL_DIM {
+        // Both dimensions <= 4px (e.g. 1x1 / 2x2 / 4x4 spacer or tracking dot) without semantic metadata.
+        return Err(ImageSkipReason::DecorativeSpacer { width, height });
     }
 
     // Fast path: already PNG/JPEG/WebP and within `max_image_bytes` -> verify decode once and persist directly.
@@ -123,6 +124,16 @@ pub fn normalize_embedded_image_with_options(
     };
 
     let decoded = decode_checked(raw_bytes, format)?;
+
+    // Narrow strip (`width <= 4` OR `height <= 4`, other side > 4) without semantic metadata (D25):
+    // skip only when pixels show decorative uniformity (solid rule / transparent spacer / <= 2 flat tones),
+    // preserving genuinely informative narrow legends or color-gradient bars!
+    if !allow_tiny_semantic
+        && (width <= MIN_MEANINGFUL_DIM || height <= MIN_MEANINGFUL_DIM)
+        && is_decorative_narrow_strip(&decoded)
+    {
+        return Err(ImageSkipReason::DecorativeSpacer { width, height });
+    }
 
     if let Some(mime) = direct_mime
         && raw_bytes.len() <= max_image_bytes {
@@ -166,6 +177,33 @@ pub fn render_preview_image(
     };
     let norm = encode_bounded_png(resized, max_preview_bytes)?;
     Ok((norm.bytes, norm.width, norm.height, true))
+}
+
+/// Inspect pixel variance on narrow (`width <= 4` or `height <= 4`) graphics without native alt/caption
+/// to distinguish flat solid rules / transparent spacers from visually meaningful color legends or indicators (D25).
+fn is_decorative_narrow_strip(img: &DynamicImage) -> bool {
+    let rgba = img.to_rgba8();
+    let mut visible_pixels = 0usize;
+    let mut distinct_tones: Vec<[u8; 3]> = Vec::with_capacity(4);
+
+    for px in rgba.pixels() {
+        let [r, g, b, a] = px.0;
+        // Treat nearly transparent pixels as blank background.
+        if a < 16 {
+            continue;
+        }
+        visible_pixels += 1;
+        // Quantize to 4-bit per channel (16-step buckets) to absorb minor JPEG/anti-alias noise on flat rules.
+        let tone = [r >> 4, g >> 4, b >> 4];
+        if !distinct_tones.contains(&tone) {
+            distinct_tones.push(tone);
+            if distinct_tones.len() >= 3 {
+                return false;
+            }
+        }
+    }
+    // Completely transparent or <= 2 quantized tones (e.g. solid horizontal rule / 2-tone border) -> decorative.
+    visible_pixels == 0 || distinct_tones.len() <= 2
 }
 
 fn decode_checked(raw_bytes: &[u8], format: ImageFormat) -> std::result::Result<DynamicImage, ImageSkipReason> {

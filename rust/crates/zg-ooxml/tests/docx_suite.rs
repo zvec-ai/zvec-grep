@@ -1106,6 +1106,364 @@ fn d13_d23_d24_footnote_local_xmlns_empty_doc_long_prolog_duplicate_rid_and_lfh_
     ));
 }
 
+#[test]
+fn d06_omml_fraction_types_reject_nobar_and_skw_never_emit_division() {
+    let renderer = LatexRustFormulaRenderer::new();
+    let body = r#"
+      <w:p><m:oMathPara><m:oMath>
+        <m:f>
+          <m:fPr><m:type m:val="noBar"/></m:fPr>
+          <m:num><m:r><m:t>n</m:t></m:r></m:num>
+          <m:den><m:r><m:t>k</m:t></m:r></m:den>
+        </m:f>
+      </m:oMath></m:oMathPara></w:p>
+      <w:p><m:oMathPara><m:oMath>
+        <m:f>
+          <m:fPr><m:type m:val="skw"/></m:fPr>
+          <m:num><m:r><m:t>1</m:t></m:r></m:num>
+          <m:den><m:r><m:t>2</m:t></m:r></m:den>
+        </m:f>
+      </m:oMath></m:oMathPara></w:p>
+      <w:p><m:oMathPara><m:oMath>
+        <m:f>
+          <m:fPr><m:type m:val="lin"/></m:fPr>
+          <m:num><m:r><m:t>a</m:t></m:r></m:num>
+          <m:den><m:r><m:t>b</m:t></m:r></m:den>
+        </m:f>
+      </m:oMath></m:oMathPara></w:p>
+      <w:p><m:oMathPara><m:oMath>
+        <m:f>
+          <m:fPr><m:type m:val="bar"/></m:fPr>
+          <m:num><m:r><m:t>a</m:t></m:r></m:num>
+          <m:den><m:r><m:t>b</m:t></m:r></m:den>
+        </m:f>
+      </m:oMath></m:oMathPara></w:p>
+      <w:p><m:oMathPara><m:oMath>
+        <m:r><m:t>x+</m:t></m:r>
+        <m:phant><m:e><m:r><m:t>PHANTOM_HIDDEN</m:t></m:r></m:e></m:phant>
+        <m:r><m:t>y</m:t></m:r>
+      </m:oMath></m:oMathPara></w:p>
+    "#;
+    let bytes = make_docx(body, None, None, None, "", &[]);
+    let out = parse_docx(&bytes, &OoxmlLimits::default()).expect("parse docx");
+    let formulas: Vec<_> = out
+        .document
+        .blocks
+        .iter()
+        .filter_map(|b| match b {
+            WordBlock::Formula(f) => Some(f),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(formulas.len(), 5);
+
+    // 1. noBar (e.g. binomial coefficient): MUST reject PNG rendering and NEVER emit `(n)/(k)` or `\frac`.
+    assert!(formulas[0].has_unsupported_construct);
+    assert!(
+        !formulas[0].linear_text.contains('/'),
+        "noBar must not be linearized as division: {}",
+        formulas[0].linear_text
+    );
+    assert!(
+        !formulas[0].latex_equations[0].contains("\\frac"),
+        "noBar must not become \\frac: {}",
+        formulas[0].latex_equations[0]
+    );
+    assert!(matches!(
+        renderer.render_formula(formulas[0], 1024 * 1024),
+        Err(zg_ooxml::FormulaRenderFailure::UnsupportedOmmlConstruct(_))
+    ));
+
+    // 2. skw: unsupported for PNG rendering.
+    assert!(formulas[1].has_unsupported_construct);
+    assert!(matches!(
+        renderer.render_formula(formulas[1], 1024 * 1024),
+        Err(zg_ooxml::FormulaRenderFailure::UnsupportedOmmlConstruct(_))
+    ));
+
+    // 3. lin: supported linear fraction.
+    assert!(!formulas[2].has_unsupported_construct);
+    assert_eq!(formulas[2].linear_text, "(a)/(b)");
+    assert_eq!(formulas[2].latex_equations[0], "{a}/{b}");
+    assert!(renderer.render_formula(formulas[2], 1024 * 1024).is_ok());
+
+    // 4. bar: standard stacked fraction.
+    assert!(!formulas[3].has_unsupported_construct);
+    assert_eq!(formulas[3].linear_text, "(a)/(b)");
+    assert_eq!(formulas[3].latex_equations[0], "\\frac{a}{b}");
+    assert!(renderer.render_formula(formulas[3], 1024 * 1024).is_ok());
+
+    // 5. Hidden `<m:phant>` does not leak hidden phantom text and blocks PNG rendering.
+    assert!(formulas[4].has_unsupported_construct);
+    assert!(!formulas[4].linear_text.contains("PHANTOM_HIDDEN"));
+}
+
+#[test]
+fn d10_omml_inherits_paragraph_character_style_double_toggle_and_direct_unhide() {
+    let styles = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:styles xmlns:w="{W_NS}">
+  <w:style w:type="paragraph" w:styleId="HiddenPara">
+    <w:rPr><w:vanish/></w:rPr>
+  </w:style>
+  <w:style w:type="character" w:styleId="HiddenChar">
+    <w:rPr><w:vanish/></w:rPr>
+  </w:style>
+  <w:style w:type="character" w:styleId="DoubleToggleChar">
+    <w:basedOn w:val="HiddenChar"/>
+    <w:rPr><w:vanish/></w:rPr>
+  </w:style>
+</w:styles>"#
+    );
+    let body = r#"
+      <w:p>
+        <m:oMathPara><m:oMath>
+          <m:r><m:t>VIS1</m:t></m:r>
+          <m:r><w:rPr><w:rStyle w:val="HiddenChar"/></w:rPr><m:t>+CHAR_HIDDEN</m:t></m:r>
+          <m:r><w:rPr><w:rStyle w:val="DoubleToggleChar"/></w:rPr><m:t>+DBL_TOGGLE</m:t></m:r>
+          <m:r><w:rPr><w:rStyle w:val="HiddenChar"/><w:vanish w:val="0"/></w:rPr><m:t>+DIRECT_UNHIDE</m:t></m:r>
+          <m:r><w:rPr><w:rPrChange w:id="9"><w:rPr><w:vanish/></w:rPr></w:rPrChange></w:rPr><m:t>+HIST_OK</m:t></m:r>
+        </m:oMath></m:oMathPara>
+      </w:p>
+      <w:p>
+        <w:pPr><w:pStyle w:val="HiddenPara"/></w:pPr>
+        <m:oMathPara><m:oMath>
+          <m:r><m:t>PARA_DEFAULT_HIDDEN</m:t></m:r>
+          <m:r><w:rPr><w:rStyle w:val="HiddenChar"/></w:rPr><m:t>PARA_CHAR_TOGGLE</m:t></m:r>
+          <m:r><w:rPr><w:rStyle w:val="DoubleToggleChar"/></w:rPr><m:t>+PARA_DBL_HIDDEN</m:t></m:r>
+          <m:r><w:rPr><w:vanish w:val="0"/></w:rPr><m:t>+PARA_DIRECT_OK</m:t></m:r>
+        </m:oMath></m:oMathPara>
+      </w:p>
+      <w:p>
+        <w:pPr><w:pStyle w:val="HiddenPara"/></w:pPr>
+        <m:oMathPara><m:oMath>
+          <m:r><m:t>ENTIRELY_VANISHED</m:t></m:r>
+        </m:oMath></m:oMathPara>
+      </w:p>
+    "#;
+    let bytes = make_docx(body, Some(&styles), None, None, "", &[]);
+    let out = parse_docx(&bytes, &OoxmlLimits::default()).expect("parse docx");
+    let formulas: Vec<_> = out
+        .document
+        .blocks
+        .iter()
+        .filter_map(|b| match b {
+            WordBlock::Formula(f) => Some(f),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        formulas.len(),
+        2,
+        "fully vanished oMathPara must not emit a phantom formula block"
+    );
+    assert_eq!(formulas[0].linear_text, "VIS1+DBL_TOGGLE+DIRECT_UNHIDE+HIST_OK");
+    assert!(!formulas[0].linear_text.contains("CHAR_HIDDEN"));
+    assert_eq!(formulas[1].linear_text, "PARA_CHAR_TOGGLE+PARA_DIRECT_OK");
+    assert!(!formulas[1].linear_text.contains("PARA_DEFAULT_HIDDEN"));
+    assert!(!formulas[1].linear_text.contains("PARA_DBL_HIDDEN"));
+}
+
+#[test]
+fn d13_inline_math_splice_preserves_exact_hyperlink_footnote_and_media_adjacency() {
+    let img1 = tiny_png(16, 16);
+    let img2 = tiny_png(16, 16);
+    let extra_rels = r#"
+  <Relationship Id="rLink1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.com/before" TargetMode="External"/>
+  <Relationship Id="rLink2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.com/after" TargetMode="External"/>
+  <Relationship Id="rLinkWrap" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.com/wrap" TargetMode="External"/>
+  <Relationship Id="rLinkMathOnly" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.com/math-only" TargetMode="External"/>
+  <Relationship Id="rImg1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/before.png"/>
+  <Relationship Id="rImg2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/after.png"/>
+"#;
+    let body = format!(
+        r#"
+      <w:p>
+        <w:hyperlink r:id="rLink1"><w:r><w:t>A</w:t></w:r></w:hyperlink>
+        <w:r><w:footnoteReference w:id="1"/></w:r>
+        <w:r><w:drawing><wp:inline xmlns:wp="{WP_NS}" xmlns:a="{A_NS}"><wp:docPr id="1" name="before"/><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:blipFill><a:blip r:embed="rImg1"/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>
+        <m:oMath><m:r><m:t>x</m:t></m:r></m:oMath>
+        <w:r><w:drawing><wp:inline xmlns:wp="{WP_NS}" xmlns:a="{A_NS}"><wp:docPr id="2" name="after"/><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:blipFill><a:blip r:embed="rImg2"/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>
+        <w:r><w:footnoteReference w:id="2"/></w:r>
+        <w:hyperlink r:id="rLink2"><w:r><w:t>B</w:t></w:r></w:hyperlink>
+      </w:p>
+      <w:p>
+        <w:hyperlink r:id="rLinkWrap">
+          <w:r><w:t>P</w:t></w:r>
+          <m:oMath><m:r><m:t>y</m:t></m:r></m:oMath>
+          <w:r><w:t>Q</w:t></w:r>
+        </w:hyperlink>
+        <w:r><w:t> </w:t></w:r>
+        <w:hyperlink r:id="rLinkMathOnly">
+          <m:oMath><m:r><m:t>z</m:t></m:r></m:oMath>
+        </w:hyperlink>
+      </w:p>
+    "#
+    );
+    let bytes = make_docx(
+        &body,
+        None,
+        None,
+        None,
+        extra_rels,
+        &[
+            ("word/media/before.png", &img1),
+            ("word/media/after.png", &img2),
+        ],
+    );
+    let out = parse_docx(&bytes, &OoxmlLimits::default()).expect("parse docx");
+    let WordBlock::Paragraph(p0) = &out.document.blocks[0] else {
+        panic!("expected paragraph 0");
+    };
+    assert_eq!(p0.text, "AxB");
+    assert_eq!(p0.hyperlinks.len(), 2);
+    assert_eq!(p0.hyperlinks[0].text_range, (0, 1));
+    assert_eq!(&p0.text[p0.hyperlinks[0].text_range.0..p0.hyperlinks[0].text_range.1], "A");
+    assert_eq!(p0.hyperlinks[1].text_range, (2, 3));
+    assert_eq!(&p0.text[p0.hyperlinks[1].text_range.0..p0.hyperlinks[1].text_range.1], "B");
+    assert_eq!(p0.footnote_refs.len(), 2);
+    assert_eq!(p0.footnote_refs[0].para_byte_offset, 1, "fn 1 must stay BEFORE inline math x");
+    assert_eq!(p0.footnote_refs[1].para_byte_offset, 2, "fn 2 must shift AFTER inline math x");
+    assert_eq!(p0.media.len(), 2);
+    assert_eq!(p0.media[0].para_byte_offset, 1, "img1 must stay BEFORE inline math x");
+    assert_eq!(p0.media[1].para_byte_offset, 2, "img2 must shift AFTER inline math x");
+
+    let WordBlock::Paragraph(p1) = &out.document.blocks[1] else {
+        panic!("expected paragraph 1");
+    };
+    assert_eq!(p1.text, "PyQ z");
+    assert_eq!(p1.hyperlinks.len(), 2);
+    assert_eq!(p1.hyperlinks[0].text_range, (0, 3));
+    assert_eq!(&p1.text[p1.hyperlinks[0].text_range.0..p1.hyperlinks[0].text_range.1], "PyQ");
+    assert_eq!(p1.hyperlinks[1].text_range, (4, 5));
+    assert_eq!(&p1.text[p1.hyperlinks[1].text_range.0..p1.hyperlinks[1].text_range.1], "z");
+}
+
+#[test]
+fn d25_parenthesized_prose_stays_inline_and_narrow_colorful_legend_preserved() {
+    let body = r"
+      <w:p>
+        <w:r><w:t>(see </w:t></w:r>
+        <m:oMath><m:r><m:t>x</m:t></m:r></m:oMath>
+        <w:r><w:t>)</w:t></w:r>
+      </w:p>
+      <w:p>
+        <w:r><w:t>(note)</w:t></w:r>
+        <m:oMath><m:r><m:t>y</m:t></m:r></m:oMath>
+      </w:p>
+      <w:p>
+        <m:oMath><m:r><m:t>a=b</m:t></m:r></m:oMath>
+        <w:r><w:tab/><w:t>(2.1)</w:t></w:r>
+      </w:p>
+      <w:p>
+        <w:r><w:t>Eq. 3</w:t><w:tab/></w:r>
+        <m:oMath><m:r><m:t>c=d</m:t></m:r></m:oMath>
+      </w:p>
+    ";
+    let bytes = make_docx(body, None, None, None, "", &[]);
+    let out = parse_docx(&bytes, &OoxmlLimits::default()).expect("parse docx");
+
+    // First two paragraphs MUST remain normal paragraphs with spliced inline math!
+    let WordBlock::Paragraph(p0) = &out.document.blocks[0] else {
+        panic!("expected `(see x)` to stay inline paragraph, got {:?}", out.document.blocks[0]);
+    };
+    assert_eq!(p0.text, "(see x)");
+
+    let WordBlock::Paragraph(p1) = &out.document.blocks[1] else {
+        panic!("expected `(note)y` to stay inline paragraph, got {:?}", out.document.blocks[1]);
+    };
+    assert_eq!(p1.text, "(note)y");
+
+    // Next two paragraphs have genuine equation labels strictly on one side -> promoted to Formula!
+    let WordBlock::Formula(f2) = &out.document.blocks[2] else {
+        panic!("expected `a=b (2.1)` to promote to Formula");
+    };
+    assert_eq!(f2.linear_text, "a=b");
+    assert_eq!(f2.label.as_deref(), Some("(2.1)"));
+
+    let WordBlock::Formula(f3) = &out.document.blocks[3] else {
+        panic!("expected `Eq. 3 c=d` to promote to Formula");
+    };
+    assert_eq!(f3.linear_text, "c=d");
+    assert_eq!(f3.label.as_deref(), Some("Eq. 3"));
+
+    // Narrow 4x100 solid horizontal rule -> still DecorativeSpacer.
+    let solid_rule = tiny_png(100, 4);
+    assert!(matches!(
+        normalize_embedded_image(&solid_rule, "word/media/rule.png", 1024 * 1024),
+        Err(ImageSkipReason::DecorativeSpacer { width: 100, height: 4 })
+    ));
+
+    // Narrow 100x4 multi-color legend gradient bar (without alt/caption) -> preserved!
+    let mut legend = image::RgbaImage::new(100, 4);
+    for x in 0..100u32 {
+        let r = u8::try_from((x * 255) / 99).expect("u8");
+        let g = u8::try_from(((99 - x) * 200) / 99).expect("u8");
+        let b = u8::try_from((x % 50) * 5).expect("u8");
+        for y in 0..4u32 {
+            legend.put_pixel(x, y, image::Rgba([r, g, b, 255]));
+        }
+    }
+    let mut legend_bytes = Vec::new();
+    image::DynamicImage::ImageRgba8(legend)
+        .write_to(&mut Cursor::new(&mut legend_bytes), image::ImageFormat::Png)
+        .expect("encode legend png");
+    let kept = normalize_embedded_image(&legend_bytes, "word/media/legend.png", 1024 * 1024)
+        .expect("visually meaningful narrow color legend must be preserved");
+    assert_eq!(kept.width, 100);
+    assert_eq!(kept.height, 4);
+}
+
+#[test]
+fn d26_deleted_row_delta_rollback_preserves_nested_and_surviving_counters() {
+    let numbering = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:numbering xmlns:w="{W_NS}">
+  <w:abstractNum w:abstractNumId="1">
+    <w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/></w:lvl>
+  </w:abstractNum>
+  <w:num w:numId="10"><w:abstractNumId w:val="1"/></w:num>
+</w:numbering>"#
+    );
+    let body = r#"
+      <w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="10"/></w:numPr></w:pPr><w:r><w:t>First</w:t></w:r></w:p>
+      <w:tbl>
+        <w:tr>
+          <w:tc>
+            <w:tbl>
+              <w:tr>
+                <w:tc><w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="10"/></w:numPr></w:pPr><w:r><w:t>InnerKeep</w:t></w:r></w:p></w:tc>
+              </w:tr>
+            </w:tbl>
+          </w:tc>
+          <w:trPr><w:del w:id="1"/></w:trPr>
+        </w:tr>
+        <w:tr>
+          <w:tc><w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="10"/></w:numPr></w:pPr><w:r><w:t>OuterSurvive</w:t></w:r></w:p></w:tc>
+        </w:tr>
+      </w:tbl>
+      <w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="10"/></w:numPr></w:pPr><w:r><w:t>AfterTable</w:t></w:r></w:p>
+    "#;
+    let bytes = make_docx(body, None, Some(&numbering), None, "", &[]);
+    let out = parse_docx(&bytes, &OoxmlLimits::default()).expect("parse docx");
+    let WordBlock::Paragraph(p0) = &out.document.blocks[0] else {
+        panic!("p0");
+    };
+    let WordBlock::Table(tbl) = &out.document.blocks[1] else {
+        panic!("tbl");
+    };
+    let WordBlock::Paragraph(p_after) = &out.document.blocks[2] else {
+        panic!("p_after");
+    };
+    assert_eq!(p0.list_marker.as_deref(), Some("1."));
+    assert_eq!(tbl.rows.len(), 1);
+    let WordBlock::Paragraph(cell_p) = &tbl.rows[0].cells[0].blocks[0] else {
+        panic!("cell_p");
+    };
+    assert_eq!(cell_p.list_marker.as_deref(), Some("2."));
+    assert_eq!(p_after.list_marker.as_deref(), Some("3."));
+}
+
 /// Build a valid minimal v3 (512-byte sector) OLE2/CFB container with directory entries
 /// `Root Entry`, `EncryptionInfo`, and `EncryptedPackage`.
 fn build_minimal_encrypted_ooxml_cfb() -> Vec<u8> {
