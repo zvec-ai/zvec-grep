@@ -923,11 +923,17 @@ async fn whitespace_only_ranges_do_not_fail_complete_file_indexing() -> TestResu
     assert_eq!(heading["content"]["value"], "# Heading\r\nbody");
     assert!(preamble_parts.len() > 1);
     let mut covered = vec![false; preamble.len()];
-    let mut origin = 0;
+    let mut covered_end = 0;
     for entity in preamble_parts {
         let content = entity["content"]["value"].as_str().expect("preamble text");
+        let origin = usize::try_from(
+            entity["source_range"]["start_byte_offset"]
+                .as_u64()
+                .expect("source start"),
+        )?;
         let end = origin + content.len();
-        assert_eq!(entity["source_range"]["start_byte_offset"], origin);
+        assert!(origin <= covered_end && covered_end < end);
+        assert!(preamble[origin..covered_end].encode_utf16().count() <= 540);
         assert_eq!(entity["source_range"]["end_byte_offset"], end);
         assert_eq!(preamble.get(origin..end), Some(content));
         for fragment in entity["fragments"].as_array().expect("fragments") {
@@ -943,9 +949,9 @@ async fn whitespace_only_ranges_do_not_fail_complete_file_indexing() -> TestResu
             assert!(!content[start..stop].trim().is_empty());
             covered[origin + start..origin + stop].fill(true);
         }
-        origin = end;
+        covered_end = end;
     }
-    assert_eq!(origin, preamble.len());
+    assert_eq!(covered_end, preamble.len());
     for (offset, character) in preamble.char_indices() {
         if !character.is_whitespace() {
             assert!(

@@ -43,9 +43,29 @@ pub(super) fn text_fragments(text: &str, max_chars: usize, overlap_chars: usize)
     fragments
 }
 
+/// A UTF-8 boundary for the longest suffix that fits the overlap budget.
+pub(super) fn overlap_start(text: &str, range: std::ops::Range<usize>, max_chars: usize) -> usize {
+    let mut units = 0;
+    for (offset, character) in text[range.clone()].char_indices().rev() {
+        units += character.len_utf16();
+        if units > max_chars {
+            return range.start + offset + character.len_utf8();
+        }
+    }
+    range.start
+}
+
+pub(super) fn text_cut(text: &str, max_chars: usize) -> usize {
+    find_cut(text, max_chars, false)
+}
+
+pub(super) fn section_cut(text: &str, max_chars: usize) -> usize {
+    find_cut(text, max_chars, true)
+}
+
 /// Return a UTF-8 byte boundary within the UTF-16 budget. Near the limit,
 /// prefer the end of a paragraph, then a line, then punctuation or a word.
-pub(super) fn text_cut(text: &str, max_chars: usize) -> usize {
+fn find_cut(text: &str, max_chars: usize, cjk_punctuation: bool) -> usize {
     if text.len() <= max_chars {
         return text.len();
     }
@@ -66,7 +86,9 @@ pub(super) fn text_cut(text: &str, max_chars: usize) -> usize {
             '\n' if blank_line => 6,
             '\n' => 5,
             '.' | '!' | '?' => 4,
+            '。' | '！' | '？' if cjk_punctuation => 4,
             ',' | ';' | ':' => 3,
+            '，' | '；' | '：' | '、' if cjk_punctuation => 3,
             ' ' | '\t' => 2,
             '-' | '/' | '\\' => 1,
             _ => 0,

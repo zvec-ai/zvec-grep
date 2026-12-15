@@ -17,7 +17,7 @@ use zg_host_native::NativeScanner;
 
 // Supply the output of native page conversion. Entity extraction, binding,
 // fragment projection, and index writes all run through index_workspace.
-struct SurveyPages;
+struct SurveyPages(Vec<(u32, String)>);
 
 #[async_trait]
 impl PdfExtractionPort for SurveyPages {
@@ -28,24 +28,18 @@ impl PdfExtractionPort for SurveyPages {
         _: CancellationToken,
         _: Option<Arc<dyn Fn(ModelProgress) + Send + Sync>>,
     ) -> Result<PdfMarkdownSource, PdfExtractionError> {
-        let prose = "Employment in the region grew this year. ";
-        let pages = [
-            (115, format!("# Survey\n\n{}", prose.repeat(60))),
-            (116, format!("{}Willow tree.\nTamarisk", prose.repeat(65))),
-            (117, format!("Juniper {}\nObservatory", prose.repeat(150))),
-        ];
         let mut text = String::new();
         let mut parts = Vec::new();
-        for (page, body) in pages {
+        for (page, body) in &self.0 {
             if !text.is_empty() {
                 text.push_str("\n\n");
             }
             let start = text.len();
-            text.push_str(&body);
+            text.push_str(body);
             parts.push(PdfSourcePart {
                 range: start..text.len(),
                 block: PdfBlock {
-                    page,
+                    page: *page,
                     id: 1,
                     page_width: 612.0,
                     page_height: 792.0,
@@ -101,8 +95,10 @@ impl IndexEmbeddingRuntime for FixtureEmbedding {
     }
 }
 
-async fn index_survey(root: &Path) {
-    fs::write(root.join("survey.pdf"), b"%PDF-1.7\nsurvey fixture").expect("source PDF");
+async fn index_files(root: &Path, survey_pages: Vec<(u32, String)>) {
+    if !survey_pages.is_empty() {
+        fs::write(root.join("survey.pdf"), b"%PDF-1.7\nsurvey fixture").expect("source PDF");
+    }
     let layout = WorkspaceLayout::new(root).expect("layout");
     let workspace = read_workspace_manifest(root, &layout)
         .expect("manifest")
@@ -120,7 +116,7 @@ async fn index_survey(root: &Path) {
         workspace: &workspace,
         storage: &storage,
         scanner: &NativeScanner::new(),
-        extractor: &ExtractionService::with_pdf(SurveyPages),
+        extractor: &ExtractionService::with_pdf(SurveyPages(survey_pages)),
         embedding_models: &[&model],
         embedding_concurrency: None,
         on_progress: None,
@@ -128,7 +124,7 @@ async fn index_survey(root: &Path) {
         changes: &[],
     })
     .await
-    .expect("index survey");
+    .expect("index fixture files");
     assert_eq!(result.files_failed, 0);
     storage.close().expect("close writer");
 }
@@ -156,7 +152,16 @@ fn pages(range: &ContentRange) -> &[u32] {
 async fn queries_reopen_pdf_page_windows_and_find_the_cross_page_phrase() {
     let dir = fixture_with_files(&[], &[]);
     let root = dir.path();
-    index_survey(root).await;
+    let prose = "Employment in the region grew this year. ";
+    index_files(
+        root,
+        vec![
+            (115, format!("# Survey\n\n{}", prose.repeat(60))),
+            (116, format!("{}Willow tree.\nTamarisk", prose.repeat(65))),
+            (117, format!("Juniper {}\nObservatory", prose.repeat(150))),
+        ],
+    )
+    .await;
     let engine = ZvecGrep::new();
 
     // Only the second window can contain both words. FTS evidence is a
@@ -200,6 +205,82 @@ async fn queries_reopen_pdf_page_windows_and_find_the_cross_page_phrase() {
         };
         assert_eq!(pages(&hit.range), expected_pages);
         assert_eq!(hit.match_ranges.len(), 1);
+    }
+    engine.close();
+}
+
+#[tokio::test]
+async fn pdf_overlap_does_not_create_line_or_word_boundaries() {
+    let dir = fixture_with_files(&[], &[]);
+    let root = dir.path();
+    // With the two newlines before page 117, the 540-unit overlap starts
+    // immediately after the "un" in "unemployment".
+    index_files(
+        root,
+        vec![
+            (115, "# Survey".into()),
+            (116, format!("unemployment {}", "a".repeat(527))),
+            (117, "last".into()),
+        ],
+    )
+    .await;
+    let engine = ZvecGrep::new();
+    for (query, whole_word, expected) in [
+        ("^employment", false, 0),
+        ("employment", true, 0),
+        ("employment", false, 1),
+        ("unemployment", true, 1),
+        ("^unemployment", false, 1),
+    ] {
+        let mut request = options(root, query);
+        request.rg_options.word_regexp = whole_word;
+        let matches = engine.context(request).await.expect("PDF search");
+        assert_eq!(
+            matches.items.len(),
+            expected,
+            "{query}, whole word={whole_word}"
+        );
+        if let [hit] = matches.items.as_slice() {
+            assert_eq!(pages(&hit.range), [116]);
+            assert_eq!(hit.match_ranges.len(), 1);
+        }
+    }
+    engine.close();
+}
+
+#[tokio::test]
+async fn markdown_fts_finds_a_word_at_the_section_size_limit() {
+    let dir = fixture_with_files(&[], &[]);
+    let root = dir.path();
+    // Both limits fall between "cross" and "boundary". The first file has
+    // a natural sentence boundary. The second relies on overlap alone.
+    let documents = [
+        (
+            "boundary.md",
+            format!("# H\n{}crossboundary，后文", "数据。".repeat(4_797)),
+        ),
+        (
+            "hard-cut.md",
+            format!("# H\n{}(crossboundary)", "中".repeat(14_390)),
+        ),
+    ];
+    for (name, document) in &documents {
+        fs::write(root.join(name), document).expect("source Markdown");
+    }
+    index_files(root, Vec::new()).await;
+    let engine = ZvecGrep::new();
+    let hits = engine
+        .context(fts(root, "crossboundary"))
+        .await
+        .expect("Markdown FTS");
+    for (name, _) in documents {
+        assert!(
+            hits.items
+                .iter()
+                .any(|item| item.relative_path == Path::new(name)
+                    && item.content.contains("crossboundary")),
+            "missing complete term in {name}"
+        );
     }
     engine.close();
 }

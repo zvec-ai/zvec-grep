@@ -5,7 +5,7 @@ use crate::{
     domain::{Content, EntityMetadata, PdfSourceMap, Range as SourceRange},
     extraction::{
         ChunkOptions, ExtractedEntity, chunk_options_for_metadata,
-        chunking::text_fragments,
+        chunking::{overlap_start, text_fragments},
         extractors::{markdown, plain_text::chunk_text},
     },
     utils::line_byte_offsets,
@@ -144,15 +144,4 @@ fn two_page_end(map: &PdfSourceMap, range: Range<usize>) -> (usize, usize) {
         previous = Some(page);
     }
     (range.end, last_page_start)
-}
-
-fn overlap_start(text: &str, range: Range<usize>, max_chars: usize) -> usize {
-    let mut units = 0;
-    for (offset, character) in text[range.clone()].char_indices().rev() {
-        units += character.len_utf16();
-        if units > max_chars {
-            return range.start + offset + character.len_utf8();
-        }
-    }
-    range.start
 }

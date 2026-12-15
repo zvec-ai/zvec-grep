@@ -10,7 +10,7 @@ use crate::{
 use super::plain_text::extract_plain_text_entities;
 use crate::extraction::{
     ChunkOptions, ExtractedEntity, chunk_options_for_metadata,
-    chunking::{text_cut, text_fragments},
+    chunking::{overlap_start, section_cut, text_fragments},
     source_map::{SourceMap, TextSourceMap},
 };
 
@@ -31,17 +31,29 @@ pub(super) fn extract(
         return Ok(extract_plain_text_entities(text, max_chars, overlap_chars));
     }
     let mut entities = Vec::new();
-    for (mut remaining, metadata) in sections {
+    for (section, metadata) in sections {
         let (content_max, content_overlap) =
             chunk_options_for_metadata(max_chars, overlap_chars, Some(&metadata));
-        while !remaining.is_empty() {
-            let end = remaining.start + section_entity_cut(&text[remaining.clone()]);
-            let part = remaining.start..end;
-            remaining.start = end;
+        let mut start = section.start;
+        let mut covered = start;
+        while covered < section.end {
+            let end = start + section_entity_cut(&text[start..section.end]);
+            if start < covered && (end <= covered || text[covered..end].trim().is_empty()) {
+                // A long whitespace gap can leave only repeated content.
+                // Drop the overlap and retry from the first uncovered byte.
+                start = covered;
+                continue;
+            }
+            let part = start..end;
+            covered = end;
             let content = &text[part.clone()];
             let fragments = text_fragments(content, content_max, content_overlap);
             if fragments.is_empty() {
+                start = end;
                 continue;
+            }
+            if end < section.end {
+                start = overlap_start(text, part.clone(), DEFAULT_MARKDOWN_CHUNK_OVERLAP_CHARS);
             }
             entities.push(ExtractedEntity {
                 source_range: Range::Text(source_map.map_range(part)?),
@@ -72,7 +84,7 @@ pub(super) fn section_ranges(
 }
 
 pub(super) fn section_entity_cut(text: &str) -> usize {
-    let cut = text_cut(text, MAX_SECTION_ENTITY_CHARS);
+    let cut = section_cut(text, MAX_SECTION_ENTITY_CHARS);
     if cut == text.len() {
         return cut;
     }
@@ -224,7 +236,7 @@ fn markdown_metadata(section: &Section<'_>) -> EntityMetadata {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_SECTION_ENTITY_CHARS, extract};
+    use super::{DEFAULT_MARKDOWN_CHUNK_OVERLAP_CHARS, MAX_SECTION_ENTITY_CHARS, extract};
     use crate::domain::{Content, EntityMetadata, FileFormat, MarkdownMetadata, Range, TextRange};
     use crate::extraction::{ChunkOptions, test_content, test_metadata, test_source};
 
@@ -440,8 +452,53 @@ mod tests {
         }
     }
 
+    fn covered_content(entities: &[super::ExtractedEntity]) -> String {
+        let mut covered = 0usize;
+        let mut output = String::new();
+        for entity in entities {
+            let (Content::Text(text), Range::Text(range)) = (&entity.content, &entity.source_range)
+            else {
+                panic!("expected text with source coordinates")
+            };
+            assert!(!text.trim().is_empty());
+            assert!(text.encode_utf16().count() <= MAX_SECTION_ENTITY_CHARS);
+            assert!(range.end_byte_offset() > covered);
+            let overlap = covered.saturating_sub(range.start_byte_offset());
+            assert!(text[..overlap].encode_utf16().count() <= DEFAULT_MARKDOWN_CHUNK_OVERLAP_CHARS);
+            assert!(output.ends_with(&text[..overlap]));
+            output.push_str(&text[overlap..]);
+            covered = range.end_byte_offset();
+        }
+        output
+    }
+
     #[test]
-    fn long_prose_sections_keep_their_hierarchy_and_partition_the_source() {
+    fn section_cuts_preserve_searchable_words_with_and_without_cjk_punctuation() {
+        // The hard limit falls between "cross" and "boundary". Prefer a
+        // sentence break if present, otherwise bridge the cut with overlap.
+        for (prefix, expected_end) in [
+            ("数据。".repeat(4_797), "。"),
+            ("中".repeat(14_391), "cross"),
+        ] {
+            let text = format!("# H\n{prefix}crossboundary，后文");
+            let entities = extract(&text, ChunkOptions::default()).expect("extract");
+            let [first, second] = entities.as_slice() else {
+                panic!("expected two entities")
+            };
+            let (Content::Text(left), Content::Text(right)) = (&first.content, &second.content)
+            else {
+                panic!("text entities")
+            };
+            assert!(right.contains("crossboundary"));
+            assert_eq!(second.fragments, [Range::Full]);
+            assert!(left.ends_with(expected_end));
+            assert_eq!(covered_content(&entities), text);
+            assert_source_backed(&text, &entities);
+        }
+    }
+
+    #[test]
+    fn long_prose_sections_keep_their_hierarchy_and_overlap_within_the_section() {
         let paragraph = "Regional employment grew. 各地就业增加。😀 ".repeat(32);
         let body = format!(
             "## Labour market\r\n{}",
@@ -463,26 +520,29 @@ mod tests {
                 parts.len() > 1,
                 "ordinary prose must split within the heading"
             );
-            let mut start = prefix.len();
+            let mut covered = prefix.len();
             let mut ends = Vec::new();
             for entity in parts {
                 assert!(matches!(&entity.metadata, Some(EntityMetadata::Markdown(m))
                     if m.heading.as_deref() == Some("Labour market") && m.level == Some(2)
                     && m.scope.as_deref() == Some("Report")));
-                let Content::Text(text) = &entity.content else {
+                let Content::Text(content) = &entity.content else {
                     panic!("text entity")
                 };
                 let Range::Text(range) = entity.source_range else {
                     panic!("text range")
                 };
-                assert!(text.encode_utf16().count() <= MAX_SECTION_ENTITY_CHARS);
-                assert_eq!(range.start_byte_offset(), start);
-                start += text.len();
-                ends.push(start);
-                assert_eq!(range.end_byte_offset(), start);
-                assert!(text.ends_with("\r\n\r\n"));
+                if ends.is_empty() {
+                    assert_eq!(range.start_byte_offset(), prefix.len());
+                } else {
+                    assert!(range.start_byte_offset() < covered);
+                }
+                covered = range.end_byte_offset();
+                ends.push(covered);
+                assert!(content.ends_with("\r\n\r\n"));
             }
-            assert_eq!(start, prefix.len() + body.len());
+            assert_eq!(covered, prefix.len() + body.len());
+            assert_eq!(covered_content(parts), body);
             assert_source_backed(&text, &entities);
             partitions.push(ends);
         }
@@ -497,23 +557,15 @@ mod tests {
             let text = format!("{preamble}\n# Notes");
             let entities = extract(&text, ChunkOptions::default()).expect("extract");
             assert_eq!(entities.len(), expected_parts + 1);
-            let mut start = 0;
             for entity in &entities[..expected_parts] {
-                let Content::Text(text) = &entity.content else {
-                    panic!("text entity")
-                };
                 let Range::Text(range) = entity.source_range else {
                     panic!("text range")
                 };
                 assert!(matches!(&entity.metadata, Some(EntityMetadata::Markdown(m))
                     if m.heading.is_none() && m.level.is_none() && m.scope.is_none()));
-                assert!(text.encode_utf16().count() <= MAX_SECTION_ENTITY_CHARS);
-                assert_eq!(range.start_byte_offset(), start);
-                assert_eq!(range.start_byte_column(), start);
-                start += text.len();
-                assert_eq!(range.end_byte_offset(), start);
+                assert_eq!(range.start_byte_column(), range.start_byte_offset());
             }
-            assert_eq!(start, preamble.len());
+            assert_eq!(covered_content(&entities[..expected_parts]), preamble);
             assert_source_backed(&text, &entities);
         }
     }
@@ -544,15 +596,7 @@ mod tests {
         ] {
             let text = format!("{prefix}{}{tail}", " ".repeat(spaces));
             let entities = extract(&text, ChunkOptions::default()).expect("extract");
-            let mut covered = String::new();
-            for entity in &entities {
-                let Content::Text(text) = &entity.content else {
-                    panic!("text entity")
-                };
-                assert!(!text.trim().is_empty());
-                assert!(text.encode_utf16().count() <= limit);
-                covered.push_str(text);
-            }
+            let covered = covered_content(&entities);
             if spaces == 3 * limit {
                 // Only the two entities containing the adjacent 'a' and emoji
                 // can carry the gap (including the LF at the end of prefix).

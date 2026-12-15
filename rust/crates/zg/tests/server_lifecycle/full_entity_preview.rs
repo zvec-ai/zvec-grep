@@ -7,16 +7,17 @@ use zg_engine::api::context::{
 };
 
 fn fixtures() -> Vec<(&'static str, String, String, String)> {
-    // Blank lines bracket the middle entity of the long Markdown section. Dense
-    // text and a long unbroken line put the hit in an interior retrieval fragment.
+    // Blank lines mark the cuts. The middle entity also includes the previous
+    // 540 UTF-16 units. Keep the overlap at a line boundary for LF and CRLF.
     let markdown = |path, heading: &str, neighbor: &str, newline: &str| {
         let line = "调查报告显示，就业人数持续增长，各地工资也有所提高。\n";
+        let overlap_line = "界".repeat(540 - 2 * newline.len());
         (
             path,
-            format!("{heading}\n\n{}sectionbefore\n\n", line.repeat(450)).replace('\n', newline),
+            format!("{heading}\n\n{}sectionbefore\n", line.repeat(450)).replace('\n', newline),
             format!(
-                "entitybegin 😀\n{}{}\nquasarneedle\n{}entityend\n\n",
-                line.repeat(230),
+                "{overlap_line}\n\nentitybegin 😀\n{}{}\nquasarneedle\n{}entityend\n\n",
+                line.repeat(210),
                 "调查数据来自本年度报告。".repeat(260),
                 line.repeat(153),
             )

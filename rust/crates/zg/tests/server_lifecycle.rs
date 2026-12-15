@@ -1577,8 +1577,11 @@ fn indexed_fragment_coordinates_survive_direct_server_and_mcp() -> Result<(), Bo
     let embedding = EmbeddingServer::start()?;
     // Split line 2 at the space. Its continuation exceeds the model's dense-text
     // fragment budget, so the hit starts mid-line in both entity and source coordinates.
-    let continuation = format!("{} linenumberprobe", "界".repeat(12_000));
-    let source = format!("# Heading\n{} {continuation}\n", "x".repeat(13_000));
+    let prefix = format!("{} ", "x".repeat(13_000));
+    let line = format!("{prefix}{} linenumberprobe", "界".repeat(12_000));
+    // The shared 540 UTF-16 units are ASCII, including the space at the cut.
+    let continuation = &line[prefix.len() - 540..];
+    let source = format!("# Heading\n{line}\n");
     std::fs::write(workspace.path().join("sample.md"), source)?;
     let index = Command::new(&binary)
         .current_dir(workspace.path())
@@ -1628,12 +1631,12 @@ fn indexed_fragment_coordinates_survive_direct_server_and_mcp() -> Result<(), Bo
             let line_prefix = match preview {
                 "none" => "\n2\t...界",
                 "short" => "\n  2: ...界",
-                _ => "\n  2: 界",
+                _ => "\n  2: xxx",
             };
             assert!(text.contains(line_prefix), "{mode} {preview}: {text}");
             if preview == "full" {
                 let displayed = text.lines().find_map(|line| line.strip_prefix("  2: "));
-                assert_eq!(displayed, Some(continuation.as_str()), "{mode}");
+                assert_eq!(displayed, Some(continuation), "{mode}");
             }
             outputs.push((text, String::from_utf8(reply.stderr)?));
         }
