@@ -7028,6 +7028,7 @@ mod tests {
         struct CountingMultimodalModel {
             info: EmbeddingModelInfo,
             calls: AtomicUsize,
+            items: AtomicUsize,
         }
 
         #[async_trait]
@@ -7055,6 +7056,7 @@ mod tests {
                 _on_progress: Option<IndexProgressReporter>,
             ) -> Result<EmbeddingResult, ModelError> {
                 self.calls.fetch_add(1, Ordering::SeqCst);
+                self.items.fetch_add(inputs.len(), Ordering::SeqCst);
                 Ok(EmbeddingResult {
                     vectors: inputs
                         .iter()
@@ -7077,6 +7079,22 @@ mod tests {
             )
             .expect("encode png");
         std::fs::write(root.join("notes.txt"), "plain text document").expect("write txt");
+        // Also write a pure-text `.docx` (no images, no OMML) so we prove it indexes cleanly
+        // under a `TextCode`-only grant without triggering premature media rejection (S02-R2).
+        {
+            use std::io::Write as _;
+            let mut buf = Vec::new();
+            let mut z = zip::ZipWriter::new(std::io::Cursor::new(&mut buf));
+            let opts = zip::write::SimpleFileOptions::default();
+            z.start_file("[Content_Types].xml", opts).expect("ct");
+            z.write_all(br#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#).expect("w");
+            z.start_file("_rels/.rels", opts).expect("rels");
+            z.write_all(br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#).expect("w");
+            z.start_file("word/document.xml", opts).expect("doc");
+            z.write_all(br#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Pure text Word document</w:t></w:r></w:p></w:body></w:document>"#).expect("w");
+            z.finish().expect("finish");
+            std::fs::write(root.join("pure_text.docx"), &buf).expect("write pure_text.docx");
+        }
 
         let model_ref = "qwen/qwen3-vl-embedding";
         let endpoint = "https://example.test/multimodal";
@@ -7096,6 +7114,7 @@ mod tests {
             )
             .expect("info"),
             calls: AtomicUsize::new(0),
+            items: AtomicUsize::new(0),
         };
 
         // 1. Default `grant()` covers TextCode only -> text-only workspace indexes cleanly without premature media re-auth!
@@ -7148,7 +7167,17 @@ mod tests {
         .await
         .expect("text-only workspace succeeds with TextCode grant");
         let calls_after_text = model.calls.load(Ordering::SeqCst);
-        assert_eq!(calls_after_text, 1);
+        let items_after_text = model.items.load(Ordering::SeqCst);
+        assert!(calls_after_text >= 1 && items_after_text >= 2, "both notes.txt and pure_text.docx must embed cleanly (calls={calls_after_text}, items={items_after_text})");
+        let indexed_paths: std::collections::HashSet<_> = storage
+            .list_files()
+            .expect("list files")
+            .into_iter()
+            .filter(|f| f.index_status().is_indexed())
+            .map(|f| f.relative_path().to_path_buf())
+            .collect();
+        assert!(indexed_paths.contains(&PathBuf::from("notes.txt")));
+        assert!(indexed_paths.contains(&PathBuf::from("pure_text.docx")));
 
         // 2. Now add a `.docx` containing an embedded PNG (simulating watcher/incremental pickup
         //    after a text-only grant): MUST fail with PERMISSION_DENIED and make ZERO remote embed calls!

@@ -30,4 +30,4 @@ pub use media::{
     ImageSkipReason, NormalizedImage, normalize_embedded_image,
     normalize_embedded_image_with_options, render_preview_image,
 };
-pub use opc::OpcPackage;
+pub use opc::{OpcPackage, docx_may_contain_media};

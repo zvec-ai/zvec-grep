@@ -793,9 +793,6 @@ pub struct IndexArgs {
     /// Explicitly allow uploading embedded document images and rendered formulas for this command.
     #[arg(long = "allow-remote-media")]
     pub allow_remote_media: bool,
-    /// Export hit media resources (Word figures & rendered display formulas) into a directory.
-    #[arg(long = "export-media", value_name = "DIR")]
-    pub export_media: Option<PathBuf>,
     #[command(flatten)]
     pub files: ScanArgs,
     /// Include formats inferred from file names, using the same catalog as indexed queries.
@@ -4088,5 +4085,24 @@ mod tests {
             1_700_000_000_000
         );
         assert!(parse_modified_time("2026-13-40").is_err());
+    }
+
+    #[test]
+    fn s11_index_command_rejects_query_only_export_media_flag() {
+        let parsed = Cli::try_parse_from(["zg", "--index", "--export-media", "/tmp/media-out"]);
+        assert!(
+            parsed.is_err(),
+            "S11-R2: `--index` must reject query-only `--export-media` flag"
+        );
+        // Query command still accepts `--export-media`.
+        let query = Cli::try_parse_from(["zg", "needle", "--export-media", "/tmp/media-out"])
+            .expect("query accepts --export-media");
+        let CliPlan::Query { export_media, .. } = query
+            .into_plan(PathBuf::from("/workspace"))
+            .expect("query plan")
+        else {
+            panic!("expected query plan");
+        };
+        assert_eq!(export_media, Some(PathBuf::from("/tmp/media-out")));
     }
 }

@@ -54,7 +54,11 @@ pub fn required_data_scopes_for_model(model: &str) -> Vec<AuthorizationDataScope
 }
 
 /// Returns `true` if `root` appears to contain any media-bearing candidate files
-/// (Phase-1 `.docx` or image files), bounded to keep preflight fast.
+/// (standalone images, or `.docx` files whose OPC package actually contains `word/media/`
+/// assets or OMML math elements), bounded to keep preflight fast (S02-R2).
+///
+/// Pure-text `.docx` files do NOT trigger premature `document_media` authorization at preflight;
+/// the runtime hard gate in indexing still blocks any media upload discovered later.
 fn workspace_contains_media_candidates(root: &Path) -> bool {
     const MAX_PREFLIGHT_ENTRIES: usize = 8_192;
     let walker = ignore::WalkBuilder::new(root)
@@ -78,9 +82,12 @@ fn workspace_contains_media_candidates(root: &Path) -> bool {
             continue;
         }
         let path = entry.path();
-        if crate::domain::is_phase1_supported_docx_path(path)
-            || crate::domain::FileFormat::from_path(path)
-                .is_ok_and(|fmts| crate::domain::FileCategory::Image.matches_any(&fmts))
+        if crate::domain::is_phase1_supported_docx_path(path) {
+            if zg_ooxml::docx_may_contain_media(path) {
+                return true;
+            }
+        } else if crate::domain::FileFormat::from_path(path)
+            .is_ok_and(|fmts| crate::domain::FileCategory::Image.matches_any(&fmts))
         {
             return true;
         }
@@ -112,8 +119,9 @@ fn one_time_covers_scope(
     allow_remote_media: bool,
 ) -> bool {
     match scope {
-        AuthorizationDataScope::TextCode => allow_remote_text || allow_remote_media,
-        // Legacy `--allow-remote` NEVER authorizes `document_media` (v2.2 §7.3 / S02 / T24).
+        // Strictly independent one-time scopes (v2.2 §7.3 / S02-R2 / T24):
+        // `--allow-remote` authorizes `text_code` only; `--allow-remote-media` authorizes `document_media` only.
+        AuthorizationDataScope::TextCode => allow_remote_text,
         AuthorizationDataScope::DocumentMedia => allow_remote_media,
     }
 }
@@ -873,7 +881,7 @@ impl RemoteMediaAuthGate {
     }
 
     /// Enforce `AuthorizationDataScope::DocumentMedia` before transmitting any image bytes.
-    /// Legacy `allow_remote` (text-only) is NEVER accepted here.
+    /// Legacy `allow_remote` (text-only) is NEVER accepted here; `TextCode` is enforced independently.
     pub(crate) fn require_document_media(&self) -> Result<(), EngineError> {
         require_with_targets_and_scopes(
             &self.root,
@@ -882,30 +890,9 @@ impl RemoteMediaAuthGate {
             false,
             self.allow_remote_media,
             &self.authorized_remote,
-            &[
-                AuthorizationDataScope::TextCode,
-                AuthorizationDataScope::DocumentMedia,
-            ],
+            &[AuthorizationDataScope::DocumentMedia],
         )
     }
-}
-
-pub(crate) fn require_with_targets(
-    root: &Path,
-    model: &str,
-    endpoint: &str,
-    allow_remote_text: bool,
-    targets: &[IndexAuthorization],
-) -> Result<(), EngineError> {
-    require_with_targets_and_scopes(
-        root,
-        model,
-        endpoint,
-        allow_remote_text,
-        false,
-        targets,
-        &[AuthorizationDataScope::TextCode],
-    )
 }
 
 pub(crate) fn require_with_targets_and_scopes(
@@ -919,36 +906,39 @@ pub(crate) fn require_with_targets_and_scopes(
 ) -> Result<(), EngineError> {
     let root = fs::canonicalize(root).map_err(io)?;
     let grants = read_grants(&root)?;
-    if all_scopes_authorized(
-        &ScopeAuthCheck {
-            root: &root,
-            model,
-            endpoint,
-            allow_remote_text,
-            allow_remote_media,
-            targets,
-        },
-        &grants,
-        required_scopes,
-    ) {
+    let check = ScopeAuthCheck {
+        root: &root,
+        model,
+        endpoint,
+        allow_remote_text,
+        allow_remote_media,
+        targets,
+    };
+    if all_scopes_authorized(&check, &grants, required_scopes) {
         return Ok(());
     }
-    let needs_media = required_scopes.contains(&AuthorizationDataScope::DocumentMedia);
-    let media_hint = if needs_media {
+    let missing_text = required_scopes.contains(&AuthorizationDataScope::TextCode)
+        && !all_scopes_authorized(&check, &grants, &[AuthorizationDataScope::TextCode]);
+    let missing_media = required_scopes.contains(&AuthorizationDataScope::DocumentMedia)
+        && !all_scopes_authorized(&check, &grants, &[AuthorizationDataScope::DocumentMedia]);
+    let media_hint = if missing_media {
         " (including document_media data scope for embedded images and formulas)"
     } else {
         ""
     };
-    let remediation = if needs_media {
-        format!(
+    let remediation = match (missing_text, missing_media) {
+        (true, true) => format!(
+            "Run zg --auth grant \"{}\" --capability embedding --scope workspace --allow-media --embedding {model} --endpoint \"{endpoint}\", or pass --allow-remote --allow-remote-media for this command only.",
+            root.display()
+        ),
+        (false, true) => format!(
             "Run zg --auth grant \"{}\" --capability embedding --scope workspace --allow-media --embedding {model} --endpoint \"{endpoint}\", or pass --allow-remote-media for this command only.",
             root.display()
-        )
-    } else {
-        format!(
+        ),
+        _ => format!(
             "Run zg --auth grant \"{}\" --capability embedding --scope workspace --embedding {model} --endpoint \"{endpoint}\", or pass --allow-remote for this command only.",
             root.display()
-        )
+        ),
     };
     Err(EngineError::permission_denied(format!(
         "Remote embedding authorization{media_hint} required for {model} at {endpoint}. {remediation}",
@@ -1387,12 +1377,14 @@ mod tests {
                 .is_empty()
         );
         let target = &targets[0];
-        require_with_targets(
+        require_with_targets_and_scopes(
             directory.path(),
             &target.model,
             &target.endpoint,
             false,
+            false,
             &targets,
+            &[AuthorizationDataScope::TextCode],
         )
         .expect("exact approved destination");
         let other_root = tempfile::tempdir().expect("different workspace");
@@ -1413,7 +1405,18 @@ mod tests {
                 target.endpoint.as_str(),
             ),
         ] {
-            assert!(require_with_targets(root, model, endpoint, false, &targets).is_err());
+            assert!(
+                require_with_targets_and_scopes(
+                    root,
+                    model,
+                    endpoint,
+                    false,
+                    false,
+                    &targets,
+                    &[AuthorizationDataScope::TextCode],
+                )
+                .is_err()
+            );
         }
         let once = IndexOptions {
             allow_remote: true,
@@ -1896,8 +1899,17 @@ mod tests {
             vec![AuthorizationDataScope::TextCode]
         );
 
-        // 2. Adding a `.docx` triggers DocumentMedia requirement in preflight.
-        fs::write(root.join("spec.docx"), b"placeholder").expect("docx");
+        // 2. Adding a `.docx` containing embedded media triggers DocumentMedia requirement in preflight.
+        {
+            use std::io::Write as _;
+            let mut buf = Vec::new();
+            let mut z = zip::ZipWriter::new(std::io::Cursor::new(&mut buf));
+            let opts = zip::write::SimpleFileOptions::default();
+            z.start_file("word/media/fig.png", opts).expect("media");
+            z.write_all(b"\x89PNG\r\n\x1a\n").expect("png");
+            z.finish().expect("finish");
+            fs::write(root.join("spec.docx"), &buf).expect("docx");
+        }
         let required = required_data_scopes_for_workspace(&root, model);
         assert!(required.contains(&AuthorizationDataScope::DocumentMedia));
 
@@ -2032,6 +2044,135 @@ mod tests {
             .expect("persist explicit media grant");
         require_with_targets_and_scopes(&root, model, endpoint, false, false, &[], &required)
             .expect("persistent media grant passes");
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn s02_r2_one_time_text_and_media_scopes_are_strictly_independent_and_pure_text_docx_preflight()
+    {
+        use std::io::Write as _;
+
+        let Some(root) = isolated_authorization_root(
+            "authorization::tests::s02_r2_one_time_text_and_media_scopes_are_strictly_independent",
+        ) else {
+            return;
+        };
+        let model = "qwen/qwen3-vl-embedding";
+        let endpoint = "https://example.test/multimodal";
+
+        // 1. Empty grant store: test ALL FOUR `(allow_remote_text, allow_remote_media)` combinations!
+        //    `--allow-remote-media` alone MUST NOT authorize `TextCode` (S02-R2).
+        for (allow_text, allow_media) in [
+            (false, false),
+            (true, false),
+            (false, true),
+            (true, true),
+        ] {
+            let text_res = require_with_targets_and_scopes(
+                &root,
+                model,
+                endpoint,
+                allow_text,
+                allow_media,
+                &[],
+                &[AuthorizationDataScope::TextCode],
+            );
+            assert_eq!(
+                text_res.is_ok(),
+                allow_text,
+                "TextCode with allow_text={allow_text}, allow_media={allow_media}"
+            );
+            let media_res = require_with_targets_and_scopes(
+                &root,
+                model,
+                endpoint,
+                allow_text,
+                allow_media,
+                &[],
+                &[AuthorizationDataScope::DocumentMedia],
+            );
+            assert_eq!(
+                media_res.is_ok(),
+                allow_media,
+                "DocumentMedia with allow_text={allow_text}, allow_media={allow_media}"
+            );
+            let both_res = require_with_targets_and_scopes(
+                &root,
+                model,
+                endpoint,
+                allow_text,
+                allow_media,
+                &[],
+                &[
+                    AuthorizationDataScope::TextCode,
+                    AuthorizationDataScope::DocumentMedia,
+                ],
+            );
+            assert_eq!(
+                both_res.is_ok(),
+                allow_text && allow_media,
+                "Both scopes with allow_text={allow_text}, allow_media={allow_media}"
+            );
+        }
+
+        // 2. Pure-text `.docx` workspace: preflight demands ONLY `TextCode`, never prematurely `DocumentMedia`!
+        let make_docx = |with_media: bool| -> Vec<u8> {
+            let mut buf = Vec::new();
+            let mut z = zip::ZipWriter::new(std::io::Cursor::new(&mut buf));
+            let opts = zip::write::SimpleFileOptions::default();
+            z.start_file("[Content_Types].xml", opts).expect("ct");
+            z.write_all(br#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#).expect("w");
+            z.start_file("_rels/.rels", opts).expect("rels");
+            z.write_all(br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#).expect("w");
+            z.start_file("word/document.xml", opts).expect("doc");
+            z.write_all(br#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Pure text only</w:t></w:r></w:p></w:body></w:document>"#).expect("w");
+            if with_media {
+                z.start_file("word/media/fig1.png", opts).expect("media");
+                z.write_all(b"\x89PNG\r\n\x1a\n").expect("w");
+            }
+            z.finish().expect("finish");
+            buf
+        };
+        fs::write(root.join("text_only.docx"), make_docx(false)).expect("write text docx");
+        assert_eq!(
+            required_data_scopes_for_workspace(&root, model),
+            vec![AuthorizationDataScope::TextCode],
+            "pure-text .docx must NOT trigger premature DocumentMedia preflight"
+        );
+        // With `--allow-remote-media` ONLY (no `--allow-remote`), preflight STILL requires TextCode!
+        let preflight_media_only = index_authorizations(&IndexOptions {
+            root: Some(root.clone()),
+            embedding: Some(EmbeddingModelSpec {
+                reference: model.to_owned(),
+                revision: None,
+                cache_dir: None,
+                endpoint: Some(endpoint.to_owned()),
+                device: Device::Auto,
+            }),
+            allow_remote: false,
+            allow_remote_media: true,
+            ..IndexOptions::default()
+        })
+        .expect("preflight");
+        assert_eq!(
+            preflight_media_only.len(),
+            1,
+            "allow_remote_media alone must NOT satisfy TextCode preflight"
+        );
+        assert_eq!(
+            preflight_media_only[0].data_scopes,
+            vec![AuthorizationDataScope::TextCode]
+        );
+
+        // 3. Adding an embedded-image `.docx` now demands `[TextCode, DocumentMedia]`.
+        fs::write(root.join("with_fig.docx"), make_docx(true)).expect("write media docx");
+        assert_eq!(
+            required_data_scopes_for_workspace(&root, model),
+            vec![
+                AuthorizationDataScope::TextCode,
+                AuthorizationDataScope::DocumentMedia,
+            ]
+        );
     }
 
     #[test]

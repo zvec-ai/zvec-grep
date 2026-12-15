@@ -361,12 +361,14 @@ fn search_model_request(
     )?;
     let (http_descriptor, endpoint) = if let Some(http) = http {
         let endpoint = http.endpoint.expect("resolved HTTP endpoint");
-        crate::authorization::require_with_targets(
+        crate::authorization::require_with_targets_and_scopes(
             workspace.source_root(),
             &reference,
             &endpoint,
             options.allow_remote,
+            options.allow_remote_media,
             &options.authorized_remote,
+            &[crate::authorization::AuthorizationDataScope::TextCode],
         )?;
         (http.http, Some(endpoint))
     } else if local {
@@ -376,12 +378,14 @@ fn search_model_request(
             &reference,
             options.endpoint.as_deref().or(runtime.endpoint.as_deref()),
         )?;
-        crate::authorization::require_with_targets(
+        crate::authorization::require_with_targets_and_scopes(
             workspace.source_root(),
             &reference,
             &endpoint,
             options.allow_remote,
+            options.allow_remote_media,
             &options.authorized_remote,
+            &[crate::authorization::AuthorizationDataScope::TextCode],
         )?;
         (None, Some(endpoint))
     };

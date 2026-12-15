@@ -540,3 +540,53 @@ fn validate_zip_entry_name(name: &str) -> Result<String> {
     }
     Ok(trimmed.to_ascii_lowercase())
 }
+
+/// Fast bounded preflight check: returns `true` when a `.docx` file's ZIP central directory
+/// contains `word/media/` assets or its main/note XML parts contain OMML (`oMath`) markup (S02-R2).
+///
+/// Pure-text `.docx` files return `false` so authorization preflight does not prematurely demand
+/// `document_media` consent; the runtime hard gate during indexing still blocks any media upload
+/// if media is extracted later.
+#[must_use]
+pub fn docx_may_contain_media(path: &std::path::Path) -> bool {
+    const MAX_SCAN_XML_BYTES: u64 = 4 * 1024 * 1024;
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let Ok(mut archive) = ZipArchive::new(file) else {
+        return false;
+    };
+    let mut xml_candidates = Vec::new();
+    for idx in 0..archive.len() {
+        let Some(Ok(name)) = archive.name_for_index(idx) else {
+            continue;
+        };
+        let lower = name.trim_start_matches('/').to_ascii_lowercase();
+        if lower.starts_with("word/media/") && !lower.ends_with('/') {
+            return true;
+        }
+        if lower.starts_with("word/")
+            && std::path::Path::new(&lower)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("xml"))
+            && !lower.contains("_rels/")
+            && (lower.contains("document")
+                || lower.contains("footnote")
+                || lower.contains("endnote"))
+        {
+            xml_candidates.push(idx);
+        }
+    }
+    for idx in xml_candidates {
+        let Ok(entry) = archive.by_index(idx) else {
+            continue;
+        };
+        let mut buf = Vec::new();
+        if entry.take(MAX_SCAN_XML_BYTES).read_to_end(&mut buf).is_ok()
+            && buf.windows(5).any(|w| w == b"oMath")
+        {
+            return true;
+        }
+    }
+    false
+}
