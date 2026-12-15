@@ -25,7 +25,8 @@ pub use format::FileFormat;
 pub(crate) use format::formats_for_path;
 pub(crate) use format::reference_compatible_with;
 pub use media::{
-    FileDerivedStatus, MediaEntityRef, MediaKind, MediaLocation, MediaOccurrence, MediaRenderStatus,
+    FileDerivedStatus, MediaEntityRef, MediaKind, MediaLocation, MediaOccurrence,
+    MediaProjectionStatus, MediaRenderStatus,
 };
 pub(crate) use path::SourcePath;
 pub use pdf::PdfRect;

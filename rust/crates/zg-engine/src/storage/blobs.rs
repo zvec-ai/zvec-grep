@@ -368,6 +368,7 @@ mod tests {
                 reason: WordPageUnavailableReason::PaginationDisabled,
             }),
             render_status: MediaRenderStatus::Ready,
+            projection_status: None,
             source_part: None,
         }]);
         record

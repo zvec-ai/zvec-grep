@@ -2175,6 +2175,7 @@ mod query_authorization_tests {
                 },
             ),
             render_status: MediaRenderStatus::Ready,
+            projection_status: None,
         };
         let make_item = |rank: usize, path: &str, media: Vec<ContextMediaItem>| ContextItem {
             kind: ContextItemKind::IndexedEntity,

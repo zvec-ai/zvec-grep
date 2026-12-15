@@ -65,6 +65,22 @@ pub enum MediaRenderStatus {
     Failed { reason: String },
 }
 
+/// Embedding / retrieval-projection status of a [`MediaOccurrence`], kept strictly distinct from
+/// [`MediaRenderStatus`] so a valid persisted blob whose visual embedding degraded to a text proxy
+/// or was omitted remains `render_status: Ready` and readable on demand (D18).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
+pub enum MediaProjectionStatus {
+    /// Visual or text-proxy projection was indexed normally.
+    Indexed,
+    /// Visual embedding failed; fell back to same-model text-proxy indexing while preserving the
+    /// valid rendered blob.
+    DegradedToTextProxy { reason: String },
+    /// Embedding failed with no usable fallback projection; omitted from search index while
+    /// retaining file-level occurrence metadata and any valid blob.
+    Omitted { reason: String },
+}
+
 /// Persisted file-level descriptor of one concrete image or formula occurrence in a document.
 ///
 /// Decoupled from content-addressed blob storage so identical embedded resources deduplicate
@@ -100,6 +116,8 @@ pub struct MediaOccurrence {
     pub context_span_refs: Vec<Range<usize>>,
     pub location: MediaLocation,
     pub render_status: MediaRenderStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projection_status: Option<MediaProjectionStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_part: Option<String>,
 }

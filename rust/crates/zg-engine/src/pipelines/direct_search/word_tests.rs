@@ -764,6 +764,7 @@ async fn s05_cross_workspace_rg_signs_each_workspace_independently() {
                         method: WordPageLocatorMethod::DirectLayout,
                     },
                     render_status: MediaRenderStatus::Ready,
+                    projection_status: None,
                     anchor_byte_offset: Some(0),
                 }],
                 ..WordMetadata::default()
@@ -810,6 +811,7 @@ async fn s05_cross_workspace_rg_signs_each_workspace_independently() {
                 method: WordPageLocatorMethod::DirectLayout,
             }),
             render_status: MediaRenderStatus::Ready,
+            projection_status: None,
             source_part: None,
         }]);
         store

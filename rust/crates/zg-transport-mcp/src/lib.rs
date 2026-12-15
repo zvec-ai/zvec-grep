@@ -5469,6 +5469,7 @@ mod tests {
                     method: WordPageLocatorMethod::DirectLayout,
                 }),
                 render_status: MediaRenderStatus::Ready,
+                projection_status: None,
             }],
             retrieval_evidence: Vec::new(),
             embedding_truncated: false,

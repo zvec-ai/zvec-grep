@@ -646,6 +646,7 @@ fn to_attached_media(
             },
         ),
         render_status: occ.render_status.clone(),
+        projection_status: occ.projection_status.clone(),
         anchor_byte_offset,
     }
 }
@@ -1700,6 +1701,7 @@ fn register_image_anchor(
             context_span_refs: Vec::new(),
             location: crate::domain::MediaLocation::Word(location),
             render_status,
+            projection_status: None,
             source_part: Some(anchor.part_path.clone()),
         },
         doc_byte_offset,
@@ -1767,6 +1769,7 @@ fn register_formula_occurrence(
             context_span_refs: Vec::new(),
             location: crate::domain::MediaLocation::Word(location),
             render_status,
+            projection_status: None,
             source_part: None,
         },
         doc_byte_offset,

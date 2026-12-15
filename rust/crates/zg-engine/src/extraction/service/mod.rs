@@ -58,6 +58,7 @@ impl ExtractionService {
             service: self,
             failed: HashMap::new(),
             warnings: Vec::new(),
+            word_fingerprint_cache: HashMap::new(),
         }
     }
 
@@ -103,6 +104,9 @@ pub(crate) struct ExtractionOperation<'a> {
     service: &'a ExtractionService,
     failed: HashMap<SourceKind, ErrorReport>,
     warnings: Vec<String>,
+    /// Operation-scoped immutable cache of effective Word derivation fingerprints so font
+    /// environments are probed at most once per indexing operation (D20).
+    word_fingerprint_cache: HashMap<(bool, Option<usize>), String>,
 }
 
 /// Outcome of source preparation: either prepared content or a deterministic skip carrying an
@@ -131,13 +135,31 @@ impl PrepareOutcome {
 }
 
 impl ExtractionOperation<'_> {
+    pub(crate) fn seed_word_capability_fingerprint(
+        &mut self,
+        multimodal_enabled: bool,
+        requested_max_media_bytes: Option<usize>,
+        fingerprint: String,
+    ) {
+        self.word_fingerprint_cache
+            .entry((multimodal_enabled, requested_max_media_bytes))
+            .or_insert(fingerprint);
+    }
+
     pub(crate) fn word_capability_fingerprint(
-        &self,
+        &mut self,
         multimodal_enabled: bool,
         requested_max_media_bytes: Option<usize>,
     ) -> String {
-        self.service
-            .word_capability_fingerprint(multimodal_enabled, requested_max_media_bytes)
+        let key = (multimodal_enabled, requested_max_media_bytes);
+        if let Some(cached) = self.word_fingerprint_cache.get(&key) {
+            return cached.clone();
+        }
+        let fp = self
+            .service
+            .word_capability_fingerprint(multimodal_enabled, requested_max_media_bytes);
+        self.word_fingerprint_cache.insert(key, fp.clone());
+        fp
     }
 
     /// Prepares a source for extraction. Returns [`PrepareOutcome::Skipped`] for binary content
@@ -239,17 +261,19 @@ impl ExtractionOperation<'_> {
         signal: CancellationToken,
     ) -> Result<PrepareOutcome, EngineError> {
         use crate::extraction::extractors::word::service::WordPrepareOutcome;
+        let frozen_fp = self.word_capability_fingerprint(multimodal_enabled, max_media_bytes);
         // Per-document Word extraction failures (encrypted, corrupt, oversized, layout timeout)
         // NEVER insert into `self.failed`, preserving sibling documents in the same operation (T28).
         match self
             .service
             .word
-            .prepare(
+            .prepare_with_frozen_fingerprint(
                 path,
                 bytes,
                 multimodal_enabled,
                 max_raw_file_bytes,
                 max_media_bytes,
+                Some(frozen_fp),
                 signal,
             )
             .await?

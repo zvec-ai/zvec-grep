@@ -3009,6 +3009,7 @@ mod tests {
                     reason: WordPageUnavailableReason::LayoutEngineUnavailable,
                 }),
                 render_status: MediaRenderStatus::Ready,
+                projection_status: None,
                 source_part: Some(format!("word/media/chart_{i}.png")),
             });
         }
@@ -3059,6 +3060,7 @@ mod tests {
                         reason: WordPageUnavailableReason::LayoutEngineUnavailable,
                     },
                     render_status: MediaRenderStatus::Ready,
+                    projection_status: None,
                     anchor_byte_offset: None,
                 }],
                 ..WordMetadata::default()
@@ -3158,6 +3160,7 @@ mod tests {
                     reason: WordPageUnavailableReason::LayoutEngineUnavailable,
                 }),
                 render_status: MediaRenderStatus::Ready,
+                projection_status: None,
                 source_part: None,
             });
             let content = Content::Text(linear.clone());
@@ -3197,6 +3200,7 @@ mod tests {
                         reason: WordPageUnavailableReason::LayoutEngineUnavailable,
                     },
                     render_status: MediaRenderStatus::Ready,
+                    projection_status: None,
                     anchor_byte_offset: None,
                 }],
                 ..WordMetadata::default()
@@ -3312,6 +3316,7 @@ mod tests {
                     reason: WordPageUnavailableReason::LayoutEngineUnavailable,
                 }),
                 render_status: MediaRenderStatus::Ready,
+                projection_status: None,
                 source_part: Some(format!("word/media/topo_{i}.png")),
             });
             let mref = MediaEntityRef {
@@ -3353,6 +3358,7 @@ mod tests {
                         reason: WordPageUnavailableReason::LayoutEngineUnavailable,
                     },
                     render_status: MediaRenderStatus::Ready,
+                    projection_status: None,
                     anchor_byte_offset: None,
                 }],
                 ..WordMetadata::default()
@@ -3501,6 +3507,7 @@ mod tests {
                     reason: WordPageUnavailableReason::LayoutEngineUnavailable,
                 }),
                 render_status: MediaRenderStatus::Ready,
+                projection_status: None,
                 source_part: Some(format!("word/media/ecole_{i}.png")),
             });
         }
@@ -3544,6 +3551,7 @@ mod tests {
                         reason: WordPageUnavailableReason::LayoutEngineUnavailable,
                     },
                     render_status: MediaRenderStatus::Ready,
+                    projection_status: None,
                     anchor_byte_offset: None,
                 }],
                 ..WordMetadata::default()

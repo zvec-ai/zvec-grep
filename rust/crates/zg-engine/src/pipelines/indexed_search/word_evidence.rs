@@ -1384,6 +1384,7 @@ mod tests {
                 formula_label: None,
                 location: verified(7),
                 render_status: crate::domain::MediaRenderStatus::Ready,
+                projection_status: None,
                 anchor_byte_offset: Some(heading.len()),
             }],
             ..WordMetadata::default()

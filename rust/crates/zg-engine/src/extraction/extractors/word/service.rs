@@ -104,6 +104,30 @@ pub(crate) trait WordExtractionPort: Send + Sync {
         max_media_bytes: Option<usize>,
         signal: CancellationToken,
     ) -> Result<WordPrepareOutcome, EngineError>;
+
+    /// Prepare using an operation-scoped frozen derivation fingerprint snapshot so font
+    /// directories are never rescanned per file or allowed to drift mid-operation (D20).
+    #[allow(clippy::too_many_arguments)]
+    async fn prepare_with_frozen_fingerprint(
+        &self,
+        path: &SourcePath,
+        bytes: Vec<u8>,
+        multimodal_enabled: bool,
+        max_raw_file_bytes: Option<u64>,
+        max_media_bytes: Option<usize>,
+        _frozen_derivation_fingerprint: Option<String>,
+        signal: CancellationToken,
+    ) -> Result<WordPrepareOutcome, EngineError> {
+        self.prepare(
+            path,
+            bytes,
+            multimodal_enabled,
+            max_raw_file_bytes,
+            max_media_bytes,
+            signal,
+        )
+        .await
+    }
 }
 
 /// Production Word extraction service backed by `zg-ooxml`, `LatexRustFormulaRenderer`,
@@ -194,7 +218,30 @@ impl WordExtractionPort for WordExtractionService {
         bytes: Vec<u8>,
         multimodal_enabled: bool,
         max_raw_file_bytes: Option<u64>,
+        max_media_bytes: Option<usize>,
+        signal: CancellationToken,
+    ) -> Result<WordPrepareOutcome, EngineError> {
+        self.prepare_with_frozen_fingerprint(
+            path,
+            bytes,
+            multimodal_enabled,
+            max_raw_file_bytes,
+            max_media_bytes,
+            None,
+            signal,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+    async fn prepare_with_frozen_fingerprint(
+        &self,
+        path: &SourcePath,
+        bytes: Vec<u8>,
+        multimodal_enabled: bool,
+        max_raw_file_bytes: Option<u64>,
         requested_max_media_bytes: Option<usize>,
+        frozen_derivation_fingerprint: Option<String>,
         signal: CancellationToken,
     ) -> Result<WordPrepareOutcome, EngineError> {
         if signal.is_cancelled() {
@@ -207,11 +254,16 @@ impl WordExtractionPort for WordExtractionService {
         if let Some(max_raw) = max_raw_file_bytes {
             limits.max_raw_file_bytes = max_raw;
         }
-        // Construct ONE immutable effective derivation config so the actual image normalization
-        // budget and the recorded `derivation_fingerprint` can never diverge (D19 / D20).
-        let derivation =
-            self.effective_derivation_config(multimodal_enabled, requested_max_media_bytes);
-        let max_media_bytes = derivation.effective_max_media_bytes;
+        // D20: Reuse the operation-scoped frozen fingerprint snapshot when provided (avoiding
+        // per-file font directory rescans and mid-operation drift), while keeping the effective
+        // media byte cap identically derived from `requested_max_media_bytes` and `self.max_media_bytes`.
+        let max_media_bytes = requested_max_media_bytes
+            .filter(|&b| b > 0)
+            .map_or(self.max_media_bytes, |m| m.min(self.max_media_bytes));
+        let derivation_fingerprint = frozen_derivation_fingerprint.unwrap_or_else(|| {
+            self.effective_derivation_config(multimodal_enabled, requested_max_media_bytes)
+                .fingerprint()
+        });
         let formula_renderer = Arc::clone(&self.formula_renderer);
         let path_display = path.display().to_string();
 
@@ -344,7 +396,7 @@ impl WordExtractionPort for WordExtractionService {
             pagination,
             normalized_images,
             rendered_formulas,
-            derivation_fingerprint: derivation.fingerprint(),
+            derivation_fingerprint,
             derived_status,
             warnings,
         })))

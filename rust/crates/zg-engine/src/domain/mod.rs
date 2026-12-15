@@ -82,7 +82,8 @@ pub(crate) use source::TextRange;
 pub(crate) use source::{PdfBlock, PdfRange, PdfSourceMap, PdfSourcePart};
 pub use source::{
     FileDerivedStatus, LocalPageLocation, MediaEntityRef, MediaKind, MediaLocation,
-    MediaOccurrence, MediaRenderStatus, PageLocateAggregate, WordDocumentPaginationStatus,
+    MediaOccurrence, MediaProjectionStatus, MediaRenderStatus, PageLocateAggregate,
+    WordDocumentPaginationStatus,
     WordFieldOrigin, WordLocateOutcome, WordMediaKind, WordPageCompleteness,
     WordPageLocatorMethod, WordPageUnavailableReason,
 };

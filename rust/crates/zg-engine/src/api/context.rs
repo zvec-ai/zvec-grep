@@ -685,6 +685,8 @@ pub mod result {
         pub formula_label: Option<String>,
         pub location: MediaLocation,
         pub render_status: MediaRenderStatus,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub projection_status: Option<crate::domain::MediaProjectionStatus>,
     }
 
     /// Per-route structured retrieval evidence attached to a [`ContextItem`] (v2.2 §7.1).

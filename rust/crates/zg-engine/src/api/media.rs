@@ -581,6 +581,10 @@ pub(crate) fn context_media_for_entity(
             });
         }
         for (_, m) in ordered {
+            let file_occ = file
+                .media_occurrences()
+                .iter()
+                .find(|o| o.occurrence_id == m.occurrence_id);
             let handle = sign(&m.occurrence_id, m.blob_sha256.as_deref());
             let workspace_root = handle
                 .as_ref()
@@ -601,7 +605,11 @@ pub(crate) fn context_media_for_entity(
                 formula_linear: m.formula_linear.clone(),
                 formula_label: m.formula_label.clone(),
                 location: MediaLocation::Word(m.location.clone()),
-                render_status: m.render_status.clone(),
+                render_status: file_occ
+                    .map_or_else(|| m.render_status.clone(), |o| o.render_status.clone()),
+                projection_status: file_occ
+                    .and_then(|o| o.projection_status.clone())
+                    .or_else(|| m.projection_status.clone()),
             });
         }
     }
@@ -652,6 +660,7 @@ pub(crate) fn context_media_for_entity(
             formula_label: occ.and_then(|o| o.formula_label.clone()),
             location,
             render_status: occ.map_or(MediaRenderStatus::Ready, |o| o.render_status.clone()),
+            projection_status: occ.and_then(|o| o.projection_status.clone()),
         });
     }
     items
@@ -781,6 +790,7 @@ mod tests {
                 reason: WordPageUnavailableReason::PaginationDisabled,
             }),
             render_status: MediaRenderStatus::Ready,
+            projection_status: None,
             source_part: None,
         }]);
         store.replace_file(&file, &[], &[]).expect("commit rev1");
@@ -990,6 +1000,7 @@ mod tests {
                     reason: WordPageUnavailableReason::PaginationDisabled,
                 },
                 render_status: MediaRenderStatus::Ready,
+                projection_status: None,
                 anchor_byte_offset: Some(i * 10),
             });
         }
@@ -1010,6 +1021,7 @@ mod tests {
                 reason: WordPageUnavailableReason::PaginationDisabled,
             },
             render_status: MediaRenderStatus::Ready,
+            projection_status: None,
             anchor_byte_offset: Some(target_off + 20),
         });
         let entity = Entity::new(
@@ -1064,6 +1076,7 @@ mod tests {
                 reason: WordPageUnavailableReason::PaginationDisabled,
             }),
             render_status: MediaRenderStatus::Ready,
+            projection_status: None,
             source_part: None,
         }]);
         let indexed_frag = crate::storage::types::IndexedFragment {
@@ -1284,6 +1297,7 @@ mod tests {
                 reason: WordPageUnavailableReason::PaginationDisabled,
             }),
             render_status: MediaRenderStatus::Ready,
+            projection_status: None,
             source_part: None,
         }]);
         store.replace_file(&file_rev1, &[], &[]).expect("commit rev1");
@@ -1395,6 +1409,7 @@ mod tests {
                 reason: WordPageUnavailableReason::PaginationDisabled,
             }),
             render_status: MediaRenderStatus::Ready,
+            projection_status: None,
             source_part: None,
         }]);
         registration

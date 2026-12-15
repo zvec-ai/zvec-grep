@@ -3,7 +3,8 @@ use std::borrow::Cow;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    LocalPageLocation, MediaRenderStatus, WordDocumentPaginationStatus, WordMediaKind,
+    LocalPageLocation, MediaProjectionStatus, MediaRenderStatus, WordDocumentPaginationStatus,
+    WordMediaKind,
 };
 
 // Keep variants in alphabetical order.
@@ -321,6 +322,8 @@ pub struct WordAttachedMedia {
     pub formula_label: Option<String>,
     pub location: LocalPageLocation,
     pub render_status: MediaRenderStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projection_status: Option<MediaProjectionStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anchor_byte_offset: Option<usize>,
 }

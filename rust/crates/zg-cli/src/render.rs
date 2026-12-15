@@ -2034,6 +2034,7 @@ mod output_tests {
             formula_linear: Some("x^2 + y^2 = r^2".into()),
             formula_label: Some("(1)".into()),
             render_status: MediaRenderStatus::Ready,
+            projection_status: None,
             location: zg_engine::api::context::result::MediaLocation::Word(
                 LocalPageLocation::VerifiedSpan {
                     pages: vec![9],
@@ -2183,6 +2184,7 @@ mod output_tests {
                 },
             ),
             render_status: MediaRenderStatus::Ready,
+            projection_status: None,
         };
 
         let mut item1 = indexed_item();
