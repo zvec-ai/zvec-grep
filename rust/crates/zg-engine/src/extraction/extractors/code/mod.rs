@@ -23,8 +23,8 @@ use self::adapter::{
     resolve_adapter, text,
 };
 use self::graph::{
-    WalkContext, alias_target_of, collect_import_edge, collect_inheritance_edges, is_import_node,
-    partition_walk, scan_binding_declarations, scan_call_edges, scan_preprocessor,
+    FILE_SCOPE_INDEX, WalkContext, alias_target_of, collect_import_edge, collect_inheritance_edges,
+    is_import_node, partition_walk, scan_binding_declarations, scan_call_edges, scan_preprocessor,
     scan_return_types,
 };
 use super::plain_text::extract_plain_text_entities;
@@ -252,11 +252,18 @@ fn assemble_output(
         // its translation units when it carries preprocessor directives — a
         // header of nothing but `#define`s and `#include`s is exactly that, and
         // the resolver needs those directives to read the includer's macro
-        // state. The graph is therefore kept when the scan recorded one.
+        // state. Free code outside declarations (`describe(...)` bodies, a
+        // script's top-level calls) records references on the file scope, so
+        // those are kept too. The graph is therefore kept when the scan
+        // recorded one.
         let partitioned = graph_context
             .is_collecting()
             .then(|| partition_walk(graph_context, entity_heads))
-            .filter(|graph| !graph.directives.is_empty());
+            .filter(|graph| {
+                !graph.directives.is_empty()
+                    || !graph.pending.is_empty()
+                    || !graph.resolved.is_empty()
+            });
         return ExtractionOutput {
             fragments: extract_plain_code_entities(source, max_chars, overlap_chars),
             graph: partitioned,
@@ -527,10 +534,17 @@ fn walk_entity_node<'tree>(
                 }
             }
         }
+        let start_node = if adapter.language() == crate::domain::Language::Python
+            && entity.kind() == "decorated_definition"
+        {
+            adapter::inner_python_definition(entity).unwrap_or(entity)
+        } else {
+            entity
+        };
         graph_context.add_contains_edge(
             entity_index,
-            entity.start_position().row + 1,
-            entity.start_position().column,
+            start_node.start_position().row + 1,
+            start_node.start_position().column,
         );
         // The alias belongs to this entity's own name, so it is read before the
         // name moves into the record.
@@ -857,6 +871,7 @@ fn walk_code_node<'tree>(
         out,
         graph_context,
         format,
+        false,
     );
 }
 
@@ -871,6 +886,7 @@ fn walk_code_node_inner<'tree>(
     out: &mut Vec<CodeEntity<'tree>>,
     graph_context: &mut WalkContext,
     format: FileFormat,
+    free_code_scanned: bool,
 ) -> CSharpFileNamespace {
     let parent_breadcrumb = breadcrumb;
     let mut breadcrumb = std::borrow::Cow::Borrowed(parent_breadcrumb);
@@ -910,6 +926,37 @@ fn walk_code_node_inner<'tree>(
             let boundary = |nested: Node<'_>| adapter.is_entity(nested) || adapter.is_scope(nested);
             scan_call_edges(child, owner, source, format, graph_context, Some(&boundary));
             scan_binding_declarations(child, owner, source, format, graph_context, Some(&boundary));
+        }
+        // Code outside every declaration (`describe(...)` callbacks, a
+        // script's top-level statements) has no entity owner, so its calls
+        // and bindings belong to the file scope. The boundary leaves nested
+        // entities and scopes to their own walks.
+        let free_code_scan = !is_entity
+            && !is_scope
+            && !free_code_scanned
+            && entry.is_none()
+            && matches!(format, FileFormat::TypeScript | FileFormat::JavaScript)
+            && graph_context.is_collecting()
+            && graph_context.current_scope_index().is_none()
+            && !is_import_node(child, format);
+        if free_code_scan {
+            let boundary = |nested: Node<'_>| adapter.is_entity(nested) || adapter.is_scope(nested);
+            scan_call_edges(
+                child,
+                FILE_SCOPE_INDEX,
+                source,
+                format,
+                graph_context,
+                Some(&boundary),
+            );
+            scan_binding_declarations(
+                child,
+                FILE_SCOPE_INDEX,
+                source,
+                format,
+                graph_context,
+                Some(&boundary),
+            );
         }
         let scope_entity_index = is_entity.then(|| {
             walk_entity_node(
@@ -969,6 +1016,7 @@ fn walk_code_node_inner<'tree>(
                 out,
                 graph_context,
                 format,
+                free_code_scanned || free_code_scan,
             );
             if format == FileFormat::CSharp {
                 match nested_ns {
@@ -1024,6 +1072,7 @@ fn walk_code_node_inner<'tree>(
                 out,
                 graph_context,
                 format,
+                free_code_scanned,
             )
         });
         match node
@@ -1037,6 +1086,20 @@ fn walk_code_node_inner<'tree>(
     } else {
         file_namespace
     }
+}
+
+/// The syntax node that starts an entity's source range.
+///
+/// A Python decorator is its own syntax wrapping the `def`/`class` it decorates;
+/// the decorated definition's range starts at the declaration, matching the
+/// body and the language server's definition line, not at `@`.
+fn entity_start_node<'tree>(entity: &CodeEntity<'tree>) -> Node<'tree> {
+    if entity.language == crate::domain::Language::Python
+        && entity.node.kind() == "decorated_definition"
+    {
+        return adapter::inner_python_definition(entity.node).unwrap_or(entity.node);
+    }
+    entity.node
 }
 
 fn append_entity(
@@ -1053,12 +1116,13 @@ fn append_entity(
         Some(&metadata),
         Some(source.relative_path),
     );
+    let start_node = entity_start_node(entity);
     let range = TextRange::from_coordinates(
-        entity.node.start_byte(),
+        start_node.start_byte(),
         entity.end_node.end_byte(),
-        entity.node.start_position().row + 1,
+        start_node.start_position().row + 1,
         entity.end_node.end_position().row + 1,
-        entity.node.start_position().column,
+        start_node.start_position().column,
         entity.end_node.end_position().column,
     )
     .expect("parser coordinates refer to source text");
