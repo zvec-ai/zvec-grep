@@ -48,6 +48,21 @@ impl RevisionQuery<'_> {
         self.paths.iter().map(|(path, ..)| path.as_path())
     }
 
+    fn into_checked_paths(self) -> CheckedPaths {
+        let mut checked = CheckedPaths {
+            existing: Vec::new(),
+            missing: Vec::new(),
+        };
+        for (path, (_, _, found)) in self.request.paths.iter().zip(self.paths) {
+            if found.into_inner() {
+                checked.existing.push(path.clone());
+            } else {
+                checked.missing.push(path.clone());
+            }
+        }
+        checked
+    }
+
     fn check_cancelled(&self) -> EngineResult<()> {
         check_cancelled(self.request)
     }
@@ -254,17 +269,7 @@ pub(super) fn search(
     for (i, m) in matches.iter_mut().enumerate() {
         m.rank = i + 1;
     }
-    let mut checked = CheckedPaths {
-        existing: Vec::new(),
-        missing: Vec::new(),
-    };
-    for (path, (_, _, found)) in request.paths.iter().zip(query.paths) {
-        if found.into_inner() {
-            checked.existing.push(path.clone());
-        } else {
-            checked.missing.push(path.clone());
-        }
-    }
+    let checked = query.into_checked_paths();
     let mut diagnostics = diagnostics(request, &checked, truncated);
     diagnostics.backend = format!("grep-{source}");
     diagnostics

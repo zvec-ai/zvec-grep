@@ -655,6 +655,18 @@ pub struct QueryArgs {
 }
 
 impl QueryArgs {
+    fn parse_rg_query(&mut self) -> Result<ParsedRgArgs, CliError> {
+        if self.literal_value_count > 0 {
+            self.values
+                .insert(self.values.len() - self.literal_value_count, "--".into());
+        }
+        let parsed = managed_rg::parse_rg_args(&self.values, true)?;
+        if parsed.files && self.revision.is_some() {
+            return Err(CliError::FilesWithRevision);
+        }
+        Ok(parsed)
+    }
+
     fn positional_query_parts(&self) -> impl Iterator<Item = &str> {
         self.values
             .iter()
@@ -1634,16 +1646,9 @@ fn query_plan(mut args: QueryArgs, current_dir: PathBuf) -> Result<CliPlan, CliE
     let mut files = false;
     let mut null = false;
     let mut request = if args.rg {
-        if args.literal_value_count > 0 {
-            args.values
-                .insert(args.values.len() - args.literal_value_count, "--".into());
-        }
-        let parsed = managed_rg::parse_rg_args(&args.values, true)?;
+        let parsed = args.parse_rg_query()?;
         files = parsed.files;
         null = parsed.null;
-        if files && args.revision.is_some() {
-            return Err(CliError::FilesWithRevision);
-        }
         parsed.request
     } else {
         let positional_query = args.positional_query_parts().collect::<Vec<_>>().join(" ");

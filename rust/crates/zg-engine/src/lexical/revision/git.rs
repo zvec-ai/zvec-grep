@@ -173,7 +173,7 @@ fn blobs(
             reader
                 .read_exact(&mut delimiter)
                 .map_err(|e| batch_io(&e))?;
-            if delimiter != [b'\n'] {
+            if delimiter[0] != b'\n' {
                 return Err(invalid_output());
             }
             consume(path, &data)?;
