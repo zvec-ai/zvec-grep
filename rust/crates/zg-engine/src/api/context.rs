@@ -59,6 +59,9 @@ pub mod options {
         pub query: Option<String>,
         pub queries: Vec<String>,
         pub rg: bool,
+        /// Search a Git revision with managed rg. Omit to search the working tree.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub revision: Option<String>,
         pub rg_options: RgOptions,
         pub rg_paths: Vec<PathBuf>,
         pub routes: Vec<ContextRoute>,
@@ -123,6 +126,22 @@ pub mod options {
 
     impl ContextOptions {
         pub(crate) fn validate_file_selection(&self) -> crate::EngineResult<()> {
+            if self.revision.is_some() {
+                if !self.rg {
+                    return Err(crate::EngineError::invalid_argument(
+                        "a Git revision requires rg mode",
+                    ));
+                }
+                if self.follow
+                    || !self.ignore_files.is_empty()
+                    || self.rg_options.modified_after_epoch_ms.is_some()
+                    || self.rg_options.modified_before_epoch_ms.is_some()
+                {
+                    return Err(crate::EngineError::invalid_argument(
+                        "--rev cannot be combined with --follow, --ignore-file, --modified-after or --modified-before",
+                    ));
+                }
+            }
             if self.rg {
                 if self.filter != QueryFilter::default() {
                     return Err(crate::EngineError::invalid_argument(
@@ -156,6 +175,7 @@ pub mod options {
                 query: None,
                 queries: Vec::new(),
                 rg: false,
+                revision: None,
                 rg_options: RgOptions::default(),
                 rg_paths: Vec::new(),
                 routes: Vec::new(),
@@ -250,6 +270,60 @@ pub mod options {
     #[cfg(test)]
     mod selection_tests {
         use super::*;
+
+        #[test]
+        fn git_revision_is_optional_on_the_wire_and_requires_rg() {
+            let mut request = ContextOptions::default();
+            let original = serde_json::to_value(&request).expect("serialize");
+            assert!(original.get("revision").is_none());
+            assert_eq!(
+                serde_json::from_value::<ContextOptions>(original).expect("deserialize"),
+                request
+            );
+            request.revision = Some("HEAD~1".into());
+            assert!(request.validate_file_selection().is_err());
+            request.rg = true;
+            assert!(request.validate_file_selection().is_ok());
+            let value = serde_json::to_value(&request).expect("serialize");
+            assert_eq!(value["revision"], "HEAD~1");
+            assert_eq!(
+                serde_json::from_value::<ContextOptions>(value).expect("deserialize"),
+                request
+            );
+        }
+
+        #[test]
+        fn git_revision_rejects_working_tree_file_selection() {
+            for mut request in [
+                ContextOptions {
+                    follow: true,
+                    ..Default::default()
+                },
+                ContextOptions {
+                    ignore_files: vec!["ignore.txt".into()],
+                    ..Default::default()
+                },
+                ContextOptions {
+                    rg_options: RgOptions {
+                        modified_after_epoch_ms: Some(0),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                ContextOptions {
+                    rg_options: RgOptions {
+                        modified_before_epoch_ms: Some(0),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            ] {
+                request.rg = true;
+                assert!(request.validate_file_selection().is_ok());
+                request.revision = Some("HEAD".into());
+                assert!(request.validate_file_selection().is_err());
+            }
+        }
 
         #[test]
         fn query_modes_reject_each_others_selection_contract() {
@@ -652,6 +726,9 @@ pub mod result {
 
     #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
     pub struct RgDiagnostics {
+        /// Requested Git revision, independent of which search strategy ran.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub revision: Option<String>,
         /// Sources searched as raw files because their extraction index is unavailable.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pub unindexed_files: Vec<PathBuf>,

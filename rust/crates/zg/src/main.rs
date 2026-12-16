@@ -1641,6 +1641,7 @@ fn metal_startup_follows_the_process_that_runs_the_model() {
         (&["--index", "--mode", "auto"], true),
         (&["--index", "--mode", "server"], false),
         (&["--index", "--drop", "--mode", "direct"], false),
+        (&["--rg", "--rev", "HEAD", "needle"], false),
         (&["--mode", "server", "--vector", "needle"], false),
         (&["--mode", "auto", "--vector", "needle"], true),
         (&["--mode", "direct", "needle"], true),

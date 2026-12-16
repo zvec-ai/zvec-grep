@@ -3,6 +3,7 @@
 pub(crate) mod extracted;
 pub(crate) mod files;
 mod matches;
+mod revision;
 pub(crate) mod types;
 
 use std::{
@@ -100,6 +101,17 @@ impl LexicalSearchService {
             () = signal.cancelled() => return Err(EngineError::cancelled("lexical search was cancelled")),
             permit = Arc::clone(&self.search_slots).acquire_owned() => permit.map_err(|_| EngineError::internal("lexical search concurrency limiter closed unexpectedly"))?,
         };
+        if request.revision.is_some() {
+            let mut request = request.clone();
+            request.signal = Some(signal);
+            let root = root.to_path_buf();
+            let threads = self.worker_threads;
+            return run_blocking(move || {
+                let _search_slot = search_slot;
+                revision::search(&root, &request, threads)
+            })
+            .await;
+        }
         let checked_paths = check_paths(root, &request.paths);
         if (request.paths_selected || !request.paths.is_empty())
             && checked_paths.existing.is_empty()
@@ -560,48 +572,57 @@ fn build_walker(
         }
     }
 
-    if !request.options.globs.is_empty()
-        || !request.options.insensitive_globs.is_empty()
-        || !options.glob_rules.is_empty()
-    {
-        let mut overrides = OverrideBuilder::new(root);
-        let rules = request
-            .options
-            .globs
-            .iter()
-            .map(|glob| (glob, false))
-            .chain(
-                request
-                    .options
-                    .insensitive_globs
-                    .iter()
-                    .map(|glob| (glob, true)),
-            )
-            .chain(
-                options
-                    .glob_rules
-                    .iter()
-                    .map(|rule| (&rule.pattern, rule.case_insensitive)),
-            );
-        for (glob, insensitive) in rules {
-            overrides
-                .case_insensitive(insensitive || options.glob_case_insensitive)
-                .map_err(|error| {
-                    EngineError::invalid_argument(format!("invalid glob case setting: {error}"))
-                })?;
-            overrides.add(glob).map_err(|error| {
-                EngineError::invalid_argument(format!("invalid glob {glob:?}: {error}"))
-            })?;
-        }
-        walker.overrides(overrides.build().map_err(|error| {
-            EngineError::invalid_argument(format!("invalid glob override: {error}"))
-        })?);
+    if let Some(rules) = build_overrides(root, request)? {
+        walker.overrides(rules);
     }
-
     if !request.options.file_types.is_empty() || !request.options.excluded_file_types.is_empty() {
         walker.types(build_file_types(request)?);
     }
     Ok(walker)
+}
+
+fn glob_rules(request: &LexicalSearchRequest) -> impl Iterator<Item = (&str, bool)> {
+    let options = &request.options;
+    options
+        .globs
+        .iter()
+        .map(|glob| (glob, false))
+        .chain(options.insensitive_globs.iter().map(|glob| (glob, true)))
+        .chain(
+            options
+                .matching
+                .glob_rules
+                .iter()
+                .map(|rule| (&rule.pattern, rule.case_insensitive)),
+        )
+        .map(|(glob, insensitive)| {
+            (
+                glob.as_str(),
+                insensitive || options.matching.glob_case_insensitive,
+            )
+        })
+}
+
+fn build_overrides(
+    root: &Path,
+    request: &LexicalSearchRequest,
+) -> Result<Option<ignore::overrides::Override>, EngineError> {
+    let mut rules = glob_rules(request).peekable();
+    if rules.peek().is_none() {
+        return Ok(None);
+    }
+    let mut overrides = OverrideBuilder::new(root);
+    for (glob, insensitive) in rules {
+        overrides.case_insensitive(insensitive).map_err(|error| {
+            EngineError::invalid_argument(format!("invalid glob case setting: {error}"))
+        })?;
+        overrides.add(glob).map_err(|error| {
+            EngineError::invalid_argument(format!("invalid glob {glob:?}: {error}"))
+        })?;
+    }
+    Ok(Some(overrides.build().map_err(|error| {
+        EngineError::invalid_argument(format!("invalid glob override: {error}"))
+    })?))
 }
 
 fn build_file_types(request: &LexicalSearchRequest) -> Result<ignore::types::Types, EngineError> {
@@ -696,6 +717,7 @@ fn search_file(
             reader.consume(3);
         }
         let sink = MatchSink {
+            keep_cr: false,
             matcher,
             signal: request.signal.as_ref(),
             results: &mut collected,
@@ -721,6 +743,8 @@ fn search_file(
 }
 
 struct MatchSink<'a, 's> {
+    // Git's LF-delimited output preserves CR in a CRLF blob.
+    keep_cr: bool,
     signal: Option<&'a tokio_util::sync::CancellationToken>,
     matcher: &'a RegexMatcher,
     results: &'a mut LexicalMatchBuilder,
@@ -754,7 +778,8 @@ impl Sink for MatchSink<'_, '_> {
         if self.options.invert_match {
             let mut offset = 0;
             for (line, bytes) in bytes.split_inclusive(|byte| *byte == b'\n').enumerate() {
-                let selection = grep::matcher::Match::new(0, trim_line_terminator(bytes).len());
+                let selection =
+                    grep::matcher::Match::new(0, trim_line_terminator(bytes, self.keep_cr).len());
                 let text = std::str::from_utf8(bytes).ok();
                 let line_starts = text.map(line_byte_offsets).unwrap_or_default();
                 if !self.record(
@@ -855,8 +880,8 @@ impl MatchSink<'_, '_> {
                 .copied()
                 .unwrap_or(bytes.len())
         };
-        let content_end =
-            content_start + trim_line_terminator(&bytes[content_start..content_end]).len();
+        let content_end = content_start
+            + trim_line_terminator(&bytes[content_start..content_end], self.keep_cr).len();
         let content_range = map_range(
             crate::utils::text_range_from_offsets(text, line_starts, content_start, content_end)
                 .map_err(io::Error::other)?,
@@ -925,9 +950,13 @@ impl MatchSink<'_, '_> {
     }
 }
 
-fn trim_line_terminator(bytes: &[u8]) -> &[u8] {
+fn trim_line_terminator(bytes: &[u8], keep_cr: bool) -> &[u8] {
     if let Some(stripped) = bytes.strip_suffix(b"\n") {
-        stripped.strip_suffix(b"\r").unwrap_or(stripped)
+        if keep_cr {
+            stripped
+        } else {
+            stripped.strip_suffix(b"\r").unwrap_or(stripped)
+        }
     } else {
         bytes
     }
@@ -1179,7 +1208,11 @@ struct ContextSource {
 impl ContextSource {
     fn read(path: &Path) -> Option<Self> {
         let bytes = std::fs::read(path).ok()?;
-        let text = decode_text(&bytes, true)?.into_owned();
+        Self::from_bytes(&bytes)
+    }
+
+    fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        let text = decode_text(bytes, true)?.into_owned();
         let line_starts = line_byte_offsets(&text);
         Some(Self {
             text: Arc::new(text),
@@ -1196,8 +1229,17 @@ impl ContextSource {
 }
 
 fn expand_context(matches: &mut [LexicalMatch], request: &LexicalSearchRequest) {
+    expand_context_with(matches, request, ContextSource::read);
+}
+
+fn expand_context_with(
+    matches: &mut [LexicalMatch],
+    request: &LexicalSearchRequest,
+    read: impl Fn(&Path) -> Option<ContextSource>,
+) {
     let before = request.options.matching.before_context;
     let after = request.options.matching.after_context;
+    let keep_cr = request.revision.is_some() && !request.options.matching.crlf;
     if before == 0 && after == 0 {
         return;
     }
@@ -1207,7 +1249,7 @@ fn expand_context(matches: &mut [LexicalMatch], request: &LexicalSearchRequest) 
         if !cache.contains_key(item.absolute_path()) {
             cache.insert(
                 item.absolute_path().to_path_buf(),
-                ContextSource::read(item.absolute_path()),
+                read(item.absolute_path()),
             );
         }
         let source = &cache[item.absolute_path()];
@@ -1236,7 +1278,7 @@ fn expand_context(matches: &mut [LexicalMatch], request: &LexicalSearchRequest) 
         let matched_start = source.line_starts[excerpt.start_line() - 1];
         let matched_end = source.line_end(last_matched_line);
         let matched_lines = &source.text[matched_start..matched_end];
-        if trim_line_terminator(matched_lines.as_bytes()) != item.content().as_bytes() {
+        if trim_line_terminator(matched_lines.as_bytes(), keep_cr) != item.content().as_bytes() {
             continue;
         }
 
@@ -1248,8 +1290,9 @@ fn expand_context(matches: &mut [LexicalMatch], request: &LexicalSearchRequest) 
         let last_start = source.line_starts[end_line - 1];
         let last_line = &source.text[last_start..source.line_end(end_line)];
         let start_byte_offset = source.line_starts[start_line - 1];
-        let end_byte_offset = (last_start + trim_line_terminator(last_line.as_bytes()).len())
-            .max(excerpt.end_byte_offset());
+        let end_byte_offset = (last_start
+            + trim_line_terminator(last_line.as_bytes(), keep_cr).len())
+        .max(excerpt.end_byte_offset());
         let Ok(range) = crate::utils::text_range_from_offsets(
             &source.text,
             &source.line_starts,

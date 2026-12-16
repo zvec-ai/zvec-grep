@@ -1,0 +1,295 @@
+//! End-to-end coverage of managed grep on immutable Git revisions.
+
+use std::{
+    error::Error,
+    fs,
+    process::{Command, Output},
+};
+
+use tempfile::TempDir;
+
+struct Repo {
+    root: TempDir,
+    user: TempDir,
+}
+
+impl Repo {
+    fn new() -> Self {
+        let repo = Self {
+            root: TempDir::new().expect("workspace"),
+            user: TempDir::new().expect("test home"),
+        };
+        repo.git(&["init", "-q"]);
+        repo
+    }
+
+    fn command(&self, executable: &str) -> Command {
+        let mut command = Command::new(executable);
+        command
+            .current_dir(self.root.path())
+            .env("HOME", self.user.path())
+            .env("USERPROFILE", self.user.path())
+            .env("XDG_CONFIG_HOME", self.user.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("ZVEC_GREP_HOME", self.user.path().join("runtime"))
+            .env("NO_COLOR", "1");
+        for key in [
+            "GIT_CONFIG_GLOBAL",
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_COMMON_DIR",
+            "GIT_INDEX_FILE",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            "ZVEC_GREP_MODE",
+            "ZVEC_GREP_EMBEDDING",
+        ] {
+            command.env_remove(key);
+        }
+        command
+    }
+
+    fn git(&self, args: &[&str]) -> Output {
+        let output = self
+            .command("git")
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output
+    }
+
+    fn commit(&self, message: &str) {
+        self.git(&["add", "-A"]);
+        self.git(&["commit", "-qm", message]);
+    }
+
+    fn zg(&self, mode: &str) -> Command {
+        let mut command = self.command(env!("CARGO_BIN_EXE_zg"));
+        command.args(["--mode", mode, "--rg"]);
+        command
+    }
+
+    fn search(&self, mode: &str, rev: &str, args: &[&str]) -> String {
+        let output = self
+            .zg(mode)
+            .args(["--rev", rev])
+            .args(args)
+            .output()
+            .expect("run zg");
+        assert!(output.status.success(), "{mode} {rev} {args:?}: {output:?}");
+        String::from_utf8(output.stdout).expect("UTF-8 results")
+    }
+}
+
+fn diagnostics(output: &Output) -> serde_json::Value {
+    assert!(output.status.success(), "{output:?}");
+    let stderr = std::str::from_utf8(&output.stderr).expect("UTF-8 diagnostics");
+    let diagnostics = stderr
+        .lines()
+        .find_map(|line| line.strip_prefix("Diagnostics: "))
+        .unwrap_or_else(|| panic!("missing diagnostics: {stderr}"));
+    let value: serde_json::Value = serde_json::from_str(diagnostics).expect("diagnostics JSON");
+    value["rg"].clone()
+}
+
+#[test]
+fn revision_and_context_ignore_checkout_changes_in_both_modes() -> Result<(), Box<dyn Error>> {
+    let repo = Repo::new();
+    let root = repo.root.path();
+    let file = root.join("source.txt");
+    fs::write(&file, "before\nneedle old\nafter \t\n")?;
+    fs::write(root.join("removed.txt"), "needle gone")?;
+    repo.commit("base");
+    fs::write(&file, "needle current \t\n")?;
+    fs::remove_file(root.join("removed.txt"))?;
+    repo.commit("head");
+    fs::write(&file, "needle dirty\n")?;
+    fs::write(root.join("untracked.txt"), "needle extra\n")?;
+
+    for mode in ["direct", "server"] {
+        assert_eq!(
+            repo.search(mode, "HEAD^", &["-C1", "-F", "needle"]),
+            "removed.txt\n  1: needle gone\n\nsource.txt\n  1: before\nneedle old\nafter \t\n"
+        );
+        assert_eq!(
+            repo.search(mode, "HEAD", &["-F", "needle"]),
+            "source.txt\n  1: needle current \t\n"
+        );
+        let local = repo.zg(mode).args(["-F", "needle"]).output()?;
+        assert!(local.status.success(), "{local:?}");
+        assert_eq!(
+            local.stdout,
+            b"source.txt\n  1: needle dirty\n\nuntracked.txt\n  1: needle extra\n"
+        );
+    }
+    assert_eq!(fs::read_to_string(&file)?, "needle dirty\n");
+    assert!(!root.join(".zvec-grep").exists());
+    assert!(!repo.user.path().join("runtime").exists());
+    Ok(())
+}
+
+#[test]
+fn full_commit_id_needs_no_git_executable_and_ignores_replacements() -> Result<(), Box<dyn Error>> {
+    let repo = Repo::new();
+    let root = repo.root.path();
+    fs::create_dir(root.join("src"))?;
+    fs::write(root.join("src/old.txt"), "needle original\n")?;
+    fs::write(root.join("outside.txt"), "needle outside\n")?;
+    repo.commit("original");
+    let sha = String::from_utf8(repo.git(&["rev-parse", "HEAD"]).stdout)?;
+    fs::rename(root.join("src/old.txt"), root.join("src/new.txt"))?;
+    repo.commit("rename");
+    repo.git(&["replace", sha.trim(), "HEAD"]);
+
+    for path in ["src/old.txt", "src/"] {
+        let output = repo
+            .zg("direct")
+            .env("PATH", repo.user.path())
+            .args([
+                "--debug",
+                "--rev",
+                sha.trim(),
+                "-F",
+                "-e",
+                "needle",
+                "--",
+                path,
+            ])
+            .output()?;
+        assert_eq!(diagnostics(&output)["backend"], "grep-gix");
+        assert_eq!(output.stdout, b"src/old.txt\n  1: needle original\n");
+    }
+    Ok(())
+}
+
+#[test]
+fn parallel_queries_keep_git_order_per_file_limits_and_unique_paths() -> Result<(), Box<dyn Error>>
+{
+    let repo = Repo::new();
+    let root = repo.root.path();
+    fs::create_dir_all(root.join("src/deep"))?;
+    fs::write(root.join("src/deep.rs"), "Needle first\n")?;
+    fs::write(root.join("src/ignored.go"), "Needle ignored\n")?;
+    fs::write(root.join("outside.rs"), "Needle outside\n")?;
+    // The sibling deep.rs sorts before deep/ by Git tree byte order.
+    let mut rows = vec![String::from("src/deep.rs\n  1: Needle first\n")];
+    for i in 0..129 {
+        let name = format!("src/deep/{i:03}.rs");
+        fs::write(root.join(&name), format!("Needle {i}\nneedle more\n"))?;
+        rows.push(format!("{name}\n  1: Needle {i}\n"));
+    }
+    repo.commit("paths");
+    let expected = rows.join("\n");
+    for (mode, threads) in [("direct", "-j1"), ("server", "-j4")] {
+        let output = repo
+            .zg(mode)
+            .args([
+                "--debug",
+                "--rev",
+                "HEAD",
+                threads,
+                "-i",
+                "-m1",
+                "-g",
+                "*.rs",
+                r"^needle\s+\w+$",
+                "src/deep/001.rs",
+                "missing",
+                "src",
+                "src/deep",
+            ])
+            .output()?;
+        let rg = diagnostics(&output);
+        assert_eq!(rg["missing_paths"], serde_json::json!(["missing"]));
+        assert_eq!(rg["truncated"], true);
+        assert_eq!(String::from_utf8(output.stdout)?, expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn suffix_filters_respect_hidden_files_glob_rules_and_depth() -> Result<(), Box<dyn Error>> {
+    let repo = Repo::new();
+    let root = repo.root.path();
+    fs::create_dir(root.join("src"))?;
+    fs::write(root.join(".rs"), "needle")?;
+    fs::write(root.join("src/lib.rs"), "needle")?;
+    fs::write(root.join("src/example.RS"), "needle")?;
+    fs::write(root.join("src/example.rs.bak"), "needle plus")?;
+    repo.commit("tracked");
+    fs::write(root.join(".gitignore"), "src/\n")?;
+
+    let dotfile = ".rs\n  1: needle\n";
+    let rust = ".rs\n  1: needle\n\nsrc/lib.rs\n  1: needle\n";
+    let both = ".rs\n  1: needle\n\nsrc/example.RS\n  1: needle\n\nsrc/lib.rs\n  1: needle\n";
+    let cases: &[(&[&str], &str)] = &[
+        (&["-g", "*.rs", "needle"], rust),
+        (&["--max-filesize", "6", "needle"], both),
+        (&["--max-filesize", "0", "needle"], "No matches.\n"),
+        (&["-g", "*.rs", "--max-depth", "1", "needle"], dotfile),
+        (&["-g", "*.rs", "-g", "!src/", "needle"], dotfile),
+        (&["--iglob", "*.rs", "needle"], both),
+        (&["-g", "*.[rR][sS]", "needle"], both),
+        (&["needle", "src/lib.rs/"], "No matches.\n"),
+    ];
+    for &(args, expected) in cases {
+        assert_eq!(repo.search("direct", "HEAD", args), expected, "{args:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn decode_bom_and_skip_binary_files_links_and_submodules() -> Result<(), Box<dyn Error>> {
+    let repo = Repo::new();
+    let root = repo.root.path();
+    let bytes = "\u{feff}before\nneedle decoded\nafter\n"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect::<Vec<_>>();
+    fs::write(root.join("utf16.txt"), bytes)?;
+    fs::write(root.join("binary"), b"\0needle binary\n")?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("needle alias", root.join("link"))?;
+    repo.git(&["add", "-A"]);
+    let hash = String::from_utf8(repo.git(&["hash-object", "--stdin"]).stdout)?;
+    let absent = "1".repeat(hash.trim().len());
+    repo.git(&[
+        "update-index",
+        "--add",
+        "--cacheinfo",
+        &format!("160000,{absent},submodule"),
+    ]);
+    repo.git(&["commit", "-qm", "encoded"]);
+    fs::remove_file(root.join("utf16.txt"))?;
+    assert_eq!(
+        repo.search("direct", "HEAD", &["-F", "-C1", "needle"]),
+        "utf16.txt\n  1: before\nneedle decoded\nafter\n"
+    );
+    assert_eq!(
+        repo.search("direct", "HEAD", &["needle", "submodule/missing"]),
+        "No matches.\n"
+    );
+    Ok(())
+}
+
+#[test]
+fn invalid_revisions_and_escaping_paths_never_search_the_worktree() -> Result<(), Box<dyn Error>> {
+    let repo = Repo::new();
+    fs::write(repo.root.path().join("file"), "needle")?;
+    repo.commit("base");
+    for (rev, path) in [("missing", "."), ("HEAD:file", "."), ("HEAD", "../file")] {
+        let output = repo
+            .zg("direct")
+            .args(["--rev", rev, "needle", path])
+            .output()?;
+        assert!(!output.status.success(), "{rev} {path}: {output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+    }
+    Ok(())
+}

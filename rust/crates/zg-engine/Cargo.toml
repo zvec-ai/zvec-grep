@@ -27,6 +27,7 @@ chacha20poly1305 = { version = "0.10.1", features = ["std"] }
 encoding_rs = "0.8.35"
 futures-util = "0.3.34"
 getrandom = "0.4.3"
+gix.workspace = true
 globset.workspace = true
 grep.workspace = true
 half = "2.7.1"

@@ -9,6 +9,8 @@ pub(crate) struct LexicalSearchRequest {
     #[serde(skip)]
     pub signal: Option<tokio_util::sync::CancellationToken>,
     pub root: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
     pub patterns: Vec<String>,
     pub pattern_files: Vec<PathBuf>,
     pub paths: Vec<PathBuf>,

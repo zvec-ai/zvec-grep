@@ -603,6 +603,8 @@ pub struct QueryArgs {
     pub force_direct: bool,
     #[arg(long)]
     pub rg: bool,
+    #[arg(long = "rev", value_name = "REV", requires = "rg", value_parser = parse_revision)]
+    pub revision: Option<String>,
     #[arg(long)]
     pub debug: bool,
     #[arg(long)]
@@ -904,6 +906,8 @@ pub enum ServerPlan {
 
 #[derive(Debug, Error)]
 pub enum CliError {
+    #[error("--rev cannot be combined with --rg --files")]
+    FilesWithRevision,
     #[error(
         "--limit cannot be combined with --rg --files; use glob or type filters to narrow the file list"
     )]
@@ -1426,6 +1430,7 @@ fn query_option_with_value(value: &str) -> bool {
     matches!(
         value,
         "--mode"
+            | "--rev"
             | "--preview"
             | "--color"
             | "--limit"
@@ -1457,6 +1462,7 @@ fn query_option_with_value(value: &str) -> bool {
 
 fn query_attached_option(value: &str) -> bool {
     value.starts_with("--mode=")
+        || value.starts_with("--rev=")
         || value.starts_with("--preview=")
         || value.starts_with("--color=")
         || value.starts_with("--limit=")
@@ -1635,6 +1641,9 @@ fn query_plan(mut args: QueryArgs, current_dir: PathBuf) -> Result<CliPlan, CliE
         let parsed = managed_rg::parse_rg_args(&args.values, true)?;
         files = parsed.files;
         null = parsed.null;
+        if files && args.revision.is_some() {
+            return Err(CliError::FilesWithRevision);
+        }
         parsed.request
     } else {
         let positional_query = args.positional_query_parts().collect::<Vec<_>>().join(" ");
@@ -1685,6 +1694,7 @@ fn query_plan(mut args: QueryArgs, current_dir: PathBuf) -> Result<CliPlan, CliE
         .map(|path| resolve_from(&current_dir, Some(&path)));
     request.limit = args.limit;
     if request.rg {
+        request.revision = args.revision;
         request.rg_options.modified_after_epoch_ms = args.modified_after;
         request.rg_options.modified_before_epoch_ms = args.modified_before;
     }
@@ -1747,6 +1757,13 @@ fn is_path_query(query: &str) -> bool {
                 (1..=12).contains(&extension.len())
                     && extension.bytes().all(|byte| byte.is_ascii_alphanumeric())
             }))
+}
+
+fn parse_revision(value: &str) -> Result<String, String> {
+    if value.trim().is_empty() || value.starts_with('-') {
+        return Err("expected a Git revision".into());
+    }
+    Ok(value.to_owned())
 }
 
 fn index_plan(mut args: IndexArgs, current_dir: &Path) -> Result<CliPlan, CliError> {
@@ -2008,6 +2025,61 @@ mod tests {
             .expect("parse")
             .into_plan(std::env::temp_dir())
             .expect("plan")
+    }
+
+    #[test]
+    fn rg_revision_preserves_patterns_paths_and_local_execution() {
+        for mode in ["direct", "server", "auto"] {
+            let CliPlan::Query {
+                mode: actual_mode,
+                request,
+                path_lookup,
+                ..
+            } = plan(&[
+                "zg", "--mode", mode, "--rg", "--rev", "HEAD~1", "-F", "-i", "foo.rs", "src",
+            ])
+            else {
+                panic!("rg query")
+            };
+            assert_eq!(actual_mode, super::ClientMode::Direct);
+            assert!(!path_lookup);
+            assert!(
+                request.rg && request.rg_options.fixed_strings && request.rg_options.ignore_case
+            );
+            assert_eq!(request.revision.as_deref(), Some("HEAD~1"));
+            assert_eq!(request.query.as_deref(), Some("foo.rs"));
+            assert_eq!(request.rg_paths, [PathBuf::from("src")]);
+        }
+        let CliPlan::Query { request, .. } = plan(&["zg", "--rg", "-e", "--rev", "--rev=main"])
+        else {
+            panic!("rg query")
+        };
+        assert_eq!(request.revision.as_deref(), Some("main"));
+        assert_eq!(request.queries, ["--rev"]);
+        let CliPlan::Query { request, .. } = plan(&["zg", "--rg", "--", "--rev"]) else {
+            panic!("ordinary rg query")
+        };
+        assert!(request.revision.is_none());
+        assert_eq!(request.query.as_deref(), Some("--rev"));
+    }
+
+    #[test]
+    fn reject_missing_or_conflicting_rg_revision_arguments() {
+        for args in [
+            vec!["zg", "--rev", "HEAD", "needle"],
+            vec!["zg", "--index", "--rev", "HEAD"],
+            vec!["zg", "--rg", "--rev=", "needle"],
+            vec!["zg", "--rg", "needle", "--rev"],
+            vec!["zg", "--rg", "--rev=--help", "needle"],
+            vec!["zg", "--rg", "--rev", "HEAD", "--rev", "main", "needle"],
+        ] {
+            assert!(Cli::try_parse_from(&args).is_err(), "{args:?}");
+        }
+        let cli = Cli::try_parse_from(["zg", "--rg", "--files", "--rev", "HEAD"]).expect("parse");
+        assert!(matches!(
+            cli.into_plan(std::env::temp_dir()),
+            Err(CliError::FilesWithRevision)
+        ));
     }
 
     #[test]
