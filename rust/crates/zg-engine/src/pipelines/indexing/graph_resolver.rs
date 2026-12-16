@@ -3428,7 +3428,30 @@ fn resolve_undeclared_type_member(
     if !matches!(stored.language.as_str(), "c" | "cpp") {
         return None;
     }
-    let head = type_head(&pointee_type(bound_type));
+    let trimmed = bound_type.trim();
+    // A `decltype(...)` or construction marker still needs comprehension the
+    // general rules do not have; the unique-member fallback must not guess one
+    // from the call's own name.
+    if trimmed.starts_with("decltype(")
+        || trimmed.starts_with("construct:(")
+        || trimmed.starts_with("call:(")
+    {
+        return None;
+    }
+    // An iterator of a standard container walks a type the library chose
+    // (`std::vector<int>::iterator` is an `int`), not the project class its
+    // tail could name. A template instantiation nobody declares is likewise
+    // the library's own shape rather than a generated project type.
+    let spelled = unwrap_binding_type(bound_type);
+    if spelled.trim_start_matches("::").starts_with("std::") && iterator_element(&spelled).is_some()
+    {
+        return None;
+    }
+    let element = pointee_type(bound_type);
+    if element.contains('<') {
+        return None;
+    }
+    let head = type_head(&element);
     // Nobody may add declarations to `std`, so a member read through a
     // standard-library type belongs to the library whatever the workspace
     // happens to declare: `saved_key_.clear()` on a `std::string` is not

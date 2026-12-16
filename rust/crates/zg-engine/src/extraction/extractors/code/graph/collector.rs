@@ -382,32 +382,27 @@ fn cpp_member_callee(node: Node<'_>, source: &[u8]) -> Option<(String, String)> 
     Some((node_text(field, source).to_owned(), receiver))
 }
 
-/// Prefix of a receiver that names the temporary a construction builds
-/// (`C().g()`): the spelling is a type the resolver materializes in the call's
-/// scope rather than a binding to look up.
-const CONSTRUCTION_RECEIVER_MARKER: &str = "construct:(";
+/// Prefix of a receiver that is a call expression (`C().g()`,
+/// `factory().run()`, `target()->run()`): the resolver evaluates the call's
+/// type in the call's scope rather than looking the spelling up as a binding.
+const CALL_RECEIVER_MARKER: &str = "call:(";
 
-fn cpp_construction_receiver(name: &str) -> String {
-    format!("{CONSTRUCTION_RECEIVER_MARKER}{name})")
+fn cpp_call_receiver(expression: &str) -> String {
+    format!("{CALL_RECEIVER_MARKER}{expression})")
 }
 
-/// A call-shaped receiver (`C().g()`) names the temporary its construction
-/// builds. The callee's spelling answers as the constructed type; a receiver
-/// whose call names a factory stays unresolved rather than guessed.
+/// A call-shaped receiver names the value the call yields. The marker keeps
+/// the call as written so the resolver evaluates its return type; a receiver
+/// it cannot type stays unresolved rather than guessed.
 fn cpp_temporary_receiver(node: Node<'_>, source: &[u8]) -> Option<String> {
     if node.kind() != "call_expression" {
         return None;
     }
-    let function = node.child_by_field_name("function")?;
-    let name = match function.kind() {
-        "identifier" | "qualified_identifier" => node_text(function, source).trim().to_owned(),
-        "template_function" => node_text(function.child_by_field_name("name")?, source).to_owned(),
-        _ => return None,
-    };
-    if name.is_empty() || !is_identifier_like(&name) {
+    let expression = collapse_whitespace(node_text(node, source));
+    if expression.is_empty() || expression.chars().count() > MAX_CALLEE_TEXT_CHARS {
         return None;
     }
-    Some(cpp_construction_receiver(&name))
+    Some(cpp_call_receiver(&expression))
 }
 
 /// Joins a Java `method_invocation`'s `object` and `name` fields back into
@@ -1303,10 +1298,7 @@ fn visit_for_bindings(
                 );
             }
             collect_binding(node, owner_index, &name, &bound_type, format, context);
-            if format == FileFormat::Java
-                && node.kind() == "enhanced_for_statement"
-                && let Some(body) = node.child_by_field_name("body")
-            {
+            if let Some(body) = nested_loop_body(node, format) {
                 visit_for_bindings(body, owner_index, source, format, context, boundary);
             }
         } else {
@@ -1326,6 +1318,20 @@ fn visit_for_bindings(
         }
         visit_for_bindings(child, owner_index, source, format, context, boundary);
     }
+}
+
+/// The body of a loop whose variable is declared on the loop node itself: a
+/// Java enhanced for and a C++ range for declare their variable there, so a
+/// loop nested in the body needs the same walk or its variable is never bound.
+fn nested_loop_body(node: Node<'_>, format: FileFormat) -> Option<Node<'_>> {
+    let owns_body = match format {
+        FileFormat::Java => node.kind() == "enhanced_for_statement",
+        FileFormat::Cpp => node.kind() == "for_range_loop",
+        _ => false,
+    };
+    owns_body
+        .then(|| node.child_by_field_name("body"))
+        .flatten()
 }
 
 /// Records what a Python assignment states about the name it writes, if the
