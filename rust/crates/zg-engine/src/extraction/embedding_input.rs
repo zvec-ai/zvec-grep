@@ -69,7 +69,7 @@ fn fit_text_to_chars(value: &str, max_chars: usize) -> String {
     format!("{prefix}...")
 }
 
-fn normalized_code_path(path: &Path) -> Option<String> {
+pub(crate) fn normalized_code_path(path: &Path) -> Option<String> {
     let text = path.to_string_lossy().replace('\\', "/");
     let trimmed = text.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
@@ -168,6 +168,19 @@ mod tests {
         };
         assert!(rendered.starts_with("symbol: function verify\nfile: crates/auth/src/verify.rs\n"));
 
+        let metadata_free_code = vector_content_for_fragment_with_path(
+            &Content::Code("// fallback body".into()),
+            None,
+            Some(Path::new(r"crates\auth\src\fallback.rs")),
+            Some(512),
+        );
+        assert_eq!(
+            metadata_free_code,
+            vec![Content::Code(
+                "file: crates/auth/src/fallback.rs\n// fallback body".into()
+            )]
+        );
+
         let without_path = vector_content_for_fragment_with_path(
             &Content::Text("plain document".into()),
             None,
@@ -175,5 +188,47 @@ mod tests {
             Some(512),
         );
         assert_eq!(without_path, vec![Content::Text("plain document".into())]);
+
+        let markdown_meta = EntityMetadata::Markdown(MarkdownMetadata {
+            heading: Some("Overview".into()),
+            level: Some(1),
+            scope: None,
+        });
+        let markdown = vector_content_for_fragment_with_path(
+            &Content::Text("markdown body".into()),
+            Some(&markdown_meta),
+            None,
+            Some(512),
+        );
+        assert_eq!(
+            markdown,
+            vec![Content::Text(
+                "heading: Overview\nheading_level: 1\nmarkdown body".into()
+            )]
+        );
+    }
+
+    #[test]
+    fn chunk_options_reserve_space_for_normalized_code_path() {
+        let path = Path::new(r"crates\auth\src\verify.rs");
+        let max_chars = 128;
+        let (content_max, overlap) =
+            chunk_options_for_metadata_with_path(max_chars, 20, None, Some(path));
+        let expected_prefix = "file: crates/auth/src/verify.rs\n";
+        assert_eq!(content_max, max_chars - utf16_len(expected_prefix));
+        assert_eq!(overlap, 20);
+
+        let body = "x".repeat(content_max);
+        let rendered = vector_content_for_fragment_with_path(
+            &Content::Code(body),
+            None,
+            Some(path),
+            Some(max_chars),
+        );
+        let [Content::Code(rendered)] = rendered.as_slice() else {
+            panic!("expected code content");
+        };
+        assert!(rendered.starts_with(expected_prefix));
+        assert_eq!(utf16_len(rendered), max_chars);
     }
 }

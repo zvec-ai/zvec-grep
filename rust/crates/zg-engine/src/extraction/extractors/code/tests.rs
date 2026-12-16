@@ -7,7 +7,7 @@ use crate::domain::{
 
 use crate::extraction::{
     ChunkOptions, ExtractedEntity, extract, extract_for_indexing, test_content, test_metadata,
-    test_source, vector_content_for_fragment,
+    test_source, vector_content_for_fragment_with_path,
 };
 
 fn named<'a>(fragments: &'a [super::ExtractedEntity], name: &str) -> &'a super::ExtractedEntity {
@@ -2625,7 +2625,12 @@ fn long_entities_preserve_headers_delimiters_and_large_whitespace_gaps() {
             let start = usize::try_from(range.start_offset()).expect("fragment start");
             let end = usize::try_from(range.end_offset()).expect("fragment end");
             let content = Content::Code(text[start..end].to_owned());
-            let vector = vector_content_for_fragment(&content, entity.metadata.as_ref(), Some(120));
+            let vector = vector_content_for_fragment_with_path(
+                &content,
+                entity.metadata.as_ref(),
+                Some(source.relative_path),
+                Some(120),
+            );
             let [Content::Code(vector)] = vector.as_slice() else {
                 panic!("text embedding");
             };
@@ -2816,6 +2821,86 @@ fn unsupported_and_declaration_free_code_fall_back_to_plain_text() {
             Content::Code(source.text.to_owned())
         );
         assert!(test_metadata(&fragments[0]).is_none());
+    }
+}
+
+#[test]
+fn fallback_and_gap_code_chunks_reserve_path_header_budget() {
+    let max_chars = 1_024;
+    let options = ChunkOptions {
+        max_chunk_chars: Some(max_chars),
+        chunk_overlap_chars: Some(153),
+    };
+    let fixtures = [
+        (
+            FileFormat::Svelte,
+            "nested/view.svelte",
+            "nested/view.svelte",
+            format!("<p>x{}tail</p>\n", "a,".repeat(506)),
+        ),
+        (
+            FileFormat::Rust,
+            "nested/x.rs",
+            "nested/x.rs",
+            format!("//{}tail\n", "a,".repeat(509)),
+        ),
+        (
+            FileFormat::Ruby,
+            r"nested\script.rb",
+            "nested/script.rb",
+            format!("# {}tail\n", "a,".repeat(509)),
+        ),
+        (
+            FileFormat::C,
+            "nested/gap.c",
+            "nested/gap.c",
+            format!("int f(void) {{ return 1; }}\n//{}tail\n", "a,".repeat(509)),
+        ),
+    ];
+
+    for (format, path, expected_path, text) in fixtures {
+        let source = test_source(std::slice::from_ref(&format), path, &text);
+        let entities = extract_for_indexing(source, options)
+            .expect("code extraction")
+            .fragments;
+        let plain_entities = entities
+            .iter()
+            .filter(|entity| entity.metadata.is_none())
+            .collect::<Vec<_>>();
+        assert!(
+            plain_entities.len() > 1,
+            "{format:?} should split near-limit plain/gap body once path budget is reserved"
+        );
+        for entity in &entities {
+            assert_source_backed(&source, entity);
+            let vector = vector_content_for_fragment_with_path(
+                &entity.content,
+                entity.metadata.as_ref(),
+                Some(source.relative_path),
+                Some(max_chars),
+            );
+            let [Content::Code(rendered)] = vector.as_slice() else {
+                panic!("expected code embedding");
+            };
+            assert!(
+                crate::utils::utf16_len(rendered) <= max_chars,
+                "{format:?}: rendered length {} exceeded {max_chars}",
+                crate::utils::utf16_len(rendered)
+            );
+            if entity.metadata.is_none() {
+                assert!(rendered.starts_with(&format!("file: {expected_path}\n")));
+            } else {
+                assert!(rendered.contains(&format!("file: {expected_path}\n")));
+            }
+        }
+        let last_plain = plain_entities.last().expect("last plain entity");
+        let Content::Code(last_body) = &last_plain.content else {
+            panic!("expected code content");
+        };
+        assert!(
+            last_body.contains("tail"),
+            "{format:?}: final chunk should retain trailing token"
+        );
     }
 }
 
