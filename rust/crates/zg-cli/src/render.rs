@@ -58,6 +58,7 @@ pub fn write_warning(
 pub fn write_index_incompatible_error(
     mut writer: impl Write,
     report: &zg_engine::ErrorReport,
+    index_dir: Option<&Path>,
     options: crate::OutputOptions,
     terminal: bool,
 ) -> io::Result<()> {
@@ -67,6 +68,9 @@ pub fn write_index_incompatible_error(
         "{}",
         theme.danger(&format!("Error: {}", report.message))
     )?;
+    let index_dir_flag = index_dir.map_or_else(String::new, |dir| {
+        format!(" --index-dir {}", quote_rebuild_root(dir))
+    });
     let command = if let Some(root) = report.workspace_root.as_deref() {
         let shell = if cfg!(windows) { " (PowerShell)" } else { "" };
         writeln!(
@@ -74,13 +78,16 @@ pub fn write_index_incompatible_error(
             "\nRebuild the index for {} to continue{shell}:",
             theme.path(&crate::theme::display_path(root))
         )?;
-        format!("zg --index --rebuild {}", quote_rebuild_root(root))
+        format!(
+            "zg --index --rebuild{index_dir_flag} {}",
+            quote_rebuild_root(root)
+        )
     } else {
         writeln!(
             writer,
-            "\nRun the rebuild command with the index directory to continue:"
+            "\nRun the rebuild command with the workspace directory to continue:"
         )?;
-        "zg --index --rebuild <index-directory>".to_owned()
+        format!("zg --index --rebuild{index_dir_flag} <workspace-directory>")
     };
     writeln!(writer, "  {}", theme.path(&command))?;
     if options.debug {
@@ -465,7 +472,7 @@ Examples:
   zg --install
 
 Environment:
-  ZVEC_GREP_HOME        Runtime and daemon state directory; Workspace indexes stay under <root>/.zvec-grep
+  ZVEC_GREP_HOME        Runtime and daemon state directory; Workspace indexes default to <root>/.zvec-grep unless --index-dir is set
   ZVEC_GREP_MODE        Default client mode: direct, server, or auto
   ZVEC_GREP_EMBEDDING   Default model for new indexes and auth grant
   ZVEC_GREP_API_KEY     Embedding provider credential fallback
@@ -606,6 +613,7 @@ const INDEX_HELP: &str = r"Usage:
   zg --index [root] --drop
 
 Index options:
+  --index-dir <DIR>                 Save the full workspace storage directory
   --rebuild                         Rebuild the existing index
   --graph[=true|false]               Enable or disable graph indexing; omitted keeps saved setting
   --fts-lang <name>                  Expand an FTS language preset; explicit FTS fields override it
@@ -622,6 +630,12 @@ Graph indexing defaults to disabled for new indexes. Changing it on an existing
 index requires --rebuild, for example: zg --index --rebuild --graph.
 
 Dropping an index runs immediately without a confirmation prompt.
+
+An explicit --index-dir is remembered in the user's config.json. Later commands
+and MCP tools only need the workspace root. Index data, locks, and temporary files
+stay in that directory. Existing data is not moved: drop the old index before
+changing a registered location. Dropping an index also removes its location setting,
+including when the original source directory was renamed or deleted.
 
 FTS settings apply to the whole workspace index. Without FTS options or global
 FTS defaults, a new workspace uses standard + lowercase with no extra parameters.
@@ -750,7 +764,7 @@ See zg --help environment for precedence and Server-mode scope.";
 const STATUS_HELP: &str = r"Usage:
   zg --status [root] [--mode <direct|server|auto>] [--check-ready]
 
-Shows Coverage, Embedding, FTS, and Storage for the nearest workspace.
+Shows Coverage, Embedding, FTS, and Index dir for the nearest workspace.
 Coverage includes the file counts and any non-ready state; unavailable
 statistics are shown as Unavailable with the current state.
 
@@ -807,8 +821,9 @@ const AUTH_HELP: &str = r"Usage:
   zg --auth status [root]
   zg --auth revoke [root]
 
-Manage the Remote Embedding grant stored in the Workspace under
-.zvec-grep/authorization.json. Workspace grants are shared by zg CLI and zg MCP.
+Manage the Remote Embedding grant stored in the Workspace index directory
+(authorization.json, under .zvec-grep by default). Workspace grants are shared
+by zg CLI and zg MCP.
 
 --embedding selects the Remote Embedding model to authorize; it does not run
 embedding. If omitted, auth grant uses the existing Workspace index model, then
@@ -856,7 +871,7 @@ continue to use the daemon's internal administration endpoint.
 --check-ready exits non-zero unless the server is ready.
 
 Environment:
-  ZVEC_GREP_HOME               Runtime and daemon state directory; Workspace indexes stay under <root>/.zvec-grep
+  ZVEC_GREP_HOME               Runtime and daemon state directory; Workspace indexes default to <root>/.zvec-grep unless --index-dir is set
   ZVEC_GREP_SERVER_URL         MCP server URL used by CLI clients
   ZVEC_GREP_SERVER_TOKEN       Server/client Bearer token
   ZVEC_GREP_SERVER_TOKEN_FILE  File containing the Server/client Bearer token
@@ -1100,7 +1115,7 @@ Qwen credential aliases:
   QWEN_API_KEY       Qwen credential fallback after DASHSCOPE_API_KEY
 
 State:
-  ZVEC_GREP_HOME                    Runtime and daemon state directory; Workspace indexes stay under <root>/.zvec-grep
+  ZVEC_GREP_HOME                    Runtime and daemon state directory; Workspace indexes default to <root>/.zvec-grep unless --index-dir is set
 
 Advanced:
   ZVEC_GREP_METAL_KEEP_RESIDENCY       Set to 1 to keep llama.cpp Metal residency enabled (advanced)
@@ -1154,14 +1169,37 @@ mod output_tests {
     fn incompatible_index_without_a_root_requires_an_explicit_directory() {
         let report = zg_engine::EngineError::index_incompatible("missing root").report();
         let mut output = Vec::new();
-        write_index_incompatible_error(&mut output, &report, OutputOptions::default(), false)
+        write_index_incompatible_error(&mut output, &report, None, OutputOptions::default(), false)
             .expect("render recovery guidance");
         let output = String::from_utf8(output).expect("UTF-8 output");
-        assert!(output.contains("zg --index --rebuild <index-directory>"));
+        assert!(output.contains("zg --index --rebuild <workspace-directory>"));
         assert!(
             !output
                 .lines()
                 .any(|line| line.trim() == "zg --index --rebuild")
+        );
+
+        let with_root = zg_engine::EngineError::index_incompatible("old version")
+            .with_workspace_root(Path::new("/work/app"))
+            .report();
+        let mut external_output = Vec::new();
+        write_index_incompatible_error(
+            &mut external_output,
+            &with_root,
+            Some(Path::new("/cache/app-index")),
+            OutputOptions::default(),
+            false,
+        )
+        .expect("render external recovery guidance");
+        let external_output = String::from_utf8(external_output).expect("UTF-8 output");
+        let expected_command = format!(
+            "zg --index --rebuild --index-dir {} {}",
+            quote_rebuild_root(Path::new("/cache/app-index")),
+            quote_rebuild_root(Path::new("/work/app")),
+        );
+        assert!(
+            external_output.contains(&expected_command),
+            "{external_output}"
         );
     }
 

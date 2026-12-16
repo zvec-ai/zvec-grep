@@ -1,7 +1,7 @@
 {
   "schema_version": 2,
-  "suite": "aacr7",
-  "source_lock_sha256": "c68197ff6439384d33e41b43463e505ec2707bc03e366dc54e8f7139ba676864",
+  "suite": "aacr",
+  "source_lock_sha256": "23a51814b0deed410dca07eccc78a6e9006ce4ba37a41686ff003fdfd9f5d280",
   "tasks": {
     "Q02": {
       "files": [
@@ -582,6 +582,255 @@
               ]
             }
           ]
+        }
+      ],
+      "unresolved": []
+    },
+    "Q100": {
+      "files": [
+        {
+          "path": "pkg/gofr/config/godotenv.go",
+          "bytes": 1977,
+          "sha256": "25cf03a77f103f5a69892eae508f3bb2a0d00f6cc35a7c042235f85b3cedb591"
+        }
+      ],
+      "targets": [
+        {
+          "source_id": "Q100/env-loader-get-or-default",
+          "path": "pkg/gofr/config/godotenv.go",
+          "symbol": "config.(*EnvLoader).GetOrDefault",
+          "kind": "function",
+          "start_line": 82,
+          "end_line": 88,
+          "start_byte": 1832,
+          "end_byte": 1976,
+          "sha256": "1bb057268e4f68dc37d359ce6ad94c282fb7e06f558abcac524c4dd5acba4e6a",
+          "source_url": "https://github.com/gofr-dev/gofr/blob/c1a26ade6db7da96622c9bdca7674ef7094c122f/pkg/gofr/config/godotenv.go#L82-L88",
+          "reason": "The production method preserves the casing of the environment value and uses the supplied default when the value is empty.",
+          "source_text": "func (*EnvLoader) GetOrDefault(key, defaultValue string) string {\n\tif val := os.Getenv(key); val != \"\" {\n\t\treturn val\n\t}\n\n\treturn defaultValue\n}"
+        }
+      ],
+      "unresolved": []
+    },
+    "Q42": {
+      "files": [
+        {
+          "path": "community/tool-calls/spring-ai-alibaba-starter-tool-calling-common/src/main/java/com/alibaba/cloud/ai/toolcalling/common/CommonToolCallProperties.java",
+          "bytes": 3219,
+          "sha256": "c0b6a142e5918d54c9bfd98e9713c6fc995f182b3078a9d3c4f1ddcc84012b88"
+        },
+        {
+          "path": "community/tool-calls/spring-ai-alibaba-starter-tool-calling-alitranslate/src/main/java/com/alibaba/cloud/ai/toolcalling/alitranslate/AliTranslateProperties.java",
+          "bytes": 2004,
+          "sha256": "692d6db5b4d9b419a678753ed9ffee85ce3b7682455b5aa67b888d960dfdbb75"
+        },
+        {
+          "path": "community/tool-calls/spring-ai-alibaba-starter-tool-calling-baidumap/src/main/java/com/alibaba/cloud/ai/toolcalling/baidumap/BaiDuMapProperties.java",
+          "bytes": 1536,
+          "sha256": "25c1943fd4396c2a12045bfe3d9997d59a58fb19e98af5fde67dce7e263a99af"
+        },
+        {
+          "path": "community/tool-calls/spring-ai-alibaba-starter-tool-calling-baidutranslate/src/main/java/com/alibaba/cloud/ai/toolcalling/baidutranslate/BaiduTranslateProperties.java",
+          "bytes": 1585,
+          "sha256": "f1bba1581bcb0cc4c2f20ddccdf80b54f9ff1bb171754abd74e77a2c262fe088"
+        },
+        {
+          "path": "community/tool-calls/spring-ai-alibaba-starter-tool-calling-bingsearch/src/main/java/com/alibaba/cloud/ai/toolcalling/bingsearch/BingSearchProperties.java",
+          "bytes": 1618,
+          "sha256": "2fd03cd8cde9e91a7bd8b107da8384e6251d4eda1050ee9dbc91a58faea4b93b"
+        },
+        {
+          "path": "community/tool-calls/spring-ai-alibaba-starter-tool-calling-googletranslate/src/main/java/com/alibaba/cloud/ai/toolcalling/googletranslate/GoogleTranslateProperties.java",
+          "bytes": 1510,
+          "sha256": "00cdf483350f3d811a07f90d1cedaa19f20b97938fd78649c657255272521c2e"
+        },
+        {
+          "path": "community/tool-calls/spring-ai-alibaba-starter-tool-calling-kuaidi100/src/main/java/com/alibaba/cloud/ai/toolcalling/kuaidi100/Kuaidi100Properties.java",
+          "bytes": 2196,
+          "sha256": "bb962a1d4843f6bbdfc1b111aa6709dcbafbb3f0693166181267b073645b9658"
+        },
+        {
+          "path": "community/tool-calls/spring-ai-alibaba-starter-tool-calling-microsofttranslate/src/main/java/com/alibaba/cloud/ai/toolcalling/microsofttranslate/MicroSoftTranslateProperties.java",
+          "bytes": 1355,
+          "sha256": "d37a4069acf717fc23e855f67850baaacaaa473537b6c89dd19ca5a6b848409a"
+        },
+        {
+          "path": "community/tool-calls/spring-ai-alibaba-starter-tool-calling-weather/src/main/java/com/alibaba/cloud/ai/toolcalling/weather/WeatherProperties.java",
+          "bytes": 1132,
+          "sha256": "13ae98f92e1a3ad15f7afdd49eeea5db22032fa8b822301ec1f39cf49d989364"
+        },
+        {
+          "path": "community/tool-calls/spring-ai-alibaba-starter-tool-calling-youdaotranslate/src/main/java/com/alibaba/cloud/ai/toolcalling/youdaotranslate/YoudaoTranslateProperties.java",
+          "bytes": 1917,
+          "sha256": "a00f4ef25729d9125fc28c6014cc913f58f362dadcf549d4b4f795b068a0c25c"
+        }
+      ],
+      "targets": [
+        {
+          "source_id": "Q42/set-properties-from-env",
+          "path": "community/tool-calls/spring-ai-alibaba-starter-tool-calling-common/src/main/java/com/alibaba/cloud/ai/toolcalling/common/CommonToolCallProperties.java",
+          "symbol": "com.alibaba.cloud.ai.toolcalling.common.CommonToolCallProperties.setPropertiesFromEnv(String, String, String, String)",
+          "kind": "function",
+          "start_line": 115,
+          "end_line": 128,
+          "start_byte": 2602,
+          "end_byte": 3215,
+          "sha256": "7e4f13572237cd923c40d077f2e479f271be628024d7bf653e425ea672082050",
+          "source_url": "https://github.com/alibaba/spring-ai-alibaba/blob/3555a95e7b888335d9f72e432eb4f9fb9640e8cd/community/tool-calls/spring-ai-alibaba-starter-tool-calling-common/src/main/java/com/alibaba/cloud/ai/toolcalling/common/CommonToolCallProperties.java#L115-L128",
+          "reason": "Reads the named environment variable for each of the four fields when the name has text and the current field lacks text.",
+          "source_text": "protected void setPropertiesFromEnv(String apiKeyEnv, String secretKeyEnv, String appIdEnv, String tokenEnv) {\n\t\tif (StringUtils.hasText(apiKeyEnv) && !StringUtils.hasText(this.apiKey)) {\n\t\t\tthis.apiKey = System.getenv(apiKeyEnv);\n\t\t}\n\t\tif (StringUtils.hasText(secretKeyEnv) && !StringUtils.hasText(this.secretKey)) {\n\t\t\tthis.secretKey = System.getenv(secretKeyEnv);\n\t\t}\n\t\tif (StringUtils.hasText(appIdEnv) && !StringUtils.hasText(this.appId)) {\n\t\t\tthis.appId = System.getenv(appIdEnv);\n\t\t}\n\t\tif (StringUtils.hasText(tokenEnv) && !StringUtils.hasText(this.token)) {\n\t\t\tthis.token = System.getenv(tokenEnv);\n\t\t}\n\t}"
+        },
+        {
+          "source_id": "Q42/alitranslate-constructor",
+          "path": "community/tool-calls/spring-ai-alibaba-starter-tool-calling-alitranslate/src/main/java/com/alibaba/cloud/ai/toolcalling/alitranslate/AliTranslateProperties.java",
+          "symbol": "com.alibaba.cloud.ai.toolcalling.alitranslate.AliTranslateProperties.AliTranslateProperties()",
+          "kind": "function",
+          "start_line": 33,
+          "end_line": 35,
+          "start_byte": 1218,
+          "end_byte": 1333,
+          "sha256": "3c16c718fe3a496f01d468d807df8873734dc08b94d03fba5a2779c44a84aeef",
+          "source_url": "https://github.com/alibaba/spring-ai-alibaba/blob/3555a95e7b888335d9f72e432eb4f9fb9640e8cd/community/tool-calls/spring-ai-alibaba-starter-tool-calling-alitranslate/src/main/java/com/alibaba/cloud/ai/toolcalling/alitranslate/AliTranslateProperties.java#L33-L35",
+          "reason": "The AliTranslate constructor invokes the shared method with its generic API key and secret names.",
+          "source_text": "public AliTranslateProperties() {\n\t\tthis.setPropertiesFromEnv(\"ACCESS_KEY_ID\", \"ACCESS_KEY_SECRET\", null, null);\n\t}"
+        },
+        {
+          "source_id": "Q42/baidumap-constructor",
+          "path": "community/tool-calls/spring-ai-alibaba-starter-tool-calling-baidumap/src/main/java/com/alibaba/cloud/ai/toolcalling/baidumap/BaiDuMapProperties.java",
+          "symbol": "com.alibaba.cloud.ai.toolcalling.baidumap.BaiDuMapProperties.BaiDuMapProperties()",
+          "kind": "function",
+          "start_line": 37,
+          "end_line": 40,
+          "start_byte": 1393,
+          "end_byte": 1532,
+          "sha256": "8e5fba4e9c8fb26b8d8b7e715647c7050631b8a1965197d195188dc25e847f60",
+          "source_url": "https://github.com/alibaba/spring-ai-alibaba/blob/3555a95e7b888335d9f72e432eb4f9fb9640e8cd/community/tool-calls/spring-ai-alibaba-starter-tool-calling-baidumap/src/main/java/com/alibaba/cloud/ai/toolcalling/baidumap/BaiDuMapProperties.java#L37-L40",
+          "reason": "The Baidu Map constructor passes its API key name to the shared method.",
+          "source_text": "public BaiDuMapProperties() {\n\t\tsuper(\"https://api.map.baidu.com/\");\n\t\tthis.setPropertiesFromEnv(\"BAIDU_MAP_API_KEY\", null, null, null);\n\t}"
+        },
+        {
+          "source_id": "Q42/baidutranslate-constructor",
+          "path": "community/tool-calls/spring-ai-alibaba-starter-tool-calling-baidutranslate/src/main/java/com/alibaba/cloud/ai/toolcalling/baidutranslate/BaiduTranslateProperties.java",
+          "symbol": "com.alibaba.cloud.ai.toolcalling.baidutranslate.BaiduTranslateProperties.BaiduTranslateProperties()",
+          "kind": "function",
+          "start_line": 35,
+          "end_line": 38,
+          "start_byte": 1417,
+          "end_byte": 1581,
+          "sha256": "0445c52af13fc51d5607415c8c1a6cdb603fb831b975b1237c1bc265254f200c",
+          "source_url": "https://github.com/alibaba/spring-ai-alibaba/blob/3555a95e7b888335d9f72e432eb4f9fb9640e8cd/community/tool-calls/spring-ai-alibaba-starter-tool-calling-baidutranslate/src/main/java/com/alibaba/cloud/ai/toolcalling/baidutranslate/BaiduTranslateProperties.java#L35-L38",
+          "reason": "The Baidu Translate constructor passes service-scoped secret and app ID names.",
+          "source_text": "public BaiduTranslateProperties() {\n\t\tsuper(TRANSLATE_HOST_URL);\n\t\tthis.setPropertiesFromEnv(null, \"BAIDU_TRANSLATE_SECRET_KEY\", \"BAIDU_TRANSLATE_APP_ID\", null);\n\t}"
+        },
+        {
+          "source_id": "Q42/bingsearch-constructor",
+          "path": "community/tool-calls/spring-ai-alibaba-starter-tool-calling-bingsearch/src/main/java/com/alibaba/cloud/ai/toolcalling/bingsearch/BingSearchProperties.java",
+          "symbol": "com.alibaba.cloud.ai.toolcalling.bingsearch.BingSearchProperties.BingSearchProperties()",
+          "kind": "function",
+          "start_line": 37,
+          "end_line": 40,
+          "start_byte": 1469,
+          "end_byte": 1614,
+          "sha256": "b76ef8d682758f65809c6d76663ff7bf5bd6b6fe4da46dcc23590e8fd0f7f927",
+          "source_url": "https://github.com/alibaba/spring-ai-alibaba/blob/3555a95e7b888335d9f72e432eb4f9fb9640e8cd/community/tool-calls/spring-ai-alibaba-starter-tool-calling-bingsearch/src/main/java/com/alibaba/cloud/ai/toolcalling/bingsearch/BingSearchProperties.java#L37-L40",
+          "reason": "The Bing Search constructor passes its token name in the fourth argument.",
+          "source_text": "public BingSearchProperties() {\n\t\tsuper(\"https://api.bing.microsoft.com\");\n\t\tthis.setPropertiesFromEnv(null, null, null, \"BING_SEARCH_TOKEN\");\n\t}"
+        },
+        {
+          "source_id": "Q42/googletranslate-constructor",
+          "path": "community/tool-calls/spring-ai-alibaba-starter-tool-calling-googletranslate/src/main/java/com/alibaba/cloud/ai/toolcalling/googletranslate/GoogleTranslateProperties.java",
+          "symbol": "com.alibaba.cloud.ai.toolcalling.googletranslate.GoogleTranslateProperties.GoogleTranslateProperties()",
+          "kind": "function",
+          "start_line": 32,
+          "end_line": 35,
+          "start_byte": 1324,
+          "end_byte": 1506,
+          "sha256": "08a4c8bb3e67d5ef01f832873d7f4770d643aa086b406beee6a7840e753333ac",
+          "source_url": "https://github.com/alibaba/spring-ai-alibaba/blob/3555a95e7b888335d9f72e432eb4f9fb9640e8cd/community/tool-calls/spring-ai-alibaba-starter-tool-calling-googletranslate/src/main/java/com/alibaba/cloud/ai/toolcalling/googletranslate/GoogleTranslateProperties.java#L32-L35",
+          "reason": "The Google Translate constructor passes its service-specific API key name.",
+          "source_text": "public GoogleTranslateProperties() {\n\t\tsuper(\"https://translation.googleapis.com/language/translate/v2\");\n\t\tthis.setPropertiesFromEnv(\"GOOGLE_TRANSLATE_APIKEY\", null, null, null);\n\t}"
+        },
+        {
+          "source_id": "Q42/kuaidi100-constructor",
+          "path": "community/tool-calls/spring-ai-alibaba-starter-tool-calling-kuaidi100/src/main/java/com/alibaba/cloud/ai/toolcalling/kuaidi100/Kuaidi100Properties.java",
+          "symbol": "com.alibaba.cloud.ai.toolcalling.kuaidi100.Kuaidi100Properties.Kuaidi100Properties()",
+          "kind": "function",
+          "start_line": 41,
+          "end_line": 44,
+          "start_byte": 1595,
+          "end_byte": 1733,
+          "sha256": "d09a05cf0e4d690b573a34548b3a88d0ee4ddc7f5143caeb279a52993a0ac622",
+          "source_url": "https://github.com/alibaba/spring-ai-alibaba/blob/3555a95e7b888335d9f72e432eb4f9fb9640e8cd/community/tool-calls/spring-ai-alibaba-starter-tool-calling-kuaidi100/src/main/java/com/alibaba/cloud/ai/toolcalling/kuaidi100/Kuaidi100Properties.java#L41-L44",
+          "reason": "The Kuaidi100 constructor passes service-specific key and customer names, with the customer name in the app ID position.",
+          "source_text": "public Kuaidi100Properties() {\n\t\tsuper(QUERY_BASE_URL);\n\t\tthis.setPropertiesFromEnv(\"KUAIDI100_KEY\", null, \"KUAIDI100_CUSTOMER\", null);\n\t}"
+        },
+        {
+          "source_id": "Q42/microsofttranslate-constructor",
+          "path": "community/tool-calls/spring-ai-alibaba-starter-tool-calling-microsofttranslate/src/main/java/com/alibaba/cloud/ai/toolcalling/microsofttranslate/MicroSoftTranslateProperties.java",
+          "symbol": "com.alibaba.cloud.ai.toolcalling.microsofttranslate.MicroSoftTranslateProperties.MicroSoftTranslateProperties()",
+          "kind": "function",
+          "start_line": 29,
+          "end_line": 32,
+          "start_byte": 1049,
+          "end_byte": 1227,
+          "sha256": "770775a0f9d1e60de7fabbc9c76e9d35cb360cb6592bdb344eb5ef56f08c01a4",
+          "source_url": "https://github.com/alibaba/spring-ai-alibaba/blob/3555a95e7b888335d9f72e432eb4f9fb9640e8cd/community/tool-calls/spring-ai-alibaba-starter-tool-calling-microsofttranslate/src/main/java/com/alibaba/cloud/ai/toolcalling/microsofttranslate/MicroSoftTranslateProperties.java#L29-L32",
+          "reason": "The Microsoft Translate constructor passes its service-specific API key name.",
+          "source_text": "public MicroSoftTranslateProperties() {\n\t\tsuper(\"https://api.cognitive.microsofttranslator.com\");\n\t\tthis.setPropertiesFromEnv(\"MICROSOFT_TRANSLATE_API_KEY\", null, null, null);\n\t}"
+        },
+        {
+          "source_id": "Q42/weather-constructor",
+          "path": "community/tool-calls/spring-ai-alibaba-starter-tool-calling-weather/src/main/java/com/alibaba/cloud/ai/toolcalling/weather/WeatherProperties.java",
+          "symbol": "com.alibaba.cloud.ai.toolcalling.weather.WeatherProperties.WeatherProperties()",
+          "kind": "function",
+          "start_line": 27,
+          "end_line": 30,
+          "start_byte": 991,
+          "end_byte": 1128,
+          "sha256": "2b5ef2c63cb31fe133a19579a95d858b694007f48817db48d367054a56a1ed9f",
+          "source_url": "https://github.com/alibaba/spring-ai-alibaba/blob/3555a95e7b888335d9f72e432eb4f9fb9640e8cd/community/tool-calls/spring-ai-alibaba-starter-tool-calling-weather/src/main/java/com/alibaba/cloud/ai/toolcalling/weather/WeatherProperties.java#L27-L30",
+          "reason": "The weather constructor passes its service-specific API key name.",
+          "source_text": "public WeatherProperties() {\n\t\tsuper(\"https://api.weatherapi.com/\");\n\t\tthis.setPropertiesFromEnv(\"WEATHER_API_KEY\", null, null, null);\n\t}"
+        },
+        {
+          "source_id": "Q42/youdaotranslate-constructor",
+          "path": "community/tool-calls/spring-ai-alibaba-starter-tool-calling-youdaotranslate/src/main/java/com/alibaba/cloud/ai/toolcalling/youdaotranslate/YoudaoTranslateProperties.java",
+          "symbol": "com.alibaba.cloud.ai.toolcalling.youdaotranslate.YoudaoTranslateProperties.YoudaoTranslateProperties()",
+          "kind": "function",
+          "start_line": 58,
+          "end_line": 61,
+          "start_byte": 1764,
+          "end_byte": 1913,
+          "sha256": "3be6a30187858cc909a3883a83c8b472a971927595157fcb679a177383a4cbc7",
+          "source_url": "https://github.com/alibaba/spring-ai-alibaba/blob/3555a95e7b888335d9f72e432eb4f9fb9640e8cd/community/tool-calls/spring-ai-alibaba-starter-tool-calling-youdaotranslate/src/main/java/com/alibaba/cloud/ai/toolcalling/youdaotranslate/YoudaoTranslateProperties.java#L58-L61",
+          "reason": "The Youdao Translate constructor calls the inherited method with service-specific secret and app ID names.",
+          "source_text": "public YoudaoTranslateProperties() {\n\t\tsuper(YOUDAO_TRANSLATE_BASE_URL);\n\t\tsetPropertiesFromEnv(null, \"YOUDAO_APP_SECRET\", \"YOUDAO_APP_ID\", null);\n\t}"
+        }
+      ],
+      "unresolved": []
+    },
+    "Q213": {
+      "files": [
+        {
+          "path": "player/scripting.c",
+          "bytes": 13892,
+          "sha256": "2a3bfce52c142c86e615a9e2dd620a1c6cc947dec3b17ff0d68519d25af47a49"
+        }
+      ],
+      "targets": [
+        {
+          "source_id": "Q213/mp-load-builtin-scripts",
+          "path": "player/scripting.c",
+          "symbol": "mp_load_builtin_scripts",
+          "kind": "function",
+          "start_line": 257,
+          "end_line": 266,
+          "start_byte": 7511,
+          "end_byte": 8081,
+          "sha256": "d645a0206a3b34d20fc6e8e84cb25f96a352b0655bf3b0d53fab7aa3366a359c",
+          "source_url": "https://github.com/mpv-player/mpv/blob/0729afe8d7067f0e4d69000309ec6f3e24ac3926/player/scripting.c#L257-L266",
+          "reason": "The requested implementation dispatches six option-controlled built-in Lua scripts to the per-slot loader.",
+          "source_text": "void mp_load_builtin_scripts(struct MPContext *mpctx)\n{\n    load_builtin_script(mpctx, 0, mpctx->opts->lua_load_osc, \"@osc.lua\");\n    load_builtin_script(mpctx, 1, mpctx->opts->lua_load_ytdl, \"@ytdl_hook.lua\");\n    load_builtin_script(mpctx, 2, mpctx->opts->lua_load_stats, \"@stats.lua\");\n    load_builtin_script(mpctx, 3, mpctx->opts->lua_load_console, \"@console.lua\");\n    load_builtin_script(mpctx, 4, mpctx->opts->lua_load_auto_profiles,\n                        \"@auto_profiles.lua\");\n    load_builtin_script(mpctx, 5, mpctx->opts->lua_load_select, \"@select.lua\");\n}"
         }
       ],
       "unresolved": []

@@ -197,13 +197,18 @@ export function summarizePilotRows(
       (row) => row.evaluation_role === "lookup_control",
     );
     if (controls.length) {
-      summary.lookup_control = {
-        task_ids: controls.map((row) => row.task_id),
-        mode,
-        planned: controls.length,
-        ...summarizeMeasurements(controls),
-        ...summarizeQuality(controls),
-      };
+      summary.lookup_controls = Object.fromEntries(
+        controls.map((row) => [
+          row.task_id,
+          successful(row)
+            ? {
+                file_recall_at_10: row.quality_mean.file.recall_at_10,
+                entity_recall_at_10:
+                  row.qa_quality_mean?.entity.recall_at_10 ?? null,
+              }
+            : null,
+        ]),
+      );
     }
     return { ...summary, ...stats };
   });
@@ -332,7 +337,7 @@ export function markdownPilotReport(report) {
   const lines = [
     `## ${report.label} · ${report.status === "success" ? "✅ Complete" : "❌ Incomplete"}`,
     "",
-    `${planned} ${report.suite === "aacr7" ? "queries (six semantic diagnostics, one exact-lookup control)" : "original queries"} · model \`${report.model}\` · Rust MCP full preview · five calls/query`,
+    `${planned} original queries · model \`${report.model}\` · Rust MCP full preview · five calls/query`,
     "",
     indexCountsMarkdown(report.index_counts),
     "",
@@ -405,21 +410,19 @@ export function markdownPilotReport(report) {
     ))
       lines.push(`- Disputed \`${id}\` — ${reason}`);
   }
-  if (report.summary.some((row) => row.lookup_control)) {
+  if (report.summary.some((row) => row.lookup_controls)) {
     lines.push(
       "",
-      "### Exact-lookup control (excluded from semantic means)",
+      "### Exact-lookup controls",
       "",
       "| Mode | Query | File Recall@10 | Entity Recall@10 |",
       "| --- | --- | ---: | ---: |",
     );
-    for (const row of report.summary) {
-      const control = row.lookup_control;
-      if (!control) continue;
-      lines.push(
-        `| zg-${row.mode} | ${control.task_ids.join(", ")} | ${percent(control.metrics.file_recall_at_10)} | ${percent(control.qa_retrieval?.diagnostic.entity.recall_at_10)} |`,
-      );
-    }
+    for (const row of report.summary)
+      for (const [taskId, score] of Object.entries(row.lookup_controls ?? {}))
+        lines.push(
+          `| zg-${row.mode} | ${taskId} | ${percent(score?.file_recall_at_10)} | ${percent(score?.entity_recall_at_10)} |`,
+        );
   }
   if (report.breakdown?.length) {
     lines.push(
