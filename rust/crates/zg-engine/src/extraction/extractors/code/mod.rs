@@ -119,22 +119,9 @@ fn extract_code(
     if parser.set_language(&language).is_err() {
         return Ok(fallback_output(source, max_chars, overlap_chars));
     }
-    let Some(mut tree) = parser.parse(source.text, None) else {
+    let Some(tree) = parse_code(&mut parser, source.text, code_format) else {
         return Ok(fallback_output(source, max_chars, overlap_chars));
     };
-    // Annotation macros sit where the C++ grammar expects a type or declarator,
-    // so a declaration carrying one recovers with `ERROR` nodes that lose the
-    // name it declares. Reparse a masked copy when that yields a cleaner tree:
-    // the mask keeps every byte offset, so nodes still slice the original text.
-    if matches!(code_format, FileFormat::C | FileFormat::Cpp) && tree.root_node().has_error() {
-        let masked = cpp_annotations::mask_annotation_macros(source.text);
-        if masked != source.text
-            && let Some(recovered) = parser.parse(&masked, None)
-            && syntax_errors(recovered.root_node()) < syntax_errors(tree.root_node())
-        {
-            tree = recovered;
-        }
-    }
     // The scan and the walk that follow recurse once per level of this tree,
     // and a generated file can nest deeper than the stack the pass runs on. The
     // depth is read without recursion, before either pass starts, so a tree
@@ -202,6 +189,28 @@ fn extract_code(
         code_format,
         (max_chars, overlap_chars),
     ))
+}
+
+fn parse_code(
+    parser: &mut Parser,
+    source: &str,
+    code_format: FileFormat,
+) -> Option<tree_sitter::Tree> {
+    let mut tree = parser.parse(source, None)?;
+    // Annotation macros sit where the C++ grammar expects a type or declarator,
+    // so a declaration carrying one recovers with `ERROR` nodes that lose the
+    // name it declares. Reparse a masked copy when that yields a cleaner tree:
+    // the mask keeps every byte offset, so nodes still slice the original text.
+    if matches!(code_format, FileFormat::C | FileFormat::Cpp) && tree.root_node().has_error() {
+        let masked = cpp_annotations::mask_annotation_macros(source);
+        if masked != source
+            && let Some(recovered) = parser.parse(&masked, None)
+            && syntax_errors(recovered.root_node()) < syntax_errors(tree.root_node())
+        {
+            tree = recovered;
+        }
+    }
+    Some(tree)
 }
 
 /// Number of `ERROR` and missing nodes a parsed tree carries, counted without
@@ -905,6 +914,7 @@ fn walk_code_node<'tree>(
 
 // Mirrors the entity walk: one pass owns scope entry, file-scoped namespace
 // propagation and conditional-compilation branches.
+#[allow(clippy::too_many_arguments)]
 #[allow(clippy::too_many_lines)]
 fn walk_code_node_inner<'tree>(
     node: Node<'tree>,

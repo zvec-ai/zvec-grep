@@ -336,6 +336,7 @@ fn write_json(stdin: &mut impl Write, message: &Value) -> Result<(), String> {
 
 #[test]
 #[ignore = "needs the AACR-Bench worktrees and the zg builds that indexed them"]
+#[allow(clippy::too_many_lines)]
 fn cases_still_reproduce() {
     let cases_path = case_file();
     let text = fs::read_to_string(&cases_path)

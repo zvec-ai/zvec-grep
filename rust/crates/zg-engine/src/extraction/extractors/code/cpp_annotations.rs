@@ -326,7 +326,7 @@ fn tokenize(source: &str) -> Vec<Token<'_>> {
             continue;
         }
         tokens.push(Token {
-            text: &bytes[index..index + 1],
+            text: &bytes[index..=index],
             start: index,
             end: index + 1,
             ident: false,

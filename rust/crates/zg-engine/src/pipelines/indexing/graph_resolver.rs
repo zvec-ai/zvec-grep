@@ -1679,7 +1679,7 @@ fn import_target_file_in(
     language: &str,
     importing_path: &str,
     specifier: &str,
-    mut caches: Option<&mut RuleCaches>,
+    caches: Option<&mut RuleCaches>,
 ) -> Option<u32> {
     let bases = match (language, specifier) {
         // A dotted Python specifier addresses the workspace root
@@ -1703,7 +1703,7 @@ fn import_target_file_in(
                 _ => vec![relative],
             }
         }
-        ("typescript" | "javascript", specifier) => match caches.as_deref_mut() {
+        ("typescript" | "javascript", specifier) => match caches {
             Some(caches) => {
                 typescript_config_bases(caches, importing_path, specifier).unwrap_or_default()
             }

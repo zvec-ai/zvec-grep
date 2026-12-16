@@ -71,17 +71,17 @@ fn home() -> PathBuf {
 
 fn repo_root() -> PathBuf {
     std::env::var_os("ZG_AACR_REPO_ROOT")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home().join("aacr-bench/evaluation/repo"))
+        .map_or_else(|| home().join("aacr-bench/evaluation/repo"), PathBuf::from)
 }
 
 fn case_file() -> PathBuf {
-    std::env::var_os("ZG_AACR_CASES")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
+    std::env::var_os("ZG_AACR_CASES").map_or_else(
+        || {
             Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("../../../test/aacr-bench-cases/callgraph-cases.jsonl")
-        })
+        },
+        PathBuf::from,
+    )
 }
 
 fn cases() -> Vec<Value> {
@@ -239,6 +239,7 @@ fn case_file_stays_inside_the_caller_callee_surface() {
 
 #[tokio::test]
 #[ignore = "needs the AACR-Bench worktrees and the zg builds that indexed them"]
+#[allow(clippy::too_many_lines)]
 async fn cases_replay_through_the_engine_api() {
     let filter = std::env::var("ZG_AACR_FILTER").unwrap_or_default();
     let repo_filter = std::env::var("ZG_AACR_REPO").unwrap_or_default();
@@ -305,7 +306,7 @@ async fn cases_replay_through_the_engine_api() {
         }
         match index_version(&worktree) {
             Some(CURRENT_INDEX_VERSION) if !reindex => {}
-            Some(_) if reindex => {}
+            Some(_) | None if reindex => {}
             Some(version) if !reindex => {
                 skip(
                     format!(
@@ -317,7 +318,6 @@ async fn cases_replay_through_the_engine_api() {
                 );
                 continue;
             }
-            None if reindex => {}
             None => {
                 skip("no graph index".into(), id, category, &mut gates);
                 continue;
