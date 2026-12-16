@@ -1290,21 +1290,36 @@ fn expand_context_with(
         let last_start = source.line_starts[end_line - 1];
         let last_line = &source.text[last_start..source.line_end(end_line)];
         let start_byte_offset = source.line_starts[start_line - 1];
-        let end_byte_offset = (last_start
-            + trim_line_terminator(last_line.as_bytes(), keep_cr).len())
-        .max(excerpt.end_byte_offset());
-        let Ok(range) = crate::utils::text_range_from_offsets(
-            &source.text,
-            &source.line_starts,
-            start_byte_offset,
-            end_byte_offset,
-        ) else {
+        let visible_end = last_start + trim_line_terminator(last_line.as_bytes(), keep_cr).len();
+        let range_to = |end| {
+            crate::utils::text_range_from_offsets(
+                &source.text,
+                &source.line_starts,
+                start_byte_offset,
+                end,
+            )
+        };
+        let Ok(range) = range_to(visible_end.max(excerpt.end_byte_offset())) else {
             continue;
+        };
+        // A match may consume the final line ending. Keep it in the source
+        // range, but let the revision renderer supply the final newline.
+        // With a real blank context line, visible_end already includes that LF.
+        let content_range = if request.revision.is_some() && visible_end < range.end_byte_offset() {
+            let Ok(visible) = range_to(visible_end) else {
+                continue;
+            };
+            visible
+        } else {
+            range
         };
         item.excerpt_range = Some(excerpt);
         item.range = range;
-        item.content_range = range;
-        item.set_content(Arc::clone(&source.text), start_byte_offset..end_byte_offset);
+        item.content_range = content_range;
+        item.set_content(
+            Arc::clone(&source.text),
+            start_byte_offset..content_range.end_byte_offset(),
+        );
     }
 }
 
@@ -1635,6 +1650,38 @@ mod tests {
             .expect("context range"),
             items[0].content()
         );
+    }
+
+    #[test]
+    fn revision_context_keeps_match_offsets_and_real_blank_lines() {
+        let text = "before\nneedle \t\r\n\n";
+        let lines = crate::utils::line_byte_offsets(text);
+        let span = |start, end| {
+            crate::utils::text_range_from_offsets(text, &lines, start, end).expect("valid range")
+        };
+        let excerpt = span(lines[1], lines[2]);
+        let mut request = request(r"needle \t\r\n");
+        request.revision = Some("HEAD".into());
+        request.options.matching.before_context = 1;
+        for (after, expected) in [(0, "before\nneedle \t\r"), (1, "before\nneedle \t\r\n")] {
+            request.options.matching.after_context = after;
+            let mut item = LexicalMatch::new(
+                "file".into(),
+                "file".into(),
+                excerpt,
+                span(lines[1], lines[2] - 1),
+                "needle \t\r".to_owned(),
+            );
+            item.match_ranges.push(excerpt);
+            super::expand_context_with(std::slice::from_mut(&mut item), &request, |_| {
+                super::ContextSource::from_bytes(text.as_bytes())
+            });
+            assert_eq!(item.content(), expected);
+            assert_eq!(item.content_range, span(0, expected.len()));
+            assert_eq!(item.range, span(0, lines[2]));
+            assert_eq!(item.excerpt_range, Some(excerpt));
+            assert_eq!(item.match_ranges, [excerpt]);
+        }
     }
 
     #[tokio::test]

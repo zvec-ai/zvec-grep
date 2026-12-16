@@ -135,6 +135,28 @@ fn revision_and_context_ignore_checkout_changes_in_both_modes() -> Result<(), Bo
 }
 
 #[test]
+fn multiline_context_prints_only_requested_line_endings() -> Result<(), Box<dyn Error>> {
+    let repo = Repo::new();
+    fs::write(repo.root.path().join("blank"), "before\nneedle\n\nafter\n")?;
+    fs::write(repo.root.path().join("eof"), "before\nneedle \t\r\n")?;
+    repo.commit("line endings");
+
+    for mode in ["direct", "server"] {
+        for (context, expected) in [("-B1", "before\nneedle\n"), ("-C1", "before\nneedle\n\n")] {
+            assert_eq!(
+                repo.search(mode, "HEAD", &["-U", context, r"needle\n", "blank"]),
+                format!("blank\n  1: {expected}")
+            );
+        }
+        assert_eq!(
+            repo.search(mode, "HEAD", &["-U", "-C1", r"needle \t\r\n", "eof"]),
+            "eof\n  1: before\nneedle \t\r\n"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn full_commit_id_needs_no_git_executable_and_ignores_replacements() -> Result<(), Box<dyn Error>> {
     let repo = Repo::new();
     let root = repo.root.path();
