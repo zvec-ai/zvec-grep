@@ -26,7 +26,7 @@ fn git(root: &Path) -> Command {
     cmd
 }
 
-fn output(root: &Path, args: &[&str]) -> EngineResult<String> {
+fn output(root: &Path, args: &[&str]) -> EngineResult<Vec<u8>> {
     let result = git(root)
         .args(args)
         .output()
@@ -39,8 +39,7 @@ fn output(root: &Path, args: &[&str]) -> EngineResult<String> {
             reason.trim()
         )));
     }
-    String::from_utf8(result.stdout)
-        .map_err(|_| EngineError::unsupported("Git revision search requires UTF-8 paths"))
+    Ok(result.stdout)
 }
 
 // Require full object names for tree reads and the cat-file batch protocol.
@@ -71,7 +70,9 @@ pub(super) fn resolve(root: &Path, rev: &str) -> EngineResult<String> {
             &format!("{rev}^{{commit}}^{{tree}}"),
         ],
     )?;
-    let mut lines = result.lines();
+    let mut lines = std::str::from_utf8(&result)
+        .map_err(|_| invalid_output())?
+        .lines();
     if lines.next() != Some("true") || lines.next() != Some("") {
         return Err(EngineError::invalid_argument(
             "Git revision search must run at the repository root",
@@ -96,13 +97,25 @@ fn regular_file(mode: &str) -> bool {
 fn files(root: &Path, tree: &str) -> EngineResult<Vec<(String, String)>> {
     validate_oid(tree)?;
     let listing = output(root, &["ls-tree", "-rz", "--full-tree", tree, "--"])?;
+    parse_files(&listing)
+}
+
+fn parse_files(listing: &[u8]) -> EngineResult<Vec<(String, String)>> {
     let mut files = Vec::new();
-    for row in listing.split_terminator('\0') {
-        let (meta, path) = row.split_once('\t').ok_or_else(invalid_output)?;
+    for row in listing.split_inclusive(|&b| b == 0) {
+        let row = row.strip_suffix(b"\0").ok_or_else(invalid_output)?;
+        let tab = row
+            .iter()
+            .position(|&b| b == b'\t')
+            .ok_or_else(invalid_output)?;
+        let meta = std::str::from_utf8(&row[..tab]).map_err(|_| invalid_output())?;
         let (mode, entry) = meta.split_once(' ').ok_or_else(invalid_output)?;
         if regular_file(mode) {
             let oid = entry.strip_prefix("blob ").ok_or_else(invalid_output)?;
             validate_oid(oid)?;
+            let path = std::str::from_utf8(&row[tab + 1..]).map_err(|_| {
+                EngineError::unsupported("Git revision search requires UTF-8 paths")
+            })?;
             files.push((path.to_owned(), oid.to_owned()));
         }
     }
@@ -231,10 +244,28 @@ mod tests {
     }
 
     #[test]
+    fn only_regular_files_require_utf8_paths() -> EngineResult<()> {
+        let oid = "a".repeat(40);
+        let mut listing = format!("120000 blob {oid}\tlink").into_bytes();
+        listing.extend_from_slice(b"\xff\0");
+        listing.extend_from_slice(format!("160000 commit {oid}\tmodule").as_bytes());
+        listing.extend_from_slice(b"\xff\0");
+        listing.extend_from_slice(format!("100755 blob {oid}\ta\tb.rs\0").as_bytes());
+        assert_eq!(
+            parse_files(&listing)?,
+            [("a\tb.rs".to_owned(), oid.clone())]
+        );
+        listing.extend_from_slice(format!("100644 blob {oid}\tfile").as_bytes());
+        listing.extend_from_slice(b"\xff\0");
+        assert!(parse_files(&listing).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn reads_original_bytes_from_the_resolved_tree() -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
         let root = dir.path();
-        let run = |args: &[&str]| -> EngineResult<String> {
+        let run = |args: &[&str]| -> EngineResult<Vec<u8>> {
             output(
                 root,
                 &[

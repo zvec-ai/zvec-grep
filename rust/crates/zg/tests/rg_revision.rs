@@ -277,6 +277,34 @@ fn directory_exclusions_start_below_each_explicit_search_path() -> Result<(), Bo
 }
 
 #[test]
+fn non_utf8_symlink_and_gitlink_names_do_not_hide_matches() -> Result<(), Box<dyn Error>> {
+    let repo = Repo::new();
+    fs::write(repo.root.path().join("hit.rs"), "needle\n")?;
+    repo.commit("base");
+    let blob = String::from_utf8(repo.git(&["rev-parse", "HEAD:hit.rs"]).stdout)?;
+    let commit = String::from_utf8(repo.git(&["rev-parse", "HEAD"]).stdout)?;
+    // Write raw names directly to the index, independent of filesystem encoding.
+    let records = repo.user.path().join("entries");
+    let mut entries = format!("120000 {}\tlink", blob.trim()).into_bytes();
+    entries.extend_from_slice(b"\xff\0");
+    entries.extend_from_slice(format!("160000 {}\tmodule", commit.trim()).as_bytes());
+    entries.extend_from_slice(b"\xff\0");
+    fs::write(&records, entries)?;
+    let update = repo
+        .command("git")
+        .args(["update-index", "-z", "--index-info"])
+        .stdin(fs::File::open(records)?)
+        .output()?;
+    assert!(update.status.success(), "{update:?}");
+    repo.git(&["commit", "-qm", "non-UTF-8 names"]);
+    assert_eq!(
+        repo.search("direct", "HEAD", &["-F", "-g", "*.rs", "needle"]),
+        "hit.rs\n  1: needle\n"
+    );
+    Ok(())
+}
+
+#[test]
 fn decode_bom_and_skip_binary_files_links_and_submodules() -> Result<(), Box<dyn Error>> {
     let repo = Repo::new();
     let root = repo.root.path();

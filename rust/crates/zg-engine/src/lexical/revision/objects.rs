@@ -103,12 +103,15 @@ fn select(
         let Some((mode, oid)) = lookup(repo, id, path)? else {
             continue;
         };
+        if !mode.is_tree() && !mode.is_blob() {
+            continue;
+        }
         let name = path.to_str().ok_or_else(path_error)?;
         #[cfg(windows)]
         let name = &name.replace('\\', "/");
         if mode.is_tree() {
             pending.push((format!("{name}/"), oid));
-        } else if mode.is_blob() && query.accepts(name) {
+        } else if query.accepts(name) {
             files.push((name.to_owned(), oid));
         }
     }
@@ -120,10 +123,14 @@ fn select(
         let subtree = repo.find_tree(oid).map_err(object_error)?;
         for entry in subtree.iter() {
             let entry = entry.map_err(object_error)?;
+            let mode = entry.mode();
+            if !mode.is_tree() && !mode.is_blob() {
+                continue;
+            }
             let name = std::str::from_utf8(entry.filename()).map_err(|_| path_error())?;
-            if entry.mode().is_tree() {
+            if mode.is_tree() {
                 pending.push((format!("{prefix}{name}/"), entry.object_id()));
-            } else if entry.mode().is_blob() {
+            } else {
                 if suffix.is_some_and(|s| !name.ends_with(s)) {
                     continue;
                 }
