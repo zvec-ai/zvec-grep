@@ -270,7 +270,9 @@ fn directory_exclusions_start_below_each_explicit_search_path() -> Result<(), Bo
     for &(args, expected) in cases {
         let local = repo.zg("direct").args(args).output()?;
         assert!(local.status.success(), "{args:?}: {local:?}");
-        assert_eq!(String::from_utf8(local.stdout)?, expected, "{args:?}");
+        // Worktree paths use native separators. Git tree paths always use '/'.
+        let worktree = String::from_utf8(local.stdout)?.replace('\\', "/");
+        assert_eq!(worktree, expected, "{args:?}");
         assert_eq!(repo.search("direct", "HEAD", args), expected, "{args:?}");
     }
     Ok(())
