@@ -250,7 +250,10 @@ fn flush_type_parameter(rendered: &mut String, token: &mut String, params: &[Str
         return;
     }
     match params.iter().position(|param| param == token) {
-        Some(index) => rendered.push_str(&format!("${index}")),
+        Some(index) => {
+            use std::fmt::Write as _;
+            let _ = write!(rendered, "${index}");
+        }
         None => rendered.push_str(token),
     }
     token.clear();
@@ -305,7 +308,7 @@ fn impl_type_parameters(signature: &str) -> Vec<String> {
 fn push_type_parameter(part: &str, params: &mut Vec<String>) {
     let head = part.split([':', '=']).next().unwrap_or("").trim();
     let name = if let Some(rest) = head.strip_prefix("const ") {
-        rest.trim().split_whitespace().next()
+        rest.split_whitespace().next()
     } else {
         Some(head)
     };

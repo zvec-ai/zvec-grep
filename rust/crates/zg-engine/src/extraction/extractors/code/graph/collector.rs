@@ -4816,6 +4816,46 @@ fn decltype_result_type(node: Node<'_>, source: &[u8], context: &WalkContext) ->
         .find_map(|child| decltype_result_type(child, source, context))
 }
 
+/// The trait method a Rust compound assignment dispatches to.
+///
+/// `s += v` calls `AddAssign::add_assign(&mut s, v)`; the grammar exposes the
+/// operator as an anonymous token between the operands.
+fn rust_compound_assignment_method(node: Node<'_>, source: &[u8]) -> Option<&'static str> {
+    let left = node.child_by_field_name("left")?;
+    let right = node.child_by_field_name("right")?;
+    let operator = std::str::from_utf8(source.get(left.end_byte()..right.start_byte())?)
+        .ok()?
+        .trim();
+    match operator {
+        "+=" => Some("add_assign"),
+        "-=" => Some("sub_assign"),
+        "*=" => Some("mul_assign"),
+        "/=" => Some("div_assign"),
+        "%=" => Some("rem_assign"),
+        "&=" => Some("bitand_assign"),
+        "|=" => Some("bitor_assign"),
+        "^=" => Some("bitxor_assign"),
+        "<<=" => Some("shl_assign"),
+        ">>=" => Some("shr_assign"),
+        _ => None,
+    }
+}
+
+/// The receiver a Rust compound assignment dispatches on: the left operand,
+/// when it spells a name or a member path the resolver can evaluate.
+fn rust_compound_assignment_receiver(node: Node<'_>, source: &[u8]) -> Option<String> {
+    match node.kind() {
+        "identifier" => Some(node_text(node, source).to_owned()),
+        "field_expression" => {
+            let value = node.child_by_field_name("value")?;
+            let field = node.child_by_field_name("field")?;
+            let receiver = rust_compound_assignment_receiver(value, source)?;
+            Some(format!("{receiver}.{}", node_text(field, source)))
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5783,45 +5823,5 @@ class Char:
             ),
             vec![("v".to_owned(), "V".to_owned(), 4)]
         );
-    }
-}
-
-/// The trait method a Rust compound assignment dispatches to.
-///
-/// `s += v` calls `AddAssign::add_assign(&mut s, v)`; the grammar exposes the
-/// operator as an anonymous token between the operands.
-fn rust_compound_assignment_method(node: Node<'_>, source: &[u8]) -> Option<&'static str> {
-    let left = node.child_by_field_name("left")?;
-    let right = node.child_by_field_name("right")?;
-    let operator = std::str::from_utf8(source.get(left.end_byte()..right.start_byte())?)
-        .ok()?
-        .trim();
-    match operator {
-        "+=" => Some("add_assign"),
-        "-=" => Some("sub_assign"),
-        "*=" => Some("mul_assign"),
-        "/=" => Some("div_assign"),
-        "%=" => Some("rem_assign"),
-        "&=" => Some("bitand_assign"),
-        "|=" => Some("bitor_assign"),
-        "^=" => Some("bitxor_assign"),
-        "<<=" => Some("shl_assign"),
-        ">>=" => Some("shr_assign"),
-        _ => None,
-    }
-}
-
-/// The receiver a Rust compound assignment dispatches on: the left operand,
-/// when it spells a name or a member path the resolver can evaluate.
-fn rust_compound_assignment_receiver(node: Node<'_>, source: &[u8]) -> Option<String> {
-    match node.kind() {
-        "identifier" => Some(node_text(node, source).to_owned()),
-        "field_expression" => {
-            let value = node.child_by_field_name("value")?;
-            let field = node.child_by_field_name("field")?;
-            let receiver = rust_compound_assignment_receiver(value, source)?;
-            Some(format!("{receiver}.{}", node_text(field, source)))
-        }
-        _ => None,
     }
 }
