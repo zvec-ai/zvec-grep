@@ -69,6 +69,20 @@ impl Repo {
         self.git(&["commit", "-qm", message]);
     }
 
+    // Write raw names directly to the index, independent of filesystem encoding.
+    fn commit_entries(&self, entries: &[u8]) -> Result<(), Box<dyn Error>> {
+        let records = self.user.path().join("entries");
+        fs::write(&records, entries)?;
+        let update = self
+            .command("git")
+            .args(["update-index", "-z", "--index-info"])
+            .stdin(fs::File::open(records)?)
+            .output()?;
+        assert!(update.status.success(), "{update:?}");
+        self.git(&["commit", "-qm", "non-UTF-8 names"]);
+        Ok(())
+    }
+
     fn zg(&self, mode: &str) -> Command {
         let mut command = self.command(env!("CARGO_BIN_EXE_zg"));
         command.args(["--mode", mode, "--rg"]);
@@ -343,24 +357,48 @@ fn non_utf8_symlink_and_gitlink_names_do_not_hide_matches() -> Result<(), Box<dy
     repo.commit("base");
     let blob = String::from_utf8(repo.git(&["rev-parse", "HEAD:hit.rs"]).stdout)?;
     let commit = String::from_utf8(repo.git(&["rev-parse", "HEAD"]).stdout)?;
-    // Write raw names directly to the index, independent of filesystem encoding.
-    let records = repo.user.path().join("entries");
     let mut entries = format!("120000 {}\tlink", blob.trim()).into_bytes();
     entries.extend_from_slice(b"\xff\0");
     entries.extend_from_slice(format!("160000 {}\tmodule", commit.trim()).as_bytes());
     entries.extend_from_slice(b"\xff\0");
-    fs::write(&records, entries)?;
-    let update = repo
-        .command("git")
-        .args(["update-index", "-z", "--index-info"])
-        .stdin(fs::File::open(records)?)
-        .output()?;
-    assert!(update.status.success(), "{update:?}");
-    repo.git(&["commit", "-qm", "non-UTF-8 names"]);
+    repo.commit_entries(&entries)?;
     assert_eq!(
         repo.search("direct", "HEAD", &["-F", "-g", "*.rs", "needle"]),
         "hit.rs\n  1: needle\n"
     );
+    Ok(())
+}
+
+#[test]
+fn excluded_non_utf8_files_do_not_hide_matches() -> Result<(), Box<dyn Error>> {
+    let repo = Repo::new();
+    fs::write(repo.root.path().join("hit.rs"), "needle\n")?;
+    repo.commit("base");
+    let blob = String::from_utf8(repo.git(&["rev-parse", "HEAD:hit.rs"]).stdout)?;
+    let mut entries = Vec::new();
+    for name in [b"noise-\xff.bin".as_slice(), b"dir-\xff/noise.bin"] {
+        entries.extend_from_slice(format!("100644 {}\t", blob.trim()).as_bytes());
+        entries.extend_from_slice(name);
+        entries.push(0);
+    }
+    repo.commit_entries(&entries)?;
+    for filter in [
+        ["-g", "*.rs"],
+        ["--iglob", "*.RS"],
+        ["-g", "!*.bin"],
+        ["-t", "rust"],
+    ] {
+        assert_eq!(
+            repo.search("direct", "HEAD", &["-F", filter[0], filter[1], "needle"]),
+            "hit.rs\n  1: needle\n"
+        );
+    }
+    let selected = repo
+        .zg("direct")
+        .args(["--rev", "HEAD", "-g", "*.bin", "needle"])
+        .output()?;
+    assert!(!selected.status.success());
+    assert!(String::from_utf8(selected.stderr)?.contains("requires UTF-8 paths"));
     Ok(())
 }
 

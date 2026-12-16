@@ -9,6 +9,7 @@ use std::{
 
 use super::{LexicalMatch, RevisionQuery};
 use crate::{EngineError, EngineResult};
+use gix::bstr::ByteSlice;
 
 fn git(root: &Path) -> Command {
     let mut cmd = Command::new("git");
@@ -122,17 +123,14 @@ fn parse_files(listing: &[u8], query: &RevisionQuery<'_>) -> EngineResult<Vec<(S
         let (mode, entry) = meta.split_once(' ').ok_or_else(invalid_output)?;
         let name = &row[tab + 1..];
         if !query.paths.is_empty()
-            && let Ok(path) = std::str::from_utf8(name)
+            && let Ok(path) = name.to_path()
         {
-            query.record_entry(Path::new(path), mode == "040000");
+            query.record_entry(path, mode == "040000");
         }
         if regular_file(mode) {
             let oid = entry.strip_prefix("blob ").ok_or_else(invalid_output)?;
             validate_oid(oid)?;
-            let path = std::str::from_utf8(name).map_err(|_| {
-                EngineError::unsupported("Git revision search requires UTF-8 paths")
-            })?;
-            if query.accepts(path) {
+            if let Some(path) = query.selected_path(name)? {
                 files.push((path.to_owned(), oid.to_owned()));
             }
         }
@@ -288,8 +286,8 @@ mod tests {
     }
 
     #[test]
-    fn only_regular_files_require_utf8_paths() -> EngineResult<()> {
-        let request = LexicalSearchRequest::default();
+    fn only_selected_regular_files_require_utf8_paths() -> EngineResult<()> {
+        let mut request = LexicalSearchRequest::default();
         let query = RevisionQuery::new(Path::new("."), &request, &["needle".into()])?;
         let oid = "a".repeat(40);
         let mut listing = format!("120000 blob {oid}\tlink").into_bytes();
@@ -304,6 +302,12 @@ mod tests {
         listing.extend_from_slice(format!("100644 blob {oid}\tfile").as_bytes());
         listing.extend_from_slice(b"\xff\0");
         assert!(parse_files(&listing, &query).is_err());
+        request.options.globs.push("*.rs".into());
+        let query = RevisionQuery::new(Path::new("."), &request, &["needle".into()])?;
+        assert_eq!(
+            parse_files(&listing, &query)?,
+            [("a\tb.rs".to_owned(), oid)]
+        );
         Ok(())
     }
 

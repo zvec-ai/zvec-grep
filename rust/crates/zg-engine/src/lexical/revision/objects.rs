@@ -5,7 +5,7 @@ use std::{collections::BTreeSet, path::Path};
 use gix::{ObjectId, ThreadSafeRepository};
 use rayon::prelude::*;
 
-use super::{LexicalMatch, RevisionQuery, Worker, git};
+use super::{LexicalMatch, RevisionQuery, Worker, git, path_error};
 use crate::{EngineError, EngineResult};
 
 pub(super) struct Revision {
@@ -44,10 +44,6 @@ pub(super) fn resolve(root: &Path, revision: &str) -> EngineResult<Revision> {
 
 fn object_error(error: impl std::fmt::Display) -> EngineError {
     EngineError::storage_failure(format!("cannot read Git object: {error}"))
-}
-
-fn path_error() -> EngineError {
-    EngineError::unsupported("Git revision search requires UTF-8 paths")
 }
 
 type File = (String, ObjectId);
@@ -93,7 +89,7 @@ fn select(
     for path in roots {
         query.check_cancelled()?;
         if path.as_os_str().is_empty() {
-            pending.push((String::new(), id));
+            pending.push((Vec::new(), id));
             previous = Some(path);
             continue;
         }
@@ -112,34 +108,34 @@ fn select(
         #[cfg(windows)]
         let name = &name.replace('\\', "/");
         if mode.is_tree() {
-            pending.push((format!("{name}/"), oid));
-        } else if query.accepts(name) {
+            pending.push((format!("{name}/").into_bytes(), oid));
+        } else if query.accepts(Path::new(name)) {
             files.push((name.to_owned(), oid));
         }
     }
 
     // Use a work list instead of recursive calls for deeply nested repositories.
     let suffix = query.suffix;
-    while let Some((prefix, oid)) = pending.pop() {
+    while let Some((mut path, oid)) = pending.pop() {
         query.check_cancelled()?;
         let subtree = repo.find_tree(oid).map_err(object_error)?;
+        let prefix_len = path.len();
         for entry in subtree.iter() {
             let entry = entry.map_err(object_error)?;
             let mode = entry.mode();
-            if !mode.is_tree() && !mode.is_blob() {
+            let name = entry.filename();
+            if !mode.is_tree()
+                && (!mode.is_blob() || suffix.is_some_and(|s| !name.ends_with(s.as_bytes())))
+            {
                 continue;
             }
-            let name = std::str::from_utf8(entry.filename()).map_err(|_| path_error())?;
+            path.truncate(prefix_len);
+            path.extend_from_slice(name);
             if mode.is_tree() {
-                pending.push((format!("{prefix}{name}/"), entry.object_id()));
-            } else {
-                if suffix.is_some_and(|s| !name.ends_with(s)) {
-                    continue;
-                }
-                let path = format!("{prefix}{name}");
-                if query.accepts(&path) {
-                    files.push((path, entry.object_id()));
-                }
+                path.push(b'/');
+                pending.push((path.clone(), entry.object_id()));
+            } else if let Some(selected) = query.selected_path(&path)? {
+                files.push((selected.to_owned(), entry.object_id()));
             }
         }
     }

@@ -8,6 +8,7 @@ use super::{
     check_cancelled, decode_text, diagnostics, empty_reply, expand_context_with, load_patterns,
 };
 use crate::EngineResult;
+use gix::bstr::ByteSlice;
 use grep::searcher::Searcher;
 
 mod git;
@@ -126,8 +127,18 @@ impl<'a> RevisionQuery<'a> {
             .max_by_key(|prefix| prefix.as_os_str().len())
     }
 
-    fn accepts(&self, name: &str) -> bool {
-        let path = Path::new(name);
+    fn selected_path<'b>(&self, name: &'b [u8]) -> EngineResult<Option<&'b str>> {
+        // The matcher can borrow raw Unix paths. On other platforms a lossy
+        // view is used only for filtering, never as a returned path.
+        if !self.accepts(&name.to_path_lossy()) {
+            return Ok(None);
+        }
+        std::str::from_utf8(name)
+            .map(Some)
+            .map_err(|_| path_error())
+    }
+
+    fn accepts(&self, path: &Path) -> bool {
         let Some(root) = self.matching_root(path) else {
             return false;
         };
@@ -138,7 +149,11 @@ impl<'a> RevisionQuery<'a> {
         }
         let mut included = false;
         if let Some(suffix) = self.suffix {
-            if !name.ends_with(suffix) {
+            if !path
+                .as_os_str()
+                .as_encoded_bytes()
+                .ends_with(suffix.as_bytes())
+            {
                 return false;
             }
             included = true;
@@ -220,6 +235,10 @@ impl<'a> RevisionQuery<'a> {
         }
         Ok(())
     }
+}
+
+fn path_error() -> EngineError {
+    EngineError::unsupported("Git revision search requires UTF-8 paths")
 }
 
 fn relative(root: &Path, path: &Path) -> EngineResult<PathBuf> {
