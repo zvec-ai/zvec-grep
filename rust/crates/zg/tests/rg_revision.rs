@@ -245,6 +245,38 @@ fn suffix_filters_respect_hidden_files_glob_rules_and_depth() -> Result<(), Box<
 }
 
 #[test]
+fn directory_exclusions_start_below_each_explicit_search_path() -> Result<(), Box<dyn Error>> {
+    let repo = Repo::new();
+    let root = repo.root.path();
+    fs::create_dir_all(root.join("src/nested"))?;
+    let file = "src/nested/file.txt";
+    fs::write(root.join(file), "needle\n")?;
+    repo.commit("nested");
+
+    let hit = "src/nested/file.txt\n  1: needle\n";
+    let none = "No matches.\n";
+    let cases: &[(&[&str], &str)] = &[
+        (&["-g", "!src/", "needle"], none),
+        (&["-g", "!src/", "needle", "."], none),
+        (&["-g", "!src/", "needle", "src"], hit),
+        (&["-g", "!src/", "needle", "src/nested"], hit),
+        (&["-g", "!src/", "needle", file], hit),
+        (&["-g", "!src/", "needle", ".", "src/nested"], hit),
+        (&["-g", "!src/nested/", "needle", "src"], none),
+        (&["-g", "!*.txt", "needle", "src/nested"], none),
+        (&["-g", "!*.txt", "needle", file], hit),
+        (&["-t", "rust", "needle", file], hit),
+    ];
+    for &(args, expected) in cases {
+        let local = repo.zg("direct").args(args).output()?;
+        assert!(local.status.success(), "{args:?}: {local:?}");
+        assert_eq!(String::from_utf8(local.stdout)?, expected, "{args:?}");
+        assert_eq!(repo.search("direct", "HEAD", args), expected, "{args:?}");
+    }
+    Ok(())
+}
+
+#[test]
 fn decode_bom_and_skip_binary_files_links_and_submodules() -> Result<(), Box<dyn Error>> {
     let repo = Repo::new();
     let root = repo.root.path();

@@ -67,20 +67,35 @@ impl RevisionQuery<'_> {
         check_cancelled(self.request)
     }
 
+    fn matching_root(&self, path: &Path) -> Option<&Path> {
+        if self.paths.is_empty() {
+            return Some(Path::new(""));
+        }
+        // Mark every matching argument for diagnostics. The deepest root has
+        // the fewest ancestors to prune and the shortest relative depth.
+        self.paths
+            .iter()
+            .filter_map(|(prefix, directory, found)| {
+                if path.starts_with(prefix) && (!directory || path != prefix) {
+                    found.store(true, Ordering::Relaxed);
+                    Some(prefix.as_path())
+                } else {
+                    None
+                }
+            })
+            .max_by_key(|prefix| prefix.as_os_str().len())
+    }
+
     fn accepts(&self, name: &str) -> bool {
         let path = Path::new(name);
-        let mut selected = self.paths.is_empty();
-        for (prefix, directory, found) in &self.paths {
-            if path.starts_with(prefix) && (!directory || path != prefix) {
-                found.store(true, Ordering::Relaxed);
-                selected = true;
-            }
-        }
-        if !selected {
+        let Some(root) = self.matching_root(path) else {
             return false;
+        };
+        // Like the filesystem walker, apply glob and type filters only below
+        // the search root. An explicitly named file is itself a root.
+        if path == root {
+            return true;
         }
-        // The filesystem walker prunes excluded directories before visiting
-        // their children. An explicit include overrides the file type filter.
         let mut included = false;
         if let Some(suffix) = self.suffix {
             if !name.ends_with(suffix) {
@@ -92,6 +107,7 @@ impl RevisionQuery<'_> {
                 && path
                     .ancestors()
                     .skip(1)
+                    .take_while(|&dir| dir != root)
                     .any(|dir| globs.matched(dir, true).is_ignore())
             {
                 return false;
@@ -111,14 +127,8 @@ impl RevisionQuery<'_> {
             return false;
         }
         self.request.options.max_depth.is_none_or(|limit| {
-            if self.paths.is_empty() {
-                path.components().count() <= limit
-            } else {
-                self.paths.iter().any(|(prefix, ..)| {
-                    path.strip_prefix(prefix)
-                        .is_ok_and(|p| p.components().count() <= limit)
-                })
-            }
+            path.strip_prefix(root)
+                .is_ok_and(|p| p.components().count() <= limit)
         })
     }
 
