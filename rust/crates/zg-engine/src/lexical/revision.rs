@@ -29,7 +29,7 @@ struct RevisionQuery<'a> {
 // Only a single case-sensitive include can replace the entire glob decision.
 // Keep the dot so that "*.go" also matches a file named ".go".
 fn simple_suffix(request: &LexicalSearchRequest) -> Option<&str> {
-    // Explicit roots need accepts() to record even files rejected by the glob.
+    // An explicitly named file bypasses glob filtering.
     if !request.paths.is_empty() {
         return None;
     }
@@ -43,7 +43,52 @@ fn simple_suffix(request: &LexicalSearchRequest) -> Option<&str> {
     (!ext.is_empty() && ext.bytes().all(|b| b.is_ascii_alphanumeric())).then_some(suffix)
 }
 
-impl RevisionQuery<'_> {
+impl<'a> RevisionQuery<'a> {
+    fn new(
+        root: &'a Path,
+        request: &'a LexicalSearchRequest,
+        patterns: &[String],
+    ) -> EngineResult<Self> {
+        let options = &request.options;
+        Ok(Self {
+            root,
+            request,
+            matcher: build_matcher(patterns, request)?,
+            globs: build_overrides(root, request)?,
+            suffix: simple_suffix(request),
+            types: if options.file_types.is_empty() && options.excluded_file_types.is_empty() {
+                None
+            } else {
+                Some(build_file_types(request)?)
+            },
+            paths: request
+                .paths
+                .iter()
+                .map(|p| {
+                    let raw = p.as_os_str().as_encoded_bytes();
+                    let directory = raw
+                        .strip_suffix(b".")
+                        .unwrap_or(raw)
+                        .last()
+                        .is_some_and(|b| std::path::is_separator(char::from(*b)));
+                    let path = relative(root, p)?;
+                    // The resolved tree itself exists even when it has no entries.
+                    let found = AtomicBool::new(path.as_os_str().is_empty());
+                    Ok((path, directory, found))
+                })
+                .collect::<EngineResult<_>>()?,
+            truncated: AtomicBool::new(false),
+        })
+    }
+
+    fn record_entry(&self, path: &Path, is_tree: bool) {
+        for (prefix, directory, found) in &self.paths {
+            if path == prefix && (!directory || is_tree) {
+                found.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+
     fn roots(&self) -> impl Iterator<Item = &Path> {
         self.paths.iter().map(|(path, ..)| path.as_path())
     }
@@ -71,18 +116,13 @@ impl RevisionQuery<'_> {
         if self.paths.is_empty() {
             return Some(Path::new(""));
         }
-        // Mark every matching argument for diagnostics. The deepest root has
-        // the fewest ancestors to prune and the shortest relative depth.
+        // The deepest root has the fewest ancestors to prune and the shortest relative depth.
         self.paths
             .iter()
-            .filter_map(|(prefix, directory, found)| {
-                if path.starts_with(prefix) && (!directory || path != prefix) {
-                    found.store(true, Ordering::Relaxed);
-                    Some(prefix.as_path())
-                } else {
-                    None
-                }
+            .filter(|(prefix, directory, _)| {
+                path.starts_with(prefix) && (!directory || path != prefix)
             })
+            .map(|(prefix, ..)| prefix.as_path())
             .max_by_key(|prefix| prefix.as_os_str().len())
     }
 
@@ -217,32 +257,7 @@ pub(super) fn search(
             },
         ));
     }
-    let query = RevisionQuery {
-        root,
-        request,
-        matcher: build_matcher(&patterns, request)?,
-        globs: build_overrides(root, request)?,
-        suffix: simple_suffix(request),
-        types: if options.file_types.is_empty() && options.excluded_file_types.is_empty() {
-            None
-        } else {
-            Some(build_file_types(request)?)
-        },
-        paths: request
-            .paths
-            .iter()
-            .map(|p| {
-                let raw = p.as_os_str().as_encoded_bytes();
-                let directory = raw
-                    .strip_suffix(b".")
-                    .unwrap_or(raw)
-                    .last()
-                    .is_some_and(|b| std::path::is_separator(char::from(*b)));
-                Ok((relative(root, p)?, directory, AtomicBool::new(false)))
-            })
-            .collect::<EngineResult<_>>()?,
-        truncated: AtomicBool::new(false),
-    };
+    let query = RevisionQuery::new(root, request, &patterns)?;
     let threads = options
         .matching
         .threads

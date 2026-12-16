@@ -92,20 +92,22 @@ fn select(
     let mut previous: Option<&Path> = None;
     for path in roots {
         query.check_cancelled()?;
-        if previous.is_some_and(|parent| path.starts_with(parent)) {
-            continue;
-        }
-        previous = Some(path);
         if path.as_os_str().is_empty() {
             pending.push((String::new(), id));
-            break;
+            previous = Some(path);
+            continue;
         }
         let Some((mode, oid)) = lookup(repo, id, path)? else {
             continue;
         };
-        if !mode.is_tree() && !mode.is_blob() {
+        // Even a root covered by another traversal has its own diagnostic.
+        query.record_entry(path, mode.is_tree());
+        if previous.is_some_and(|parent| path.starts_with(parent))
+            || (!mode.is_tree() && !mode.is_blob())
+        {
             continue;
         }
+        previous = Some(path);
         let name = path.to_str().ok_or_else(path_error)?;
         #[cfg(windows)]
         let name = &name.replace('\\', "/");

@@ -301,6 +301,42 @@ fn directory_exclusions_start_below_each_explicit_search_path() -> Result<(), Bo
 }
 
 #[test]
+fn revision_paths_observe_entries_even_without_searchable_files() -> Result<(), Box<dyn Error>> {
+    let repo = Repo::new();
+    fs::write(repo.root.path().join("file"), "needle\n")?;
+    repo.commit("base");
+    let blob = String::from_utf8(repo.git(&["rev-parse", "HEAD:file"]).stdout)?;
+    let commit = String::from_utf8(repo.git(&["rev-parse", "HEAD"]).stdout)?;
+    for entry in [
+        format!("120000,{},links/link", blob.trim()),
+        format!("160000,{},modules/sub", commit.trim()),
+    ] {
+        repo.git(&["update-index", "--add", "--cacheinfo", &entry]);
+    }
+    repo.git(&["commit", "-qm", "links only"]);
+
+    for paths in [
+        &["links", "modules"][..],
+        &[".", "links", "modules", "links/link", "modules/sub"],
+    ] {
+        let output = repo
+            .zg("direct")
+            .args(["--debug", "--rev", "HEAD", "-g", "*.rs", "needle", "--"])
+            .args(paths)
+            .args(["missing", "modules/sub/child", "file/"])
+            .output()?;
+        let rg = diagnostics(&output);
+        assert_eq!(rg["searched_paths"], serde_json::json!(paths));
+        assert_eq!(
+            rg["missing_paths"],
+            serde_json::json!(["missing", "modules/sub/child", "file/"])
+        );
+        assert_eq!(output.stdout, b"No matches.\n");
+    }
+    Ok(())
+}
+
+#[test]
 fn non_utf8_symlink_and_gitlink_names_do_not_hide_matches() -> Result<(), Box<dyn Error>> {
     let repo = Repo::new();
     fs::write(repo.root.path().join("hit.rs"), "needle\n")?;

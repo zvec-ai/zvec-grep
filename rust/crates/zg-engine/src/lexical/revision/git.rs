@@ -94,13 +94,23 @@ fn regular_file(mode: &str) -> bool {
     matches!(mode, "100644" | "100755")
 }
 
-fn files(root: &Path, tree: &str) -> EngineResult<Vec<(String, String)>> {
+fn files(
+    root: &Path,
+    tree: &str,
+    query: &RevisionQuery<'_>,
+) -> EngineResult<Vec<(String, String)>> {
     validate_oid(tree)?;
-    let listing = output(root, &["ls-tree", "-rz", "--full-tree", tree, "--"])?;
-    parse_files(&listing)
+    // Include trees only when explicit arguments need existence diagnostics.
+    let flags = if query.paths.is_empty() {
+        "-rz"
+    } else {
+        "-rtz"
+    };
+    let listing = output(root, &["ls-tree", flags, "--full-tree", tree, "--"])?;
+    parse_files(&listing, query)
 }
 
-fn parse_files(listing: &[u8]) -> EngineResult<Vec<(String, String)>> {
+fn parse_files(listing: &[u8], query: &RevisionQuery<'_>) -> EngineResult<Vec<(String, String)>> {
     let mut files = Vec::new();
     for row in listing.split_inclusive(|&b| b == 0) {
         let row = row.strip_suffix(b"\0").ok_or_else(invalid_output)?;
@@ -110,13 +120,21 @@ fn parse_files(listing: &[u8]) -> EngineResult<Vec<(String, String)>> {
             .ok_or_else(invalid_output)?;
         let meta = std::str::from_utf8(&row[..tab]).map_err(|_| invalid_output())?;
         let (mode, entry) = meta.split_once(' ').ok_or_else(invalid_output)?;
+        let name = &row[tab + 1..];
+        if !query.paths.is_empty()
+            && let Ok(path) = std::str::from_utf8(name)
+        {
+            query.record_entry(Path::new(path), mode == "040000");
+        }
         if regular_file(mode) {
             let oid = entry.strip_prefix("blob ").ok_or_else(invalid_output)?;
             validate_oid(oid)?;
-            let path = std::str::from_utf8(&row[tab + 1..]).map_err(|_| {
+            let path = std::str::from_utf8(name).map_err(|_| {
                 EngineError::unsupported("Git revision search requires UTF-8 paths")
             })?;
-            files.push((path.to_owned(), oid.to_owned()));
+            if query.accepts(path) {
+                files.push((path.to_owned(), oid.to_owned()));
+            }
         }
     }
     Ok(files)
@@ -211,8 +229,7 @@ pub(super) fn search(
     tree: &str,
     query: &RevisionQuery<'_>,
 ) -> EngineResult<Vec<LexicalMatch>> {
-    let mut selected = files(root, tree)?;
-    selected.retain(|(path, _)| query.accepts(path));
+    let selected = files(root, tree, query)?;
     let mut worker = query.worker();
     let mut hits = Vec::new();
     blobs(
@@ -227,6 +244,7 @@ pub(super) fn search(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lexical::LexicalSearchRequest;
 
     #[test]
     fn rejects_object_names_that_could_change_the_batch_or_command() {
@@ -244,7 +262,35 @@ mod tests {
     }
 
     #[test]
+    fn fallback_checks_trees_and_links_before_selecting_files() -> EngineResult<()> {
+        let request = LexicalSearchRequest {
+            paths: [".", "links/", "links/link", "sub", "sub/child", "file/"]
+                .map(Into::into)
+                .into(),
+            ..LexicalSearchRequest::default()
+        };
+        let query = RevisionQuery::new(Path::new("."), &request, &["needle".into()])?;
+        let oid = "a".repeat(40);
+        let listing = format!(
+            "040000 tree {oid}\tlinks\0\
+             120000 blob {oid}\tlinks/link\0\
+             160000 commit {oid}\tsub\0\
+             100644 blob {oid}\tfile\0"
+        );
+        assert_eq!(
+            parse_files(listing.as_bytes(), &query)?,
+            [("file".into(), oid)]
+        );
+        let checked = query.into_checked_paths();
+        assert_eq!(checked.existing, request.paths[..4]);
+        assert_eq!(checked.missing, request.paths[4..]);
+        Ok(())
+    }
+
+    #[test]
     fn only_regular_files_require_utf8_paths() -> EngineResult<()> {
+        let request = LexicalSearchRequest::default();
+        let query = RevisionQuery::new(Path::new("."), &request, &["needle".into()])?;
         let oid = "a".repeat(40);
         let mut listing = format!("120000 blob {oid}\tlink").into_bytes();
         listing.extend_from_slice(b"\xff\0");
@@ -252,12 +298,12 @@ mod tests {
         listing.extend_from_slice(b"\xff\0");
         listing.extend_from_slice(format!("100755 blob {oid}\ta\tb.rs\0").as_bytes());
         assert_eq!(
-            parse_files(&listing)?,
+            parse_files(&listing, &query)?,
             [("a\tb.rs".to_owned(), oid.clone())]
         );
         listing.extend_from_slice(format!("100644 blob {oid}\tfile").as_bytes());
         listing.extend_from_slice(b"\xff\0");
-        assert!(parse_files(&listing).is_err());
+        assert!(parse_files(&listing, &query).is_err());
         Ok(())
     }
 
@@ -297,7 +343,9 @@ mod tests {
         run(&["add", "-A"])?;
         run(&["commit", "-qm", "head"])?;
         let b = resolve(root, "HEAD")?;
-        let paths = files(root, &a)?;
+        let request = LexicalSearchRequest::default();
+        let query = RevisionQuery::new(root, &request, &["needle".into()])?;
+        let paths = files(root, &a, &query)?;
         let mut bytes = Vec::new();
         blobs(root, &paths, None, |_, blob| {
             bytes.push(blob.to_vec());
@@ -312,7 +360,7 @@ mod tests {
         assert_eq!(small, ["d"]);
         assert_ne!(a, b);
         assert_eq!(
-            files(root, &b)?
+            files(root, &b, &query)?
                 .into_iter()
                 .map(|(p, _)| p)
                 .collect::<Vec<_>>(),
