@@ -1055,6 +1055,7 @@ fn diagnostics(
     truncated: bool,
 ) -> LexicalDiagnostics {
     LexicalDiagnostics {
+        skipped_non_utf8_paths: None,
         backend: EMBEDDED_BACKEND.to_owned(),
         command: PathBuf::from(EMBEDDED_COMMAND),
         args: diagnostic_args(request),

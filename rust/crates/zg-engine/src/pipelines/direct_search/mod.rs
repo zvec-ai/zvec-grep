@@ -415,6 +415,7 @@ fn context_from_lexical(
             index: None,
             rg: Some(RgDiagnostics {
                 revision: None,
+                skipped_non_utf8_paths: reply.diagnostics.skipped_non_utf8_paths,
                 unindexed_files: Vec::new(),
                 index_warnings: Vec::new(),
                 backend: reply.diagnostics.backend,

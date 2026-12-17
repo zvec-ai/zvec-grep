@@ -22,7 +22,13 @@ tree. If gix cannot open the repository, Git can supply the tree and blobs via
 `ls-tree` and `cat-file`. Missing objects and invalid revisions fail the
 query. A revision search never substitutes working-tree files for Git blobs.
 
-Use repository-relative UTF-8 paths to select files and directory prefixes.
+Use repository-relative UTF-8 arguments to select files and directory prefixes.
+On Unix, searches also include tracked files with non-UTF-8 names. Text output
+quotes those paths and escapes non-ASCII bytes, for example `"src/a-\xff.rs"`.
+Paths beginning with a double quote are also quoted to avoid ambiguity.
+Other platforms skip selected paths they cannot represent and report a count
+on stderr. Paths excluded by filters produce no warning.
+
 Use managed grep globs and file types to narrow the selection. The matching
 syntax and binary detection follow the embedded grep engine. Git pathspec
 magic, PCRE, text conversion drivers and Git attribute overrides are outside
