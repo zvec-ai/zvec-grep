@@ -12,6 +12,7 @@ const PENDING = "status: pending-release";
 function fixture(...names) {
   const labels = new Set(names);
   const writes = [];
+  const events = [];
   const snapshot = () => [...labels].map((name) => ({ name }));
   const issue = {
     number: 42,
@@ -19,23 +20,31 @@ function fixture(...names) {
     user: { login: "author" },
     labels: snapshot(),
   };
-  const live = { state: "open" };
+  const live = { state: "open", updated_at: "2026-12-01T00:00:00Z" };
   const issues = {
     async get() {
       return { data: { ...live, labels: snapshot() } };
     },
+    async listEvents() {
+      return { data: events };
+    },
     async addLabels({ labels: added }) {
       for (const name of added) labels.add(name);
       writes.push(...added);
+      return { data: snapshot() };
     },
     async removeLabel({ name }) {
       labels.delete(name);
       writes.push(name);
     },
   };
+  const github = {
+    rest: { issues },
+    paginate: async (method, params) => (await method(params)).data,
+  };
   const run = (action, extra) =>
-    triage(issues, { payload: { issue, action, ...extra } });
-  return { run, issue, live, labels, writes, issues };
+    triage(github, { payload: { issue, action, ...extra } });
+  return { run, issue, live, labels, writes, issues, events };
 }
 
 test("only untriaged community reports need a fallback label", async () => {
@@ -83,7 +92,12 @@ test("replaying a waiting event preserves a later reminder", async () => {
   assert.deepEqual(f.writes, []);
 });
 
-const reply = { comment: { user: { login: "author", type: "User" } } };
+const reply = {
+  comment: {
+    user: { login: "author", type: "User" },
+    created_at: "2026-12-01T00:00:00Z",
+  },
+};
 
 test("only a reply from the waiting issue's author resumes triage", async () => {
   const f = fixture(WAITING, "stale", "bug");
@@ -130,6 +144,44 @@ test("delayed events respect the latest maintainer decision and closed issues", 
   assert.deepEqual(f.labels, new Set());
 });
 
+test("a concurrent maintainer label wins over automatic triage", async () => {
+  for (const action of ["created", "opened", "reopened"]) {
+    const f = action === "created" ? fixture("bug", WAITING) : fixture("bug");
+    const add = f.issues.addLabels;
+    let accepted;
+    f.issues.addLabels = async (params) => {
+      f.labels.add(ACCEPTED);
+      accepted = (await f.issues.get()).data;
+      return add(params);
+    };
+    await f.run(action, reply);
+    assert.deepEqual(
+      f.labels,
+      new Set(accepted.labels.map(({ name }) => name)),
+    );
+    await f.run("labeled", { issue: accepted, label: { name: ACCEPTED } });
+    assert.deepEqual(f.labels, new Set(["bug", ACCEPTED]));
+  }
+});
+
+test("a delayed reply only resumes the waiting period it belongs to", async () => {
+  const f = fixture(WAITING, "stale");
+  f.live.updated_at = "2026-12-03T00:00:00Z";
+  const waiting = { name: WAITING };
+  f.events.push(
+    { event: "labeled", label: waiting, created_at: "2026-11-30T00:00:00Z" },
+    { event: "unlabeled", label: waiting, created_at: "2026-12-01T12:00:00Z" },
+    { event: "labeled", label: waiting, created_at: "2026-12-02T00:00:00Z" },
+    { event: "labeled", label: { name: "bug" }, created_at: f.live.updated_at },
+  );
+  await f.run("created", reply);
+  assert.deepEqual(f.writes, []);
+  await f.run("created", {
+    comment: { ...reply.comment, created_at: "2026-12-02T12:00:00Z" },
+  });
+  assert.deepEqual(f.labels, new Set([NEEDS]));
+});
+
 test("cleanup tolerates an already removed label but surfaces other failures", async () => {
   for (const status of [404, 403]) {
     const f = fixture(ACCEPTED, BLOCKED);
@@ -149,10 +201,22 @@ test("forms enter triage and inactivity checks are scoped to waiting issues", as
     assert.match(template, /^labels: .*"status: needs-triage"/m);
   }
   const workflow = await read("../workflows/issue-triage.yml");
-  assert.match(workflow, /only-issue-labels: "status: waiting-for-author"/);
-  assert.match(workflow, /exempt-issue-labels: .*status: pending-release/);
-  assert.match(workflow, /days-before-issue-stale: 14/);
-  assert.match(workflow, /days-before-issue-close: 7/);
-  assert.match(workflow, /days-before-pr-stale: -1/);
-  assert.match(workflow, /days-before-pr-close: -1/);
+  assert.match(
+    workflow,
+    /^ +only-issue-labels: "status: waiting-for-author"$/m,
+  );
+  assert.match(workflow, /^ +days-before-issue-stale: 14$/m);
+  assert.match(workflow, /^ +days-before-issue-close: 7$/m);
+  assert.match(workflow, /^ +days-before-pr-stale: -1$/m);
+  assert.match(workflow, /^ +days-before-pr-close: -1$/m);
+  const exempt = workflow.match(/^ +exempt-issue-labels: "(.+)"$/m);
+  assert.deepEqual(
+    new Set(exempt[1].split(",")),
+    new Set([PENDING, ACCEPTED, BLOCKED, NEEDS]),
+  );
+  const synced = workflow.matchAll(/^ +sync_label "(status: [^"]+)"/gm);
+  assert.deepEqual(
+    new Set(Array.from(synced, (match) => match[1])),
+    new Set([NEEDS, WAITING, ACCEPTED, BLOCKED]),
+  );
 });

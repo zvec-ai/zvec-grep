@@ -54,7 +54,7 @@ jobs:
           script: |
             const { pathToFileURL } = require("node:url");
             const { triage } = await import(pathToFileURL(`${process.env.GITHUB_WORKSPACE}/.github/scripts/issue-triage.mjs`));
-            await triage(github.rest.issues, context);
+            await triage(github, context);
 
   stale:
     if: >-
@@ -82,8 +82,8 @@ jobs:
             We're waiting for the requested information. Please reply with the details
             so we can continue investigating. This issue will close in 7 days without further activity.
           close-issue-message: >-
-            Closing while we wait for more information. Please reopen with the requested details
-            if you still need help.
+            Closing while we wait for more information. If you still need help, please comment
+            with the requested details and ask a maintainer to reopen this issue.
 
   sync-labels:
     if: github.event_name == 'workflow_dispatch' && inputs.action == 'sync-labels'

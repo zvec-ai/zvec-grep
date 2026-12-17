@@ -46,10 +46,11 @@ async function removeLabel(issues, params, name) {
   }
 }
 
-export async function triage(issues, { repo, payload }) {
-  const { issue, action, label } = payload;
+export async function triage(github, { repo, payload }) {
+  const { issue, action, label, comment } = payload;
   if (!issue || issue.pull_request || issue.state !== "open") return;
 
+  const issues = github.rest.issues;
   const params = { ...repo, issue_number: issue.number };
   const { data: live } = await issues.get(params);
   if (live.state !== "open") return;
@@ -75,13 +76,38 @@ export async function triage(issues, { repo, payload }) {
     (name) => STATUSES.has(name) && name !== target,
   );
   if (superseded.some((name) => !previous.has(name))) return;
-  if (action === "created" && superseded.some((name) => name !== WAITING)) {
-    return;
+  if (action === "created") {
+    if (superseded.some((name) => name !== WAITING)) return;
+    // A replayed reply may predate a second request for information.
+    if (live.updated_at > comment.created_at) {
+      const events = await github.paginate(issues.listEvents, {
+        ...params,
+        per_page: 100,
+      });
+      const waitingRestarted = events.some(
+        (event) =>
+          event.event === "labeled" &&
+          event.label?.name === WAITING &&
+          event.created_at > comment.created_at,
+      );
+      if (waitingRestarted) return;
+    }
   }
 
   // Bot writes do not trigger another labeled event. Complete the transition here.
   if (!current.has(target)) {
-    await issues.addLabels({ ...params, labels: [target] });
+    const { data: labels } = await issues.addLabels({
+      ...params,
+      labels: [target],
+    });
+    // If a maintainer chose a status during the write, undo only our addition.
+    const conflict = labels.some(
+      ({ name }) => name !== target && STATUSES.has(name) && !current.has(name),
+    );
+    if (conflict) {
+      await removeLabel(issues, params, target);
+      return;
+    }
   }
   // Replaying the original waiting event must not erase a later reminder.
   if (current.has("stale") && (target !== WAITING || previous.has("stale"))) {
