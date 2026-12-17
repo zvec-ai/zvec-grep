@@ -4,6 +4,18 @@ pub use crate::domain::{FtsConfig, FtsConfigUpdate};
 pub use options::IndexOptions;
 pub use result::IndexResult;
 
+/// Statistics for one Git tree stored by [`crate::ZvecGrep::build_rg_index`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RgIndexResult {
+    pub tree: String,
+    pub files: usize,
+    /// Distinct blobs referenced from existing packs.
+    pub reused: usize,
+    /// Raw bytes packed during this build, excluding metadata.
+    pub new_blob_bytes: u64,
+    pub retained_trees: usize,
+}
+
 /// Read-only model choices for interactive index creation.
 pub mod setup;
 

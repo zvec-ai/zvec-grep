@@ -1,8 +1,10 @@
 //! End-to-end coverage of managed grep on immutable Git revisions.
 
 use std::{
+    collections::BTreeMap,
     error::Error,
     fs,
+    path::{Path, PathBuf},
     process::{Command, Output},
 };
 
@@ -98,6 +100,32 @@ impl Repo {
             .expect("run zg");
         assert!(output.status.success(), "{mode} {rev} {args:?}: {output:?}");
         String::from_utf8(output.stdout).expect("UTF-8 results")
+    }
+
+    fn search_via(&self, mode: &str, rev: &str, args: &[&str], backend: &str) -> String {
+        let output = self
+            .zg(mode)
+            .args(["--debug", "--rev", rev])
+            .args(args)
+            .output()
+            .expect("search revision");
+        assert_eq!(
+            diagnostics(&output)["backend"],
+            backend,
+            "{mode} {rev} {args:?}"
+        );
+        String::from_utf8(output.stdout).expect("UTF-8 results")
+    }
+
+    fn rg_index(&self, mode: &str, args: &[&str]) -> String {
+        let output = self
+            .command(env!("CARGO_BIN_EXE_zg"))
+            .args(["--mode", mode, "--index", "--rg"])
+            .args(args)
+            .output()
+            .expect("manage revision index");
+        assert!(output.status.success(), "{mode} {args:?}: {output:?}");
+        String::from_utf8(output.stdout).expect("index summary")
     }
 }
 
@@ -449,5 +477,253 @@ fn invalid_revisions_and_escaping_paths_never_search_the_worktree() -> Result<()
         assert!(!output.status.success(), "{rev} {path}: {output:?}");
         assert!(output.stdout.is_empty(), "{output:?}");
     }
+    Ok(())
+}
+
+fn index_files(dir: &Path) -> std::io::Result<BTreeMap<PathBuf, Vec<u8>>> {
+    let mut files = BTreeMap::new();
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.is_dir() {
+            files.extend(index_files(&path)?);
+        } else {
+            let bytes = fs::read(&path)?;
+            files.insert(path, bytes);
+        }
+    }
+    Ok(files)
+}
+
+#[test]
+fn revision_index_queries_match_git_blobs_without_writes() -> Result<(), Box<dyn Error>> {
+    let repo = Repo::new();
+    let root = repo.root.path();
+    fs::create_dir(root.join("src"))?;
+    fs::write(root.join("a.rs"), "needle old")?;
+    fs::write(root.join("gone"), "needle deleted")?;
+    fs::write(root.join("src/original.rs"), "needle shared")?;
+    fs::write(root.join("shared.txt"), "needle shared")?;
+    fs::write(root.join("binary"), b"\0needle binary")?;
+    repo.commit("base");
+
+    fs::write(root.join("a.rs"), "before\nneedle new \t\nafter\n")?;
+    fs::remove_file(root.join("gone"))?;
+    fs::rename(root.join("src/original.rs"), root.join("src/moved.rs"))?;
+    fs::write(root.join("added.txt"), "needle added\nneedle again\n")?;
+    repo.commit("head");
+    fs::write(root.join("a.rs"), "needle dirty")?;
+    fs::write(root.join("untracked"), "needle untracked")?;
+
+    let query = ["-m1", "needle"];
+    let expected = concat!(
+        "a.rs\n  2: needle new \t\n\nadded.txt\n  1: needle added\n\n",
+        "shared.txt\n  1: needle shared\n\nsrc/moved.rs\n  1: needle shared\n",
+    );
+    assert_eq!(
+        repo.search_via("direct", "HEAD", &query, "grep-gix"),
+        expected
+    );
+    let home = repo.user.path().join("runtime");
+    assert!(!home.exists());
+
+    for (build, backend) in [(&["--rev", "HEAD^"][..], "grep-delta"), (&[], "grep-index")] {
+        repo.rg_index("server", build);
+        let before = index_files(&home)?;
+        for mode in ["direct", "server", "auto"] {
+            assert_eq!(repo.search_via(mode, "HEAD", &query, backend), expected);
+        }
+        let cases: &[(&[&str], &str)] = &[
+            (&["-m1", "needle", "."], expected),
+            (
+                &["--max-filesize", "13", "needle"],
+                "shared.txt\n  1: needle shared\n\nsrc/moved.rs\n  1: needle shared\n",
+            ),
+            (&["--max-filesize", "0", "needle"], "No matches.\n"),
+            (
+                &["-C1", "needle new"],
+                "a.rs\n  1: before\nneedle new \t\nafter\n",
+            ),
+        ];
+        for &(args, matches) in cases {
+            assert_eq!(
+                repo.search_via("direct", "HEAD", args, backend),
+                matches,
+                "{args:?}"
+            );
+        }
+        assert_eq!(
+            repo.search_via(
+                "server",
+                "HEAD",
+                &["--limit", "2", "-m1", "needle"],
+                backend
+            ),
+            "a.rs\n  2: needle new \t\n\nadded.txt\n  1: needle added\n"
+        );
+        assert_eq!(
+            repo.search(
+                "direct",
+                "HEAD",
+                &["-g", "*.rs", "--max-filesize", "13", "needle"]
+            ),
+            "src/moved.rs\n  1: needle shared\n"
+        );
+        assert_eq!(
+            repo.search_via("direct", "HEAD^", &["needle old"], "grep-index"),
+            "a.rs\n  1: needle old\n"
+        );
+        for path in ["src", "src/moved.rs"] {
+            assert_eq!(
+                repo.search_via("server", "HEAD", &["needle", path], "grep-gix"),
+                "src/moved.rs\n  1: needle shared\n"
+            );
+        }
+        assert_eq!(index_files(&home)?, before);
+    }
+    let local = repo.zg("auto").args(["needle dirty"]).output()?;
+    assert!(local.status.success(), "{local:?}");
+    assert_eq!(local.stdout, b"a.rs\n  1: needle dirty\n");
+    assert!(!root.join(".zvec-grep").exists());
+    Ok(())
+}
+
+#[test]
+fn oversized_blobs_stay_in_git_alongside_cached_and_empty_blobs() -> Result<(), Box<dyn Error>> {
+    let repo = Repo::new();
+    let root = repo.root.path();
+    fs::write(root.join("small"), "needle small")?;
+    repo.commit("small");
+    repo.rg_index("direct", &[]);
+
+    let mut large = b"needle large\n".to_vec();
+    large.resize(4 * 1024 * 1024 + 1, b'x');
+    fs::write(root.join("large"), large)?;
+    fs::write(root.join("empty"), "")?;
+    repo.commit("large and empty");
+    fs::remove_file(root.join("large"))?;
+    let expected = "large\n  1: needle large\n\nsmall\n  1: needle small\n";
+    for (backend, reused) in [("grep-delta", 1), ("grep-index", 2)] {
+        assert_eq!(
+            repo.search_via("direct", "HEAD", &["needle"], backend),
+            expected
+        );
+        let summary = repo.rg_index("direct", &[]);
+        assert!(
+            summary.contains(&format!("{reused} reused blobs, 0 new blob bytes")),
+            "{summary}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn incremental_builds_keep_shared_blobs_after_tree_eviction() -> Result<(), Box<dyn Error>> {
+    let repo = Repo::new();
+    fs::write(repo.root.path().join("shared"), "needle shared")?;
+    for version in 1..=4 {
+        let text = format!("needle version {version}");
+        fs::write(repo.root.path().join("version"), &text)?;
+        repo.commit(&text);
+        let summary = repo.rg_index("direct", &[]);
+        if version > 1 {
+            assert!(
+                summary.contains(&format!("{} new blob bytes", text.len())),
+                "{summary}"
+            );
+        }
+    }
+    for depth in 0..4 {
+        let backend = if depth == 3 {
+            "grep-delta"
+        } else {
+            "grep-index"
+        };
+        let rev = format!("HEAD~{depth}");
+        assert_eq!(
+            repo.search_via("server", &rev, &["needle"], backend),
+            format!(
+                "shared\n  1: needle shared\n\nversion\n  1: needle version {}\n",
+                4 - depth
+            )
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn busy_or_corrupt_index_falls_back_to_git() -> Result<(), Box<dyn Error>> {
+    let repo = Repo::new();
+    let file = repo.root.path().join("file");
+    fs::write(&file, "needle original")?;
+    repo.commit("base");
+    fs::write(&file, "needle dirty")?;
+    let home = repo.user.path().join("custom");
+    let storage = home.to_str().expect("UTF-8 home");
+    let query = ["--home", storage, "needle"];
+    let expected = "file\n  1: needle original\n";
+    repo.rg_index("auto", &["--home", storage]);
+    assert_eq!(
+        repo.search_via("server", "HEAD", &query, "grep-index"),
+        expected
+    );
+    assert_eq!(
+        repo.search_via("direct", "HEAD", &["needle"], "grep-gix"),
+        expected
+    );
+    let files = index_files(&home)?;
+    let lock_path = files
+        .keys()
+        .find(|path| path.ends_with("lock"))
+        .expect("index lock");
+    let writer = fs::File::options().read(true).write(true).open(lock_path)?;
+    writer.lock()?;
+    std::thread::scope(|scope| {
+        // Release the lock even if a regression makes the child wait for it.
+        let (done, release) = std::sync::mpsc::channel::<()>();
+        scope.spawn(move || {
+            let _ = release.recv_timeout(std::time::Duration::from_secs(30));
+            drop(writer);
+        });
+        assert_eq!(
+            repo.search_via("direct", "HEAD", &query, "grep-gix"),
+            expected
+        );
+        drop(done);
+    });
+    assert_eq!(
+        repo.search_via("direct", "HEAD", &query, "grep-index"),
+        expected
+    );
+    let (pack, _) = files
+        .iter()
+        .find(|(_, data)| data.as_slice() == b"needle original")
+        .expect("one packed blob");
+    fs::write(pack, "needle tampered")?;
+    assert_eq!(
+        repo.search_via("direct", "HEAD", &query, "grep-gix"),
+        expected
+    );
+    assert_eq!(fs::read(pack)?, b"needle tampered");
+    repo.rg_index("server", &["--home", storage]);
+    assert_eq!(
+        repo.search_via("auto", "HEAD", &query, "grep-index"),
+        expected
+    );
+    fs::write(home.join("unrelated"), "keep")?;
+    let scratch = pack.with_file_name(".atomic-abcdef");
+    fs::write(&scratch, "interrupted write")?;
+    let catalog = pack.with_file_name("catalog");
+    fs::File::create(&catalog)?.set_len(4 * 1024 * 1024 + 1)?;
+    assert_eq!(
+        repo.search_via("direct", "HEAD", &query, "grep-gix"),
+        expected
+    );
+    repo.rg_index("direct", &["--home", storage, "--drop"]);
+    assert!(!scratch.exists() && !catalog.exists() && !pack.exists());
+    assert_eq!(
+        repo.search_via("server", "HEAD", &query, "grep-gix"),
+        expected
+    );
+    assert_eq!(fs::read(home.join("unrelated"))?, b"keep");
     Ok(())
 }

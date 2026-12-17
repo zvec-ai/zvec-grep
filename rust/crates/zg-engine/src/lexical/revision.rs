@@ -12,6 +12,7 @@ use gix::bstr::ByteSlice;
 use grep::searcher::Searcher;
 
 mod git;
+pub(crate) mod index;
 mod objects;
 
 type Worker = (RegexMatcher, Searcher);
@@ -283,10 +284,7 @@ pub(super) fn search(
         .filter(|t| *t > 0)
         .unwrap_or(default_threads);
     let (source, mut matches) = if let Some(repo) = resolved.repo {
-        (
-            "gix",
-            objects::search(&repo, &resolved.tree, threads, &query)?,
-        )
+        objects::search(&repo, &resolved.tree, threads, &query)?
     } else {
         // If gix cannot open this repository, still search the same immutable tree.
         ("git", git::search(root, &resolved.tree, &query)?)

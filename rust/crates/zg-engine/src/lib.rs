@@ -22,7 +22,7 @@ mod workspace;
 use api::{
     context::{ContextOptions, ContextResult},
     files::{FilesOptions, FilesResult},
-    index::{IndexOptions, IndexResult},
+    index::{IndexOptions, IndexResult, RgIndexResult},
     info::{DropResult, InfoOptions, InfoResult},
     paths::{PathLookupResult, PathsOptions, PathsResult},
     relationships::{Direction, GraphEdgeKind, RelationshipOptions, RelationshipResult},
@@ -108,6 +108,23 @@ impl ZvecGrep {
             .index(options)
             .await
             .map_err(|error| error.report_here())
+    }
+
+    /// Pack regular Git blobs for local revision searches. Blocks until publication.
+    pub fn build_rg_index(
+        root: &std::path::Path,
+        revision: &str,
+        home: Option<&std::path::Path>,
+    ) -> EngineResult<RgIndexResult> {
+        lexical::revision::index::build(root, revision, home).map_err(|error| error.report_here())
+    }
+
+    /// Drop the local revision tables and packs for a single repository.
+    pub fn drop_rg_index(
+        root: &std::path::Path,
+        home: Option<&std::path::Path>,
+    ) -> EngineResult<()> {
+        lexical::revision::index::drop_index(root, home).map_err(|error| error.report_here())
     }
 
     /// Resolves an index's model using saved metadata, caller configuration and scan rules.

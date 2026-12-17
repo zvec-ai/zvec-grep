@@ -17,7 +17,7 @@ use tracing::debug;
 use tracing_subscriber::EnvFilter;
 use zg_cli::{
     Cli, CliPlan, ClientMode, Direction, IndexOperation, InstallOutcome, McpInstallTransport,
-    McpToolset, ServerPlan, ServerStartArgs,
+    McpToolset, RgIndexOperation, ServerPlan, ServerStartArgs,
 };
 use zg_daemon::{DaemonStatus, ListenAddress, McpToolset as DaemonMcpToolset, ServerConfig};
 use zg_daemon_protocol::{DaemonCommand, DaemonReply};
@@ -177,7 +177,7 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
         }
         _ => {}
     }
-    let lexical_only = matches!(&plan, CliPlan::Files { .. })
+    let lexical_only = matches!(&plan, CliPlan::Files { .. } | CliPlan::RgIndex { .. })
         || matches!(&plan, CliPlan::Query { request, .. } if request.rg);
     #[cfg(target_os = "macos")]
     if may_initialize_metal(&plan) {
@@ -284,6 +284,7 @@ fn may_initialize_metal(plan: &CliPlan) -> bool {
             ServerPlan::Stdio(_) | ServerPlan::On(_) | ServerPlan::Off(_) | ServerPlan::Status(_),
         )
         | CliPlan::Files { .. }
+        | CliPlan::RgIndex { .. }
         | CliPlan::Relationships { .. }
         | CliPlan::Status { .. }
         | CliPlan::Auth(_)
@@ -349,6 +350,24 @@ async fn execute_plan(plan: CliPlan) -> Result<ExitCode, Box<dyn Error>> {
             operation,
             output,
         } => return execute_index(mode, home.as_deref(), operation, output).await,
+        CliPlan::RgIndex {
+            root,
+            home,
+            operation,
+        } => {
+            // Like revision searches, builds and drops run locally in every client mode.
+            match operation {
+                RgIndexOperation::Build { revision } => {
+                    let result = ZvecGrep::build_rg_index(&root, &revision, home.as_deref())?;
+                    zg_cli::write_rg_index_result(zg_cli::stdout(), &result)?;
+                }
+                RgIndexOperation::Drop => {
+                    ZvecGrep::drop_rg_index(&root, home.as_deref())?;
+                    writeln!(zg_cli::stdout(), "Dropped rg index")?;
+                }
+            }
+            Ok(())
+        }
         CliPlan::Status {
             mode,
             home,
@@ -1641,6 +1660,8 @@ fn metal_startup_follows_the_process_that_runs_the_model() {
         (&["--index", "--mode", "auto"], true),
         (&["--index", "--mode", "server"], false),
         (&["--index", "--drop", "--mode", "direct"], false),
+        (&["--index", "--rg"], false),
+        (&["--index", "--rg", "--drop"], false),
         (&["--rg", "--rev", "HEAD", "needle"], false),
         (&["--mode", "server", "--vector", "needle"], false),
         (&["--mode", "auto", "--vector", "needle"], true),

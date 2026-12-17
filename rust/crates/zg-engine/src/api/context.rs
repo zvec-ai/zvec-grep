@@ -62,6 +62,9 @@ pub mod options {
         /// Search a Git revision with managed rg. Omit to search the working tree.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub revision: Option<String>,
+        /// Local Git index storage override. Never accept a client's path over RPC.
+        #[serde(skip)]
+        pub revision_home: Option<PathBuf>,
         pub rg_options: RgOptions,
         pub rg_paths: Vec<PathBuf>,
         pub routes: Vec<ContextRoute>,
@@ -176,6 +179,7 @@ pub mod options {
                 queries: Vec::new(),
                 rg: false,
                 revision: None,
+                revision_home: None,
                 rg_options: RgOptions::default(),
                 rg_paths: Vec::new(),
                 routes: Vec::new(),
@@ -284,8 +288,11 @@ pub mod options {
             assert!(request.validate_file_selection().is_err());
             request.rg = true;
             assert!(request.validate_file_selection().is_ok());
+            request.revision_home = Some("private-home".into());
             let value = serde_json::to_value(&request).expect("serialize");
             assert_eq!(value["revision"], "HEAD~1");
+            assert!(value.get("revision_home").is_none());
+            request.revision_home = None;
             assert_eq!(
                 serde_json::from_value::<ContextOptions>(value).expect("deserialize"),
                 request
