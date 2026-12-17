@@ -8,6 +8,7 @@ const WAITING = "status: waiting-for-author";
 const ACCEPTED = "status: accepted";
 const BLOCKED = "status: blocked";
 const PENDING = "status: pending-release";
+const TIMED_OUT = "closed-as-stale";
 
 function fixture(...names) {
   const labels = new Set(names);
@@ -27,6 +28,13 @@ function fixture(...names) {
     },
     async listEvents() {
       return { data: events };
+    },
+    async update({ state, state_reason }) {
+      assert.equal(state, "open");
+      assert.equal(state_reason, "reopened");
+      Object.assign(live, { state, state_reason, closed_at: null });
+      writes.push("reopen");
+      return this.get();
     },
     async addLabels({ labels: added }) {
       for (const name of added) labels.add(name);
@@ -80,7 +88,7 @@ test("each triage status supersedes the other three but preserves release and to
 });
 
 test("reopening clears old triage and reminder labels", async () => {
-  const f = fixture(BLOCKED, WAITING, "stale", PENDING);
+  const f = fixture(BLOCKED, WAITING, "stale", TIMED_OUT, PENDING);
   await f.run("reopened");
   assert.deepEqual(f.labels, new Set([NEEDS, PENDING]));
 });
@@ -98,6 +106,91 @@ const reply = {
     created_at: "2026-12-01T00:00:00Z",
   },
 };
+
+function timedOutIssue() {
+  const f = fixture(WAITING, "stale", TIMED_OUT, "bug");
+  const closed = {
+    state: "closed",
+    state_reason: "not_planned",
+    closed_at: "2026-11-30T00:00:00Z",
+  };
+  Object.assign(f.issue, closed);
+  Object.assign(f.live, closed, {
+    closed_by: { login: "github-actions[bot]" },
+  });
+  return f;
+}
+
+const reopen = { comment: { ...reply.comment, body: "/reopen" } };
+
+test("the author can explicitly reopen a timed-out issue once", async () => {
+  for (const body of ["/reopen", "/reopen\r\nHere are the requested logs."]) {
+    const f = timedOutIssue();
+    const request = { comment: { ...reply.comment, body } };
+    await f.run("created", request);
+    assert.equal(f.live.state, "open");
+    assert.deepEqual(f.labels, new Set([NEEDS, "bug"]));
+    const writes = [...f.writes];
+    await f.run("created", request);
+    assert.deepEqual(f.writes, writes);
+  }
+});
+
+test("ordinary replies and mentions of the command leave closed issues alone", async () => {
+  const f = timedOutIssue();
+  for (const body of [
+    "Thanks!",
+    "How do I use /reopen?",
+    "> /reopen",
+    "/reopen-later",
+    "/reopen please",
+    "Example:\n/reopen",
+  ]) {
+    await f.run("created", { comment: { ...reply.comment, body } });
+  }
+  assert.deepEqual(f.writes, []);
+});
+
+test("only the author can reopen an issue closed by the inactivity sweep", async () => {
+  for (const user of [
+    { login: "other", type: "User" },
+    { login: "author", type: "Bot" },
+  ]) {
+    const f = timedOutIssue();
+    await f.run("created", { comment: { ...reopen.comment, user } });
+    assert.deepEqual(f.writes, []);
+  }
+  for (const change of [
+    (f) => (f.issue.pull_request = {}),
+    (f) => (f.live.closed_by = { login: "maintainer" }),
+    (f) => (f.live.state_reason = "completed"),
+    (f) => (f.live.locked = true),
+    (f) => (f.live.closed_at = "2026-12-02T00:00:00Z"),
+    (f) => (f.issue.state = "open"),
+    (f) => f.labels.delete(TIMED_OUT),
+    (f) => f.labels.delete(WAITING),
+    (f) => f.labels.add(ACCEPTED),
+    (f) => f.labels.add(PENDING),
+  ]) {
+    const f = timedOutIssue();
+    change(f);
+    await f.run("created", reopen);
+    assert.deepEqual(f.writes, []);
+  }
+});
+
+test("retrying failed label updates does not reopen an issue twice", async () => {
+  const f = timedOutIssue();
+  const add = f.issues.addLabels;
+  f.issues.addLabels = async () => {
+    throw new Error("label update failed");
+  };
+  await assert.rejects(f.run("created", reopen), /label update failed/);
+  f.issues.addLabels = add;
+  await f.run("created", reopen);
+  assert.equal(f.writes.filter((entry) => entry === "reopen").length, 1);
+  assert.deepEqual(f.labels, new Set([NEEDS, "bug"]));
+});
 
 test("only a reply from the waiting issue's author resumes triage", async () => {
   const f = fixture(WAITING, "stale", "bug");
@@ -207,6 +300,16 @@ test("forms enter triage and inactivity checks are scoped to waiting issues", as
   );
   assert.match(workflow, /^ +days-before-issue-stale: 14$/m);
   assert.match(workflow, /^ +days-before-issue-close: 7$/m);
+  assert.match(workflow, /^ +close-issue-label: closed-as-stale$/m);
+  assert.match(workflow, /^ +close-issue-reason: not_planned$/m);
+  assert.match(
+    workflow,
+    /startsWith\(github\.event\.comment\.body, '\/reopen'\)/,
+  );
+  assert.match(
+    workflow,
+    /contains\(github\.event\.issue\.labels\.\*\.name, 'closed-as-stale'\)/,
+  );
   assert.match(workflow, /^ +days-before-pr-stale: -1$/m);
   assert.match(workflow, /^ +days-before-pr-close: -1$/m);
   const exempt = workflow.match(/^ +exempt-issue-labels: "(.+)"$/m);

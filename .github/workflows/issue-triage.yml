@@ -32,10 +32,12 @@ jobs:
       )) ||
       (github.event_name == 'issue_comment' &&
         !github.event.issue.pull_request &&
-        github.event.issue.state == 'open' &&
         github.event.comment.user.type != 'Bot' &&
         github.event.comment.user.login == github.event.issue.user.login &&
-        contains(github.event.issue.labels.*.name, 'status: waiting-for-author'))
+        contains(github.event.issue.labels.*.name, 'status: waiting-for-author') &&
+        (github.event.issue.state == 'open' ||
+          (contains(github.event.issue.labels.*.name, 'closed-as-stale') &&
+           startsWith(github.event.comment.body, '/reopen'))))
     # Serialize status transitions per issue while allowing distinct issues to run in parallel.
     concurrency:
       group: issue-triage-${{ github.event.issue.number }}
@@ -77,13 +79,15 @@ jobs:
           days-before-issue-stale: 14
           days-before-issue-close: 7
           stale-issue-label: stale
+          close-issue-label: closed-as-stale
           close-issue-reason: not_planned
           stale-issue-message: >-
             We're waiting for the requested information. Please reply with the details
             so we can continue investigating. This issue will close in 7 days without further activity.
           close-issue-message: >-
-            Closing while we wait for more information. If you still need help, please comment
-            with the requested details and ask a maintainer to reopen this issue.
+            Closing while we wait for more information. The issue author can reopen this issue
+            by posting a new comment with `/reopen` alone on the first line. Please include
+            the requested details below it. Other comments will leave the issue closed.
 
   sync-labels:
     if: github.event_name == 'workflow_dispatch' && inputs.action == 'sync-labels'
@@ -109,3 +113,4 @@ jobs:
           sync_label "status: accepted" 1d76db "Confirmed bug or accepted feature request"
           sync_label "status: blocked" b60205 "Blocked by an upstream dependency or external prerequisite"
           sync_label stale ededed "Awaiting a response after an inactivity reminder"
+          sync_label closed-as-stale ededed "Closed automatically while waiting for the issue author"

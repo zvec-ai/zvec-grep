@@ -1,5 +1,6 @@
 const NEEDS = "status: needs-triage";
 const WAITING = "status: waiting-for-author";
+const TIMED_OUT = "closed-as-stale";
 const STATUSES = new Set([
   NEEDS,
   WAITING,
@@ -46,15 +47,37 @@ async function removeLabel(issues, params, name) {
   }
 }
 
+function canReopen({ issue, comment }, live, current) {
+  // Only the inactivity sweep's original closure is eligible for this command.
+  return (
+    issue.state === "closed" &&
+    !live.locked &&
+    live.state_reason === "not_planned" &&
+    live.closed_by?.login === "github-actions[bot]" &&
+    live.closed_at === issue.closed_at &&
+    live.closed_at <= comment.created_at &&
+    current.has(TIMED_OUT) &&
+    !current.has("status: pending-release")
+  );
+}
+
 export async function triage(github, { repo, payload }) {
   const { issue, action, label, comment } = payload;
-  if (!issue || issue.pull_request || issue.state !== "open") return;
+  if (!issue || issue.pull_request) return;
+  if (
+    issue.state === "closed" &&
+    (action !== "created" ||
+      !issue.labels.some(({ name }) => name === TIMED_OUT) ||
+      !/^\/reopen[ \t]*(?:\r?\n|$)/i.test(comment.body))
+  ) {
+    return;
+  }
 
   const issues = github.rest.issues;
   const params = { ...repo, issue_number: issue.number };
   const { data: live } = await issues.get(params);
-  if (live.state !== "open") return;
   const current = new Set(live.labels.map(({ name }) => name));
+  if (live.state !== "open" && !canReopen(payload, live, current)) return;
 
   if (action === "unlabeled") {
     if (
@@ -92,6 +115,13 @@ export async function triage(github, { repo, payload }) {
       );
       if (waitingRestarted) return;
     }
+    if (live.state === "closed") {
+      await issues.update({
+        ...params,
+        state: "open",
+        state_reason: "reopened",
+      });
+    }
   }
 
   // Bot writes do not trigger another labeled event. Complete the transition here.
@@ -112,6 +142,9 @@ export async function triage(github, { repo, payload }) {
   // Replaying the original waiting event must not erase a later reminder.
   if (current.has("stale") && (target !== WAITING || previous.has("stale"))) {
     await removeLabel(issues, params, "stale");
+  }
+  if (current.has(TIMED_OUT)) {
+    await removeLabel(issues, params, TIMED_OUT);
   }
   for (const name of superseded) {
     await removeLabel(issues, params, name);
