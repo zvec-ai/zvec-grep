@@ -599,7 +599,9 @@ pub mod result {
         pub kind: ContextItemKind,
         /// One-based position in the final result order.
         pub rank: usize,
+        #[serde(with = "crate::api::native_path")]
         pub absolute_path: PathBuf,
+        #[serde(with = "crate::api::native_path")]
         pub relative_path: PathBuf,
         pub range: ContentRange,
         /// Exact matched evidence within the source; does not limit returned content.
@@ -729,6 +731,9 @@ pub mod result {
         /// Requested Git revision, independent of which search strategy ran.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub revision: Option<String>,
+        /// Selected Git paths that could not be represented on this platform.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub skipped_non_utf8_paths: Option<std::num::NonZeroUsize>,
         /// Sources searched as raw files because their extraction index is unavailable.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pub unindexed_files: Vec<PathBuf>,

@@ -173,7 +173,7 @@ fn write_rg_context_result(
             writeln!(
                 writer,
                 "{}",
-                heading(output_path(&item.relative_path).display().to_string())
+                heading(rg_path_heading(&item.relative_path, revision))
             )?;
             previous_path = Some(item.relative_path.as_path());
         }
@@ -198,6 +198,21 @@ fn write_rg_context_result(
         }
     }
     Ok(())
+}
+
+/// Escape invalid bytes in revision headings so different Git names remain distinct.
+#[must_use]
+pub fn rg_path_heading(path: &Path, revision: bool) -> String {
+    let path = output_path(path);
+    if !revision {
+        return path.display().to_string();
+    }
+    // Reserve the opening quote for escaped paths, even when a real
+    // filename happens to look exactly like an escaped heading.
+    match path.to_str() {
+        Some(text) if !text.starts_with('"') => text.to_owned(),
+        _ => format!("\"{}\"", path.as_os_str().as_encoded_bytes().escape_ascii()),
+    }
 }
 
 /// Writes one PDF lexical entity's fields and selected context windows.
@@ -304,14 +319,21 @@ pub(crate) fn write_unindexed_warning(
     Ok(())
 }
 
-/// Search fallback diagnostics shared by terminal and MCP presentation.
+/// Search warnings shared by terminal and MCP presentation.
 pub fn rg_warnings(result: &ContextResult) -> impl Iterator<Item = String> + '_ {
     result.diagnostics.rg.iter().flat_map(|rg| {
         let unavailable = (!rg.unindexed_files.is_empty()).then(|| format!(
             "searching {} files as raw content because no usable extraction index is available; run `zg --index` in their workspace to search extracted text.",
             rg.unindexed_files.len()
         ));
-        unavailable.into_iter().chain(rg.index_warnings.iter().cloned())
+        let skipped = rg.skipped_non_utf8_paths.map(|count| {
+            let noun = if count.get() == 1 { "path" } else { "paths" };
+            format!("skipped {count} Git {noun} because this platform cannot represent non-UTF-8 names.")
+        });
+        unavailable
+            .into_iter()
+            .chain(rg.index_warnings.iter().cloned())
+            .chain(skipped)
     })
 }
 
@@ -1220,6 +1242,18 @@ mod output_tests {
             external_output.contains(&expected_command),
             "{external_output}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn revision_headings_distinguish_escaped_bytes_from_literal_names() {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+        let raw = Path::new(OsStr::from_bytes(b"file-\xff"));
+        let escaped = rg_path_heading(raw, true);
+        assert_eq!(escaped, "\"file-\\xff\"");
+        let literal = Path::new(&escaped);
+        assert_ne!(rg_path_heading(literal, true), escaped);
+        assert_eq!(rg_path_heading(literal, false), escaped);
     }
 
     #[cfg(unix)]

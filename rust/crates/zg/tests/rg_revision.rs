@@ -370,35 +370,109 @@ fn non_utf8_symlink_and_gitlink_names_do_not_hide_matches() -> Result<(), Box<dy
 }
 
 #[test]
-fn excluded_non_utf8_files_do_not_hide_matches() -> Result<(), Box<dyn Error>> {
+fn non_utf8_paths_do_not_hide_matches_or_warn_when_excluded() -> Result<(), Box<dyn Error>> {
     let repo = Repo::new();
     fs::write(repo.root.path().join("hit.rs"), "needle\n")?;
+    fs::write(repo.root.path().join("other.rs"), "unique\n")?;
     repo.commit("base");
     let blob = String::from_utf8(repo.git(&["rev-parse", "HEAD:hit.rs"]).stdout)?;
     let mut entries = Vec::new();
-    for name in [b"noise-\xff.bin".as_slice(), b"dir-\xff/noise.bin"] {
+    for name in [
+        b"noise-\xff.bin".as_slice(),
+        b"noise-\xfe.bin",
+        b"dir-\xff/noise.bin",
+    ] {
         entries.extend_from_slice(format!("100644 {}\t", blob.trim()).as_bytes());
         entries.extend_from_slice(name);
         entries.push(0);
     }
     repo.commit_entries(&entries)?;
+    assert_eq!(
+        repo.search("direct", "HEAD", &["unique"]),
+        "other.rs\n  1: unique\n"
+    );
     for filter in [
         ["-g", "*.rs"],
         ["--iglob", "*.RS"],
         ["-g", "!*.bin"],
         ["-t", "rust"],
     ] {
-        assert_eq!(
-            repo.search("direct", "HEAD", &["-F", filter[0], filter[1], "needle"]),
-            "hit.rs\n  1: needle\n"
-        );
+        let filtered = repo
+            .zg("direct")
+            .args(["--rev", "HEAD", "-F", filter[0], filter[1], "needle"])
+            .output()?;
+        assert!(filtered.status.success(), "{filtered:?}");
+        assert_eq!(filtered.stdout, b"hit.rs\n  1: needle\n");
+        assert!(filtered.stderr.is_empty(), "{filtered:?}");
     }
-    let selected = repo
-        .zg("direct")
-        .args(["--rev", "HEAD", "-g", "*.bin", "needle"])
-        .output()?;
-    assert!(!selected.status.success());
-    assert!(String::from_utf8(selected.stderr)?.contains("requires UTF-8 paths"));
+    let head = String::from_utf8(repo.git(&["rev-parse", "HEAD"]).stdout)?;
+    for (mode, rev) in [
+        ("direct", "HEAD"),
+        ("server", head.trim()),
+        ("auto", "HEAD"),
+    ] {
+        let output = repo
+            .zg(mode)
+            .args(["--debug", "--rev", rev, "needle"])
+            .output()?;
+        let rg = diagnostics(&output);
+        assert_eq!(rg["truncated"], false);
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                output.stdout,
+                concat!(
+                    "\"dir-\\xff/noise.bin\"\n  1: needle\n\n",
+                    "hit.rs\n  1: needle\n\n",
+                    "\"noise-\\xfe.bin\"\n  1: needle\n\n",
+                    "\"noise-\\xff.bin\"\n  1: needle\n"
+                )
+                .as_bytes()
+            );
+            assert!(rg.get("skipped_non_utf8_paths").is_none());
+        }
+        #[cfg(not(unix))]
+        {
+            assert_eq!(output.stdout, b"hit.rs\n  1: needle\n");
+            assert_eq!(rg["skipped_non_utf8_paths"], 3);
+            assert!(String::from_utf8(output.stderr)?.contains("Warning: skipped 3 Git paths"));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn revision_results_preserve_non_utf8_path_bytes_on_the_wire() -> Result<(), Box<dyn Error>> {
+    use std::os::unix::ffi::OsStrExt;
+    use zg_engine::api::context::{ContextOptions, ContextResult};
+
+    let repo = Repo::new();
+    fs::write(repo.root.path().join("file"), "needle\n")?;
+    repo.commit("base");
+    let blob = String::from_utf8(repo.git(&["rev-parse", "HEAD:file"]).stdout)?;
+    let mut entry = format!("100644 {}\t", blob.trim()).into_bytes();
+    entry.extend_from_slice(b"dir-\xff/file\0");
+    repo.commit_entries(&entry)?;
+    let engine = zg_engine::ZvecGrep::new();
+    let result = engine
+        .context(ContextOptions {
+            root: Some(repo.root.path().to_owned()),
+            rg: true,
+            revision: Some("HEAD".into()),
+            query: Some("needle".into()),
+            ..ContextOptions::default()
+        })
+        .await?;
+    engine.close();
+    let wire = serde_json::to_value(&result)?;
+    assert_eq!(wire["items"][1]["relative_path"], "file");
+    let decoded: ContextResult = serde_json::from_value(wire)?;
+    assert_eq!(
+        decoded.items[0].relative_path.as_os_str().as_bytes(),
+        b"dir-\xff/file"
+    );
+    assert_eq!(decoded.items, result.items);
     Ok(())
 }
 

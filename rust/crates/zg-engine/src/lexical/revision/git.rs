@@ -3,7 +3,7 @@
 
 use std::{
     io::{self, BufRead, BufReader, BufWriter, Read, Seek, Write},
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
 };
 
@@ -99,7 +99,7 @@ fn files(
     root: &Path,
     tree: &str,
     query: &RevisionQuery<'_>,
-) -> EngineResult<Vec<(String, String)>> {
+) -> EngineResult<Vec<(PathBuf, String)>> {
     validate_oid(tree)?;
     // Include trees only when explicit arguments need existence diagnostics.
     let flags = if query.paths.is_empty() {
@@ -111,7 +111,7 @@ fn files(
     parse_files(&listing, query)
 }
 
-fn parse_files(listing: &[u8], query: &RevisionQuery<'_>) -> EngineResult<Vec<(String, String)>> {
+fn parse_files(listing: &[u8], query: &RevisionQuery<'_>) -> EngineResult<Vec<(PathBuf, String)>> {
     let mut files = Vec::new();
     for row in listing.split_inclusive(|&b| b == 0) {
         let row = row.strip_suffix(b"\0").ok_or_else(invalid_output)?;
@@ -130,7 +130,7 @@ fn parse_files(listing: &[u8], query: &RevisionQuery<'_>) -> EngineResult<Vec<(S
         if regular_file(mode) {
             let oid = entry.strip_prefix("blob ").ok_or_else(invalid_output)?;
             validate_oid(oid)?;
-            if let Some(path) = query.selected_path(name)? {
+            if let Some(path) = query.selected_path(name) {
                 files.push((path.to_owned(), oid.to_owned()));
             }
         }
@@ -144,9 +144,9 @@ fn batch_io(error: &io::Error) -> EngineError {
 
 fn blobs(
     root: &Path,
-    files: &[(String, String)],
+    files: &[(PathBuf, String)],
     max_bytes: Option<u64>,
-    mut consume: impl FnMut(&str, &[u8]) -> EngineResult<()>,
+    mut consume: impl FnMut(&Path, &[u8]) -> EngineResult<()>,
 ) -> EngineResult<()> {
     if files.is_empty() || max_bytes == Some(0) {
         return Ok(());
@@ -277,7 +277,7 @@ mod tests {
         );
         assert_eq!(
             parse_files(listing.as_bytes(), &query)?,
-            [("file".into(), oid)]
+            [(PathBuf::from("file"), oid)]
         );
         let checked = query.into_checked_paths();
         assert_eq!(checked.existing, request.paths[..4]);
@@ -286,7 +286,7 @@ mod tests {
     }
 
     #[test]
-    fn only_selected_regular_files_require_utf8_paths() -> EngineResult<()> {
+    fn fallback_counts_only_unrepresentable_selected_paths() -> EngineResult<()> {
         let mut request = LexicalSearchRequest::default();
         let query = RevisionQuery::new(Path::new("."), &request, &["needle".into()])?;
         let oid = "a".repeat(40);
@@ -295,19 +295,28 @@ mod tests {
         listing.extend_from_slice(format!("160000 commit {oid}\tmodule").as_bytes());
         listing.extend_from_slice(b"\xff\0");
         listing.extend_from_slice(format!("100755 blob {oid}\ta\tb.rs\0").as_bytes());
-        assert_eq!(
-            parse_files(&listing, &query)?,
-            [("a\tb.rs".to_owned(), oid.clone())]
-        );
         listing.extend_from_slice(format!("100644 blob {oid}\tfile").as_bytes());
         listing.extend_from_slice(b"\xff\0");
-        assert!(parse_files(&listing, &query).is_err());
+        let selected = parse_files(&listing, &query)?;
+        assert_eq!(selected[0], (PathBuf::from("a\tb.rs"), oid.clone()));
+        #[cfg(unix)]
+        {
+            assert_eq!(selected.len(), 2);
+            assert_eq!(selected[1].0.as_os_str().as_encoded_bytes(), b"file\xff");
+        }
+        #[cfg(not(unix))]
+        assert_eq!(selected.len(), 1);
+        assert_eq!(
+            query.skipped_non_utf8_paths.into_inner(),
+            usize::from(cfg!(not(unix)))
+        );
         request.options.globs.push("*.rs".into());
         let query = RevisionQuery::new(Path::new("."), &request, &["needle".into()])?;
         assert_eq!(
             parse_files(&listing, &query)?,
-            [("a\tb.rs".to_owned(), oid)]
+            [(PathBuf::from("a\tb.rs"), oid)]
         );
+        assert_eq!(query.skipped_non_utf8_paths.into_inner(), 0);
         Ok(())
     }
 
@@ -361,14 +370,14 @@ mod tests {
             small.push(path.to_owned());
             Ok(())
         })?;
-        assert_eq!(small, ["d"]);
+        assert_eq!(small, [Path::new("d")]);
         assert_ne!(a, b);
         assert_eq!(
             files(root, &b, &query)?
                 .into_iter()
                 .map(|(p, _)| p)
                 .collect::<Vec<_>>(),
-            ["b", "c"]
+            [Path::new("b"), Path::new("c")]
         );
         Ok(())
     }

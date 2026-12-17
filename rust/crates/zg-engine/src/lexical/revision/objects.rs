@@ -1,11 +1,14 @@
 //! Read immutable Git objects without materializing a checkout or a file per blob.
 
-use std::{collections::BTreeSet, path::Path};
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+};
 
-use gix::{ObjectId, ThreadSafeRepository};
+use gix::{ObjectId, ThreadSafeRepository, bstr::ByteSlice};
 use rayon::prelude::*;
 
-use super::{LexicalMatch, RevisionQuery, Worker, git, path_error};
+use super::{LexicalMatch, RevisionQuery, Worker, git};
 use crate::{EngineError, EngineResult};
 
 pub(super) struct Revision {
@@ -46,7 +49,7 @@ fn object_error(error: impl std::fmt::Display) -> EngineError {
     EngineError::storage_failure(format!("cannot read Git object: {error}"))
 }
 
-type File = (String, ObjectId);
+type File = (PathBuf, ObjectId);
 
 // A gitlink points at a commit in another repository. Check the mode of
 // each intermediate component before opening it, even for explicit paths.
@@ -104,13 +107,14 @@ fn select(
             continue;
         }
         previous = Some(path);
-        let name = path.to_str().ok_or_else(path_error)?;
-        #[cfg(windows)]
-        let name = &name.replace('\\', "/");
+        let name =
+            gix::path::to_unix_separators_on_windows(path.as_os_str().as_encoded_bytes().as_bstr());
         if mode.is_tree() {
-            pending.push((format!("{name}/").into_bytes(), oid));
-        } else if query.accepts(Path::new(name)) {
-            files.push((name.to_owned(), oid));
+            let mut prefix = name.to_vec();
+            prefix.push(b'/');
+            pending.push((prefix, oid));
+        } else if let Some(selected) = query.selected_path(&name) {
+            files.push((selected.to_owned(), oid));
         }
     }
 
@@ -134,7 +138,7 @@ fn select(
             if mode.is_tree() {
                 path.push(b'/');
                 pending.push((path.clone(), entry.object_id()));
-            } else if let Some(selected) = query.selected_path(&path)? {
+            } else if let Some(selected) = query.selected_path(&path) {
                 files.push((selected.to_owned(), entry.object_id()));
             }
         }

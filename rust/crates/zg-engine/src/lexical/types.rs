@@ -44,6 +44,8 @@ pub(crate) struct LexicalOptions {
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct LexicalDiagnostics {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skipped_non_utf8_paths: Option<std::num::NonZeroUsize>,
     pub backend: String,
     pub command: PathBuf,
     pub args: Vec<String>,

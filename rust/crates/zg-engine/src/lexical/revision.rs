@@ -10,6 +10,7 @@ use super::{
 use crate::EngineResult;
 use gix::bstr::ByteSlice;
 use grep::searcher::Searcher;
+use std::sync::atomic::AtomicUsize;
 
 mod git;
 mod objects;
@@ -24,6 +25,7 @@ struct RevisionQuery<'a> {
     suffix: Option<&'a str>,
     types: Option<ignore::types::Types>,
     paths: Vec<(PathBuf, bool, AtomicBool)>,
+    skipped_non_utf8_paths: AtomicUsize,
     truncated: AtomicBool,
 }
 
@@ -78,6 +80,7 @@ impl<'a> RevisionQuery<'a> {
                     Ok((path, directory, found))
                 })
                 .collect::<EngineResult<_>>()?,
+            skipped_non_utf8_paths: AtomicUsize::new(0),
             truncated: AtomicBool::new(false),
         })
     }
@@ -127,15 +130,16 @@ impl<'a> RevisionQuery<'a> {
             .max_by_key(|prefix| prefix.as_os_str().len())
     }
 
-    fn selected_path<'b>(&self, name: &'b [u8]) -> EngineResult<Option<&'b str>> {
-        // The matcher can borrow raw Unix paths. On other platforms a lossy
-        // view is used only for filtering, never as a returned path.
-        if !self.accepts(&name.to_path_lossy()) {
-            return Ok(None);
+    fn selected_path<'b>(&self, name: &'b [u8]) -> Option<&'b Path> {
+        // Unix can borrow arbitrary Git path bytes. Elsewhere, only use a
+        // lossy view to decide whether an unrepresentable path merits a warning.
+        if let Ok(path) = name.to_path() {
+            return self.accepts(path).then_some(path);
         }
-        std::str::from_utf8(name)
-            .map(Some)
-            .map_err(|_| path_error())
+        if self.accepts(&name.to_path_lossy()) {
+            self.skipped_non_utf8_paths.fetch_add(1, Ordering::Relaxed);
+        }
+        None
     }
 
     fn accepts(&self, path: &Path) -> bool {
@@ -194,7 +198,7 @@ impl<'a> RevisionQuery<'a> {
     fn scan(
         &self,
         (matcher, searcher): &mut Worker,
-        name: &str,
+        name: &Path,
         data: &[u8],
         hits: &mut Vec<LexicalMatch>,
     ) -> EngineResult<()> {
@@ -223,22 +227,18 @@ impl<'a> RevisionQuery<'a> {
         } else {
             data.strip_prefix(b"\xef\xbb\xbf").unwrap_or(data)
         };
-        searcher
-            .search_slice(&*matcher, body, sink)
-            .map_err(|e| EngineError::from_io(format!("failed to search {name}"), &e))?;
+        searcher.search_slice(&*matcher, body, sink).map_err(|e| {
+            EngineError::from_io(format!("failed to search {}", name.display()), &e)
+        })?;
         if !collected.is_empty() {
             let start = hits.len();
-            collected.append_to(self.root.join(name), PathBuf::from(name), hits);
+            collected.append_to(self.root.join(name), name.to_owned(), hits);
             expand_context_with(&mut hits[start..], self.request, |_| {
                 ContextSource::from_bytes(data)
             });
         }
         Ok(())
     }
-}
-
-fn path_error() -> EngineError {
-    EngineError::unsupported("Git revision search requires UTF-8 paths")
 }
 
 fn relative(root: &Path, path: &Path) -> EngineResult<PathBuf> {
@@ -313,8 +313,10 @@ pub(super) fn search(
     for (i, m) in matches.iter_mut().enumerate() {
         m.rank = i + 1;
     }
+    let skipped = query.skipped_non_utf8_paths.load(Ordering::Relaxed);
     let checked = query.into_checked_paths();
     let mut diagnostics = diagnostics(request, &checked, truncated);
+    diagnostics.skipped_non_utf8_paths = std::num::NonZeroUsize::new(skipped);
     diagnostics.backend = format!("grep-{source}");
     diagnostics
         .args
