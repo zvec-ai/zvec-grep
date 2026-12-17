@@ -31,7 +31,7 @@ use crate::{
     },
     domain::{
         FileRecord, FtsConfigUpdate, IndexDescriptor, IndexState, Workspace, WorkspaceLayout,
-        model::{Device, EncryptedApiKey, HttpAuth, HttpEmbeddingConfig, ModelConfig},
+        model::{Device, EncryptedApiKey, HttpAuth, HttpEmbeddingConfig, HttpHeaders, ModelConfig},
     },
     models::{
         ModelError, ModelRuntimeLease, ModelRuntimeManager, ModelRuntimeRequest,
@@ -1067,7 +1067,7 @@ fn acquire_model(
         explicit_endpoint,
         options.rebuild,
     )?;
-    let (http_descriptor, endpoint) = if let Some(http) = http {
+    let (http_descriptor, headers, endpoint) = if let Some(http) = http {
         let endpoint = http.endpoint.expect("resolved HTTP endpoint");
         let root = resolve_directory(options.root.as_deref())?;
         crate::authorization::require_with_targets(
@@ -1078,7 +1078,7 @@ fn acquire_model(
             &options.authorized_remote,
             options.index_dir.as_deref(),
         )?;
-        (http.http, Some(endpoint))
+        (http.http, http.headers, Some(endpoint))
     } else {
         let endpoint = options.endpoint.clone().or_else(|| {
             options
@@ -1102,7 +1102,7 @@ fn acquire_model(
             )?;
             Some(endpoint)
         };
-        (None, endpoint)
+        (None, HttpHeaders::default(), endpoint)
     };
     let requested_key = options
         .runtime_api_key
@@ -1143,6 +1143,7 @@ fn acquire_model(
             http: http_descriptor,
             api_key,
             endpoint,
+            headers,
             device,
         },
         options.embedding_concurrency,

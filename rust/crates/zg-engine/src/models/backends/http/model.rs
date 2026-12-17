@@ -73,7 +73,12 @@ impl HttpEmbeddingModel {
         Ok(Self {
             info,
             descriptor,
-            transport: HttpTransport::new(endpoint, authorization, timeout)?,
+            transport: HttpTransport::new(
+                endpoint,
+                authorization,
+                options.headers.header_map().clone(),
+                timeout,
+            )?,
         })
     }
 }
