@@ -723,7 +723,7 @@ pub async fn stop_server_with_token(
     let Some(record) = read_instance_record(home).await? else {
         return Ok(DaemonStatus::default());
     };
-    if record.hostname != hostname() || !process_is_alive(record.pid) {
+    if !record_owner_alive(&record.hostname, record.pid, record.instance_token) {
         remove_record_if_same(home, &record).await?;
         return Ok(DaemonStatus::default());
     }
@@ -822,9 +822,12 @@ pub async fn server_status(home: &Path) -> Result<DaemonStatus, DaemonError> {
 }
 
 async fn read_running_instance(home: &Path) -> Result<Option<DaemonInstanceRecord>, DaemonError> {
+    // Windows recycles the PID of a process that just exited, so a leftover
+    // record can name this very process; only a record whose lock token is held
+    // here counts as a live owner in that case.
     Ok(read_instance_record(home)
         .await?
-        .filter(|record| record.hostname == hostname() && process_is_alive(record.pid)))
+        .filter(|record| record_owner_alive(&record.hostname, record.pid, record.instance_token)))
 }
 
 async fn read_instance_record(home: &Path) -> Result<Option<DaemonInstanceRecord>, DaemonError> {
@@ -1301,6 +1304,52 @@ mod tests {
             .expect("current record")
             .expect("current record exists");
         assert_ne!(current.instance_token, stale.instance_token);
+
+        lock.release().await.expect("release instance lock");
+    }
+
+    #[tokio::test]
+    async fn running_instance_ignores_a_leftover_record_under_the_current_pid() {
+        // Windows recycles a PID as soon as its process exits, so a leftover
+        // legacy record can name the process that now starts or stops the
+        // server; without the matching lock token it is stale, not a daemon.
+        let home = TempDir::new().expect("temp home");
+        let path = instance_path(home.path());
+        std::fs::create_dir_all(path.parent().expect("daemon directory"))
+            .expect("daemon directory");
+        let stale = DaemonInstanceRecord {
+            pid: std::process::id(),
+            hostname: hostname(),
+            instance_token: uuid::Uuid::new_v4(),
+            started_at: 1,
+            updated_at: 1,
+            server_url: "http://127.0.0.1:7999".to_owned(),
+            listen: "127.0.0.1:7999".to_owned(),
+            ready: true,
+            mcp_toolset: "full".to_owned(),
+            daemon_protocol_version: None,
+            compact_claude_instructions: false,
+        };
+        std::fs::write(&path, serde_json::to_vec(&stale).expect("stale record"))
+            .expect("write stale record");
+        assert!(
+            super::read_running_instance(home.path())
+                .await
+                .expect("read instance")
+                .is_none()
+        );
+
+        let config = ServerConfig::new(
+            "127.0.0.1:7999".parse().expect("listen address"),
+            home.path().to_owned(),
+        );
+        let lock = InstanceLock::acquire(&config).await.expect("instance lock");
+        assert!(
+            super::read_running_instance(home.path())
+                .await
+                .expect("read instance")
+                .is_some()
+        );
 
         lock.release().await.expect("release instance lock");
     }
