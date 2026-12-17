@@ -246,6 +246,7 @@ mod tests {
             serde_json::from_value(fixture["cases"][0]["result"].clone()).expect("result");
         result.coverage = ContextCoverage::RgExhaustive;
         result.diagnostics.rg = Some(zg_engine::api::context::result::RgDiagnostics {
+            revision: None,
             unindexed_files: vec!["manual.pdf".into()],
             index_warnings: vec![
                 "Cannot read extraction index: permission denied; searching raw files instead."
