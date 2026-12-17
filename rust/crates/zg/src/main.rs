@@ -99,8 +99,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn parse_cli() -> (Cli, Option<String>) {
-    let arguments = std::env::args_os().collect::<Vec<_>>();
+fn parse_cli(arguments: Vec<std::ffi::OsString>) -> (Cli, Option<String>) {
     let warning = zg_cli::compatibility_warning_for_args(&arguments[1..]);
     let diagnostic_color = zg_cli::diagnostic_color_for_args(&arguments[1..]);
     let cli = Cli::try_parse_from(arguments).unwrap_or_else(|error| {
@@ -117,6 +116,7 @@ fn parse_cli() -> (Cli, Option<String>) {
     (cli, warning)
 }
 
+mod embedded_rg;
 mod standalone;
 
 fn run() -> Result<ExitCode, Box<dyn Error>> {
@@ -132,7 +132,11 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
                 .into());
         }
     }
-    let (cli, warning) = parse_cli();
+    let arguments = std::env::args_os().collect::<Vec<_>>();
+    if let Some(args) = embedded_rg::arguments(&arguments[1..]) {
+        return Ok(ripgrep_cli::run_cli(args));
+    }
+    let (cli, warning) = parse_cli(arguments);
     let _ = OUTPUT_OPTIONS.set(cli.output_options());
     let warn = || {
         if let Some(warning) = &warning {

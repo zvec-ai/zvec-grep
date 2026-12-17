@@ -603,6 +603,9 @@ pub struct QueryArgs {
     pub force_direct: bool,
     #[arg(long)]
     pub rg: bool,
+    /// Explicitly select zg's structured search and PDF extraction.
+    #[arg(long, requires = "rg")]
+    pub managed: bool,
     #[arg(long = "rev", value_name = "REV", requires = "rg", value_parser = parse_revision)]
     pub revision: Option<String>,
     #[arg(long)]
@@ -1424,6 +1427,7 @@ fn query_option_without_value(value: &str) -> bool {
         value,
         "--force-direct"
             | "--rg"
+            | "--managed"
             | "--debug"
             | "--trace"
             | "--fuse"

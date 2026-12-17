@@ -1141,19 +1141,26 @@ fn invalid_config_commands_leave_no_config_file() {
 fn binary_consumes_color_and_debug_options() {
     let fixture = Fixture::new();
     fs::write(fixture.root.path().join("sample.txt"), "needle\n").expect("source");
-    let output = fixture.success(&["--rg", "--color", "always", "--debug", "needle"]);
+    let output = fixture.success(&[
+        "--rg",
+        "--managed",
+        "--color",
+        "always",
+        "--debug",
+        "needle",
+    ]);
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(!stdout.contains("Context"));
     assert!(stdout.contains("sample.txt"));
     assert!(stdout.contains("1: \x1b[1;33mneedle\x1b[0m"));
     assert!(stdout.contains("\x1b["));
     assert!(String::from_utf8_lossy(&output.stderr).contains("Diagnostics:"));
-    let output = fixture.success(&["--rg", "--color", "never", "needle"]);
+    let output = fixture.success(&["--rg", "--managed", "--color", "never", "needle"]);
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
         "sample.txt\n  1: needle\n"
     );
-    let removed = fixture.run(&["--rg", "--human", "needle"]);
+    let removed = fixture.run(&["--rg", "--managed", "--human", "needle"]);
     assert!(!removed.status.success());
     assert!(String::from_utf8_lossy(&removed.stderr).contains("--human"));
 }

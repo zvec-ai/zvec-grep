@@ -458,6 +458,7 @@ fn relative_internal_storage_is_excluded_from_subsequent_indexing() {
     for args in [
         vec![
             "--rg",
+            "--managed",
             "storage is not source",
             "--mode",
             "direct",
@@ -466,6 +467,7 @@ fn relative_internal_storage_is_excluded_from_subsequent_indexing() {
         ],
         vec![
             "--rg",
+            "--managed",
             "--files",
             "--mode",
             "direct",

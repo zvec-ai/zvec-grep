@@ -470,7 +470,7 @@ const MAIN_HELP_BODY: &str = r#"Usage:
 
 Search:
   <query>        Search indexed context (no command prefix)
-  --rg           Run managed ripgrep on working files or a Git revision
+  --rg           Run embedded ripgrep on files or search a Git revision
 
 Relationships:
   --callers      Show incoming call sites for a symbol
@@ -544,7 +544,8 @@ const SEARCH_HELP: &str = r#"Usage:
   zg <query> [options]
   zg --hybrid <query> --fts <query> --vector <query> [--fuse]
   zg --rg [rg-options] <pattern> [path...]
-  zg --rg --rev <rev> [rg-options] <pattern> [path...]
+  zg --rg --managed [options] <pattern> [path...]
+  zg --rg --rev <rev> [options] <pattern> [path...]
   zg --rg --files [discovery-options] [path...]
 
 Search routes:
@@ -553,7 +554,7 @@ Search routes:
   --fts <query>                     Add an exact/lexical query
   --vector <query>                  Add a semantic/vector query
   --fuse                            Fuse all query groups into one ranked list
-  --rg                              Run exhaustive managed ripgrep
+  --rg                              Run embedded ripgrep (see zg --rg --help)
 
 Positional arguments are joined with spaces, even if separately quoted:
   zg connection pool timeout                 One query: connection pool timeout
@@ -564,7 +565,7 @@ Positional arguments are joined with spaces, even if separately quoted:
 The warning is written to stderr when multiple nonempty positional arguments
 include one with internal whitespace. Shell quote characters are not available.
 --hybrid, --fts, and --vector remain separate, repeatable queries.
-Managed --rg keeps its pattern and path arguments separate.
+--rg keeps its pattern and path arguments separate.
 An ordinary single path-shaped query such as auth.ts first matches current file
 names without reading contents. If no name matches, current source is searched
 literally. A complete miss returns No matches., including with a warm index.
@@ -619,25 +620,20 @@ File filters:
   --symbol-type <type>              alias, class, enum, function, interface, module, value
   --prefer-symbol                   Prefer exact indexed symbols
 
-Managed --rg uses the embedded Rust regex engine (--engine default).
-By default --rg searches current files, including uncommitted changes.
-At a Git repository root, use --rev <rev> to search the regular files tracked
-at a commit, including hidden and ignored files. All modes read local Git objects
-without changing the working tree. Paths, globs and file types narrow the search.
---rev conflicts with --files, --follow, --ignore-file and modification time filters.
+Run zg --rg --help for ripgrep options. All client modes run locally.
+By default --rg reads files or stdin and uses ripgrep output, configuration
+and exit codes (0 match, 1 no match, 2 error). --files lists paths and
+-0/--null uses NUL separators. Use --sort path for deterministic file order.
 
-Matching: -F, -i/-s/-S, -w/-x, -v, -U, --multiline-dotall, --crlf, -a.
-Bounds: -A/-B/-C, -m/--max-count (per file), -j/--threads (0 = automatic).
-Discovery: -u/-uu/-uuu, --no-ignore-*, --one-file-system, globs and types.
-File listing: --files prints all selected paths without reading their contents;
--0/--null uses NUL separators. No index or daemon is needed in any client mode.
-The list is sorted and has no headings or result limit. Recursive discovery
-skips .git and .zvec-grep; explicit file inputs are still listed.
---limit is rejected with --files.
-Exit status for --files: 0 = files found, 1 = no files, 2 = discovery error.
-Patterns preserve whitespace; -e accepts empty patterns and leading "-".
-Unicode BOM decoding is automatic. PCRE2, compressed search, explicit encoding,
-and options that replace rg's output format are not supported.
+Use --rg --managed for zg output, internal storage exclusions and indexed PDF
+text. --limit, --modified-after, --modified-before and --rev select managed
+search automatically. Managed search supports a subset of ripgrep flags and
+uses the Rust regex engine. --limit is global and conflicts with --files.
+
+At a Git repository root, --rg --rev <rev> searches regular files tracked at
+that revision, including hidden and ignored files. Both matches and context
+come from the same Git tree. --rev conflicts with --files, --follow,
+--ignore-file and modification time filters.
 
 Environment:
   ZVEC_GREP_MODE         Default client mode: direct, server, or auto
@@ -907,8 +903,8 @@ The server listens on loopback. Authentication is disabled by default; pass a
 token file or set ZVEC_GREP_SERVER_TOKEN to require Bearer authentication.
 The public MCP endpoint defaults to the agent toolset (indexed search and callers/callees).
 Use --mcp-toolset full, or ZVEC_GREP_MCP_TOOLSET=full, to expose managed rg and
-the four index and status tools. CLI managed rg, index, and status commands
-continue to use the daemon's internal administration endpoint.
+the four index and status tools. CLI --rg always runs locally. Server-mode
+index and status commands use the daemon's internal administration endpoint.
 --check-ready exits non-zero unless the server is ready.
 
 Environment:
@@ -993,7 +989,7 @@ A single known positional topic with -h or --help selects that topic.
 Other search input with -h or --help shows search help.
 
 Topics:
-  search                             Indexed search and managed ripgrep
+  search                             Indexed search and embedded ripgrep
   index, status, config, auth         Workspace management
   server, install, uninstall          Server and agent integrations
   help, version                      Help and version output

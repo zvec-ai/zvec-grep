@@ -135,7 +135,7 @@ fn revision_and_context_ignore_checkout_changes_in_both_modes() -> Result<(), Bo
             repo.search(mode, "HEAD", &["-F", "needle"]),
             "source.txt\n  1: needle current \t\n"
         );
-        let local = repo.zg(mode).args(["-F", "needle"]).output()?;
+        let local = repo.zg(mode).args(["--managed", "-F", "needle"]).output()?;
         assert!(local.status.success(), "{local:?}");
         assert_eq!(
             local.stdout,
@@ -304,7 +304,7 @@ fn directory_exclusions_start_below_each_explicit_search_path() -> Result<(), Bo
         (&["-t", "rust", "needle", file], hit),
     ];
     for &(args, expected) in cases {
-        let local = repo.zg("direct").args(args).output()?;
+        let local = repo.zg("direct").arg("--managed").args(args).output()?;
         assert!(local.status.success(), "{args:?}: {local:?}");
         // Worktree paths use native separators. Git tree paths always use '/'.
         let worktree = String::from_utf8(local.stdout)?.replace('\\', "/");

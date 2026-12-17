@@ -10,7 +10,7 @@ use tempfile::TempDir;
 fn run(root: &Path, mode: &str, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_zg"))
         .current_dir(root)
-        .args(["--mode", mode, "--rg", "--files"])
+        .args(["--mode", mode, "--rg", "--managed", "--files"])
         .args(args)
         .env("NO_COLOR", "1")
         .output()
@@ -63,7 +63,7 @@ fn all_modes_list_all_files_without_content_models_index_or_daemon() -> Result<(
     for mode in ["direct", "server", "auto"] {
         let output = Command::new(env!("CARGO_BIN_EXE_zg"))
             .current_dir(root.path())
-            .args(["--mode", mode, "--rg", "--files"])
+            .args(["--mode", mode, "--rg", "--managed", "--files"])
             .env("ZVEC_GREP_HOME", home.path())
             .env("ZVEC_GREP_EMBEDDING", "missing/no-model")
             .output()?;
