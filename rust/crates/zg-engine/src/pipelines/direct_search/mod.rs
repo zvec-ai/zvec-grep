@@ -242,12 +242,10 @@ fn limit_matches(
         })
         .collect::<Vec<_>>();
     for (index, matched) in extracted.iter().enumerate() {
-        order.extend(matched.hits.iter().map(|hit| {
+        order.extend(matched.hit_offsets.iter().map(|&offset| {
             (
                 matched.relative_path.as_path(),
-                matched
-                    .source_start
-                    .saturating_add(hit.range.start_byte_offset() as u64),
+                offset,
                 MatchIndex::Entity(index),
             )
         }));
@@ -267,9 +265,9 @@ fn limit_matches(
         .matches
         .retain(|_| keep.next().expect("one flag per match"));
     for (matched, count) in extracted.iter_mut().zip(keep_entities) {
-        matched.hits.truncate(count);
+        matched.hit_offsets.truncate(count);
     }
-    extracted.retain(|matched| !matched.hits.is_empty());
+    extracted.retain(|matched| !matched.hit_offsets.is_empty());
     if truncated {
         reply.coverage = LexicalCoverage::Truncated;
         reply.diagnostics.truncated = true;

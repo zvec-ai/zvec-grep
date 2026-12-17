@@ -6778,6 +6778,7 @@ dependencies = [
  "tree-sitter-python",
  "tree-sitter-rust",
  "tree-sitter-typescript",
+ "unicode-segmentation",
  "uuid",
  "zg-engine-macros",
  "zg-host-native",

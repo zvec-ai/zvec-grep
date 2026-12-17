@@ -1,3 +1,5 @@
+mod overlap;
+
 use super::storage::SearchStorage;
 
 use std::{
@@ -285,7 +287,7 @@ async fn search_with_stage_trace(
         .map(|_| 1.0 / (RRF_K + 1.0))
         .sum();
     let hits = super::ranking::rank(
-        hits,
+        overlap::deduplicate(hits, &routes),
         &routes,
         &plan.filter,
         maximum_rrf,
@@ -1379,6 +1381,60 @@ mod tests {
             model.calls.lock().expect("query calls").as_slice(),
             &[vec!["alpha".to_owned()]]
         );
+    }
+
+    #[tokio::test]
+    async fn overlap_cannot_displace_the_top_result_at_the_cutoff() {
+        let guide = file(1, "guide.md", 100);
+        let other = file(2, "other.md", 100);
+        let metadata = EntityMetadata::Markdown(crate::domain::MarkdownMetadata {
+            heading: Some("Guide".into()),
+            level: Some(1),
+            scope: None,
+        });
+        let entries = [
+            stored_entity(
+                &guide,
+                0,
+                "one needle",
+                Content::Text,
+                Some(metadata.clone()),
+            ),
+            entity(&other, "needle", Content::Text),
+            stored_entity(
+                &guide,
+                4,
+                "needle and needle",
+                Content::Text,
+                Some(metadata),
+            ),
+        ];
+        let first = entries[0].entity.id().clone();
+        let mut storage = pushdown_storage();
+        storage.files = vec![guide, other];
+        storage.fts.insert(
+            "needle".into(),
+            entries
+                .iter()
+                .map(|e| hit(e, 0, StorageSearchPath::Fts, 1.0))
+                .collect(),
+        );
+        storage.entities = entries
+            .into_iter()
+            .map(|e| (e.entity.id().as_str().to_owned(), e))
+            .collect();
+        for limit in [1, 3] {
+            let mut request = plan(vec![SearchRoute {
+                mode: SearchRouteMode::Fts,
+                query: "needle".into(),
+            }]);
+            request.limit = Some(limit);
+            let result = search_workspace_index(Path::new("/workspace"), request, &storage, &[])
+                .await
+                .expect("ranked documents");
+            assert_eq!(result.hits[0].entity.id(), &first);
+            assert_eq!(result.hits.len(), limit);
+        }
     }
 
     fn mixed_stage_fixture() -> (FixtureStorage, EntityId, EntityId) {
@@ -2629,7 +2685,7 @@ mod tests {
     }
 
     fn entity(file: &FileRecord, text: &str, content_kind: fn(String) -> Content) -> StoredEntity {
-        stored_entity(file, text, content_kind, None)
+        stored_entity(file, 0, text, content_kind, None)
     }
 
     fn symbol_entity(file: &FileRecord, text: &str, kind: SymbolType, name: &str) -> StoredEntity {
@@ -2638,17 +2694,19 @@ mod tests {
             symbol_name: Some(name.to_owned()),
             ..CodeMetadata::default()
         });
-        stored_entity(file, text, Content::Code, Some(metadata))
+        stored_entity(file, 0, text, Content::Code, Some(metadata))
     }
 
     fn stored_entity(
         file: &FileRecord,
+        start: usize,
         text: &str,
         content_kind: fn(String) -> Content,
         metadata: Option<EntityMetadata>,
     ) -> StoredEntity {
         let source_range = Range::Text(
-            TextRange::from_coordinates(0, text.len(), 1, 1, 0, text.len()).expect("source range"),
+            TextRange::from_coordinates(start, start + text.len(), 1, 1, start, start + text.len())
+                .expect("source range"),
         );
         let content = content_kind(text.to_owned());
         let id = EntityId::new(file.id(), &content, &source_range).expect("entity id");

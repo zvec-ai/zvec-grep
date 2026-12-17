@@ -228,6 +228,18 @@ impl PdfSourceMap {
         }
         Ok(())
     }
+
+    /// Ordered parts of a validated map that intersect the selection.
+    pub(crate) fn parts_in(&self, range: Range<usize>) -> &[PdfSourcePart] {
+        if range.is_empty() {
+            return &[];
+        }
+        let first = self
+            .parts
+            .partition_point(|part| part.range.end <= range.start);
+        let rest = &self.parts[first..];
+        &rest[..rest.partition_point(|part| part.range.start < range.end)]
+    }
 }
 
 #[cfg(test)]
