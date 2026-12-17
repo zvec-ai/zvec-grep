@@ -41,11 +41,18 @@ fn native_search_owns_output_and_exit_status_in_every_mode() -> Result<(), Box<d
         let files = run(&["--files", "--sort=path", "-0"]);
         assert_eq!(files.stdout, b"file.txt\0");
         let json = run(&["--json", "needle", "file.txt"]);
-        let first = json.stdout.split(|&b| b == b'\n').next().expect("begin");
+        let text = std::str::from_utf8(&json.stdout)?;
+        let mut events = text.lines();
+        let first = events.next().expect("begin");
         assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(first)?["type"],
+            serde_json::from_str::<serde_json::Value>(first)?["type"],
             "begin"
         );
+        let last = events.next_back().expect("summary");
+        let mut summary = serde_json::from_str::<serde_json::Value>(last)?;
+        assert_eq!(summary["type"], "summary");
+        summary.sort_all_objects();
+        assert_eq!(last, serde_json::to_string(&summary)?);
     }
     assert!(!root.path().join("runtime").exists());
     Ok(())

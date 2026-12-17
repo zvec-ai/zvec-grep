@@ -435,20 +435,21 @@ fn print_stats<W: Write>(
         // We specifically match the format laid out by the JSON printer in
         // the grep-printer crate. We simply "extend" it with the 'summary'
         // message type.
-        serde_json::to_writer(
-            &mut wtr,
-            &serde_json::json!({
-                "type": "summary",
-                "data": {
-                    "stats": stats,
-                    "elapsed_total": {
-                        "secs": elapsed.as_secs(),
-                        "nanos": elapsed.subsec_nanos(),
-                        "human": format!("{:0.6}s", elapsed.as_secs_f64()),
-                    },
-                }
-            }),
-        )?;
+        let mut summary = serde_json::json!({
+            "type": "summary",
+            "data": {
+                "stats": stats,
+                "elapsed_total": {
+                    "secs": elapsed.as_secs(),
+                    "nanos": elapsed.subsec_nanos(),
+                    "human": format!("{:0.6}s", elapsed.as_secs_f64()),
+                },
+            }
+        });
+        // zg's dependency graph enables serde_json's preserve_order.
+        // Standalone rg serializes this Value with sorted object keys.
+        summary.sort_all_objects();
+        serde_json::to_writer(&mut wtr, &summary)?;
         write!(wtr, "\n")
     } else {
         write!(

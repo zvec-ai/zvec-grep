@@ -136,6 +136,10 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
     if let Some(args) = embedded_rg::arguments(&arguments[1..]) {
         return Ok(ripgrep_cli::run_cli(args));
     }
+    run_zg(arguments)
+}
+
+fn run_zg(arguments: Vec<std::ffi::OsString>) -> Result<ExitCode, Box<dyn Error>> {
     let (cli, warning) = parse_cli(arguments);
     let _ = OUTPUT_OPTIONS.set(cli.output_options());
     let warn = || {
