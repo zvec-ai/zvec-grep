@@ -417,7 +417,7 @@ fn partial_stdout_consumption_preserves_each_search_exit_status() {
     .expect("large search fixture");
     // In ripgrep 16 a broken pipe before the first file completes stops
     // traversal before it records a match. Managed zg reports success.
-    for (flag, expected) in [("-H", 1), ("--managed", 0)] {
+    for (flag, expected) in [("-H", 1), ("--limit=10000", 0)] {
         let mut child = fixture
             .command(&["--rg", flag, "needle", "source.txt", "--mode", "direct"])
             .stdout(Stdio::piped())

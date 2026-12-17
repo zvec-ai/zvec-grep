@@ -544,7 +544,6 @@ const SEARCH_HELP: &str = r#"Usage:
   zg <query> [options]
   zg --hybrid <query> --fts <query> --vector <query> [--fuse]
   zg --rg [rg-options] <pattern> [path...]
-  zg --rg --managed [options] <pattern> [path...]
   zg --rg --rev <rev> [options] <pattern> [path...]
   zg --rg --files [discovery-options] [path...]
 
@@ -625,10 +624,13 @@ By default --rg reads files or stdin and uses ripgrep output, configuration
 and exit codes (0 match, 1 no match, 2 error). --files lists paths and
 -0/--null uses NUL separators. Use --sort path for deterministic file order.
 
-Use --rg --managed for zg output, internal storage exclusions and indexed PDF
-text. --limit, --modified-after, --modified-before and --rev select managed
-search automatically. Managed search supports a subset of ripgrep flags and
-uses the Rust regex engine. --limit is global and conflicts with --files.
+Recursive searches skip .zvec-grep directories. For indexed PDFs, line numbers
+and byte offsets refer to extracted text. If current text is unavailable, rg
+searches the file as raw bytes. Explicit --pre commands take precedence.
+
+--limit, --modified-after, --modified-before and --rev use zg output, the Rust
+regex engine and a subset of ripgrep flags. --limit is global and conflicts
+with --files.
 
 At a Git repository root, --rg --rev <rev> searches regular files tracked at
 that revision, including hidden and ignored files. Both matches and context

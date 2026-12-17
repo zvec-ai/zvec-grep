@@ -80,7 +80,13 @@ fn routing_respects_option_values_and_the_separator() -> Result<(), Box<dyn Erro
     }
     let replacement = zg(root.path(), &["--rg", "-r", "--rev", "^--rg$", "input"]);
     assert_eq!(replacement.stdout, b"--rev\n");
-    for flag in ["--mode=oops", "--rev=", "--limit=0"] {
+    for flag in [
+        "--mode=oops",
+        "--rev=",
+        "--limit=0",
+        "--hidden=false",
+        "--managed",
+    ] {
         let out = zg(root.path(), &["--rg", flag, "input"]);
         assert!(!out.status.success() && !out.stderr.is_empty(), "{out:?}");
     }
@@ -102,7 +108,7 @@ fn config_and_managed_extensions_use_separate_parsers() -> Result<(), Box<dyn Er
     };
     assert_eq!(run(&["needle", "data"])?.stdout, b"1:Needle\n2:needle\n");
     assert_eq!(run(&["--no-config", "needle", "data"])?.stdout, b"needle\n");
-    for flag in ["--managed", "--limit=1", "--modified-after=1"] {
+    for flag in ["--limit=1", "--modified-after=1"] {
         let output = run(&[flag, "needle", "data"])?;
         assert!(output.status.success(), "{flag} {output:?}");
         assert_eq!(output.stdout, b"data\n  2: needle\n");
@@ -130,5 +136,36 @@ fn non_utf8_paths_are_forwarded_verbatim() -> Result<(), Box<dyn Error>> {
     assert_eq!(output.status.code(), Some(2), "{output:?}");
     assert_eq!(output.stdout, b"other:needle\n");
     assert!(!output.stderr.is_empty());
+    Ok(())
+}
+
+#[test]
+fn storage_is_excluded_only_from_recursive_search() -> Result<(), Box<dyn Error>> {
+    let root = TempDir::new()?;
+    fs::create_dir_all(root.path().join("nested/.zvec-grep"))?;
+    let stored = "nested/.zvec-grep/metadata.txt";
+    fs::write(root.path().join(stored), "needle\n")?;
+    fs::write(root.path().join("source.txt"), "needle\n")?;
+    for mode in ["direct", "server", "auto"] {
+        for action in ["--files", "needle"] {
+            let output = zg(
+                root.path(),
+                &[
+                    "--mode", mode, "--rg", "-uu", "-g", "*.txt", action, "--", ".",
+                ],
+            );
+            assert!(output.status.success(), "{output:?}");
+            let stdout = String::from_utf8(output.stdout)?;
+            assert!(
+                stdout.contains("source.txt") && !stdout.contains("metadata.txt"),
+                "{stdout}"
+            );
+        }
+        let output = zg(
+            root.path(),
+            &["--mode", mode, "--rg", "needle", "--", stored],
+        );
+        assert_eq!(output.stdout, b"needle\n");
+    }
     Ok(())
 }

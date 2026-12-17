@@ -10,7 +10,7 @@ use tempfile::TempDir;
 fn run(root: &Path, mode: &str, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_zg"))
         .current_dir(root)
-        .args(["--mode", mode, "--rg", "--managed", "--files"])
+        .args(["--mode", mode, "--rg", "--files", "--sort", "path"])
         .args(args)
         .env("NO_COLOR", "1")
         .output()
@@ -63,7 +63,7 @@ fn all_modes_list_all_files_without_content_models_index_or_daemon() -> Result<(
     for mode in ["direct", "server", "auto"] {
         let output = Command::new(env!("CARGO_BIN_EXE_zg"))
             .current_dir(root.path())
-            .args(["--mode", mode, "--rg", "--managed", "--files"])
+            .args(["--mode", mode, "--rg", "--files", "--sort", "path"])
             .env("ZVEC_GREP_HOME", home.path())
             .env("ZVEC_GREP_EMBEDDING", "missing/no-model")
             .output()?;
@@ -173,6 +173,7 @@ fn discovery_obeys_ignore_controls_depth_size_and_ordered_globs() -> Result<(), 
         (
             &["-uu", "-t", "rust"],
             &[
+                ".git/private.rs",
                 ".hidden.rs",
                 "ignored.rs",
                 "keep.rs",
@@ -194,6 +195,7 @@ fn discovery_obeys_ignore_controls_depth_size_and_ordered_globs() -> Result<(), 
             &[
                 ".hidden.rs",
                 "ignored.rs",
+                "keep.rs",
                 "large.rs",
                 "nested/deep.rs",
                 "vcs.rs",
@@ -260,7 +262,7 @@ fn empty_lists_and_partial_traversal_errors_have_rg_exit_codes() -> Result<(), B
 }
 
 #[test]
-fn ignore_parse_errors_fail_with_partial_or_empty_file_lists() -> Result<(), Box<dyn Error>> {
+fn ignore_parse_warnings_preserve_the_native_file_list_exit_status() -> Result<(), Box<dyn Error>> {
     for ignore_name in [".ignore", ".gitignore"] {
         let root = TempDir::new()?;
         fs::create_dir(root.path().join(".git"))?;
@@ -274,7 +276,7 @@ fn ignore_parse_errors_fail_with_partial_or_empty_file_lists() -> Result<(), Box
                 let output = run(root.path(), mode, &[]);
                 assert_eq!(
                     output.status.code(),
-                    Some(2),
+                    Some(i32::from(excluded == "*.ts")),
                     "{mode} {ignore_name}: {output:?}"
                 );
                 assert_eq!(

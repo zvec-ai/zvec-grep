@@ -135,16 +135,46 @@ fn revision_and_context_ignore_checkout_changes_in_both_modes() -> Result<(), Bo
             repo.search(mode, "HEAD", &["-F", "needle"]),
             "source.txt\n  1: needle current \t\n"
         );
-        let local = repo.zg(mode).args(["--managed", "-F", "needle"]).output()?;
+        let local = repo
+            .zg(mode)
+            .args(["-nH", "--sort", "path", "-F", "needle"])
+            .output()?;
         assert!(local.status.success(), "{local:?}");
         assert_eq!(
             local.stdout,
-            b"source.txt\n  1: needle dirty\n\nuntracked.txt\n  1: needle extra\n"
+            b"source.txt:1:needle dirty\nuntracked.txt:1:needle extra\n"
         );
     }
     assert_eq!(fs::read_to_string(&file)?, "needle dirty\n");
     assert!(!root.join(".zvec-grep").exists());
     assert!(!repo.user.path().join("runtime").exists());
+    Ok(())
+}
+
+#[test]
+fn attached_booleans_before_revision_keep_search_on_the_git_tree() -> Result<(), Box<dyn Error>> {
+    let repo = Repo::new();
+    let file = repo.root.path().join("source.txt");
+    fs::write(&file, "needle committed\n")?;
+    repo.commit("base");
+    fs::write(&file, "needle dirty\n")?;
+
+    for mode in ["direct", "server", "auto"] {
+        for flag in [
+            "--hidden=true",
+            "--hidden=false",
+            "--no-ignore=true",
+            "--no-ignore=false",
+            "--follow=false",
+        ] {
+            let output = repo
+                .zg(mode)
+                .args([flag, "--rev", "HEAD", "needle"])
+                .output()?;
+            assert!(output.status.success(), "{mode} {flag}: {output:?}");
+            assert_eq!(output.stdout, b"source.txt\n  1: needle committed\n");
+        }
+    }
     Ok(())
 }
 
@@ -304,7 +334,7 @@ fn directory_exclusions_start_below_each_explicit_search_path() -> Result<(), Bo
         (&["-t", "rust", "needle", file], hit),
     ];
     for &(args, expected) in cases {
-        let local = repo.zg("direct").arg("--managed").args(args).output()?;
+        let local = repo.zg("direct").arg("--limit=1").args(args).output()?;
         assert!(local.status.success(), "{args:?}: {local:?}");
         // Worktree paths use native separators. Git tree paths always use '/'.
         let worktree = String::from_utf8(local.stdout)?.replace('\\', "/");

@@ -57,6 +57,19 @@ impl Entities {
             .collect()
     }
 
+    pub(super) fn for_file(&self, file_id: FileId) -> EngineResult<Vec<Entity>> {
+        let ids = self
+            .list_ids_for_file(file_id)?
+            .into_iter()
+            .map(EntityId::from_string)
+            .collect::<Vec<_>>();
+        let entities = self.fetch(&ids)?;
+        if entities.len() != ids.len() {
+            return Err(corrupt("incomplete entity lookup for file"));
+        }
+        Ok(entities.into_values().collect())
+    }
+
     /// Fetch endpoint identity and ownership without loading content or metadata.
     pub(super) fn fetch_file_ids(
         &self,

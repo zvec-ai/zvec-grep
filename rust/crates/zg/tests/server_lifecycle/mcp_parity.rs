@@ -293,7 +293,7 @@ fn modern_http_rg_files_matches_direct_listing_without_an_index() -> Result<(), 
     for args in cases {
         let direct = Command::new(&binary)
             .current_dir(workspace.path())
-            .args(["--mode", "direct", "--rg", "--managed", "--files"])
+            .args(["--mode", "direct", "--rg", "--files", "--sort", "path"])
             .args(*args)
             .env("ZVEC_GREP_HOME", home.path())
             .output()?;

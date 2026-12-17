@@ -59,6 +59,30 @@ impl StorageExclusions {
     }
 }
 
+/// Directory-only exclusions for custom storage under the search directory.
+/// # Errors
+/// Returns an error if the workspace configuration cannot be read.
+pub fn storage_exclusion_globs(root: &Path) -> EngineResult<Vec<String>> {
+    let config = crate::config::read()?;
+    let Some(entries) = config["workspaceStorage"].as_object() else {
+        return Ok(Vec::new());
+    };
+    let canonical = root.canonicalize().unwrap_or_else(|_| root.to_owned());
+    let mut globs = Vec::new();
+    for storage in entries.values().filter_map(Value::as_str) {
+        let Ok(relative) = Path::new(storage).strip_prefix(&canonical) else {
+            continue;
+        };
+        if !relative.as_os_str().is_empty() {
+            let path = relative
+                .to_string_lossy()
+                .replace(std::path::MAIN_SEPARATOR, "/");
+            globs.push(format!("!/{}/", globset::escape(&path)));
+        }
+    }
+    Ok(globs)
+}
+
 /// Returns the currently configured storage directory without creating it.
 /// # Errors
 /// Returns configuration errors or an unavailable registered directory.

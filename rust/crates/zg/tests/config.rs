@@ -1143,7 +1143,7 @@ fn binary_consumes_color_and_debug_options() {
     fs::write(fixture.root.path().join("sample.txt"), "needle\n").expect("source");
     let output = fixture.success(&[
         "--rg",
-        "--managed",
+        "--limit=1",
         "--color",
         "always",
         "--debug",
@@ -1155,12 +1155,12 @@ fn binary_consumes_color_and_debug_options() {
     assert!(stdout.contains("1: \x1b[1;33mneedle\x1b[0m"));
     assert!(stdout.contains("\x1b["));
     assert!(String::from_utf8_lossy(&output.stderr).contains("Diagnostics:"));
-    let output = fixture.success(&["--rg", "--managed", "--color", "never", "needle"]);
+    let output = fixture.success(&["--rg", "--limit=1", "--color", "never", "needle"]);
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
         "sample.txt\n  1: needle\n"
     );
-    let removed = fixture.run(&["--rg", "--managed", "--human", "needle"]);
+    let removed = fixture.run(&["--rg", "--limit=1", "--human", "needle"]);
     assert!(!removed.status.success());
     assert!(String::from_utf8_lossy(&removed.stderr).contains("--human"));
 }

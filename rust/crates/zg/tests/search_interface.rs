@@ -100,10 +100,7 @@ fn literal_flags_and_command_words_do_not_warn_or_run_actions() {
     .expect("fixture");
     for word in ["query", "--index", "--human", "--help", "--"] {
         for pattern_option in ["--", "-e", "-Fe", "--regexp"] {
-            let mut arguments = vec!["--rg", "--managed", pattern_option, word, "source.txt"];
-            if pattern_option != "--" {
-                arguments.extend(["--limit", "3"]);
-            }
+            let arguments = ["--rg", "-H", pattern_option, word, "source.txt"];
             let output = run(root.path(), &arguments);
             let stderr = String::from_utf8_lossy(&output.stderr);
             let stdout = String::from_utf8_lossy(&output.stdout);

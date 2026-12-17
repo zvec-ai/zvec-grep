@@ -245,6 +245,7 @@ impl<W: WriteColor> SearchWorker<W> {
     pub(crate) fn search(
         &mut self,
         haystack: &crate::haystack::Haystack,
+        read_text: &crate::ReadText<'_>,
     ) -> io::Result<SearchResult> {
         let bin = if haystack.is_explicit() {
             self.config.binary_explicit.clone()
@@ -256,10 +257,23 @@ impl<W: WriteColor> SearchWorker<W> {
 
         self.searcher.set_binary_detection(bin);
         if haystack.is_stdin() {
-            self.search_reader(path, &mut io::stdin().lock())
-        } else if self.should_preprocess(path) {
-            self.search_preprocessor(path)
-        } else if self.should_decompress(path) {
+            return self.search_reader(path, &mut io::stdin().lock());
+        }
+        if self.should_preprocess(path) {
+            return self.search_preprocessor(path);
+        }
+        match read_text(path) {
+            Ok(Some(text)) => {
+                return self.search_reader(path, &mut text.as_bytes());
+            }
+            Ok(None) => {}
+            Err(err) => message!(
+                "Warning: Cannot read extraction index for {}: {}. Searching raw file instead.",
+                crate::messages::stderr_path(path).display(),
+                err.to_string().trim_end_matches('.')
+            ),
+        }
+        if self.should_decompress(path) {
             self.search_decompress(path)
         } else if self.decomp_builder.is_some() {
             self.search_decompress_by_magic(path)

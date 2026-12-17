@@ -991,3 +991,27 @@ async fn unreadable_pdf_index_warns_and_preserves_raw_and_ordinary_matches() {
         assert!(!diagnostics.index_warnings[0].contains("possibly_stale"));
     }
 }
+
+#[test]
+fn indexed_pdf_reader_handles_nested_workspaces_overlap_and_stale_files() {
+    let parent = tempfile::tempdir().expect("parent");
+    let root = parent.path().join("docs");
+    fs::create_dir(&root).expect("workspace");
+    let raw = parent.path().join("raw.pdf");
+    fs::write(&raw, "unindexed").expect("raw");
+    write_fixture(
+        &root,
+        &[&[(1, "first\nshared")], &[(2, "shared\nlast")]],
+        &["a.pdf", "b.pdf"],
+        &[0, 6],
+    );
+    let mut reader = indexed_pdf::IndexedPdfReader::default();
+    assert!(reader.read(&raw).expect("outside").is_none());
+    for name in ["a.pdf", "b.pdf"] {
+        let text = reader.read(&root.join(name)).expect("read");
+        assert_eq!(text.as_deref(), Some("first\nshared\nlast"));
+    }
+    let path = root.join("a.pdf");
+    fs::write(&path, "replacement bytes").expect("replace");
+    assert!(reader.read(&path).is_err());
+}

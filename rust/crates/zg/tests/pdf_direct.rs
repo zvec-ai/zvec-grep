@@ -16,7 +16,7 @@ fn unindexed_workspace_searches_pdf_raw_bytes_and_ordinary_text() -> Result<(), 
             .output()
     };
     for args in [
-        vec!["--rg", "--managed", "-F", "recovery", "."],
+        vec!["--rg", "-H", "-F", "recovery", "."],
         vec!["missing.go"],
     ] {
         let output = run(&args)?;
@@ -30,7 +30,7 @@ fn unindexed_workspace_searches_pdf_raw_bytes_and_ordinary_text() -> Result<(), 
         assert!(!stderr.contains("zg --index"), "{stderr}");
         assert!(!root.path().join(".zvec-grep").exists());
     }
-    let output = run(&["--rg", "--managed", "-F", "recovery", "raw.pdf"])?;
+    let output = run(&["--rg", "-H", "-F", "recovery", "raw.pdf"])?;
     assert!(output.status.success(), "{output:?}");
     let stdout = String::from_utf8(output.stdout)?;
     let stderr = String::from_utf8(output.stderr)?;
@@ -43,17 +43,10 @@ fn unindexed_workspace_searches_pdf_raw_bytes_and_ordinary_text() -> Result<(), 
         root.path().join("binary.pdf"),
         b"%PDF-1.7\n\0binary-needle\n",
     )?;
-    let output = run(&["--rg", "--managed", "-F", "binary-needle", "binary.pdf"])?;
+    let output = run(&["--rg", "-H", "-F", "binary-needle", "binary.pdf"])?;
     assert!(output.status.success(), "{output:?}");
-    assert_eq!(String::from_utf8(output.stdout)?.trim(), "No matches.");
-    let output = run(&[
-        "--rg",
-        "--managed",
-        "-a",
-        "-F",
-        "binary-needle",
-        "binary.pdf",
-    ])?;
+    assert!(String::from_utf8(output.stdout)?.contains("binary file"));
+    let output = run(&["--rg", "-a", "-F", "binary-needle", "binary.pdf"])?;
     assert!(output.status.success(), "{output:?}");
     assert!(String::from_utf8(output.stdout)?.contains("binary-needle"));
     assert!(!root.path().join(".zvec-grep").exists());
@@ -71,14 +64,7 @@ fn unreadable_index_warns_without_blocking_raw_pdf_search() -> Result<(), Box<dy
         .current_dir(root.path())
         .env("ZVEC_GREP_HOME", home.path())
         .args([
-            "--mode",
-            "direct",
-            "--color",
-            "never",
-            "--rg",
-            "--managed",
-            "-F",
-            "recovery",
+            "--mode", "direct", "--color", "never", "--rg", "-F", "recovery", ".",
         ])
         .output()?;
     assert!(output.status.success(), "{output:?}");

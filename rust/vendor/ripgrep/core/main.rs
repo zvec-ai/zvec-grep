@@ -18,10 +18,17 @@ mod search;
 
 pub use flags::takes_value;
 
+/// Optional replacement text for a file. The host shares one reader per search.
+pub type ReadText<'a> =
+    dyn Fn(&std::path::Path) -> std::io::Result<Option<String>> + Sync + 'a;
+
 /// Run once in a CLI process, before installing any other logger.
 /// The arguments exclude the program name.
-pub fn run_cli(args: Vec<std::ffi::OsString>) -> ExitCode {
-    match run(flags::parse(args)) {
+pub fn run_cli(
+    args: Vec<std::ffi::OsString>,
+    read_text: &ReadText<'_>,
+) -> ExitCode {
+    match run(flags::parse(args), read_text) {
         Ok(code) => code,
         Err(err) => {
             // Look for a broken pipe error. In this case, we generally want
@@ -54,7 +61,10 @@ pub fn run_cli(args: Vec<std::ffi::OsString>) -> ExitCode {
 /// abstractions, for example, instead of representing the `-g/--glob` flag
 /// as a `Vec<String>` (as in the low level representation), the globs are
 /// converted into a single matcher.
-fn run(result: crate::flags::ParseResult<HiArgs>) -> anyhow::Result<ExitCode> {
+fn run(
+    result: crate::flags::ParseResult<HiArgs>,
+    read_text: &ReadText<'_>,
+) -> anyhow::Result<ExitCode> {
     use crate::flags::{Mode, ParseResult};
 
     let args = match result {
@@ -64,8 +74,10 @@ fn run(result: crate::flags::ParseResult<HiArgs>) -> anyhow::Result<ExitCode> {
     };
     let matched = match args.mode() {
         Mode::Search(_) if !args.matches_possible() => false,
-        Mode::Search(mode) if args.threads() == 1 => search(&args, mode)?,
-        Mode::Search(mode) => search_parallel(&args, mode)?,
+        Mode::Search(mode) if args.threads() == 1 => {
+            search(&args, mode, read_text)?
+        }
+        Mode::Search(mode) => search_parallel(&args, mode, read_text)?,
         Mode::Files if args.threads() == 1 => files(&args)?,
         Mode::Files => files_parallel(&args)?,
         Mode::Types => return types(&args),
@@ -84,7 +96,11 @@ fn run(result: crate::flags::ParseResult<HiArgs>) -> anyhow::Result<ExitCode> {
 ///
 /// This recursively steps through the file list (current directory by default)
 /// and searches each file sequentially.
-fn search(args: &HiArgs, mode: SearchMode) -> anyhow::Result<bool> {
+fn search(
+    args: &HiArgs,
+    mode: SearchMode,
+    read_text: &ReadText<'_>,
+) -> anyhow::Result<bool> {
     let started_at = std::time::Instant::now();
     let haystack_builder = args.haystack_builder();
     let unsorted = args
@@ -103,7 +119,7 @@ fn search(args: &HiArgs, mode: SearchMode) -> anyhow::Result<bool> {
     )?;
     for haystack in haystacks {
         searched = true;
-        let search_result = match searcher.search(&haystack) {
+        let search_result = match searcher.search(&haystack, read_text) {
             Ok(search_result) => search_result,
             // A broken pipe means graceful termination.
             Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => break,
@@ -141,7 +157,11 @@ fn search(args: &HiArgs, mode: SearchMode) -> anyhow::Result<bool> {
 ///
 /// Requesting a sorted output from ripgrep (such as with `--sort path`) will
 /// automatically disable parallelism and hence sorting is not handled here.
-fn search_parallel(args: &HiArgs, mode: SearchMode) -> anyhow::Result<bool> {
+fn search_parallel(
+    args: &HiArgs,
+    mode: SearchMode,
+    read_text: &ReadText<'_>,
+) -> anyhow::Result<bool> {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     let started_at = std::time::Instant::now();
@@ -171,7 +191,7 @@ fn search_parallel(args: &HiArgs, mode: SearchMode) -> anyhow::Result<bool> {
             };
             searched.store(true, Ordering::SeqCst);
             searcher.printer().get_mut().clear();
-            match searcher.search(&haystack) {
+            match searcher.search(&haystack, read_text) {
                 Ok(search_result) => {
                     if search_result.has_match() {
                         matched.store(true, Ordering::SeqCst);

@@ -20,7 +20,7 @@ fn managed_rg_skips_structure_for_text_output_in_all_modes() -> Result<(), Box<d
                     mode,
                     "--debug",
                     "--rg",
-                    "--managed",
+                    "--limit=3",
                     "-j",
                     threads,
                     "needle",
@@ -81,7 +81,7 @@ fn managed_rg_preserves_patterns_and_case_insensitive_globs() -> Result<(), Box<
         for (args, expected) in cases {
             let output = Command::new(env!("CARGO_BIN_EXE_zg"))
                 .current_dir(root.path())
-                .args(["--mode", mode, "--rg", "--managed"])
+                .args(["--mode", mode, "--rg", "--limit=3"])
                 .args(*args)
                 .output()?;
             assert!(
@@ -158,7 +158,7 @@ fn direct_and_server_modes_share_query_highlighting_and_color_policy() -> Result
                     "--color",
                     color,
                     "--rg",
-                    "--managed",
+                    "--limit=3",
                     "-i",
                     "needle",
                     "needle.txt",
@@ -220,7 +220,7 @@ fn managed_rg_highlighting_uses_actual_patterns_and_matching_options() -> Result
             fs::write(root.path().join("sample.txt"), content)?;
             let output = Command::new(env!("CARGO_BIN_EXE_zg"))
                 .current_dir(root.path())
-                .args(["--mode", mode, "--color", "always", "--rg", "--managed"])
+                .args(["--mode", mode, "--color", "always", "--rg", "--limit=3"])
                 .args(*args)
                 .arg("sample.txt")
                 .output()?;
@@ -245,19 +245,19 @@ fn managed_rg_preserves_mixed_glob_order_before_and_across_rg() -> Result<(), Bo
     fs::write(root.path().join("unrelated.txt"), "needle\n")?;
     let cases: &[(&[&str], bool)] = &[
         (
-            &["--iglob", "*.RS", "--glob", "!*.rs", "--rg", "--managed"],
+            &["--iglob", "*.RS", "--glob", "!*.rs", "--rg", "--limit=3"],
             false,
         ),
         (
-            &["--glob", "!*.rs", "--iglob", "*.RS", "--rg", "--managed"],
+            &["--glob", "!*.rs", "--iglob", "*.RS", "--rg", "--limit=3"],
             true,
         ),
         (
-            &["--iglob", "*.RS", "--rg", "--managed", "--glob", "!*.rs"],
+            &["--iglob", "*.RS", "--rg", "--limit=3", "--glob", "!*.rs"],
             false,
         ),
         (
-            &["--glob", "!*.rs", "--rg", "--managed", "--iglob", "*.RS"],
+            &["--glob", "!*.rs", "--rg", "--limit=3", "--iglob", "*.RS"],
             true,
         ),
     ];

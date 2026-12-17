@@ -134,7 +134,7 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
     }
     let arguments = std::env::args_os().collect::<Vec<_>>();
     if let Some(args) = embedded_rg::arguments(&arguments[1..]) {
-        return Ok(ripgrep_cli::run_cli(args));
+        return Ok(embedded_rg::run(args));
     }
     run_zg(arguments)
 }

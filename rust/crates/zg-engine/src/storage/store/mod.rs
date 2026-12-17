@@ -37,8 +37,10 @@ use super::{
 use crate::domain::FileGraphResult;
 use crate::domain::model::EmbeddingModelInfo;
 
+mod extracted;
 mod read_view;
 mod resolution;
+pub(crate) use extracted::ExtractedTextStore;
 pub(crate) use read_view::ReadView;
 pub(crate) use resolution::ResolutionSnapshot;
 
