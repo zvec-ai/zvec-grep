@@ -217,7 +217,7 @@ function legacyReport({ pdf = true, queries = 10 } = {}) {
 function legacyWorkflow(pdf) {
   return (pdf ? currentWorkflow : workflow)
     .replace(
-      /^  results:/m,
+      /^ {2}results:/m,
       "  aacr:\n    name: Historical searches\n  results:",
     )
     .replace(/^( +)quarry,$/m, "$1quarry,\n$1aacr,");
