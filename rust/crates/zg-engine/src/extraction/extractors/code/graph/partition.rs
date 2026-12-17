@@ -60,6 +60,8 @@ pub(crate) struct PendingNameRef {
     /// Whether the call stands at a construction site, where a type name is a
     /// legitimate target.
     pub constructs: Constructs,
+    /// Property read that only a getter may answer.
+    pub accessor_read: bool,
     pub line: usize,
     pub column: usize,
 }
@@ -262,6 +264,7 @@ pub(crate) fn partition_walk(
                 scope_end: edge.scope_end,
                 arity: edge.arity,
                 constructs: edge.constructs,
+                accessor_read: edge.accessor_read,
                 line: edge.line,
                 column: edge.column,
             }),

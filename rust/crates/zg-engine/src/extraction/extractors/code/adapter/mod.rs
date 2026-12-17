@@ -57,6 +57,7 @@ const GO: LanguageAdapter = LanguageAdapter {
         "method_declaration",
         "type_alias",
         "type_spec",
+        "var_spec",
     ],
     scope_types: &["type_spec"],
 };
@@ -528,7 +529,10 @@ impl LanguageAdapter {
         Some(
             named_children(parameters)
                 .into_iter()
-                .filter(|parameter| !is_receiver_parameter(self.kind, *parameter, source))
+                .filter(|parameter| {
+                    !is_receiver_parameter(self.kind, *parameter, source)
+                        && !is_void_parameter(self.kind, *parameter, source)
+                })
                 .count(),
         )
     }
@@ -865,6 +869,16 @@ fn declares_static_storage(node: Node<'_>, source: &[u8]) -> bool {
 
 pub(super) fn text<'source>(node: Node<'_>, source: &'source [u8]) -> &'source str {
     node.utf8_text(source).unwrap_or_default()
+}
+
+/// `f(void)` declares no parameters: the lone `void` is an empty list spelled
+/// out. Counting it would make every call to `f()` look like an arity
+/// mismatch and leave the reference unresolved.
+fn is_void_parameter(kind: Language, parameter: Node<'_>, source: &[u8]) -> bool {
+    matches!(kind, Language::C | Language::Cpp)
+        && parameter.kind() == "parameter_declaration"
+        && parameter.child_by_field_name("declarator").is_none()
+        && text(parameter, source).trim() == "void"
 }
 
 /// Python spells the implicit receiver as a named leading parameter; typed
@@ -1246,7 +1260,7 @@ fn classify_javascript_typescript(node: Node<'_>) -> Option<SymbolType> {
     classify_code_node(node)
 }
 
-fn inner_python_definition(node: Node<'_>) -> Option<Node<'_>> {
+pub(super) fn inner_python_definition(node: Node<'_>) -> Option<Node<'_>> {
     if node.kind() != "decorated_definition" {
         return None;
     }

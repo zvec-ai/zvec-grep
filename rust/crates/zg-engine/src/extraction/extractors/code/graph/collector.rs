@@ -97,6 +97,13 @@ fn callee_text_of(node: Node<'_>, source: &[u8]) -> Option<String> {
     }
     for field in CALLEE_FIELDS {
         if let Some(target) = node.child_by_field_name(field) {
+            // C++ `work<int>(1)` calls `work`: the template arguments qualify
+            // the callee, they do not change its name.
+            if target.kind() == "template_function"
+                && let Some(name) = target.child_by_field_name("name")
+            {
+                return Some(node_text(name, source).to_owned());
+            }
             return Some(node_text(target, source).to_owned());
         }
     }
@@ -114,6 +121,7 @@ fn callee_text_of(node: Node<'_>, source: &[u8]) -> Option<String> {
 /// the resolver evaluates the same way it evaluates a loop variable.
 fn callee_of(node: Node<'_>, source: &[u8]) -> Option<(String, Option<String>, String)> {
     let callee = callee_text_of(node, source)?;
+    let raw = callee_with_template_arguments(node, source).unwrap_or_else(|| callee.clone());
     let normalized = callee.replace("->", ".");
     let normalized = normalize_super_call(&normalized);
     // `<button />` is one of the language's own elements, not a call to a
@@ -129,7 +137,7 @@ fn callee_of(node: Node<'_>, source: &[u8]) -> Option<(String, Option<String>, S
     }
     if normalized.len() <= MAX_CALLEE_TEXT_CHARS && is_identifier_like(&normalized) {
         let (ref_name, receiver_name) = split_callee_name(&normalized);
-        return Some((ref_name, receiver_name, callee));
+        return Some((ref_name, receiver_name, raw));
     }
     // A receiver written as a chain or a call (`factory().run`, `a.b.c`) is
     // read structurally: the grammar's own fields say which part is the
@@ -138,11 +146,25 @@ fn callee_of(node: Node<'_>, source: &[u8]) -> Option<(String, Option<String>, S
         let structured = normalize_super_call(&structured);
         if structured.len() <= MAX_CALLEE_TEXT_CHARS && is_identifier_like(&structured) {
             let (ref_name, receiver_name) = split_callee_name(&structured);
-            return Some((ref_name, receiver_name, callee));
+            return Some((ref_name, receiver_name, raw));
         }
     }
     let (ref_name, receiver_name) = cpp_member_callee(node, source)?;
-    Some((ref_name, Some(receiver_name), callee))
+    Some((ref_name, Some(receiver_name), raw))
+}
+
+/// The callee to record as written when C++ template arguments qualify it
+/// (`scan_data<T...>()`). The identifier gate reads the stripped name, while
+/// the raw spelling keeps the qualification the resolver uses to tell a
+/// template specialization from a plain class construction.
+fn callee_with_template_arguments(node: Node<'_>, source: &[u8]) -> Option<String> {
+    for field in CALLEE_FIELDS {
+        if let Some(target) = node.child_by_field_name(field) {
+            return (target.kind() == "template_function")
+                .then(|| node_text(target, source).to_owned());
+        }
+    }
+    None
 }
 
 /// Reads a C# `invocation_expression` callee whose spelling contains syntax the
@@ -355,8 +377,32 @@ fn cpp_member_callee(node: Node<'_>, source: &[u8]) -> Option<(String, String)> 
     }
     let field = function.child_by_field_name("field")?;
     let argument = function.child_by_field_name("argument")?;
-    let receiver = cpp_receiver_path(argument, source)?;
+    let receiver =
+        cpp_receiver_path(argument, source).or_else(|| cpp_temporary_receiver(argument, source))?;
     Some((node_text(field, source).to_owned(), receiver))
+}
+
+/// Prefix of a receiver that is a call expression (`C().g()`,
+/// `factory().run()`, `target()->run()`): the resolver evaluates the call's
+/// type in the call's scope rather than looking the spelling up as a binding.
+const CALL_RECEIVER_MARKER: &str = "call:(";
+
+fn cpp_call_receiver(expression: &str) -> String {
+    format!("{CALL_RECEIVER_MARKER}{expression})")
+}
+
+/// A call-shaped receiver names the value the call yields. The marker keeps
+/// the call as written so the resolver evaluates its return type; a receiver
+/// it cannot type stays unresolved rather than guessed.
+fn cpp_temporary_receiver(node: Node<'_>, source: &[u8]) -> Option<String> {
+    if node.kind() != "call_expression" {
+        return None;
+    }
+    let expression = collapse_whitespace(node_text(node, source));
+    if expression.is_empty() || expression.chars().count() > MAX_CALLEE_TEXT_CHARS {
+        return None;
+    }
+    Some(cpp_call_receiver(&expression))
 }
 
 /// Joins a Java `method_invocation`'s `object` and `name` fields back into
@@ -595,6 +641,24 @@ fn visit_for_calls(
             position.row + 1,
             position.column,
         );
+    } else if format == FileFormat::Rust
+        && node.kind() == "compound_assignment_expr"
+        && let Some(method) = rust_compound_assignment_method(node, source)
+    {
+        // `s += v` dispatches through the receiver's `AddAssign` impl, so the
+        // left operand names the receiver the member rule has to pin.
+        let receiver = node
+            .child_by_field_name("left")
+            .and_then(|left| rust_compound_assignment_receiver(left, source));
+        context.add_call_edge(
+            owner_index,
+            method,
+            receiver.as_deref(),
+            Some(method),
+            Some(1),
+            node.start_position().row + 1,
+            node.start_position().column,
+        );
     } else if is_call_node(node) && !is_unreported_call(node, source) && is_php_member_call(node) {
         // PHP spells a member call as a receiver, a separator and a name. The
         // receiver stays on the edge even when the resolver cannot read it: a
@@ -644,6 +708,23 @@ fn visit_for_calls(
                 column,
             );
         }
+    } else if matches!(format, FileFormat::TypeScript | FileFormat::JavaScript)
+        && node.kind() == "member_expression"
+        && is_getter_read_site(node)
+        && let Some(property) = node.child_by_field_name("property")
+        && property.kind() == "property_identifier"
+        && let Some(path) = member_expression(node, source)
+        && let Some((receiver, name)) = path.rsplit_once('.')
+    {
+        let position = property.start_position();
+        context.add_accessor_read_edge(
+            owner_index,
+            name,
+            Some(receiver),
+            Some(node_text(node, source)),
+            position.row + 1,
+            position.column,
+        );
     } else if node.kind() == "compound_literal_expression"
         && let Some((name, position)) = constructed_type_name(node, source)
     {
@@ -756,6 +837,35 @@ fn java_constructor_target<'tree>(
             Some((target, node_text(target, source).to_owned()))
         }
         _ => None,
+    }
+}
+
+/// Whether a TS/JS member expression is a value read (`obj.value`), not a
+/// method call's callee, a write target, or a type-only spelling.
+fn is_getter_read_site(node: Node<'_>) -> bool {
+    let Some(property) = node.child_by_field_name("property") else {
+        return false;
+    };
+    if property.kind() != "property_identifier" {
+        return false;
+    }
+    let Some(parent) = node.parent() else {
+        return false;
+    };
+    match parent.kind() {
+        "call_expression" => parent.child_by_field_name("function") != Some(node),
+        "new_expression" => parent.child_by_field_name("constructor") != Some(node),
+        "assignment_expression" | "augmented_assignment_expression" => {
+            parent.child_by_field_name("left") != Some(node)
+        }
+        "update_expression"
+        | "delete_expression"
+        | "import_statement"
+        | "export_statement"
+        | "type_annotation"
+        | "type_alias_declaration"
+        | "interface_declaration" => false,
+        _ => true,
     }
 }
 
@@ -883,12 +993,69 @@ pub(crate) fn scan_binding_declarations(
     // A decorated class reaches this scan as its wrapper, whose body is the
     // class's: a decorator that returns the class unchanged must not hide the
     // instance members its methods state.
-    if format == FileFormat::Python
-        && let Some(class) =
+    if format == FileFormat::Python {
+        if let Some((name, ty)) = python_method_receiver_binding(entity_node, source) {
+            context.add_declare_binding(
+                owner_index,
+                &name,
+                &ty,
+                entity_node.start_position().row + 1,
+                entity_node.start_position().column,
+                None,
+            );
+        }
+        if let Some(class) =
             python_inner_definition(entity_node).filter(|inner| inner.kind() == "class_definition")
-    {
-        collect_python_self_members(class, owner_index, source, context);
+        {
+            collect_python_self_members(class, owner_index, source, context);
+        }
     }
+}
+
+/// The `(name, class)` pair a Python method's leading parameter binds when the
+/// parameter names the instance instead of the conventional `self`/`cls`.
+///
+/// Python only positions the receiver first; its spelling is the author's
+/// choice (`def caller(me): me.foo()`). A parameter that states an annotation
+/// keeps its own type, and a static method holds no instance at all.
+fn python_method_receiver_binding(
+    entity_node: Node<'_>,
+    source: &[u8],
+) -> Option<(String, String)> {
+    let function = python_inner_definition(entity_node)
+        .filter(|inner| inner.kind() == "function_definition")?;
+    if entity_node.kind() == "decorated_definition"
+        && named_children(entity_node).into_iter().any(|child| {
+            child.kind() == "decorator"
+                && node_text(child, source).trim_start_matches('@').trim() == "staticmethod"
+        })
+    {
+        return None;
+    }
+    let mut ancestor = function.parent();
+    let class_name = loop {
+        let node = ancestor?;
+        match node.kind() {
+            "class_definition" => {
+                break node
+                    .child_by_field_name("name")
+                    .map(|name| node_text(name, source).to_owned())?;
+            }
+            "function_definition" | "decorated_definition" | "lambda" => return None,
+            _ => ancestor = node.parent(),
+        }
+    };
+    let first = named_children(function.child_by_field_name("parameters")?)
+        .into_iter()
+        .next()?;
+    if !matches!(first.kind(), "identifier" | "default_parameter") {
+        return None;
+    }
+    let name = python_parameter_name(first, source)?;
+    if matches!(name, "self" | "cls") {
+        return None;
+    }
+    Some((name.to_owned(), class_name))
 }
 
 /// The definition a Python declaration states. A decorator wraps the class or
@@ -1131,10 +1298,7 @@ fn visit_for_bindings(
                 );
             }
             collect_binding(node, owner_index, &name, &bound_type, format, context);
-            if format == FileFormat::Java
-                && node.kind() == "enhanced_for_statement"
-                && let Some(body) = node.child_by_field_name("body")
-            {
+            if let Some(body) = nested_loop_body(node, format) {
                 visit_for_bindings(body, owner_index, source, format, context, boundary);
             }
         } else {
@@ -1154,6 +1318,20 @@ fn visit_for_bindings(
         }
         visit_for_bindings(child, owner_index, source, format, context, boundary);
     }
+}
+
+/// The body of a loop whose variable is declared on the loop node itself: a
+/// Java enhanced for and a C++ range for declare their variable there, so a
+/// loop nested in the body needs the same walk or its variable is never bound.
+fn nested_loop_body(node: Node<'_>, format: FileFormat) -> Option<Node<'_>> {
+    let owns_body = match format {
+        FileFormat::Java => node.kind() == "enhanced_for_statement",
+        FileFormat::Cpp => node.kind() == "for_range_loop",
+        _ => false,
+    };
+    owns_body
+        .then(|| node.child_by_field_name("body"))
+        .flatten()
 }
 
 /// Records what a Python assignment states about the name it writes, if the
@@ -3451,14 +3629,21 @@ fn rust_binding_of(
         return Some((node_text(pattern, source).to_owned(), type_name.to_owned()));
     }
     // `let x = X {}`: the struct literal spells the type.
-    if value.kind() != "struct_expression" {
-        return None;
+    if value.kind() == "struct_expression" {
+        let name = value.child_by_field_name("name")?;
+        return Some((
+            node_text(pattern, source).to_owned(),
+            node_text(name, source).to_owned(),
+        ));
     }
-    let name = value.child_by_field_name("name")?;
-    Some((
-        node_text(pattern, source).to_owned(),
-        node_text(name, source).to_owned(),
-    ))
+    // `let x = X;`: a unit struct value names its own type.
+    if value.kind() == "identifier" {
+        let name = node_text(value, source);
+        if name.chars().next().is_some_and(char::is_uppercase) {
+            return Some((node_text(pattern, source).to_owned(), name.to_owned()));
+        }
+    }
+    None
 }
 
 fn go_binding_of(node: Node<'_>, source: &[u8], context: &WalkContext) -> Option<(String, String)> {
@@ -3946,13 +4131,21 @@ fn ts_binding_of(node: Node<'_>, source: &[u8]) -> Option<(String, String)> {
         }
         // `const x = new X()`: the constructor expression spells the type.
         // `const x = makeX()`: a bare call binds the registered factory's
-        // return type.
+        // return type. An explicit annotation is authoritative, including for
+        // `let x: X;` which has no initializer to read.
         "variable_declarator" => {
-            let value = node.child_by_field_name("value")?;
             let name = node.child_by_field_name("name")?;
             if name.kind() != "identifier" {
                 return None;
             }
+            let annotation = node
+                .child_by_field_name("type")
+                .filter(|annotation| annotation.kind() == "type_annotation")
+                .and_then(|annotation| annotation.named_child(0))
+                .and_then(|ty| ts_type_name(ty, source));
+            let Some(value) = node.child_by_field_name("value") else {
+                return annotation.map(|ty| (node_text(name, source).to_owned(), ty));
+            };
             if matches!(
                 value.kind(),
                 "function_expression" | "arrow_function" | "class"
@@ -3963,8 +4156,9 @@ fn ts_binding_of(node: Node<'_>, source: &[u8]) -> Option<(String, String)> {
             {
                 return None;
             }
-            let type_name =
-                creation_or_factory_type(value, source).unwrap_or_else(|| "?".to_owned());
+            let type_name = annotation
+                .or_else(|| creation_or_factory_type(value, source))
+                .unwrap_or_else(|| "?".to_owned());
             Some((node_text(name, source).to_owned(), type_name))
         }
         // `x = new X()`: a reassignment rebinds the name; the resolver
@@ -4620,6 +4814,46 @@ fn decltype_result_type(node: Node<'_>, source: &[u8], context: &WalkContext) ->
     named_children(node)
         .into_iter()
         .find_map(|child| decltype_result_type(child, source, context))
+}
+
+/// The trait method a Rust compound assignment dispatches to.
+///
+/// `s += v` calls `AddAssign::add_assign(&mut s, v)`; the grammar exposes the
+/// operator as an anonymous token between the operands.
+fn rust_compound_assignment_method(node: Node<'_>, source: &[u8]) -> Option<&'static str> {
+    let left = node.child_by_field_name("left")?;
+    let right = node.child_by_field_name("right")?;
+    let operator = std::str::from_utf8(source.get(left.end_byte()..right.start_byte())?)
+        .ok()?
+        .trim();
+    match operator {
+        "+=" => Some("add_assign"),
+        "-=" => Some("sub_assign"),
+        "*=" => Some("mul_assign"),
+        "/=" => Some("div_assign"),
+        "%=" => Some("rem_assign"),
+        "&=" => Some("bitand_assign"),
+        "|=" => Some("bitor_assign"),
+        "^=" => Some("bitxor_assign"),
+        "<<=" => Some("shl_assign"),
+        ">>=" => Some("shr_assign"),
+        _ => None,
+    }
+}
+
+/// The receiver a Rust compound assignment dispatches on: the left operand,
+/// when it spells a name or a member path the resolver can evaluate.
+fn rust_compound_assignment_receiver(node: Node<'_>, source: &[u8]) -> Option<String> {
+    match node.kind() {
+        "identifier" => Some(node_text(node, source).to_owned()),
+        "field_expression" => {
+            let value = node.child_by_field_name("value")?;
+            let field = node.child_by_field_name("field")?;
+            let receiver = rust_compound_assignment_receiver(value, source)?;
+            Some(format!("{receiver}.{}", node_text(field, source)))
+        }
+        _ => None,
+    }
 }
 
 #[cfg(test)]

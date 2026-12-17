@@ -2897,21 +2897,20 @@ fn walk_collects_contains_edges_and_pending_references() {
     );
     assert_eq!(names[1].raw_text.as_deref(), Some("extends Base"));
     assert_eq!((names[1].line, names[1].column), (3, 13));
-    // The constructor's own scan attributes both method-body calls to
-    // itself; the sites differ, so each `this.init` spelling stays.
-    // The class-level scan skips member subtrees, so the class no
-    // longer duplicates the same call sites.
+    // The constructor's body belongs to the enclosing class: JS/TS surfaces
+    // the class as the callable owner. Both `this.init` spellings stay; the
+    // constructor entity itself keeps no call edges.
     assert_eq!(names[2].ref_kind, GraphEdgeKind::Calls);
     assert_eq!(
         (names[2].owner_index, names[2].ref_name.as_str()),
-        (1, "init")
+        (0, "init")
     );
     assert_eq!(names[2].arity, Some(2));
     assert_eq!((names[2].line, names[2].column), (5, 4));
     assert_eq!(names[3].ref_kind, GraphEdgeKind::Calls);
     assert_eq!(
         (names[3].owner_index, names[3].ref_name.as_str()),
-        (1, "init")
+        (0, "init")
     );
     assert_eq!(names[3].arity, Some(1));
     assert_eq!((names[3].line, names[3].column), (6, 4));
@@ -3029,7 +3028,7 @@ fn partitions_in_file_references_after_the_walk() {
 
     // Everything else stays pending in walk order: the import (file-owned),
     // the undeclared extends target, the receiver-qualified call attributed
-    // to the constructor, and the imported-but-undeclared `helper`.
+    // to the constructor's class, and the imported-but-undeclared `helper`.
     let pending = &graph.pending;
     assert_eq!(pending.len(), 4);
     assert_eq!(pending[0].ref_kind, GraphEdgeKind::Imports);
@@ -3041,7 +3040,7 @@ fn partitions_in_file_references_after_the_walk() {
     );
     assert_eq!(
         (pending[2].owner_index, pending[2].ref_name.as_str()),
-        (1, "init")
+        (0, "init")
     );
     assert_eq!(
         (pending[3].owner_index, pending[3].ref_name.as_str()),
@@ -3469,4 +3468,47 @@ fn a_tree_within_the_walk_bound_still_names_its_entities() {
         output.graph.is_some(),
         "an ordinary tree still builds its graph"
     );
+}
+
+#[test]
+fn free_top_level_code_records_references_on_the_file_scope() {
+    use super::graph::FILE_SCOPE_INDEX;
+    use crate::domain::GraphEdgeKind;
+
+    // A spec-style module has no declarations the walk bounds: imports sit
+    // above a top-level `describe(...)` whose callback carries the only
+    // bindings and calls. Those references belong to the file scope, and a
+    // graph with only pending references must survive assembly.
+    let source = test_source(
+        &[FileFormat::TypeScript],
+        "fixture.spec.ts",
+        concat!(
+            "import { TrashService } from \"src/services/trash.service\";\n",
+            "\n",
+            "describe(TrashService.name, () => {\n",
+            "  let sut: TrashService;\n",
+            "  it(\"works\", async () => {\n",
+            "    await sut.handleQueueEmptyTrash();\n",
+            "  });\n",
+            "});\n",
+        ),
+    );
+    let extracted = extract_for_indexing(source, ChunkOptions::default()).expect("extracts");
+    let graph = extracted.graph.expect("free code still builds a graph");
+    assert!(graph.resolved.is_empty());
+    assert!(graph.pending.iter().any(|edge| {
+        edge.ref_kind == GraphEdgeKind::Imports && edge.ref_name == "src/services/trash.service"
+    }));
+    assert!(graph.pending.iter().any(|edge| {
+        edge.ref_kind == GraphEdgeKind::Declares
+            && edge.owner_index == FILE_SCOPE_INDEX
+            && edge.ref_name == "sut"
+            && edge.bound_type.as_deref() == Some("TrashService")
+    }));
+    assert!(graph.pending.iter().any(|edge| {
+        edge.ref_kind == GraphEdgeKind::Calls
+            && edge.owner_index == FILE_SCOPE_INDEX
+            && edge.ref_name == "handleQueueEmptyTrash"
+            && edge.receiver_name.as_deref() == Some("sut")
+    }));
 }

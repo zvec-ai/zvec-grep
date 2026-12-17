@@ -122,6 +122,9 @@ pub(crate) struct NameEdge {
     /// callable in general, and the two forms differ: a language with a
     /// separate constructor entity builds `new X()` through it.
     pub constructs: Constructs,
+    /// A property read that invokes a getter (`obj.value` for `get value()`).
+    /// The resolver only keeps a getter target for this site.
+    pub accessor_read: bool,
     pub line: usize,
     pub column: usize,
 }
@@ -657,6 +660,35 @@ impl WalkContext {
         );
     }
 
+    /// Buffers a TypeScript/JavaScript property read that may invoke a getter.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn add_accessor_read_edge(
+        &mut self,
+        owner_index: usize,
+        ref_name: &str,
+        receiver_name: Option<&str>,
+        raw_text: Option<&str>,
+        line: usize,
+        column: usize,
+    ) {
+        self.add_name_edge(NameEdge {
+            ref_kind: GraphEdgeKind::Calls,
+            owner_index,
+            ref_name: ref_name.to_owned(),
+            receiver_name: receiver_name.map(str::to_owned),
+            raw_text: raw_text.map(str::to_owned),
+            bound_type: None,
+            bound_until: None,
+            scope_end: None,
+            is_type_binding: false,
+            arity: None,
+            constructs: Constructs::None,
+            accessor_read: true,
+            line,
+            column,
+        });
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn add_call_site(
         &mut self,
@@ -681,6 +713,7 @@ impl WalkContext {
             is_type_binding: false,
             arity,
             constructs,
+            accessor_read: false,
             line,
             column,
         });
@@ -720,6 +753,7 @@ impl WalkContext {
             is_type_binding: false,
             arity: None,
             constructs: Constructs::None,
+            accessor_read: false,
             line,
             column,
         });
@@ -849,6 +883,7 @@ impl WalkContext {
             is_type_binding: false,
             arity: None,
             constructs: Constructs::None,
+            accessor_read: false,
             line,
             column,
         });
@@ -880,6 +915,7 @@ impl WalkContext {
             is_type_binding: false,
             arity: None,
             constructs: Constructs::None,
+            accessor_read: false,
             line,
             column,
         });
@@ -1023,6 +1059,7 @@ mod tests {
                 is_type_binding: false,
                 arity: Some(2),
                 constructs: Constructs::None,
+                accessor_read: false,
                 line: 7,
                 column: 11,
             }

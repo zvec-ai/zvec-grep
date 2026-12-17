@@ -257,7 +257,7 @@ impl SymbolIndex {
             if metadata.is_conditional {
                 index.conditional_entities.insert(entity_id.clone());
             }
-            let Some(name) = metadata.symbol_name else {
+            let Some(name) = metadata.symbol_name.clone() else {
                 continue;
             };
             let qualified_name = match &metadata.scope {
@@ -269,6 +269,7 @@ impl SymbolIndex {
             let is_csharp = metadata
                 .language
                 .is_some_and(|language| language.as_str() == "csharp");
+            let is_getter = javascript_getter_entity(&metadata, signature, &name);
             let entry = NameIndexEntry {
                 entity_id: entity_id.clone(),
                 file_id: file_id.get(),
@@ -287,6 +288,7 @@ impl SymbolIndex {
                         && signature.is_some_and(|signature| {
                             csharp_constructor_signature(signature, &name)
                         })),
+                is_getter,
                 is_csharp_struct: is_csharp
                     && metadata.declares_type
                     && signature.is_some_and(csharp_struct_signature),
@@ -341,6 +343,7 @@ impl SymbolIndex {
                     is_exported: metadata.is_exported,
                     arity,
                     is_declaration: metadata.is_declaration,
+                    is_getter,
                 },
             );
         }
@@ -356,6 +359,35 @@ impl SymbolIndex {
     }
 }
 
+/// Whether a TypeScript/JavaScript entity is an accessor getter.
+fn javascript_getter_entity(
+    metadata: &crate::domain::CodeMetadata,
+    signature: Option<&str>,
+    name: &str,
+) -> bool {
+    metadata
+        .language
+        .is_some_and(|language| matches!(language.as_str(), "typescript" | "javascript"))
+        && metadata.symbol_type == Some(SymbolType::Function)
+        && signature.is_some_and(|signature| javascript_getter_signature(signature, name))
+}
+
+/// Whether a JavaScript/TypeScript signature declares an accessor getter for
+/// `name`: `get value()` or `public get value()`. A plain `get()` method has no
+/// word before the name and is not an accessor.
+fn javascript_getter_signature(signature: &str, name: &str) -> bool {
+    let head = signature
+        .split(['(', '<'])
+        .next()
+        .unwrap_or_default()
+        .trim();
+    let mut words = head.split_whitespace().collect::<Vec<_>>();
+    let Some(last) = words.pop() else {
+        return false;
+    };
+    last == name && words.contains(&"get")
+}
+
 /// The parameter list a signature states, normalized for comparison: the
 /// function declarator's own parentheses, one uniform spelling for whitespace
 /// and for the spacing around `*` and `&`, and each parameter's type only.
@@ -364,7 +396,7 @@ impl SymbolIndex {
 /// `requires(...)` — are not the parameter list, and a list this function
 /// cannot place returns `None`, so an entity without that evidence never
 /// stands in for one that has it.
-fn parameter_evidence(signature: Option<&str>) -> Option<String> {
+pub(crate) fn parameter_evidence(signature: Option<&str>) -> Option<String> {
     let signature = signature?;
     let (start, end) = outer_parameter_group(signature)?;
     let mut parameters = Vec::new();
@@ -383,6 +415,46 @@ fn parameter_evidence(signature: Option<&str>) -> Option<String> {
     }
     parameters.push(normalize_parameter(&signature[begin..end]));
     Some(parameters.join(","))
+}
+
+/// The member qualifiers a signature states after its parameter list:
+/// `const`, `volatile`, `&` and `&&` are part of a member's identity, so
+/// `void f(int) const` and `void f(int)` are two members of one class and the
+/// body of one never overrides the other.
+///
+/// Spacing is not evidence, so `const&` and `const &` state the same qualifiers
+/// and `&&` stays distinct from `&`.
+///
+/// A signature whose parameter list cannot be placed yields `None`, which a
+/// comparison treats as absent evidence rather than as "unqualified".
+pub(crate) fn qualifier_evidence(signature: Option<&str>) -> Option<String> {
+    let signature = signature?;
+    let (_, end) = outer_parameter_group(signature)?;
+    let mut qualifiers = Vec::new();
+    for token in signature[end..].split(|character: char| {
+        character.is_whitespace()
+            || matches!(
+                character,
+                '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | '=' | ',' | ';' | ':'
+            )
+    }) {
+        // A token that carries the reference qualifier writes it joined to the
+        // word (`const&`) as often as apart (`const &`); each `&` is one
+        // qualifier of its own, so `&&` never collapses into `&`.
+        for part in token.split_inclusive('&') {
+            match part.strip_suffix('&') {
+                Some(word) => {
+                    if matches!(word, "const" | "volatile") {
+                        qualifiers.push(word);
+                    }
+                    qualifiers.push("&");
+                }
+                None if matches!(part, "const" | "volatile") => qualifiers.push(part),
+                None => {}
+            }
+        }
+    }
+    Some(qualifiers.join(" "))
 }
 
 /// The span between the parentheses of the function declarator's parameter
@@ -1533,5 +1605,55 @@ mod parameter_evidence_tests {
         assert_eq!(evidence("void f(const Foo* bar);"), "const Foo*");
         assert_eq!(evidence("void f(std::string s);"), "std::string");
         assert_eq!(evidence("void f(Foo<Bar> baz);"), "Foo<Bar>");
+    }
+}
+
+#[cfg(test)]
+mod qualifier_evidence_tests {
+    use super::qualifier_evidence;
+
+    fn evidence(signature: &str) -> String {
+        qualifier_evidence(Some(signature)).expect("signature states a parameter list")
+    }
+
+    #[test]
+    fn the_same_qualifiers_pair_across_spellings() {
+        // The declaration and the body it pairs with may be formatted
+        // differently; the qualifiers are what they state together.
+        let plain = evidence("void f(int)");
+        assert_eq!(plain, "");
+        assert_eq!(evidence("void f(int) const;"), "const");
+        assert_eq!(evidence("void f(int) const {}"), "const");
+        assert_eq!(
+            evidence("void f(int) const&"),
+            evidence("void f(int) const &")
+        );
+        assert_eq!(evidence("void f(int) volatile"), "volatile");
+    }
+
+    #[test]
+    fn a_reference_qualifier_is_not_the_other() {
+        // `&` and `&&` select different overloads, so the two never pair.
+        assert_ne!(evidence("void f(int) &"), evidence("void f(int) &&"));
+        assert_eq!(evidence("void f(int) &&"), "& &");
+        assert_ne!(evidence("void f(int) const&"), evidence("void f(int) &"));
+        assert_ne!(evidence("void f(int) const"), evidence("void f(int)"));
+    }
+
+    #[test]
+    fn a_trailing_clause_is_not_a_qualifier() {
+        // `noexcept` and a return type follow the qualifiers; neither makes a
+        // plain member look qualified.
+        assert_eq!(evidence("void f(int) noexcept"), "");
+        assert_eq!(evidence("auto f(int) const -> int"), "const");
+        assert_eq!(evidence("void f(int) const noexcept(true)"), "const");
+    }
+
+    #[test]
+    fn an_unplaceable_parameter_list_states_nothing() {
+        // Absent evidence is not "unqualified": a signature the reader cannot
+        // place leaves the pair to the parameter count alone.
+        assert_eq!(qualifier_evidence(Some("no parameter list")), None);
+        assert_eq!(qualifier_evidence(None), None);
     }
 }
