@@ -84,7 +84,7 @@ pub use path_lookup::{write_path_lookup_result, write_path_lookup_with_terminals
 pub use render::{
     HelpTopicError, help_text, print_help, write_context_result, write_context_status,
     write_context_status_with_options, write_context_with_options, write_file_paths,
-    write_index_incompatible_error, write_relationships, write_warning,
+    write_index_incompatible_error, write_relationships, write_rg_index_result, write_warning,
 };
 
 #[derive(Debug, Parser)]
@@ -108,7 +108,7 @@ pub enum CommandLine {
     Callers(RelationshipArgs),
     /// Show persisted outgoing call sites for a symbol.
     Callees(RelationshipArgs),
-    /// Build, rebuild, or drop the workspace index.
+    /// Manage the workspace index or an optional Git revision index.
     Index(IndexArgs),
     /// Show workspace and index status.
     Status(StatusArgs),
@@ -716,6 +716,11 @@ pub use zg_engine::api::relationships::Direction;
 #[derive(Debug, Args)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct IndexArgs {
+    /// Manage a separate index for Git revision searches.
+    #[arg(long)]
+    pub rg: bool,
+    #[arg(long = "rev", value_name = "REV", requires = "rg", conflicts_with = "drop", value_parser = parse_revision)]
+    pub revision: Option<String>,
     #[command(flatten)]
     pub fts: FtsArgs,
     /// Keep the requested filters unchanged even in code-dominant workspaces.
@@ -765,6 +770,28 @@ pub struct IndexArgs {
     /// Exclude formats inferred from file names, taking precedence over included formats.
     #[arg(short = 'T', long = "type-not", value_name = "FORMAT")]
     pub excluded_file_types: Vec<String>,
+}
+
+impl IndexArgs {
+    fn has_workspace_build_options(&self) -> bool {
+        self.rebuild
+            || self.index_dir.is_some()
+            || self.graph.is_some()
+            || self.no_auto_code_filter
+            || self.reset_paths
+            || self.embedding.is_some()
+            || !self.fts.is_empty()
+            || self.model_cache.is_some()
+            || self.device.is_some()
+            || self.api_key.is_some()
+            || self.endpoint.is_some()
+            || self.embedding_concurrency.is_some()
+            || self.allow_remote
+            || self.debug
+            || !self.files.is_empty()
+            || !self.file_types.is_empty()
+            || !self.excluded_file_types.is_empty()
+    }
 }
 
 #[derive(Debug, Args)]
@@ -864,6 +891,11 @@ pub enum CliPlan {
         operation: IndexOperation,
         output: OutputOptions,
     },
+    RgIndex {
+        root: PathBuf,
+        home: Option<PathBuf>,
+        operation: RgIndexOperation,
+    },
     Status {
         mode: ClientMode,
         home: Option<PathBuf>,
@@ -905,6 +937,12 @@ pub enum WorkspaceStatus {
 pub enum IndexOperation {
     Build(Box<IndexOptions>),
     Drop(InfoOptions),
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum RgIndexOperation {
+    Build { revision: String },
+    Drop,
 }
 
 #[derive(Debug)]
@@ -958,6 +996,8 @@ pub enum CliError {
     InvalidModifiedRange,
     #[error("zg --index --drop cannot be combined with indexing options")]
     DropWithIndexOptions,
+    #[error("zg --index --rg cannot be combined with workspace indexing options")]
+    RgWithIndexOptions,
     #[error("use `zg --server --stdio` or choose one of: on, off, status, run")]
     MissingServerAction,
     #[error("--stdio cannot be combined with a server action")]
@@ -1700,6 +1740,9 @@ fn query_plan(mut args: QueryArgs, current_dir: PathBuf) -> Result<CliPlan, CliE
     request.limit = args.limit;
     if request.rg {
         request.revision = args.revision;
+        if request.revision.is_some() {
+            request.revision_home.clone_from(&home);
+        }
         request.rg_options.modified_after_epoch_ms = args.modified_after;
         request.rg_options.modified_before_epoch_ms = args.modified_before;
     }
@@ -1772,10 +1815,27 @@ fn parse_revision(value: &str) -> Result<String, String> {
 }
 
 fn index_plan(mut args: IndexArgs, current_dir: &Path) -> Result<CliPlan, CliError> {
+    let root = resolve_from(current_dir, args.root.as_deref());
+    if args.rg {
+        if args.has_workspace_build_options() {
+            return Err(CliError::RgWithIndexOptions);
+        }
+        let operation = if args.drop {
+            RgIndexOperation::Drop
+        } else {
+            RgIndexOperation::Build {
+                revision: args.revision.unwrap_or_else(|| "HEAD".to_owned()),
+            }
+        };
+        return Ok(CliPlan::RgIndex {
+            root,
+            home: args.home,
+            operation,
+        });
+    }
     args.model_cache = args
         .model_cache
         .map(|path| resolve_from(current_dir, Some(&path)));
-    let root = resolve_from(current_dir, args.root.as_deref());
     let mode = resolve_client_mode(args.mode)?;
     let home = args.home.clone();
     let output = OutputOptions {
@@ -1784,24 +1844,7 @@ fn index_plan(mut args: IndexArgs, current_dir: &Path) -> Result<CliPlan, CliErr
         ..OutputOptions::default()
     };
     if args.drop {
-        if args.rebuild
-            || args.index_dir.is_some()
-            || args.graph.is_some()
-            || args.no_auto_code_filter
-            || args.reset_paths
-            || args.embedding.is_some()
-            || !args.fts.is_empty()
-            || args.model_cache.is_some()
-            || args.device.is_some()
-            || args.api_key.is_some()
-            || args.endpoint.is_some()
-            || args.embedding_concurrency.is_some()
-            || args.allow_remote
-            || args.debug
-            || !args.files.is_empty()
-            || !args.file_types.is_empty()
-            || !args.excluded_file_types.is_empty()
-        {
+        if args.has_workspace_build_options() {
             return Err(CliError::DropWithIndexOptions);
         }
         return Ok(CliPlan::Index {
@@ -2021,7 +2064,7 @@ pub fn parse_modified_time(value: &str) -> Result<u64, String> {
 mod tests {
     use super::{
         Cli, CliError, CliPlan, CommandLine, ConfigAction, ConfigArgs, FileFormat, FtsAction,
-        IndexOperation, QueryFilter, parse_byte_size, parse_modified_time,
+        IndexOperation, QueryFilter, RgIndexOperation, parse_byte_size, parse_modified_time,
     };
     use std::{ffi::OsString, path::PathBuf};
 
@@ -2030,6 +2073,52 @@ mod tests {
             .expect("parse")
             .into_plan(std::env::temp_dir())
             .expect("plan")
+    }
+
+    #[test]
+    fn rg_index_management_is_separate_from_workspace_indexing() {
+        let CliPlan::RgIndex {
+            root, operation, ..
+        } = plan(&["zg", "--index", "--rg"])
+        else {
+            panic!("rg index")
+        };
+        assert_eq!(root, std::env::temp_dir());
+        assert_eq!(
+            operation,
+            RgIndexOperation::Build {
+                revision: "HEAD".into()
+            }
+        );
+        for mode in ["direct", "server", "auto"] {
+            let CliPlan::RgIndex {
+                root,
+                home,
+                operation,
+            } = plan(&[
+                "zg", "--mode", mode, "--index", "--rg", "--rev", "HEAD~2", "repo", "--home",
+                "custom",
+            ])
+            else {
+                panic!("rg index")
+            };
+            assert_eq!(home, Some(PathBuf::from("custom")));
+            assert_eq!(root, std::env::temp_dir().join("repo"));
+            assert_eq!(
+                operation,
+                RgIndexOperation::Build {
+                    revision: "HEAD~2".into()
+                }
+            );
+            assert!(matches!(
+                plan(&["zg", "--index", "--rg", "--drop", "--mode", mode, "repo", "--home", "custom"]),
+                CliPlan::RgIndex {
+                    operation: RgIndexOperation::Drop,
+                    home: Some(home),
+                    ..
+                } if home == std::path::Path::new("custom")
+            ));
+        }
     }
 
     #[test]
@@ -2042,6 +2131,7 @@ mod tests {
                 ..
             } = plan(&[
                 "zg", "--mode", mode, "--rg", "--rev", "HEAD~1", "-F", "-i", "foo.rs", "src",
+                "--home", "custom",
             ])
             else {
                 panic!("rg query")
@@ -2052,6 +2142,7 @@ mod tests {
                 request.rg && request.rg_options.fixed_strings && request.rg_options.ignore_case
             );
             assert_eq!(request.revision.as_deref(), Some("HEAD~1"));
+            assert_eq!(request.revision_home, Some(PathBuf::from("custom")));
             assert_eq!(request.query.as_deref(), Some("foo.rs"));
             assert_eq!(request.rg_paths, [PathBuf::from("src")]);
         }
@@ -2061,10 +2152,13 @@ mod tests {
         };
         assert_eq!(request.revision.as_deref(), Some("main"));
         assert_eq!(request.queries, ["--rev"]);
-        let CliPlan::Query { request, .. } = plan(&["zg", "--rg", "--", "--rev"]) else {
+        let CliPlan::Query { request, .. } =
+            plan(&["zg", "--rg", "--home", "custom", "--", "--rev"])
+        else {
             panic!("ordinary rg query")
         };
         assert!(request.revision.is_none());
+        assert!(request.revision_home.is_none());
         assert_eq!(request.query.as_deref(), Some("--rev"));
     }
 
@@ -2073,6 +2167,8 @@ mod tests {
         for args in [
             vec!["zg", "--rev", "HEAD", "needle"],
             vec!["zg", "--index", "--rev", "HEAD"],
+            vec!["zg", "--index", "--rg", "--drop", "--rev", "HEAD"],
+            vec!["zg", "--index", "--rg", "--rev="],
             vec!["zg", "--rg", "--rev=", "needle"],
             vec!["zg", "--rg", "needle", "--rev"],
             vec!["zg", "--rg", "--rev=--help", "needle"],
@@ -2085,6 +2181,29 @@ mod tests {
             cli.into_plan(std::env::temp_dir()),
             Err(CliError::FilesWithRevision)
         ));
+    }
+
+    #[test]
+    fn reject_workspace_build_options_with_rg_index() {
+        for flags in [
+            vec!["--embedding", "model"],
+            vec!["--index-dir", "tmp"],
+            vec!["--rebuild"],
+            vec!["--drop", "--graph"],
+            vec!["--fts-filter", "lowercase"],
+            vec!["-g", "*.rs"],
+            vec!["--max-depth", "0"],
+        ] {
+            let args = [vec!["zg", "--index", "--rg"], flags].concat();
+            let cli = Cli::try_parse_from(&args).expect("parse");
+            assert!(
+                matches!(
+                    cli.into_plan(std::env::temp_dir()),
+                    Err(CliError::RgWithIndexOptions)
+                ),
+                "{args:?}"
+            );
+        }
     }
 
     #[test]

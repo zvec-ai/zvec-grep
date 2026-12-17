@@ -3,7 +3,7 @@
 pub(crate) mod extracted;
 pub(crate) mod files;
 mod matches;
-mod revision;
+pub(crate) mod revision;
 pub(crate) mod types;
 
 use std::{

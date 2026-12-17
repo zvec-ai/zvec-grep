@@ -5,7 +5,7 @@ use std::{collections::BTreeSet, path::Path};
 use gix::{ObjectId, ThreadSafeRepository};
 use rayon::prelude::*;
 
-use super::{LexicalMatch, RevisionQuery, Worker, git, path_error};
+use super::{LexicalMatch, RevisionQuery, Worker, git, index, path_error};
 use crate::{EngineError, EngineResult};
 
 pub(super) struct Revision {
@@ -46,7 +46,7 @@ fn object_error(error: impl std::fmt::Display) -> EngineError {
     EngineError::storage_failure(format!("cannot read Git object: {error}"))
 }
 
-type File = (String, ObjectId);
+pub(super) type File = (String, ObjectId);
 
 // A gitlink points at a commit in another repository. Check the mode of
 // each intermediate component before opening it, even for explicit paths.
@@ -142,7 +142,7 @@ fn select(
     Ok(files)
 }
 
-fn scan(
+pub(super) fn scan(
     repo: &gix::Repository,
     query: &RevisionQuery<'_>,
     worker: &mut Worker,
@@ -168,14 +168,39 @@ pub(super) fn search(
     tree: &str,
     threads: usize,
     query: &RevisionQuery<'_>,
-) -> EngineResult<Vec<LexicalMatch>> {
-    const BATCH: usize = 64;
+) -> EngineResult<(&'static str, Vec<LexicalMatch>)> {
     let id = ObjectId::from_hex(tree.as_bytes()).map_err(object_error)?;
     let local = repo.to_thread_local();
     let files = select(&local, id, query)?;
+    // Keep Git authoritative for names, modes, filters and path diagnostics.
+    // A narrow lookup already avoids almost all object reads.
+    let whole_tree = query.paths.is_empty() || query.roots().any(|p| p.as_os_str().is_empty());
+    if whole_tree && query.globs.is_none() && query.types.is_none() {
+        match index::search(repo, tree, threads, query, &files) {
+            Ok(Some(result)) => return Ok(result),
+            Ok(None) => {}
+            Err(error) if error.code() == EngineError::CANCELLED => return Err(error),
+            Err(error) => {
+                tracing::debug!(%error, "rg index unavailable, scanning Git blobs");
+                query
+                    .truncated
+                    .store(false, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
+    Ok(("gix", scan_files(repo, query, threads, &files)?))
+}
+
+fn scan_files(
+    repo: &ThreadSafeRepository,
+    query: &RevisionQuery<'_>,
+    threads: usize,
+    files: &[File],
+) -> EngineResult<Vec<LexicalMatch>> {
+    const BATCH: usize = 64;
     let workers = threads.min(files.len().div_ceil(BATCH)).clamp(1, 64);
     if workers == 1 {
-        return scan(&local, query, &mut query.worker(), &files);
+        return scan(&repo.to_thread_local(), query, &mut query.worker(), files);
     }
 
     // Share the object store. Each worker owns its decoder and rg searcher.

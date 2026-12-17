@@ -26,6 +26,20 @@ use zg_engine::api::context::{
 
 use crate::{WorkspaceStatus, highlight::highlight_ranges, output_path, theme::StatusTheme};
 
+/// Prints the counts for one successful revision build.
+/// # Errors
+/// Returns the underlying writer error.
+pub fn write_rg_index_result(
+    mut writer: impl Write,
+    result: &zg_engine::api::index::RgIndexResult,
+) -> io::Result<()> {
+    writeln!(
+        writer,
+        "Indexed Git tree {} for rg ({} files, {} reused blobs, {} new blob bytes, {} trees)",
+        result.tree, result.files, result.reused, result.new_blob_bytes, result.retained_trees
+    )
+}
+
 /// Writes a warning with a trailing blank line, highlighting its label and commands.
 /// # Errors
 /// Returns the underlying writer error.
@@ -455,7 +469,7 @@ Relationships:
   --callees      Show outgoing call sites for a symbol
 
 Management:
-  --index        Build, rebuild, or drop the workspace index
+  --index        Manage the workspace index or a separate Git revision index
   --status       Show workspace and index status
   --config       Configure provider credentials, embedding models, and FTS defaults
   --auth         Manage Workspace Remote Embedding authorization
@@ -474,7 +488,8 @@ Examples:
   zg "where authentication is validated"
   zg --fts "AuthService"
   zg --rg -F "AuthService" src
-  zg --rg --rev HEAD -Fi "AuthService" src
+  zg --index --rg --rev HEAD
+  zg --rg --rev HEAD -Fi "AuthService"
   zg --rg --files src -g '*.ts'
   zg --index --embedding local/potion-code-16m-v2
   zg --status
@@ -600,8 +615,10 @@ File filters:
 Managed --rg uses the embedded Rust regex engine (--engine default).
 By default --rg searches current files, including uncommitted changes.
 At a Git repository root, use --rev <rev> to search the regular files tracked
-at a commit, including hidden and ignored files. All modes read local Git objects
-without changing the working tree. Paths, globs and file types narrow the search.
+at a commit, including hidden and ignored files. Paths, globs and file types
+narrow the search. All modes run locally without changing the working tree.
+Whole-tree searches can reuse a local index built with zg --index --rg.
+Narrow paths, globs, type filters and cache misses read Git objects directly.
 --rev conflicts with --files, --follow, --ignore-file and modification time filters.
 
 Matching: -F, -i/-s/-S, -w/-x, -v, -U, --multiline-dotall, --crlf, -a.
@@ -630,6 +647,17 @@ const INDEX_HELP: &str = r"Usage:
   zg --index [root] [options]
   zg --index [root] --rebuild [options]
   zg --index [root] --drop
+  zg --index --rg [--rev <rev>] [root]
+  zg --index --rg --drop [root]
+
+Git revision search:
+  --rg builds a separate local index for a Git repository root. The revision
+  defaults to HEAD. Up to three trees share cached file contents. Use --home
+  or ZVEC_GREP_HOME to override the default ~/.zvec-grep location.
+  Keep this directory private. It contains unencrypted file contents.
+  Use zg --rg --rev <rev> to search. Plain zg --rg still reads working files.
+  --rg --drop removes the revision indexes for this repository only.
+  Both operations run locally in all client modes and require no models.
 
 Index options:
   --index-dir <DIR>                 Save the full workspace storage directory
