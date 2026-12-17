@@ -321,6 +321,46 @@ mod tests {
     }
 
     #[test]
+    fn fallback_checks_raw_directory_bytes_before_counting_skips() -> EngineResult<()> {
+        let oid = "a".repeat(40);
+        let dir = "src/a\u{fffd}";
+        let mut listing = format!("100644 blob {oid}\t{dir}/ok.rs\0").into_bytes();
+        listing.extend_from_slice(format!("100644 blob {oid}\tsrc/a").as_bytes());
+        listing.extend_from_slice(b"\xff/other.rs\0");
+        let mut inside = format!("100644 blob {oid}\t{dir}/inside").into_bytes();
+        inside.extend_from_slice(b"\xff.rs\0");
+
+        let requested = PathBuf::from(format!("{dir}/"));
+        // With both roots, the raw sibling is below src/ but exceeds its depth limit.
+        for paths in [vec![requested.clone()], vec!["src/".into(), requested]] {
+            let mut request = LexicalSearchRequest {
+                paths,
+                ..LexicalSearchRequest::default()
+            };
+            request.options.max_depth = Some(1);
+            let query = RevisionQuery::new(Path::new("."), &request, &["needle".into()])?;
+            assert_eq!(
+                parse_files(&listing, &query)?,
+                [(PathBuf::from(format!("{dir}/ok.rs")), oid.clone())]
+            );
+            assert_eq!(
+                query
+                    .skipped_non_utf8_paths
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                0
+            );
+
+            // An invalid filename in the requested directory still counts off Unix.
+            assert_eq!(parse_files(&inside, &query)?.len(), usize::from(cfg!(unix)));
+            assert_eq!(
+                query.skipped_non_utf8_paths.into_inner(),
+                usize::from(cfg!(not(unix)))
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn reads_original_bytes_from_the_resolved_tree() -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
         let root = dir.path();

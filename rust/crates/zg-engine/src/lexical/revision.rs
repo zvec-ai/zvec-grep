@@ -116,7 +116,7 @@ impl<'a> RevisionQuery<'a> {
         check_cancelled(self.request)
     }
 
-    fn matching_root(&self, path: &Path) -> Option<&Path> {
+    fn matching_root(&self, name: &[u8]) -> Option<&Path> {
         if self.paths.is_empty() {
             return Some(Path::new(""));
         }
@@ -124,28 +124,32 @@ impl<'a> RevisionQuery<'a> {
         self.paths
             .iter()
             .filter(|(prefix, directory, _)| {
-                path.starts_with(prefix) && (!directory || path != prefix)
+                // Git always separates components with '/'. Compare the original bytes
+                // before a lossy conversion can alias an invalid byte to a literal U+FFFD.
+                let mut parts = name.split(|&byte| byte == b'/');
+                prefix
+                    .iter()
+                    .all(|part| parts.next() == Some(part.as_encoded_bytes()))
+                    && (!directory || parts.next().is_some())
             })
             .map(|(prefix, ..)| prefix.as_path())
             .max_by_key(|prefix| prefix.as_os_str().len())
     }
 
     fn selected_path<'b>(&self, name: &'b [u8]) -> Option<&'b Path> {
+        let root = self.matching_root(name)?;
         // Unix can borrow arbitrary Git path bytes. Elsewhere, only use a
         // lossy view to decide whether an unrepresentable path merits a warning.
         if let Ok(path) = name.to_path() {
-            return self.accepts(path).then_some(path);
+            return self.accepts(path, root).then_some(path);
         }
-        if self.accepts(&name.to_path_lossy()) {
+        if self.accepts(&name.to_path_lossy(), root) {
             self.skipped_non_utf8_paths.fetch_add(1, Ordering::Relaxed);
         }
         None
     }
 
-    fn accepts(&self, path: &Path) -> bool {
-        let Some(root) = self.matching_root(path) else {
-            return false;
-        };
+    fn accepts(&self, path: &Path, root: &Path) -> bool {
         // Like the filesystem walker, apply glob and type filters only below
         // the search root. An explicitly named file is itself a root.
         if path == root {
