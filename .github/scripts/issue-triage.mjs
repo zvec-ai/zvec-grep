@@ -130,13 +130,14 @@ export async function triage(github, { repo, payload }) {
       ...params,
       labels: [target],
     });
-    // If a maintainer chose a status during the write, undo only our addition.
+    // If a maintainer chose a status during the write, undo our addition.
     const conflict = labels.some(
       ({ name }) => name !== target && STATUSES.has(name) && !current.has(name),
     );
     if (conflict) {
       await removeLabel(issues, params, target);
-      return;
+      // Label events from closed issues are ignored, so /reopen must finish cleanup.
+      if (live.state !== "closed") return;
     }
   }
   // Replaying the original waiting event must not erase a later reminder.

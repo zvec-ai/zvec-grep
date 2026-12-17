@@ -136,6 +136,21 @@ test("the author can explicitly reopen a timed-out issue once", async () => {
   }
 });
 
+test("/reopen clears timeout labels while preserving a concurrent maintainer status", async () => {
+  for (const name of [ACCEPTED, BLOCKED]) {
+    const f = timedOutIssue();
+    const update = f.issues.update.bind(f.issues);
+    f.issues.update = async (params) => {
+      f.labels.add(name);
+      return update(params);
+    };
+
+    await f.run("created", reopen);
+    assert.equal(f.live.state, "open");
+    assert.deepEqual(f.labels, new Set(["bug", name]));
+  }
+});
+
 test("ordinary replies and mentions of the command leave closed issues alone", async () => {
   const f = timedOutIssue();
   for (const body of [
