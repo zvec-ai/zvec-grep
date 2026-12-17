@@ -15,6 +15,7 @@ mod preprocessor;
 pub(crate) mod service;
 pub(crate) mod setup;
 pub(crate) mod storage;
+mod token_chunks;
 
 #[cfg(test)]
 mod resolution_tests;

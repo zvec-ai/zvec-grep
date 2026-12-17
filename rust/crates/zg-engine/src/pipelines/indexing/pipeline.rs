@@ -42,8 +42,8 @@ use crate::{
     },
     file_selection::ScanPolicy,
     models::{
-        EmbeddingConcurrencyDefaults, EmbeddingOptions, EmbeddingPrepareOptions, ModelError,
-        ModelRuntimeLease,
+        EmbeddingConcurrencyDefaults, EmbeddingOptions, EmbeddingPrepareOptions, IndexChunker,
+        ModelError, ModelRuntimeLease,
     },
     storage::types::IndexedFragment,
     utils::{collapse_whitespace, sha256_hex},
@@ -51,7 +51,7 @@ use crate::{
 
 use super::{
     graph_assembly, input_budget::index_chunk_options, model_progress, storage::IndexStorage,
-    supports_text_indexing,
+    supports_text_indexing, token_chunks,
 };
 
 const MAX_SKIPPED_FILE_SAMPLES: usize = 20;
@@ -69,6 +69,10 @@ const EMBEDDING_SUCCESS_STREAK_MIN: usize = 4;
 #[async_trait]
 pub(crate) trait IndexEmbeddingRuntime: Send + Sync {
     fn info(&self) -> &EmbeddingModelInfo;
+
+    fn index_chunker(&self) -> Option<&dyn IndexChunker> {
+        None
+    }
 
     fn concurrency_defaults(&self) -> EmbeddingConcurrencyDefaults;
 
@@ -92,6 +96,10 @@ pub(crate) trait IndexEmbeddingRuntime: Send + Sync {
 
 #[async_trait]
 impl IndexEmbeddingRuntime for ModelRuntimeLease {
+    fn index_chunker(&self) -> Option<&dyn IndexChunker> {
+        self.index_chunker()
+    }
+
     fn batch_concurrency(&self, requested: Option<usize>) -> Option<usize> {
         self.index_batch_concurrency(requested)
     }
@@ -679,6 +687,8 @@ struct PreparedFragment {
     model: String,
     entity_id: EntityId,
     fragment_id: FragmentId,
+    /// Upper bound on the number of rows after padding to this input's length.
+    batch_limit: usize,
     embedding_content: Vec<Content>,
     fts_text: String,
 }
@@ -688,6 +698,23 @@ struct PreparedFile {
     entities: Vec<Entity>,
     fragments: Vec<PreparedFragment>,
     graph: FileGraphResult,
+}
+
+impl PreparedFile {
+    fn requires_sub_batches(&self, maximum: usize) -> bool {
+        self.fragments.len() > maximum || self.fragments.iter().any(|f| f.batch_limit < maximum)
+    }
+}
+
+enum PrepareError {
+    File(EngineError),
+    Model(EngineError),
+}
+
+impl From<EngineError> for PrepareError {
+    fn from(value: EngineError) -> Self {
+        Self::File(value)
+    }
 }
 
 enum PreparedCandidate {
@@ -772,9 +799,16 @@ async fn index_candidates_inner<'context>(
         );
         let prepare_started = Instant::now();
         let prepared = if let Some(error) = candidate.scanned.detection_error.take() {
-            Err(error)
+            Err(PrepareError::File(error))
         } else {
-            prepare_candidate(context, &mut operation.extraction, control, &candidate).await
+            prepare_candidate(
+                context,
+                &mut operation.extraction,
+                &mut operation.model_prepared,
+                control,
+                &candidate,
+            )
+            .await
         };
         operation
             .timings
@@ -804,10 +838,11 @@ async fn index_candidates_inner<'context>(
                 );
                 continue;
             }
-            Err(error) if error.code() == EngineError::CANCELLED => {
+            Err(PrepareError::Model(error)) => return Err(error),
+            Err(PrepareError::File(error)) if error.code() == EngineError::CANCELLED => {
                 return Err(error);
             }
-            Err(error) => {
+            Err(PrepareError::File(error)) => {
                 let file = candidate.scanned.to_record()?;
                 let reason = mark_file_failed(context.storage, &file, "prepare", &error)?;
                 record_file_failed(&mut stats, &file, &reason);
@@ -836,7 +871,7 @@ async fn index_candidates_inner<'context>(
             continue;
         }
 
-        if prepared.fragments.len() > max_batch_size {
+        if prepared.requires_sub_batches(max_batch_size) {
             if !current_batch.is_empty() {
                 ensure_model_prepared(context, &mut operation.model_prepared).await?;
                 push_embedding(
@@ -1112,9 +1147,10 @@ async fn extract_candidate(
 async fn prepare_candidate(
     context: &IndexingContext<'_>,
     extraction: &mut ExtractionOperation<'_>,
+    model_prepared: &mut bool,
     control: &TaskControl,
     candidate: &IndexCandidate,
-) -> Result<PreparedCandidate, EngineError> {
+) -> Result<PreparedCandidate, PrepareError> {
     let source = read_source(context.scanner, control, &candidate.scanned.discovered).await?;
 
     let mut file = candidate.scanned.to_record()?;
@@ -1164,24 +1200,14 @@ async fn prepare_candidate(
             return Ok(skipped_candidate(file));
         }
     };
-    let bound = bind_indexed_entities(&file, extracted.fragments)?;
-    let owners = bound
-        .entities
-        .iter()
-        .map(|entity| {
-            Ok((
-                entity.id().clone(),
-                model_for_content(context, entity.content().kind())?
-                    .info()
-                    .model()
-                    .reference(),
-            ))
-        })
-        .collect::<Result<HashMap<_, _>, EngineError>>()?;
-    let mut fragments = prepare_fragments(&bound.entities, chunk_options.max_chunk_chars)?;
-    for fragment in &mut fragments {
-        fragment.model = owners[&fragment.entity_id].clone();
-    }
+    let (bound, fragments) = prepare_indexed_fragments(
+        context,
+        model_prepared,
+        &file,
+        extracted.fragments,
+        chunk_options.max_chunk_chars,
+    )
+    .await?;
     // A store without graph storage rejects any non-empty graph write, so the
     // walk-time graph is only assembled when the store would accept it.
     let graph = if context.storage.graph_enabled() {
@@ -1206,6 +1232,65 @@ async fn prepare_candidate(
         fragments,
         graph,
     })))
+}
+
+async fn prepare_indexed_fragments(
+    context: &IndexingContext<'_>,
+    model_prepared: &mut bool,
+    file: &FileRecord,
+    mut entities: Vec<ExtractedEntity>,
+    mut max_chars: Option<usize>,
+) -> Result<(BoundEntities, Vec<PreparedFragment>), PrepareError> {
+    let mut batch_limits = None;
+    if let Some(chunker) = context.embedding_models[0].index_chunker()
+        && entities.iter().any(token_chunks::is_indexable)
+    {
+        ensure_model_prepared(context, model_prepared)
+            .await
+            .map_err(PrepareError::Model)?;
+        // Metadata uses a quarter of the character budget. Keep room for
+        // the body even at three UTF-8 bytes per UTF-16 metadata unit.
+        max_chars = Some(
+            max_chars
+                .unwrap_or(usize::MAX)
+                .min(chunker.max_padded_tokens()),
+        );
+        batch_limits = Some(token_chunks::refine(
+            &mut entities,
+            chunker,
+            max_chars,
+            context.signal.as_ref(),
+        )?);
+    }
+    let bound = bind_indexed_entities(file, entities)?;
+    let owners = bound
+        .entities
+        .iter()
+        .map(|entity| {
+            Ok((
+                entity.id().clone(),
+                model_for_content(context, entity.content().kind())?
+                    .info()
+                    .model()
+                    .reference(),
+            ))
+        })
+        .collect::<Result<HashMap<_, _>, EngineError>>()?;
+    let mut fragments = prepare_fragments(&bound.entities, max_chars)?;
+    if let Some(limits) = batch_limits {
+        if limits.len() != fragments.len() {
+            return Err(
+                EngineError::internal("Token counts do not match indexed fragments").into(),
+            );
+        }
+        for (fragment, limit) in fragments.iter_mut().zip(limits) {
+            fragment.batch_limit = limit;
+        }
+    }
+    for fragment in &mut fragments {
+        fragment.model = owners[&fragment.entity_id].clone();
+    }
+    Ok((bound, fragments))
 }
 
 /// Picks the language that owns walk-time graph collection for a source path.
@@ -1292,6 +1377,7 @@ fn prepare_fragments(
                 };
                 Ok(PreparedFragment {
                     model: String::new(),
+                    batch_limit: usize::MAX,
                     entity_id: entity.id().clone(),
                     fragment_id: fragment.id.clone(),
                     fts_text: lexical_text(&content, entity.metadata()),
@@ -1537,7 +1623,7 @@ async fn embed_prepared_files(
     progress: Option<IndexProgressReporter>,
 ) -> Result<EmbeddingBatchOutcome, ModelError> {
     let started = Instant::now();
-    if files.len() == 1 && files[0].fragments.len() > model.info().model().max_batch_size() {
+    if files.len() == 1 && files[0].requires_sub_batches(model.info().model().max_batch_size()) {
         let file = files.into_iter().next().expect("one prepared file");
         let outcome = match embed_file(
             &file.fragments,
@@ -1658,15 +1744,26 @@ async fn embed_file(
     let maximum = model.info().model().max_batch_size();
     let batch_signal = signal.map_or_else(CancellationToken::new, CancellationToken::child_token);
     let mut running = FuturesUnordered::new();
-    for (batch_index, fragments) in fragments.chunks(maximum).enumerate() {
+    let mut start = 0;
+    while start < fragments.len() {
+        let mut end = start;
+        let mut limit = maximum;
+        for fragment in &fragments[start..] {
+            limit = limit.min(fragment.batch_limit);
+            if end - start >= limit {
+                break;
+            }
+            end += 1;
+        }
         running.push(embed_fragment_batch(
-            batch_index * maximum,
-            fragments,
+            start,
+            &fragments[start..end],
             model,
             scheduler,
             Some(&batch_signal),
             progress.clone(),
         ));
+        start = end;
     }
 
     let mut batches = Vec::new();
@@ -3701,6 +3798,7 @@ mod tests {
 
     struct ConcurrentModel {
         info: EmbeddingModelInfo,
+        chunked: bool,
         batch_limit: Option<usize>,
         prepare_calls: AtomicUsize,
         prepare_failures: AtomicUsize,
@@ -3757,7 +3855,12 @@ mod tests {
 
     impl ConcurrentModel {
         fn new() -> Self {
+            Self::with_chunking(false)
+        }
+
+        fn with_chunking(chunked: bool) -> Self {
             Self {
+                chunked,
                 info: EmbeddingModelInfo::new(
                     crate::domain::model::ModelInfo::new(
                         "local".to_owned(),
@@ -3767,7 +3870,7 @@ mod tests {
                             crate::domain::ContentKind::Code,
                             crate::domain::ContentKind::Image,
                         ],
-                        1,
+                        if chunked { 2 } else { 1 },
                     )
                     .expect("valid model metadata"),
                     2,
@@ -3884,8 +3987,37 @@ mod tests {
         }
     }
 
+    // One token per UTF-8 byte. Exercise the complete indexing pipeline
+    // without loading a tokenizer or downloading model artifacts.
+    impl IndexChunker for ConcurrentModel {
+        fn max_padded_tokens(&self) -> usize {
+            8
+        }
+
+        fn split(
+            &self,
+            prefix: &str,
+            text: &str,
+            _: Option<&CancellationToken>,
+        ) -> Result<Vec<(std::ops::Range<usize>, usize)>, ModelError> {
+            let mut parts = Vec::new();
+            let mut start = 0;
+            while start < text.len() {
+                let end = text.floor_char_boundary(start + self.max_padded_tokens() - prefix.len());
+                assert!(end > start);
+                parts.push((start..end, prefix.len() + end - start));
+                start = end;
+            }
+            Ok(parts)
+        }
+    }
+
     #[async_trait]
     impl IndexEmbeddingRuntime for ConcurrentModel {
+        fn index_chunker(&self) -> Option<&dyn IndexChunker> {
+            self.chunked.then_some(self)
+        }
+
         fn info(&self) -> &EmbeddingModelInfo {
             &self.info
         }
@@ -3934,6 +4066,14 @@ mod tests {
             _options: EmbeddingOptions,
             _progress: Option<IndexProgressReporter>,
         ) -> Result<EmbeddingResult, ModelError> {
+            if self.chunked {
+                for input in contents {
+                    let [Content::Text(body) | Content::Code(body)] = input.as_slice() else {
+                        panic!("expected a single text input");
+                    };
+                    assert!(contents.len() * body.len() <= self.max_padded_tokens());
+                }
+            }
             self.calls.fetch_add(1, Ordering::AcqRel);
             if self
                 .transient_failures
@@ -4037,6 +4177,7 @@ mod tests {
             EntityId::new(FileId::new(91), &content, &Range::Full).expect("fixture entity ID");
         PreparedFragment {
             model: "local/test".to_owned(),
+            batch_limit: usize::MAX,
             fragment_id: FragmentId::new(&entity_id, ordinal),
             entity_id,
             embedding_content: vec![content],
@@ -4214,6 +4355,114 @@ mod tests {
         };
         assert!(error.contains("injected embedding failure"));
         assert_eq!(model.prepare_calls.load(Ordering::Acquire), 1);
+        assert_eq!(model.calls.load(Ordering::Acquire), 4);
+    }
+
+    #[tokio::test]
+    async fn token_chunks_keep_the_tail_and_replace_old_projections_on_update() {
+        let directory = tempdir().expect("workspace");
+        let path = directory.path().join("file.txt");
+        std::fs::write(&path, "12345678尾").expect("source");
+        let workspace = workspace(directory.path());
+        let scanner = RecordingScanner::new();
+        let storage = MemoryStorage::default();
+        let model = ConcurrentModel::with_chunking(true);
+        let context = IndexingContext {
+            workspace: &workspace,
+            storage: &storage,
+            scanner: &scanner,
+            extractor: &crate::extraction::ExtractionService::default(),
+            embedding_models: &[&model],
+            embedding_concurrency: None,
+            on_progress: None,
+            signal: None,
+            changes: &[],
+        };
+        model.prepare_failures.store(1, Ordering::Release);
+        let error = index_workspace(&context).await.expect_err("shared failure");
+        assert_eq!(error.code(), EngineError::STORAGE_FAILURE);
+        assert_eq!(storage.failed_markers.load(Ordering::Acquire), 0);
+        index_workspace(&context).await.expect("retry");
+        let file_id = storage.list_files().expect("files")[0].id();
+        {
+            let entries = storage.entries.lock().expect("entries");
+            let rows = &entries[&file_id];
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0].entity_id, rows[1].entity_id);
+            assert_eq!(rows[1].fragment_id, FragmentId::new(&rows[0].entity_id, 1));
+            assert_eq!(rows[1].fts_text.trim(), "尾");
+        }
+        assert_eq!(model.calls.load(Ordering::Acquire), 2);
+        index_workspace(&context).await.expect("unchanged");
+        assert_eq!(model.prepare_calls.load(Ordering::Acquire), 2);
+        std::fs::write(&path, "short").expect("replace");
+        index_workspace(&context).await.expect("update");
+        let entries = storage.entries.lock().expect("entries");
+        assert_eq!(entries[&file_id].len(), 1);
+        assert_eq!(entries[&file_id][0].fts_text.trim(), "short");
+    }
+
+    #[test]
+    fn token_chunks_skip_blank_windows_without_rewriting_the_source() {
+        let content = Content::Text(format!("x{}y", " ".repeat(20)));
+        let mut entity = ExtractedEntity {
+            source_range: Range::Full,
+            source_map: None,
+            content: content.clone(),
+            metadata: None,
+            fragments: vec![Range::Full],
+        };
+        let model = ConcurrentModel::with_chunking(true);
+        let limits = token_chunks::refine(std::slice::from_mut(&mut entity), &model, Some(8), None)
+            .expect("split");
+        assert_eq!(limits, [1, 1]);
+        assert_eq!(entity.content, content);
+        assert_eq!(entity.fragments[0].byte_offsets(), Some((0, 8)));
+        assert_eq!(entity.fragments[1].byte_offsets(), Some((16, 22)));
+    }
+
+    #[test]
+    fn token_chunks_preserve_entity_relative_offsets_and_count_metadata() {
+        use crate::domain::{ByteRange, MarkdownMetadata};
+
+        let mut entity = ExtractedEntity {
+            source_range: Range::Full,
+            source_map: None,
+            content: Content::Text("abc中😀末".to_owned()),
+            metadata: Some(EntityMetadata::Markdown(MarkdownMetadata {
+                heading: Some("title".repeat(100)),
+                scope: None,
+                level: None,
+            })),
+            fragments: vec![Range::Byte(ByteRange::new(3, 13).expect("body range"))],
+        };
+        let model = ConcurrentModel::with_chunking(true);
+        let limits = token_chunks::refine(std::slice::from_mut(&mut entity), &model, Some(8), None)
+            .expect("split");
+        assert_eq!(limits, [1, 1, 1]);
+        let ranges: Vec<_> = entity.fragments.iter().map(Range::byte_offsets).collect();
+        assert_eq!(ranges, [Some((3, 6)), Some((6, 10)), Some((10, 13))]);
+    }
+
+    #[tokio::test]
+    async fn token_budget_packs_short_rows_and_isolates_long_rows() {
+        let model = ConcurrentModel::with_chunking(true);
+        let scheduler = EmbeddingScheduler::new(
+            resolve_embedding_policy(Some(2), model.concurrency_defaults()).expect("policy"),
+        );
+        let fragments: Vec<_> = ["abc", "abcd", "abcdef", "x", "123456"]
+            .into_iter()
+            .zip(0_u32..)
+            .map(|(text, ordinal)| {
+                let mut fragment = prepared_fragment(text, ordinal);
+                fragment.batch_limit = model.max_padded_tokens() / text.len();
+                fragment
+            })
+            .collect();
+        let result = embed_file(&fragments, &model, &scheduler, None, None)
+            .await
+            .expect("bounded batches");
+        assert_eq!(result.vectors.len(), 5);
         assert_eq!(model.calls.load(Ordering::Acquire), 4);
     }
 

@@ -147,9 +147,29 @@ pub(crate) struct ModelExecutionStats {
     pub(crate) native_inflight_peak: usize,
 }
 
+/// Optional, tokenizer-aware limits for document indexing. Query and direct
+/// embedding calls retain the model's advertised context window.
+pub(crate) trait IndexChunker: Send + Sync {
+    /// Maximum rows times longest row, including metadata and special tokens.
+    fn max_padded_tokens(&self) -> usize;
+
+    /// Returns overlapping ranges into the original UTF-8 text and the token
+    /// count of each complete model input. Requires a prepared model.
+    fn split(
+        &self,
+        prefix: &str,
+        text: &str,
+        signal: Option<&CancellationToken>,
+    ) -> Result<Vec<(std::ops::Range<usize>, usize)>, ModelError>;
+}
+
 #[async_trait]
 pub trait EmbeddingModel: Send + Sync {
     fn info(&self) -> &EmbeddingModelInfo;
+
+    fn index_chunker(&self) -> Option<&dyn IndexChunker> {
+        None
+    }
 
     fn concurrency_defaults(&self) -> EmbeddingConcurrencyDefaults {
         EmbeddingConcurrencyDefaults::default()
