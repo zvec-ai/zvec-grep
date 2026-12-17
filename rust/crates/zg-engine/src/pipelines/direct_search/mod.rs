@@ -1,6 +1,7 @@
 //! Direct file search, request normalization, and context-result assembly.
 
 mod extracted;
+pub(crate) mod indexed_pdf;
 #[cfg(test)]
 mod pdf_tests;
 mod structure;

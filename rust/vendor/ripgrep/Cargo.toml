@@ -1,0 +1,28 @@
+# BurntSushi/ripgrep 16.0.0, 669cb4c755db20b26c3af3d923c042ae224c7496.
+# Only crates/core is vendored. Keep host adaptations isolated
+# from the walker, matcher, printer, and flag definitions when updating.
+[package]
+name = "ripgrep-cli"
+version = "16.0.0"
+edition = "2024"
+rust-version = "1.96"
+publish = false
+license = "Unlicense OR MIT"
+repository = "https://github.com/BurntSushi/ripgrep"
+
+[lib]
+path = "core/main.rs"
+
+[features]
+pcre2 = ["grep/pcre2"]
+
+[dependencies]
+anyhow = "1.0.75"
+bstr = "1.7.0"
+grep = "0.4.2"
+ignore = "0.4.35"
+lexopt = "0.3.0"
+log = "0.4.5"
+serde_json = "1.0.143"
+termcolor = "1.4.0"
+textwrap = { version = "0.16.0", default-features = false }

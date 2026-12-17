@@ -16,7 +16,15 @@ fn managed_rg_skips_structure_for_text_output_in_all_modes() -> Result<(), Box<d
             let output = Command::new(env!("CARGO_BIN_EXE_zg"))
                 .current_dir(root.path())
                 .args([
-                    "--mode", mode, "--debug", "--rg", "-j", threads, "needle", ".",
+                    "--mode",
+                    mode,
+                    "--debug",
+                    "--rg",
+                    "--limit=3",
+                    "-j",
+                    threads,
+                    "needle",
+                    ".",
                 ])
                 .output()?;
             assert!(
@@ -73,7 +81,7 @@ fn managed_rg_preserves_patterns_and_case_insensitive_globs() -> Result<(), Box<
         for (args, expected) in cases {
             let output = Command::new(env!("CARGO_BIN_EXE_zg"))
                 .current_dir(root.path())
-                .args(["--mode", mode, "--rg"])
+                .args(["--mode", mode, "--rg", "--limit=3"])
                 .args(*args)
                 .output()?;
             assert!(
@@ -102,7 +110,15 @@ fn direct_and_server_modes_share_embedded_lexical_behavior() -> Result<(), Box<d
     let run = |mode: &str| {
         Command::new(binary)
             .current_dir(root.path())
-            .args(["--mode", mode, "--rg", "-F", "resident keyword", "."])
+            .args([
+                "--mode",
+                mode,
+                "--rg",
+                "-n",
+                "-F",
+                "resident keyword",
+                "sample.txt",
+            ])
             .output()
     };
 
@@ -121,7 +137,7 @@ fn direct_and_server_modes_share_embedded_lexical_behavior() -> Result<(), Box<d
     assert_eq!(direct.stdout, server.stdout);
     assert_eq!(
         String::from_utf8(direct.stdout)?,
-        "sample.txt\n  2: resident keyword search\n"
+        "2:resident keyword search\n"
     );
     Ok(())
 }
@@ -142,6 +158,7 @@ fn direct_and_server_modes_share_query_highlighting_and_color_policy() -> Result
                     "--color",
                     color,
                     "--rg",
+                    "--limit=3",
                     "-i",
                     "needle",
                     "needle.txt",
@@ -203,7 +220,7 @@ fn managed_rg_highlighting_uses_actual_patterns_and_matching_options() -> Result
             fs::write(root.path().join("sample.txt"), content)?;
             let output = Command::new(env!("CARGO_BIN_EXE_zg"))
                 .current_dir(root.path())
-                .args(["--mode", mode, "--color", "always", "--rg"])
+                .args(["--mode", mode, "--color", "always", "--rg", "--limit=3"])
                 .args(*args)
                 .arg("sample.txt")
                 .output()?;
@@ -227,10 +244,22 @@ fn managed_rg_preserves_mixed_glob_order_before_and_across_rg() -> Result<(), Bo
     fs::write(root.path().join("sample.rs"), "needle\n")?;
     fs::write(root.path().join("unrelated.txt"), "needle\n")?;
     let cases: &[(&[&str], bool)] = &[
-        (&["--iglob", "*.RS", "--glob", "!*.rs", "--rg"], false),
-        (&["--glob", "!*.rs", "--iglob", "*.RS", "--rg"], true),
-        (&["--iglob", "*.RS", "--rg", "--glob", "!*.rs"], false),
-        (&["--glob", "!*.rs", "--rg", "--iglob", "*.RS"], true),
+        (
+            &["--iglob", "*.RS", "--glob", "!*.rs", "--rg", "--limit=3"],
+            false,
+        ),
+        (
+            &["--glob", "!*.rs", "--iglob", "*.RS", "--rg", "--limit=3"],
+            true,
+        ),
+        (
+            &["--iglob", "*.RS", "--rg", "--limit=3", "--glob", "!*.rs"],
+            false,
+        ),
+        (
+            &["--glob", "!*.rs", "--rg", "--limit=3", "--iglob", "*.RS"],
+            true,
+        ),
     ];
     for (args, included) in cases {
         let output = Command::new(env!("CARGO_BIN_EXE_zg"))

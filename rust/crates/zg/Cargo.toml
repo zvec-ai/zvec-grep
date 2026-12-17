@@ -20,6 +20,8 @@ serde_json.workspace = true
 serde = { workspace = true, features = ["derive"] }
 sha2.workspace = true
 clap.workspace = true
+lexopt = "0.3"
+ripgrep-cli = { path = "../../vendor/ripgrep", features = ["pcre2"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "signal", "process"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true

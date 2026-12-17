@@ -270,6 +270,7 @@ impl Default for ZvecGrep {
 }
 
 /// Shared storage location resolution and registration for execution adapters.
+pub use pipelines::direct_search::indexed_pdf::IndexedPdfReader;
 pub use workspace::location as workspace_location;
 
 #[cfg(test)]

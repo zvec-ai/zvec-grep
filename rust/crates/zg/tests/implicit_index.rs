@@ -408,27 +408,31 @@ fn closed_stdout_preserves_success_and_readiness_errors() {
 }
 
 #[test]
-fn partial_stdout_consumption_keeps_query_successful() {
+fn partial_stdout_consumption_preserves_each_search_exit_status() {
     let fixture = Fixture::new();
     fs::write(
         fixture.root.path().join("source.txt"),
         format!("needle {}\n", "x".repeat(400)).repeat(10_000),
     )
     .expect("large search fixture");
-    let mut child = fixture
-        .command(&["--rg", "needle", "source.txt", "--mode", "direct"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("query producer");
-    let mut stdout = child.stdout.take().expect("query stdout");
-    let mut prefix = [0; 100];
-    stdout.read_exact(&mut prefix).expect("consume first chunk");
-    assert!(String::from_utf8_lossy(&prefix).contains("source.txt"));
-    drop(stdout);
-    let output = child.wait_with_output().expect("query completion");
-    assert_eq!(output.status.code(), Some(0), "{output:?}");
-    assert!(output.stderr.is_empty(), "{output:?}");
+    // In ripgrep 16 a broken pipe before the first file completes stops
+    // traversal before it records a match. Managed zg reports success.
+    for (flag, expected) in [("-H", 1), ("--limit=10000", 0)] {
+        let mut child = fixture
+            .command(&["--rg", flag, "needle", "source.txt", "--mode", "direct"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("query producer");
+        let mut stdout = child.stdout.take().expect("query stdout");
+        let mut prefix = [0; 100];
+        stdout.read_exact(&mut prefix).expect("consume first chunk");
+        assert!(String::from_utf8_lossy(&prefix).contains("source.txt"));
+        drop(stdout);
+        let output = child.wait_with_output().expect("query completion");
+        assert_eq!(output.status.code(), Some(expected), "{output:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
+    }
 }
 
 struct GatedEmbedding {
@@ -1332,15 +1336,13 @@ fn disabled_workspace_is_not_rebuilt_from_a_nested_query_directory() {
 fn rg_never_inspects_or_builds_an_index_even_in_server_mode() {
     let fixture = Fixture::new();
     for mode in ["direct", "auto", "server"] {
-        // Invalid model defaults and an absent daemon must not affect managed rg.
-        let output = success(
-            fixture
-                .command(&["--mode", mode, "--color", "never", "--rg", "needle", "."])
-                .env("ZVEC_GREP_EMBEDDING", "unsupported/model")
-                .output()
-                .expect("rg query"),
-        );
-        assert_eq!(String::from_utf8_lossy(&output.stdout), "No matches.\n");
+        let output = fixture
+            .command(&["--mode", mode, "--color", "never", "--rg", "needle", "."])
+            .env("ZVEC_GREP_EMBEDDING", "unsupported/model")
+            .output()
+            .expect("rg query");
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(output.stdout.is_empty());
         assert!(!String::from_utf8_lossy(&output.stderr).contains("No index found"));
         assert!(!fixture.root.path().join(".zvec-grep").exists());
     }
