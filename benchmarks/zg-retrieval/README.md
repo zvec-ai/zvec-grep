@@ -1,6 +1,6 @@
 # ZG Retrieval-only benchmark
 
-Compare FTS, Vector and Hybrid search on six frozen suites. Each request uses the original question. The five code/text suites use the Rust public MCP search interface; the PDF suite uses public direct CLI detail output. There is no answering agent, query rewriting or LLM judge.
+Compare FTS, Vector and Hybrid search on five frozen suites. Each request uses the original question. The four code/text suites use the Rust public MCP search interface; the PDF suite uses public direct CLI detail output. There is no answering agent, query rewriting or LLM judge.
 
 The [ViDoRe v3 HR suite](pdf/hr/README.md) searches all 14 complete PDFs and
 1,110 pages in both profiles: PRs use the fixed stratified **small** selection
@@ -25,13 +25,15 @@ retrieval; compare candidate versions only under the same page protocol.
 | [Manual single-version run](../../.github/workflows/retrieval-only.yml) | **Retrieval-only → Run workflow**. The workflow ref selects the harness; `candidate_ref` selects the Rust candidate and defaults to `main`. `pdf_profile` defaults to `small`; choose `full` for all 318 queries. Enable `gold_stages` for traces. |
 | [Manual paired comparison](../../.github/workflows/retrieval-pr.yml) | **Retrieval-only PR → Run workflow**. Supply full `baseline_sha` / `candidate_sha` and `baseline_repository` / `candidate_repository` (`owner/name`). Select one `pdf_profile` for both candidates, default `small`. This does not post a PR comment. |
 
-The five code/text suites build their indexes with `--fts-lang zh` (Jieba with lowercase). For older candidates whose index help predates language presets, the harness uses their built-in Jieba default. The PDF suite preserves the candidate's default FTS language settings. Index evidence records the arguments and observed settings.
+The four code/text suites build their indexes with `--fts-lang zh` (Jieba with lowercase). For older candidates whose index help predates language presets, the harness uses their built-in Jieba default. The PDF suite preserves the candidate's default FTS language settings. Index evidence records the arguments and observed settings.
 
 All runs include all three modes. Paired runs use the same harness and configured local models, build separate fresh indexes, and request stage capture on both versions. Code/text traces expose internal stages when supported; PDF traces show native-to-page projection, with internal stages unavailable. Paired runs do not run answering-agent E2E tests or receive remote model credentials.
 
 Manual and comment runs require maintain/admin access for both the original actor and the re-run actor. See [benchmark setup](../README.md) for repository configuration. The [PR result publisher](../../.github/workflows/retrieval-pr-comment.yml) must be merged into the default branch before it can update comments; it ignores cancelled or outdated runs.
 
-The profile-aware publisher and its trusted report modules must also reach the default branch before PR comments can display the new PDF protocol. An older publisher rejects unsupported identities as incomplete; the branch's six-suite comparison and downloadable reports still run independently. Automatic PR publication accepts only the frozen `small` profile.
+New PR runs use the frozen `small` PDF profile and the five-suite comparison format (schema 4). Until the updated publisher reaches the default branch, the automatic comment may show **Failed / incomplete**. The downloadable comparison remains available.
+
+For in-flight runs and reruns, the updated publisher checks the suite jobs and dependencies in the original workflow. It can display earlier comparisons (schemas 1–3), including the separate lookup scores from the frozen seven- and ten-query code-review suites. Outdated PR commits are still skipped. Use the original harness commit for offline replay.
 
 ## Read the results
 
@@ -43,9 +45,9 @@ The PR comment shows code/text File/Entity tables, PDF File/Page tables and a **
 | --- | --- |
 | `retrieval-trace.html` | Interactive trace for paired runs; select suite, question, baseline/candidate and repetition. PDF shows the observed native-to-page projection. |
 | `retrieval-comparison` | Paired `summary.md` and `summary.json`; exact scores and deltas remain in JSON. |
-| `retrieval-results` | Single-version combined summary across all six suites. |
-| `retrieval-{zg,beir,duretrieval,quarry,aacr}-report` | Suite scores and per-question results. SWE-QA20 also retains `report.json`, `report.md` and `scores.jsonl`. |
-| `retrieval-{zg,beir,duretrieval,quarry,aacr}-evidence` | Public requests/responses, corpus/model inventories and index status. |
+| `retrieval-results` | Single-version combined summary across all five suites. |
+| `retrieval-{zg,beir,duretrieval,quarry}-report` | Suite scores and per-question results. SWE-QA20 also retains `report.json`, `report.md` and `scores.jsonl`. |
+| `retrieval-{zg,beir,duretrieval,quarry}-evidence` | Public requests/responses, corpus/model inventories and index status. |
 | `retrieval-pdf-report` | HR `report.json` and `report.md`, including the selected profile identity and every selected query/mode/repetition. |
 | `retrieval-pdf-evidence` | Frozen inputs and source records, preparation log, raw compressed CLI responses, page runs, scorer outputs, package/model identities and harness snapshots. Installed consumers, indexed PDF copies and runtime homes are excluded; pinned source PDFs can be prepared again. |
 
@@ -61,10 +63,9 @@ Equal comparison values appear once; changes show **baseline → candidate**. **
 | BEIR | 20 | Four datasets; 75,128 unique documents |
 | DuRetrieval | 10 | 100,001 passages |
 | Quarry | 20 | 20 pinned preimages across eight languages |
-| AACR traces | 10 | Seven pinned PR snapshots |
 | ViDoRe v3 HR | 50 small / 318 full | Both index all 14 complete PDFs and 1,110 physical pages; small retains all 247 original judgments for its queries, full all 1,731 |
 
-The five code/text suites use these MCP inputs:
+The four code/text suites use these MCP inputs:
 
 | Mode | Public search input |
 | --- | --- |
@@ -74,9 +75,9 @@ The five code/text suites use these MCP inputs:
 
 Code/text requests use `preview: "full"`, `limit: 10`, `autoUpdate: false`, `freshness: eventual` and `preferSymbol: false`. FTS and Vector omit `query` and the other route. Preview affects presentation, not native ranking or Entity matching.
 
-All suites run **hybrid → fts → vector**. The five code/text suites use **five calls per question/mode**; PDF HR uses **one call per question/mode**. PDF uses direct CLI detail output with refresh off, a **1,000-entity acquisition limit** and a **100-distinct-page export limit**: small makes **50 × 3 × 1 = 150 calls** per candidate, full **318 × 3 × 1 = 954 calls**. Both use three page-scoring runs, one per mode. Page selection uses explicit Matched references, falling back to whole-entity Pages only when Matched is absent. Native entity order is preserved; repeated support for a page does not increase its score. See the [HR profiles, protocol and commands](pdf/hr/README.md).
+All suites run **hybrid → fts → vector**. The four code/text suites use **five calls per question/mode**; PDF HR uses **one call per question/mode**. PDF uses direct CLI detail output with refresh off, a **1,000-entity acquisition limit** and a **100-distinct-page export limit**: small makes **50 × 3 × 1 = 150 calls** per candidate, full **318 × 3 × 1 = 954 calls**. Both use three page-scoring runs, one per mode. Page selection uses explicit Matched references, falling back to whole-entity Pages only when Matched is absent. Native entity order is preserved; repeated support for a page does not increase its score. See the [HR profiles, protocol and commands](pdf/hr/README.md).
 
-The frozen small selection uses annotation metadata, not retrieval scores. Both profiles preserve every original Gold page for each selected question and the complete searchable corpus. Compare base/head only with matching profiles, query/qrel hashes and selection identity; small and full scores have different query populations and are not interchangeable. The earlier 18m22 CI result measured full (318 queries), not small. Measure runtime from each run’s job timings; indexing, builds and other suites such as AACR can limit the overall reduction.
+The frozen small selection uses annotation metadata, not retrieval scores. Both profiles preserve every original Gold page for each selected question and the complete searchable corpus. Compare base/head only with matching profiles, query/qrel hashes and selection identity; small and full scores have different query populations and are not interchangeable. The earlier 18m22 CI result measured full (318 queries), not small. Measure runtime from each run’s job timings; indexing, builds and other suites can limit the overall reduction.
 
 | Report value | Counting rule |
 | --- | --- |
@@ -93,11 +94,9 @@ Frozen SWE-QA20 inputs are [the source lock](data/source.lock.json), [queries](d
 
 See [SWE-QA20 design](zg-retrieval-only-sweqa20-design.md), [pilot data and scoring](expansion/README.md), [QA labels](gold/qa-pairs.md) and [matching / nDCG reference](../docs/retrieval-only-qa-reference.md) for full definitions.
 
-AACR uses [10 code-review queries](expansion/AACR.md) with the shared File and Entity scorers unchanged. Eight semantic queries feed the quality means. Q09 and Q213 are reported individually as exact-lookup controls. Its labels are AI-reviewed development evidence, not human-validated or exhaustive.
-
 ## Gold coverage by retrieval stage
 
-This section describes the five code/text suites. PDF's shared HTML view contains native entity, selected entity and page ranks, plus original page Gold and raw-response identities. It does not observe internal FTS/vector pools or RRF/rule stages, and a page reference alone does not prove complete text extraction.
+This section describes the four code/text suites. PDF's shared HTML view contains native entity, selected entity and page ranks, plus original page Gold and raw-response identities. It does not observe internal FTS/vector pools or RRF/rule stages, and a page reference alone does not prove complete text extraction.
 
 PR comparisons enable capture automatically. For a single-version run, enable `gold_stages`; locally, pass `--gold-stages` to the SWE-QA20 or expansion runner. **The engine must support stage capture. Older binaries, including a baseline without that support, show N/A.** Missing stage data does not invalidate otherwise valid retrieval scores.
 
@@ -155,7 +154,7 @@ models. On Windows, use `.cache/pdf-hr-venv/Scripts/python.exe` for the virtual
 environment commands. See [HR preparation](pdf/hr/README.md#prepare-and-verify)
 for offline caches and custom source directories.
 
-`--package` accepts a tarball or a directory containing exactly one `.tgz`. Use a new output directory and fresh corpus; existing indexes are rejected. Model downloads and compiled packages may be cached, but corpus indexes are not reused. See [pilot local commands](expansion/README.md) for the four expansion suites and [complete HR preparation and local CI commands](pdf/hr/README.md) for PDF.
+`--package` accepts a tarball or a directory containing exactly one `.tgz`. Use a new output directory and fresh corpus; existing indexes are rejected. Model downloads and compiled packages may be cached, but corpus indexes are not reused. See [pilot local commands](expansion/README.md) for the three expansion suites and [complete HR preparation and local CI commands](pdf/hr/README.md) for PDF.
 
 Add `--repository reflex-dev/reflex` or `--tasks reflex:6` for a subset smoke run. All three modes still execute; standalone `report.mjs` and CI require the complete 20-question suite.
 
@@ -190,6 +189,6 @@ These commands rescore saved SWE-QA20 responses; they do not rerun retrieval. Pr
 | `metrics/` | File/Entity matching, ranking scores and stage coverage |
 | `reports/` | Validation, comparisons and HTML rendering |
 | `expansion/` | Pilot configuration, corpus preparation and runners |
-| `pdf/hr/`, `pdf/ci-run.mjs` | Frozen complete HR source records, verified preparation and the sixth CI suite |
+| `pdf/hr/`, `pdf/ci-run.mjs` | Frozen complete HR source records, verified preparation and the fifth CI suite |
 | `pdf/page-*.mjs`, `pdf/page-score.py` | Dataset-independent native-to-page acquisition/replay and pinned page scoring |
 | `configs/`, `data/`, `gold/` | Pinned protocol, source/query records and labels |
