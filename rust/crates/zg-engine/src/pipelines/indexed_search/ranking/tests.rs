@@ -228,7 +228,7 @@ fn covered_hits_keep_their_original_shortlist_rank_and_score() {
         assert_eq!(covered.len(), 2);
         for (child, (name, rank, count, score)) in covered
             .iter()
-            .zip([("put", 4, 1, 0.8 / 1.5), ("remove", 5, 2, 0.7 / 2.0)])
+            .zip([("put", 4, 1, 0.8 / 1.2), ("remove", 5, 2, 0.7 / 1.4)])
         {
             assert_eq!((child.entity.id().as_str(), child.rank), (name, rank));
             assert_eq!(child.score, score);
@@ -263,7 +263,7 @@ fn covered_methods_keep_their_waivers_but_do_not_block_a_backfill() {
     let hits = vec![
         scored_symbol_at("first", 1, function, 10, 20, 1.0),
         scored_symbol_at("second", 2, function, 30, 40, 0.95),
-        scored_symbol_at("Cache", 3, SymbolType::Class, 0, 100, 0.9),
+        scored_symbol_at("Cache", 3, SymbolType::Class, 0, 100, 0.75),
         overload,
         hit("peer", 2, "peer.rs", 0.4, 5, None),
         hit("other", 3, "other.rs", 0.39, 6, None),
@@ -531,7 +531,7 @@ fn enclosing_class_ranks_with_its_strongest_covered_method_after_file_decay() {
     let ranking = trace.ranking.as_ref().expect("parent ranking");
     assert_eq!(ranking.static_score, 0.45);
     assert_eq!(ranking.nested_score, Some(0.90));
-    assert_eq!(ranking.diversity_factor, 1.0 / 1.5);
+    assert_eq!(ranking.diversity_factor, 1.0 / 1.2);
     assert_eq!(parent.score, 0.90 * ranking.diversity_factor);
     assert_eq!(ranking.score, parent.score);
 }
@@ -557,10 +557,10 @@ fn removed_methods_do_not_penalize_their_file_in_the_final_order() {
         symbol_at("parse", 1, SymbolType::Function, 10, 20),
         symbol_at("Parser", 2, SymbolType::Class, 0, 100),
         symbol_at("standalone", 3, SymbolType::Function, 100, 120),
-        hit("peer", 2, "other.py", 0.8, 4, None),
+        hit("peer", 2, "other.py", 0.85, 4, None),
         hit("tail", 3, "third.py", 0.55, 5, None),
     ];
-    // The shortlist is parse, peer, Parser, tail. Removing parse restores
+    // The shortlist is parse, Parser, peer, tail. Removing parse restores
     // Parser's full score and lets the backfilled standalone outrank tail.
     let out = run("behavior", hits, &QueryFilter::default(), 4);
     assert_eq!(
@@ -571,8 +571,8 @@ fn removed_methods_do_not_penalize_their_file_in_the_final_order() {
     );
     for (item, (rank, file_count, factor, score)) in out.iter().zip([
         (1, 0, 1.0, 1.0),
-        (2, 0, 1.0, 0.8),
-        (3, 1, 1.0 / 1.5, 1.0 / 1.5),
+        (2, 0, 1.0, 0.85),
+        (3, 1, 1.0 / 1.2, 1.0 / 1.2),
         (4, 0, 1.0, 0.55),
     ]) {
         let trace = item.trace.as_ref().expect("hit trace");
@@ -1270,7 +1270,7 @@ fn old_go_scopes_use_the_generic_receiver_from_the_method_signature() {
         metadata.signature = Some(signature.into());
         Some(metadata)
     };
-    for (target, expected) in [("Queue", 1.0), ("Item", 1.0 / 1.5)] {
+    for (target, expected) in [("Queue", 1.0), ("Item", 1.0 / 1.2)] {
         let routes = [target, "lookup"].map(|query| ResolvedSearchRoute {
             id: query.into(),
             mode: ContextRouteMode::Fts,
@@ -1450,9 +1450,9 @@ fn with_range(mut hit: SearchHit, start: u64, end: u64) -> SearchHit {
 fn java_method_waivers_respect_the_declared_package() {
     for (package, expected) in [
         (Some("example.java.util"), 1.0),
-        (Some("other.java.util"), 1.0 / 1.5),
-        (Some(""), 1.0 / 1.5),
-        (None, 1.0 / 1.5),
+        (Some("other.java.util"), 1.0 / 1.2),
+        (Some(""), 1.0 / 1.2),
+        (None, 1.0 / 1.2),
     ] {
         let method = |name| {
             let mut metadata = code(SymbolType::Function, name, Some("List"));
@@ -1549,12 +1549,19 @@ fn only_independent_anchored_functions_keep_their_scores() {
         (trace(1).file_count_at_selection, trace(1).diversity_factor),
         (1, 1.0)
     );
-    for (index, _) in out.iter().enumerate().skip(3) {
+    for (index, hit) in out.iter().enumerate().skip(3) {
         let r = trace(index);
         assert!(r.file_count_at_selection >= 2);
+        // Selecting `field` (Value) does not add an extra decay step to the
+        // following non-Value `unknown-range` function, which still loses its waiver.
+        let expected_decay_count = if hit.entity.id().as_str() == "unknown-range" {
+            r.file_count_at_selection - 1
+        } else {
+            r.file_count_at_selection
+        };
         assert_eq!(
             r.diversity_factor,
-            1.0 / (1.0 + 0.5 * f64::from(r.file_count_at_selection))
+            1.0 / diversity_divisor(expected_decay_count)
         );
     }
 }
@@ -1584,7 +1591,7 @@ fn unknown_selected_range_prevents_later_waivers() {
         .expect("ranking trace");
     assert_eq!(
         (r.file_count_at_selection, r.diversity_factor),
-        (1, 1.0 / 1.5)
+        (1, 1.0 / 1.2)
     );
 }
 
@@ -1718,4 +1725,53 @@ fn ranking_traces_default_omitted_evidence_fields() {
     assert_eq!(ranking.path_bonus, 0.0);
     assert_eq!(ranking.file_support_bonus, 0.0);
     assert_eq!(ranking.file_support_count, 0);
+}
+
+#[test]
+fn piecewise_file_decay_softens_first_two_and_steepens_beyond_two() {
+    assert_eq!(diversity_divisor(0), 1.0);
+    assert_eq!(diversity_divisor(1), 1.2);
+    assert_eq!(diversity_divisor(2), 1.4);
+    assert!((diversity_divisor(3) - 1.85).abs() < 1e-12);
+    assert!((diversity_divisor(4) - 2.30).abs() < 1e-12);
+}
+
+#[test]
+fn enclosing_parent_is_protected_from_child_file_decay() {
+    let hits = vec![
+        scored_symbol_at("child_fn", 1, SymbolType::Function, 10, 30, 1.0),
+        hit("peer", 2, "other.py", 0.88, 2, None),
+        scored_symbol_at("ParentClass", 3, SymbolType::Class, 0, 100, 0.90),
+    ];
+    let out = run("behavior", hits, &QueryFilter::default(), 2);
+    assert_eq!(out[0].entity.id().as_str(), "ParentClass");
+
+    // When the query directly names the child method, the parent is not exempted.
+    let direct_hits = vec![
+        scored_symbol_at("child_fn", 1, SymbolType::Function, 10, 30, 1.0),
+        hit("peer", 2, "other.py", 0.88, 2, None),
+        scored_symbol_at("ParentClass", 3, SymbolType::Class, 0, 100, 0.90),
+    ];
+    let direct_out = run("child_fn", direct_hits, &QueryFilter::default(), 2);
+    assert_eq!(direct_out[0].entity.id().as_str(), "child_fn");
+    assert_eq!(direct_out[1].entity.id().as_str(), "peer");
+}
+
+#[test]
+fn selected_value_does_not_decay_non_value_definitions_in_same_file() {
+    let hits = vec![
+        scored_symbol_at("DEFAULT_TIMEOUT", 1, SymbolType::Value, 0, 20, 1.0),
+        hit("peer", 2, "other.py", 0.85, 2, None),
+        scored_symbol_at("apply_timeout", 3, SymbolType::Function, 30, 90, 0.90),
+    ];
+    let out = run("timeout handling", hits, &QueryFilter::default(), 3);
+    let ids: Vec<_> = out.iter().map(|h| h.entity.id().as_str()).collect();
+    assert_eq!(ids, ["DEFAULT_TIMEOUT", "apply_timeout", "peer"]);
+    let fn_trace = out[1]
+        .trace
+        .as_ref()
+        .and_then(|t| t.ranking.as_ref())
+        .expect("function trace");
+    assert_eq!(fn_trace.file_count_at_selection, 1);
+    assert_eq!(fn_trace.diversity_factor, 1.0);
 }

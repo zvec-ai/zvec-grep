@@ -37,7 +37,11 @@ role penalty. A common dependency penalty is neutralized when all code candidate
 are dependency code. Neither `dist/` nor `.d.ts` alone implies generated code.
 
 Code selection is greedy. After each selected code hit, remaining code hits from
-the same file receive a soft factor of `1 / (1 + 0.5 * selected_count)`. There is
+the same file receive a piecewise soft factor: `1 / (1 + 0.20 * count)` for the
+first two selections in a file, steepening by `0.45` per additional hit beyond two.
+A selected nested child does not decay its strictly enclosing container (unless the
+child was directly named), and a selected Value symbol does not decay non-Value
+definitions in the same file. There is
 no hard per-file cap. A named function keeps its static score if the query
 identifies its file, enclosing scope, or qualified method name. A path starting
 with `./` is relative to the workspace root. A bare filename or normalized

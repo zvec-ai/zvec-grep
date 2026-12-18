@@ -22,7 +22,7 @@ use crate::{
 use paths::Roles;
 use query::QueryFeatures;
 
-const FILE_DECAY: f64 = 0.50;
+const FILE_DECAY: f64 = 0.20;
 
 #[derive(Clone, Copy)]
 pub(super) struct GroupSelection {
@@ -285,13 +285,14 @@ fn take_best(
     pool: &mut Vec<Scored>,
     counts: &mut HashMap<FileId, u32>,
     single_file: bool,
+    query: &QueryFeatures,
 ) -> Option<Scored> {
     let (best, _) = pool
         .iter()
         .enumerate()
         .min_by(|(_, a), (_, b)| compare(a, b, a.hit.score, b.hit.score))?;
     let mut best = pool.swap_remove(best);
-    best.file_count_at_selection = record_selection(&best, pool, counts, single_file);
+    best.file_count_at_selection = record_selection(&best, pool, counts, single_file, query);
     Some(best)
 }
 
@@ -302,14 +303,42 @@ fn record_selection(
     pool: &mut [Scored],
     counts: &mut HashMap<FileId, u32>,
     single_file: bool,
+    query: &QueryFeatures,
 ) -> u32 {
     let file = selected.hit.file.id();
     let count = counts.entry(file).or_default();
     let previous = *count;
     *count = count.saturating_add(1);
     if !single_file {
+        let selected_code = match selected.hit.entity.metadata() {
+            Some(EntityMetadata::Code(code)) => Some(code),
+            _ => None,
+        };
+        let selected_is_value =
+            selected_code.is_some_and(|code| code.symbol_type == Some(SymbolType::Value));
+        let selected_direct = selected_code.is_some_and(|code| query.directly_names_symbol(code));
         let divisor = diversity_divisor(*count);
         for other in pool.iter_mut().filter(|other| other.hit.file.id() == file) {
+            // A selected nested child must not decay its own enclosing container before
+            // nested representative deduplication runs (unless directly named).
+            if !selected_direct
+                && support::strictly_encloses(
+                    &other.hit.entity.source_range(),
+                    &selected.hit.entity.source_range(),
+                )
+            {
+                continue;
+            }
+            // A constant/field selection should not suppress behavioral definitions in the same file.
+            if selected_is_value
+                && matches!(
+                    other.hit.entity.metadata(),
+                    Some(EntityMetadata::Code(code))
+                        if code.symbol_type.is_some_and(|kind| kind != SymbolType::Value)
+                )
+            {
+                continue;
+            }
             if other.anchored_function && other.decay_count == 0 {
                 let same_symbol = matches!((other.hit.entity.metadata(), selected.hit.entity.metadata()),
                     (Some(EntityMetadata::Code(a)), Some(EntityMetadata::Code(b)))
@@ -331,7 +360,12 @@ fn record_selection(
 }
 
 fn diversity_divisor(count: u32) -> f64 {
-    1.0 + FILE_DECAY * f64::from(count)
+    let c = f64::from(count);
+    if count <= 2 {
+        1.0 + FILE_DECAY * c
+    } else {
+        1.0 + FILE_DECAY * 2.0 + 0.45 * (c - 2.0)
+    }
 }
 
 fn nested_symbols(left: &Scored, right: &Scored) -> bool {
@@ -451,7 +485,7 @@ fn select(
     }
     let mut selected: Vec<_> = code_ranks
         .iter()
-        .map_while(|_| take_best(&mut scored, &mut selected_per_file, single_file))
+        .map_while(|_| take_best(&mut scored, &mut selected_per_file, single_file, query))
         .collect();
     let original_len = selected.len();
     retain_representatives(&mut selected, query, code_ranks, policy, selection);
@@ -462,10 +496,17 @@ fn select(
             item.reset_selection();
         }
         for item in &selected {
-            record_selection(item, &mut scored, &mut selected_per_file, single_file);
+            record_selection(
+                item,
+                &mut scored,
+                &mut selected_per_file,
+                single_file,
+                query,
+            );
         }
         while selected.len() < code_ranks.len() {
-            let Some(item) = take_best(&mut scored, &mut selected_per_file, single_file) else {
+            let Some(item) = take_best(&mut scored, &mut selected_per_file, single_file, query)
+            else {
                 break;
             };
             scored.retain(|other| !nested_symbols(&item, other));
@@ -479,9 +520,10 @@ fn select(
             item.reset_selection();
         }
         selected_per_file.clear();
-        selected =
-            std::iter::from_fn(|| take_best(&mut finalists, &mut selected_per_file, single_file))
-                .collect();
+        selected = std::iter::from_fn(|| {
+            take_best(&mut finalists, &mut selected_per_file, single_file, query)
+        })
+        .collect();
     }
 
     selected
