@@ -1905,3 +1905,95 @@ fn selected_value_does_not_decay_non_value_definitions_in_same_file() {
     assert_eq!(fn_trace.file_count_at_selection, 1);
     assert_eq!(fn_trace.diversity_factor, 1.0);
 }
+
+#[test]
+fn backfill_reorders_survivors_before_scoring_candidates() {
+    let mut hybrid_fn = scored_symbol_at("hybrid_fn", 4, SymbolType::Function, 300, 320, 0.84);
+    hybrid_fn.matched_by = MatchedBy::FtsAndVector;
+    let out = run(
+        "behavior",
+        vec![
+            scored_symbol_at("child", 1, SymbolType::Function, 10, 20, 1.0),
+            scored_symbol_at("val", 2, SymbolType::Value, 200, 210, 0.96),
+            scored_symbol_at("Parent", 3, SymbolType::Class, 0, 100, 0.78),
+            hybrid_fn,
+            hit("other", 2, "other.py", 0.73, 5, None),
+        ],
+        &QueryFilter::default(),
+        3,
+    );
+    let ids: Vec<_> = out.iter().map(|h| h.entity.id().as_str()).collect();
+    assert_eq!(ids, ["Parent", "val", "hybrid_fn"]);
+    let trace = out[2]
+        .trace
+        .as_ref()
+        .and_then(|t| t.ranking.as_ref())
+        .expect("hybrid_fn trace");
+    assert_eq!(trace.file_count_at_selection, 2);
+    assert_eq!(trace.diversity_factor, 1.0 / 1.1);
+    assert_eq!(out[2].score, 0.84 * trace.diversity_factor);
+}
+
+#[test]
+fn exempt_value_selection_still_records_conflict_for_anchored_function() {
+    let scoped = |kind, name| Some(code(kind, name, Some("Bag")));
+    let out = run(
+        "methods of Bag",
+        vec![
+            with_range(
+                hit(
+                    "size_field",
+                    1,
+                    "Bag.java",
+                    1.0,
+                    1,
+                    scoped(SymbolType::Value, "size"),
+                ),
+                10,
+                20,
+            ),
+            with_range(
+                hit(
+                    "add",
+                    1,
+                    "Bag.java",
+                    0.80,
+                    2,
+                    scoped(SymbolType::Function, "add"),
+                ),
+                60,
+                80,
+            ),
+            with_range(
+                hit(
+                    "size_method",
+                    1,
+                    "Bag.java",
+                    0.75,
+                    3,
+                    scoped(SymbolType::Function, "size"),
+                ),
+                30,
+                50,
+            ),
+            hit("other", 2, "Other.java", 0.90, 4, None),
+        ],
+        &QueryFilter::default(),
+        4,
+    );
+    let ids: Vec<_> = out.iter().map(|h| h.entity.id().as_str()).collect();
+    assert_eq!(ids, ["size_field", "add", "other", "size_method"]);
+    let add_trace = out[1]
+        .trace
+        .as_ref()
+        .and_then(|t| t.ranking.as_ref())
+        .expect("add trace");
+    assert_eq!(add_trace.diversity_factor, 1.0);
+    let size_trace = out[3]
+        .trace
+        .as_ref()
+        .and_then(|t| t.ranking.as_ref())
+        .expect("size_method trace");
+    assert_eq!(size_trace.file_count_at_selection, 2);
+    assert_eq!(size_trace.diversity_factor, 1.0 / diversity_divisor(2));
+}

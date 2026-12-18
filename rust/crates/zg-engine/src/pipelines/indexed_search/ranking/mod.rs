@@ -374,14 +374,10 @@ fn record_selection(
                         if code.symbol_type.is_some_and(|kind| kind != SymbolType::Value)
                 );
             let exempt = protect_parent || protect_definition;
-            // Exempt steps leave anchors untouched. A hybrid discount still requires
-            // independence from every earlier selection, including an exempt child.
-            let check_conflict = match other.file_decay {
-                FileDecay::Piecewise => false,
-                FileDecay::Anchored => !exempt,
-                FileDecay::Hybrid(_) => true,
-            };
-            if check_conflict && !other.conflicted {
+            // Record conflicts even on exempt steps so an earlier overlapping or
+            // same-named selection clears both anchored and hybrid discounts for
+            // the rest of the pass, while skipping this step's score update.
+            if !matches!(other.file_decay, FileDecay::Piecewise) && !other.conflicted {
                 let same_symbol = matches!((other.hit.entity.metadata(), selected_code),
                     (Some(EntityMetadata::Code(a)), Some(b))
                     if a.symbol_name == b.symbol_name && a.declaring_scope() == b.declaring_scope());
@@ -515,6 +511,19 @@ fn retain_representatives(
     }
 }
 
+fn order_selected(
+    mut items: Vec<Scored>,
+    counts: &mut HashMap<FileId, u32>,
+    single_file: bool,
+    query: &QueryFeatures,
+) -> Vec<Scored> {
+    for item in &mut items {
+        item.reset_selection();
+    }
+    counts.clear();
+    std::iter::from_fn(|| take_best(&mut items, counts, single_file, query)).collect()
+}
+
 fn select(
     mut scored: Vec<Scored>,
     query: &QueryFeatures,
@@ -536,6 +545,9 @@ fn select(
     let original_len = selected.len();
     retain_representatives(&mut selected, query, code_ranks, policy, selection);
     if selected.len() < original_len {
+        // Reorder surviving representatives before replaying selection state onto
+        // backfill candidates, since per-step exemptions are order-dependent.
+        selected = order_selected(selected, &mut selected_per_file, single_file, query);
         selected_per_file.clear();
         scored.retain(|other| !selected.iter().any(|item| nested_symbols(item, other)));
         for item in &mut scored {
@@ -561,15 +573,7 @@ fn select(
 
         // The removed symbols influenced the original per-file penalties.
         // Rank the surviving and backfilled hits with only their own counts.
-        let mut finalists = selected;
-        for item in &mut finalists {
-            item.reset_selection();
-        }
-        selected_per_file.clear();
-        selected = std::iter::from_fn(|| {
-            take_best(&mut finalists, &mut selected_per_file, single_file, query)
-        })
-        .collect();
+        selected = order_selected(selected, &mut selected_per_file, single_file, query);
     }
 
     selected
