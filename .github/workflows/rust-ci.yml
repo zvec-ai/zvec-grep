@@ -48,9 +48,6 @@ defaults:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
-  CARGO_PROFILE_DEV_DEBUG: "1"
-  CARGO_PROFILE_TEST_DEBUG: "1"
-  RUST_BACKTRACE: 1
 
 jobs:
   source:
@@ -106,6 +103,10 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: read
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "1"
+      CARGO_PROFILE_TEST_DEBUG: "1"
+      RUST_BACKTRACE: 1
     steps:
       - uses: actions/checkout@v6
         with:
@@ -116,12 +117,13 @@ jobs:
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
         with:
-          prefix-key: rust-ci-v4-quality
+          prefix-key: rust-ci-v7-quality
           workspaces: rust -> target
           cache-directories: |
             ~/.cargo/llama-cpp-sources/
             ~/.cargo/llama-cpp-runtimes/
             ~/.cache/pdfium-rs/
+            rust/target/ort-prebuilt/
           save-if: ${{ github.event_name != 'pull_request' }}
       - name: Check formatting
         run: cargo fmt --all --check
@@ -156,6 +158,9 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON(needs.source.outputs.matrix) }}
     env:
+      CARGO_PROFILE_DEV_DEBUG: "1"
+      CARGO_PROFILE_TEST_DEBUG: "1"
+      RUST_BACKTRACE: 1
       CUDA_VERIFY: ${{ matrix.cuda }}
       SOURCE_SHA: ${{ needs.source.outputs.sha }}
     steps:
@@ -184,6 +189,31 @@ jobs:
           with open(os.environ["GITHUB_PATH"], "a", encoding="utf-8") as path:
               path.write(f"{cargo_home / 'bin'}\n")
           print(f"CARGO_HOME={cargo_home}")
+      - name: Exclude CI build and temp directories from Windows Defender
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $paths = @($env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, $env:CARGO_HOME) | Where-Object { $_ }
+          try {
+            Add-MpPreference -ExclusionPath $paths
+            Write-Host "Excluded from Windows Defender: $($paths -join ', ')"
+          } catch {
+            Write-Host "Skipping Windows Defender exclusion: $_"
+          }
+      - name: Use lld-link for faster Windows test linking
+        if: ${{ runner.os == 'Windows' && !matrix.cuda }}
+        shell: pwsh
+        run: |
+          $lld = (Get-Command lld-link.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -First 1)
+          if (-not $lld -and (Test-Path "C:\Program Files\LLVM\bin\lld-link.exe")) {
+            $lld = "C:\Program Files\LLVM\bin\lld-link.exe"
+          }
+          if ($lld) {
+            "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$lld" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            Write-Host "Using Windows linker: $lld"
+          } else {
+            Write-Host "lld-link.exe not found; using default MSVC link.exe"
+          }
       - name: Configure the model cache and prebuilt CUDA build limits
         shell: python
         run: |
@@ -211,12 +241,13 @@ jobs:
         if: ${{ !matrix.cuda }}
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
         with:
-          prefix-key: rust-ci-v4-test
+          prefix-key: rust-ci-v7-test
           workspaces: rust -> target
           cache-directories: |
             ${{ runner.os == 'Windows' && env.CARGO_HOME || '~/.cargo' }}/llama-cpp-sources/
             ${{ runner.os == 'Windows' && env.CARGO_HOME || '~/.cargo' }}/llama-cpp-runtimes/
             ${{ runner.os == 'macOS' && '~/Library/Caches' || runner.os == 'Windows' && '~/AppData/Local' || '~/.cache' }}/pdfium-rs/
+            rust/target/ort-prebuilt/
           save-if: ${{ github.event_name != 'pull_request' }}
       - name: Install cargo-nextest
         uses: taiki-e/install-action@8cca0918f8471c33515202b73f56ab27f2bed283 # v2.87.29
@@ -247,12 +278,14 @@ jobs:
           restore-keys: |
             rust-ci-v4-test-cuda-${{ matrix.platform }}-${{ hashFiles('rust/Cargo.toml', 'rust/Cargo.lock', 'rust/rust-toolchain.toml', 'rust/scripts/cuda/cuda-builder.Dockerfile', '.github/workflows/rust-ci.yml') }}-
       - name: Restore real embedding and layout models
-        uses: actions/cache@v5
+        id: model-cache
+        uses: actions/cache/restore@v5
         with:
           path: ${{ runner.temp }}/zvec-grep-model-cache
-          key: rust-real-models-v3-${{ matrix.cuda && 'cuda' || 'default' }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust/crates/zg-engine/src/models/catalog/**', 'rust/Cargo.lock') }}
-          # Seed the expanded cache from existing embedding downloads.
+          key: rust-real-models-v4-${{ matrix.cuda && 'cuda' || 'default' }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust/crates/zg-engine/src/models/catalog/**') }}
+          # Seed the catalog-only key from existing embedding downloads.
           restore-keys: |
+            rust-real-models-v4-${{ matrix.cuda && 'cuda' || 'default' }}-${{ runner.os }}-${{ runner.arch }}-
             rust-real-models-v3-${{ matrix.cuda && 'cuda' || 'default' }}-${{ runner.os }}-${{ runner.arch }}-
             rust-real-models-v2-${{ runner.os }}-${{ runner.arch }}-
       - name: Compile and run Linux CUDA workspace tests
@@ -323,14 +356,23 @@ jobs:
         run: |
           import os, pathlib, subprocess
           pathlib.Path("target").mkdir(exist_ok=True)
-          # Keep targets/features/profile identical to nextest; this JSON also
-          # identifies the active model tests and plugins for no-build GPU checks.
-          command = ["cargo", "test", "--locked", "--workspace", "--all-targets", "--no-run", "--message-format=json"]
           if os.environ["CUDA_VERIFY"] == "true":
-              command += ["--features", "zg/cuda"]
-          # Direct file output also avoids PowerShell 5's UTF-16 redirection.
-          with pathlib.Path("target/ci-tests.json").open("w", encoding="utf-8") as output:
-              subprocess.run(command, stdout=output, check=True)
+              # CUDA packaging consumes raw Cargo compiler-artifact messages.
+              command = ["cargo", "test", "--locked", "--workspace", "--all-targets",
+                         "--no-run", "--message-format=json", "--features", "zg/cuda"]
+              with pathlib.Path("target/ci-tests.json").open("w", encoding="utf-8") as output:
+                  subprocess.run(command, stdout=output, check=True)
+          else:
+              # Capture Cargo metadata and nextest binary metadata once so the
+              # test step runs compiled binaries directly with zero Cargo rebuilds.
+              with pathlib.Path("target/ci-metadata.json").open("w", encoding="utf-8") as metadata:
+                  subprocess.run(["cargo", "metadata", "--locked", "--format-version", "1"],
+                                 stdout=metadata, check=True)
+              with pathlib.Path("target/ci-binaries.json").open("w", encoding="utf-8") as binaries:
+                  subprocess.run([
+                      "cargo", "nextest", "list", "--locked", "--workspace", "--all-targets",
+                      "--list-type", "binaries-only", "--message-format", "json",
+                  ], stdout=binaries, check=True)
       - name: Verify real PDF and PP-S with the compiled CLI
         if: ${{ !matrix.cuda }}
         timeout-minutes: 10
@@ -375,11 +417,46 @@ jobs:
         if: ${{ !matrix.cuda || runner.os != 'Linux' }}
         shell: python
         run: |
-          import os, subprocess
-          command = ["cargo", "nextest", "run", "--locked", "--workspace", "--all-targets", "--no-fail-fast"]
+          import os, pathlib, subprocess, sys
           if os.environ["CUDA_VERIFY"] == "true":
-              command += ["--features", "zg/cuda"]
-          subprocess.run(command, check=True)
+              command = ["cargo", "nextest", "run", "--locked", "--workspace", "--all-targets",
+                         "--features", "zg/cuda", "--no-fail-fast"]
+          else:
+              command = [
+                  "cargo", "nextest", "run",
+                  "--cargo-metadata", "target/ci-metadata.json",
+                  "--binaries-metadata", "target/ci-binaries.json",
+                  "--no-fail-fast",
+              ]
+          environment = dict(os.environ)
+          ramdisk = None
+          if sys.platform == "darwin":
+              # Keep production SQLite PRAGMA synchronous=FULL and APFS semantics
+              # intact while avoiding cloud-disk F_FULLFSYNC stalls on tempdirs.
+              try:
+                  attached = subprocess.run(
+                      ["hdiutil", "attach", "-nomount", "ram://6291456"],
+                      capture_output=True, text=True, check=True,
+                  )
+                  ramdisk = attached.stdout.strip().split()[0]
+                  try:
+                      subprocess.run(["diskutil", "apfs", "create", ramdisk, "zg-ci-tmp"], check=True)
+                  except subprocess.CalledProcessError:
+                      subprocess.run(["diskutil", "eraseVolume", "HFS+", "zg-ci-tmp", ramdisk], check=True)
+                  tmp = pathlib.Path("/Volumes/zg-ci-tmp/tmp")
+                  tmp.mkdir(parents=True, exist_ok=True)
+                  environment["TMPDIR"] = str(tmp)
+                  print(f"Using macOS RAM disk for ephemeral test tempdirs: {tmp}", flush=True)
+              except Exception as error:
+                  print(f"Falling back to default macOS TMPDIR: {error}", flush=True)
+                  if ramdisk:
+                      subprocess.run(["hdiutil", "detach", "-force", ramdisk], check=False)
+                      ramdisk = None
+          try:
+              subprocess.run(command, env=environment, check=True)
+          finally:
+              if ramdisk:
+                  subprocess.run(["hdiutil", "detach", "-force", ramdisk], check=False)
       - name: Smoke test the compiled CLI
         if: ${{ !matrix.cuda || runner.os != 'Linux' }}
         shell: python
@@ -426,16 +503,18 @@ jobs:
         shell: python
         run: |
           import json, os, pathlib
-          records = [json.loads(line) for line in pathlib.Path("target/ci-tests.json").read_text(encoding="utf-8").splitlines()]
           if os.environ["CUDA_VERIFY"] == "true":
               # Run the exact transferable test payload, not the original OUT_DIR.
               binaries = ([str(pathlib.Path("target/cuda-tests/bin/zg_engine.exe").resolve())]
                           if os.name == "nt" else ["/work/rust/target/cuda-tests/bin/zg_engine"])
           else:
-              binaries = [record["executable"] for record in records
-                          if record.get("reason") == "compiler-artifact"
-                          and record["target"]["name"] == "zg_engine"
-                          and record["profile"]["test"] and record.get("executable")]
+              payload = json.loads(pathlib.Path("target/ci-binaries.json").read_text(encoding="utf-8"))
+              binaries = [
+                  entry["binary-path"]
+                  for binary_id, entry in payload["rust-binaries"].items()
+                  if entry.get("kind") == "lib"
+                  and (binary_id == "zg-engine" or entry.get("binary-name") in ("zg_engine", "zg-engine"))
+              ]
           assert len(binaries) == 1, f"Expected one zg-engine test executable: {binaries}"
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
               output.write(f"path={binaries[0]}\n")
@@ -456,7 +535,7 @@ jobs:
               with log_path.open("w", encoding="utf-8") as log:
                   subprocess.run([os.environ["MODEL_TEST_BINARY"],
                       "models::artifacts::downloader::tests::live_sources::",
-                      "--ignored", "--nocapture", "--test-threads=1"],
+                      "--ignored", "--nocapture", "--test-threads=2"],
                       stdout=log, stderr=subprocess.STDOUT, timeout=3600, check=True)
               output = log_path.read_text(encoding="utf-8", errors="replace")
               if not re.search(r"test result: ok\. 2 passed; 0 failed; 0 ignored;", output):
@@ -640,6 +719,12 @@ jobs:
             mkdir -p "$ZVEC_GREP_MODEL_CACHE"
             sudo chown -R "$(id -u):$(id -g)" "$ZVEC_GREP_MODEL_CACHE"
           fi
+      - name: Save real embedding and layout models
+        if: ${{ github.event_name != 'pull_request' && steps.model-cache.outputs.cache-hit != 'true' && steps.model-cache.outputs.cache-primary-key != '' }}
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ runner.temp }}/zvec-grep-model-cache
+          key: ${{ steps.model-cache.outputs.cache-primary-key }}
       - name: Retain real model logs
         if: ${{ always() }}
         uses: actions/upload-artifact@v7
@@ -663,6 +748,7 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON(needs.source.outputs.gpu_matrix) }}
     env:
+      RUST_BACKTRACE: 1
       SOURCE_SHA: ${{ needs.source.outputs.sha }}
     steps:
       - uses: actions/checkout@v6
@@ -746,8 +832,9 @@ jobs:
         uses: actions/cache/restore@v5
         with:
           path: ${{ runner.temp }}/zvec-grep-model-cache
-          key: rust-real-models-v3-cuda-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust/crates/zg-engine/src/models/catalog/**', 'rust/Cargo.lock') }}
+          key: rust-real-models-v4-cuda-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust/crates/zg-engine/src/models/catalog/**') }}
           restore-keys: |
+            rust-real-models-v4-cuda-${{ runner.os }}-${{ runner.arch }}-
             rust-real-models-v3-cuda-${{ runner.os }}-${{ runner.arch }}-
             rust-real-models-v2-${{ runner.os }}-${{ runner.arch }}-
       - name: Download the original Cargo CLI output
@@ -907,3 +994,27 @@ jobs:
           path: rust/model-logs/
           if-no-files-found: warn
           retention-days: 7
+
+  retrieval-cache:
+    name: warm Rust retrieval cache
+    if: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && !inputs.cuda_verify && inputs.platform != 'windows') }}
+    needs: source
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: .
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.source.outputs.sha }}
+          persist-credentials: false
+      - name: Warm main release Cargo dependencies and retrieval package
+        uses: ./.github/actions/rust-candidate-package
+        with:
+          candidate_repository: ${{ github.repository }}
+          candidate_ref: ${{ needs.source.outputs.sha }}
+          cache_namespace: retrieval-rust
+          save_cargo_cache: "true"
