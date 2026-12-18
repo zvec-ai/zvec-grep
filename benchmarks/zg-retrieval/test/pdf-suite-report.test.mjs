@@ -294,7 +294,7 @@ test("known product failures retain zero scores; invalid evidence is N/A and can
   assert.throws(() => validatePdfReport(report), /cannot earn quality/);
 });
 
-test("six-suite combined summary requires PDF artifact and job independently", async () => {
+test("five-suite combined summary requires PDF artifact and job independently", async () => {
   const report = pdfReport();
   const missing = await buildCombined({
     candidateCommit: report.candidate_commit,
@@ -321,7 +321,7 @@ for (const profile of ["full", "small"])
       candidate: { reports: { pdf: report } },
     });
     const pdf = data.suites.find((suite) => suite.id === "pdf");
-    assert.equal(data.suites.length, 6);
+    assert.equal(data.suites.length, 5);
     assert.equal(pdf.baseline.tasks.length, report.queries.length);
     assert.equal(pdf.baseline.profile, profile);
     assert.equal(pdf.baseline.repetitions, 1);
@@ -434,9 +434,10 @@ test("public combined entry point writes failed N/A artifacts and exits nonzero 
   const script = fileURLToPath(new URL("../ci-report.mjs", import.meta.url));
   const args = [
     script,
-    ...["zg", "beir", "duretrieval", "quarry", "aacr", "pdf"].flatMap(
-      (suite) => [`--${suite}`, join(dir, `${suite}.json`)],
-    ),
+    ...["zg", "beir", "duretrieval", "quarry", "pdf"].flatMap((suite) => [
+      `--${suite}`,
+      join(dir, `${suite}.json`),
+    ]),
     "--output",
     join(dir, "out"),
   ];
@@ -510,9 +511,10 @@ test("missing generated sources keep report imports available and reject saved s
     process.execPath,
     [
       join(dir, "benchmarks/zg-retrieval/ci-report.mjs"),
-      ...["zg", "beir", "duretrieval", "quarry", "aacr", "pdf"].flatMap(
-        (suite) => [`--${suite}`, join(dir, `${suite}.json`)],
-      ),
+      ...["zg", "beir", "duretrieval", "quarry", "pdf"].flatMap((suite) => [
+        `--${suite}`,
+        join(dir, `${suite}.json`),
+      ]),
       "--output",
       join(dir, "out"),
     ],
@@ -555,7 +557,7 @@ test("comparison CLI without generated sources writes failed JSON, Markdown and 
       join(input, "reports/pdf.json"),
       JSON.stringify(pdfReport(undefined, 1, "small")),
     );
-    for (const suite of ["zg", "beir", "duretrieval", "quarry", "aacr"])
+    for (const suite of ["zg", "beir", "duretrieval", "quarry"])
       await writeFile(
         join(input, `reports/${suite}.json`),
         JSON.stringify(
