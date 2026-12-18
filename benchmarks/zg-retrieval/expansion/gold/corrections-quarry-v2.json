@@ -1,0 +1,97 @@
+{
+  "suite": "quarry20",
+  "version": 2,
+  "base_gold_sha256": "59ed75600d5a3067e8632c94c1622a0bc39533ad0ff03dd64bcb8830ae7ea8b8",
+  "review": "Targeted AI review against the original preimages. Added declarations, API comments and error conversion evidence are in scope. Disputes retain all published targets for separate diagnostics.",
+  "tasks": {
+    "1372e5dd5ea2a9dfbe1aab7b164d63585d8f1d28-1::q1": {
+      "add_targets": [
+        {
+          "source_id": "review:63c9272bf419e7bf47b579c80cf6353cbb7243c0:http3/roundtrip.go:RoundTripper.Dial:44-47",
+          "path": "http3/roundtrip.go",
+          "symbol": "RoundTripper.Dial",
+          "start_line": 44,
+          "end_line": 47,
+          "start_byte": 1095,
+          "end_byte": 1327,
+          "sha256": "563491b484e2d78ef91f15d95aae86364a502409fab350d3e40fa3bf55fb03d7",
+          "reason": "The callback declaration and documentation show the current quic.Session return type and the default dialer."
+        }
+      ]
+    },
+    "137491916b9ea63a4e67c84a462c082aaf309830-1::q1": {
+      "add_targets": [
+        {
+          "source_id": "review:d4293fb274084bc8fda54d39941c1856cf00d3ed:http3/roundtrip.go:RoundTripper:22-23",
+          "path": "http3/roundtrip.go",
+          "symbol": "RoundTripper",
+          "start_line": 22,
+          "end_line": 23,
+          "start_byte": 239,
+          "end_byte": 324,
+          "sha256": "db5fc9cb0e855ba3e43b6a00a3c9b72c872a085d06d1f94b5c25fed72c4cb8f0",
+          "reason": "The public type comment identifies the RoundTripper implementation to document."
+        },
+        {
+          "source_id": "review:d4293fb274084bc8fda54d39941c1856cf00d3ed:http3/roundtrip.go:RoundTripper.Dial:49-52",
+          "path": "http3/roundtrip.go",
+          "symbol": "RoundTripper.Dial",
+          "start_line": 49,
+          "end_line": 52,
+          "start_byte": 1301,
+          "end_byte": 1543,
+          "sha256": "745e265080673834ad769f97c12c5940c9861752872d52a1a3ce64ed8ba50b1f",
+          "reason": "Dial's API comment and signature identify where the proposed context and cancellation semantics would be documented."
+        }
+      ]
+    },
+    "2473eb0895d022574fe4f140057c7ecd2c119625-1::q1": {
+      "dispute": "ResetForRetry (internal/ackhandler/sent_packet_handler.go:599-604) explicitly assumes all application packets are 0-RTT. The labeled loop does not distinguish 0-RTT from 1-RTT."
+    },
+    "84bc9bce482cf60e8d6333b1fc0e4dcf08e5c7e6-1::q1": {
+      "reject": {
+        "source_id": "preimage:818983ada5859dd23df9558776640b38306703b6:lib/EntryModuleNotFoundError.js:constructor:11-19",
+        "reason": "The published constructor wraps an entry failure in EntryModuleNotFoundError. The query explicitly names ModuleNotFoundError."
+      },
+      "add_files": [
+        {
+          "path": "lib/ModuleNotFoundError.js",
+          "sha256": "7307fbc4a096ee3e5e2f662d88dc0a2df6f1da33c33b744fbcb774f50fbd741d",
+          "bytes": 540
+        },
+        {
+          "path": "lib/Compilation.js",
+          "sha256": "312cea2b3c66a13764151232e3e56177de91f44eec07d664e74457f17205a26b",
+          "bytes": 66927
+        }
+      ],
+      "add_targets": [
+        {
+          "source_id": "review:818983ada5859dd23df9558776640b38306703b6:lib/ModuleNotFoundError.js:ModuleNotFoundError.constructor:11-22",
+          "path": "lib/ModuleNotFoundError.js",
+          "symbol": "ModuleNotFoundError.constructor",
+          "start_line": 11,
+          "end_line": 22,
+          "start_byte": 215,
+          "end_byte": 498,
+          "sha256": "dc01ed902d228cb53629b495610df87ae419314ddb017d79f56b80c8678fc424",
+          "reason": "The requested constructor includes the original error in the message and preserves err.details and err."
+        },
+        {
+          "source_id": "review:818983ada5859dd23df9558776640b38306703b6:lib/Compilation.js:ModuleNotFoundError:890-895",
+          "path": "lib/Compilation.js",
+          "symbol": "ModuleNotFoundError",
+          "start_line": 890,
+          "end_line": 895,
+          "start_byte": 26863,
+          "end_byte": 27039,
+          "sha256": "86c7a9e797c0f0ae59dcc25cc71f76a9d4c5db07f419e6841df90a2b96c0c555",
+          "reason": "The factory error callback wraps the resolver failure in ModuleNotFoundError and returns it to the caller."
+        }
+      ]
+    },
+    "5ae29a03f7c1a73e81ded44f2440062753d214f6-1::q1": {
+      "dispute": "tls/s2n_server_cert.c:61-64 writes a zero length. The labeled receive code at lines 28-31 reads a length without validating that it is zero."
+    }
+  }
+}

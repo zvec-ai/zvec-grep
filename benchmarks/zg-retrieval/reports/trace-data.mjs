@@ -2,33 +2,34 @@ import assert from "node:assert/strict";
 import { loadSuite } from "../core/suite.mjs";
 import { PILOT_NAMES, PILOT_SUITES } from "../expansion/config.mjs";
 import { loadPilot } from "../expansion/datasets.mjs";
+import { pilotQaTargets } from "../expansion/gold.mjs";
 import { GOLD_STAGES, summarizeGoldStages } from "../metrics/gold-stages.mjs";
-import { validateGoldStageSummary } from "./gold-stages.mjs";
+import { stageResponseHash, validateGoldStageSummary } from "./gold-stages.mjs";
 import { validatePdfReport } from "./pdf.mjs";
 import { getPdfProfile } from "../pdf/hr/profiles.mjs";
 
 const MODES = ["fts", "vector", "hybrid"];
 
-function cachedSummary(side, name) {
-  return (
-    side?.reports?.[name]?.gold_stages ??
-    (name === "zg"
-      ? side?.summary?.sweqa?.gold_stages
-      : side?.summary?.pilots?.[name]?.report?.gold_stages) ??
-    null
-  );
-}
-
-function validateCalls(calls, tasks, repetitions) {
+function validateCalls(calls, tasks, repetitions, pairs) {
   assert.ok(Array.isArray(calls), "Stage calls must be an array");
-  const known = new Set(tasks.map(({ id }) => id));
+  const known = new Map(
+    tasks.map(({ id, qualification }) => {
+      const targets = new Map();
+      for (const level of ["file", "entity"])
+        for (const target of pairs[id][`${level}_targets`])
+          targets.set(`${level}/${target.id}`, target);
+      return [id, { qualification, targets }];
+    }),
+  );
   const groups = new Map();
   for (const call of calls) {
-    assert.ok(known.has(call.task_id), "Unknown stage task");
+    const task = known.get(call.task_id);
+    assert.ok(task, "Unknown stage task");
     assert.ok(MODES.includes(call.mode), "Unknown stage mode");
-    assert.ok(
-      ["formal", "diagnostic", "unavailable"].includes(call.qualification),
-      "Unknown stage qualification",
+    assert.equal(
+      call.qualification,
+      task.qualification,
+      "Stage qualification differs from the report",
     );
     assert.ok(
       ["observed", "unobserved", "index_unobserved", "invalid"].includes(
@@ -41,6 +42,10 @@ function validateCalls(calls, tasks, repetitions) {
     rows.push(call.repetition);
     groups.set(key, rows);
     assert.ok(Array.isArray(call.targets), "Missing stage targets");
+    assert.ok(
+      call.targets.length === task.targets.size,
+      `Stage targets for ${call.task_id} differ from Gold (${call.targets.length} recorded, ${task.targets.size} expected).`,
+    );
     const ids = new Set();
     for (const target of call.targets) {
       assert.ok(
@@ -54,17 +59,33 @@ function validateCalls(calls, tasks, repetitions) {
       const id = `${target.level}/${target.id}`;
       assert.ok(!ids.has(id), "Duplicate stage target");
       ids.add(id);
+      const expected = task.targets.get(id);
+      assert.ok(
+        expected &&
+          expected.path === target.path &&
+          expected.symbol === target.symbol,
+        "Stage target differs from Gold",
+      );
       for (const { id: stage } of GOLD_STAGES) {
         if (
           (stage === "fts" && call.mode === "vector") ||
           (stage === "vector" && call.mode === "fts")
         )
           continue;
+        const covered = target.coverage?.[stage];
         assert.ok(
-          [true, false, null].includes(target.coverage?.[stage]),
+          covered === null ||
+            (call.state === "observed" && typeof covered === "boolean"),
           "Missing or invalid stage coverage",
         );
       }
+      if (call.state !== "observed")
+        assert.ok(
+          Object.values(target.ranks ?? {}).every(
+            (rank) => rank === "unobserved",
+          ),
+          "Unobserved call has stage ranks",
+        );
     }
   }
   const expected = Array.from({ length: repetitions }, (_, index) => index + 1);
@@ -82,15 +103,22 @@ function validateCalls(calls, tasks, repetitions) {
     );
 }
 
-function buildSide(side, name, definitions, repetitions) {
+async function buildSide(
+  side,
+  { name, tasks: definitions, gold },
+  repetitions,
+) {
   const tasks = definitions.map((task) => ({
     ...task,
     variants: {},
     groups: {},
   }));
-  let summary = null;
   try {
-    const report = side?.reports?.[name];
+    const report =
+      side?.reports?.[name] ??
+      (name === "zg"
+        ? side?.summary?.sweqa
+        : side?.summary?.pilots?.[name]?.report);
     for (const row of report?.[name === "zg" ? "tasks" : "rows"] ?? []) {
       const task = tasks.find(({ id }) => id === row.task_id);
       assert.ok(task, "Unknown report task");
@@ -102,40 +130,74 @@ function buildSide(side, name, definitions, repetitions) {
           "Report query differs from original query",
         );
       if (row.corpus_id) task.corpus = row.corpus_id;
+      if (row.dispute) {
+        task.qualification = "unavailable";
+        task.excludedReason = row.dispute;
+      }
     }
     const trace = side?.traces?.[name];
-    if (!trace) {
-      const cached = cachedSummary(side, name);
-      if (cached) {
-        validateGoldStageSummary(cached);
-        summary = cached;
-      }
-      return { summary, tasks };
+    const cached = report?.gold_stages;
+    if (!trace && !cached) return { summary: null, tasks };
+    assert.ok(report?.qa_gold, "Missing report Gold identity");
+    if (name !== "zg") {
+      if (report.schema_version === 3 && gold.originalTasks)
+        gold = { identity: gold.originalIdentity, tasks: gold.originalTasks };
+      else if (
+        report.schema_version === 4 &&
+        report.qa_gold.id !== gold.identity.id
+      )
+        gold = (await loadPilot(name, { reviewedGoldId: report.qa_gold.id }))
+          .gold;
     }
-    validateCalls(trace.calls, tasks, repetitions);
+    assert.deepEqual(
+      report.qa_gold,
+      gold.identity,
+      "Report Gold differs from pinned Gold",
+    );
+    const pairs =
+      name === "zg"
+        ? gold.tasks
+        : Object.fromEntries(
+            tasks.map(({ id, excludedReason }) => {
+              const entry = gold.tasks[id];
+              assert.equal(
+                excludedReason,
+                entry.dispute,
+                "Report exclusions differ from Gold",
+              );
+              return [id, pilotQaTargets(entry)];
+            }),
+          );
+    if (!trace) {
+      validateGoldStageSummary(cached, report);
+      return { summary: cached, tasks };
+    }
+    if (report.schema_version === 4 || report.responses_sha256 !== undefined)
+      assert.ok(trace.summary?.qa_gold, "Missing stage Gold identity");
+    validateCalls(trace.calls, tasks, repetitions, pairs);
+    // Older traces without response hashes need the original embedded summary.
+    const digest = trace.summary?.responses_sha256 ?? cached?.responses_sha256;
+    if (digest !== undefined || !cached) {
+      assert.ok(digest, "Missing stage response hashes");
+      assert.ok(
+        stageResponseHash(trace.calls) === digest,
+        "Stage response hashes differ from per-call evidence",
+      );
+    }
     const rebuilt = summarizeGoldStages(trace.calls);
-    validateGoldStageSummary(rebuilt);
-    if (trace.summary)
+    const validated = validateGoldStageSummary(rebuilt);
+    for (const summary of [trace.summary, cached]) {
+      if (!summary) continue;
       assert.deepEqual(
-        validateGoldStageSummary(trace.summary),
-        validateGoldStageSummary(rebuilt),
+        validateGoldStageSummary(summary, report),
+        validated,
         "Cached stage summary differs from per-call evidence",
       );
-    summary = rebuilt;
+    }
     for (const task of tasks) {
       const calls = trace.calls.filter(({ task_id }) => task_id === task.id);
-      if (!calls.length) continue;
-      const qualifications = new Set(
-        calls.map(({ qualification }) => qualification),
-      );
-      assert.equal(
-        qualifications.size,
-        1,
-        "Task qualification changed between calls",
-      );
-      task.qualification = calls[0].qualification;
       if (task.qualification === "unavailable")
-        task.excludedReason = "Gold is not eligible for aggregate coverage.";
+        task.excludedReason ??= "Gold is not eligible for aggregate coverage.";
       // Ineligible questions retain their own trace without entering suite totals.
       const groups = summarizeGoldStages(
         calls.map((call) => ({ ...call, qualification: "diagnostic" })),
@@ -156,7 +218,7 @@ function buildSide(side, name, definitions, repetitions) {
         });
       }
     }
-    return { summary, tasks };
+    return { summary: rebuilt, tasks };
   } catch (error) {
     // A diagnostic failure must not change retrieval quality or imply a miss.
     return {
@@ -273,6 +335,7 @@ export async function buildTraceData({ baseline, candidate, metadata = {} }) {
       name: "zg",
       id: "sweqa",
       label: "SWE-QA20",
+      gold: { identity: suite.qa_gold, tasks: suite.qa_pairs },
       tasks: suite.lock.tasks.map((task) => {
         const pair = suite.qa_pairs[task.task_id];
         return {
@@ -294,6 +357,7 @@ export async function buildTraceData({ baseline, candidate, metadata = {} }) {
           name,
           id: name,
           label: PILOT_SUITES[name].report.comparison,
+          gold: pilot.gold,
           tasks: pilot.lock.tasks.map((task) => ({
             id: task.id,
             query: task.query,
@@ -311,17 +375,22 @@ export async function buildTraceData({ baseline, candidate, metadata = {} }) {
       repetitions: suite.protocol.repetitions,
     },
     suites: [
-      ...definitions.map(({ name, id, label, tasks }) => ({
-        id,
-        label,
-        baseline: buildSide(baseline, name, tasks, suite.protocol.repetitions),
-        candidate: buildSide(
-          candidate,
-          name,
-          tasks,
-          suite.protocol.repetitions,
-        ),
-      })),
+      ...(await Promise.all(
+        definitions.map(async (definition) => ({
+          id: definition.id,
+          label: definition.label,
+          baseline: await buildSide(
+            baseline,
+            definition,
+            suite.protocol.repetitions,
+          ),
+          candidate: await buildSide(
+            candidate,
+            definition,
+            suite.protocol.repetitions,
+          ),
+        })),
+      )),
       {
         id: "pdf",
         kind: "pdf",

@@ -13,6 +13,7 @@ import { getPdfProfile } from "../pdf/hr/profiles.mjs";
 import { indexSettingsComparisonMarkdown } from "../reports/index-settings.mjs";
 import { QA_SCORING } from "../core/suite.mjs";
 import { buildCombined } from "./combined.mjs";
+import { pilotDisputes } from "./datasets.mjs";
 import {
   AACR_LOOKUP_CONTROLS,
   PILOT_FILE_RECALL_METRICS,
@@ -25,7 +26,9 @@ import { QUALITY_METRICS } from "../reports/ci.mjs";
 import {
   PDF_METRICS,
   PDF_METRIC_LABELS,
+  markdownPdfReview,
   pdfComparisonIdentity,
+  pdfReviewDiagnostic,
   validatePdfReport,
 } from "../reports/pdf.mjs";
 import {
@@ -284,6 +287,10 @@ export function compareCombinedResults(baseline, candidate, metadata) {
         suite: "pdf",
         mode,
         model: checked.baseline.model,
+        review_diagnostic: {
+          baseline: pdfReviewDiagnostic(checked.baseline, mode),
+          candidate: pdfReviewDiagnostic(checked.candidate, mode),
+        },
         metrics: Object.fromEntries(
           PDF_METRICS.map((metric) => [
             metric,
@@ -461,6 +468,7 @@ export function markdownVersionComparison(result, { traceUrl } = {}) {
           `| Mode | ${PDF_METRIC_LABELS.map(([label]) => label).join(" | ")} |`,
           `| --- | ${PDF_METRICS.map(() => "---:").join(" | ")} |`,
         );
+        const reviews = [];
         for (const mode of ["fts", "vector", "hybrid"]) {
           const row = result.rows.find(
             (item) => item.suite === suite && item.mode === mode,
@@ -468,17 +476,36 @@ export function markdownVersionComparison(result, { traceUrl } = {}) {
           lines.push(
             `| ${mode} | ${PDF_METRICS.map((metric) => comparisonCell(row?.metrics?.[metric])).join(" | ")} |`,
           );
+          const review = row?.review_diagnostic;
+          if (review)
+            reviews.push({
+              mode,
+              official: comparisonCell(row.metrics.page_recall_at_10),
+              reviewed: comparisonCell({
+                baseline: review.baseline.page_recall_at_10,
+                candidate: review.candidate.page_recall_at_10,
+              }),
+            });
         }
+        if (reviews.length === MODES.length)
+          lines.push(...markdownPdfReview(corpus.queries, reviews));
         continue;
       }
       const qa = suite === "sweqa" && hasQa;
       const pilotQa = result.rows.some(
         (row) => row.suite === suite && row.entity_diagnostic,
       );
+      const disputes = pilotDisputes(suite, result.pilot_qa_gold?.[suite]?.id);
       lines.push(
         "",
         `### ${title}`,
         "",
+        ...(disputes?.excluded.length
+          ? [
+              `${PILOT_SUITES[suite].taskCount} queries run. ${disputes.eligible} are eligible for File and Entity means after excluding disputed queries ${disputes.excluded.map((n) => `#${n}`).join(", ")}.`,
+              "",
+            ]
+          : []),
         ...(suite === "aacr" && result.aacr_scope
           ? [
               `${result.aacr_scope.run_queries} queries run per mode. The semantic means cover ${result.aacr_scope.semantic_queries} queries. Exact-lookup scores are reported separately.`,
@@ -495,7 +522,7 @@ export function markdownVersionComparison(result, { traceUrl } = {}) {
         qa
           ? "**Diagnostic QA results.** Entity hits require Gold containment in the returned Entity, independently of preview. Cells show percentages. N/A means unscored or missing QA data."
           : pilotQa
-            ? "**Diagnostic Entity results.** File metrics use the original positive paths. Entity metrics use verified evidence spans or preimage functions and may cover fewer questions. N/A means unscored."
+            ? "**Diagnostic Entity results.** File metrics require exact relative paths. Entity metrics use verified source spans and may cover fewer questions. N/A means unscored."
             : "Original File metrics. File Recall and Entity evaluation data are not provided for this run and are shown as N/A.",
         "",
         `| Mode | Level | ${QA_ENTITY_METRICS.map(([label]) => label).join(" | ")} |`,
@@ -548,7 +575,7 @@ export function markdownVersionComparison(result, { traceUrl } = {}) {
     }
     lines.push(
       "",
-      "Original File metrics remain unchanged in the JSON and full reports. QA metrics average questions equally; original SWE-QA20 File nDCG averages repositories, while the other suites average queries. Quality scores are report-only.",
+      "QA metrics weight each scored question equally. Legacy SWE-QA20 File nDCG averages repositories. The Quarry and DuRetrieval suite reports retain the published-label scores for comparison. Quality scores are report-only.",
     );
   }
   if (result.errors.length)

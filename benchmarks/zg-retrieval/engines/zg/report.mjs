@@ -30,7 +30,10 @@ import {
 import { markdownReport } from "../../reports/zg.mjs";
 import { readStageTrace } from "../../core/gold-stage-capture.mjs";
 import { scoreGoldStages } from "../../metrics/gold-stages.mjs";
-import { writeGoldStages } from "../../reports/gold-stages.mjs";
+import {
+  stageResponseHash,
+  writeGoldStages,
+} from "../../reports/gold-stages.mjs";
 import { summarizeIndexCounts } from "../../core/index-counts.mjs";
 import { summarizeIndexSettings } from "../../core/index-settings.mjs";
 import {
@@ -40,6 +43,7 @@ import {
   summarizeRepeatedQaRetrieval,
   summarizeQaRetrieval,
 } from "../../metrics/entities.mjs";
+import { reviewedEvidence } from "../../metrics/evidence-roles.mjs";
 
 async function findRuns(directory) {
   const runs = [];
@@ -410,6 +414,7 @@ export async function aggregate(directory, { expectedTasks } = {}) {
           `${call.task_id}/${call.mode}/${call.repetition}`,
           scoreGoldStages({
             capture,
+            rawSha256: call.raw_sha256,
             pair,
             items: score.items ?? [],
             taskId: call.task_id,
@@ -537,8 +542,12 @@ export async function aggregate(directory, { expectedTasks } = {}) {
               repeats,
               suite.file_gold[row.task_id].targets,
             );
+      const roles =
+        !invalidRepeat &&
+        reviewedEvidence(repeats, row.task_id, suite.qa_pairs[row.task_id]);
       return {
         ...qualityRow,
+        ...(roles ? { evidence_roles: roles } : {}),
         quality_mean: qualityMean,
         qa_quality_mean:
           invalidRepeat || repeats.length !== suite.protocol.repetitions
@@ -631,6 +640,7 @@ export async function aggregate(directory, { expectedTasks } = {}) {
   );
   const report = {
     schema_version: 7,
+    evidence_roles_version: 1,
     file_retrieval_contract: FILE_RETRIEVAL_CONTRACT,
     preview: suite.protocol.preview,
     quality_repetition: suite.protocol.quality_repetition,
@@ -656,6 +666,13 @@ export async function aggregate(directory, { expectedTasks } = {}) {
   };
   if (manifests.some(({ gold_stages }) => gold_stages)) {
     const calls = [];
+    // Shards without capture still have real responses.
+    const hashes = new Map(
+      observations.map(({ task_id, mode, repetition, raw_sha256 }) => [
+        `${task_id}/${mode}/${repetition}`,
+        raw_sha256,
+      ]),
+    );
     for (const taskId of expected) {
       const pair = suite.qa_pairs[taskId];
       const qualification = goldStageQualification(pair);
@@ -665,10 +682,12 @@ export async function aggregate(directory, { expectedTasks } = {}) {
           repetition <= suite.protocol.repetitions;
           repetition++
         ) {
+          const key = `${taskId}/${mode}/${repetition}`;
           calls.push(
-            goldStageCalls.get(`${taskId}/${mode}/${repetition}`) ??
+            goldStageCalls.get(key) ??
               scoreGoldStages({
                 capture: null,
+                rawSha256: hashes.get(key),
                 pair,
                 items: [],
                 taskId,
@@ -680,7 +699,13 @@ export async function aggregate(directory, { expectedTasks } = {}) {
         }
       }
     }
-    report.gold_stages = await writeGoldStages(directory, calls);
+    // Only the fifth raw response hash survives in each report row.
+    report.responses_sha256 = stageResponseHash(observations);
+    report.gold_stages = await writeGoldStages(
+      directory,
+      calls,
+      report.qa_gold,
+    );
   }
   await writeFile(
     join(directory, "scores.jsonl"),

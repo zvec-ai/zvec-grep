@@ -21,6 +21,7 @@ import { summarizeMeasurements } from "../metrics/measurements.mjs";
 import { summarizeNdcg } from "../metrics/summary.mjs";
 import { scoreNdcg } from "../metrics/ndcg.mjs";
 import { summarizeRepeatedQuality } from "../metrics/repetitions.mjs";
+import { reviewedEvidence } from "../metrics/evidence-roles.mjs";
 import {
   publicQaItems,
   scoreQaRetrieval,
@@ -303,6 +304,50 @@ test("CI exposes diagnostic QA scores and denominators while formal scores remai
   assert.doesNotMatch(text, /(?:%|N\/A) \([^)]*\/[^)]*\)/);
   assert.match(text, /do not establish formal Entity performance/);
   assert.deepEqual(result.quality_metrics, QUALITY_METRICS);
+});
+
+function withEvidenceRoles(report) {
+  report.evidence_roles_version = 1;
+  for (const row of report.tasks) {
+    const pair = suite.qa_pairs[row.task_id];
+    const roles = reviewedEvidence(row.qa_observations, row.task_id, pair);
+    if (roles) row.evidence_roles = roles;
+  }
+  return report;
+}
+
+test("SWE reports with optional evidence roles compare with older QA reports", () => {
+  const baseline = withQa();
+  const candidate = withEvidenceRoles(clone(baseline));
+  assert.deepEqual(
+    compareReports(baseline, candidate, { suite }),
+    compareReports(baseline, baseline, { suite }),
+  );
+});
+
+test("CI recomputes evidence roles and rejects unversioned or unknown diagnostics", async () => {
+  const report = withEvidenceRoles(withQa());
+  const valid = await buildCiSummary({ zg: report });
+  assert.equal(valid.status, "success", valid.errors.join("\n"));
+  assert.equal(valid.evidence_roles_version, 1);
+  assert.match(markdownCiSummary(valid), /Reviewed evidence groups/);
+  const unversioned = clone(report);
+  delete unversioned.evidence_roles_version;
+  assertUnavailable(await buildCiSummary({ zg: unversioned }));
+  assertUnavailable(
+    await buildCiSummary({ zg: { ...report, evidence_roles_version: 2 } }),
+  );
+  const row = report.tasks.find((row) => row.evidence_roles);
+  row.evidence_roles.direct_recall_at_10 = -1;
+  assert.match(
+    (await buildCiSummary({ zg: report })).errors[0],
+    /changed evidence roles/,
+  );
+  const legacy = zgReport();
+  legacy.tasks[0].evidence_roles = { tampered: true };
+  const invalid = await buildCiSummary({ zg: legacy });
+  assert.equal(invalid.status, "failed");
+  assert.doesNotThrow(() => markdownCiSummary(invalid));
 });
 
 test("CI rejects altered QA provenance, scores, eligibility, observations and aggregates", async () => {

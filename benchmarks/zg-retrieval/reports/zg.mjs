@@ -15,6 +15,26 @@ export const QA_ENTITY_METRICS = [
   ["nDCG@10", "ndcg_at_10"],
 ];
 
+export function evidenceMarkdown(rows = []) {
+  const reviewed = rows.filter((row) => row.evidence_roles);
+  if (!reviewed.length) return [];
+  const pct = (value) =>
+    Number.isFinite(value) ? `${(100 * value).toFixed(2)}%` : "N/A";
+  return [
+    "",
+    "### Reviewed evidence groups",
+    "",
+    "Selected queries only. Any one alternative satisfies a group. Supporting examples and call paths count separately. These diagnostics do not change Entity scores.",
+    "",
+    "| Question | Mode | Direct groups | Direct R@10 | Support groups | Support R@10 |",
+    "| --- | --- | ---: | ---: | ---: | ---: |",
+    ...reviewed.map(
+      ({ task_id, mode, evidence_roles: r }) =>
+        `| ${task_id} | ${mode} | ${r.direct_groups.length} | ${pct(r.direct_recall_at_10)} | ${r.support_groups.length} | ${pct(r.support_recall_at_10)} |`,
+    ),
+  ];
+}
+
 export function qaMetricCell(level, metric, eligible) {
   if (eligible == null || eligible === 0) return "N/A";
   const count = level?.metric_task_counts?.[metric];
@@ -127,6 +147,7 @@ export function markdownReport(report) {
       modeEntries.map(([label, entry]) => [label, entry?.qa_retrieval]),
       queryCount,
     ),
+    ...evidenceMarkdown(report.tasks),
   ];
   lines.push(
     "",
@@ -171,6 +192,6 @@ export function markdownReport(report) {
         (reason) => `- ${reason.replaceAll("\n", " ")}`,
       ),
     );
-  lines.push(...goldStagesMarkdown(report.gold_stages));
+  lines.push(...goldStagesMarkdown(report));
   return lines.join("\n") + "\n";
 }

@@ -14,11 +14,15 @@ import {
   PDF_MODEL,
   PDF_CORPUS_ID,
   validatePdfIdentity,
+  validatePdfReview,
 } from "../../benchmarks/zg-retrieval/reports/pdf.mjs";
 import { QA_SCORING } from "../../benchmarks/zg-retrieval/core/suite.mjs";
 import { validateIndexCounts } from "../../benchmarks/zg-retrieval/core/index-counts.mjs";
 import { validateIndexSettings } from "../../benchmarks/zg-retrieval/core/index-settings.mjs";
-import { pilotCorpusIds } from "../../benchmarks/zg-retrieval/expansion/datasets.mjs";
+import {
+  pilotCorpusIds,
+  pilotDisputes,
+} from "../../benchmarks/zg-retrieval/expansion/datasets.mjs";
 import {
   AACR_LOOKUP_CONTROLS,
   PILOT_FILE_RECALL_METRICS,
@@ -392,6 +396,7 @@ export function validateComparison(
     }
   }
   for (const suite of suites) {
+    const disputes = pilotDisputes(suite, pilotQaGold[suite]?.id);
     for (const mode of ["hybrid", "fts", "vector"]) {
       const matches = report.rows.filter(
         (row) => row?.suite === suite && row.mode === mode,
@@ -432,6 +437,17 @@ export function validateComparison(
         };
       }
       const validated = { suite, mode, model, metrics };
+      if (suite === "pdf" && row.review_diagnostic !== undefined)
+        validated.review_diagnostic = Object.fromEntries(
+          ["baseline", "candidate"].map((side) => [
+            side,
+            validatePdfReview(
+              row.review_diagnostic?.[side],
+              pdfIdentity.profile,
+              metrics.page_recall_at_10[side],
+            ),
+          ]),
+        );
       if (hasControl && suite === "aacr") {
         const [primary, ...additional] = AACR_LOOKUP_CONTROLS;
         validated.lookup_control = validateLookupControl(
@@ -467,6 +483,13 @@ export function validateComparison(
         const planned =
           suite === "aacr" ? aacrSemanticTasks : PILOT_SUITES[suite].taskCount;
         assert.ok(diagnostic, "Missing pilot Entity diagnostic");
+        if (disputes?.excluded.length)
+          for (const side of ["baseline", "candidate"])
+            assert.equal(
+              diagnostic[side]?.eligible_tasks,
+              disputes.eligible,
+              `Reviewed ${PILOT_SUITES[suite].report.comparison} scores require ${disputes.eligible} undisputed questions`,
+            );
         if (suite === "aacr")
           assert.ok(
             diagnostic.baseline != null && diagnostic.candidate != null,
@@ -490,6 +513,11 @@ export function validateComparison(
       rows.push(validated);
     }
   }
+  if (includesPdf)
+    assert.ok(
+      [0, 3].includes(rows.filter((row) => row.review_diagnostic).length),
+      "Incomplete PDF review diagnostics",
+    );
   // Whitelist data passed to the trusted renderer; artifact Markdown and URLs
   // are never published, interpreted as code, or used to choose the target PR.
   return {

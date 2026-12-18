@@ -31,6 +31,7 @@ import { buildCombined } from "../expansion/combined.mjs";
 import {
   PILOT_PROTOCOL,
   PILOT_PREVIEW,
+  LEGACY_PILOT_QA_SCORING,
   PILOT_QA_SCORING,
 } from "../expansion/config.mjs";
 import { scoreFileRetrieval } from "../metrics/files.mjs";
@@ -352,7 +353,7 @@ async function successfulAacrReport() {
     preview: PILOT_PREVIEW,
     quality_aggregation: "mean_of_five",
     qa_gold: pilot.gold.identity,
-    qa_scoring: PILOT_QA_SCORING,
+    qa_scoring: LEGACY_PILOT_QA_SCORING,
     suite: pilot.lock.suite,
     model: pilot.model,
     candidate_commit: candidateCommit,
@@ -381,6 +382,9 @@ test("combined reports bind the control role and Gold identity to frozen inputs"
   const check = async () =>
     (await buildCombined({ aacr: report, candidateCommit })).pilots.aacr;
   assert.equal((await check()).status, "success");
+  report.qa_scoring = PILOT_QA_SCORING;
+  assert.match((await check()).error, /scoring rules changed/);
+  report.qa_scoring = LEGACY_PILOT_QA_SCORING;
   for (const taskId of ["Q09", "Q213"]) {
     const row = rows.find((row) => row.task_id === taskId);
     row.evaluation_role = "semantic";

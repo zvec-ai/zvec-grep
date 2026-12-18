@@ -1,11 +1,17 @@
 export const PILOT_PROTOCOL = "retrieval-pilots-mcp-full-v1";
 export const PILOT_PREVIEW = "full";
 export const AACR_LOOKUP_CONTROLS = ["Q09", "Q213"];
-export const PILOT_QA_SCORING = Object.freeze({
+export const LEGACY_PILOT_QA_SCORING = Object.freeze({
   version: 2,
   entity_match: "contains",
   range: "source_bytes",
   evidence_sets: "any_complete_set",
+});
+export const PILOT_QA_SCORING = Object.freeze({
+  ...LEGACY_PILOT_QA_SCORING,
+  version: 3,
+  file_match: "exact_relative_path",
+  evidence_roles_version: 1,
 });
 export const PILOT_FILE_RECALL_METRICS = [1, 5, 10].map(
   (k) => `file_recall_at_${k}`,
@@ -39,7 +45,8 @@ export const PILOT_SUITES = {
   },
   duretrieval: {
     suite: "duretrieval10",
-    goldVersion: 1,
+    baseGoldVersion: 1,
+    goldVersion: 2,
     lockFile: "duretrieval10.json",
     taskCount: 10,
     model: "local/bekko-256-int8",
@@ -51,16 +58,19 @@ export const PILOT_SUITES = {
       title: "DuRetrieval (C-MTEB dev)",
       overview: "DuRetrieval / Chinese web search",
       note: [
-        "DuRetrieval uses ten unchanged Chinese dev queries and qrels against",
-        "the complete pinned C-MTEB corpus subset, one passage per Markdown file.",
+        "DuRetrieval keeps ten original Chinese dev queries and all published File positives.",
+        "Gold v2 adds one passage and leaves one unattributed address unscored at Entity level.",
         "These pilot scores are not official full-corpus DuReader scores.",
       ].join(" "),
     },
   },
   quarry: {
     suite: "quarry20",
-    goldVersion: 1,
+    baseGoldVersion: 1,
+    goldVersion: 3,
     lockFile: "quarry20.json",
+    legacyNote:
+      "Quarry projects original preimage functions to files. These are pilot file metrics, not the official Quarry function recall.",
     taskCount: 20,
     model: "local/potion-code-16m-v2",
     targetKind: "positive_units",
@@ -81,7 +91,7 @@ export const PILOT_SUITES = {
       title: "Quarry / eight languages (preimage)",
       overview: "Quarry / eight languages",
       note: [
-        "Quarry's function-level positives are projected to unique files.",
+        "Quarry Gold includes reviewed declarations, comments and error handling.",
         "These are pilot file metrics, not the official Quarry function recall.",
       ].join(" "),
     },
