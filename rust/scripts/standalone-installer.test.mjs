@@ -34,6 +34,9 @@ for (const pinned of [true, false]) {
 using System;
 public class InstallerFixture {
     public static void Main(string[] args) {
+        string expected = Environment.GetEnvironmentVariable("REVIEW_INSTALL_DIR");
+        if (expected != null && args[0] == "--standalone" && args[Array.IndexOf(args, "--install-dir") + 1] != expected)
+            throw new Exception("Unexpected installation directory");
         Console.WriteLine(args.Length == 1 && args[0] == "--version" ? "1.2.3" : "native fixture activated");
     }
 }
@@ -86,6 +89,17 @@ public class InstallerFixture {
       assert.equal(requests.length, 2);
       assert.equal(requests[0], manifestUrl);
       assert.ok(requests[1].startsWith(`/download/${releaseTag}/zvec-grep-1.2.3-`));
+      if (windows && !pinned) {
+        const location = join(root, "workspace", "child");
+        await mkdir(location, { recursive: true });
+        const relative = await execute("powershell.exe", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command",
+          "Set-Location -LiteralPath $env:REVIEW_LOCATION; & $env:REVIEW_INSTALLER -NoModifyPath -SkipAgentUpgrade"], {
+          cwd: root, timeout: 45000,
+          env: { ...env, REVIEW_LOCATION: location, REVIEW_INSTALLER: powerShellInstaller,
+            ZG_INSTALL_DIR: "..\\安装 [test] with spaces", REVIEW_INSTALL_DIR: join(root, "workspace", "安装 [test] with spaces") },
+        });
+        assert.match(relative.stdout, /native fixture activated/);
+      }
       corrupt = true;
       await assert.rejects(install(), /checksum/i);
       corrupt = false;
@@ -250,6 +264,11 @@ test("PowerShell staged version checks accept only the expected executable versi
   }), /version mismatch/);
 });
 
+test("PowerShell rejects non-filesystem installation paths", { skip: process.platform !== "win32" }, async () => {
+  await assert.rejects(execute("powershell.exe", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", powerShellInstaller,
+    "-InstallDir", "Env:\\TEMP", "-NoModifyPath", "-Uninstall"]), /InstallDir must be a filesystem path/);
+});
+
 test("PowerShell uninstall reaches the staged executable when current is missing", { skip: process.platform !== "win32" }, async (t) => {
   const root = await temporary(t);
   const install = join(root, "program");
@@ -258,13 +277,22 @@ test("PowerShell uninstall reaches the staged executable when current is missing
   await copyFile(process.execPath, join(install, "1.2.3/win32-x64-msvc-cpu/bin/zg.exe"));
   await writeFile(join(install, "install-state.tsv"), `bundle\t1.2.3/win32-x64-msvc-cpu\nversion\t${process.version}\n`);
   await writeFile(join(install, "activation.json"), "{}");
-  for (const accelerator of [[], ["-Accelerator", "cpu"]]) {
-    await assert.rejects(execute("powershell.exe", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", powerShellInstaller,
-      "-InstallDir", install, ...accelerator, "-NoModifyPath", "-Uninstall"], {
-      env: { ...process.env, ZG_INSTALL_TMPDIR: root, ZG_INSTALL_REPOSITORY: "zvec-ai/zvec-grep", ZG_INSTALL_ACCELERATOR: "" },
+  const cwd = join(root, "other");
+  await mkdir(cwd);
+  const absolute = ["-File", powerShellInstaller, "-InstallDir", install, "-NoModifyPath", "-Uninstall"];
+  for (const args of [
+    absolute,
+    [...absolute, "-Accelerator", "cpu"],
+    // Set-Location changes the PowerShell location independently of the process working directory.
+    ["-Command", "Set-Location -LiteralPath $env:ZG_INSTALL_TMPDIR; & $env:REVIEW_INSTALLER -InstallDir .\\program -NoModifyPath -Uninstall"],
+  ]) {
+    await assert.rejects(execute("powershell.exe", ["-NoProfile", "-ExecutionPolicy", "Bypass", ...args], {
+      cwd,
+      env: { ...process.env, REVIEW_INSTALLER: powerShellInstaller, ZG_INSTALL_TMPDIR: root,
+        ZG_INSTALL_REPOSITORY: "zvec-ai/zvec-grep", ZG_INSTALL_ACCELERATOR: "" },
     }), (error) => {
       assert.match(error.stderr, /bad option: --standalone/);
-      assert.doesNotMatch(error.stderr, /No standalone installation found/);
+      assert.doesNotMatch(error.stderr, /No valid standalone installation found/);
       return true;
     });
   }
