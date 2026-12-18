@@ -1,7 +1,7 @@
 name: Bug Report
 description: Report a reproducible problem or unexpected behavior in zvec-grep
 title: "[Bug]: "
-labels: ["bug"]
+labels: ["bug", "status: needs-triage"]
 body:
   - type: markdown
     attributes:

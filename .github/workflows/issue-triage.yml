@@ -1,0 +1,116 @@
+name: Issue triage
+
+on:
+  issues:
+    types: [opened, reopened, labeled, unlabeled]
+  issue_comment:
+    types: [created]
+  schedule:
+    - cron: "15 2 * * *"
+  workflow_dispatch:
+    inputs:
+      action:
+        description: Maintenance action to run.
+        type: choice
+        options: [stale, sync-labels]
+        default: stale
+      dry_run:
+        description: Preview changes without updating issues or labels.
+        type: boolean
+        default: true
+
+permissions: {}
+
+jobs:
+  triage:
+    if: >-
+      (github.event_name == 'issues' && (
+        github.event.action == 'opened' ||
+        github.event.action == 'reopened' ||
+        (github.event.action == 'labeled' && startsWith(github.event.label.name, 'status: ')) ||
+        (github.event.action == 'unlabeled' && github.event.label.name == 'status: waiting-for-author')
+      )) ||
+      (github.event_name == 'issue_comment' &&
+        !github.event.issue.pull_request &&
+        github.event.comment.user.type != 'Bot' &&
+        github.event.comment.user.login == github.event.issue.user.login &&
+        contains(github.event.issue.labels.*.name, 'status: waiting-for-author') &&
+        (github.event.issue.state == 'open' ||
+          (contains(github.event.issue.labels.*.name, 'closed-as-stale') &&
+           startsWith(github.event.comment.body, '/reopen'))))
+    # Serialize status transitions per issue while allowing distinct issues to run in parallel.
+    concurrency:
+      group: issue-triage-${{ github.event.issue.number }}
+      queue: max
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/github-script@v8
+        with:
+          script: |
+            const { pathToFileURL } = require("node:url");
+            const { triage } = await import(pathToFileURL(`${process.env.GITHUB_WORKSPACE}/.github/scripts/issue-triage.mjs`));
+            await triage(github, context);
+
+  stale:
+    if: >-
+      (github.event_name == 'schedule' && github.repository == 'zvec-ai/zvec-grep') ||
+      (github.event_name == 'workflow_dispatch' && inputs.action == 'stale')
+    concurrency: issue-triage-stale
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      issues: write
+    steps:
+      - uses: actions/stale@4391f3da665fdf50b6810c1a66712fb9ba21aa93 # v11.0.0
+        with:
+          debug-only: ${{ inputs.dry_run || false }}
+          only-issue-labels: "status: waiting-for-author"
+          exempt-issue-labels: "status: pending-release,status: accepted,status: blocked,status: needs-triage"
+          exempt-pr-labels: stale
+          days-before-pr-stale: -1
+          days-before-pr-close: -1
+          days-before-issue-stale: 14
+          days-before-issue-close: 7
+          stale-issue-label: stale
+          close-issue-label: closed-as-stale
+          close-issue-reason: not_planned
+          stale-issue-message: >-
+            We're waiting for the requested information. Please reply with the details
+            so we can continue investigating. This issue will close in 7 days without further activity.
+          close-issue-message: >-
+            Closing while we wait for more information. The issue author can reopen this issue
+            by posting a new comment with `/reopen` alone on the first line. Please include
+            the requested details below it. Other comments will leave the issue closed.
+
+  sync-labels:
+    if: github.event_name == 'workflow_dispatch' && inputs.action == 'sync-labels'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Create or update triage labels
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          sync_label() {
+            echo "$1 ($2) - $3"
+            if [[ "$DRY_RUN" != "true" ]]; then
+              gh label create "$1" --color "$2" --description "$3" --force
+            fi
+          }
+          sync_label "status: needs-triage" fbca04 "New or updated issue awaiting maintainer triage"
+          sync_label "status: waiting-for-author" f29513 "Waiting for more information from the issue author"
+          sync_label "status: accepted" 1d76db "Confirmed bug or accepted feature request"
+          sync_label "status: blocked" b60205 "Blocked by an upstream dependency or external prerequisite"
+          sync_label stale ededed "Awaiting a response after an inactivity reminder"
+          sync_label closed-as-stale ededed "Closed automatically while waiting for the issue author"
