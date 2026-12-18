@@ -197,15 +197,15 @@ impl Replay<'_> {
                 }
                 PreprocessorKind::If => {
                     let value = self.expression_condition(directive);
-                    frames.push(Frame::open(inherited, value));
+                    frames.push(Frame::open(region, value));
                 }
                 PreprocessorKind::Ifdef => {
                     let value = self.guard_condition(directive, false);
-                    frames.push(Frame::open(inherited, value));
+                    frames.push(Frame::open(region, value));
                 }
                 PreprocessorKind::Ifndef => {
                     let value = self.guard_condition(directive, true);
-                    frames.push(Frame::open(inherited, value));
+                    frames.push(Frame::open(region, value));
                 }
                 PreprocessorKind::Elif => {
                     let value = self.expression_condition(directive);
