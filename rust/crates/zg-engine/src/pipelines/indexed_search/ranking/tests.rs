@@ -1481,6 +1481,136 @@ fn java_method_waivers_respect_the_declared_package() {
 }
 
 #[test]
+fn hybrid_agreement_softens_file_decay_only_for_independent_functions() {
+    let function = SymbolType::Function;
+    let lead = scored_symbol_at("first", 1, function, 0, 10, 1.0);
+    let mut sibling = scored_symbol_at("second", 2, function, 10, 20, 0.9);
+    let other = hit("other", 2, "other.py", 0.8, 3, None);
+    let filter = QueryFilter::default();
+    let candidates = |hit| vec![lead.clone(), hit, other.clone()];
+    for route in [MatchedBy::Fts, MatchedBy::Vector] {
+        sibling.matched_by = route;
+        let out = run("behavior", candidates(sibling.clone()), &filter, 2);
+        assert_eq!(out[1].entity.id().as_str(), "other");
+    }
+    sibling.matched_by = MatchedBy::FtsAndVector;
+    let out = run("behavior", candidates(sibling.clone()), &filter, 2);
+    assert_eq!(out[1].entity.id().as_str(), "second");
+    let ranking = out[1]
+        .trace
+        .as_ref()
+        .and_then(|trace| trace.ranking.as_ref())
+        .expect("ranking");
+    assert_eq!(ranking.file_count_at_selection, 1);
+    assert_eq!(ranking.diversity_factor, 1.0 / 1.1);
+    assert_eq!(out[1].score, 0.9 * ranking.diversity_factor);
+
+    let mut value = scored_symbol_at("field", 2, SymbolType::Value, 10, 20, 0.9);
+    value.matched_by = MatchedBy::FtsAndVector;
+    let out = run("behavior", candidates(value), &filter, 2);
+    assert_eq!(out[1].entity.id().as_str(), "other");
+    let out = run("inspect example.py", candidates(sibling), &filter, 2);
+    assert_eq!(out[1].entity.id().as_str(), "second");
+    assert_eq!(
+        out[1]
+            .trace
+            .as_ref()
+            .and_then(|t| t.ranking.as_ref())
+            .expect("ranking")
+            .diversity_factor,
+        1.0
+    );
+}
+
+#[test]
+fn disjoint_hybrid_classes_keep_their_discount_after_nested_backfill() {
+    let mut sibling = scored_symbol_at("Sibling", 3, SymbolType::Class, 100, 200, 0.94);
+    sibling.matched_by = MatchedBy::FtsAndVector;
+    let mut method = scored_symbol_at("execute", 1, SymbolType::Function, 10, 20, 1.0);
+    method.matched_by = MatchedBy::FtsAndVector;
+    let out = run(
+        "behavior",
+        vec![
+            method,
+            scored_symbol_at("Parent", 2, SymbolType::Class, 0, 100, 0.96),
+            sibling,
+            hit("other", 2, "other.py", 0.40, 4, None),
+        ],
+        &QueryFilter::default(),
+        3,
+    );
+    let ids: Vec<_> = out.iter().map(|hit| hit.entity.id().as_str()).collect();
+    assert_eq!(ids, ["Parent", "Sibling", "other"]);
+    assert_eq!(out[0].score, 1.0);
+    assert_eq!(out[1].score, 0.94 * (1.0 / 1.1));
+}
+
+#[test]
+fn hybrid_conflicts_keep_full_decay_after_another_disjoint_selection() {
+    let function = SymbolType::Function;
+    let mut second = scored_symbol_at("second", 2, function, 20, 30, 0.99);
+    second.matched_by = MatchedBy::FtsAndVector;
+    let mut duplicate = with_range(
+        hit(
+            "duplicate",
+            1,
+            "example.py",
+            0.95,
+            3,
+            Some(code(function, "first", None)),
+        ),
+        30,
+        40,
+    );
+    let mut overlap = scored_symbol_at("overlap", 4, function, 5, 15, 0.94);
+    duplicate.matched_by = MatchedBy::FtsAndVector;
+    overlap.matched_by = MatchedBy::FtsAndVector;
+    let out = run(
+        "behavior",
+        vec![
+            scored_symbol_at("first", 1, function, 0, 10, 1.0),
+            second,
+            duplicate,
+            overlap,
+            hit("other", 2, "other.py", 0.7, 5, None),
+        ],
+        &QueryFilter::default(),
+        5,
+    );
+    let ids: Vec<_> = out.iter().map(|hit| hit.entity.id().as_str()).collect();
+    assert_eq!(ids, ["first", "second", "other", "duplicate", "overlap"]);
+    assert_eq!(out[3].score, 0.95 * (1.0 / diversity_divisor(2)));
+    assert_eq!(out[4].score, 0.94 * (1.0 / diversity_divisor(3)));
+}
+
+#[test]
+fn value_selection_preserves_the_previous_hybrid_divisor() {
+    let mut target = scored_symbol_at("target", 3, SymbolType::Function, 20, 30, 0.85);
+    target.matched_by = MatchedBy::FtsAndVector;
+    let out = run(
+        "behavior",
+        vec![
+            scored_symbol_at("lead", 1, SymbolType::Function, 0, 10, 1.0),
+            scored_symbol_at("field", 2, SymbolType::Value, 10, 20, 0.98),
+            target,
+            hit("peer", 2, "other.py", 0.75, 4, None),
+        ],
+        &QueryFilter::default(),
+        3,
+    );
+    assert_eq!(out[1].entity.id().as_str(), "field");
+    assert_eq!(out[2].entity.id().as_str(), "target");
+    let trace = out[2]
+        .trace
+        .as_ref()
+        .and_then(|t| t.ranking.as_ref())
+        .expect("target trace");
+    assert_eq!(trace.file_count_at_selection, 2);
+    assert_eq!(trace.diversity_factor, 1.0 / 1.1);
+    assert_eq!(out[2].score, 0.85 * trace.diversity_factor);
+}
+
+#[test]
 fn only_independent_anchored_functions_keep_their_scores() {
     let scoped = |kind, name| Some(code(kind, name, Some("net::Router")));
     let function = SymbolType::Function;

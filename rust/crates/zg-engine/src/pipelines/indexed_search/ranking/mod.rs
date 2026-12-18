@@ -15,9 +15,9 @@ use super::{
 use crate::{
     api::context::{
         options::QueryFilter,
-        result::{ContentRange, SearchRankingTrace},
+        result::{ContentRange, MatchedBy, SearchRankingTrace},
     },
-    domain::{ContentKind, EntityMetadata, FileId, Range, SymbolType},
+    domain::{CodeMetadata, ContentKind, EntityMetadata, FileId, Range, SymbolType},
 };
 use paths::Roles;
 use query::QueryFeatures;
@@ -40,6 +40,7 @@ struct Policy {
     support_weight: f64,
     bonus_cap: f64,
     anchored_functions: bool,
+    hybrid_decay: Option<f64>,
 }
 
 impl Policy {
@@ -51,6 +52,7 @@ impl Policy {
         support_weight: 0.15,
         bonus_cap: 1.25,
         anchored_functions: true,
+        hybrid_decay: Some(0.10),
     };
 
     #[cfg(test)]
@@ -62,7 +64,15 @@ impl Policy {
         support_weight: 0.0,
         bonus_cap: 0.50,
         anchored_functions: false,
+        hybrid_decay: None,
     };
+}
+
+#[derive(Clone, Copy)]
+enum FileDecay {
+    Piecewise,
+    Anchored,
+    Hybrid(f64),
 }
 
 struct Scored {
@@ -71,9 +81,11 @@ struct Scored {
     base: f64,
     static_score: f64,
     nested_score: Option<f64>,
-    anchored_function: bool,
-    /// Number of same-file selections applied to this candidate's score in this pass.
-    decay_count: u32,
+    file_decay: FileDecay,
+    /// A conflict with any earlier selection lasts for the rest of the pass.
+    conflicted: bool,
+    /// The last applied divisor can precede an exempt same-file selection.
+    file_divisor: f64,
     symbol_match: &'static str,
     symbol_bonus: f64,
     definition_bonus: f64,
@@ -90,12 +102,13 @@ impl Scored {
     }
 
     fn reset_selection(&mut self) {
-        self.decay_count = 0;
+        self.conflicted = false;
+        self.file_divisor = 1.0;
         self.hit.score = self.selection_base();
     }
 
     fn into_ranked_hit(mut self, rank: usize, query: &QueryFeatures, policy: Policy) -> SearchHit {
-        let factor = 1.0 / diversity_divisor(self.decay_count);
+        let factor = 1.0 / self.file_divisor;
         self.hit.score = self.selection_base() * factor;
         self.hit.rank = rank;
         if let Some(trace) = self.hit.trace.as_mut() {
@@ -223,22 +236,14 @@ fn score_code(
         .zip(roles)
         .map(|(hit, roles)| {
             let path = hit.file.relative_path().display().to_string();
-            let (symbol_match, symbol_bonus, definition_bonus, anchored_function) =
+            let (symbol_match, symbol_bonus, definition_bonus, file_decay) =
                 match hit.entity.metadata() {
                     Some(EntityMetadata::Code(code)) => {
                         let (kind, symbol, definition) = query.symbol_bonus_with(code, policy);
-                        let anchored = policy.anchored_functions
-                            && code.symbol_type == Some(SymbolType::Function)
-                            && code.symbol_name.as_ref().is_some_and(|s| !s.is_empty())
-                            && support::interval(&hit.entity.source_range()).is_some()
-                            && query.names_function_file_or_scope(
-                                &path,
-                                code.qualified_scope().as_deref(),
-                                code.symbol_name.as_deref(),
-                            );
-                        (kind, symbol, definition, anchored)
+                        let decay = file_decay(&hit, code, &path, &query, policy);
+                        (kind, symbol, definition, decay)
                     }
-                    _ => ("none", 0.0, 0.0, false),
+                    _ => ("none", 0.0, 0.0, FileDecay::Piecewise),
                 };
             let base = hit.score / maximum_rrf;
             let mut path_bonus = policy.path_weight * query.path_affinity(&path);
@@ -255,8 +260,9 @@ fn score_code(
                 base,
                 static_score,
                 nested_score: None,
-                anchored_function,
-                decay_count: 0,
+                file_decay,
+                conflicted: false,
+                file_divisor: 1.0,
                 symbol_match,
                 symbol_bonus,
                 definition_bonus,
@@ -272,6 +278,40 @@ fn score_code(
         support::apply(&mut scored, policy.support_weight);
     }
     (query, scored)
+}
+
+fn file_decay(
+    hit: &SearchHit,
+    code: &CodeMetadata,
+    path: &str,
+    query: &QueryFeatures,
+    policy: Policy,
+) -> FileDecay {
+    if !matches!(
+        code.symbol_type,
+        Some(SymbolType::Function | SymbolType::Class)
+    ) || code.symbol_name.as_ref().is_none_or(String::is_empty)
+        || support::interval(&hit.entity.source_range()).is_none()
+    {
+        return FileDecay::Piecewise;
+    }
+    if code.symbol_type == Some(SymbolType::Function)
+        && policy.anchored_functions
+        && query.names_function_file_or_scope(
+            path,
+            code.qualified_scope().as_deref(),
+            code.symbol_name.as_deref(),
+        )
+    {
+        return FileDecay::Anchored;
+    }
+    // Agreement between both routes is weaker evidence than an explicit anchor.
+    if hit.matched_by == MatchedBy::FtsAndVector
+        && let Some(decay) = policy.hybrid_decay
+    {
+        return FileDecay::Hybrid(decay);
+    }
+    FileDecay::Piecewise
 }
 
 fn compare(a: &Scored, b: &Scored, a_score: f64, b_score: f64) -> Ordering {
@@ -296,8 +336,8 @@ fn take_best(
     Some(best)
 }
 
-/// Update only candidates in the newly selected file. A targeted function
-/// keeps its waiver until a selection overlaps it or shares its scoped name.
+/// Update only candidates in the newly selected file. A definition keeps its
+/// discount until a selection overlaps it or shares its scoped name.
 fn record_selection(
     selected: &Scored,
     pool: &mut [Scored],
@@ -321,39 +361,45 @@ fn record_selection(
         for other in pool.iter_mut().filter(|other| other.hit.file.id() == file) {
             // A selected nested child must not decay its own enclosing container before
             // nested representative deduplication runs (unless directly named).
-            if !selected_direct
+            let protect_parent = !selected_direct
                 && support::strictly_encloses(
                     &other.hit.entity.source_range(),
                     &selected.hit.entity.source_range(),
-                )
-            {
-                continue;
-            }
+                );
             // A constant/field selection should not suppress behavioral definitions in the same file.
-            if selected_is_value
+            let protect_definition = selected_is_value
                 && matches!(
                     other.hit.entity.metadata(),
                     Some(EntityMetadata::Code(code))
                         if code.symbol_type.is_some_and(|kind| kind != SymbolType::Value)
-                )
-            {
-                continue;
-            }
-            if other.anchored_function && other.decay_count == 0 {
-                let same_symbol = matches!((other.hit.entity.metadata(), selected.hit.entity.metadata()),
-                    (Some(EntityMetadata::Code(a)), Some(EntityMetadata::Code(b)))
+                );
+            let exempt = protect_parent || protect_definition;
+            // Exempt steps leave anchors untouched. A hybrid discount still requires
+            // independence from every earlier selection, including an exempt child.
+            let check_conflict = match other.file_decay {
+                FileDecay::Piecewise => false,
+                FileDecay::Anchored => !exempt,
+                FileDecay::Hybrid(_) => true,
+            };
+            if check_conflict && !other.conflicted {
+                let same_symbol = matches!((other.hit.entity.metadata(), selected_code),
+                    (Some(EntityMetadata::Code(a)), Some(b))
                     if a.symbol_name == b.symbol_name && a.declaring_scope() == b.declaring_scope());
-                if !same_symbol
-                    && !support::overlaps(
+                other.conflicted = same_symbol
+                    || support::overlaps(
                         &other.hit.entity.source_range(),
                         &selected.hit.entity.source_range(),
-                    )
-                {
-                    continue;
-                }
+                    );
             }
-            other.decay_count = *count;
-            other.hit.score = other.selection_base() / divisor;
+            if exempt {
+                continue;
+            }
+            other.file_divisor = match other.file_decay {
+                FileDecay::Anchored if !other.conflicted => 1.0,
+                FileDecay::Hybrid(decay) if !other.conflicted => 1.0 + decay * f64::from(*count),
+                _ => divisor,
+            };
+            other.hit.score = other.selection_base() / other.file_divisor;
         }
     }
     previous
