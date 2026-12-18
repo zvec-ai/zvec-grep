@@ -1,16 +1,12 @@
-use std::{
-    collections::HashSet,
-    fs, io,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
 
 use super::{
     AgentInstallResult, AgentOptions, InstallError, McpInstallTransport, atomic_write,
-    ensure_newline, guidance_body, home_dir, jsonc_remove_path, jsonc_set_path, object_field_mut,
-    parse_jsonc_object_options, read_if_exists, remove_jsonc_container, resolve_atomic_target,
-    resolve_server_url, stdio_args,
+    ensure_newline, guidance::GuidanceFile, guidance_body, home_dir, jsonc_remove_path,
+    jsonc_set_path, object_field_mut, parse_jsonc_object_options, read_if_exists,
+    remove_jsonc_container, resolve_server_url, stdio_args,
 };
 
 const MANAGED_KEY: &str = "x-zvec-grep-managed";
@@ -128,59 +124,10 @@ fn update_files(
     block: Option<&str>,
     write_config: impl FnOnce() -> Result<(), InstallError>,
 ) -> Result<(), InstallError> {
-    let path = resolve_atomic_target(&home_dir().join(".gemini/AGENTS.md"), &mut HashSet::new())?;
-    let original = match fs::read_to_string(&path) {
-        Ok(source) => Some(source),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
-        Err(err) => return Err(err.into()),
-    };
-    let source = original.as_deref().unwrap_or_default();
-    let next = updated_guidance(source, block).ok_or_else(|| {
-        InstallError::Message(format!(
-            "Unpaired zvec-grep guidance markers in {}",
-            path.display()
-        ))
-    })?;
-    if next == source {
-        return write_config();
-    }
-    atomic_write(&path, &next)?;
-    if let Err(err) = write_config() {
-        // Restore only our own write if another process edited the rules in the meantime.
-        if read_if_exists(&path)? == next {
-            match original {
-                Some(original) => atomic_write(&path, &original)?,
-                None => fs::remove_file(&path)?,
-            }
-        }
-        return Err(err);
-    }
-    Ok(())
-}
-
-fn updated_guidance(source: &str, block: Option<&str>) -> Option<String> {
-    let (bom, text) = source
-        .strip_prefix('\u{feff}')
-        .map_or(("", source), |s| ("\u{feff}", s));
-    let mut result = String::from(bom);
-    let mut replacement = block.map(|block| format!("{block}\n"));
-    let mut inside = false;
-    for line in text.split_inclusive('\n') {
-        match line.trim() {
-            GUIDANCE_START if !inside => {
-                if let Some(block) = replacement.take() {
-                    result.push_str(&block);
-                }
-                inside = true;
-            }
-            GUIDANCE_END if inside => inside = false,
-            GUIDANCE_START | GUIDANCE_END => return None,
-            _ if !inside => result.push_str(line),
-            _ => {}
-        }
-    }
-    if let Some(block) = replacement {
-        result.insert_str(bom.len(), &block);
-    }
-    (!inside).then_some(result)
+    GuidanceFile::read(&home_dir().join(".gemini/AGENTS.md"))?.update(
+        GUIDANCE_START,
+        GUIDANCE_END,
+        block,
+        write_config,
+    )
 }
