@@ -815,15 +815,22 @@ pub(crate) fn scan_binding_declarations(
         return;
     }
     if format == FileFormat::CSharp {
-        if named_children(entity_node)
+        if let Some(list) = named_children(entity_node)
             .into_iter()
-            .any(|child| child.kind() == "base_list")
+            .find(|child| child.kind() == "base_list")
         {
-            // Unmodeled inherited members still precede enclosing-scope names.
+            // Preserve the barrier for unknown bases, and retain the written
+            // types so a later cross-file lookup can check the actual owner.
+            let bases = named_children(list)
+                .into_iter()
+                .filter(|node| !node.kind().ends_with("comment"))
+                .map(|node| csharp_type_name(node, source).unwrap_or_else(|| "?".into()))
+                .collect::<Vec<_>>()
+                .join("|");
             context.add_declare_binding(
                 owner_index,
                 "$base_types",
-                "?",
+                &bases,
                 entity_node.start_position().row + 1,
                 entity_node.start_position().column,
                 None,
@@ -843,6 +850,7 @@ pub(crate) fn scan_binding_declarations(
             );
         }
         let member_type = match entity_node.kind() {
+            "method_declaration" => entity_node.child_by_field_name("returns"),
             "property_declaration" => entity_node.child_by_field_name("type"),
             "variable_declarator" => entity_node
                 .parent()
@@ -2518,6 +2526,15 @@ fn csharp_creation_type(node: Node<'_>, source: &[u8]) -> Option<String> {
         .find(|child| child.kind() != "identifier" && child.kind() != "bracketed_argument_list")?;
     while expr.kind() == "parenthesized_expression" {
         expr = expr.named_child(0)?;
+    }
+    if expr.kind() == "invocation_expression" {
+        let function = expr.child_by_field_name("function")?;
+        if function.kind() == "identifier"
+            && expr.child_by_field_name("arguments")?.named_child_count() == 0
+        {
+            let name = csharp_normalize_identifier(node_text(function, source))?;
+            return Some(format!("$factory:{name}"));
+        }
     }
     if expr.kind() != "object_creation_expression" {
         return None;
