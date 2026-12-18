@@ -29,6 +29,7 @@ use crate::{
 use super::{
     format_filter::{compile_format_filter, matches_file_name},
     path_filter::{all, resolve_glob_filter},
+    sibling,
     stage_trace::{StageTraceCollector, configured_paths},
 };
 
@@ -156,6 +157,12 @@ impl SearchEmbeddingRuntime for RequestEmbeddingRuntime<'_> {
     }
 }
 
+/// Route-id suffix of the synthesized symbol-preference route, whose ranks
+/// are not comparable to the main lexical route.
+pub(super) const PREFER_SYMBOL_SUFFIX: &str = ".prefer-symbol";
+
+/// Route resolved for recall: the storage filter and vector route id it runs
+/// under.
 #[derive(Clone)]
 struct RecallRoute {
     route: ResolvedSearchRoute,
@@ -164,22 +171,24 @@ struct RecallRoute {
     is_symbol_recall: bool,
 }
 
-struct Candidate {
-    id: EntityId,
-    file_id: FileId,
-    sources: HashSet<SearchRouteMode>,
-    matched_symbol_recall: bool,
-    recall: Vec<SearchRecallTrace>,
-    evidence: Vec<InternalEvidence>,
-    score: f64,
-    rank: usize,
+#[derive(Clone)]
+pub(super) struct Candidate {
+    pub(super) id: EntityId,
+    pub(super) file_id: FileId,
+    pub(super) sources: HashSet<SearchRouteMode>,
+    pub(super) matched_symbol_recall: bool,
+    pub(super) recall: Vec<SearchRecallTrace>,
+    pub(super) evidence: Vec<InternalEvidence>,
+    pub(super) score: f64,
+    pub(super) rank: usize,
 }
 
-struct InternalEvidence {
-    hit: StorageSearchHit,
-    path: SearchRouteMode,
-    route_id: String,
-    rank: usize,
+#[derive(Clone)]
+pub(super) struct InternalEvidence {
+    pub(super) hit: StorageSearchHit,
+    pub(super) path: SearchRouteMode,
+    pub(super) route_id: String,
+    pub(super) rank: usize,
 }
 
 pub(crate) async fn search_workspace_index(
@@ -273,8 +282,11 @@ async fn search_with_stage_trace(
     }
 
     let load_started = Instant::now();
-    // Load past the cutoff so any recalled code definition can fill a visible code position.
-    let hits = load_candidates(fused, limit, plan.trace, storage)?;
+    // Multi-answer expansion reorders the fused cut for structural queries; a
+    // plain plan keeps the rank-like cut unchanged. The anchor-confidence
+    // check runs on recall traces alone, so queries that never expand pay no
+    // window-load cost.
+    let hits = load_emitted_hits(fused, limit, plan.trace, &routes, storage)?;
     let load_duration = load_started.elapsed();
     if let Some(observation) = observation.as_mut() {
         observation.loaded(&hits);
@@ -487,7 +499,7 @@ fn build_recall_routes(
             symbol_filter.symbol_names = Some(symbol_names);
             output.push(RecallRoute {
                 route: ResolvedSearchRoute {
-                    id: format!("{logical_id}.prefer-symbol"),
+                    id: format!("{logical_id}{PREFER_SYMBOL_SUFFIX}"),
                     mode: SearchRouteMode::Fts,
                     query: route.query.clone(),
                 },
@@ -604,6 +616,32 @@ fn fuse_candidates(candidates: HashMap<EntityId, Candidate>) -> Vec<Candidate> {
     fused
 }
 
+/// Loads the emitted hits. Multi-answer expansion reorders the fused cut for
+/// structural queries when a confident anchor corroborates on both recall
+/// legs; a plain plan keeps the rank-like cut unchanged. The
+/// anchor-confidence check runs on recall traces alone, so queries that
+/// never expand pay no window-load cost.
+fn load_emitted_hits(
+    fused: Vec<Candidate>,
+    limit: usize,
+    trace: bool,
+    routes: &[ResolvedSearchRoute],
+    storage: &dyn SearchStorage,
+) -> Result<Vec<SearchHit>, EngineError> {
+    if sibling::applicable(limit, routes, fused.len()) && sibling::anchor_confident(&fused) {
+        let mut selection = sibling::expand(fused, limit, storage)?;
+        build_hits(
+            selection.candidates,
+            limit,
+            trace,
+            &mut selection.data,
+            &selection.promoted,
+        )
+    } else {
+        load_candidates(fused, limit, trace, storage)
+    }
+}
+
 fn load_candidates(
     candidates: Vec<Candidate>,
     limit: usize,
@@ -613,17 +651,32 @@ fn load_candidates(
     if candidates.is_empty() {
         return Ok(Vec::new());
     }
-    let mut seen = HashSet::new();
-    let hits = candidates
-        .iter()
-        .flat_map(|candidate| &candidate.evidence)
-        .filter(|evidence| seen.insert(evidence.hit.document_id.clone()))
-        .map(|evidence| evidence.hit.clone())
-        .collect::<Vec<_>>();
+    let hits = sibling::distinct_evidence_hits(&candidates);
     let mut data = storage.load_search_hits(&hits)?;
     let mut loaded = Vec::with_capacity(candidates.len());
     for candidate in candidates {
-        if let Some(hit) = candidate_to_hit(candidate, limit, trace, &mut data)? {
+        if let Some(hit) = candidate_to_hit(candidate, limit, trace, &mut data, false)? {
+            loaded.push(hit);
+        }
+    }
+    Ok(loaded)
+}
+
+/// Builds hits from candidates the sibling expansion already ordered, reusing
+/// the storage data its scan window loaded, so a promotee cannot vanish
+/// between selection and emission. `promoted` marks hits the expansion moved
+/// into the cut; every other hit keeps the plain fused ordering.
+fn build_hits(
+    candidates: Vec<Candidate>,
+    limit: usize,
+    trace: bool,
+    data: &mut StoredSearchData,
+    promoted: &HashSet<EntityId>,
+) -> Result<Vec<SearchHit>, EngineError> {
+    let mut loaded = Vec::with_capacity(candidates.len());
+    for candidate in candidates {
+        let promoted_hit = promoted.contains(&candidate.id);
+        if let Some(hit) = candidate_to_hit(candidate, limit, trace, data, promoted_hit)? {
             loaded.push(hit);
         }
     }
@@ -635,6 +688,7 @@ fn candidate_to_hit(
     limit: usize,
     trace: bool,
     data: &mut StoredSearchData,
+    promoted_hit: bool,
 ) -> Result<Option<SearchHit>, EngineError> {
     let Some(stored) = data.entities.remove(&candidate.id) else {
         // A file replacement may remove owners after recall has completed.
@@ -695,7 +749,9 @@ fn candidate_to_hit(
             fusion: SearchFusionTrace {
                 rank: candidate.rank,
                 score: candidate.score,
-                forced: false,
+                // Marks hits sibling expansion promoted into the cut; every
+                // other hit keeps the plain fused ordering.
+                forced: promoted_hit,
             },
             final_selection: SearchFinalTrace {
                 returned_by_limit: candidate.rank <= limit,
@@ -1381,6 +1437,197 @@ mod tests {
         );
     }
 
+    #[allow(clippy::too_many_lines)] // One self-contained end-to-end fixture; splitting would spread its invariants.
+    #[tokio::test]
+    async fn sibling_expansion_promotes_a_buried_sibling_and_marks_the_forced_flag() {
+        // Fused shape (RRF over the two legs): anchor(1/1) then eight
+        // strongly corroborated classes, a weak class inside the head's
+        // displaceable tail (fts 8, vector 13 — fails the promotee vector
+        // bar, so it is the only displaceable head hit), then two buried
+        // functions (sibling A fts 11/vector 10, sibling B fts 12/vector 11
+        // — both meet the promotee bars and share the anchor's symbol type)
+        // and a deep class filler. Only the anchor's name matches query
+        // tokens, so ranking-side symbol and path bonuses do not reorder
+        // the fused cut. Each entity lives in its own file — the fixture
+        // reuses the test helper's whole-file source ranges, which would
+        // otherwise read as one nested family and collapse in
+        // representative selection. Expansion promotes the first
+        // qualifying sibling into the head, the weak head hit slides down
+        // (the cut has room), and the emitted pool keeps every candidate
+        // for the ranking stage.
+        let anchor = symbol_entity(
+            &file(1, "src/service.ts", 100),
+            "function resolveHandlerScope() {}",
+            SymbolType::Function,
+            "resolveHandlerScope",
+        );
+        let classes: Vec<_> = (1u32..=8)
+            .map(|index| {
+                let name = format!("Monitor{index}");
+                let text = format!("class {name} {{}}");
+                symbol_entity(
+                    &file(1 + index, &format!("src/{name}.ts"), 100),
+                    &text,
+                    SymbolType::Class,
+                    &name,
+                )
+            })
+            .collect();
+        let weak = symbol_entity(
+            &file(10, "src/sentinel.ts", 100),
+            "class Sentinel {}",
+            SymbolType::Class,
+            "Sentinel",
+        );
+        let sibling_a = symbol_entity(
+            &file(11, "src/safety.ts", 100),
+            "function inspectSafety() {}",
+            SymbolType::Function,
+            "inspectSafety",
+        );
+        let sibling_b = symbol_entity(
+            &file(12, "src/review.ts", 100),
+            "function reviewPolicies() {}",
+            SymbolType::Function,
+            "reviewPolicies",
+        );
+        let deep = symbol_entity(
+            &file(13, "src/registry.ts", 100),
+            "class Registry {}",
+            SymbolType::Class,
+            "Registry",
+        );
+
+        // Lexical leg: anchor, Monitor1..6, the weak class (lexical rank 8,
+        // strong enough to stay inside the head), Monitor7..8, then the
+        // buried tail. The weak class's vector rank (13) fails the promotee
+        // vector bar, making it the only displaceable head hit.
+        let fts_order: Vec<FixtureHit> =
+            std::iter::once(hit(&anchor, 0, StorageSearchPath::Fts, 1.0))
+                .chain(
+                    classes[..6]
+                        .iter()
+                        .map(|stored| hit(stored, 0, StorageSearchPath::Fts, 1.0)),
+                )
+                .chain([hit(&weak, 0, StorageSearchPath::Fts, 1.0)])
+                .chain(
+                    classes[6..]
+                        .iter()
+                        .map(|stored| hit(stored, 0, StorageSearchPath::Fts, 1.0)),
+                )
+                .chain([
+                    hit(&sibling_a, 0, StorageSearchPath::Fts, 1.0),
+                    hit(&sibling_b, 0, StorageSearchPath::Fts, 1.0),
+                    hit(&deep, 0, StorageSearchPath::Fts, 1.0),
+                ])
+                .collect();
+        // Vector leg: anchor, Monitor1..Monitor8, A, B, deep, weak(13 > bar).
+        let vector_order: Vec<FixtureHit> =
+            std::iter::once(hit(&anchor, 1, StorageSearchPath::Vector, 1.0))
+                .chain(
+                    classes
+                        .iter()
+                        .map(|stored| hit(stored, 1, StorageSearchPath::Vector, 1.0)),
+                )
+                .chain([
+                    hit(&sibling_a, 1, StorageSearchPath::Vector, 1.0),
+                    hit(&sibling_b, 1, StorageSearchPath::Vector, 1.0),
+                    hit(&deep, 1, StorageSearchPath::Vector, 1.0),
+                    hit(&weak, 1, StorageSearchPath::Vector, 1.0),
+                ])
+                .collect();
+
+        let mut storage = pushdown_storage();
+        storage.files = vec![
+            file(1, "src/service.ts", 100),
+            file(2, "src/Monitor1.ts", 100),
+            file(3, "src/Monitor2.ts", 100),
+            file(4, "src/Monitor3.ts", 100),
+            file(5, "src/Monitor4.ts", 100),
+            file(6, "src/Monitor5.ts", 100),
+            file(7, "src/Monitor6.ts", 100),
+            file(8, "src/Monitor7.ts", 100),
+            file(9, "src/Monitor8.ts", 100),
+            file(10, "src/sentinel.ts", 100),
+            file(11, "src/safety.ts", 100),
+            file(12, "src/review.ts", 100),
+            file(13, "src/registry.ts", 100),
+        ];
+        let register = |stored: &StoredEntity, storage: &mut FixtureStorage| {
+            storage
+                .entities
+                .insert(stored.entity.id().as_str().to_owned(), stored.clone());
+        };
+        register(&anchor, &mut storage);
+        for stored in &classes {
+            register(stored, &mut storage);
+        }
+        register(&weak, &mut storage);
+        register(&sibling_a, &mut storage);
+        register(&sibling_b, &mut storage);
+        register(&deep, &mut storage);
+        let query = "handler scope checks".to_owned();
+        storage.fts.insert(query.clone(), fts_order);
+        storage.vector = vector_order;
+
+        let model = FixtureModel::new();
+        let mut request = plan(vec![
+            SearchRoute {
+                mode: SearchRouteMode::Fts,
+                query: query.clone(),
+            },
+            SearchRoute {
+                mode: SearchRouteMode::Vector,
+                query,
+            },
+        ]);
+        request.limit = Some(15);
+        let root = tempfile::tempdir().expect("workspace");
+        let result = search_workspace_index(root.path(), request, &storage, &[&model])
+            .await
+            .expect("hybrid search");
+
+        // Pool parity: every loadable candidate is emitted; the final
+        // result-budget cut is the ranking stage's job.
+        assert_eq!(result.hits.len(), 13);
+        let ids: Vec<&EntityId> = result.hits.iter().map(|hit| hit.entity.id()).collect();
+        let position = |target: &EntityId| {
+            ids.iter()
+                .position(|id| *id == target)
+                .unwrap_or_else(|| panic!("expected {target:?} among the hits"))
+        };
+        // The anchor leads; the promoted sibling enters the head window
+        // displacing only the weak head hit.
+        assert_eq!(position(anchor.entity.id()), 0);
+        assert!(
+            position(sibling_a.entity.id()) < 10,
+            "promoted sibling must enter the head"
+        );
+        assert!(
+            position(sibling_b.entity.id()) >= 10,
+            "only one displaceable head hit bounds the promotion"
+        );
+        assert!(
+            position(weak.entity.id()) >= 10,
+            "weak head hit slides down, not out"
+        );
+        // Ranks stay sequential over the emitted set.
+        for (index, hit) in result.hits.iter().enumerate() {
+            assert_eq!(hit.rank, index + 1);
+        }
+        // Exactly the promoted sibling carries the forced fusion flag.
+        for hit in &result.hits {
+            let trace = hit.trace.as_ref().expect("hit trace");
+            let expected = hit.entity.id() == sibling_a.entity.id();
+            assert_eq!(
+                trace.fusion.forced, expected,
+                "forced flag must mark the promoted sibling only"
+            );
+        }
+        // The expansion path performs exactly one storage load.
+        assert_eq!(storage.load_batches.lock().expect("load batches").len(), 1);
+    }
+
     fn mixed_stage_fixture() -> (FixtureStorage, EntityId, EntityId) {
         let first = file(1, "src/a.rs", 100);
         let second = file(2, "src/needle.rs", 100);
@@ -1748,8 +1995,8 @@ mod tests {
                 score: 1.0,
                 rank: 1,
             };
-            let result =
-                super::candidate_to_hit(candidate, 1, false, &mut data).expect("partial load");
+            let result = super::candidate_to_hit(candidate, 1, false, &mut data, false)
+                .expect("partial load");
             if keep_fragment {
                 let result = result.expect("surviving evidence");
                 assert_eq!(result.evidence.len(), 1);
