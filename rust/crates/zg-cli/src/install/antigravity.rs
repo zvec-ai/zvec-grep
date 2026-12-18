@@ -10,7 +10,7 @@ use super::{
     AgentInstallResult, AgentOptions, InstallError, McpInstallTransport, atomic_write,
     ensure_newline, guidance_body, home_dir, jsonc_remove_path, jsonc_set_path, object_field_mut,
     parse_jsonc_object_options, read_if_exists, remove_jsonc_container, resolve_atomic_target,
-    resolve_server_url, stdio_args,
+    resolve_server_url, stage_atomic_write, stdio_args,
 };
 
 const MANAGED_KEY: &str = "x-zvec-grep-managed";
@@ -128,7 +128,15 @@ fn update_files(
     block: Option<&str>,
     write_config: impl FnOnce() -> Result<(), InstallError>,
 ) -> Result<(), InstallError> {
-    let path = resolve_atomic_target(&home_dir().join(".gemini/AGENTS.md"), &mut HashSet::new())?;
+    update_files_at(&home_dir().join(".gemini/AGENTS.md"), block, write_config)
+}
+
+fn update_files_at(
+    guidance: &Path,
+    block: Option<&str>,
+    write_config: impl FnOnce() -> Result<(), InstallError>,
+) -> Result<(), InstallError> {
+    let path = resolve_atomic_target(guidance, &mut HashSet::new())?;
     let original = match fs::read_to_string(&path) {
         Ok(source) => Some(source),
         Err(err) if err.kind() == io::ErrorKind::NotFound => None,
@@ -144,16 +152,36 @@ fn update_files(
     if next == source {
         return write_config();
     }
-    atomic_write(&path, &next)?;
-    if let Err(err) = write_config() {
-        // Restore only our own write if another process edited the rules in the meantime.
-        if read_if_exists(&path)? == next {
-            match original {
-                Some(original) => atomic_write(&path, &original)?,
-                None => fs::remove_file(&path)?,
-            }
+    // Keep guidance private until the config succeeds. A failed config must never
+    // require restoring or deleting a path that an editor could have replaced.
+    let staged = stage_atomic_write(&path, &next)?;
+    write_config()?;
+    publish_guidance(guidance, &path, original.as_deref(), staged).map_err(|err| {
+        InstallError::Message(format!(
+            "The MCP configuration step succeeded, but guidance could not be published to {}: {err}. Check the file and retry.",
+            guidance.display()
+        ))
+    })
+}
+
+fn publish_guidance(
+    guidance: &Path,
+    path: &Path,
+    original: Option<&str>,
+    staged: tempfile::TempPath,
+) -> Result<(), InstallError> {
+    if resolve_atomic_target(guidance, &mut HashSet::new())? != path {
+        return Err(InstallError::Message("guidance target changed".to_owned()));
+    }
+    if let Some(original) = original {
+        if fs::read(path)? != original.as_bytes() {
+            return Err(InstallError::Message(
+                "guidance was edited concurrently".to_owned(),
+            ));
         }
-        return Err(err);
+        staged.persist(path).map_err(|err| err.error)?;
+    } else {
+        staged.persist_noclobber(path).map_err(|err| err.error)?;
     }
     Ok(())
 }
@@ -183,4 +211,74 @@ fn updated_guidance(source: &str, block: Option<&str>) -> Option<String> {
         result.insert_str(bom.len(), &block);
     }
     (!inside).then_some(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_config_never_publishes_guidance_or_undoes_an_editor_save() {
+        let block = format!("{GUIDANCE_START}\nmanaged\n{GUIDANCE_END}");
+        let installed = format!("{block}\nuser notes\n");
+        for (original, change) in [
+            (None, Some(block.as_str())),
+            (Some(installed.as_str()), None),
+        ] {
+            let home = tempfile::tempdir().expect("temporary home");
+            let path = home.path().join("AGENTS.md");
+            if let Some(original) = original {
+                fs::write(&path, original).expect("original guidance");
+            }
+            // An editor can independently save the exact bytes the installer planned to write.
+            let saved =
+                updated_guidance(original.unwrap_or_default(), change).expect("valid block");
+            let mut visible = None;
+            let error = update_files_at(&path, change, || {
+                visible = fs::read_to_string(&path).ok();
+                fs::write(&path, &saved).expect("concurrent save");
+                Err(InstallError::Message("config failed".to_owned()))
+            })
+            .expect_err("config failure");
+            assert_eq!(error.to_string(), "config failed");
+            assert_eq!(fs::read_to_string(&path).expect("user save"), saved);
+            assert_eq!(visible.as_deref(), original);
+            assert_eq!(fs::read_dir(home.path()).expect("directory").count(), 1);
+        }
+    }
+
+    #[test]
+    fn successful_config_reports_conflicts_with_editor_saves() {
+        for existing in [false, true] {
+            let home = tempfile::tempdir().expect("temporary home");
+            let path = home.path().join("AGENTS.md");
+            if existing {
+                fs::write(&path, "old notes").expect("original guidance");
+            }
+            let error = update_files_at(&path, Some("managed"), || {
+                fs::write(&path, "new notes").expect("concurrent save");
+                Ok(())
+            })
+            .expect_err("guidance conflict");
+            assert!(
+                error
+                    .to_string()
+                    .contains("MCP configuration step succeeded")
+            );
+            assert!(error.to_string().contains("AGENTS.md"));
+            assert_eq!(fs::read_to_string(&path).expect("user save"), "new notes");
+            assert_eq!(fs::read_dir(home.path()).expect("directory").count(), 1);
+        }
+    }
+
+    #[test]
+    fn malformed_guidance_still_prevents_config_changes() {
+        let home = tempfile::tempdir().expect("temporary home");
+        let path = home.path().join("AGENTS.md");
+        fs::write(&path, GUIDANCE_START).expect("unpaired marker");
+        let error = update_files_at(&path, None, || panic!("config must not run"))
+            .expect_err("unpaired marker");
+        assert!(error.to_string().contains("Unpaired"));
+        assert_eq!(fs::read_to_string(path).expect("guidance"), GUIDANCE_START);
+    }
 }
