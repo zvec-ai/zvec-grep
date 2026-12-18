@@ -703,6 +703,144 @@ async fn inspected_drift_is_evidence_but_pending_or_failed_counts_alone_are_not(
     engine.close();
 }
 
+fn simulate_previous_scan_rules(runtime: &super::super::WorkspaceRuntime) {
+    // Model a watcher still registered under the previous manifest's rules.
+    let previous_scan = super::super::ScanRulesUpdate {
+        include_hidden: Some(true),
+        ..Default::default()
+    }
+    .apply(&ScanRules::default())
+    .expect("previous rules");
+    super::super::lock(&runtime.freshness)
+        .watch
+        .as_mut()
+        .expect("warm watcher")
+        .scan = previous_scan;
+}
+
+#[tokio::test]
+async fn background_queries_share_a_scan_rule_repair_after_registration_failure() {
+    let workspace = tempdir().expect("workspace");
+    let root = workspace.path().canonicalize().expect("root");
+    let engine = empty_search_engine(&root).await;
+    let (_sender, receiver) = mpsc::channel(8);
+    let watchers = Arc::new(BusyWatcherFactory {
+        inner: ManualWatcherFactory {
+            receiver: Arc::new(tokio::sync::Mutex::new(receiver)),
+            watches: Mutex::new(Vec::new()),
+            closes: Arc::new(AtomicUsize::new(0)),
+        },
+        busy: AtomicBool::new(false),
+        blocked: tokio::sync::Notify::new(),
+    });
+    let executor = Arc::new(RecordingExecutor::default());
+    let manager = WorkspaceRuntimeManager::new(
+        executor.clone(),
+        watchers.clone(),
+        SchedulerConfig::default(),
+    );
+    let search = |policy| manager.search_with_watcher(&engine, lexical_search(&root, policy));
+    search(RefreshPolicy::Wait).await.expect("warm watcher");
+    let runtime = manager
+        .existing_activity(Some(&root))
+        .expect("lookup")
+        .expect("warm runtime");
+    simulate_previous_scan_rules(&runtime);
+    watchers.busy.store(true, Ordering::Release);
+    assert!(search(RefreshPolicy::Wait).await.is_err());
+    assert_eq!(watchers.inner.closes.load(Ordering::Acquire), 0);
+    assert_eq!(
+        search(RefreshPolicy::Off)
+            .await
+            .expect("checked read")
+            .checked_workspace_status(),
+        "possibly_stale"
+    );
+
+    watchers.busy.store(false, Ordering::Release);
+    // Hold admission so all observations arrive before the replacement can start.
+    let admission = runtime.refresh.lock().await;
+    for _ in 0..3 {
+        let result =
+            tokio::time::timeout(Duration::from_secs(2), search(RefreshPolicy::Background))
+                .await
+                .expect("background does not wait for registration")
+                .expect("background search");
+        assert_eq!(
+            result.result.background_refresh.as_deref(),
+            Some("scheduled")
+        );
+    }
+    drop(admission);
+    assert_eq!(
+        search(RefreshPolicy::Wait)
+            .await
+            .expect("repaired search")
+            .checked_workspace_status(),
+        "fresh"
+    );
+    assert_eq!(watchers.inner.closes.load(Ordering::Acquire), 1);
+    assert_eq!(
+        executor.calls.lock().expect("index jobs").len(),
+        2,
+        "one initial scan and one repair"
+    );
+    manager.shutdown_all().await.expect("shutdown");
+    engine.close();
+}
+
+#[tokio::test]
+async fn background_scan_repair_limits_remote_consent_to_one_job() {
+    let workspace = tempdir().expect("workspace");
+    let root = workspace.path().canonicalize().expect("root");
+    let (started, mut jobs) = mpsc::unbounded_channel();
+    let executor = Arc::new(GatedExecutor {
+        started,
+        release: tokio::sync::Semaphore::new(1),
+    });
+    let (manager, _sender) = fixture(executor.clone());
+    let mut options = IndexOptions {
+        root: Some(root.clone()),
+        ..IndexOptions::default()
+    };
+    manager
+        .refresh_index(options.clone(), true)
+        .await
+        .expect("warm watcher");
+    jobs.recv().await.expect("initial scan");
+    let runtime = manager.runtime(root.clone(), &options).expect("runtime");
+    simulate_previous_scan_rules(&runtime);
+    options.allow_remote = true;
+    options
+        .authorized_remote
+        .push(zg_engine::authorization::IndexAuthorization {
+            index_dir: None,
+            root: root.clone(),
+            workspace_roots: vec![root],
+            model: "qwen/text-embedding-v4".into(),
+            endpoint: "https://once.example.test/embedding".into(),
+            endpoint_host: "once.example.test".into(),
+        });
+    manager
+        .refresh_index_for_scan(options, false, Some(Arc::new(ScanRules::default())))
+        .await
+        .expect("schedule repair");
+    let first = jobs.recv().await.expect("rule repair");
+    assert!(first.allow_remote);
+    assert_eq!(first.authorized_remote.len(), 1);
+    // A new recovery request arrives after the caller has returned.
+    runtime.require_reconciliation();
+    executor.release.add_permits(1);
+    let next = tokio::time::timeout(Duration::from_secs(2), jobs.recv())
+        .await
+        .expect("follow-up repair started")
+        .expect("follow-up repair");
+    executor.release.add_permits(1);
+    assert!(!next.allow_remote);
+    assert!(next.authorized_remote.is_empty());
+    manager.shutdown_all().await.expect("shutdown");
+}
+
 #[tokio::test]
 async fn background_scheduling_failure_does_not_imply_changed_files() {
     let workspace = tempdir().expect("workspace");
@@ -1433,11 +1571,11 @@ impl WorkspaceWatchSessionPort for BufferedWatcher {
     }
 
     async fn close(&self) -> Result<(), HostError> {
-        Ok(())
+        self.session.close().await
     }
 }
 
-struct BufferedWatcherFactory(Arc<BufferedWatcher>);
+struct BufferedWatcherFactory(Mutex<Arc<BufferedWatcher>>);
 
 #[async_trait]
 impl WorkspaceWatcherFactoryPort for BufferedWatcherFactory {
@@ -1446,7 +1584,7 @@ impl WorkspaceWatcherFactoryPort for BufferedWatcherFactory {
         _request: &WatchRequest,
         _control: &TaskControl,
     ) -> Result<Arc<dyn WorkspaceWatchSessionPort>, HostError> {
-        Ok(self.0.clone())
+        Ok(self.0.lock().expect("next session").clone())
     }
 }
 
@@ -1467,6 +1605,54 @@ fn buffered_watcher() -> (Arc<BufferedWatcher>, mpsc::UnboundedReceiver<()>) {
 }
 
 #[tokio::test]
+async fn scan_repair_retries_a_degraded_registration_without_losing_the_old_session() {
+    let workspace = tempdir().expect("workspace");
+    let root = workspace.path().canonicalize().expect("root");
+    let engine = empty_search_engine(&root).await;
+    let (initial, _) = buffered_watcher();
+    let factory = Arc::new(BufferedWatcherFactory(initial.clone().into()));
+    let manager = WorkspaceRuntimeManager::new(
+        Arc::new(RecordingExecutor::default()),
+        factory.clone(),
+        SchedulerConfig::default(),
+    );
+    let search = |policy| manager.search_with_watcher(&engine, lexical_search(&root, policy));
+    search(RefreshPolicy::Wait).await.expect("warm watcher");
+    let runtime = manager
+        .existing_activity(Some(&root))
+        .expect("lookup")
+        .expect("runtime");
+    simulate_previous_scan_rules(&runtime);
+
+    // Native initialization can return a session while registration is retrying.
+    let (degraded, _) = buffered_watcher();
+    degraded.registration_failed.store(true, Ordering::Release);
+    *factory.0.lock().expect("next session") = degraded.clone();
+    assert!(search(RefreshPolicy::Wait).await.is_err());
+    assert_eq!(initial.session.closes.load(Ordering::Acquire), 0);
+    assert_eq!(degraded.session.closes.load(Ordering::Acquire), 1);
+    let (replacement, _) = buffered_watcher();
+    *factory.0.lock().expect("next session") = replacement.clone();
+    let repaired = search(RefreshPolicy::Wait).await.expect("retry");
+    assert_eq!(repaired.checked_workspace_status(), "fresh");
+    assert_eq!(initial.session.closes.load(Ordering::Acquire), 1);
+
+    // A gap after installation also invalidates the session, even with matching rules.
+    replacement
+        .registration_failed
+        .store(true, Ordering::Release);
+    *factory.0.lock().expect("next session") = buffered_watcher().0;
+    let checked = search(RefreshPolicy::Off).await.expect("read only");
+    assert_eq!(checked.checked_workspace_status(), "possibly_stale");
+    let retried = search(RefreshPolicy::Wait)
+        .await
+        .expect("recover registration");
+    assert_eq!(retried.checked_workspace_status(), "fresh");
+    manager.shutdown_all().await.expect("shutdown");
+    engine.close();
+}
+
+#[tokio::test]
 async fn checked_search_requires_uninterrupted_watcher_registration() {
     let workspace = tempdir().expect("workspace");
     let root = workspace.path().canonicalize().expect("root");
@@ -1474,7 +1660,7 @@ async fn checked_search_requires_uninterrupted_watcher_registration() {
     let (watcher, _barriers) = buffered_watcher();
     let manager = WorkspaceRuntimeManager::new(
         Arc::new(RecordingExecutor::default()),
-        Arc::new(BufferedWatcherFactory(watcher.clone())),
+        Arc::new(BufferedWatcherFactory(watcher.clone().into())),
         SchedulerConfig::default(),
     );
     let warm = manager
@@ -1513,7 +1699,7 @@ async fn waited_rebuild_drains_buffered_workspace_changes_before_returning() {
     let (watcher, _barriers) = buffered_watcher();
     let manager = WorkspaceRuntimeManager::new(
         executor.clone(),
-        Arc::new(BufferedWatcherFactory(watcher.clone())),
+        Arc::new(BufferedWatcherFactory(watcher.clone().into())),
         SchedulerConfig::default(),
     );
     let options = IndexOptions {
@@ -1577,7 +1763,7 @@ async fn waiting_for_existing_job_flushes_events_buffered_during_that_job() {
     let (watcher, mut barriers) = buffered_watcher();
     let manager = WorkspaceRuntimeManager::new(
         executor.clone(),
-        Arc::new(BufferedWatcherFactory(watcher.clone())),
+        Arc::new(BufferedWatcherFactory(watcher.clone().into())),
         SchedulerConfig::default(),
     );
     let options = IndexOptions {
