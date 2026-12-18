@@ -2,7 +2,45 @@
 
 use super::{EmbeddingMetric, EmbeddingModelInfo, ModelInfo};
 use crate::{EngineError, EngineResult, domain::ContentKind};
+use http::header::{HeaderMap, HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct HttpHeaders(HeaderMap);
+
+/// Headers owned by the HTTP client or by a dedicated descriptor field.
+const RESERVED_HEADERS: &[&str] = &[
+    "authorization",
+    "baggage",
+    "connection",
+    "content-length",
+    "content-type",
+    "host",
+    "traceparent",
+    "tracestate",
+    "transfer-encoding",
+];
+
+impl HttpHeaders {
+    pub(crate) fn insert(&mut self, name: &str, value: &str) -> bool {
+        let (Ok(name), Ok(mut value)) = (
+            HeaderName::from_bytes(name.as_bytes()),
+            HeaderValue::from_str(value),
+        ) else {
+            return false;
+        };
+        if RESERVED_HEADERS.contains(&name.as_str()) || self.0.contains_key(&name) {
+            return false;
+        }
+        value.set_sensitive(true);
+        self.0.insert(name, value);
+        true
+    }
+
+    pub(crate) const fn header_map(&self) -> &HeaderMap {
+        &self.0
+    }
+}
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -198,6 +236,30 @@ mod tests {
         config
             .ensure_index_compatible(&transport, "http/alias")
             .expect("compatible timeout");
+    }
+
+    #[test]
+    fn http_headers_reject_reserved_invalid_and_repeated_entries() {
+        let mut headers = HttpHeaders::default();
+        assert!(headers.insert("X-Route", "route-secret"));
+        for name in [
+            "Authorization",
+            "content-type",
+            "Content-Length",
+            "HOST",
+            "Connection",
+            "Transfer-Encoding",
+            "traceparent",
+            "TraceState",
+            "baggage",
+            "x-route",
+            "X Route",
+        ] {
+            assert!(!headers.insert(name, "value"), "{name}");
+        }
+        assert!(!headers.insert("X-Other", "line\nbreak"));
+        assert_eq!(headers.header_map().len(), 1);
+        assert!(headers.header_map()["x-route"].is_sensitive());
     }
 
     #[test]

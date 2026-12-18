@@ -1800,6 +1800,7 @@ fn runtime_key_separates_resource_affecting_options_without_storing_api_keys() {
             endpoint: Some("https://example.test/a".to_owned()),
             http: None,
             device: Some(Device::Cpu),
+            headers: crate::domain::model::HttpHeaders::default(),
         };
         ModelRuntimeKey::for_request(&ModelRuntimeRequest::new("local/fixture", config, None))
     };
@@ -1811,6 +1812,21 @@ fn runtime_key_separates_resource_affecting_options_without_storing_api_keys() {
     assert!(base != different);
     assert_eq!(base.api_key_fingerprint, same.api_key_fingerprint);
     assert_ne!(base.api_key_fingerprint, different.api_key_fingerprint);
+}
+
+#[test]
+fn runtime_key_separates_http_headers() {
+    let key = |headers: &[(&str, &str)]| {
+        let mut config = ModelConfig::default();
+        for (name, value) in headers {
+            assert!(config.headers.insert(name, value));
+        }
+        ModelRuntimeKey::for_request(&ModelRuntimeRequest::new("http/fixture", config, None))
+    };
+    let base = key(&[("X-Route", "route-a"), ("X-Tenant", "team-a")]);
+
+    assert!(base == key(&[("X-Tenant", "team-a"), ("X-Route", "route-a")]));
+    assert!(base != key(&[("X-Route", "route-b"), ("X-Tenant", "team-a")]));
 }
 
 #[test]

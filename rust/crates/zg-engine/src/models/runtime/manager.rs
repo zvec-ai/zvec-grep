@@ -182,6 +182,7 @@ struct ModelRuntimeKey {
     task: ModelTask,
     reference: String,
     api_key_fingerprint: Option<u64>,
+    headers_fingerprint: Option<u64>,
     endpoint: Option<String>,
     http: Option<HttpEmbeddingConfig>,
     model_cache_dir: Option<PathBuf>,
@@ -873,6 +874,7 @@ impl ModelRuntimeKey {
             task: ModelTask::Embedding,
             reference: request.reference.clone(),
             api_key_fingerprint: options.api_key.as_deref().map(secret_fingerprint),
+            headers_fingerprint: headers_fingerprint(options.headers.header_map()),
             endpoint: options.endpoint.clone(),
             http: options.http.clone(),
             model_cache_dir: request.cache_dir.clone(),
@@ -891,6 +893,22 @@ fn secret_fingerprint(secret: &str) -> u64 {
     "zvec-grep-model-runtime-api-key".hash(&mut hasher);
     secret.hash(&mut hasher);
     hasher.finish()
+}
+
+/// Header values may be credentials, so the key keeps only a fingerprint.
+fn headers_fingerprint(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    if headers.is_empty() {
+        return None;
+    }
+    let mut entries = headers
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_bytes()))
+        .collect::<Vec<_>>();
+    entries.sort_unstable();
+    let mut hasher = DefaultHasher::new();
+    "zvec-grep-model-runtime-http-headers".hash(&mut hasher);
+    entries.hash(&mut hasher);
+    Some(hasher.finish())
 }
 
 fn validate_embedding_concurrency(concurrency: Option<usize>) -> Result<(), ModelError> {

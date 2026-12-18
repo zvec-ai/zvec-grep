@@ -5,7 +5,7 @@ pub mod fts_languages;
 use crate::{
     EngineError,
     api::index::{FtsConfig, FtsConfigUpdate},
-    domain::model::{Device, HttpEmbeddingConfig, ModelConfig},
+    domain::model::{Device, HttpEmbeddingConfig, HttpHeaders, ModelConfig},
     utils::{atomic_write, sync_directory},
 };
 use serde_json::{Map, Value, json};
@@ -274,6 +274,7 @@ const HTTP_MODEL_FIELDS: &[&str] = &[
     "sendDimensions",
     "sendEncodingFormat",
     "singleInput",
+    "headers",
 ];
 
 fn parse_models(fields: &Map<String, Value>) -> Result<Option<Value>, EngineError> {
@@ -330,8 +331,10 @@ fn parse_http_model(
     let endpoint = non_empty_string(model_fields, "endpoint", &format!("{path}.endpoint"))?
         .ok_or_else(|| invalid_field(&format!("{path}.endpoint")))?;
     crate::authorization::canonical_remote_endpoint(reference, &endpoint)?;
+    http_headers(model_fields, path)?;
     let mut descriptor_fields = model_fields.clone();
     descriptor_fields.remove("endpoint");
+    let headers = descriptor_fields.remove("headers");
     let descriptor: HttpEmbeddingConfig = serde_json::from_value(Value::Object(descriptor_fields))
         .map_err(|_| invalid_field(path))?;
     descriptor.validate()?;
@@ -341,7 +344,29 @@ fn parse_http_model(
         return Err(invalid_field(path));
     };
     model.insert("endpoint".to_owned(), json!(endpoint));
+    if let Some(headers) = headers {
+        model.insert("headers".to_owned(), headers);
+    }
     Ok(model)
+}
+
+fn http_headers(model_fields: &Map<String, Value>, path: &str) -> Result<HttpHeaders, EngineError> {
+    let mut headers = HttpHeaders::default();
+    let Some(value) = model_fields.get("headers") else {
+        return Ok(headers);
+    };
+    let fields = value
+        .as_object()
+        .ok_or_else(|| invalid_field(&format!("{path}.headers")))?;
+    for (name, value) in fields {
+        if !value
+            .as_str()
+            .is_some_and(|value| headers.insert(name, value))
+        {
+            return Err(invalid_field(&format!("{path}.headers.{name}")));
+        }
+    }
+    Ok(headers)
 }
 
 fn parse_client(fields: &Map<String, Value>) -> Result<Option<Value>, EngineError> {
@@ -516,6 +541,7 @@ pub(crate) fn http_model(
     let endpoint = non_empty_string(fields, "endpoint", &format!("models.{reference}.endpoint"))?;
     let mut descriptor_fields = fields.clone();
     descriptor_fields.remove("endpoint");
+    descriptor_fields.remove("headers");
     let descriptor: HttpEmbeddingConfig = serde_json::from_value(Value::Object(descriptor_fields))
         .map_err(|_| EngineError::invalid_argument("Invalid HTTP embedding model configuration"))?;
     descriptor.model_info(reference)?;
@@ -527,7 +553,7 @@ pub(crate) fn http_model(
 }
 
 /// Saved HTTP definitions remain authoritative until an explicit rebuild.
-/// This resolver is also used by consent preflight, without loading credentials.
+/// This resolver is also used by consent preflight, without loading API keys.
 pub(crate) fn resolve_http_model<Key>(
     config: &Value,
     reference: &str,
@@ -573,6 +599,10 @@ pub(crate) fn resolve_http_model<Key>(
         }
     }
     selected.endpoint = Some(endpoint);
+    selected.headers = match config["models"].get(reference).and_then(Value::as_object) {
+        Some(fields) => http_headers(fields, &format!("models.{reference}"))?,
+        None => HttpHeaders::default(),
+    };
     Ok(Some(selected))
 }
 
@@ -840,6 +870,43 @@ mod tests {
             "private-embedding"
         );
         assert!(updated["models"]["http/private"].get("http").is_none());
+    }
+
+    #[test]
+    fn http_headers_are_read_from_global_config() {
+        let model = |headers: Value| {
+            json!({"version": 1, "models": {"http/private": {
+                "endpoint": "http://127.0.0.1:8080/v1",
+                "model": "private-embedding",
+                "dimension": 3,
+                "maxInputTokens": 512,
+                "auth": "none",
+                "headers": headers
+            }}})
+        };
+        let parsed = parse_global_config(&model(json!({"X-Route": "route-a"}))).expect("headers");
+        assert_eq!(
+            parsed["models"]["http/private"]["headers"],
+            json!({"X-Route": "route-a"})
+        );
+        let saved = http_model(&parsed, "http/private")
+            .expect("HTTP model")
+            .expect("HTTP model options");
+        let resolved = resolve_http_model(&parsed, "http/private", Some(&saved), None, false)
+            .expect("saved definition")
+            .expect("HTTP definition");
+        assert_eq!(resolved.headers.header_map()["x-route"], "route-a");
+
+        for (headers, field) in [
+            (json!(["X-Route"]), "models.http/private.headers"),
+            (json!({"X-Route": 1}), "models.http/private.headers.X-Route"),
+        ] {
+            let error = parse_global_config(&model(headers)).expect_err(field);
+            assert_eq!(
+                error.message(),
+                format!("Invalid global config field: {field}")
+            );
+        }
     }
 
     #[test]

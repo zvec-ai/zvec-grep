@@ -4,6 +4,7 @@ struct HttpModelServer {
     server: EmbeddingServer,
     requests: Arc<Mutex<Vec<serde_json::Value>>>,
     authorizations: Arc<Mutex<Vec<Option<String>>>>,
+    routes: Arc<Mutex<Vec<Option<String>>>>,
 }
 
 impl HttpModelServer {
@@ -12,14 +13,20 @@ impl HttpModelServer {
         let authorizations = Arc::new(Mutex::new(Vec::new()));
         let captured = Arc::clone(&requests);
         let captured_auth = Arc::clone(&authorizations);
+        let routes = Arc::new(Mutex::new(Vec::new()));
+        let captured_routes = Arc::clone(&routes);
         let server = EmbeddingServer::start_with_handler(move |mut stream, _| {
             let (headers, request) = read_embedding_request(&stream)?;
             assert!(headers.starts_with("POST /v1/embeddings HTTP/1.1\r\n"));
-            let authorization = headers
-                .lines()
-                .filter_map(|line| line.split_once(':'))
-                .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
-                .map(|(_, value)| value.trim().to_owned());
+            let header = |wanted: &str| {
+                headers
+                    .lines()
+                    .filter_map(|line| line.split_once(':'))
+                    .find(|(name, _)| name.eq_ignore_ascii_case(wanted))
+                    .map(|(_, value)| value.trim().to_owned())
+            };
+            let authorization = header("authorization");
+            let route = header("x-fixture-route");
             assert!(request.get("dimensions").is_none());
             assert!(request.get("encoding_format").is_none());
             let inputs = if single_input {
@@ -47,12 +54,14 @@ impl HttpModelServer {
                 .lock()
                 .expect("authorizations")
                 .push(authorization);
+            captured_routes.lock().expect("routes").push(route);
             write_embedding_response(&mut stream, &json!({"data": data}))
         })?;
         Ok(Self {
             server,
             requests,
             authorizations,
+            routes,
         })
     }
 
@@ -64,6 +73,15 @@ impl HttpModelServer {
         self.authorizations
             .lock()
             .expect("authorizations")
+            .last()
+            .cloned()
+            .flatten()
+    }
+
+    fn last_route(&self) -> Option<String> {
+        self.routes
+            .lock()
+            .expect("routes")
             .last()
             .cloned()
             .flatten()
@@ -112,7 +130,8 @@ fn configured_http_models_survive_config_removal_and_daemon_restart() -> Result<
         "maxBatchSize": 2,
         "auth": "none",
         "queryPrefix": "query: ",
-        "documentPrefix": "document: "
+        "documentPrefix": "document: ",
+        "headers": {"X-Fixture-Route": "route-a"}
     }}});
     std::fs::write(&config_path, serde_json::to_vec(&config)?)?;
     let configure = |command: &mut Command| {
@@ -152,6 +171,7 @@ fn configured_http_models_survive_config_removal_and_daemon_restart() -> Result<
         "explicit-secret-must-not-be-saved",
     ])?);
     assert_eq!(embedding.last_authorization(), None);
+    assert_eq!(embedding.last_route().as_deref(), Some("route-a"));
     let manifest_path = workspace.path().join(".zvec-grep/manifest.json");
     let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest_path)?)?;
     let saved = &manifest["index"]["descriptor"]["embeddingConfigs"]["http/fixture"];
@@ -180,6 +200,7 @@ fn configured_http_models_survive_config_removal_and_daemon_restart() -> Result<
         "--refresh",
         "off",
     ])?);
+    assert_eq!(embedding.last_route().as_deref(), Some("route-a"));
     std::fs::remove_file(&config_path)?;
     assert_command_success(&run(&["--index", "--mode", "direct"])?);
     assert_command_success(&run(&["--auth", "revoke"])?);
