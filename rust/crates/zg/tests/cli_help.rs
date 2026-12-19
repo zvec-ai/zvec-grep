@@ -66,6 +66,16 @@ fn every_documented_help_topic_is_available() {
 }
 
 #[test]
+fn deepseek_help_lists_the_target_and_shared_home_override() {
+    for topic in ["install", "uninstall"] {
+        let help = stdout(&["--help", topic]);
+        assert!(help.contains("|deepseek|") && help.contains("dsh"));
+    }
+    assert!(stdout(&["--help", "install"]).contains("cordis.patch.yml"));
+    assert!(stdout(&["--help", "environment"]).contains("DSH_HOME"));
+}
+
+#[test]
 fn integration_help_documents_pi_and_its_configuration_directory() {
     for topic in ["install", "uninstall"] {
         assert!(stdout(&["--help", topic]).contains("|pi|"));

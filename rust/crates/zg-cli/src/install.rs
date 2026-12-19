@@ -22,6 +22,7 @@ use crate::{
 };
 
 mod antigravity;
+mod deepseek;
 mod upgrade;
 pub use upgrade::{
     IntegrationLaunch, IntegrationUpgradeEntry, IntegrationUpgradeEntryKind,
@@ -111,10 +112,11 @@ enum Agent {
     Grok,
     Pi,
     Antigravity,
+    DeepSeek,
 }
 
 impl Agent {
-    const ALL: [Self; 11] = [
+    const ALL: [Self; 12] = [
         Self::Claude,
         Self::Codex,
         Self::OpenCode,
@@ -126,6 +128,7 @@ impl Agent {
         Self::Grok,
         Self::Pi,
         Self::Antigravity,
+        Self::DeepSeek,
     ];
 
     const fn label(self) -> &'static str {
@@ -141,6 +144,7 @@ impl Agent {
             Self::Grok => "Grok Build",
             Self::Pi => "Pi",
             Self::Antigravity => "Antigravity",
+            Self::DeepSeek => "DeepSeek Harness",
         }
     }
 
@@ -157,6 +161,7 @@ impl Agent {
             Self::Grok => "grok",
             Self::Pi => "pi",
             Self::Antigravity => "antigravity",
+            Self::DeepSeek => "deepseek",
         }
     }
 }
@@ -622,6 +627,9 @@ fn agents_from_tokens(
             "11" | "antigravity" | "agy" => {
                 selected.insert(Agent::Antigravity);
             }
+            "12" | "deepseek" | "dsh" | "deepseek-harness" => {
+                selected.insert(Agent::DeepSeek);
+            }
             _ => {
                 return Err(InstallError::Message(format!(
                     "Unknown install target: {token}"
@@ -667,6 +675,7 @@ fn detect_agents() -> BTreeSet<Agent> {
                     || executable_available("antigravity-ide")
                     || antigravity::config_path().is_file()
             }
+            Agent::DeepSeek => executable_available("dsh") || deepseek::home().is_dir(),
         })
         .collect()
 }
@@ -791,6 +800,7 @@ fn install_agent(agent: Agent, options: &AgentOptions) -> Result<AgentInstallRes
         Agent::Grok => return install_grok(options),
         Agent::Pi => return install_pi(options),
         Agent::Antigravity => return antigravity::install(options),
+        Agent::DeepSeek => return deepseek::install(options),
     }?;
     Ok(AgentInstallResult::default())
 }
@@ -808,6 +818,7 @@ fn uninstall_agent(agent: Agent) -> Result<(), InstallError> {
         Agent::Grok => uninstall_grok(),
         Agent::Pi => uninstall_pi(),
         Agent::Antigravity => antigravity::uninstall(),
+        Agent::DeepSeek => deepseek::uninstall(),
     }
 }
 
@@ -2241,6 +2252,73 @@ fn absolute_path(path: impl AsRef<Path>) -> PathBuf {
             .unwrap_or_else(|_| PathBuf::from("."))
             .join(path)
     }
+}
+
+fn update_with_guidance(
+    path: &Path,
+    markers: (&str, &str),
+    block: Option<&str>,
+    write_config: impl FnOnce() -> Result<(), InstallError>,
+) -> Result<(), InstallError> {
+    let path = resolve_atomic_target(path, &mut HashSet::new())?;
+    let original = match fs::read_to_string(&path) {
+        Ok(source) => Some(source),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+        Err(err) => return Err(err.into()),
+    };
+    let source = original.as_deref().unwrap_or_default();
+    let next = updated_guidance(source, markers, block).ok_or_else(|| {
+        InstallError::Message(format!(
+            "Unpaired zvec-grep guidance markers in {}",
+            path.display()
+        ))
+    })?;
+    if next == source {
+        return write_config();
+    }
+    atomic_write(&path, &next)?;
+    if let Err(err) = write_config() {
+        // Restore only our own write if another process edited the rules in the meantime.
+        if read_if_exists(&path)? == next {
+            match original {
+                Some(original) => atomic_write(&path, &original)?,
+                None => fs::remove_file(&path)?,
+            }
+        }
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn updated_guidance(
+    source: &str,
+    (start, end): (&str, &str),
+    block: Option<&str>,
+) -> Option<String> {
+    let (bom, text) = source
+        .strip_prefix('\u{feff}')
+        .map_or(("", source), |s| ("\u{feff}", s));
+    let mut result = String::from(bom);
+    let mut replacement = block.map(|block| format!("{block}\n"));
+    let mut inside = false;
+    for line in text.split_inclusive('\n') {
+        match line.trim() {
+            marker if marker == start && !inside => {
+                if let Some(block) = replacement.take() {
+                    result.push_str(&block);
+                }
+                inside = true;
+            }
+            marker if marker == end && inside => inside = false,
+            marker if marker == start || marker == end => return None,
+            _ if !inside => result.push_str(line),
+            _ => {}
+        }
+    }
+    if let Some(block) = replacement {
+        result.insert_str(bom.len(), &block);
+    }
+    (!inside).then_some(result)
 }
 
 fn write_marked_file(

@@ -665,6 +665,7 @@ fn auto_detects_a_platform_executable_without_creating_user_state_elsewhere() {
         let mut operation = base_command("--install", root);
         operation
             .args(["--target", "auto"])
+            .env_remove("DSH_HOME")
             .env("PATH", &bin)
             .env("PATHEXT", ".CMD;.EXE")
             .env("QODER_IDE_EXECUTABLE", root.join("missing"))

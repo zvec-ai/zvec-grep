@@ -921,11 +921,11 @@ Environment:
 See zg --help environment for daemon startup scope.";
 
 const INSTALL_HELP: &str = r"Usage:
-  zg --install [--target codex|claude|qwen|qoder|opencode|cursor|copilot|vscode|grok|pi|antigravity|all|auto] [--mcp-transport stdio|http] [--mcp-toolset agent|full] [--yes] [--force]
+  zg --install [--target codex|claude|qwen|qoder|opencode|cursor|copilot|vscode|grok|pi|antigravity|deepseek|all|auto] [--mcp-transport stdio|http] [--mcp-toolset agent|full] [--yes] [--force]
   zg --install --upgrade-installed [--dry-run]
 
 Options:
-  --target <agent>                  codex, claude, qwen, qoder, opencode, cursor, copilot, vscode, grok, pi, antigravity, auto, or all; repeatable
+  --target <agent>                  codex, claude, qwen, qoder, opencode, cursor, copilot, vscode, grok, pi, antigravity, deepseek, auto, or all; repeatable
   --mcp-transport <stdio|http>      MCP connection mode (default: stdio)
   --mcp-toolset <agent|full>        Daemon MCP toolset (default: agent)
   --mcp-tool-timeout <seconds>      MCP tool timeout where supported (default: 600)
@@ -960,13 +960,16 @@ The antigravity target (alias: agy) configures CLI and IDE integrations in
 ~/.gemini/config/mcp_config.json. Check the result with agy mcp list.
 For authenticated HTTP, configure the header in Antigravity. Its global MCP
 config does not expand --mcp-token-env from the process environment.
+The deepseek target (aliases: dsh, deepseek-harness) adds a DeepSeek Harness
+MCP client to ~/.dsh/cordis.patch.yml for all profiles and guidance to
+~/.dsh/AGENTS.md. DSH_HOME overrides this directory.
 
 Interactive setup detects supported agents, configures stdio by default, and
 starts the shared daemon. In stdio mode an agent reconnect also starts the
 daemon automatically after a reboot. HTTP users manage later daemon restarts.
 Codex, Claude Code, Qwen Code, Qoder CLI, OpenCode, Copilot, VS Code,
-Grok Build, Pi, and Antigravity receive managed guidance. Qoder IDE has no supported global Rules
-file, so only its MCP configuration is managed.
+Grok Build, Pi, Antigravity, and DeepSeek Harness receive managed guidance.
+Qoder IDE has no supported global Rules file, so only its MCP configuration is managed.
 Codex and Claude Code receive local tool pre-approval. Grok Build receives
 pre-approval through its permission rules unless the configuration already
 defines a [permission] table. Remote Embedding
@@ -975,9 +978,10 @@ use. Restart the agent or open a new session after installation. This does not
 install the npm package.";
 
 const UNINSTALL_HELP: &str = r"Usage:
-  zg --uninstall [--target codex|claude|qwen|qoder|opencode|cursor|copilot|vscode|grok|pi|antigravity|all|auto] [--yes]
+  zg --uninstall [--target codex|claude|qwen|qoder|opencode|cursor|copilot|vscode|grok|pi|antigravity|deepseek|all|auto] [--yes]
 
-Use --target agy as a shorthand for --target antigravity.
+Use --target agy as a shorthand for --target antigravity and --target dsh
+for --target deepseek.
 
 Removes zvec-grep-managed MCP configuration, agent-specific approval, and
 guidance. The qoder target removes the managed Qoder CLI and IDE integration
@@ -1169,6 +1173,7 @@ Advanced:
 Agent integration paths:
   CODEX_HOME            Codex configuration directory used by zg --install
   CLAUDE_CONFIG_DIR     Claude configuration directory used by zg --install
+  DSH_HOME              DeepSeek Harness home for agent integrations (default: ~/.dsh)
   GROK_HOME             Grok Build configuration directory used by zg --install
   PI_CODING_AGENT_DIR   Pi agent directory used by zg --install/--uninstall
   QWEN_HOME             Qwen Code configuration directory used by zg --install

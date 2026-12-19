@@ -6,6 +6,7 @@ use tempfile::TempDir;
 fn zg() -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_zg"));
     command
+        .env_remove("DSH_HOME")
         .env("ZVEC_GREP_INSTALL_SKIP_SERVER", "1")
         .env("NO_COLOR", "1");
     command
@@ -24,6 +25,142 @@ fn run_ok(command: &mut Command) -> String {
 
 fn json(path: &Path) -> Value {
     serde_json::from_str(&fs::read_to_string(path).expect("read JSON")).expect("valid JSON")
+}
+
+fn harness(home: &Path, action: &str, target: &str) -> Command {
+    let mut command = zg();
+    command
+        .args([action, "--target", target, "--yes"])
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .env("ZVEC_GREP_HOME", home.join("runtime"))
+        .env("ZVEC_GREP_SERVER_URL", "http://127.0.0.1:9912/mcp");
+    command
+}
+
+#[test]
+fn deepseek_installs_both_transports_and_restores_the_home_patch() {
+    let temp = TempDir::new().expect("temporary home");
+    let home = temp.path();
+    let dir = home.join("custom");
+    let config = dir.join("cordis.patch.yml");
+    let guidance = dir.join("AGENTS.md");
+    fs::create_dir(&dir).expect("custom home");
+    let original = "\u{feff}# 设置\n- id: mcp-manager\n  config:\n    servers:\n      other: {transport: stdio, command: other}\n- id: custom\n  config: {value: !!js process.env.CUSTOM}\n";
+    let rules = "\u{feff}# My rules\r\n";
+    fs::write(&config, original).expect("patch");
+    fs::write(&guidance, rules).expect("guidance");
+    let run = |action, target| {
+        let mut command = harness(home, action, target);
+        command.env("DSH_HOME", "~/custom");
+        command
+    };
+    for name in ["deepseek", "12", "deepseek-harness"] {
+        let output = run_ok(run("--install", name).args(["--mcp-toolset", "full"]));
+        assert!(output.contains("DeepSeek Harness"));
+        let patch = fs::read_to_string(&config).expect("installed");
+        assert_eq!(patch.matches("@deepseek-ai/dsh-mcp-client").count(), 1);
+        assert!(
+            patch
+                .contains(r#""command":"zg","args":["--server","--stdio","--mcp-toolset","full"]"#)
+        );
+        assert!(patch.contains(r#""toolCallTimeoutMs":600000"#));
+        assert!(patch.contains("!!js process.env.CUSTOM"));
+    }
+    let instructions = fs::read_to_string(&guidance).expect("instructions");
+    assert_eq!(instructions.matches("ZVEC_GREP_START").count(), 1);
+    assert!(instructions.contains("mcp__zvec_grep__zvec_grep_search"));
+    run_ok(
+        run("--install", "dsh")
+            .env("TEST_TOKEN", "not-for-config")
+            .args([
+                "--mcp-transport",
+                "http",
+                "--mcp-tool-timeout",
+                "17",
+                "--mcp-token-env",
+                "TEST_TOKEN",
+            ]),
+    );
+    let http = fs::read_to_string(&config).expect("http");
+    assert!(http.contains(r#""transport":"streamable-http","url":"http://127.0.0.1:9912/mcp""#));
+    assert!(http.contains(r#""toolCallTimeoutMs":17000"#));
+    assert!(http.contains("!!js") && http.contains("process.env.TEST_TOKEN"));
+    assert!(!http.contains("not-for-config") && !http.contains("--stdio"));
+    run_ok(&mut run("--install", "dsh"));
+    let stdio = fs::read_to_string(&config).expect("stdio");
+    assert!(!stdio.contains("TEST_TOKEN") && !stdio.contains("streamable-http"));
+    for _ in 0..2 {
+        run_ok(&mut run("--uninstall", "dsh"));
+        assert_eq!(fs::read_to_string(&config).expect("patch"), original);
+        assert_eq!(fs::read_to_string(&guidance).expect("rules"), rules);
+    }
+    assert!(!home.join(".dsh").exists());
+}
+
+#[test]
+fn deepseek_rejects_invalid_or_conflicting_entries_without_touching_guidance() {
+    let temp = TempDir::new().expect("temporary home");
+    let home = temp.path();
+    let dir = home.join(".dsh");
+    let config = dir.join("cordis.patch.yml");
+    let guidance = dir.join("AGENTS.md");
+    fs::create_dir(&dir).expect("home");
+    let foreign = "- insert:\n    - id: mine\n      name: '@deepseek-ai/dsh-mcp-client'\n      config: {serverName: zvec_grep, transport: stdio, command: custom}\n";
+    for original in ["invalid: [", "not: a-list", foreign] {
+        fs::write(&config, original).expect("patch");
+        let result = harness(home, "--install", "deepseek")
+            .output()
+            .expect("install");
+        assert!(!result.status.success());
+        assert_eq!(fs::read_to_string(&config).expect("patch"), original);
+        assert!(!guidance.exists());
+    }
+    run_ok(&mut harness(home, "--uninstall", "deepseek"));
+    assert_eq!(fs::read_to_string(&config).expect("patch"), foreign);
+    run_ok(harness(home, "--install", "deepseek").arg("--force"));
+    assert!(
+        !fs::read_to_string(&config)
+            .expect("patch")
+            .contains("custom")
+    );
+    run_ok(&mut harness(home, "--uninstall", "deepseek"));
+    assert_eq!(fs::read_to_string(&config).expect("patch").trim(), "[]");
+}
+
+#[test]
+fn deepseek_auto_detects_the_launcher_and_then_the_default_home() {
+    let temp = TempDir::new().expect("temporary home");
+    let home = temp.path();
+    let launcher = home.join(format!("dsh{}", std::env::consts::EXE_SUFFIX));
+    fs::write(&launcher, "").expect("launcher");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).expect("permissions");
+    }
+    let auto = |action| {
+        let mut command = harness(home, action, "auto");
+        command
+            .env("PATH", home)
+            .env("PATHEXT", ".EXE")
+            .env("DSH_HOME", "   ")
+            .env("QODER_IDE_EXECUTABLE", home.join("missing"))
+            .env("VSCODE_USER_DIR", home.join("vscode"))
+            .env("GROK_HOME", home.join(".grok"))
+            .env("PI_CODING_AGENT_DIR", home.join(".pi"));
+        command
+    };
+    run_ok(&mut auto("--install"));
+    let config = home.join(".dsh/cordis.patch.yml");
+    assert!(
+        fs::read_to_string(&config)
+            .expect("installed")
+            .contains("zvec_grep")
+    );
+    fs::remove_file(&launcher).expect("remove launcher");
+    run_ok(&mut auto("--uninstall"));
+    assert_eq!(fs::read_to_string(&config).expect("removed").trim(), "[]");
 }
 
 #[test]
