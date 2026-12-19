@@ -22,6 +22,8 @@ use crate::{
 };
 
 mod antigravity;
+mod kiro;
+mod managed_mcp;
 mod upgrade;
 pub use upgrade::{
     IntegrationLaunch, IntegrationUpgradeEntry, IntegrationUpgradeEntryKind,
@@ -111,10 +113,11 @@ enum Agent {
     Grok,
     Pi,
     Antigravity,
+    Kiro,
 }
 
 impl Agent {
-    const ALL: [Self; 11] = [
+    const ALL: [Self; 12] = [
         Self::Claude,
         Self::Codex,
         Self::OpenCode,
@@ -126,6 +129,7 @@ impl Agent {
         Self::Grok,
         Self::Pi,
         Self::Antigravity,
+        Self::Kiro,
     ];
 
     const fn label(self) -> &'static str {
@@ -141,6 +145,7 @@ impl Agent {
             Self::Grok => "Grok Build",
             Self::Pi => "Pi",
             Self::Antigravity => "Antigravity",
+            Self::Kiro => "Kiro",
         }
     }
 
@@ -157,6 +162,7 @@ impl Agent {
             Self::Grok => "grok",
             Self::Pi => "pi",
             Self::Antigravity => "antigravity",
+            Self::Kiro => "kiro",
         }
     }
 }
@@ -622,6 +628,9 @@ fn agents_from_tokens(
             "11" | "antigravity" | "agy" => {
                 selected.insert(Agent::Antigravity);
             }
+            "12" | "kiro" | "kiro-cli" | "kiro-ide" => {
+                selected.insert(Agent::Kiro);
+            }
             _ => {
                 return Err(InstallError::Message(format!(
                     "Unknown install target: {token}"
@@ -666,6 +675,11 @@ fn detect_agents() -> BTreeSet<Agent> {
                     || executable_available("agy-ide")
                     || executable_available("antigravity-ide")
                     || antigravity::config_path().is_file()
+            }
+            Agent::Kiro => {
+                executable_available("kiro-cli")
+                    || executable_available("kiro")
+                    || kiro::home().is_dir()
             }
         })
         .collect()
@@ -791,6 +805,7 @@ fn install_agent(agent: Agent, options: &AgentOptions) -> Result<AgentInstallRes
         Agent::Grok => return install_grok(options),
         Agent::Pi => return install_pi(options),
         Agent::Antigravity => return antigravity::install(options),
+        Agent::Kiro => return kiro::install(options),
     }?;
     Ok(AgentInstallResult::default())
 }
@@ -808,6 +823,7 @@ fn uninstall_agent(agent: Agent) -> Result<(), InstallError> {
         Agent::Grok => uninstall_grok(),
         Agent::Pi => uninstall_pi(),
         Agent::Antigravity => antigravity::uninstall(),
+        Agent::Kiro => kiro::uninstall(),
     }
 }
 

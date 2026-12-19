@@ -31,6 +31,7 @@ impl Fixture {
         for name in [
             "CODEX_HOME",
             "GROK_HOME",
+            "KIRO_HOME",
             "CLAUDE_CONFIG_DIR",
             "QWEN_HOME",
             "QODER_CONFIG_DIR",
@@ -183,6 +184,30 @@ fn antigravity_upgrade_preserves_comments_bom_and_trailing_commas() {
     let saved = backups(&path);
     assert_eq!(saved.len(), 1);
     assert_eq!(fs::read_to_string(&saved[0]).expect("backup"), source);
+}
+
+#[test]
+fn kiro_upgrade_uses_the_active_profile_and_preserves_server_settings() {
+    let fixture = Fixture::new();
+    let source = r#"{"mcpServers":{"zvec_grep":{"command":"zg","args":["server","--stdio"],"disabled":true},"other":{"url":"https://example.test/mcp"}}}"#;
+    let path = fixture.write("profile/settings/mcp.json", source);
+    let other = fixture.write(".kiro/settings/mcp.json", source);
+    let run = || {
+        fixture
+            .command()
+            .env("KIRO_HOME", fixture.path("profile"))
+            .args(["--install", "--upgrade-installed"])
+            .output()
+            .expect("run upgrade")
+    };
+    assert!(success(&run()).contains("Upgraded: 1"));
+    assert_eq!(
+        fs::read_to_string(&path).expect("upgraded"),
+        source.replace("\"server\"", "\"--server\"")
+    );
+    success(&run());
+    assert_eq!(backups(&path).len(), 1);
+    assert_eq!(fs::read_to_string(other).expect("default profile"), source);
 }
 
 #[test]

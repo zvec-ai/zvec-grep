@@ -6675,6 +6675,7 @@ dependencies = [
  "tokio-util",
  "toml",
  "unicode-width",
+ "url",
  "uuid",
  "winapi-util",
  "zg-engine",
