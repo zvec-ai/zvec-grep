@@ -410,9 +410,10 @@ function materialize(options) {
       console.log("zvec-grep: CPU runtime installed; CUDA can be added with ZG_INSTALL_ACCELERATOR=cuda npm rebuild");
       return installed;
     }
-    const temporary = mkdtempSync(join(metaRoot, ".plugins-"));
+    let temporary;
     const activated = [];
     try {
+      temporary = mkdtempSync(join(metaRoot, ".plugins-"));
       assemblePlugins(manifest, config, temporary, options.fetchArchive || plugins.componentArchive);
       // Every complete library is verified before activation. Core files are
       // untouched. Stop zg/daemon before installing; locked Windows DLLs fail.
@@ -428,11 +429,13 @@ function materialize(options) {
       return verifyInstallation({ ...options, requireCuda: true });
     } catch (error) {
       for (const path of activated.reverse()) rmSync(path, { force: true });
-      writeReceipt(metaRoot, installed);
+      if (activated.length) writeReceipt(metaRoot, installed);
       if (config.mode === "cuda") throw error;
       console.warn(`zvec-grep: optional CUDA installation failed: ${error.message}; CPU remains usable. Retry with ZG_INSTALL_ACCELERATOR=cuda npm rebuild.`);
       return installed;
-    } finally { rmSync(temporary, { recursive: true, force: true }); }
+    } finally {
+      if (temporary) rmSync(temporary, { recursive: true, force: true });
+    }
   });
 }
 
