@@ -675,8 +675,7 @@ fn upgrade_cordis(
     if replace_executable {
         updated["command"] = json!(replacement_executable(launcher)?);
     }
-    let row = deepseek::server_row(&updated, None);
-    Ok((document.edit(Some(&row), false)?, 1))
+    Ok((document.edit(Some(&updated.to_string()), false)?, 1))
 }
 
 fn upgrade_json(

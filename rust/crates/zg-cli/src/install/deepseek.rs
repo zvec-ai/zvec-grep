@@ -1,7 +1,11 @@
-use std::{fmt::Write, path::PathBuf};
+use std::{collections::BTreeMap, fmt::Write, ops::Range, path::PathBuf};
 
+use serde::Deserialize;
 use serde_json::{Value, json};
-use serde_saphyr::Spanned;
+use serde_saphyr::{
+    Spanned,
+    granit_parser::{Event, Parser},
+};
 
 use super::{
     AgentInstallResult, AgentOptions, GUIDANCE_END, GUIDANCE_START, InstallError,
@@ -39,9 +43,9 @@ pub(super) fn install(options: &AgentOptions) -> Result<AgentInstallResult, Inst
             config["url"] = json!(resolve_server_url()?);
         }
     }
-    let row = server_row(&config, options.token_env.as_deref());
+    let settings = render_config(&config, options.token_env.as_deref());
     let guidance = guidance_block("mcp__zvec_grep__", false, "");
-    update(Some(&row), Some(&guidance), options.force)?;
+    update(Some(&settings), Some(&guidance), options.force)?;
     Ok(AgentInstallResult {
         config_path: Some(config_path()),
         config_note: None,
@@ -52,11 +56,11 @@ pub(super) fn uninstall() -> Result<(), InstallError> {
     update(None, None, false)
 }
 
-fn update(row: Option<&str>, guidance: Option<&str>, force: bool) -> Result<(), InstallError> {
+fn update(settings: Option<&str>, guidance: Option<&str>, force: bool) -> Result<(), InstallError> {
     let path = config_path();
     let source = read_if_exists(&path)?;
     let next = Patch::parse(&source)
-        .and_then(|document| document.edit(row, force))
+        .and_then(|document| document.edit(settings, force))
         .map_err(|error| InstallError::Message(format!("{}: {error}", path.display())))?;
     update_with_guidance(
         &home().join("AGENTS.md"),
@@ -71,9 +75,7 @@ fn update(row: Option<&str>, guidance: Option<&str>, force: bool) -> Result<(), 
     )
 }
 
-// A separate insert leaves the manager's inherited server map intact. Flow
-// mappings can be inserted into either a block list or an inline YAML list.
-pub(super) fn server_row(config: &Value, token_env: Option<&str>) -> String {
+fn render_config(config: &Value, token_env: Option<&str>) -> String {
     let mut fields = config.to_string();
     if let Some(name) = token_env {
         fields.pop();
@@ -82,7 +84,50 @@ pub(super) fn server_row(config: &Value, token_env: Option<&str>) -> String {
             r#", "headers": {{Authorization: !!js '"Bearer " + process.env.{name}'}}}}"#
         );
     }
-    format!("{{insert: [{{id: {ID}, name: '{CLIENT}', config: {fields}}}]}}")
+    fields
+}
+
+type Fields = BTreeMap<String, Spanned<Value>>;
+
+#[derive(Deserialize)]
+struct Insert {
+    insert: [Client; 1],
+}
+
+#[derive(Deserialize)]
+struct Client {
+    config: Spanned<Fields>,
+}
+
+// Collection start spans cover only the opening token. Follow the matching end
+// event, ignoring synthetic block ends that point past trailing comments.
+fn node_range(source: &str, start: usize) -> Result<Range<usize>, InstallError> {
+    let mut depth = 0;
+    let mut end = start;
+    for item in Parser::new_from_str(source) {
+        let (event, span) = item.map_err(|_| ambiguous())?;
+        let range = span.byte_range().ok_or_else(ambiguous)?;
+        if range.start < start {
+            continue;
+        }
+        if depth == 0 && range.start != start {
+            return Err(ambiguous());
+        }
+        if !range.is_empty() {
+            end = range.end;
+        }
+        match event {
+            Event::MappingStart { .. } | Event::SequenceStart { .. } => depth += 1,
+            Event::MappingEnd { .. } | Event::SequenceEnd { .. } if depth > 0 => depth -= 1,
+            Event::Scalar { .. } => {}
+            _ if depth == 0 => continue,
+            _ => {}
+        }
+        if depth == 0 && end > start {
+            return Ok(start..end);
+        }
+    }
+    Err(ambiguous())
 }
 
 pub(super) struct Patch<'a> {
@@ -132,13 +177,16 @@ impl<'a> Patch<'a> {
                 continue;
             };
             for entry in entries {
-                if entry["id"] == ID
-                    && entry["name"] == CLIENT
-                    && entry["config"]["serverName"] == SERVER
-                    && (!dedicated(&row.value) || managed.replace(index).is_some())
+                if entry["id"] != ID
+                    || entry["name"] != CLIENT
+                    || entry["config"]["serverName"] != SERVER
                 {
+                    continue;
+                }
+                if !dedicated(&row.value) || managed.is_some() {
                     return Err(ambiguous());
                 }
+                managed = Some(index);
             }
         }
         Ok(Self {
@@ -185,18 +233,34 @@ impl<'a> Patch<'a> {
         Ok(target)
     }
 
-    pub(super) fn edit(&self, row: Option<&str>, force: bool) -> Result<String, InstallError> {
-        let target = if row.is_some() {
+    pub(super) fn edit(&self, settings: Option<&str>, force: bool) -> Result<String, InstallError> {
+        let target = if settings.is_some() {
             self.install_target(force)?
         } else {
             self.managed
         };
         let mut next = self.source.to_owned();
         let mut expected: Vec<_> = self.rows.iter().map(|v| v.value.clone()).collect();
+        // A dedicated insert leaves inherited manager settings intact.
+        let row = settings.map(|config| {
+            format!("{{insert: [{{id: {ID}, name: '{CLIENT}', config: {config}}}]}}")
+        });
         if let Some(i) = target {
-            self.replace(&mut next, i, row)?;
+            let range = node_range(self.source, offset(&self.rows[i])?)?;
+            if let Some(settings) = settings
+                && self.managed.is_some()
+            {
+                let current = &mut expected[i]["insert"][0]["config"];
+                self.update_settings(&mut next, range, current, settings)?;
+                return checked(next, &expected);
+            }
+            if let Some(row) = &row {
+                next.replace_range(range, row);
+            } else {
+                self.remove(&mut next, i, range)?;
+            }
             expected.remove(i);
-        } else if let Some(row) = row {
+        } else if let Some(row) = &row {
             if self.flow {
                 let separator = if self.rows.is_empty() { "" } else { "," };
                 next.insert_str(self.start + 1, &format!("{row}{separator}"));
@@ -220,68 +284,113 @@ impl<'a> Patch<'a> {
         if let Some(row) = row {
             expected.insert(
                 target.unwrap_or(0),
-                serde_saphyr::from_str(row).map_err(|_| ambiguous())?,
+                serde_saphyr::from_str(&row).map_err(|_| ambiguous())?,
             );
         }
-        // Confirm the edit changes only the intended entry, even with custom YAML syntax.
-        let actual: Vec<Value> = serde_saphyr::from_str(&next).map_err(|_| ambiguous())?;
-        if actual != expected {
-            return Err(ambiguous());
-        }
-        Ok(next)
+        checked(next, &expected)
     }
 
-    fn replace(&self, next: &mut String, i: usize, row: Option<&str>) -> Result<(), InstallError> {
-        let start = offset(&self.rows[i])?;
-        let following = self.rows.get(i + 1).map(offset).transpose()?;
-        let text = self
-            .source
-            .get(start..following.unwrap_or(self.source.len()))
-            .ok_or_else(ambiguous)?;
-        if self.flow {
-            let separator = if following.is_some() { ',' } else { ']' };
-            let stop = text.rfind(separator).ok_or_else(ambiguous)?;
-            let mut range = start..start + stop;
-            if row.is_none() && following.is_some() {
-                range.end += 1;
-            } else if row.is_none() && i > 0 {
-                range.start = self.source[..start].rfind(',').ok_or_else(ambiguous)?;
+    fn update_settings(
+        &self,
+        next: &mut String,
+        range: Range<usize>,
+        current: &mut Value,
+        settings: &str,
+    ) -> Result<(), InstallError> {
+        let row: Insert =
+            serde_saphyr::from_str(&self.source[range.clone()]).map_err(|_| ambiguous())?;
+        let fields = &row.insert[0].config;
+        let start = range.start + offset(fields)?;
+        let desired: Value = serde_saphyr::from_str(settings).map_err(|_| ambiguous())?;
+        if current["transport"] != desired["transport"] || current["url"] != desired["url"] {
+            // Never carry authentication or subprocess settings across endpoints.
+            next.replace_range(node_range(self.source, start)?, settings);
+            *current = desired;
+            return Ok(());
+        }
+
+        // Edit only requested fields. In particular, reserializing a user-supplied
+        // environment or header would turn tagged expressions into plain strings.
+        let mut edits = Vec::new();
+        let wanted: Fields = serde_saphyr::from_str(settings).map_err(|_| ambiguous())?;
+        let inline = self.source[start..].starts_with('{');
+        for (key, field) in wanted {
+            if current.get(&key) == Some(&field.value) {
+                continue;
             }
-            next.replace_range(range, row.unwrap_or_default());
-        } else {
-            let dash = self.source[..start]
-                .trim_end()
-                .strip_suffix('-')
-                .ok_or_else(ambiguous)?
-                .len();
-            let mut stop = start;
-            let mut pos = start;
-            for line in text.split_inclusive('\n') {
-                if line.trim() == "-" || line.trim() == "..." {
-                    break;
-                }
-                pos += line.len();
-                if !line.trim().is_empty() && !line.trim_start().starts_with('#') {
-                    stop = pos;
-                }
-            }
-            if let Some(row) = row {
-                next.replace_range(dash..stop, &format!("- {row}\n"));
-            } else if self.rows.len() == 1 {
-                // An empty document fails to boot. Keep a valid empty patch list.
-                next.replace_range(dash..stop, "[]\n");
+            let value = &settings[node_range(settings, offset(&field)?)?];
+            if let Some(old) = fields.value.get(&key) {
+                let at = range.start + offset(old)?;
+                edits.push((node_range(self.source, at)?, value.to_owned()));
+            } else if inline {
+                edits.push((start + 1..start + 1, format!("{key}: {value}, ")));
             } else {
-                let line = self.source[..dash].rfind('\n').map_or(0, |n| n + 1);
-                let line = if self.source[line..dash].trim().is_empty() {
-                    line
-                } else {
-                    dash
-                };
-                next.replace_range(line..stop, "");
+                let indent = self.source[..start].rsplit('\n').next().unwrap_or_default();
+                if !indent.trim().is_empty() {
+                    return Err(ambiguous());
+                }
+                edits.push((start..start, format!("{key}: {value}\n{indent}")));
             }
+            current[key] = field.value;
+        }
+        edits.sort_by_key(|(range, _)| std::cmp::Reverse(range.start));
+        for (range, value) in edits {
+            next.replace_range(range, &value);
         }
         Ok(())
     }
+
+    fn remove(
+        &self,
+        next: &mut String,
+        i: usize,
+        mut range: Range<usize>,
+    ) -> Result<(), InstallError> {
+        if self.flow {
+            let after = self.source[range.end..].trim_start();
+            if after.starts_with(',') {
+                range.end = self.source.len() - after.len() + 1;
+            } else if i > 0 {
+                let before = self.source[..range.start].trim_end();
+                range.start = before.strip_suffix(',').ok_or_else(ambiguous)?.len();
+            }
+            next.replace_range(range, "");
+            return Ok(());
+        }
+        let dash = self.source[..range.start]
+            .trim_end()
+            .strip_suffix('-')
+            .ok_or_else(ambiguous)?
+            .len();
+        if self.rows.len() == 1 {
+            // An empty document fails to boot. Keep a valid empty patch list.
+            next.replace_range(dash..range.end, "[]");
+        } else {
+            let line = self.source[..dash].rfind('\n').map_or(0, |n| n + 1);
+            range.start = if self.source[line..dash].trim().is_empty() {
+                line
+            } else {
+                dash
+            };
+            let rest = &self.source[range.end..];
+            range.end += if rest.starts_with("\r\n") {
+                2
+            } else {
+                usize::from(rest.starts_with('\n'))
+            };
+            next.replace_range(range, "");
+        }
+        Ok(())
+    }
+}
+
+// Confirm the edit changes only the intended entry, even with custom YAML syntax.
+fn checked(next: String, expected: &[Value]) -> Result<String, InstallError> {
+    let actual: Vec<Value> = serde_saphyr::from_str(&next).map_err(|_| ambiguous())?;
+    if actual != expected {
+        return Err(ambiguous());
+    }
+    Ok(next)
 }
 
 fn dedicated(row: &Value) -> bool {

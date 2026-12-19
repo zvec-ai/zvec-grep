@@ -145,6 +145,38 @@ fn deepseek_launcher_migration_preserves_other_patches_and_backs_up_once() {
 }
 
 #[test]
+fn deepseek_upgrade_only_changes_the_launcher_of_a_disabled_client() {
+    let fixture = Fixture::new();
+    let source = r"# preserve the user override
+- insert:
+    - id: zg-managed-mcp
+      name: '@deepseek-ai/dsh-mcp-client'
+      disabled: true
+      config:
+        serverName: zvec_grep
+        transport: stdio
+        command: zg # local launcher
+        args: [--server, --stdio]
+        env:
+          CUSTOM: !!js process.env.CUSTOM
+";
+    let path = fixture.write(".dsh/cordis.patch.yml", source);
+    let launcher = fixture.write("new bin/zg", "");
+    success(
+        &fixture
+            .command()
+            .args(["--install", "--upgrade-installed", "--launcher"])
+            .arg(&launcher)
+            .output()
+            .expect("upgrade"),
+    );
+    assert_eq!(
+        fs::read_to_string(&path).expect("migrated"),
+        source.replace("command: zg", &format!("command: {}", json!(launcher)))
+    );
+}
+
+#[test]
 fn explicit_launcher_migrates_native_paths_and_legacy_launchers_idempotently() {
     let fixture = Fixture::new();
     let old = fixture.path("old install/bin/zg");

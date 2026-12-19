@@ -99,6 +99,55 @@ fn deepseek_installs_both_transports_and_restores_the_home_patch() {
 }
 
 #[test]
+fn deepseek_reinstall_keeps_disabled_clients_and_same_endpoint_headers() {
+    let temp = TempDir::new().expect("temporary home");
+    let home = temp.path();
+    let dir = home.join(".dsh");
+    fs::create_dir(&dir).expect("config directory");
+    let config = dir.join("cordis.patch.yml");
+    let original = r"- insert:
+    - id: zg-managed-mcp
+      name: '@deepseek-ai/dsh-mcp-client'
+      disabled: true
+      config:
+        serverName: zvec_grep
+        transport: streamable-http
+        url: http://127.0.0.1:9912/mcp
+        toolCallTimeoutMs: 1000 # user note
+        headers:
+          X-Custom: !!js process.env.CUSTOM
+";
+    fs::write(&config, original).expect("patch");
+    let mut http = harness(home, "--install", "deepseek");
+    http.args(["--mcp-transport", "http"]);
+    run_ok(&mut http);
+    assert_eq!(
+        fs::read_to_string(&config).expect("reinstall"),
+        original.replace("1000", "600000")
+    );
+    run_ok(http.env("ZVEC_GREP_SERVER_URL", "http://127.0.0.1:9913/mcp"));
+    let changed = fs::read_to_string(&config).expect("changed endpoint");
+    assert!(changed.contains("disabled: true") && !changed.contains("X-Custom"));
+}
+
+#[test]
+fn deepseek_inline_patch_separators_ignore_punctuation_in_comments() {
+    let temp = TempDir::new().expect("temporary home");
+    let home = temp.path();
+    let dir = home.join(".dsh");
+    fs::create_dir(&dir).expect("config directory");
+    let config = dir.join("cordis.patch.yml");
+    for original in ["[] # profiles [work]\n", "[ # note,\n {id: other}]\n"] {
+        fs::write(&config, original).expect("patch");
+        for _ in 0..2 {
+            run_ok(&mut harness(home, "--install", "deepseek"));
+        }
+        run_ok(&mut harness(home, "--uninstall", "deepseek"));
+        assert_eq!(fs::read_to_string(&config).expect("uninstalled"), original);
+    }
+}
+
+#[test]
 fn deepseek_rejects_invalid_or_conflicting_entries_without_touching_guidance() {
     let temp = TempDir::new().expect("temporary home");
     let home = temp.path();
