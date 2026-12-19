@@ -394,37 +394,44 @@ impl<'s> Lookup<'_, 's> {
         self.select(&hits, None)
     }
 
+    // An anonymous object is indexed under the property holding it. Its
+    // methods see that receiver before the surrounding class or package.
+    fn receiver_scope(&mut self, owner: Hit<'s>) -> EngineResult<bool> {
+        Ok(owner.declares_type
+            || (owner.symbol_type == Some(SymbolType::Value)
+                && self.binding(owner, "<object>")?.is_some()))
+    }
+
     fn call(&mut self) -> EngineResult<Option<Hit<'s>>> {
         let site = &self.site.reference;
         let name = &site.ref_name;
         let receiver = site.receiver_name.as_deref();
-        let this = self
-            .owners
-            .iter()
-            .copied()
-            .find(|owner| owner.declares_type);
         let current = self.owners[0];
-        if matches!(receiver, Some("this" | "super")) {
-            if receiver == Some("this")
-                && let Some(ext) = self.binding(current, "<extension>")?
-            {
-                let Some(ty) = self.ty(current, &ext)? else {
-                    return Ok(None);
-                };
-                return self.instance(ty, name);
-            }
-            let Some(ty) = this else { return Ok(None) };
-            let members = self.members(ty, name, receiver == Some("super"))?;
-            return self.select(&members, None);
+        if receiver == Some("this")
+            && let Some(ext) = self.binding(current, "<extension>")?
+        {
+            let Some(ty) = self.ty(current, &ext)? else {
+                return Ok(None);
+            };
+            return self.instance(ty, name);
         }
         let variable = receiver.unwrap_or(name);
         let field = variable.strip_prefix("this.");
+        let binding_name = field.unwrap_or(variable);
         for i in 0..self.owners.len() {
             let owner = self.owners[i];
-            if field.is_some() && !owner.declares_type {
+            let scope = self.receiver_scope(owner)?;
+            if matches!(receiver, Some("this" | "super")) {
+                if scope {
+                    let members = self.members(owner, name, receiver == Some("super"))?;
+                    return self.select(&members, None);
+                }
                 continue;
             }
-            if let Some(bound) = self.binding(owner, field.unwrap_or(variable))? {
+            if field.is_some() && !scope {
+                continue;
+            }
+            if let Some(bound) = self.binding(owner, binding_name)? {
                 if receiver.is_none() && bound == "<local>" {
                     let local = self.member_candidates(owner, name)?;
                     return self.select(&local, None);
@@ -432,40 +439,48 @@ impl<'s> Lookup<'_, 's> {
                 if receiver.is_none() || bound == "?" {
                     return Ok(None);
                 }
+                if bound == "<object>" {
+                    let Some(property) = only(&self.member_candidates(owner, binding_name)?) else {
+                        return Ok(None);
+                    };
+                    return self.instance(property, name);
+                }
                 let Some(ty) = self.ty(current, bound.trim_end_matches("()"))? else {
                     return Ok(None);
                 };
                 return self.instance(ty, name);
             }
-            if owner.declares_type {
-                break;
-            }
-        }
-        if let Some(receiver) = receiver {
-            if field.is_some() {
-                return Ok(None);
-            }
-            return self.qualified_call(receiver, name);
-        }
-        if let Some(ext) = self.binding(current, "<extension>")?
-            && let Some(ty) = self.ty(current, &ext)?
-        {
-            let members = self.members(ty, name, false)?;
-            if !members.is_empty() {
-                return self.select(&members, None);
-            }
-        }
-        if let Some(ty) = this {
-            let members = self.members(ty, name, false)?;
-            if !members.is_empty() {
-                return self.select(&members, None);
-            }
-            if let Some(companion) = self.companion(ty)? {
-                let members = self.member_candidates(companion, name)?;
+            if receiver.is_none()
+                && owner.symbol_type == Some(SymbolType::Function)
+                && let Some(ext) = self.binding(owner, "<extension>")?
+                && let Some(ty) = self.ty(owner, &ext)?
+            {
+                let members = self.members(ty, name, false)?;
                 if !members.is_empty() {
                     return self.select(&members, None);
                 }
             }
+            if scope && receiver.is_none() {
+                let members = self.members(owner, name, false)?;
+                if !members.is_empty() {
+                    return self.select(&members, None);
+                }
+                if let Some(companion) = self.companion(owner)? {
+                    let members = self.member_candidates(companion, name)?;
+                    if !members.is_empty() {
+                        return self.select(&members, None);
+                    }
+                }
+            }
+            if owner.declares_type || (scope && field.is_some()) {
+                break;
+            }
+        }
+        if let Some(receiver) = receiver {
+            if field.is_some() || matches!(receiver, "this" | "super") {
+                return Ok(None);
+            }
+            return self.qualified_call(receiver, name);
         }
         let hits = self.named(current, name)?;
         self.select(&hits, None)

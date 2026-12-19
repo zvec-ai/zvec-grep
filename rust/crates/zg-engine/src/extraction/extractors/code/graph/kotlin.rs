@@ -307,6 +307,37 @@ fn constructor_parameter(
     }
 }
 
+fn property_binding(
+    node: Node<'_>,
+    owner: usize,
+    source: &[u8],
+    ctx: &mut WalkContext,
+    member_start: Option<(usize, usize)>,
+) {
+    let Some(id) = child(node, "variable_declaration").and_then(|v| child(v, "identifier")) else {
+        return;
+    };
+    let name = identifier(id, source);
+    let ty = property_type(node, source);
+    let ty = ty.as_deref().unwrap_or("?");
+    if let Some((line, column)) = member_start {
+        let bound = if child(node, "object_literal").is_some() {
+            "<object>"
+        } else {
+            ty
+        };
+        ctx.add_declare_binding(owner, name, bound, line, column, None);
+    } else if let Some(scope) = local_scope(node) {
+        ctx.add_scoped_binding(
+            owner,
+            name,
+            ty,
+            point(node.end_position()),
+            point(scope.end_position()),
+        );
+    }
+}
+
 pub(super) fn bindings(
     root: Node<'_>,
     owner: usize,
@@ -365,24 +396,7 @@ pub(super) fn bindings(
                 }
             }
             "property_declaration" if node != root => {
-                if let Some(id) =
-                    child(node, "variable_declaration").and_then(|v| child(v, "identifier"))
-                {
-                    let ty = property_type(node, source);
-                    let ty = ty.as_deref().unwrap_or("?");
-                    let name = identifier(id, source);
-                    if nested_entity {
-                        declare(ctx, name, ty);
-                    } else if let Some(scope) = local_scope(node) {
-                        ctx.add_scoped_binding(
-                            owner,
-                            name,
-                            ty,
-                            point(node.end_position()),
-                            point(scope.end_position()),
-                        );
-                    }
-                }
+                property_binding(node, owner, source, ctx, nested_entity.then_some(start));
             }
             "companion_object" if nested_entity => {
                 let name = node

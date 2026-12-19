@@ -181,8 +181,17 @@ fun <T : Writer> generic(w: T) = w.save()
 fun scoped(it: A, b: B) { b.let { it.run() }; it.run() }
 fun publish() {}
 interface Listener { fun onEvent() }
-val listener = object : Listener { override fun onEvent() { publish() } }
-fun notifyListener() = listener.onEvent()
+val globalListener = object : Listener { override fun onEvent() { publish() } }
+fun notifyListener() = globalListener.onEvent()
+class Host {
+    fun publish() {}
+    fun done() {}
+    private val listener = object {
+        fun publish() {}
+        fun onEvent() { publish(); this.publish(); done() }
+    }
+    fun use() { listener.onEvent(); this.listener.onEvent() }
+}
 ",
             },
         ],
@@ -192,9 +201,21 @@ fun notifyListener() = listener.onEvent()
             callees("Job::use", &["B::run"]),
             callees("generic", &[]),
             callees("scoped", &["A::run"]),
-            callees("listener", &[]),
-            callees("listener::onEvent", &["publish"]),
-            callees("notifyListener", &["listener::onEvent"]),
+            callees("globalListener", &[]),
+            callees("globalListener::onEvent", &["publish"]),
+            callees("notifyListener", &["globalListener::onEvent"]),
+            callees(
+                "Host::use",
+                &["Host.listener::onEvent", "Host.listener::onEvent"],
+            ),
+            callees(
+                "Host.listener::onEvent",
+                &[
+                    "Host.listener::publish",
+                    "Host.listener::publish",
+                    "Host::done",
+                ],
+            ),
         ],
     })
     .await;
