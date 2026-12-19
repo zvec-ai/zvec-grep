@@ -79,9 +79,10 @@ fn render_config(config: &Value, token_env: Option<&str>) -> String {
     let mut fields = config.to_string();
     if let Some(name) = token_env {
         fields.pop();
+        let expression = json!(format!(r#""Bearer " + process.env.{name}"#));
         let _ = write!(
             fields,
-            r#", "headers": {{Authorization: !!js '"Bearer " + process.env.{name}'}}}}"#
+            r#", "headers": {{Authorization: !!js {expression}}}}}"#
         );
     }
     fields
@@ -313,8 +314,24 @@ impl<'a> Patch<'a> {
         // environment or header would turn tagged expressions into plain strings.
         let mut edits = Vec::new();
         let wanted: Fields = serde_saphyr::from_str(settings).map_err(|_| ambiguous())?;
-        let inline = self.source[start..].starts_with('{');
         for (key, field) in wanted {
+            if key == "headers" {
+                if current.get("oauth").is_some() {
+                    return Err(InstallError::Message(
+                        "Cannot set --mcp-token-env while OAuth is configured for zvec_grep."
+                            .to_owned(),
+                    ));
+                }
+                if let Some(old) = fields.value.get(&key) {
+                    edits.push(authorization_edit(
+                        self.source,
+                        range.start + offset(old)?,
+                        &mut current[&key],
+                        &field.value["Authorization"],
+                    )?);
+                    continue;
+                }
+            }
             if current.get(&key) == Some(&field.value) {
                 continue;
             }
@@ -322,14 +339,8 @@ impl<'a> Patch<'a> {
             if let Some(old) = fields.value.get(&key) {
                 let at = range.start + offset(old)?;
                 edits.push((node_range(self.source, at)?, value.to_owned()));
-            } else if inline {
-                edits.push((start + 1..start + 1, format!("{key}: {value}, ")));
             } else {
-                let indent = self.source[..start].rsplit('\n').next().unwrap_or_default();
-                if !indent.trim().is_empty() {
-                    return Err(ambiguous());
-                }
-                edits.push((start..start, format!("{key}: {value}\n{indent}")));
+                edits.push(insert_field(self.source, start, &key, value)?);
             }
             current[key] = field.value;
         }
@@ -382,6 +393,65 @@ impl<'a> Patch<'a> {
         }
         Ok(())
     }
+}
+
+fn insert_field(
+    source: &str,
+    start: usize,
+    key: &str,
+    value: &str,
+) -> Result<(Range<usize>, String), InstallError> {
+    if source[start..].starts_with('{') {
+        return Ok((start + 1..start + 1, format!("{key}: {value}, ")));
+    }
+    let indent = source[..start].rsplit('\n').next().unwrap_or_default();
+    if !indent.trim().is_empty() {
+        return Err(ambiguous());
+    }
+    Ok((start..start, format!("{key}: {value}\n{indent}")))
+}
+
+fn authorization_edit(
+    source: &str,
+    start: usize,
+    headers: &mut Value,
+    expression: &Value,
+) -> Result<(Range<usize>, String), InstallError> {
+    let range = node_range(source, start)?;
+    let base = if source[start..].starts_with('{') {
+        start
+    } else {
+        source[..start].rfind('\n').map_or(0, |n| n + 1)
+    };
+    let fields: Fields =
+        serde_saphyr::from_str(&source[base..range.end]).map_err(|_| ambiguous())?;
+    let mut matches = fields
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("Authorization"));
+    let Some((name, old)) = matches.next() else {
+        headers["Authorization"] = expression.clone();
+        return insert_field(
+            source,
+            start,
+            "Authorization",
+            &format!("!!js {expression}"),
+        );
+    };
+    if matches.next().is_some() || !old.value.is_string() {
+        return Err(ambiguous());
+    }
+    // Scalar spans start after the tag. Keep a pre-existing expression tag exactly once.
+    let at = base + offset(old)?;
+    let before = source[..at].trim_end();
+    let value = if before.ends_with("!!js") {
+        expression.to_string()
+    } else if before.ends_with(':') {
+        format!("!!js {expression}")
+    } else {
+        return Err(ambiguous());
+    };
+    headers[name] = expression.clone();
+    Ok((node_range(source, at)?, value))
 }
 
 // Confirm the edit changes only the intended entry, even with custom YAML syntax.

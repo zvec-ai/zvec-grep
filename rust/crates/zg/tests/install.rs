@@ -125,9 +125,31 @@ fn deepseek_reinstall_keeps_disabled_clients_and_same_endpoint_headers() {
         fs::read_to_string(&config).expect("reinstall"),
         original.replace("1000", "600000")
     );
+    http.args(["--mcp-token-env", "NEW_TOKEN"]);
+    run_ok(&mut http);
+    let with_token = fs::read_to_string(&config).expect("with token");
+    assert!(with_token.contains("X-Custom: !!js process.env.CUSTOM"));
+    assert!(
+        with_token.contains("Authorization: !!js") && with_token.contains("process.env.NEW_TOKEN")
+    );
+    let mixed = with_token.replace("Authorization:", "aUThorization:");
+    fs::write(&config, mixed.replace("NEW_TOKEN", "OLD_TOKEN")).expect("old token");
+    run_ok(&mut http);
+    assert_eq!(fs::read_to_string(&config).expect("rotated token"), mixed);
     run_ok(http.env("ZVEC_GREP_SERVER_URL", "http://127.0.0.1:9913/mcp"));
     let changed = fs::read_to_string(&config).expect("changed endpoint");
     assert!(changed.contains("disabled: true") && !changed.contains("X-Custom"));
+    let oauth = original.replace(
+        "        headers:",
+        "        oauth: {credentialKey: mcp-client/zg}\n        headers:",
+    );
+    fs::write(&config, &oauth).expect("OAuth config");
+    let error = http
+        .env("ZVEC_GREP_SERVER_URL", "http://127.0.0.1:9912/mcp")
+        .output()
+        .expect("reject conflicting authentication");
+    assert!(!error.status.success() && String::from_utf8_lossy(&error.stderr).contains("OAuth"));
+    assert_eq!(fs::read_to_string(&config).expect("unchanged"), oauth);
 }
 
 #[test]
