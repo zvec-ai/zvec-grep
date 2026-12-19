@@ -31,7 +31,20 @@ impl ManagedMcp {
         configure: impl FnOnce(&mut Map<String, Value>) -> Result<(), InstallError>,
     ) -> Result<AgentInstallResult, InstallError> {
         let block = format!("{}\n{body}\n{}", self.start, self.end);
-        self.update_files(Some(&block), || self.install_server(force, configure))?;
+        let original = read_if_exists(&self.config)?;
+        let next = self.server_config(&original, force, configure)?;
+        self.update_files(Some(&block), || {
+            if read_if_exists(&self.config)? != original {
+                return Err(InstallError::Message(format!(
+                    "Configuration changed during installation: {}",
+                    self.config.display()
+                )));
+            }
+            if next != original {
+                atomic_write(&self.config, &next)?;
+            }
+            Ok(())
+        })?;
         Ok(AgentInstallResult {
             config_path: Some(self.config),
             config_note: None,
@@ -50,22 +63,28 @@ impl ManagedMcp {
         })
     }
 
-    fn install_server(
+    fn server_config(
         &self,
+        source: &str,
         force: bool,
         configure: impl FnOnce(&mut Map<String, Value>) -> Result<(), InstallError>,
-    ) -> Result<(), InstallError> {
+    ) -> Result<String, InstallError> {
         let path = &self.config;
         let label = self.agent.label();
-        let source = read_if_exists(path)?;
         let source = if source.trim().is_empty() {
             "{}\n"
         } else {
-            &source
+            source
         };
         let mut root = parse_jsonc_object_options(path, source, label, true)?;
         check_jsonc_server_keys(path, source, "mcpServers", "zvec_grep")?;
         let servers = object_field_mut(&mut root, "mcpServers", false, path)?;
+        if self.agent == Agent::Kiro && servers.contains_key("zvec-grep") {
+            return Err(InstallError::Message(format!(
+                "Conflicting zvec-grep MCP server in {}. Rename or remove it before installing zvec_grep for {label}.",
+                path.display()
+            )));
+        }
         let current = servers.get("zvec_grep");
         let managed = current.filter(|server| is_managed(server));
         if current.is_some() && managed.is_none() && !force {
@@ -93,9 +112,9 @@ impl ManagedMcp {
         }
         if next != source {
             parse_jsonc_object_options(path, &next, label, true)?;
-            atomic_write(path, &ensure_newline(next))?;
+            next = ensure_newline(next);
         }
-        Ok(())
+        Ok(next)
     }
 
     fn update_files(

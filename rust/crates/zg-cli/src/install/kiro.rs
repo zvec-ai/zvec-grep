@@ -5,8 +5,8 @@ use url::{Host, Url};
 
 use super::{
     Agent, AgentInstallResult, AgentOptions, GUIDANCE_END, GUIDANCE_START, InstallError,
-    McpInstallTransport, guidance_body, home_dir, managed_mcp::ManagedMcp, object_field_mut,
-    resolve_server_url, stdio_args,
+    guidance_body, home_dir, managed_mcp::ManagedMcp, object_field_mut, resolve_server_url,
+    stdio_args,
 };
 
 pub(super) fn home() -> PathBuf {
@@ -32,7 +32,7 @@ fn integration() -> ManagedMcp {
     }
 }
 
-fn endpoint() -> Result<String, InstallError> {
+pub(super) fn endpoint() -> Result<String, InstallError> {
     let url = resolve_server_url()?;
     let valid = Url::parse(&url).is_ok_and(|parsed| {
         let local = match parsed.host() {
@@ -54,7 +54,10 @@ fn endpoint() -> Result<String, InstallError> {
     Ok(url)
 }
 
-pub(super) fn install(options: &AgentOptions) -> Result<AgentInstallResult, InstallError> {
+pub(super) fn install(
+    options: &AgentOptions,
+    endpoint: Option<&str>,
+) -> Result<AgentInstallResult, InstallError> {
     let body = guidance_body(
         "mcp_zvec_grep_",
         false,
@@ -63,35 +66,35 @@ pub(super) fn install(options: &AgentOptions) -> Result<AgentInstallResult, Inst
     let files = integration();
     let path = files.config.clone();
     files.install(options.force, &body, |server| {
-        match options.transport {
-            McpInstallTransport::Stdio => {
-                for key in ["url", "headers", "oauth"] {
-                    server.shift_remove(key);
-                }
-                server.insert("command".to_owned(), json!(options.command()));
-                server.insert("args".to_owned(), json!(stdio_args(options.toolset)));
+        let same_endpoint = server.get("url").and_then(Value::as_str) == endpoint;
+        if !same_endpoint {
+            // Environment values belong to the original server, even for remote connections.
+            server.shift_remove("env");
+        }
+        if !same_endpoint || endpoint.is_none() {
+            server.shift_remove("headers");
+            server.shift_remove("oauth");
+            server.shift_remove("oauthScopes");
+        }
+        if let Some(url) = endpoint {
+            for key in ["command", "args", "cwd"] {
+                server.shift_remove(key);
             }
-            McpInstallTransport::Http => {
-                let url = endpoint()?;
-                if server.get("url").and_then(Value::as_str) != Some(&url) {
-                    for key in ["headers", "oauth"] {
-                        server.shift_remove(key);
-                    }
-                }
-                for key in ["command", "args", "cwd", "env"] {
-                    server.shift_remove(key);
-                }
-                server.insert("url".to_owned(), json!(url));
-                if let Some(token) = &options.token_env {
-                    let headers = object_field_mut(server, "headers", false, &path)?;
-                    headers.retain(|name, _| !name.eq_ignore_ascii_case("Authorization"));
-                    headers.insert(
-                        "Authorization".to_owned(),
-                        json!(format!("Bearer ${{{token}}}")),
-                    );
-                    server.shift_remove("oauth");
-                }
+            server.insert("url".to_owned(), json!(url));
+            if let Some(token) = &options.token_env {
+                let headers = object_field_mut(server, "headers", false, &path)?;
+                headers.retain(|name, _| !name.eq_ignore_ascii_case("Authorization"));
+                headers.insert(
+                    "Authorization".to_owned(),
+                    json!(format!("Bearer ${{{token}}}")),
+                );
+                server.shift_remove("oauth");
+                server.shift_remove("oauthScopes");
             }
+        } else {
+            server.shift_remove("url");
+            server.insert("command".to_owned(), json!(options.command()));
+            server.insert("args".to_owned(), json!(stdio_args(options.toolset)));
         }
         server.insert(
             "requestTimeout".to_owned(),

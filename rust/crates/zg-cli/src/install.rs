@@ -224,6 +224,9 @@ pub fn execute_install(args: &InstallArgs) -> Result<InstallOutcome, InstallErro
             "Antigravity does not support --mcp-token-env in its global MCP config. Use stdio or configure HTTP authentication in Antigravity.".to_owned(),
         ));
     }
+    let kiro_url = (agents.contains(&Agent::Kiro) && transport == McpInstallTransport::Http)
+        .then(kiro::endpoint)
+        .transpose()?;
     let options = AgentOptions {
         launcher: args.launcher.clone(),
         force: args.force,
@@ -235,7 +238,7 @@ pub fn execute_install(args: &InstallArgs) -> Result<InstallOutcome, InstallErro
 
     writeln!(crate::stdout(), "Installing integrations\n")?;
     for agent in &agents {
-        let result = install_agent(*agent, &options)?;
+        let result = install_agent(*agent, &options, kiro_url.as_deref())?;
         write_installed(
             &mut crate::stdout(),
             agent.label(),
@@ -786,7 +789,11 @@ struct AgentInstallResult {
     config_note: Option<String>,
 }
 
-fn install_agent(agent: Agent, options: &AgentOptions) -> Result<AgentInstallResult, InstallError> {
+fn install_agent(
+    agent: Agent,
+    options: &AgentOptions,
+    kiro_url: Option<&str>,
+) -> Result<AgentInstallResult, InstallError> {
     match agent {
         Agent::Claude => install_claude(options),
         Agent::Codex => install_codex(options),
@@ -805,7 +812,7 @@ fn install_agent(agent: Agent, options: &AgentOptions) -> Result<AgentInstallRes
         Agent::Grok => return install_grok(options),
         Agent::Pi => return install_pi(options),
         Agent::Antigravity => return antigravity::install(options),
-        Agent::Kiro => return kiro::install(options),
+        Agent::Kiro => return kiro::install(options, kiro_url),
     }?;
     Ok(AgentInstallResult::default())
 }

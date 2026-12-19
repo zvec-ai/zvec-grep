@@ -94,6 +94,9 @@ fn kiro_preserves_tool_preferences_and_scopes_authentication_to_the_endpoint() {
     assert_eq!(server["requestTimeout"], 61_000);
     assert!(server.get("command").is_none());
     server["headers"] = json!({"authorization":"old","X-Project":"one"});
+    server["env"] = json!({"PROJECT":"one"});
+    server["oauth"] = json!({"clientId":"project-one"});
+    server["oauthScopes"] = json!(["read"]);
     server["disabled"] = json!(true);
     server["autoApprove"] = json!(["zvec_grep_search"]);
     fs::write(&config, custom.to_string()).expect("custom settings");
@@ -103,10 +106,15 @@ fn kiro_preserves_tool_preferences_and_scopes_authentication_to_the_endpoint() {
         http.args(["--mcp-token-env", "TEST_TOKEN"])
             .env("TEST_TOKEN", "never-write-this"),
     );
+    let rotated = &json(&config)["mcpServers"]["zvec_grep"];
+    assert_eq!(rotated["env"], json!({"PROJECT":"one"}));
+    assert!(rotated.get("oauth").is_none());
+    assert!(rotated.get("oauthScopes").is_none());
     assert_eq!(
-        json(&config)["mcpServers"]["zvec_grep"]["headers"],
+        rotated["headers"],
         json!({"Authorization":"Bearer ${TEST_TOKEN}","X-Project":"one"})
     );
+    fs::write(&config, custom.to_string()).expect("restore original authentication");
     run_ok(
         command("--install")
             .args(["--mcp-transport", "http"])
@@ -114,13 +122,18 @@ fn kiro_preserves_tool_preferences_and_scopes_authentication_to_the_endpoint() {
     );
     let remote = &json(&config)["mcpServers"]["zvec_grep"];
     assert_eq!(remote["url"], "https://example.test/mcp");
-    assert!(remote.get("headers").is_none());
+    for field in ["headers", "env", "oauth", "oauthScopes"] {
+        assert!(remote.get(field).is_none(), "{field}");
+    }
+    fs::write(&config, custom.to_string()).expect("restore original authentication");
     run_ok(&mut command("--install"));
     let local = &json(&config)["mcpServers"]["zvec_grep"];
     assert_eq!(local["args"], json!(["--server", "--stdio"]));
     assert_eq!(local["disabled"], true);
     assert_eq!(local["autoApprove"], json!(["zvec_grep_search"]));
-    assert!(local.get("url").is_none());
+    for field in ["url", "headers", "env", "oauth", "oauthScopes"] {
+        assert!(local.get(field).is_none(), "{field}");
+    }
     run_ok(&mut command("--uninstall"));
     assert!(json(&config).get("mcpServers").is_none());
     assert!(!profile.join("steering/zvec-grep.md").exists());
@@ -135,16 +148,35 @@ fn kiro_rejects_invalid_remote_endpoints_before_configuring_the_profile() {
         "http://example.test/mcp",
         "https://user:password@example.test/mcp",
     ] {
-        let output = kiro_command(home, "--install", "kiro")
+        let output = kiro_command(home, "--install", "cursor,kiro")
+            .env("CURSOR_CONFIG_DIR", home.join(".cursor"))
             .args(["--mcp-transport", "http"])
             .env("ZVEC_GREP_SERVER_URL", endpoint)
             .output()
             .expect("run");
         assert!(!output.status.success());
         assert!(String::from_utf8_lossy(&output.stderr).contains("HTTPS"));
-        assert!(!home.join(".kiro/settings/mcp.json").exists());
-        assert!(!home.join(".kiro/steering/zvec-grep.md").exists());
+        assert!(!home.join(".cursor").exists());
+        assert!(!home.join(".kiro").exists());
     }
+}
+
+#[test]
+fn kiro_rejects_a_conflicting_tool_namespace_even_with_force() {
+    let temporary = TempDir::new().expect("tempdir");
+    let home = temporary.path();
+    let config = home.join(".kiro/settings/mcp.json");
+    let original = r#"{"mcpServers":{"zvec-grep":{"command":"zg","args":["--server","--stdio"]}}}"#;
+    fs::create_dir_all(config.parent().expect("parent")).expect("settings");
+    fs::write(&config, original).expect("config");
+    let output = kiro_command(home, "--install", "kiro")
+        .arg("--force")
+        .output()
+        .expect("run");
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("zvec-grep"));
+    assert_eq!(fs::read_to_string(&config).expect("config"), original);
+    assert!(!home.join(".kiro/steering").exists());
 }
 
 #[test]
