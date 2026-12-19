@@ -123,11 +123,12 @@ impl SqliteGraphStorage {
         }
         if hierarchy_changed && !overflow {
             // `bind_nearest_member` stamps every hierarchy-bound member call
-            // `file_scoped`; a row without a receiver never read the chain, so
-            // it stays bound and out of this sweep.
+            // `file_scoped`. Kotlin also reads the hierarchy for implicit
+            // receivers, so its unqualified calls must rejoin the sweep.
             requeued += tx.execute(
                 "UPDATE edges SET status = 'pending', target = NULL, provenance = NULL, candidates = NULL
-                 WHERE status = 'resolved' AND provenance = 'file_scoped' AND receiver_name IS NOT NULL",
+                 WHERE status = 'resolved' AND provenance = 'file_scoped'
+                   AND (receiver_name IS NOT NULL OR (language = 'kotlin' AND kind = 'calls'))",
                 [],
             )?;
         }
@@ -150,6 +151,20 @@ impl SqliteGraphStorage {
                 [STALE_NAME],
             )?;
             requeued += requeue_csharp_declared_type_dependents(&tx)?;
+            // The original name behind an import alias, typed receiver or
+            // direct constructor call may change without changing the method
+            // name. Probe the expression index for the files using that name.
+            requeued += tx.execute(
+                "UPDATE edges SET status='pending', target=NULL, provenance=NULL, candidates=NULL
+                 WHERE language='kotlin' AND status='resolved' AND kind IN ('calls','extends','implements')
+                   AND file_id IN (
+                     SELECT file_id FROM edges WHERE language='kotlin' AND
+                       CASE kind WHEN 'imports' THEN name_tail
+                                 WHEN 'declares' THEN rtrim(json_extract(metadata,'$.type'),'()')
+                                 ELSE rtrim(receiver_name,'()') END
+                         IN (SELECT name FROM zg_stale_names WHERE kind=?1))",
+                [STALE_NAME],
+            )?;
         }
         tx.execute("DELETE FROM zg_stale_names", [])?;
         tx.commit()?;

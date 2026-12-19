@@ -62,6 +62,8 @@ tree-sitter-go = "0.25.0"
 tree-sitter-java = "0.23.5"
 tree-sitter-php = "0.25.1"
 tree-sitter-javascript = "0.25.0"
+# This grammar accepts a final class member on the same line as the closing brace.
+tree-sitter-kotlin-ng = { package = "sloplint-grammar-kotlin-ng", version = "0.2.0" }
 tree-sitter-python = "0.25.0"
 tree-sitter-rust = "0.24.2"
 tree-sitter-typescript = "0.23.2"

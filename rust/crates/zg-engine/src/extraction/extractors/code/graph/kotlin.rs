@@ -1,0 +1,337 @@
+//! Kotlin calls and lexical bindings. A class property is a separate symbol
+//! but its type is visible throughout the class, including earlier methods.
+
+use super::super::adapter::kotlin::{child, dotted, has_token, identifier, parameters};
+use super::super::adapter::{named_children, text};
+use super::{GraphEdgeKind, WalkContext};
+use tree_sitter::Node;
+
+pub(super) fn import(node: Node<'_>, source: &[u8]) -> Option<String> {
+    let path = dotted(child(node, "qualified_identifier")?, source);
+    if has_token(node, "*") {
+        return Some(format!("{path}.*"));
+    }
+    // Keep the target last so the name index still sees its original tail.
+    Some(if let Some(alias) = child(node, "identifier") {
+        format!("{}={path}", identifier(alias, source))
+    } else {
+        path
+    })
+}
+
+fn type_name(node: Node<'_>, source: &[u8]) -> Option<String> {
+    let ty = node.named_children(&mut node.walk()).find(|part| {
+        matches!(
+            part.kind(),
+            "user_type" | "nullable_type" | "parenthesized_type" | "function_type"
+        )
+    })?;
+    match ty.kind() {
+        "user_type" => Some(dotted(ty, source)).filter(|name| !name.is_empty()),
+        "function_type" => None,
+        _ => type_name(ty, source),
+    }
+}
+
+pub(super) fn heritage(node: Node<'_>, owner: usize, source: &[u8], ctx: &mut WalkContext) {
+    let Some(bases) = child(node, "delegation_specifiers") else {
+        return;
+    };
+    for spec in named_children(bases) {
+        let constructor = child(spec, "constructor_invocation");
+        let declaration = constructor
+            .or_else(|| child(spec, "explicit_delegation"))
+            .unwrap_or(spec);
+        if let Some(name) = type_name(declaration, source) {
+            let kind = if constructor.is_some() || has_token(node, "interface") {
+                GraphEdgeKind::Extends
+            } else {
+                GraphEdgeKind::Implements
+            };
+            let start = spec.start_position();
+            ctx.add_inheritance_edge(
+                kind,
+                owner,
+                &name,
+                Some(text(spec, source)),
+                start.row + 1,
+                start.column,
+            );
+        }
+    }
+}
+
+fn first(node: Node<'_>) -> Option<Node<'_>> {
+    node.named_children(&mut node.walk())
+        .find(|part| !part.is_extra())
+}
+
+// The grammar can parse f<T>(x) as (f < T) > (x). Only recover the
+// contiguous call spelling, leaving spaced comparisons alone.
+fn generic_target(node: Node<'_>) -> Option<Node<'_>> {
+    let left = node.child_by_field_name("left")?;
+    let right = node.child_by_field_name("right")?;
+    if left.kind() == "binary_expression"
+        && right.kind() == "parenthesized_expression"
+        && has_token(node, ">")
+        && has_token(left, "<")
+        && left.end_byte() + 1 == right.start_byte()
+    {
+        let target = left.child_by_field_name("left")?;
+        let argument = left.child_by_field_name("right")?;
+        if argument.kind() == "identifier" && target.end_byte() + 1 == argument.start_byte() {
+            return Some(target);
+        }
+    }
+    None
+}
+
+pub(crate) fn call_target(node: Node<'_>) -> Option<Node<'_>> {
+    match node.kind() {
+        "binary_expression" => generic_target(node),
+        "call_expression" => {
+            let target = first(node)?;
+            matches!(target.kind(), "identifier" | "navigation_expression").then_some(target)
+        }
+        _ => None,
+    }
+}
+
+fn path(node: Node<'_>, source: &[u8]) -> Option<String> {
+    match node.kind() {
+        "identifier" | "this_expression" | "super_expression" => {
+            Some(identifier(node, source).to_owned())
+        }
+        "navigation_expression" => {
+            let head = first(node)?;
+            let tail = node
+                .named_children(&mut node.walk())
+                .filter(|n| n.kind() == "identifier")
+                .last()?;
+            Some(format!(
+                "{}.{}",
+                path(head, source)?,
+                identifier(tail, source)
+            ))
+        }
+        "call_expression" => Some(format!("{}()", path(call_target(node)?, source)?)),
+        "parenthesized_expression" => path(first(node)?, source),
+        _ => None,
+    }
+}
+
+pub(super) fn call(node: Node<'_>, owner: usize, source: &[u8], ctx: &mut WalkContext) {
+    let Some(target) = call_target(node) else {
+        return;
+    };
+    let raw = text(target, source);
+    if raw.len() > 180 {
+        return;
+    }
+    let Some(qualified) = path(target, source) else {
+        return;
+    };
+    let (receiver, name) = qualified
+        .rsplit_once('.')
+        .map_or((None, qualified.as_str()), |(head, tail)| {
+            (Some(head), tail)
+        });
+    // A trailing lambda can wrap an already complete call. Count it on the
+    // inner call once, and still visit calls inside the lambda.
+    let trailing = child(node, "annotated_lambda").is_some()
+        || node.parent().is_some_and(|p| {
+            p.kind() == "call_expression"
+                && first(p) == Some(node)
+                && child(p, "annotated_lambda").is_some()
+        });
+    let count = if node.kind() == "binary_expression" {
+        1
+    } else {
+        child(node, "value_arguments").map_or(0, |args| {
+            args.named_children(&mut args.walk())
+                .filter(|arg| arg.kind() == "value_argument")
+                .count()
+        })
+    };
+    let start = node.start_position();
+    ctx.add_call_edge(
+        owner,
+        name,
+        receiver,
+        Some(raw),
+        Some(count + usize::from(trailing)),
+        start.row + 1,
+        start.column,
+    );
+}
+
+fn property_type(node: Node<'_>, source: &[u8]) -> Option<String> {
+    let variable = child(node, "variable_declaration")?;
+    if has_token(variable, ":") {
+        return type_name(variable, source);
+    }
+    let initializer = child(node, "call_expression")?;
+    let ty = path(call_target(initializer)?, source)?;
+    // A factory result has no syntactic type. Keep a constructor spelling
+    // distinct until the resolver can check the actual declaration.
+    Some(format!("{ty}()"))
+}
+
+fn point(position: tree_sitter::Point) -> (usize, usize) {
+    (position.row + 1, position.column)
+}
+
+fn local_scope(node: Node<'_>) -> Option<Node<'_>> {
+    std::iter::successors(node.parent(), Node::parent).find(|p| {
+        matches!(
+            p.kind(),
+            "block" | "lambda_literal" | "for_statement" | "when_expression" | "catch_block"
+        )
+    })
+}
+
+fn collect_parameter_range(node: Node<'_>, owner: usize, ctx: &mut WalkContext) {
+    let Some(params) = parameters(node) else {
+        return;
+    };
+    let mut optional = 0;
+    let mut variadic = false;
+    for part in params.children(&mut params.walk()) {
+        if part.kind() == "=" || (part.kind() == "class_parameter" && has_token(part, "=")) {
+            optional += 1;
+        }
+        if matches!(part.kind(), "parameter_modifiers" | "class_parameter")
+            && named_children(part).into_iter().any(|m| {
+                has_token(m, "vararg")
+                    || (m.kind() == "modifiers"
+                        && child(m, "parameter_modifier").is_some_and(|p| has_token(p, "vararg")))
+            })
+        {
+            variadic = true;
+        }
+    }
+    if optional > 0 || variadic {
+        let start = node.start_position();
+        let key = if variadic { "<vararg>" } else { "<defaults>" };
+        ctx.add_declare_binding(
+            owner,
+            key,
+            &optional.to_string(),
+            start.row + 1,
+            start.column,
+            None,
+        );
+    }
+}
+
+pub(super) fn bindings(
+    root: Node<'_>,
+    owner: usize,
+    source: &[u8],
+    ctx: &mut WalkContext,
+    boundary: Option<&dyn Fn(Node<'_>) -> bool>,
+) {
+    let start = point(root.start_position());
+    let declare = |ctx: &mut WalkContext, name: &str, ty: &str| {
+        ctx.add_declare_binding(owner, name, ty, start.0, start.1, None);
+    };
+    collect_parameter_range(root, owner, ctx);
+    if root.kind() == "property_declaration"
+        && root
+            .parent()
+            .is_some_and(|parent| parent.kind() == "source_file")
+        && let Some(ty) = property_type(root, source)
+    {
+        declare(ctx, "<value>", &ty);
+    }
+    if matches!(root.kind(), "object_declaration" | "companion_object") {
+        declare(ctx, "<object>", "this");
+    }
+    if root.kind() == "function_declaration" && has_token(root, ".") {
+        declare(
+            ctx,
+            "<extension>",
+            type_name(root, source).as_deref().unwrap_or("?"),
+        );
+    }
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        let nested_entity = node != root && boundary.is_some_and(|owns| owns(node));
+        match node.kind() {
+            "parameter" | "class_parameter" | "catch_block" | "variable_declaration"
+                if node.kind() != "variable_declaration"
+                    || node
+                        .parent()
+                        .is_some_and(|p| p.kind() != "property_declaration") =>
+            {
+                if let Some(id) = child(node, "identifier") {
+                    let name = identifier(id, source);
+                    let ty = type_name(node, source);
+                    let ty = ty.as_deref().unwrap_or("?");
+                    if node.kind() == "class_parameter" && nested_entity {
+                        declare(ctx, name, ty);
+                    } else {
+                        let scope = if node.kind() == "catch_block" {
+                            node
+                        } else {
+                            local_scope(node).unwrap_or(root)
+                        };
+                        ctx.add_scoped_binding(
+                            owner,
+                            name,
+                            ty,
+                            point(node.start_position()),
+                            point(scope.end_position()),
+                        );
+                    }
+                }
+            }
+            "property_declaration" if node != root => {
+                if let Some(id) =
+                    child(node, "variable_declaration").and_then(|v| child(v, "identifier"))
+                {
+                    let ty = property_type(node, source);
+                    let ty = ty.as_deref().unwrap_or("?");
+                    let name = identifier(id, source);
+                    if nested_entity {
+                        declare(ctx, name, ty);
+                    } else if let Some(scope) = local_scope(node) {
+                        ctx.add_scoped_binding(
+                            owner,
+                            name,
+                            ty,
+                            point(node.end_position()),
+                            point(scope.end_position()),
+                        );
+                    }
+                }
+            }
+            "companion_object" if nested_entity => {
+                let name = node
+                    .child_by_field_name("name")
+                    .map_or("Companion", |id| identifier(id, source));
+                declare(ctx, "<companion>", name);
+            }
+            "function_declaration" if nested_entity => {
+                if let Some(scope) = local_scope(node)
+                    && let Some(id) = node.child_by_field_name("name")
+                    && node
+                        .parent()
+                        .is_some_and(|p| matches!(p.kind(), "block" | "lambda_literal"))
+                {
+                    ctx.add_scoped_binding(
+                        owner,
+                        identifier(id, source),
+                        "<local>",
+                        point(node.start_position()),
+                        point(scope.end_position()),
+                    );
+                }
+            }
+            _ => {}
+        }
+        if !nested_entity && node.kind() != "annotation" {
+            stack.extend(named_children(node).into_iter().rev());
+        }
+    }
+}
