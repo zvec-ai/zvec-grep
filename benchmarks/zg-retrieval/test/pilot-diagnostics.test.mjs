@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { QA_SCORING } from "../core/suite.mjs";
+import { PILOT_QA_SCORING, pilotUsesBytes } from "../expansion/config.mjs";
+import { scoreGoldStages } from "../metrics/gold-stages.mjs";
 import { summarizePilotEntity } from "../expansion/gold.mjs";
 import {
   summarizeDiagnosticRetrieval,
@@ -54,8 +57,70 @@ const diagnosticReview = {
 };
 const byteOptions = { entityByteRanges: true };
 
+test("Quarry shares SWE-QA line containment while passage scores still require bytes", () => {
+  assert.deepEqual(PILOT_QA_SCORING.quarry, QA_SCORING);
+  const score = (suite, observations) =>
+    summarizePilotEntity(observations, entry, suite).entity.recall_at_10;
+  const observations = calls();
+  const items = observations.map((call) => call.items[0]);
+  for (const item of items) item.source_bytes = { start_byte: 7, end_byte: 30 };
+  assert.equal(score("quarry", observations), 1);
+  assert.equal(score("beir", observations), 0);
+  assert.equal(score("duretrieval", observations), 0);
+  for (const item of items) delete item.source_bytes;
+  assert.equal(score("quarry", observations), 1);
+  assert.equal(score("beir", observations), null);
+  for (const item of items) item.range.start_line++;
+  assert.equal(score("quarry", observations), 0);
+  for (const item of items) delete item.range;
+  assert.equal(score("quarry", observations), null);
+});
+
+test("index and ranking stages use the same range units as returned results", () => {
+  const [item] = calls()[0].items;
+  item.source_bytes.start_byte = 7;
+  const range = {
+    text: {
+      start: { line: 1, byte_column: 7, byte_offset: 7 },
+      end: { line: 3, byte_column: 1, byte_offset: 30 },
+    },
+  };
+  const entry = {
+    range,
+    loaded_range: range,
+    searchable: true,
+    merged: true,
+    recall: { fts: 1 },
+    rrf_rank: 1,
+    loaded_rrf_rank: 1,
+    final_rank: 1,
+  };
+  const capture = {
+    version: 1,
+    limit: 10,
+    index_observed: true,
+    routes: { fts: {} },
+    sizes: { merged: 1, fused: 1, loaded: 1, selected: 1 },
+    watched_paths: labels.file_targets.map((t) => t.path),
+    files: { [item.path]: { first: entry } },
+  };
+  for (const name of ["quarry", "beir", "duretrieval"]) {
+    const result = scoreGoldStages({
+      capture,
+      pair: labels,
+      items: [item],
+      mode: "fts",
+      useBytes: pilotUsesBytes(name),
+    });
+    assert.equal(result.state, "observed", result.error);
+    const { coverage } = result.targets.find((t) => t.level === "entity");
+    assert.equal(coverage.index, name === "quarry");
+    assert.equal(coverage.actual_top10, name === "quarry");
+  }
+});
+
 test("Pilot labels score without claiming review and never produce formal totals", () => {
-  const score = summarizePilotEntity(calls(), entry);
+  const score = summarizePilotEntity(calls(), entry, "beir");
   assert.equal(score.status, "diagnostic");
   assert.equal(score.reason, "diagnostic_only");
   assert.equal(score.formal_eligible, false);
@@ -104,14 +169,18 @@ test("Pilot labels score without claiming review and never produce formal totals
 });
 
 test("Pilot unresolved-only questions remain unscored, not zero", () => {
-  const score = summarizePilotEntity([], {
-    ...entry,
-    targets: [],
-    unresolved: [
-      { source_id: "a", reason: "No supported answer span" },
-      ...entry.unresolved,
-    ],
-  });
+  const score = summarizePilotEntity(
+    [],
+    {
+      ...entry,
+      targets: [],
+      unresolved: [
+        { source_id: "a", reason: "No supported answer span" },
+        ...entry.unresolved,
+      ],
+    },
+    "beir",
+  );
   assert.deepEqual(score, {
     status: "unavailable",
     formal_eligible: false,
@@ -134,7 +203,7 @@ test("diagnostic math preserves five-call unknown and failure handling", () => {
   ]) {
     const observations = calls();
     change(observations[0]);
-    const diagnostic = summarizePilotEntity(observations, entry);
+    const diagnostic = summarizePilotEntity(observations, entry, "beir");
     const qa = summarizeRepeatedQaRetrieval(
       observations,
       reviewedPair(diagnosticReview),
@@ -155,10 +224,10 @@ test("diagnostic math preserves five-call unknown and failure handling", () => {
     );
   }
   assert.throws(
-    () => summarizePilotEntity(calls().slice(1), entry),
+    () => summarizePilotEntity(calls().slice(1), entry, "beir"),
     /five calls/,
   );
-  assert.throws(() => summarizePilotEntity(calls().reverse(), entry));
+  assert.throws(() => summarizePilotEntity(calls().reverse(), entry, "beir"));
 });
 
 test("SWE QA still requires its real correctness and completeness eligibility", () => {

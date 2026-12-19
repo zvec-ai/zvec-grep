@@ -149,7 +149,7 @@ export function compareCombinedResults(baseline, candidate, metadata) {
       for (const pilot of [before, after])
         assert.deepEqual(
           pilot.report.qa_scoring,
-          PILOT_QA_SCORING,
+          PILOT_QA_SCORING[name],
           `${name}: different pilot scoring rules`,
         );
       pilotQaGold[name] = before.report.qa_gold;
@@ -447,9 +447,9 @@ export function markdownVersionComparison(
         ),
         "",
         qa
-          ? "**Diagnostic QA results.** Entity hits require Gold containment in the returned Entity, independently of preview. Cells show percentages. N/A means unscored or missing QA data."
+          ? "**Diagnostic QA results.** Entity hits require full Gold line coverage in one result from the same file, independently of preview. Cells show percentages. N/A means unscored or missing QA data."
           : pilotQa
-            ? "**Diagnostic Entity results.** File metrics use the original positive paths. Entity metrics use verified evidence spans or preimage functions and may cover fewer questions. N/A means unscored."
+            ? "**Diagnostic Entity results.** File metrics use the original positive paths. Entity metrics require full line coverage for code and full byte coverage for passages. They may cover fewer questions. N/A means unscored."
             : "Original File metrics. File Recall and Entity evaluation data are not provided for this run and are shown as N/A.",
         "",
         `| Mode | Level | ${QA_ENTITY_METRICS.map(([label]) => label).join(" | ")} |`,

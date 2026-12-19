@@ -179,14 +179,9 @@ export function entityMatch(item, targets, entityByteRanges) {
       }
       continue;
     }
-    // Public ranges identify the Entity in the pinned source, not its preview.
-    // A single-line target on a boundary needs columns that this output omits.
-    if (
-      target.start_line === target.end_line &&
-      (start === target.start_line || end === target.end_line)
-    )
-      possible.push(target.id);
-    else hits.push(target.id);
+    // Code uses inclusive public line ranges, including single-line definitions.
+    // Source columns and preview text do not affect code localization.
+    hits.push(target.id);
   }
   return { hits, possible };
 }
