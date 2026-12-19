@@ -43,21 +43,33 @@ fn non_unicode_relationship_paths_match_across_direct_daemon_and_mcp() -> Result
     )))
 }
 
+fn write_relationship_sources(workspace: &Path, file: &Path) -> std::io::Result<()> {
+    std::fs::write(
+        workspace.join(file),
+        "fn target() {\n}\n\nfn caller() {\n    target();\n}\n",
+    )?;
+    std::fs::create_dir(workspace.join("src"))?;
+    std::fs::write(
+        workspace.join("src/main.py"),
+        "def nested_entry():\n    pass\n",
+    )?;
+    std::fs::write(
+        workspace.join("Report.kt"),
+        "package reports\nfun renderReport() {}\n",
+    )?;
+    std::fs::write(
+        workspace.join("daily.kts"),
+        "import reports.renderReport\nrenderReport()\n",
+    )
+}
+
 fn assert_persisted_calls(file: &Path) -> Result<(), Box<dyn Error>> {
     let _permit = server_test_permit();
     let binary = PathBuf::from(env!("CARGO_BIN_EXE_zg"));
     let home = TempDir::new()?;
     let workspace = TempDir::new()?;
     let embedding = EmbeddingServer::start()?;
-    std::fs::write(
-        workspace.path().join(file),
-        "fn target() {\n}\n\nfn caller() {\n    target();\n}\n",
-    )?;
-    std::fs::create_dir(workspace.path().join("src"))?;
-    std::fs::write(
-        workspace.path().join("src/main.py"),
-        "def nested_entry():\n    pass\n",
-    )?;
+    write_relationship_sources(workspace.path(), file)?;
     let indexed = Command::new(&binary)
         .current_dir(workspace.path())
         .env("ZVEC_GREP_HOME", home.path())
@@ -90,9 +102,24 @@ fn assert_persisted_calls(file: &Path) -> Result<(), Box<dyn Error>> {
             "clientInfo": {"name": "relationships-test", "version": "1"}}
     }))?;
     bridge.notify(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))?;
-    for (id, tool, symbol, endpoint) in [
-        (2, "callers", "target", "caller"),
-        (3, "callees", "caller", "target"),
+    let rust_call = format!("call at {}:5:5", file.display());
+    for (id, tool, symbol, endpoint, location) in [
+        (2, "callers", "target", "caller", rust_call.as_str()),
+        (3, "callees", "caller", "target", rust_call.as_str()),
+        (
+            4,
+            "callers",
+            "renderReport",
+            "<top-level>",
+            "call at daily.kts:2:1",
+        ),
+        (
+            5,
+            "callees",
+            "<top-level>",
+            "renderReport",
+            "call at daily.kts:2:1",
+        ),
     ] {
         let mut replies = Vec::new();
         for mode in ["direct", "server", "auto"] {
@@ -108,7 +135,7 @@ fn assert_persisted_calls(file: &Path) -> Result<(), Box<dyn Error>> {
             let text = String::from_utf8(output.stdout)?;
             assert!(text.contains(symbol));
             assert!(text.contains(endpoint));
-            assert!(text.contains(&format!("call at {}:5:5", file.display())));
+            assert!(text.contains(location), "{text}");
             replies.push(text);
             let (reader, writer) = std::io::pipe()?;
             drop(reader);

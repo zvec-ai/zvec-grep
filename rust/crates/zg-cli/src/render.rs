@@ -1048,6 +1048,7 @@ Structured code (symbols and scopes):
   java        .java
   javascript  .js, .mjs, .cjs
   jsx         .jsx
+  kotlin      .kt, .kts
   php         .php, .phtml
   python      .py
   rust        .rs
@@ -1067,7 +1068,6 @@ Other code (plain-text chunks):
   csharp      .cs
   css         .css
   dockerfile  Dockerfile
-  kotlin      .kt, .kts
   less        .less
   makefile    Makefile
   ruby        .rb

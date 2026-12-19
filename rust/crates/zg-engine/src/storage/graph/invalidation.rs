@@ -151,18 +151,15 @@ impl SqliteGraphStorage {
                 [STALE_NAME],
             )?;
             requeued += requeue_csharp_declared_type_dependents(&tx)?;
-            // The original name behind an import alias, typed receiver or
-            // direct constructor call may change without changing the method
-            // name. Probe the expression index for the files using that name.
+            // A call through a property can also depend on imports and types
+            // in the property declaration's file, one step beyond the caller.
             requeued += tx.execute(
-                "UPDATE edges SET status='pending', target=NULL, provenance=NULL, candidates=NULL
-                 WHERE language='kotlin' AND status='resolved' AND kind IN ('calls','extends','implements')
-                   AND file_id IN (
-                     SELECT file_id FROM edges WHERE language='kotlin' AND
-                       CASE kind WHEN 'imports' THEN name_tail
-                                 WHEN 'declares' THEN rtrim(json_extract(metadata,'$.type'),'()')
-                                 ELSE rtrim(receiver_name,'()') END
-                         IN (SELECT name FROM zg_stale_names WHERE kind=?1))",
+                "WITH stale(name) AS (SELECT name FROM zg_stale_names WHERE kind=?1),
+                      direct(file_id) AS (SELECT file_id FROM zg_kotlin_dependencies WHERE declared=0 AND name IN stale),
+                      indirect(name) AS (SELECT name FROM zg_kotlin_dependencies WHERE declared=1 AND file_id IN direct)
+                 UPDATE edges SET status='pending', target=NULL, provenance=NULL, candidates=NULL
+                 WHERE file_id IN (SELECT file_id FROM direct UNION SELECT file_id FROM zg_kotlin_dependencies WHERE declared=0 AND name IN indirect)
+                   AND language='kotlin' AND status='resolved' AND kind IN ('calls','extends','implements')",
                 [STALE_NAME],
             )?;
         }
@@ -299,6 +296,70 @@ pub(super) fn replace_csharp_dependencies(
             names.extend(identifiers.filter(|name| {
                 !name.is_empty() && !name.starts_with(|ch: char| ch.is_ascii_digit())
             }));
+        }
+    }
+    for name in names {
+        insert.execute(params![file_id, name, false])?;
+    }
+    Ok(())
+}
+
+/// A property's type, base or import alias can change without touching a
+/// call or its target. Retain the names needed to invalidate those lookups,
+/// including the names a rename or deletion removes from the new graph.
+pub(super) fn replace_kotlin_dependencies(
+    tx: &Transaction<'_>,
+    file_id: u32,
+    language: &str,
+    graph: &FileGraphResult,
+) -> Result<()> {
+    // A deletion carries no language. File IDs otherwise keep their path.
+    if !matches!(language, "kotlin" | "unknown") {
+        return Ok(());
+    }
+    tx.execute(
+        "INSERT OR IGNORE INTO zg_stale_names(kind,name) SELECT ?1,name
+         FROM zg_kotlin_dependencies WHERE file_id=?2 AND declared=1",
+        params![STALE_NAME, file_id],
+    )?;
+    tx.execute(
+        "DELETE FROM zg_kotlin_dependencies WHERE file_id=?1",
+        [file_id],
+    )?;
+    if language != "kotlin" {
+        return Ok(());
+    }
+    let mut insert = tx.prepare_cached(
+        "INSERT OR IGNORE INTO zg_kotlin_dependencies(file_id,name,declared) VALUES (?1,?2,?3)",
+    )?;
+    for node in &graph.nodes {
+        if let Some(name) = &node.name
+            && matches!(
+                node.kind,
+                crate::domain::SymbolType::Value
+                    | crate::domain::SymbolType::Class
+                    | crate::domain::SymbolType::Interface
+            )
+        {
+            insert.execute(params![file_id, name, true])?;
+        }
+    }
+    let mut names = HashSet::new();
+    for reference in &graph.pending_refs {
+        let path = match reference.ref_kind {
+            GraphEdgeKind::Declares => reference.metadata.get("type").and_then(Value::as_str),
+            GraphEdgeKind::Imports | GraphEdgeKind::Extends | GraphEdgeKind::Implements => {
+                Some(reference.ref_name.as_str())
+            }
+            GraphEdgeKind::Calls => reference.receiver_name.as_deref(),
+            GraphEdgeKind::Contains => None,
+        };
+        if let Some(path) = path {
+            names.extend(
+                path.trim_end_matches("()")
+                    .split(['.', '='])
+                    .filter(|name| !matches!(*name, "" | "?" | "*" | "this" | "super")),
+            );
         }
     }
     for name in names {

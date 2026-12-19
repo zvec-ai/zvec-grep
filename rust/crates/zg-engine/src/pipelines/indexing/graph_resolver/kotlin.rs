@@ -193,9 +193,21 @@ impl<'s> Lookup<'_, 's> {
     }
 
     fn member_candidates(&mut self, owner: Hit<'_>, name: &str) -> EngineResult<Vec<Hit<'s>>> {
+        self.accessible_members(owner, name, false)
+    }
+
+    fn accessible_members(
+        &mut self,
+        owner: Hit<'_>,
+        name: &str,
+        inherited: bool,
+    ) -> EngineResult<Vec<Hit<'s>>> {
         let mut result = Vec::new();
         let scope = owner.qualified_name.replace("::", ".");
-        for hit in candidates(self.snapshot, self.site.file_id, name) {
+        // The owning type is already pinned. A protected member is visible
+        // through the subclass's implicit receiver across file boundaries.
+        let inside = self.owners.iter().any(|o| o.entity_id == owner.entity_id);
+        for hit in compatible_candidates(self.snapshot, name, "kotlin").unwrap_or_default() {
             if hit.file_id == owner.file_id
                 && hit
                     .qualified_name
@@ -204,6 +216,13 @@ impl<'s> Lookup<'_, 's> {
                 && containing_entity(self.store, &hit.entity_id, self.caches)?.as_deref()
                     == Some(&owner.entity_id)
             {
+                if !inside && !hit.is_exported {
+                    match self.binding(hit, "<visibility>")?.as_deref() {
+                        Some("private") => continue,
+                        Some("protected") if !inherited => continue,
+                        _ => {}
+                    }
+                }
                 result.push(hit);
             }
         }
@@ -235,7 +254,12 @@ impl<'s> Lookup<'_, 's> {
                     continue;
                 }
                 if depth != 0 || !skip_self {
-                    found.extend(self.member_candidates(ty, name)?);
+                    let inherited = depth > 0
+                        && self
+                            .owners
+                            .iter()
+                            .any(|scope| scope.entity_id == owner.entity_id);
+                    found.extend(self.accessible_members(ty, name, inherited)?);
                 }
                 if !found.is_empty() {
                     continue;
@@ -332,6 +356,9 @@ impl<'s> Lookup<'_, 's> {
         let candidates = self.named(self.owners[0], receiver.trim_end_matches("()"))?;
         if let Some(target) = only(&candidates) {
             if target.symbol_type == Some(SymbolType::Value) && !receiver.ends_with("()") {
+                if self.binding(target, "<object>")?.is_some() {
+                    return self.instance(target, name);
+                }
                 // Top-level properties (including script values) use the
                 // imports at their declaration, not the caller's imports.
                 if let Some(bound) = self.binding(target, "<value>")?

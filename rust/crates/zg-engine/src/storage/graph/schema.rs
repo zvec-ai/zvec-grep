@@ -184,12 +184,6 @@ CREATE INDEX IF NOT EXISTS edges_pending_id ON edges(id) WHERE status = 'pending
 -- either until a reference resolves or fails. The predicate matches requeue.
 CREATE INDEX IF NOT EXISTS edges_name_tail ON edges(name_tail)
     WHERE reference_name IS NOT NULL AND status IN ('resolved', 'failed');
--- A Kotlin call may spell an alias or a value instead of the declaring type.
-CREATE INDEX IF NOT EXISTS edges_kotlin_dependencies ON edges(
-    CASE kind WHEN 'imports' THEN name_tail
-              WHEN 'declares' THEN rtrim(json_extract(metadata,'$.type'),'()')
-              ELSE rtrim(receiver_name,'()') END, file_id)
-    WHERE language = 'kotlin';
 ";
 
 /// Indexes whose definition an earlier binary did not write this way, keyed by
@@ -249,4 +243,11 @@ CREATE TABLE IF NOT EXISTS zg_csharp_dependencies (
     PRIMARY KEY (file_id, declared, name)
 ) WITHOUT ROWID, STRICT;
 CREATE INDEX IF NOT EXISTS csharp_dependency_name ON zg_csharp_dependencies(name, file_id) WHERE declared = 0;
+CREATE TABLE IF NOT EXISTS zg_kotlin_dependencies (
+    file_id INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    declared INTEGER NOT NULL,
+    PRIMARY KEY (file_id, declared, name)
+) WITHOUT ROWID, STRICT;
+CREATE INDEX IF NOT EXISTS kotlin_dependency_name ON zg_kotlin_dependencies(name, file_id) WHERE declared = 0;
 ";

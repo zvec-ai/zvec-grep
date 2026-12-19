@@ -1,9 +1,10 @@
 //! Kotlin calls and lexical bindings. A class property is a separate symbol
 //! but its type is visible throughout the class, including earlier methods.
 
-use super::super::adapter::kotlin::{child, dotted, has_token, identifier, parameters};
+use super::super::adapter::kotlin::{child, dotted, has_token, identifier, parameters, visibility};
 use super::super::adapter::{named_children, text};
 use super::{GraphEdgeKind, WalkContext};
+use crate::domain::Visibility;
 use tree_sitter::Node;
 
 pub(super) fn import(node: Node<'_>, source: &[u8]) -> Option<String> {
@@ -27,7 +28,29 @@ fn type_name(node: Node<'_>, source: &[u8]) -> Option<String> {
         )
     })?;
     match ty.kind() {
-        "user_type" => Some(dotted(ty, source)).filter(|name| !name.is_empty()),
+        "user_type" => {
+            let name = dotted(ty, source);
+            // A type parameter is not evidence for a concrete workspace type
+            // with the same spelling, even when the parameter has a bound.
+            let generic = std::iter::successors(Some(node), Node::parent)
+                .filter(|ancestor| {
+                    matches!(
+                        ancestor.kind(),
+                        "class_declaration"
+                            | "function_declaration"
+                            | "property_declaration"
+                            | "type_alias"
+                    )
+                })
+                .filter_map(|ancestor| child(ancestor, "type_parameters"))
+                .any(|params| {
+                    params
+                        .named_children(&mut params.walk())
+                        .filter_map(|p| child(p, "identifier"))
+                        .any(|id| identifier(id, source) == name)
+                });
+            (!name.is_empty() && !generic).then_some(name)
+        }
         "function_type" => None,
         _ => type_name(ty, source),
     }
@@ -224,13 +247,7 @@ fn collect_parameter_range(node: Node<'_>, owner: usize, ctx: &mut WalkContext) 
     }
 }
 
-pub(super) fn bindings(
-    root: Node<'_>,
-    owner: usize,
-    source: &[u8],
-    ctx: &mut WalkContext,
-    boundary: Option<&dyn Fn(Node<'_>) -> bool>,
-) {
+fn declaration(root: Node<'_>, owner: usize, source: &[u8], ctx: &mut WalkContext) {
     let start = point(root.start_position());
     let declare = |ctx: &mut WalkContext, name: &str, ty: &str| {
         ctx.add_declare_binding(owner, name, ty, start.0, start.1, None);
@@ -244,8 +261,15 @@ pub(super) fn bindings(
     {
         declare(ctx, "<value>", &ty);
     }
-    if matches!(root.kind(), "object_declaration" | "companion_object") {
+    if matches!(root.kind(), "object_declaration" | "companion_object")
+        || (root.kind() == "property_declaration" && child(root, "object_literal").is_some())
+    {
         declare(ctx, "<object>", "this");
+    }
+    match visibility(root) {
+        Visibility::Protected => declare(ctx, "<visibility>", "protected"),
+        Visibility::Private => declare(ctx, "<visibility>", "private"),
+        _ => {}
     }
     if root.kind() == "function_declaration" && has_token(root, ".") {
         declare(
@@ -254,10 +278,61 @@ pub(super) fn bindings(
             type_name(root, source).as_deref().unwrap_or("?"),
         );
     }
+}
+
+// A primary parameter without val/var is visible in the constructor,
+// property initializers and init blocks, never in ordinary member functions.
+fn constructor_parameter(
+    root: Node<'_>,
+    param: Node<'_>,
+    owner: usize,
+    name: &str,
+    ty: &str,
+    ctx: &mut WalkContext,
+) {
+    let end = child(root, "class_body").map_or(root.end_position(), |body| body.start_position());
+    ctx.add_scoped_binding(owner, name, ty, point(param.start_position()), point(end));
+    if let Some(body) = child(root, "class_body") {
+        for member in named_children(body) {
+            if member.kind() == "anonymous_initializer"
+                || (member.kind() == "property_declaration" && has_token(member, "="))
+            {
+                let end = member
+                    .named_children(&mut member.walk())
+                    .find(|n| matches!(n.kind(), "getter" | "setter"))
+                    .map_or(member.end_position(), |accessor| accessor.start_position());
+                ctx.add_scoped_binding(owner, name, ty, point(member.start_position()), point(end));
+            }
+        }
+    }
+}
+
+pub(super) fn bindings(
+    root: Node<'_>,
+    owner: usize,
+    source: &[u8],
+    ctx: &mut WalkContext,
+    boundary: Option<&dyn Fn(Node<'_>) -> bool>,
+) {
+    declaration(root, owner, source, ctx);
+    let start = point(root.start_position());
+    let declare = |ctx: &mut WalkContext, name: &str, ty: &str| {
+        ctx.add_declare_binding(owner, name, ty, start.0, start.1, None);
+    };
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
         let nested_entity = node != root && boundary.is_some_and(|owns| owns(node));
         match node.kind() {
+            "lambda_literal" if !has_token(node, "->") => {
+                // The lambda's implicit parameter may hide an outer `it`.
+                ctx.add_scoped_binding(
+                    owner,
+                    "it",
+                    "?",
+                    point(node.start_position()),
+                    point(node.end_position()),
+                );
+            }
             "parameter" | "class_parameter" | "catch_block" | "variable_declaration"
                 if node.kind() != "variable_declaration"
                     || node
@@ -270,6 +345,9 @@ pub(super) fn bindings(
                     let ty = ty.as_deref().unwrap_or("?");
                     if node.kind() == "class_parameter" && nested_entity {
                         declare(ctx, name, ty);
+                    } else if node.kind() == "class_parameter" && root.kind() == "class_declaration"
+                    {
+                        constructor_parameter(root, node, owner, name, ty, ctx);
                     } else {
                         let scope = if node.kind() == "catch_block" {
                             node

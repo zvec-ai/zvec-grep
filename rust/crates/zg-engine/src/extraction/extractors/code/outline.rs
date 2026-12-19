@@ -74,11 +74,7 @@ pub(crate) fn code_outline(
     {
         // Stored methods and constructors lack their class body; restore that
         // syntax before finding calls, including calls in constructor arguments.
-        let open_tag = if format == FileFormat::Php {
-            PHP_OPEN_TAG
-        } else {
-            ""
-        };
+        let open_tag = &parse_input[..content_start];
         wrapped_source = format!("{open_tag}class OutlineContainer {{\n{source}\n}}");
         tree = parse_source(&mut parser, &wrapped_source, format, jsx)?;
         bytes = wrapped_source.as_bytes();

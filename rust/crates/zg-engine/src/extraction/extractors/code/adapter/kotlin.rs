@@ -24,6 +24,7 @@ pub(super) const ADAPTER: LanguageAdapter = LanguageAdapter {
         "enum_entry",
         "function_declaration",
         "secondary_constructor",
+        "property_declaration",
     ],
 };
 

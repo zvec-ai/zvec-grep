@@ -616,6 +616,9 @@ impl LanguageAdapter {
 
     fn should_enter_scope(self, node: Node<'_>) -> bool {
         match self.kind {
+            // Member properties can contain anonymous objects or local functions.
+            // Local variables stay in their function's scope.
+            Language::Kotlin => kotlin::should_index(node),
             // A member that declares a nested type opens that type's body as a
             // scope; any other member declaration is a value of the enclosing
             // class, not a scope of its own.
