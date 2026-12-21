@@ -173,12 +173,7 @@ mod tests {
                 server.serve(server_io).await.expect("server").waiting().await
             });
             let client = ().serve(client_io).await.expect("client");
-            for command in [
-                "rg -L needle .",
-                "rg --follow needle .",
-                "rg --files -L",
-                "rg --files --follow",
-            ] {
+            let rg_request = |command: &str| {
                 let mut request = CallToolRequestParams::new("zvec_grep_rg");
                 request.arguments = serde_json::json!({
                     "root": directory.path(),
@@ -186,33 +181,27 @@ mod tests {
                 })
                 .as_object()
                 .cloned();
+                request
+            };
+            for command in [
+                "rg -L needle .",
+                "rg --follow needle .",
+                "rg --files -L",
+                "rg --files --follow",
+            ] {
                 let error = client
-                    .call_tool(request)
+                    .call_tool(rg_request(command))
                     .await
                     .expect_err("MCP rg rejects symlink following");
                 assert!(error.to_string().contains("--follow"), "{error}");
             }
-            let mut files_request = CallToolRequestParams::new("zvec_grep_rg");
-            files_request.arguments = serde_json::json!({
-                "root": directory.path(),
-                "command": "rg --files"
-            })
-            .as_object()
-            .cloned();
-            let files = client.call_tool(files_request).await.expect("file listing");
+            let files = client.call_tool(rg_request("rg --files")).await.expect("file listing");
             assert!(!files.is_error.unwrap_or(false));
             let rmcp::model::ContentBlock::Text(content) = &files.content[0] else {
                 panic!("file listing returns text")
             };
             assert_eq!(content.text, "notes.md\nsource.rs\n");
-            let mut request = CallToolRequestParams::new("zvec_grep_rg");
-            request.arguments = serde_json::json!({
-                "root": directory.path(),
-                "command": "rg -n -C 1 needle ."
-            })
-            .as_object()
-            .cloned();
-            let reply = client.call_tool(request).await.expect("rg tool result");
+            let reply = client.call_tool(rg_request("rg -n -C 1 needle .")).await.expect("rg tool result");
             assert!(!reply.is_error.unwrap_or(false));
             assert!(reply.structured_content.is_none());
             assert_eq!(reply.content.len(), 1);
@@ -231,14 +220,7 @@ mod tests {
                 ("rg --files-with-matches needle . | head -1", "notes.md", true),
                 ("rg -l absent .", "No matches.", false),
             ] {
-                let mut request = CallToolRequestParams::new("zvec_grep_rg");
-                request.arguments = serde_json::json!({
-                    "root": directory.path(),
-                    "command": command
-                })
-                .as_object()
-                .cloned();
-                let reply = client.call_tool(request).await.expect("matching file list");
+                let reply = client.call_tool(rg_request(command)).await.expect("matching file list");
                 assert!(!reply.is_error.unwrap_or(false));
                 let text = &reply.content[0].as_text().expect("file list text").text;
                 if truncated {
