@@ -1,11 +1,11 @@
 //! Managed-rg presentation preserves file paths, all matches and requested context.
 
 use rmcp::model::{CallToolResult, ContentBlock};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use zg_engine::api::{
     context::{
         ContextResult,
-        result::{ContentRange, ContextCoverage, ContextItem, EmptyReason},
+        result::{ContentRange, ContextCoverage, ContextItem, ContextItemStatus, EmptyReason},
     },
     files::FilesResult,
 };
@@ -35,20 +35,29 @@ pub(crate) fn files(reply: &FilesResult, limit: Option<usize>, null: bool) -> Ca
 }
 
 pub(crate) fn matching_files(reply: &ContextResult, limit: Option<usize>) -> String {
-    let paths: BTreeSet<_> = reply.items.iter().map(|item| &item.relative_path).collect();
+    let mut paths = BTreeMap::new();
+    for item in &reply.items {
+        *paths.entry(&item.relative_path).or_insert(false) |=
+            item.status == ContextItemStatus::PossiblyStale;
+    }
     let count = limit.unwrap_or(paths.len());
     let truncated = count < paths.len();
-    let mut lines: Vec<_> = paths
-        .into_iter()
-        .take(count)
-        .map(|path| path.display().to_string())
-        .collect();
+    let mut lines = Vec::new();
+    let mut warnings = Vec::new();
+    for (path, stale) in paths.into_iter().take(count) {
+        let path = path.display().to_string();
+        if stale {
+            warnings.push(format!("Warning: {path} (status: possibly_stale)"));
+        }
+        lines.push(path);
+    }
     if lines.is_empty() {
         lines.push(empty_result(reply).to_owned());
     }
     if truncated {
         lines.push("More files were omitted by the explicit output bound. Remove or increase the trailing `head` bound to see them.".to_owned());
     }
+    lines.extend(warnings);
     lines.extend(zg_cli::rg_warnings(reply).map(|warning| format!("Warning: {warning}")));
     lines.join("\n")
 }
@@ -109,7 +118,7 @@ fn source(items: &[&ContextItem]) -> Vec<String> {
                     .join(",")
             ));
             unnumbered.push("kind: text/native".to_owned());
-            if item.status == zg_engine::api::context::result::ContextItemStatus::PossiblyStale {
+            if item.status == ContextItemStatus::PossiblyStale {
                 unnumbered.push("status: possibly_stale".to_owned());
             }
             for (index, (_, text)) in item.visible_content().enumerate() {
@@ -365,8 +374,7 @@ mod tests {
         engine.close();
     }
 
-    #[test]
-    fn pdf_rg_shows_matched_pages_and_omits_unselected_context() {
+    fn pdf_rg_result() -> ContextResult {
         let fixture: serde_json::Value =
             serde_json::from_str(include_str!("../../../compat/mcp/rg-presentation.json"))
                 .expect("fixtures");
@@ -388,8 +396,32 @@ mod tests {
             range(vec![2], 0, 13),
             range(vec![4], 26, item.content.len()),
         ];
-        item.status = zg_engine::api::context::result::ContextItemStatus::Fresh;
+        item.status = ContextItemStatus::Fresh;
         item.match_ranges.clear();
+        result
+    }
+
+    #[test]
+    fn matching_files_warns_once_per_visible_stale_path() {
+        let mut result = pdf_rg_result();
+        let mut fresh = result.items[0].clone();
+        fresh.relative_path = "guide.pdf".into();
+        result.items[0].status = ContextItemStatus::PossiblyStale;
+        result.items.push(fresh);
+        result.items.push(result.items[0].clone());
+
+        assert_eq!(
+            matching_files(&result, None),
+            "guide.pdf\nmanual.pdf\nWarning: manual.pdf (status: possibly_stale)"
+        );
+        let limited = matching_files(&result, Some(1));
+        assert!(limited.starts_with("guide.pdf\nMore files were omitted"));
+        assert!(!limited.contains("possibly_stale"));
+    }
+
+    #[test]
+    fn pdf_rg_shows_matched_pages_and_omits_unselected_context() {
+        let result = pdf_rg_result();
         assert_eq!(
             format(&result),
             "manual.pdf\n  pages: 2,4\n  kind: text/native\n    first needle\n    …\n    second needle"
