@@ -1683,17 +1683,10 @@ fn collection_kinds_partition_fragments_and_failed_files_clear_every_partition()
         .map(|entry| entry.file_name().to_string_lossy().into_owned())
         .collect::<Vec<_>>();
     collections.sort();
-    let mut expected = vec![
-        "directories".to_owned(),
-        "files".to_owned(),
-        "entities".to_owned(),
-        "text".to_owned(),
-        "image".to_owned(),
-    ];
-    expected.sort();
     assert_eq!(
-        collections, expected,
-        "three canonical collections and one per content collection, without a graph directory"
+        collections,
+        ["directories", "entities", "files", "image", "text"],
+        "three canonical collections and two retrieval collections"
     );
 
     let reader = open(home.path(), true);
