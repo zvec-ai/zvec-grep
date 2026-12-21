@@ -9,19 +9,17 @@ use clap::{
 /// Recovers the requested color policy when argument parsing has failed.
 #[must_use]
 pub fn diagnostic_color_for_args(arguments: &[OsString]) -> crate::ColorMode {
+    let has_rg = arguments.iter().any(|arg| arg == "--rg");
     let mut arguments = arguments.iter();
     while let Some(argument) = arguments.next() {
-        if argument == "--" {
+        if argument == "--" || argument == "--rg" {
             break;
         }
         let value = if argument == "--color" {
             arguments.next().and_then(|value| value.to_str())
         } else {
             let text = argument.to_string_lossy();
-            if crate::query_option_with_value(&text)
-                || crate::managed_rg::takes_separate_value(&text)
-                || crate::management_option_with_value(&text)
-            {
+            if crate::prefix_option_with_value(&text, has_rg) {
                 arguments.next();
             }
             argument
@@ -199,6 +197,10 @@ mod tests {
             (vec!["--hybrid=--color", "always"], crate::ColorMode::Auto),
             (
                 vec!["--rg", "-e", "--color", "always"],
+                crate::ColorMode::Auto,
+            ),
+            (
+                vec!["-Fr", "--color=always", "--rg"],
                 crate::ColorMode::Auto,
             ),
             (vec!["--api-key", "--color=always"], crate::ColorMode::Auto),

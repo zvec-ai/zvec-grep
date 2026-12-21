@@ -1,10 +1,13 @@
 # Direct search
 
-Direct search serves `--rg` and the literal-search fallback after filename lookup.
-It searches ordinary files with the embedded grep matcher. PDFs use extracted
-text from their nearest workspace when available; otherwise they use raw-file
-search and its binary policy (`-a` enables binary search). Search never builds
-or refreshes an index.
+The [CLI](../../pattern/cli.rs) runs `zg --rg` through embedded ripgrep.
+For indexed PDFs, it searches reconstructed text from the nearest workspace.
+Line numbers and byte offsets refer to that text. A busy or unavailable index
+falls back to raw bytes. Explicit `--pre`, `-z` or a named encoding takes
+precedence over extraction. Search never builds or refreshes an index.
+
+The structured API serves MCP and the literal fallback after filename lookup.
+It retains source locations and diagnostics for the results described below.
 
 ## Matches and limits
 

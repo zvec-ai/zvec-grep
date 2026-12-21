@@ -11,8 +11,8 @@ mod domain;
 mod error;
 mod extraction;
 mod file_selection;
-mod lexical;
 mod models;
+mod pattern;
 mod pipelines;
 mod service;
 mod storage;
@@ -65,9 +65,16 @@ impl ZvecGrep {
             .map_err(|error| error.report_here())
     }
 
+    /// Run the process-level rg interface once, before starting a logger or runtime.
+    /// Use [`Self::context`] with `rg` enabled for structured results.
+    #[must_use]
+    pub fn run_rg(args: &[std::ffi::OsString]) -> std::process::ExitCode {
+        pattern::run_rg(args)
+    }
+
     /// Enumerates current files without reading source contents or opening an index.
     pub async fn files(&self, options: FilesOptions) -> EngineResult<FilesResult> {
-        lexical::files::list(options)
+        pattern::files::list(options)
             .await
             .map_err(|error| error.report_here())
     }
