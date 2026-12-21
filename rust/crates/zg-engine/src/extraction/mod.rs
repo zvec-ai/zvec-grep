@@ -14,6 +14,7 @@ mod types;
 pub(crate) use service::ExtractionOperation;
 pub(crate) use service::ExtractionRequest;
 pub(crate) use service::ExtractionService;
+pub(crate) use service::preview_fragments;
 pub(crate) use service::supports;
 
 // Extraction inputs and results.

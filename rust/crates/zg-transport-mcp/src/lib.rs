@@ -125,7 +125,7 @@ pub const FULL_INSTRUCTIONS: &str = concat!(
     "- Use returned search evidence without a status preflight; call zvec_grep_index_status only for a missing index, failed or cancelled indexing, diagnostics, or explicit progress monitoring.\n",
     "- Use sufficient returned evidence immediately; do not call status merely because the index may refresh in the background.\n",
     "- Call zvec_grep_index only when persistent indexing or index deletion is explicitly requested. Never silently create, rebuild, or drop an index.\n",
-    "- For a new index, use a user-selected embedding or omit it only when a server default model is known; never guess a model.\n",
+    "- Use a user-selected embedding or a known default. A multimodal default indexes text, code and images. Override individual collections with embeddingRoutes.text or embeddingRoutes.image. Use \"off\" for images to skip them, or \"default\" to restore inheritance.\n",
     "- zvec_grep_index wait defaults to false; poll zvec_grep_index_status for background progress and set wait to true only when completion is required before continuing.\n",
     "- Use zvec_grep_index with drop: true, or zvec_grep_index_drop, only when index deletion is explicitly requested.\n",
     "- Call zvec_grep_server_status only for daemon diagnostics, not before ordinary searches.",
@@ -151,7 +151,7 @@ const CLAUDE_AGENT_INSTRUCTIONS: &str =
     compact_workspace_rules!("native Grep or rg", "Read, Grep, or rg");
 const CLAUDE_FULL_INSTRUCTIONS: &str = concat!(
     compact_workspace_rules!("zvec_grep_rg", "Read or zvec_grep_rg"),
-    "\n- Use zvec_grep_index only for requested indexing or deletion. Use a user-selected embedding or a known default. wait defaults to false. Use zvec_grep_index_status for missing indexes, failures, or progress, and zvec_grep_server_status for daemon diagnostics.",
+    "\n- Use zvec_grep_index only for requested indexing or deletion. Use a user-selected embedding or a known default. A multimodal default includes images. Override it with embeddingRoutes.text or embeddingRoutes.image. wait defaults to false. Use zvec_grep_index_status for missing indexes, failures, or progress, and zvec_grep_server_status for daemon diagnostics.",
 );
 
 const MAX_QUERY_GROUPS: usize = 32;
@@ -1055,12 +1055,16 @@ pub struct SearchInput {
     pub auto_update: bool,
 }
 
-#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(extend("minProperties" = 1))]
 pub struct EmbeddingRoutesInput {
-    /// Set the image model, or use "off" to stop indexing images.
-    #[schemars(length(min = 1, max = 256))]
-    pub image: String,
+    /// Override the shared text and code model. Use "default" to inherit again.
+    #[schemars(length(min = 1, max = 256), extend("type" = "string"))]
+    pub text: Option<String>,
+    /// Override the image model. Use "default" to inherit again or "off" to disable images.
+    #[schemars(length(min = 1, max = 256), extend("type" = "string"))]
+    pub image: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
@@ -1099,10 +1103,10 @@ pub struct IndexInput {
     /// Permanently remove the workspace index and its saved storage location.
     #[schemars(extend("type" = "boolean"))]
     pub drop: Option<bool>,
-    /// Set an image model explicitly. Omit to keep the saved setting.
-    /// Adding or removing the collection on an existing index requires rebuild.
+    /// Override individual collections. Omitted keys keep their saved settings.
+    /// Changing an indexed model or enabling or disabling images requires rebuild.
     pub embedding_routes: Option<EmbeddingRoutesInput>,
-    /// Model for the shared text and code collection.
+    /// Default model for text and code, and for images when the model supports them.
     #[schemars(length(min = 1, max = 256))]
     pub embedding: Option<String>,
     /// Explicitly rebuild the existing index.
@@ -1855,6 +1859,27 @@ impl From<DeviceInput> for Device {
     }
 }
 
+impl EmbeddingRoutesInput {
+    fn validated(mut self) -> Result<Self, String> {
+        if self.text.is_none() && self.image.is_none() {
+            return Err("embeddingRoutes must specify text or image".to_owned());
+        }
+        for (key, value) in [("text", &mut self.text), ("image", &mut self.image)] {
+            if let Some(reference) = value {
+                *reference = reference.trim().to_owned();
+                validate_text(&format!("embeddingRoutes.{key}"), reference, 1, 256)?;
+                if reference.contains('=') {
+                    return Err(format!("embeddingRoutes.{key} expects a model name"));
+                }
+            }
+        }
+        if self.text.as_deref() == Some("off") {
+            return Err("embeddingRoutes.text expects a model name or default".to_owned());
+        }
+        Ok(self)
+    }
+}
+
 impl IndexInput {
     fn validate_credentials(&self) -> Result<(), String> {
         if let Some(api_key) = &self.api_key {
@@ -1914,12 +1939,11 @@ impl IndexInput {
         if let Some(paths) = &scan.ignore_files {
             validate_scoped_paths(&root, paths, "ignore file")?;
         }
-        let image_embedding = self
+        let routes = self
             .embedding_routes
-            .map(|routes| routes.image.trim().to_owned());
-        if let Some(reference) = &image_embedding {
-            validate_text("embeddingRoutes.image", reference, 1, 256)?;
-        }
+            .map(EmbeddingRoutesInput::validated)
+            .transpose()?
+            .unwrap_or_default();
         let embedding = if let Some(reference) = self.embedding {
             let reference = reference.trim().to_owned();
             validate_text("embedding", &reference, 1, 256)?;
@@ -1959,7 +1983,8 @@ impl IndexInput {
                 reset_paths: self.reset_paths.unwrap_or(false),
                 scan,
                 embedding,
-                image_embedding,
+                text_embedding: routes.text,
+                image_embedding: routes.image,
                 endpoint: self.endpoint,
                 device: self.device.map(Into::into),
                 api_key: self.api_key,
@@ -3903,19 +3928,22 @@ mod tests {
     }
 
     #[test]
-    fn index_input_accepts_text_and_image_models_only() {
+    fn index_input_accepts_default_and_collection_overrides() {
         let parsed: IndexInput = serde_json::from_value(serde_json::json!({
             "root": test_root(),
             "embedding": "local/potion-code-16m-v2",
-            "embeddingRoutes": {"image":"qwen/qwen3-vl-embedding"},
+            "embeddingRoutes": {"text":"local/bekko-256-int8","image":"qwen/qwen3-vl-embedding"},
             "device": "cpu"
         }))
-        .expect("single model input");
-        let IndexToolRequest::Index { options, .. } =
-            parsed.into_request().expect("single model request")
+        .expect("model input");
+        let IndexToolRequest::Index { options, .. } = parsed.into_request().expect("model request")
         else {
             panic!("index");
         };
+        assert_eq!(
+            options.text_embedding.as_deref(),
+            Some("local/bekko-256-int8")
+        );
         assert_eq!(
             options.image_embedding.as_deref(),
             Some("qwen/qwen3-vl-embedding")
@@ -3925,9 +3953,7 @@ mod tests {
         assert_eq!(model.device, super::Device::Cpu);
 
         for patch in [
-            serde_json::json!({"embeddingRoutes": {"text":"one"}}),
-            serde_json::json!({"embeddingRoutes": {}}),
-            serde_json::json!({"embedding":"one", "embeddingRoutes":{"text":"two"}}),
+            serde_json::json!({"embeddingRoutes": {"code":"one"}}),
             serde_json::json!({"embedding":["one", "two"]}),
         ] {
             let mut value = patch;
@@ -3943,6 +3969,45 @@ mod tests {
         assert!(schema["properties"].get("useDefaultIgnores").is_some());
         assert!(schema["properties"].get("noIgnore").is_none());
         assert_eq!(schema["additionalProperties"], false);
+    }
+
+    #[test]
+    fn collection_updates_preserve_omitted_models_and_validate_resets() {
+        let request = |routes| {
+            let input: IndexInput = serde_json::from_value(serde_json::json!({
+                "root": test_root(), "embeddingRoutes": routes
+            }))
+            .expect("routes");
+            input.into_request()
+        };
+        for (routes, text, image) in [
+            (
+                serde_json::json!({"text":" qwen/qwen3-vl-embedding "}),
+                Some("qwen/qwen3-vl-embedding"),
+                None,
+            ),
+            (serde_json::json!({"image":"off"}), None, Some("off")),
+            (
+                serde_json::json!({"text":"default","image":"default"}),
+                Some("default"),
+                Some("default"),
+            ),
+        ] {
+            let IndexToolRequest::Index { options, .. } = request(routes).expect("index") else {
+                panic!("index");
+            };
+            assert!(options.embedding.is_none());
+            assert_eq!(options.text_embedding.as_deref(), text);
+            assert_eq!(options.image_embedding.as_deref(), image);
+        }
+        for invalid in [
+            serde_json::json!({}),
+            serde_json::json!({"text":"off"}),
+            serde_json::json!({"text":"  "}),
+            serde_json::json!({"image":"image=off"}),
+        ] {
+            assert!(request(invalid).is_err());
+        }
     }
 
     #[test]

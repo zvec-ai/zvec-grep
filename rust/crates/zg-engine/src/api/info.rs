@@ -288,7 +288,7 @@ impl result::WorkspaceIndexInfo {
             embedding: workspace
                 .index()
                 .descriptor()
-                .map(|index| index.default_embedding_model().into()),
+                .map(|index| index.text_embedding_model().into()),
             image_embedding: workspace
                 .index()
                 .descriptor()

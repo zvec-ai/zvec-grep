@@ -1643,11 +1643,18 @@ fn cancelling_model_selection_exits_without_error_or_index() {
 #[test]
 fn remote_authorization_can_return_to_model_selection_without_sending_data() {
     let fixture = Fixture::new();
+    // Changing to a text-only model skips this image without a model download.
+    let png: &[u8] = &[
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 4,
+        0, 0, 0, 181, 28, 12, 2, 0, 0, 0, 11, 73, 68, 65, 84, 120, 218, 99, 100, 248, 15, 0, 1, 5,
+        1, 1, 39, 24, 227, 102, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+    ];
+    fs::write(fixture.root.path().join("photo.png"), png).expect("image");
     fixture.success(&[
         "--config",
         "model",
         "set",
-        "qwen/text-embedding-v4",
+        "qwen/qwen3-vl-embedding",
         "--default",
         "--endpoint",
         "http://127.0.0.1:1/no-requests",
@@ -1672,6 +1679,7 @@ fn remote_authorization_can_return_to_model_selection_without_sending_data() {
             ("Enter Build", b"\r"),
         ],
     ));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("workspace text, images"));
     fixture.assert_model("direct", "local/potion-code-16m-v2");
     let manifest: serde_json::Value = serde_json::from_slice(
         &fs::read(fixture.root.path().join(".zvec-grep/manifest.json")).expect("manifest"),
@@ -1888,6 +1896,7 @@ fn cancelling_missing_credential_input_does_not_save_or_build() {
 #[test]
 fn escaping_remote_authorization_leaves_no_index_or_grant() {
     let fixture = Fixture::new();
+    fs::write(fixture.root.path().join("guide.txt"), "pending document").expect("document");
     fixture.success(&[
         "--config",
         "model",
@@ -1917,9 +1926,11 @@ fn escaping_remote_authorization_leaves_no_index_or_grant() {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-#[test]
-fn matching_workspace_consent_skips_the_remote_authorization_screen() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn matching_workspace_consent_skips_the_remote_authorization_screen() {
     let fixture = Fixture::new();
+    let embedding = GatedEmbedding::start_with_credential(Some("setup-test-secret".into())).await;
+    fs::write(fixture.root.path().join("guide.txt"), "pending document").expect("document");
     fixture.success(&[
         "--config",
         "model",
@@ -1927,7 +1938,7 @@ fn matching_workspace_consent_skips_the_remote_authorization_screen() {
         "qwen/text-embedding-v4",
         "--default",
         "--endpoint",
-        "http://127.0.0.1:1/no-requests",
+        &embedding.endpoint,
     ]);
     fixture.success(&[
         "--auth",
@@ -1954,6 +1965,7 @@ fn matching_workspace_consent_skips_the_remote_authorization_screen() {
         &[("Enter Continue", b"\r")],
     ));
     fixture.assert_model("direct", "qwen/text-embedding-v4");
+    assert_eq!(embedding.authorized_requests.load(Ordering::SeqCst), 1);
     assert!(!String::from_utf8_lossy(&output.stderr).contains("Remote embedding authorization"));
     assert_eq!(String::from_utf8_lossy(&output.stdout), "No matches.\n");
 }

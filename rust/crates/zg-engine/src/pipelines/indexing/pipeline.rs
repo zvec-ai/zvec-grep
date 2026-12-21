@@ -1,6 +1,6 @@
 use std::{
     borrow::Cow,
-    collections::HashMap,
+    collections::{BTreeMap, BTreeSet, HashMap},
     future::Future,
     path::{Component, Path, PathBuf},
     pin::Pin,
@@ -20,6 +20,7 @@ use zg_host_native::{
 use crate::{
     EngineError, ErrorSite,
     api::{
+        context::ContextOptions,
         index::{
             options::WorkspaceChange,
             progress::{
@@ -31,9 +32,9 @@ use crate::{
         info::result::IndexStats,
     },
     domain::{
-        Content, ContentKind, Entity, EntityFragment, EntityId, EntityMetadata, FileCategory,
-        FileFormat, FileGraphResult, FileId, FileIndexStatus, FileRecord, FileSnapshot, FragmentId,
-        IndexDescriptor, Range, SourcePath, Workspace, content_has_value,
+        CollectionKind, Content, ContentKind, Entity, EntityFragment, EntityId, EntityMetadata,
+        FileCategory, FileFormat, FileGraphResult, FileId, FileIndexStatus, FileRecord,
+        FileSnapshot, FragmentId, IndexDescriptor, Range, SourcePath, Workspace, content_has_value,
         model::{EmbeddingModelInfo, EmbeddingPurpose, EmbeddingResult},
     },
     extraction::{
@@ -139,14 +140,14 @@ struct IndexOperationState<'a> {
     extraction: ExtractionOperation<'a>,
     timings: TimingCollector,
     prepared_models: std::collections::HashSet<String>,
-    deferred_image_error: Option<EngineError>,
+    deferred: BTreeMap<CollectionKind, EngineError>,
 }
 
 #[cfg(test)]
 pub(super) async fn index_workspace(
     context: &IndexingContext<'_>,
 ) -> Result<IndexResult, EngineError> {
-    index_workspace_with_snapshot(context, None, None).await
+    index_workspace_with_snapshot(context, None, BTreeMap::new()).await
 }
 
 /// Discovery reused from workspace analysis still belongs to the first scan.
@@ -158,14 +159,14 @@ pub(super) struct TimedScan {
 pub(super) async fn index_workspace_with_snapshot(
     context: &IndexingContext<'_>,
     snapshot: Option<TimedScan>,
-    deferred_image_error: Option<EngineError>,
+    deferred: BTreeMap<CollectionKind, EngineError>,
 ) -> Result<IndexResult, EngineError> {
-    validate_context(context, deferred_image_error.is_some())?;
+    validate_context(context, &deferred)?;
     let mut operation = IndexOperationState {
         extraction: context.extractor.start_operation(),
         timings: TimingCollector::default(),
         prepared_models: std::collections::HashSet::new(),
-        deferred_image_error,
+        deferred,
     };
     let started = Instant::now();
     let (snapshot, discovery_time) = match snapshot {
@@ -863,23 +864,22 @@ async fn index_candidates_inner<'context>(
                 "a source spans multiple embedding models",
             ));
         }
-        let image_bytes = prepared
-            .entities
-            .iter()
-            .find_map(|entity| match entity.content() {
-                Content::Image(image) => Some(image.data().len() as u64),
-                Content::Text(_) | Content::Code(_) => None,
-            });
-        if image_bytes.is_some()
-            && let Some(error) = operation.deferred_image_error.take()
-        {
-            return Err(error);
+        // The scan is only a preview. Check the actual content before adding
+        // it to a batch, even when both collections share the same runtime.
+        let mut image_bytes = 0;
+        for entity in &prepared.entities {
+            let kind = CollectionKind::from(entity.content().kind());
+            if let Some(error) = operation.deferred.remove(&kind) {
+                return Err(error);
+            }
+            if let Content::Image(image) = entity.content() {
+                image_bytes += image.data().len() as u64;
+            }
         }
         let batch = batches
             .get_mut(reference)
             .ok_or_else(|| EngineError::internal("no embedding runtime for prepared file"))?;
         let maximum = batch.model.info().model().max_batch_size();
-        let image_bytes = image_bytes.unwrap_or_default();
         if batch.fragments + prepared.fragments.len() > maximum
             || batch.image_bytes + image_bytes > crate::extraction::image::MAX_IMAGE_BYTES
         {
@@ -1430,6 +1430,10 @@ fn bind_indexed_entities(
     Ok(bound)
 }
 
+fn is_indexable_entity(entity: &ExtractedEntity) -> bool {
+    content_has_value(&entity.content) && !entity.fragments.is_empty()
+}
+
 pub(super) fn bind_entities(
     file_id: FileId,
     extracted: Vec<ExtractedEntity>,
@@ -1440,7 +1444,7 @@ pub(super) fn bind_entities(
         // Content with nothing to index cannot be an entity, and failing the
         // whole file for it would hide every other entity. The hole keeps the
         // ordinal of everything after it intact.
-        if !content_has_value(&entity.content) || entity.fragments.is_empty() {
+        if !is_indexable_entity(&entity) {
             ordinals.push(None);
             continue;
         }
@@ -2178,7 +2182,10 @@ fn describe_files(files: &[PreparedFile]) -> String {
     }
 }
 
-fn validate_context(context: &IndexingContext<'_>, defer_image: bool) -> Result<(), EngineError> {
+fn validate_context(
+    context: &IndexingContext<'_>,
+    deferred: &BTreeMap<CollectionKind, EngineError>,
+) -> Result<(), EngineError> {
     if context.storage.is_read_only() {
         return Err(EngineError::invalid_argument(
             "indexing requires writable workspace storage",
@@ -2210,13 +2217,12 @@ fn validate_context(context: &IndexingContext<'_>, defer_image: bool) -> Result<
             .map_err(|error| error.with_help("Rebuild the index with `zg --index --rebuild`."))?;
         let _ = resolve_index_batch_policy(context.embedding_concurrency, *model)?;
     }
-    if defer_image
-        && let Some(image) = index.embedding_model_for(ContentKind::Image)
-        && image != index.default_embedding_model()
+    if !expected.is_empty()
+        && index.content_indexes().iter().any(|table| {
+            !deferred.contains_key(&table.kind)
+                && expected.contains_key(&table.embedding.model().reference())
+        })
     {
-        expected.remove(&image.model().reference());
-    }
-    if !expected.is_empty() {
         return Err(EngineError::invalid_argument(
             "workspace embedding runtime is missing",
         ));
@@ -2235,80 +2241,178 @@ fn image_byte_limit(model: &EmbeddingModelInfo) -> u64 {
         .map_or(limit, |bytes| limit.min(bytes as u64))
 }
 
-/// Check metadata first, then decode only changed candidates until one would
-/// actually be embedded. Corrupt images are reported by the indexing pass.
-pub(super) fn pending_images(
+#[derive(Default)]
+pub(crate) struct PendingEmbeddings {
+    /// Collections that will receive workspace data, regardless of query filters.
+    pub(crate) kinds: BTreeSet<CollectionKind>,
+    /// New fragments visible to a waiting query after applying its filters.
+    pub(crate) query_kinds: BTreeSet<CollectionKind>,
+    pub(crate) replaced_files: BTreeSet<FileId>,
+}
+
+/// Reuse the indexer's scan, diff and extraction rules for consent. A waiting
+/// query sees replacements, while a background query uses the published rows.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "consent uses the same scan rules and model limits as the index pass"
+)]
+pub(crate) fn pending_embeddings(
     root: &Path,
     scan: &crate::domain::ScanRules,
-    model: &EmbeddingModelInfo,
+    image_model: Option<&EmbeddingModelInfo>,
     changes: &[WorkspaceChange],
     stored: &[FileRecord],
+    wanted: &BTreeSet<CollectionKind>,
+    query: Option<&ContextOptions>,
     signal: Option<CancellationToken>,
-) -> Result<bool, EngineError> {
+) -> Result<PendingEmbeddings, EngineError> {
     let control = task_control(signal);
     let mut scope = ChangeScope::from_changes(root, changes)?;
     scope.include_unfinished(root, stored);
-    let snapshot = zg_host_native::discover_sync(
-        &ScanRequest {
-            roots: vec![ScanPolicy::root_spec(root, scan, true)?],
-            scope_paths: scope.scan_paths(),
-        },
-        &control,
-    )
-    .map_err(map_host_error)?;
-    let existing = stored
-        .iter()
-        .map(|file| (file.relative_path().as_path(), file))
-        .collect::<HashMap<_, _>>();
-    let maximum = image_byte_limit(model);
-    for file in snapshot.files {
+    let matches = query
+        .map(|options| {
+            crate::pipelines::indexed_search::service::pending_file_matcher(root, options)
+        })
+        .transpose()?;
+    let diff = preview_diff(root, scan, image_model, &scope, stored, &control)?;
+    let mut pending = PendingEmbeddings::default();
+    if query.is_some() {
+        pending
+            .replaced_files
+            .extend(diff.deleted.iter().map(FileRecord::id));
+    }
+    for candidate in diff.candidates {
         throw_if_cancelled(Some(&control.cancellation))?;
-        if file.size_bytes == 0 || file.size_bytes > maximum {
-            continue;
+        let previous = candidate.existing.as_ref().filter(|_| query.is_some());
+        let file = &candidate.scanned.discovered;
+        let path = file.relative_path.as_path();
+        if let Some(record) = previous {
+            pending.replaced_files.insert(record.id());
         }
-        let formats =
-            FileFormat::from_file_name(file.relative_path.file_name().unwrap_or_default());
-        let Some(format) = formats.iter().copied().find(|format| {
-            matches!(
-                format,
-                FileFormat::Png | FileFormat::Jpeg | FileFormat::Webp
-            )
-        }) else {
+        let Some(formats) = candidate.scanned.formats else {
             continue;
         };
-        let previous = existing.get(file.relative_path.as_path());
-        if previous.is_some_and(|record| file_is_unchanged(record, &file)) {
+        let kind = if FileCategory::Image.matches_any(&formats) {
+            CollectionKind::Image
+        } else {
+            CollectionKind::Text
+        };
+        let visible = matches
+            .as_ref()
+            .is_some_and(|test| test(path, file.modified_epoch_ms));
+        let needed = wanted.contains(&kind)
+            && (!pending.kinds.contains(&kind) || visible && !pending.query_kinds.contains(&kind));
+        if !needed && previous.is_none() {
             continue;
         }
-        let batch = zg_host_native::read_batch_sync(
-            &ReadBatchRequest {
-                files: vec![file.clone()],
-            },
-            &control,
-        );
-        let source = match batch
-            .map_err(map_host_error)
-            .and_then(|batch| checked_source(batch, &file))
-        {
-            Ok(source) => source,
-            Err(error)
-                if matches!(error.code(), EngineError::CANCELLED | EngineError::INTERNAL) =>
+        let Some(source) = preview_source(file, &control)? else {
+            continue;
+        };
+        let unchanged = candidate.kind == CandidateKind::Modified
+            && candidate.existing.as_ref().is_some_and(|record| {
+                record.snapshot().content_hash.as_deref() == Some(&sha256_hex(&source.bytes))
+            });
+        if unchanged {
+            // An identical file can still enter or leave a modification-time filter.
+            if let (Some(record), Some(test)) = (previous, &matches)
+                && visible == test(path, record.snapshot().modified_epoch_ms)
             {
-                return Err(error);
+                pending.replaced_files.remove(&record.id());
+                continue;
             }
+            if !visible {
+                continue;
+            }
+        }
+        if !needed {
+            continue;
+        }
+        let entities = match crate::extraction::preview_fragments(
+            &candidate.scanned.relative_path,
+            &formats,
+            source.bytes,
+            &control.cancellation,
+        ) {
+            Ok(entities) => entities,
+            Err(error) if error.code() == EngineError::CANCELLED => return Err(error),
+            // The indexing pass reports unreadable or corrupt documents.
             Err(_) => continue,
         };
-        if previous.is_some_and(|record| {
-            !record.index_status().needs_indexing()
-                && record.snapshot().content_hash.as_deref() == Some(&sha256_hex(&source.bytes))
-        }) {
-            continue;
+        for entity in entities.iter().filter(|entity| is_indexable_entity(entity)) {
+            if !unchanged {
+                pending.kinds.insert(kind);
+            }
+            if visible && query.is_some_and(|options| matches_symbol(options, entity)) {
+                pending.query_kinds.insert(kind);
+            }
         }
-        if crate::extraction::image::prepare_image(source.bytes, format).is_ok() {
-            return Ok(true);
+        if pending.kinds == *wanted && (query.is_none() || pending.query_kinds == *wanted) {
+            break;
         }
     }
-    Ok(false)
+    Ok(pending)
+}
+
+fn preview_diff(
+    root: &Path,
+    scan: &crate::domain::ScanRules,
+    image_model: Option<&EmbeddingModelInfo>,
+    scope: &ChangeScope,
+    stored: &[FileRecord],
+    control: &TaskControl,
+) -> Result<DiffPlan, EngineError> {
+    let snapshot = zg_host_native::discover_sync(
+        &ScanRequest {
+            roots: vec![ScanPolicy::root_spec(root, scan, image_model.is_some())?],
+            scope_paths: scope.scan_paths(),
+        },
+        control,
+    )
+    .map_err(map_host_error)?;
+    let files = scanned_files(
+        root,
+        scan.max_file_size_bytes(),
+        image_model.map(image_byte_limit),
+        snapshot.files,
+        stored,
+        &mut Vec::new(),
+        &control.cancellation,
+    )?;
+    Ok(compute_diff(
+        scope.filter_scanned(root, files),
+        &scope.filter_stored(root, stored),
+    ))
+}
+
+fn matches_symbol(query: &ContextOptions, entity: &ExtractedEntity) -> bool {
+    let types = &query.filter.symbol_types;
+    types.is_empty()
+        || matches!(
+            &entity.metadata,
+            Some(EntityMetadata::Code(code)) if code.symbol_type.as_ref().is_some_and(|ty| types.contains(ty))
+        )
+}
+
+fn preview_source(
+    file: &DiscoveredFile,
+    control: &TaskControl,
+) -> Result<Option<HostSource>, EngineError> {
+    let batch = zg_host_native::read_batch_sync(
+        &ReadBatchRequest {
+            files: vec![file.clone()],
+        },
+        control,
+    );
+    match batch
+        .map_err(map_host_error)
+        .and_then(|batch| checked_source(batch, file))
+    {
+        Ok(source) => Ok(Some(source)),
+        Err(error) if matches!(error.code(), EngineError::CANCELLED | EngineError::INTERNAL) => {
+            Err(error)
+        }
+        Err(_) => Ok(None),
+    }
 }
 
 async fn classify_files(
@@ -2322,7 +2426,20 @@ async fn classify_files(
     let signal = control.cancellation.clone();
     tokio::task::spawn_blocking(move || {
         let mut skipped = Vec::new();
-        let files = scanned_files(&workspace, files, &stored, &mut skipped, &signal)?;
+        let image_limit = workspace
+            .index()
+            .descriptor()
+            .and_then(|index| index.embedding_model_for(ContentKind::Image))
+            .map(image_byte_limit);
+        let files = scanned_files(
+            workspace.source_root(),
+            workspace.scan().max_file_size_bytes(),
+            image_limit,
+            files,
+            &stored,
+            &mut skipped,
+            &signal,
+        )?;
         Ok((files, skipped))
     })
     .await
@@ -2330,17 +2447,14 @@ async fn classify_files(
 }
 
 fn scanned_files(
-    workspace: &Workspace,
+    root: &Path,
+    explicit_maximum: Option<u64>,
+    image_limit: Option<u64>,
     files: Vec<DiscoveredFile>,
     stored: &[FileRecord],
     skipped: &mut Vec<SkippedFile>,
     signal: &CancellationToken,
 ) -> Result<Vec<ScannedFile>, EngineError> {
-    let image_limit = workspace
-        .index()
-        .descriptor()
-        .and_then(|index| index.embedding_model_for(ContentKind::Image))
-        .map(image_byte_limit);
     let existing = stored
         .iter()
         .map(|file| (file.relative_path(), file))
@@ -2349,20 +2463,18 @@ fn scanned_files(
     throw_if_cancelled(Some(signal))?;
     for discovered in files {
         throw_if_cancelled(Some(signal))?;
-        if discovered.root.as_path() != workspace.source_root() {
+        if discovered.root.as_path() != root {
             return Err(EngineError::invalid_argument(
                 "discovered file must belong to the workspace root",
             ));
         }
         let relative_path = SourcePath::new(discovered.relative_path.clone())?;
         let id = existing.get(&relative_path).map(|file| file.id());
-        let absolute_path = workspace.source_root().join(&relative_path);
+        let absolute_path = root.join(&relative_path);
         // A saved successful index proves support, but larger files still need
         // classification when their limit depends on the format. This also
         // handles returning from an explicit size limit to the default limits.
-        let known_limit = workspace
-            .scan()
-            .max_file_size_bytes()
+        let known_limit = explicit_maximum
             .unwrap_or(MIN_DEFAULT_FILE_SIZE_BYTES)
             .min(image_limit.unwrap_or(u64::MAX));
         if discovered.size_bytes <= known_limit
@@ -2392,7 +2504,6 @@ fn scanned_files(
                 continue;
             }
         };
-        let explicit_maximum = workspace.scan().max_file_size_bytes();
         let image = FileCategory::Image.matches_any(&formats);
         let mut maximum = explicit_maximum.unwrap_or_else(|| default_file_size_limit(&formats));
         if image && let Some(limit) = image_limit {
@@ -3472,7 +3583,7 @@ mod tests {
                 snapshot: ScanSnapshot::default(),
                 elapsed: Duration::from_secs(60),
             }),
-            None,
+            BTreeMap::new(),
         )
         .await
         .expect("index with precomputed discovery");
@@ -5105,6 +5216,35 @@ mod tests {
         let reads = scanner.reads.load(Ordering::Acquire);
         let model_calls = model.calls.load(Ordering::Acquire);
 
+        let preview = |request: &ContextOptions| {
+            pending_embeddings(
+                directory.path(),
+                workspace.scan(),
+                Some(&model.info),
+                &[],
+                std::slice::from_ref(&outdated),
+                &BTreeSet::from([CollectionKind::Text]),
+                Some(request),
+                None,
+            )
+            .expect("preview identical source")
+        };
+        let mut request = ContextOptions::default();
+        let unchanged = preview(&request);
+        assert!(unchanged.kinds.is_empty());
+        assert!(unchanged.replaced_files.is_empty());
+        request.filter.modified_after_epoch_ms = Some(2);
+        let newly_visible = preview(&request);
+        assert!(newly_visible.kinds.is_empty());
+        assert_eq!(
+            newly_visible.query_kinds,
+            BTreeSet::from([CollectionKind::Text])
+        );
+        assert_eq!(
+            newly_visible.replaced_files,
+            BTreeSet::from([outdated.id()])
+        );
+
         let light = get_workspace_index_status(&workspace, &storage, &scanner, None, false)
             .await
             .expect("lightweight status");
@@ -5125,6 +5265,12 @@ mod tests {
         let reads = scanner.reads.load(Ordering::Acquire);
         index_workspace(&context).await.expect("unchanged index");
         assert_eq!(scanner.reads.load(Ordering::Acquire), reads);
+
+        std::fs::remove_file(directory.path().join("file.txt")).expect("delete source");
+        let deleted = preview(&request);
+        assert!(deleted.kinds.is_empty());
+        assert!(deleted.query_kinds.is_empty());
+        assert_eq!(deleted.replaced_files, BTreeSet::from([outdated.id()]));
     }
 
     fn image_runtime() -> ConcurrentModel {
@@ -5213,9 +5359,27 @@ mod tests {
                     assert!(fragments.iter().all(|f| f.model == "local/test"));
                 }
             }
-            let pending = || pending_images(root, workspace.scan(), &image.info, &[], &files, None);
-            assert!(!pending().expect("unchanged image"));
-            let denied = || Some(EngineError::permission_denied("image consent required"));
+            let pending = || {
+                pending_embeddings(
+                    root,
+                    workspace.scan(),
+                    Some(&image.info),
+                    &[],
+                    &files,
+                    &BTreeSet::from([CollectionKind::Text, CollectionKind::Image]),
+                    None,
+                    None,
+                )
+                .expect("consent preview")
+                .kinds
+            };
+            assert!(pending().is_empty());
+            let denied = || {
+                BTreeMap::from([(
+                    CollectionKind::Image,
+                    EngineError::permission_denied("image consent required"),
+                )])
+            };
             let unchanged = index_workspace_with_snapshot(&context, None, denied())
                 .await
                 .expect("no image consent needed for unchanged files");
@@ -5223,19 +5387,68 @@ mod tests {
             image::DynamicImage::new_rgb8(10, 10)
                 .save(&path)
                 .expect("new PNG");
-            assert!(pending().expect("changed image"));
+            assert_eq!(pending(), BTreeSet::from([CollectionKind::Image]));
             let error = index_workspace_with_snapshot(&context, None, denied())
                 .await
                 .expect_err("new pixels require consent even on a shared runtime");
             assert_eq!(error.code(), EngineError::PERMISSION_DENIED);
             std::fs::write(&path, b"corrupt").expect("broken image");
-            assert!(!pending().expect("corrupt images never leave the workspace"));
+            assert!(pending().is_empty(), "corrupt images stay local");
             let result = index_workspace_with_snapshot(&context, None, denied())
                 .await
                 .expect("corrupt file is a local failure");
             assert_eq!(result.files_failed, 1);
             assert_eq!(storage.entries.lock().expect("entries").len(), 2);
         }
+    }
+
+    #[tokio::test]
+    async fn new_text_after_consent_preview_cannot_reach_a_runtime() {
+        let directory = tempdir().expect("workspace");
+        let root = directory.path();
+        let workspace = workspace(root);
+        let storage = MemoryStorage::default();
+        let context = IndexingContext {
+            workspace: &workspace,
+            storage: &storage,
+            scanner: &NativeScanner::new(),
+            extractor: &crate::extraction::ExtractionService::default(),
+            embedding_models: &[],
+            embedding_concurrency: None,
+            on_progress: None,
+            signal: None,
+            changes: &[],
+        };
+        let kinds = BTreeSet::from([CollectionKind::Text, CollectionKind::Image]);
+        let denied = || {
+            kinds
+                .iter()
+                .map(|&kind| (kind, EngineError::permission_denied("consent required")))
+                .collect()
+        };
+        let model = ConcurrentModel::new();
+        std::fs::write(root.join("blank.md"), "  \n").expect("blank");
+        std::fs::write(root.join("binary.txt"), b"\0\xff\0\0").expect("binary");
+        let pending = pending_embeddings(
+            root,
+            workspace.scan(),
+            Some(&model.info),
+            &[],
+            &[],
+            &kinds,
+            None,
+            None,
+        )
+        .expect("preview files");
+        assert!(pending.kinds.is_empty());
+        index_workspace_with_snapshot(&context, None, denied())
+            .await
+            .expect("no runtime required for empty or binary files");
+        std::fs::write(root.join("main.rs"), "fn main() {}").expect("new code");
+        let error = index_workspace_with_snapshot(&context, None, denied())
+            .await
+            .expect_err("a new code fragment requires consent before batching");
+        assert_eq!(error.code(), EngineError::PERMISSION_DENIED);
     }
 
     #[tokio::test]

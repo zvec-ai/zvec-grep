@@ -122,6 +122,13 @@ fn index_help_uses_root_paths_without_workspace_names() {
 #[test]
 fn index_help_distinguishes_explicit_indexing_from_automatic_search_indexing() {
     let help = stdout(&["--help", "index"]);
+    for option in [
+        "text=<model|default>",
+        "image=<model|default|off>",
+        "image=off",
+    ] {
+        assert!(help.contains(option), "{help}");
+    }
     assert!(
         help.contains("workspace recommendation: local/potion-code-16m-v2"),
         "{help}"

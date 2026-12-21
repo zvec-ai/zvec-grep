@@ -876,7 +876,7 @@ pub(super) fn compile_search_filter(
     }
 }
 
-fn matches_file_filters(
+pub(super) fn matches_file_filters(
     filter: &QueryFilter,
     types: &ignore::types::Types,
     format: Option<&StoragePathFilter>,
@@ -1221,12 +1221,13 @@ mod tests {
             .map(|model| (ContentKind::Image, model.info.clone()))
             .into_iter()
             .collect();
-        let descriptor = IndexDescriptor::new(
+        let descriptor = IndexDescriptor::with_routes(
             FtsConfig::default(),
             std::collections::BTreeMap::new(),
             routes,
             text.info.clone(),
             false,
+            image.is_none(),
         )
         .expect("routes");
         Workspace::new(
@@ -1429,11 +1430,23 @@ mod tests {
                     ..Default::default()
                 },
                 targets,
+                &BTreeSet::new(),
             )
             .expect("coverage")
         };
         let text = BTreeSet::from([CollectionKind::Text]);
         let image = BTreeSet::from([CollectionKind::Image]);
+        assert_eq!(
+            populated_targets(
+                root,
+                store,
+                &ContextOptions::default(),
+                targets,
+                &BTreeSet::from([FileId::new(2)]),
+            )
+            .expect("exclude replaced image"),
+            text
+        );
         for filter in [
             QueryFilter {
                 categories: vec![FileCategory::Code],

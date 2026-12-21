@@ -125,7 +125,13 @@ pub(super) async fn select_for_index(
     }) {
         return Ok((configured.expect("resolved selection"), None));
     }
-    let images = super::service::image_reference(existing, options).is_some();
+    let images = super::service::resolve_collections(
+        existing,
+        options,
+        configured.as_ref().map(|s| s.model.as_str()),
+    )?
+    .image
+    .is_some();
     let (analysis, snapshot) = analyze(scanner, root, scan, images, options.signal.clone()).await?;
     let mut selection = configured.unwrap_or_else(|| EmbeddingSelection {
         model: analysis.recommended_model.clone(),

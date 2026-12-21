@@ -189,6 +189,7 @@ fn older_daemons_reject_indexing_until_replaced() -> Result<(), Box<dyn Error>> 
             for options in [
                 vec![],
                 vec!["--fts-lang", "zh"],
+                vec!["--embedding", "text=qwen/qwen3-vl-embedding"],
                 vec!["--embedding", "image=qwen/qwen3-vl-embedding"],
             ] {
                 let output = cli(&guard, &["--index", "--mode", mode])

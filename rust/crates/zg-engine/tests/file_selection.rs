@@ -826,7 +826,9 @@ async fn catalog_name_predicates_filter_both_native_search_routes() -> TestResul
         ),
         (
             ContextRouteMode::Vector,
-            "search vector index",
+            // Vector search now validates the filter against published rows
+            // before acquiring a remote model or sending the query.
+            "check filtered collection coverage",
             zvec_rust::SearchQuery::new_f16(
                 "embedding",
                 &vec![zvec_rust::f16::ONE; dimension],

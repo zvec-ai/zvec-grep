@@ -863,6 +863,7 @@ async fn http_setup_selects_and_authorizes_without_generic_credentials() {
             .iter()
             .any(|c| c.reference == "http/private" && c.available())
     );
+    std::fs::write(root.path().join("document.txt"), "pending text").expect("document");
     let options = IndexOptions {
         root: Some(root.path().into()),
         embedding: Some(EmbeddingModelSpec {

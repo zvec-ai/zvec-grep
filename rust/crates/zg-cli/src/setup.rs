@@ -46,10 +46,8 @@ pub fn missing_image_index_error(request: &ContextOptions, root: &Path) -> Optio
         return None;
     }
     let model = match request.target_kinds.as_slice() {
-        [CollectionKind::Text] => "qwen/qwen3-vl-embedding",
-        [_, _] if request.query_image.is_some() => {
-            "qwen/qwen3-vl-embedding --embedding image=qwen/qwen3-vl-embedding"
-        }
+        [CollectionKind::Text] => "text=qwen/qwen3-vl-embedding --embedding image=off",
+        [_, _] if request.query_image.is_some() => "qwen/qwen3-vl-embedding",
         _ => "local/potion-code-16m-v2 --embedding image=qwen/qwen3-vl-embedding",
     };
     Some(EngineError::not_found(format!(
@@ -662,11 +660,12 @@ pub fn prompt_setup_authorization(
             format!("  Model      {}", target.model),
             format!("  Endpoint   {}", target.endpoint),
             format!(
-                "  Sends      {}",
-                if query_after {
-                    "selected workspace files and query text"
-                } else {
-                    "selected workspace files"
+                "  May send   {}",
+                match (target.images, query_after) {
+                    (true, true) => "workspace text, images and query text",
+                    (true, false) => "workspace text and images",
+                    (false, true) => "selected workspace text and query text",
+                    (false, false) => "selected workspace text",
                 }
             ),
             "  ! API charges may apply.".into(),
@@ -855,12 +854,13 @@ mod tests {
             "--embedding local/potion-code-16m-v2 --embedding image=qwen/qwen3-vl-embedding"
         ));
         request.target_kinds = vec![CollectionKind::Text];
+        assert!(
+            command(&request)
+                .contains("--embedding text=qwen/qwen3-vl-embedding --embedding image=off")
+        );
+        request.target_kinds.push(CollectionKind::Image);
         assert!(command(&request).contains("--embedding qwen/qwen3-vl-embedding"));
         assert!(!command(&request).contains("image="));
-        request.target_kinds.push(CollectionKind::Image);
-        assert!(command(&request).contains(
-            "--embedding qwen/qwen3-vl-embedding --embedding image=qwen/qwen3-vl-embedding"
-        ));
     }
 
     #[test]

@@ -711,8 +711,10 @@ are expanded before direct/server dispatch. Editing mappings does not change
 saved analysis; use --rebuild --fts-lang <name> to apply an updated preset.
 
 Embedding options:
-  --embedding <model>               Model for text and code
-  --embedding image=<model|off>     Enable or disable image indexing independently
+  --embedding <model>               Default model for all supported collections
+  --embedding text=<model|default>  Override the shared text and code model
+  --embedding image=<model|default|off>
+                                     Override the image model or disable images
   --api-key <key>                   Embedding provider API key
   --endpoint <url>                  Embedding provider endpoint
   --model-cache <path>              Local model cache directory
@@ -773,14 +775,16 @@ Scan rules:
 Type filters use the same file-name rules as indexed queries and intersect
 with path globs. Scan rules are saved; omitted options keep their saved values.
 
-Interactive remote indexing asks to allow once, allow for this workspace, or
-cancel. Non-interactive indexing requires --allow-remote or a workspace grant.
+When indexing needs to send data, choose to allow once, allow for this workspace,
+or cancel. Non-interactive uploads require --allow-remote or a workspace grant.
 
 Workspaces are identified by their root paths; different roots may share a directory name.
 
-Text and code share the text collection. Images are skipped until explicitly
-enabled with --embedding image=qwen/qwen3-vl-embedding. Omitted models keep
-their saved settings. Use --rebuild to add or remove the image collection.
+Text and code share the text collection. A default model that supports images,
+such as qwen/qwen3-vl-embedding, also indexes images in a separate collection.
+Repeat --embedding to override either collection. Omitted overrides stay saved.
+Use text=default or image=default to inherit the default model again, or
+image=off to skip images. Enabling or disabling image indexing requires --rebuild.
 Remote image embedding sends the image file to the provider. Configure credentials
 and endpoints per model when using two different remote models.
 For a new index, zg --index uses --embedding, then ZVEC_GREP_EMBEDDING, then
@@ -823,7 +827,7 @@ const STATUS_HELP: &str = r"Usage:
   zg --status [root] [--mode <direct|server|auto>] [--check-ready]
 
 Shows Coverage, Embedding, FTS, and Index dir for the nearest workspace.
-Image shows the separately configured image model when enabled.
+Embedding shows the text and code model. Image shows the image model when enabled.
 Coverage includes the file counts and any non-ready state; unavailable
 statistics are shown as Unavailable with the current state.
 
@@ -849,8 +853,9 @@ Model options:
 
 Remote models support --endpoint; local models support --device. At least one
 model option is required. --default may be used alone or with a runtime option.
-The default model applies to text and code. Set an image model separately with
-zg --index --embedding image=qwen/qwen3-vl-embedding.
+The default model applies to text and code, and to images if supported.
+Override individual collections with zg --index --embedding text=<model>
+or --embedding image=<model>. Use --embedding image=off to skip images.
 
 FTS options:
   --fts-lang <name>                  Built-in language or user-defined preset; list with fts langs
@@ -1049,7 +1054,8 @@ Supported embedding models:
 
 Local models are downloaded to the model cache on first use. Remote models
 require provider credentials plus --allow-remote or a Workspace authorization.
-Use --embedding image=qwen/qwen3-vl-embedding to set the image model.
+Use --embedding qwen/qwen3-vl-embedding for text, code and images, or
+--embedding image=qwen/qwen3-vl-embedding to set just the image model.
 
 Existing indexes keep their stored models. See zg --help environment for
 new-index model selection and runtime precedence.";

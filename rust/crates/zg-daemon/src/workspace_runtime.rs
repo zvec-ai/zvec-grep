@@ -35,7 +35,7 @@ use zg_host_native::{
 
 use crate::job_scheduler::{
     IndexExecutor, IndexJobScheduler, IndexJobSnapshot, JobReason, JobState, SchedulerConfig,
-    SchedulerError, SchedulerSnapshot,
+    SchedulerError, SchedulerSnapshot, has_selection_update,
 };
 mod lifecycle;
 use lifecycle::{RuntimeActivity, RuntimeLifecycle};
@@ -373,9 +373,7 @@ impl WorkspaceRuntimeManager {
         let canonical_root = canonical_root(options.root.as_deref())?;
         options.root = Some(canonical_root.clone());
         let runtime = self.runtime(canonical_root, &options)?;
-        let reconfigure = options.reset_paths
-            || options.image_embedding.is_some()
-            || options.scan != ScanRulesUpdate::default();
+        let reconfigure = has_selection_update(&options);
         let template = index_template(&options);
         runtime.require_reconciliation();
         let target_revision = runtime.dirty_revision.load(Ordering::Acquire);
@@ -1499,6 +1497,7 @@ fn index_template(options: &IndexOptions) -> IndexOptions {
     template.fts = None;
     template.auto_code_filter = None;
     template.embedding = None;
+    template.text_embedding = None;
     template.image_embedding = None;
     template.embedding_default = None;
     template
@@ -1606,6 +1605,7 @@ mod tests {
 
         let template = super::index_template(&IndexOptions {
             auto_code_filter: Some(false),
+            text_embedding: Some("default".into()),
             image_embedding: Some("qwen/qwen3-vl-embedding".into()),
             api_key: Some("one-operation-key".into()),
             endpoint: Some("https://example.test/embeddings".into()),
@@ -1635,6 +1635,7 @@ mod tests {
         assert!(template.api_key.is_none());
         assert!(template.endpoint.is_none());
         assert!(template.embedding.is_none());
+        assert!(template.text_embedding.is_none());
         assert!(template.image_embedding.is_none());
         assert!(template.embedding_default.is_none());
         assert!(template.auto_code_filter.is_none());

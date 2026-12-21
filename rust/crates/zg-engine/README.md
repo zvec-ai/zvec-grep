@@ -125,19 +125,34 @@ Embedding vectors are stored as IEEE binary16. The engine keeps embeddings and q
 
 ### Embedding models
 
-Documents and code share the `text` collection and its embedding model.
-Image indexing is opt-in, even if the text model accepts images. For example,
-to use local text embeddings and remote image embeddings on a new workspace, run
+Documents and code share the `text` collection. Images use a separate
+`image` collection. Each inherits `--embedding MODEL` when the model supports
+it. Without that flag, zg uses the saved default, `ZVEC_GREP_EMBEDDING`,
+the configured default or an automatic local choice, in that order. The
+automatic local models index only text and code.
+
+On a new workspace, use a single model for both collections or override one.
 
 ```sh
+# Share a multimodal model
+zg --index --embedding qwen/qwen3-vl-embedding
+
+# Keep text and code local
+zg --index --embedding qwen/qwen3-vl-embedding --embedding text=local/potion-code-16m-v2
+
+# Assign a model specifically to images
 zg --index --embedding local/potion-code-16m-v2 --embedding image=qwen/qwen3-vl-embedding
 ```
 
-The `image` collection supports static PNG, JPEG and WebP files up to 10 MiB
-and 40 megapixels, with at most 16,384 pixels per side. The index retains
-original bytes, including embedded metadata. Changing models, enabling or
-disabling images (`--embedding image=off`), or changing the index format
-requires `zg --index --rebuild` for an existing index.
+Overrides persist when omitted. Use `--embedding text=default` or
+`--embedding image=default` to resume inheritance. Use `--embedding image=off`
+to keep images disabled. Changing the effective model of a collection,
+enabling or disabling images, or changing the index format requires
+`zg --index --rebuild`.
+
+The index retains the original bytes of static PNG, JPEG and WebP files,
+including embedded metadata. Limits are 10 MiB, 40 megapixels and 16,384
+pixels per side.
 
 Use `zg "red bicycle" --kind image` to search by description or
 `zg --input bike.jpg` to search by example. Without `--kind`, vector queries
@@ -236,7 +251,8 @@ For llama.cpp, C is the concurrent context limit on CPU, Metal and CUDA:
 The public [authorization module](src/authorization.rs) supports consent
 preflight independently of engine operations. Inspecting or granting consent
 does not load models or send remote requests. Preflight may read the index
-and scan for pending images to identify which destinations need consent.
+and inspect changed files. Indexing skips the prompt when there is nothing
+to embed. A remote query still needs permission to send its input.
 Text-only grants do not cover image uploads. To approve both text and image
 uploads to the vision model for the workspace, run
 

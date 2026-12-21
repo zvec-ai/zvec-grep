@@ -99,10 +99,13 @@ pub(crate) struct IndexDescriptor {
     embedding_configs: BTreeMap<String, ModelConfig<EncryptedApiKey>>,
     embedding_routes: BTreeMap<ContentKind, EmbeddingModelInfo>,
     default_embedding_model: EmbeddingModelInfo,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    image_disabled: bool,
     graph: bool,
 }
 
 impl IndexDescriptor {
+    #[cfg(test)]
     pub(crate) fn new(
         fts: FtsConfig,
         embedding_configs: BTreeMap<String, ModelConfig<EncryptedApiKey>>,
@@ -110,12 +113,31 @@ impl IndexDescriptor {
         default_embedding_model: EmbeddingModelInfo,
         graph: bool,
     ) -> EngineResult<Self> {
+        Self::with_routes(
+            fts,
+            embedding_configs,
+            embedding_routes,
+            default_embedding_model,
+            graph,
+            false,
+        )
+    }
+
+    pub(crate) fn with_routes(
+        fts: FtsConfig,
+        embedding_configs: BTreeMap<String, ModelConfig<EncryptedApiKey>>,
+        embedding_routes: BTreeMap<ContentKind, EmbeddingModelInfo>,
+        default_embedding_model: EmbeddingModelInfo,
+        graph: bool,
+        image_disabled: bool,
+    ) -> EngineResult<Self> {
         fts.validate()?;
         let descriptor = Self {
             fts,
             embedding_configs,
             embedding_routes,
             default_embedding_model,
+            image_disabled,
             graph,
         };
         descriptor.validate_embedding_config()?;
@@ -124,6 +146,10 @@ impl IndexDescriptor {
 
     pub(crate) fn fts(&self) -> FtsConfig {
         self.fts.clone()
+    }
+
+    pub(crate) fn embedding_configs(&self) -> &BTreeMap<String, ModelConfig<EncryptedApiKey>> {
+        &self.embedding_configs
     }
 
     pub(crate) fn embedding_config(
@@ -141,18 +167,30 @@ impl IndexDescriptor {
         &self.embedding_routes
     }
 
+    pub(crate) fn image_disabled(&self) -> bool {
+        self.image_disabled
+    }
+
+    pub(crate) fn text_embedding_model(&self) -> &EmbeddingModelInfo {
+        self.embedding_routes
+            .get(&ContentKind::Text)
+            .unwrap_or(&self.default_embedding_model)
+    }
+
     pub(crate) fn embedding_model_for(&self, kind: ContentKind) -> Option<&EmbeddingModelInfo> {
-        if kind == ContentKind::Image {
-            return self.embedding_routes.get(&kind);
-        }
-        self.default_embedding_model
-            .model()
-            .supports_content(kind)
-            .then_some(&self.default_embedding_model)
+        let model = match kind {
+            ContentKind::Text | ContentKind::Code => self.text_embedding_model(),
+            ContentKind::Image if self.image_disabled => return None,
+            ContentKind::Image => self
+                .embedding_routes
+                .get(&kind)
+                .unwrap_or(&self.default_embedding_model),
+        };
+        model.model().supports_content(kind).then_some(model)
     }
 
     pub(crate) fn content_indexes(&self) -> Vec<ContentIndex> {
-        let mut indexes = vec![ContentIndex::text(self.default_embedding_model.clone())];
+        let mut indexes = vec![ContentIndex::text(self.text_embedding_model().clone())];
         if let Some(embedding) = self.embedding_model_for(ContentKind::Image) {
             indexes.push(ContentIndex {
                 kind: CollectionKind::Image,
@@ -164,7 +202,9 @@ impl IndexDescriptor {
 
     pub(crate) fn embeddings(&self) -> Vec<&EmbeddingModelInfo> {
         let mut models = BTreeMap::new();
-        for embedding in self.configured_models() {
+        for embedding in std::iter::once(self.text_embedding_model())
+            .chain(self.embedding_model_for(ContentKind::Image))
+        {
             models
                 .entry(embedding.model().reference())
                 .or_insert(embedding);
@@ -207,16 +247,19 @@ impl<'de> Deserialize<'de> for IndexDescriptor {
             #[serde(default, deserialize_with = "deserialize_embedding_map")]
             embedding_routes: BTreeMap<ContentKind, EmbeddingModelInfo>,
             default_embedding_model: EmbeddingModelInfo,
+            #[serde(default)]
+            image_disabled: bool,
             graph: bool,
         }
 
         let fields = Fields::deserialize(deserializer)?;
-        Self::new(
+        Self::with_routes(
             fields.fts,
             fields.embedding_configs,
             fields.embedding_routes,
             fields.default_embedding_model,
             fields.graph,
+            fields.image_disabled,
         )
         .map_err(serde::de::Error::custom)
     }
@@ -260,29 +303,37 @@ mod tests {
     }
 
     #[test]
-    fn only_explicit_images_create_a_second_collection() {
+    fn collections_inherit_capabilities_and_compare_effective_models() {
         let mut index = descriptor([]);
         index.default_embedding_model = embedding("vision", [Text, Code, Image]);
-        assert_eq!(
-            index.embedding_model_for(Code),
-            index.embedding_model_for(Text)
-        );
-        assert_eq!(index.embedding_model_for(Image), None);
-        assert_eq!(index.content_indexes().len(), 1);
-        let mut routed = index.clone();
-        routed
-            .embedding_routes
-            .insert(Image, index.default_embedding_model.clone());
-        assert_eq!(routed.content_indexes().len(), 2);
-        assert_eq!(routed.embeddings().len(), 1);
-        assert!(index.ensure_index_compatible(&routed).is_err());
-        for kind in [Text, Code] {
-            let mut invalid = index.clone();
-            invalid
+        assert_eq!(index.content_indexes().len(), 2);
+        assert_eq!(index.embeddings().len(), 1);
+        let mut pinned = index.clone();
+        for kind in [Text, Image] {
+            pinned
                 .embedding_routes
                 .insert(kind, index.default_embedding_model.clone());
-            assert!(invalid.validate_embedding_config().is_err());
         }
+        pinned.validate_embedding_config().expect("valid overrides");
+        pinned.default_embedding_model = embedding("unused", [Text, Code]);
+        index
+            .ensure_index_compatible(&pinned)
+            .expect("unchanged models");
+        assert_eq!(pinned.embeddings().len(), 1);
+        assert_eq!(
+            pinned.embedding_model_for(Code),
+            index.embedding_model_for(Text)
+        );
+
+        index.image_disabled = true;
+        assert_eq!(index.content_indexes().len(), 1);
+        assert!(index.ensure_index_compatible(&pinned).is_err());
+        pinned.image_disabled = true;
+        assert!(pinned.validate_embedding_config().is_err());
+        index
+            .embedding_routes
+            .insert(Code, index.default_embedding_model.clone());
+        assert!(index.validate_embedding_config().is_err());
     }
 
     #[test]

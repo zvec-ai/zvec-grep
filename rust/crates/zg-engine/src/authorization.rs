@@ -6,8 +6,9 @@
 
 use crate::{
     EngineError,
-    domain::{Workspace, WorkspaceLayout},
+    domain::{CollectionKind, Workspace, WorkspaceLayout},
     models::{EmbeddingCatalogEntry, get_embedding_model_catalog_entry},
+    pipelines::indexing::{pipeline::PendingEmbeddings, service},
     utils::{
         atomic_write, current_username, directory_exists, ensure_directory, file_exists,
         resolve_directory, sync_directory,
@@ -19,6 +20,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeSet,
     env, fs,
     path::{Path, PathBuf},
 };
@@ -77,39 +79,60 @@ pub fn index_authorizations(
         crate::workspace::location::candidate(&requested_root, options.index_dir.as_deref())?;
     let existing =
         inspect_workspace_manifest(&requested_root, &layout)?.into_workspace(options.rebuild)?;
-    authorizations_for_manifest(options, &requested_root, existing.as_ref())
+    let (targets, _) = pending_authorizations(
+        options,
+        &requested_root,
+        existing.as_ref(),
+        BTreeSet::new(),
+        None,
+    )?;
+    // An image grant also covers text sent to the same destination.
+    if let [text, image] = &targets[..]
+        && text.model == image.model
+        && text.endpoint == image.endpoint
+    {
+        return Ok(vec![image.clone()]);
+    }
+    Ok(targets)
 }
 
-fn authorizations_for_manifest(
+/// Keep text and image permissions separate until the scan has determined
+/// which kinds will actually leave the workspace.
+fn pending_authorizations(
     options: &crate::api::index::IndexOptions,
     root: &Path,
     existing: Option<&Workspace>,
-) -> Result<Vec<IndexAuthorization>, EngineError> {
-    use crate::pipelines::indexing::{embedding_policy, service};
-    let text =
-        embedding_policy::configured_selection(existing, options)?.map(|selection| selection.model);
-    let image = service::image_reference(existing, options);
+    mut wanted: BTreeSet<CollectionKind>,
+    waiting: Option<&crate::api::context::ContextOptions>,
+) -> Result<(Vec<IndexAuthorization>, PendingEmbeddings), EngineError> {
+    let models = service::effective_models(existing, options)?;
     let mut targets = Vec::new();
-    if let Some(model) = image.as_ref() {
-        service::validate_image_destination(options, text.as_deref(), model)?;
-        let mut image_options = options.clone();
-        if Some(model) != text.as_ref() {
-            image_options.embedding = None;
-        }
-        if let Some(target) =
-            authorization_for_model(&image_options, root, existing, model.clone(), true)?
-            && service::has_pending_images(existing, options)?
+    for (kind, model) in [
+        (CollectionKind::Text, &models.text),
+        (CollectionKind::Image, &models.image),
+    ] {
+        if let Some(model) = model
+            && let Some(target) = authorization_for_model(
+                options,
+                root,
+                existing,
+                model.clone(),
+                kind == CollectionKind::Image,
+            )?
         {
-            targets.push(target);
+            wanted.insert(kind);
+            targets.push((kind, target));
         }
     }
-    if let Some(model) = text
-        && !targets.iter().any(|target| target.model == model)
-        && let Some(target) = authorization_for_model(options, root, existing, model, false)?
-    {
-        targets.insert(0, target);
+    if wanted.is_empty() {
+        return Ok((Vec::new(), PendingEmbeddings::default()));
     }
-    Ok(targets)
+    let pending = service::pending_embeddings(existing, options, &models, &wanted, waiting)?;
+    let targets = targets
+        .into_iter()
+        .filter_map(|(kind, target)| pending.kinds.contains(&kind).then_some(target))
+        .collect();
+    Ok((targets, pending))
 }
 
 fn authorization_for_model(
@@ -126,6 +149,7 @@ fn authorization_for_model(
         options
             .embedding
             .as_ref()
+            .filter(|embedding| embedding.reference == model)
             .and_then(|embedding| embedding.endpoint.as_deref())
     });
     let http = crate::config::resolve_http_model(
@@ -238,81 +262,112 @@ pub fn query_authorizations(
     if options.allow_remote {
         return Ok(Vec::new());
     }
-    let mut authorizations = Vec::new();
-    if input.uses_vectors() {
-        let request = IndexOptions {
-            root: Some(root.clone()),
-            endpoint: options.endpoint.clone(),
-            authorized_remote: options.authorized_remote.clone(),
-            ..IndexOptions::default()
-        };
-        let mut seen = std::collections::BTreeSet::new();
-        let mut populated = None;
-        for table in &targets {
-            let model = table.embedding.model().reference();
-            if !seen.insert(model.clone()) || table.embedding.model().provider() == "local" {
-                continue;
-            }
-            let image = options.query_image.is_some();
-            if let Some(target) =
-                authorization_for_model(&request, &root, Some(&manifest), model.clone(), image)?
-            {
-                // A wait refresh may add new images after disclosure. For a
-                // published snapshot, use exactly the same filters as retrieval.
-                if !options.waits_for_refresh() && (index.content_indexes().len() > 1 || image) {
-                    if populated.is_none() {
-                        populated =
-                            crate::storage::IndexStore::inspect_published(&layout, |store| {
-                                populated_targets(manifest.source_root(), store, options, &targets)
-                            })?;
-                    }
-                    if let Some(kinds) = &populated
-                        && !targets.iter().any(|t| {
-                            kinds.contains(&t.kind) && t.embedding.model().reference() == model
-                        })
-                    {
-                        continue;
-                    }
-                }
-                authorizations.push(QueryAuthorization {
-                    target,
-                    query_text: !image,
-                    query_image: image,
-                    workspace_images: false,
-                    workspace_content: false,
-                });
-            }
-        }
-    }
-    if refresh {
+    let mut authorizations = if input.uses_vectors() {
+        query_input_authorizations(options, &root, &manifest, &targets)?
+    } else {
+        Vec::new()
+    };
+    let (workspace, pending) = if refresh {
         let request = IndexOptions {
             root: Some(root.clone()),
             authorized_remote: options.refresh_authorizations().to_vec(),
+            signal: options.signal.clone(),
             ..IndexOptions::default()
         };
-        for target in authorizations_for_manifest(&request, &root, Some(&manifest))? {
-            merge_refresh_target(
-                &mut authorizations,
+        let waiting = options.waits_for_refresh() && !authorizations.is_empty();
+        let wanted = targets
+            .iter()
+            .filter(|table| {
+                waiting
+                    && authorizations
+                        .iter()
+                        .any(|auth| auth.target.model == table.embedding.model().reference())
+            })
+            .map(|table| table.kind)
+            .collect();
+        pending_authorizations(
+            &request,
+            &root,
+            Some(&manifest),
+            wanted,
+            waiting.then_some(options),
+        )?
+    } else {
+        (Vec::new(), PendingEmbeddings::default())
+    };
+    // Waiting queries see replacements and deletions. Background queries only
+    // search the published snapshot. Execution checks consent again if busy.
+    if !authorizations.is_empty()
+        && let Some(mut populated) =
+            crate::storage::IndexStore::inspect_published(&layout, |store| {
+                populated_targets(
+                    manifest.source_root(),
+                    store,
+                    options,
+                    &targets,
+                    &pending.replaced_files,
+                )
+            })?
+    {
+        populated.extend(pending.query_kinds);
+        authorizations.retain(|auth| {
+            targets.iter().any(|table| {
+                populated.contains(&table.kind)
+                    && auth.target.model == table.embedding.model().reference()
+            })
+        });
+    }
+    for target in workspace {
+        merge_refresh_target(&mut authorizations, target);
+    }
+    Ok(authorizations)
+}
+
+fn query_input_authorizations(
+    options: &crate::api::context::ContextOptions,
+    root: &Path,
+    manifest: &Workspace,
+    targets: &[crate::domain::ContentIndex],
+) -> Result<Vec<QueryAuthorization>, EngineError> {
+    use crate::api::index::IndexOptions;
+    let mut authorizations = Vec::new();
+
+    let request = IndexOptions {
+        root: Some(root.to_owned()),
+        endpoint: options.endpoint.clone(),
+        authorized_remote: options.authorized_remote.clone(),
+        ..IndexOptions::default()
+    };
+    let mut seen = BTreeSet::new();
+    for table in targets {
+        let model = table.embedding.model().reference();
+        if !seen.insert(model.clone()) || table.embedding.model().provider() == "local" {
+            continue;
+        }
+        let image = options.query_image.is_some();
+        if let Some(target) = authorization_for_model(&request, root, Some(manifest), model, image)?
+        {
+            authorizations.push(QueryAuthorization {
                 target,
-                &index.default_embedding_model().model().reference(),
-            );
+                query_text: !image,
+                query_image: image,
+                workspace_images: false,
+                workspace_content: false,
+            });
         }
     }
     Ok(authorizations)
 }
 
-fn merge_refresh_target(
-    authorizations: &mut Vec<QueryAuthorization>,
-    target: IndexAuthorization,
-    text_model: &str,
-) {
-    let workspace_content = target.model == text_model;
+fn merge_refresh_target(authorizations: &mut Vec<QueryAuthorization>, target: IndexAuthorization) {
+    // As for --index, workspace image consent also authorizes text at this
+    // destination. Query input permissions remain separate.
     let workspace_images = target.images;
     if let Some(previous) = authorizations
         .iter_mut()
         .find(|item| item.target.model == target.model && item.target.endpoint == target.endpoint)
     {
-        previous.workspace_content |= workspace_content;
+        previous.workspace_content = true;
         previous.workspace_images |= workspace_images;
         previous.target.images |= workspace_images;
     } else {
@@ -320,7 +375,7 @@ fn merge_refresh_target(
             target,
             query_text: false,
             query_image: false,
-            workspace_content,
+            workspace_content: true,
             workspace_images,
         });
     }
@@ -532,7 +587,7 @@ pub fn grant(
             manifest
                 .as_ref()
                 .and_then(|m| m.index().descriptor())
-                .map(crate::domain::IndexDescriptor::default_embedding_model)
+                .map(crate::domain::IndexDescriptor::text_embedding_model)
                 .map(|e| e.model().reference())
         })
         .or_else(|| {
@@ -1334,6 +1389,7 @@ mod tests {
     #[test]
     fn single_model_discloses_one_remote_destination() {
         let directory = tempfile::tempdir().expect("workspace");
+        fs::write(directory.path().join("app.rs"), "fn main() {}").expect("code");
         let spec = |reference: &str, endpoint: &str| EmbeddingModelSpec {
             reference: reference.into(),
             revision: None,
@@ -1414,21 +1470,14 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn query_disclosure_uses_index_destination_and_actual_refresh_policy() {
-        use crate::api::context::{
-            ContextOptions,
-            options::{ContextRoute, ContextRouteMode, RefreshPolicy},
-        };
-        let directory = tempfile::tempdir().expect("workspace");
+    async fn empty_remote_index(root: &Path, model: &str) {
         let engine = crate::ZvecGrep::new();
         engine
             .index(IndexOptions {
-                root: Some(directory.path().into()),
-                allow_remote: true,
+                root: Some(root.into()),
                 api_key: Some("test-key".into()),
                 embedding: Some(EmbeddingModelSpec {
-                    reference: "qwen/text-embedding-v4".into(),
+                    reference: model.into(),
                     revision: None,
                     cache_dir: None,
                     endpoint: None,
@@ -1440,20 +1489,42 @@ mod tests {
             .await
             .expect("empty index without network");
         engine.close();
+    }
+
+    #[tokio::test]
+    async fn query_disclosure_uses_index_destination_and_actual_refresh_policy() {
+        use crate::api::context::{
+            ContextOptions,
+            options::{ContextRoute, ContextRouteMode, RefreshPolicy},
+        };
+        let directory = tempfile::tempdir().expect("workspace");
+        empty_remote_index(directory.path(), "qwen/text-embedding-v4").await;
         let manifest = directory.path().join(".zvec-grep/manifest.json");
         let before = fs::read(&manifest).expect("manifest");
         let child = directory.path().join("docs");
         fs::create_dir(&child).expect("child directory");
         let mut request = ContextOptions {
-            root: Some(child),
+            root: Some(child.clone()),
             query: Some("bookstore".into()),
             refresh: Some(RefreshPolicy::Off),
             ..ContextOptions::default()
         };
+        assert!(
+            query_authorization(&request)
+                .expect("empty query")
+                .is_none()
+        );
+        fs::write(child.join("new.md"), "bookstore").expect("pending text");
+        assert!(
+            query_authorization(&request)
+                .expect("refresh off")
+                .is_none()
+        );
+        request.refresh = Some(RefreshPolicy::Wait);
         let plan = query_authorization(&request)
             .expect("preflight")
             .expect("consent");
-        assert!(plan.query_text && !plan.workspace_content);
+        assert!(plan.query_text && plan.workspace_content);
         assert_eq!(
             plan.target.root,
             fs::canonicalize(directory.path()).expect("root")
@@ -1467,12 +1538,11 @@ mod tests {
                 .exists()
         );
         request.refresh = Some(RefreshPolicy::Background);
-        assert!(
-            query_authorization(&request)
-                .expect("background")
-                .expect("consent")
-                .workspace_content
-        );
+        let background = query_authorization(&request)
+            .expect("background")
+            .expect("consent");
+        assert!(background.workspace_content && !background.query_text);
+        request.refresh = Some(RefreshPolicy::Wait);
         request.endpoint = Some("https://temporary.test/embeddings".into());
         let plans = query_authorizations(&request).expect("separate query and refresh consent");
         assert_eq!(plans.len(), 2);
@@ -1512,7 +1582,66 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn index_preflight_does_not_read_ignore_dependencies() {
+    async fn shared_vision_model_keeps_refresh_and_query_permissions_separate() {
+        use crate::api::context::{
+            ContextOptions,
+            options::{QueryImage, RefreshPolicy},
+        };
+        let directory = tempfile::tempdir().expect("workspace");
+        let root = directory.path();
+        empty_remote_index(root, "qwen/qwen3-vl-embedding").await;
+
+        let photo = root.join("photo.png");
+        image::RgbImage::new(2, 2).save(&photo).expect("image");
+        let mut request = ContextOptions {
+            root: Some(root.into()),
+            query: Some("search".into()),
+            refresh: Some(RefreshPolicy::Wait),
+            ..ContextOptions::default()
+        };
+        let plan = |options: &ContextOptions| {
+            let plans = query_authorizations(options).expect("preflight");
+            assert_eq!(plans.len(), 1, "{plans:?}");
+            plans.into_iter().next().expect("shared destination")
+        };
+        let image = plan(&request);
+        assert!(image.query_text && image.workspace_images && image.target.images);
+        assert!(image.workspace_content && !image.query_image);
+
+        request.target_kinds = vec![CollectionKind::Text];
+        let filtered = plan(&request);
+        assert!(filtered.workspace_images && filtered.workspace_content && !filtered.query_text);
+        request.target_kinds.clear();
+        request.filter.globs = vec![crate::domain::GlobRule::from("*.rs")];
+        let filtered = plan(&request);
+        assert!(filtered.workspace_images && filtered.workspace_content && !filtered.query_text);
+
+        fs::write(root.join("main.rs"), "fn main() {}").expect("code");
+        let both = plan(&request);
+        assert!(both.workspace_images && both.workspace_content && both.query_text);
+        let mut approved = request.clone();
+        approved.authorize_once(&both);
+        assert!(
+            query_authorizations(&approved)
+                .expect("one-time grant")
+                .is_empty()
+        );
+        approved.query = None;
+        approved.query_image = Some(QueryImage::Path {
+            path: photo.clone(),
+        });
+        let changed_input = plan(&approved);
+        assert!(changed_input.query_image && !changed_input.query_text);
+        assert!(!changed_input.workspace_content && !changed_input.workspace_images);
+
+        fs::remove_file(photo).expect("remove pending image");
+        let code = plan(&request);
+        assert!(code.query_text && code.workspace_content);
+        assert!(!code.workspace_images && !code.target.images);
+    }
+
+    #[tokio::test]
+    async fn index_preflight_respects_saved_and_requested_ignore_rules() {
         let directory = tempfile::tempdir().expect("fixture");
         let root = directory.path().join("source");
         fs::create_dir(&root).expect("source");
@@ -1543,19 +1672,24 @@ mod tests {
         engine.close();
         let manifest = root.join(".zvec-grep/manifest.json");
         let before = fs::read(&manifest).expect("manifest");
-        fs::remove_file(&ignored).expect("remove external dependency");
+        fs::write(&ignored, "README.md\n").expect("update external ignore");
+        fs::write(root.join("README.md"), "guide").expect("new source");
         let mut request = IndexOptions {
             root: Some(root.clone()),
             ..IndexOptions::default()
         };
-        let plans = index_authorizations(&request).expect("metadata does not read ignore files");
+        assert!(
+            index_authorizations(&request)
+                .expect("ignored source")
+                .is_empty()
+        );
+        request.changes = vec![crate::api::index::options::WorkspaceChange::Upsert(
+            "elsewhere.rs".into(),
+        )];
+        request.reset_paths = true;
+        let plans = index_authorizations(&request).expect("reset preflight");
         assert_eq!(plans.len(), 1);
         assert_eq!(plans[0].endpoint_host, "provider.test");
-        request.reset_paths = true;
-        assert_eq!(
-            index_authorizations(&request).expect("reset preflight"),
-            plans
-        );
         request.reset_paths = false;
         let replacement = root.join("new.ignore");
         fs::write(&replacement, "*.tmp\n").expect("replacement");
@@ -1632,6 +1766,7 @@ mod tests {
         };
         let original = directory.join("original");
         fs::create_dir(&original).expect("source directory");
+        fs::write(original.join("source.md"), "document").expect("source");
         let endpoint = "https://provider.test/embeddings";
         grant(&original, Some("qwen/text-embedding-v4"), Some(endpoint)).expect("original consent");
         let moved = directory.join("moved");
@@ -1675,6 +1810,7 @@ mod tests {
         let directory = tempfile::tempdir().expect("workspace");
         let layout = WorkspaceLayout::new(directory.path()).expect("layout");
         let active = remote_workspace(layout.clone(), "https://active.test/embeddings");
+        fs::write(directory.path().join("note.md"), "note").expect("source");
         fs::create_dir_all(active.layout().index_dir()).expect("active generation");
         write_workspace_manifest(active.layout().manifest_path(), &active).expect("write active");
         let target = remote_workspace(layout, "https://staging.test/embeddings");
@@ -1715,6 +1851,7 @@ mod tests {
     #[test]
     fn index_disclosure_matches_destination_without_creating_state() {
         let directory = tempfile::tempdir().expect("workspace");
+        fs::write(directory.path().join("note.md"), "note").expect("source");
         let mut options = IndexOptions {
             root: Some(directory.path().into()),
             embedding: Some(EmbeddingModelSpec {
@@ -1755,6 +1892,7 @@ mod tests {
         ) else {
             return;
         };
+        fs::write(root.join("note.md"), "note").expect("source");
         for (endpoint, expected) in [
             ("https://provider.test/v1/embeddings", "provider.test"),
             ("https://provider.test:443/v1/embeddings", "provider.test"),
@@ -1816,6 +1954,7 @@ mod tests {
         let before = fs::read(&parent_manifest).expect("parent manifest");
         let mut unapproved = parent_options;
         unapproved.allow_remote = false;
+        fs::write(root.join("parent.md"), "parent").expect("parent source");
         let parent_target = index_authorization(&unapproved)
             .expect("parent plan")
             .expect("parent consent");
@@ -1823,6 +1962,7 @@ mod tests {
 
         let child = root.join("sub");
         fs::create_dir(&child).expect("child directory");
+        fs::write(child.join("child.md"), "child").expect("child source");
         let mut options = IndexOptions {
             root: Some(child.clone()),
             ..unapproved.clone()

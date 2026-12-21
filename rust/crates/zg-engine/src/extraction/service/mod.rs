@@ -3,7 +3,9 @@
 //! are available.
 use super::{
     ChunkOptions, ExtractionOutput, TextSource,
-    extractors::pdf::{PdfExtractionPort, PdfExtractionService, PdfMarkdownSource},
+    extractors::pdf::{
+        PdfExtractionError, PdfExtractionPort, PdfExtractionService, PdfMarkdownSource,
+    },
 };
 use crate::{
     EngineError, ErrorReport,
@@ -17,6 +19,31 @@ use tokio_util::sync::CancellationToken;
 /// Whether file preparation supports the detected formats.
 pub(crate) fn supports(formats: &[FileFormat]) -> bool {
     source_kind(formats).is_some()
+}
+
+/// Preview searchable content for consent without rendering PDF pages, loading
+/// layout models, or collecting the file graph.
+pub(crate) fn preview_fragments(
+    path: &SourcePath,
+    formats: &[FileFormat],
+    bytes: Vec<u8>,
+    signal: &CancellationToken,
+) -> Result<Vec<super::ExtractedEntity>, EngineError> {
+    let source = match source_kind(formats) {
+        Some(SourceKind::Text) => prepare_text(path, formats, bytes)?,
+        Some(SourceKind::Image(format)) => prepare_image(format, bytes)?,
+        Some(SourceKind::Pdf) => Some(PreparedSource::Pdf(
+            super::extractors::pdf::native_text(&bytes, signal)
+                .map_err(PdfExtractionError::into_engine_error)?,
+        )),
+        None => None,
+    };
+    let Some(source) = source else {
+        return Ok(Vec::new());
+    };
+    Ok(source
+        .extract(path, formats, ChunkOptions::default(), false)?
+        .fragments)
 }
 
 pub(crate) struct ExtractionService {

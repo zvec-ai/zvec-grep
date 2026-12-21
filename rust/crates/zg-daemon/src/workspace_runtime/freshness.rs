@@ -5,13 +5,10 @@ use std::{collections::HashMap, path::Path, sync::atomic::Ordering};
 use futures::FutureExt;
 use uuid::Uuid;
 
-use super::{
-    ContextResult, IndexOptions, RuntimeActivity, ScanRulesUpdate, WorkspaceRuntime,
-    WorkspaceWatch, lock,
-};
+use super::{ContextResult, IndexOptions, RuntimeActivity, WorkspaceRuntime, WorkspaceWatch, lock};
 use crate::job_scheduler::{
     IndexJobCompletion, IndexJobScheduler, JobReason, JobState, SchedulerError,
-    SubmitIndexJobResult,
+    SubmitIndexJobResult, has_selection_update,
 };
 
 pub(super) struct Freshness {
@@ -191,9 +188,7 @@ impl WorkspaceRuntime {
         let mut state = lock(&self.freshness);
         let full = options.changes.is_empty()
             || options.changes.contains(&super::IndexChange::Rescan)
-            || options.reset_paths
-            || options.image_embedding.is_some()
-            || options.scan != ScanRulesUpdate::default();
+            || has_selection_update(&options);
         let revision = self.dirty_revision.load(Ordering::Acquire);
         let full_epoch = (reason == JobReason::Watch && full).then_some(state.required_epoch);
         let submitted = match scheduler.submit(self.canonical_root.clone(), options, reason) {

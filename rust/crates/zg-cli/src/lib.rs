@@ -752,8 +752,8 @@ pub struct IndexArgs {
     pub color: Option<ColorMode>,
     #[arg(long, env = "ZVEC_GREP_HOME")]
     pub home: Option<PathBuf>,
-    /// Text model or image model assignment.
-    #[arg(long, value_name = "MODEL|image=MODEL")]
+    /// Default model or per-collection override. Repeat once per setting.
+    #[arg(long, value_name = "MODEL|text=MODEL|image=MODEL")]
     pub embedding: Vec<String>,
     #[arg(long = "model-cache")]
     pub model_cache: Option<PathBuf>,
@@ -1813,16 +1813,23 @@ fn parse_revision(value: &str) -> Result<String, String> {
     Ok(value.to_owned())
 }
 
-fn embedding_models(values: Vec<String>) -> Result<(Option<String>, Option<String>), CliError> {
-    let mut text = None;
-    let mut image = None;
+#[derive(Default)]
+struct EmbeddingModels {
+    default: Option<String>,
+    text: Option<String>,
+    image: Option<String>,
+}
+
+fn embedding_models(values: Vec<String>) -> Result<EmbeddingModels, CliError> {
+    let mut models = EmbeddingModels::default();
     for value in values {
         let (target, model) = match value.split_once('=') {
-            None => (&mut text, value.as_str()),
-            Some(("image", model)) => (&mut image, model),
+            None => (&mut models.default, value.as_str()),
+            Some(("text", model)) if model.trim() != "off" => (&mut models.text, model),
+            Some(("image", model)) => (&mut models.image, model),
             Some(_) => {
                 return Err(CliError::InvalidEmbedding(
-                    "expected MODEL, image=MODEL or image=off".into(),
+                    "expected MODEL, text=MODEL|default or image=MODEL|default|off".into(),
                 ));
             }
         };
@@ -1833,11 +1840,11 @@ fn embedding_models(values: Vec<String>) -> Result<(Option<String>, Option<Strin
         }
         if target.replace(model.trim().to_owned()).is_some() {
             return Err(CliError::InvalidEmbedding(
-                "set each collection's model at most once".into(),
+                "set the default and each collection's model at most once".into(),
             ));
         }
     }
-    Ok((text, image))
+    Ok(models)
 }
 
 fn index_plan(mut args: IndexArgs, current_dir: &Path) -> Result<CliPlan, CliError> {
@@ -1897,8 +1904,8 @@ fn index_plan(mut args: IndexArgs, current_dir: &Path) -> Result<CliPlan, CliErr
             .map(|path| resolve_from(current_dir, Some(&path)))
             .collect()
     });
-    let (text_embedding, image_embedding) = embedding_models(args.embedding)?;
-    let embedding = text_embedding.map(|reference| EmbeddingModelSpec {
+    let models = embedding_models(args.embedding)?;
+    let embedding = models.default.map(|reference| EmbeddingModelSpec {
         reference,
         revision: None,
         cache_dir: args.model_cache.clone(),
@@ -1921,7 +1928,8 @@ fn index_plan(mut args: IndexArgs, current_dir: &Path) -> Result<CliPlan, CliErr
             reset_paths: args.reset_paths,
             scan,
             embedding,
-            image_embedding,
+            text_embedding: models.text,
+            image_embedding: models.image,
             allow_remote: args.allow_remote,
             api_key: args.api_key,
             endpoint: args.endpoint.clone(),
@@ -3502,11 +3510,14 @@ mod tests {
     }
 
     #[test]
-    fn index_accepts_one_model_per_collection() {
+    fn index_accepts_one_default_and_one_override_per_collection() {
         for models in [
             ["one", "two"],
+            ["text=one", "text=default"],
             ["image=one", "image=off"],
             ["one", "code=two"],
+            ["one", "text=off"],
+            ["one", "text="],
             ["one", "image="],
         ] {
             let cli = Cli::try_parse_from([
@@ -3535,6 +3546,8 @@ mod tests {
             "--embedding",
             "local/potion-code-16m-v2",
             "--embedding",
+            "text=local/bekko-256-int8",
+            "--embedding",
             "image=qwen/qwen3-vl-embedding",
             "--device",
             "cpu",
@@ -3545,6 +3558,10 @@ mod tests {
         else {
             panic!("index");
         };
+        assert_eq!(
+            request.text_embedding.as_deref(),
+            Some("local/bekko-256-int8")
+        );
         assert_eq!(
             request.image_embedding.as_deref(),
             Some("qwen/qwen3-vl-embedding")
@@ -3931,24 +3948,41 @@ mod tests {
     }
 
     #[test]
-    fn image_indexing_is_configured_independently_of_the_text_model() {
-        let CliPlan::Index {
-            operation: IndexOperation::Build(text),
-            ..
-        } = plan(&["zg", "--index", "--embedding", "qwen/qwen3-vl-embedding"])
-        else {
-            panic!("index plan");
+    fn index_distinguishes_default_model_from_collection_updates() {
+        let parse = |model| {
+            let CliPlan::Index {
+                operation: IndexOperation::Build(request),
+                ..
+            } = plan(&["zg", "--index", "--embedding", model])
+            else {
+                panic!("index plan");
+            };
+            request
         };
+        let default = parse("qwen/qwen3-vl-embedding");
+        assert_eq!(
+            default.embedding.expect("default").reference,
+            "qwen/qwen3-vl-embedding"
+        );
+        assert!(default.text_embedding.is_none());
+        assert!(default.image_embedding.is_none());
+
+        let text = parse("text=qwen/qwen3-vl-embedding");
+        assert!(text.embedding.is_none());
+        assert_eq!(
+            text.text_embedding.as_deref(),
+            Some("qwen/qwen3-vl-embedding")
+        );
         assert!(text.image_embedding.is_none());
-        let CliPlan::Index {
-            operation: IndexOperation::Build(disable),
-            ..
-        } = plan(&["zg", "--index", "--embedding", "image=off"])
-        else {
-            panic!("index plan");
-        };
-        assert!(disable.embedding.is_none());
-        assert_eq!(disable.image_embedding.as_deref(), Some("off"));
+        assert_eq!(
+            parse("text=default").text_embedding.as_deref(),
+            Some("default")
+        );
+        assert_eq!(
+            parse("image=default").image_embedding.as_deref(),
+            Some("default")
+        );
+        assert_eq!(parse("image=off").image_embedding.as_deref(), Some("off"));
     }
 
     #[test]

@@ -189,6 +189,8 @@ mod tests {
         use zg_engine::api::index::embedding::{EmbeddingSelection, EmbeddingSelectionSource};
 
         let options = zg_engine::api::index::IndexOptions {
+            text_embedding: Some("qwen/qwen3-vl-embedding".into()),
+            image_embedding: Some("default".into()),
             embedding_default: Some(EmbeddingSelection {
                 model: "local/bekko-256-int8".into(),
                 source: EmbeddingSelectionSource::Automatic,
@@ -198,6 +200,8 @@ mod tests {
         };
         let wire = serde_json::to_value(DaemonCommand::Index(options.clone())).expect("request");
         assert!(wire["request"]["embedding"].is_null());
+        assert_eq!(wire["request"]["text_embedding"], "qwen/qwen3-vl-embedding");
+        assert_eq!(wire["request"]["image_embedding"], "default");
         assert_eq!(wire["request"]["embedding_default"]["source"], "automatic");
         assert_eq!(
             serde_json::from_value::<DaemonCommand>(wire).expect("request roundtrip"),

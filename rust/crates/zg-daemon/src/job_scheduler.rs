@@ -210,7 +210,7 @@ impl IndexJobScheduler {
                 || options.rebuild
                 || has_selection_update(&options)
                 || changes_graph_setting(lock(&tail.options).as_ref(), &options);
-            // FTS and image collection changes must check the saved configuration
+            // FTS and model changes must check the saved configuration
             // with their own rebuild flag, credentials and one-time grants.
             if !tail.cancellation.is_cancelled()
                 && !tail.separate_job
@@ -632,14 +632,19 @@ fn finish_job(inner: &Arc<SchedulerInner>, job: &Arc<ScheduledJob>) {
     }
 }
 
-fn requires_separate_job(options: &IndexOptions) -> bool {
-    options.fts.is_some() || options.auto_code_filter.is_some() || options.image_embedding.is_some()
+fn has_model_update(options: &IndexOptions) -> bool {
+    // A new default can also enable or disable image indexing.
+    options.embedding.is_some()
+        || options.text_embedding.is_some()
+        || options.image_embedding.is_some()
 }
 
-fn has_selection_update(options: &IndexOptions) -> bool {
-    options.reset_paths
-        || options.image_embedding.is_some()
-        || options.scan != ScanRulesUpdate::default()
+fn requires_separate_job(options: &IndexOptions) -> bool {
+    options.fts.is_some() || options.auto_code_filter.is_some() || has_model_update(options)
+}
+
+pub(crate) fn has_selection_update(options: &IndexOptions) -> bool {
+    options.reset_paths || has_model_update(options) || options.scan != ScanRulesUpdate::default()
 }
 
 fn merge_options(current: &mut Option<IndexOptions>, mut incoming: IndexOptions) {
@@ -2257,10 +2262,31 @@ mod tests {
     }
 
     #[test]
-    fn image_settings_schedule_a_separate_full_scan() {
-        for model in ["qwen/qwen3-vl-embedding", "off"] {
+    fn embedding_settings_schedule_a_separate_full_scan() {
+        use zg_engine::api::index::options::{Device, EmbeddingModelSpec};
+        let model = "qwen/qwen3-vl-embedding";
+        let default = IndexOptions {
+            embedding: Some(EmbeddingModelSpec {
+                reference: model.into(),
+                revision: None,
+                cache_dir: None,
+                endpoint: None,
+                device: Device::Auto,
+            }),
+            ..Default::default()
+        };
+        assert!(super::has_selection_update(&default));
+        assert!(super::requires_separate_job(&default));
+        for (text, image) in [
+            (Some(model), None),
+            (Some("default"), None),
+            (None, Some(model)),
+            (None, Some("default")),
+            (None, Some("off")),
+        ] {
             let update = IndexOptions {
-                image_embedding: Some(model.into()),
+                text_embedding: text.map(str::to_owned),
+                image_embedding: image.map(str::to_owned),
                 ..IndexOptions::default()
             };
             assert!(super::has_selection_update(&update));

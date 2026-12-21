@@ -815,6 +815,232 @@ async fn one_text_model_indexes_text_and_skips_images_without_embedding_them() -
     Ok(())
 }
 
+fn qwen_index_options(root: &Path, server: &EmbeddingServer, model: &str) -> IndexOptions {
+    use zg_engine::api::index::options::{Device, EmbeddingModelSpec};
+
+    IndexOptions {
+        embedding: Some(EmbeddingModelSpec {
+            reference: model.to_owned(),
+            revision: None,
+            cache_dir: None,
+            endpoint: None,
+            device: Device::Auto,
+        }),
+        endpoint: Some(format!("http://{}/embeddings", server.address)),
+        ..index_options(root)
+    }
+}
+
+#[tokio::test]
+async fn remote_consent_tracks_pending_text_and_image_inputs() -> TestResult {
+    use zg_engine::authorization::index_authorizations;
+
+    for (model, image) in [
+        ("qwen/text-embedding-v4", false),
+        ("qwen/qwen3-vl-embedding", true),
+    ] {
+        let temporary = tempdir()?;
+        let root = temporary.path();
+        let server = EmbeddingServer::start()?;
+        let engine = ZvecGrep::new();
+        let empty = IndexOptions {
+            allow_remote: false,
+            ..qwen_index_options(root, &server, model)
+        };
+        assert!(index_authorizations(&empty)?.is_empty());
+        assert_eq!(engine.index(empty).await?.files_added, 0);
+        assert_eq!(server.requests.load(Ordering::Acquire), 0);
+
+        let refresh = IndexOptions {
+            root: Some(root.to_owned()),
+            ..IndexOptions::default()
+        };
+        if image {
+            image::RgbImage::new(1, 1).save(root.join("diagram.png"))?;
+        } else {
+            fs::write(root.join("guide.txt"), "Orchard guide.")?;
+        }
+        let targets = index_authorizations(&refresh)?;
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].model, model);
+        assert_eq!(targets[0].images, image);
+        assert_eq!(server.requests.load(Ordering::Acquire), 0);
+        let indexed = engine
+            .index(IndexOptions {
+                authorized_remote: targets,
+                ..refresh.clone()
+            })
+            .await?;
+        assert_eq!((indexed.files_added, indexed.files_failed), (1, 0));
+        assert_eq!(server.inputs.load(Ordering::Acquire), 1);
+
+        assert!(index_authorizations(&refresh)?.is_empty());
+        assert_eq!(engine.index(refresh.clone()).await?.files_unchanged, 1);
+        assert_eq!(server.requests.load(Ordering::Acquire), 1);
+
+        if image {
+            image::RgbImage::new(16, 16).save(root.join("diagram.png"))?;
+        } else {
+            fs::write(root.join("guide.txt"), "Updated orchard guide.")?;
+        }
+        let targets = index_authorizations(&refresh)?;
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].model, model);
+        assert_eq!(targets[0].images, image);
+        let error = engine
+            .index(refresh)
+            .await
+            .expect_err("the previous one-time grant cannot authorize a changed file");
+        assert_eq!(error.code(), EngineError::PERMISSION_DENIED);
+        assert_eq!(server.requests.load(Ordering::Acquire), 1);
+        engine.close();
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn text_override_can_rejoin_the_vision_default_after_reopening() -> TestResult {
+    use zg_engine::api::context::options::{CollectionKind, QueryImage};
+
+    let temporary = tempdir()?;
+    let root = temporary.path();
+    let server = EmbeddingServer::start()?;
+    let diagram = root.join("diagram.png");
+    image::RgbImage::new(2, 2).save(&diagram)?;
+    let engine = ZvecGrep::new();
+    let vision = "qwen/qwen3-vl-embedding";
+    // No text yet, so the local override needs no artifact download.
+    let built = engine
+        .index(IndexOptions {
+            text_embedding: Some("local/potion-code-16m-v2".into()),
+            ..qwen_index_options(root, &server, vision)
+        })
+        .await?;
+    assert_eq!((built.files_added, built.files_failed), (1, 0));
+    assert_eq!(server.multimodal_inputs.load(Ordering::Acquire), 1);
+    engine.close();
+
+    let engine = ZvecGrep::new();
+    let info = engine.info(info_options(root)).await?;
+    let workspace = info.workspace_index.expect("workspace");
+    assert_eq!(
+        workspace.embedding.expect("text").model,
+        "potion-code-16m-v2"
+    );
+    assert_eq!(
+        workspace.image_embedding.expect("image").model,
+        "qwen3-vl-embedding"
+    );
+    let query = ContextOptions {
+        root: Some(root.to_owned()),
+        query_image: Some(QueryImage::Path { path: diagram }),
+        refresh: Some(RefreshPolicy::Off),
+        allow_remote: true,
+        ..ContextOptions::default()
+    };
+    let result = engine.context(query.clone()).await?;
+    assert_eq!(result.items.len(), 1);
+    assert_eq!(result.items[0].relative_path, Path::new("diagram.png"));
+    let groups = result.diagnostics.index.expect("index").result_groups;
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].kinds, [CollectionKind::Image]);
+    assert_eq!(groups[0].models, [vision]);
+
+    fs::write(root.join("guide.txt"), "Orchard notes.")?;
+    fs::write(root.join("lib.rs"), "pub fn orchard() {}")?;
+    let restored = engine
+        .index(IndexOptions {
+            text_embedding: Some("default".into()),
+            rebuild: true,
+            ..index_options(root)
+        })
+        .await?;
+    assert_eq!(restored.files_failed, 0);
+    let info = engine.info(info_options(root)).await?;
+    let workspace = info.workspace_index.expect("workspace");
+    assert_eq!(
+        workspace.embedding.expect("text").model,
+        "qwen3-vl-embedding"
+    );
+    assert_eq!(model_collections(&info.index_path)?.len(), 2);
+    assert_vector_indexes_complete(&info.index_path)?;
+    assert_eq!(
+        fts_paths(&engine, root, "orchard").await?,
+        [PathBuf::from("guide.txt"), PathBuf::from("lib.rs")]
+    );
+    let before = server.requests.load(Ordering::Acquire);
+    let result = engine.context(query).await?;
+    let groups = result.diagnostics.index.expect("index").result_groups;
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].models, [vision]);
+    assert_eq!(
+        groups[0].kinds,
+        [CollectionKind::Text, CollectionKind::Image]
+    );
+    assert_eq!(server.requests.load(Ordering::Acquire), before + 1);
+    engine.close();
+    Ok(())
+}
+
+#[tokio::test]
+async fn image_opt_out_persists_until_default_inheritance_is_restored() -> TestResult {
+    use zg_engine::authorization::index_authorizations;
+
+    let temporary = tempdir()?;
+    let root = temporary.path();
+    let server = EmbeddingServer::start()?;
+    image::RgbImage::new(2, 2).save(root.join("diagram.png"))?;
+    let engine = ZvecGrep::new();
+    let disabled = IndexOptions {
+        image_embedding: Some("off".into()),
+        allow_remote: false,
+        ..qwen_index_options(root, &server, "qwen/qwen3-vl-embedding")
+    };
+    assert!(index_authorizations(&disabled)?.is_empty());
+    let indexed = engine.index(disabled).await?;
+    assert_eq!((indexed.files_added, indexed.files_failed), (0, 0));
+    engine.close();
+
+    let engine = ZvecGrep::new();
+    let refresh = IndexOptions {
+        root: Some(root.to_owned()),
+        ..IndexOptions::default()
+    };
+    assert!(index_authorizations(&refresh)?.is_empty());
+    assert_eq!(engine.index(refresh.clone()).await?.files_added, 0);
+    let info = engine.info(info_options(root)).await?;
+    assert!(
+        info.workspace_index
+            .expect("workspace")
+            .image_embedding
+            .is_none()
+    );
+    let path = info.index_path.join("image");
+    assert!(!path.exists());
+    assert_eq!(server.requests.load(Ordering::Acquire), 0);
+
+    let mut restore = IndexOptions {
+        image_embedding: Some("default".into()),
+        rebuild: true,
+        ..refresh.clone()
+    };
+    restore.authorized_remote = index_authorizations(&restore)?;
+    assert_eq!(restore.authorized_remote.len(), 1);
+    assert!(restore.authorized_remote[0].images);
+    let rebuilt = engine.index(restore).await?;
+    assert_eq!((rebuilt.files_added, rebuilt.files_failed), (1, 0));
+    assert_eq!(native_documents(&path)?.len(), 1);
+    assert_eq!(server.multimodal_inputs.load(Ordering::Acquire), 1);
+
+    fs::write(root.join("diagram.png"), b"truncated image")?;
+    assert!(index_authorizations(&refresh)?.is_empty());
+    assert_eq!(engine.index(refresh).await?.files_failed, 1);
+    assert!(native_documents(&path)?.is_empty(), "stale image hit");
+    assert_eq!(server.requests.load(Ordering::Acquire), 1);
+    engine.close();
+    Ok(())
+}
+
 #[tokio::test]
 async fn declared_python_encodings_and_invalid_utf_eight_css_are_indexed() -> TestResult {
     use zg_engine::api::info::result::IndexStatus;
@@ -2139,7 +2365,7 @@ fn model_collections(index_path: &Path) -> Result<Vec<PathBuf>, Box<dyn std::err
             entry
                 .file_name()
                 .to_str()
-                .is_some_and(|name| name == "text")
+                .is_some_and(|name| matches!(name, "text" | "image"))
         })
         .map(|entry| entry.path())
         .collect())

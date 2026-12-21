@@ -608,10 +608,12 @@ impl fmt::Debug for ModelRuntimeManager {
 
 impl ModelRuntimeLease {
     /// Endpoint supplied when acquiring this runtime, after caller-side resolution.
+    #[cfg(test)]
     pub(crate) fn configured_endpoint(&self) -> Option<&str> {
         self.inner.key.endpoint.as_deref()
     }
 
+    #[cfg(test)]
     pub(crate) fn configured_http(&self) -> Option<&HttpEmbeddingConfig> {
         self.inner.key.http.as_ref()
     }

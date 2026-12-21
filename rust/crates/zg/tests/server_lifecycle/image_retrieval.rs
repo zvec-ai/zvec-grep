@@ -104,8 +104,6 @@ fn shared_vision_model_across_cli_daemon_and_mcp() -> Result<(), Box<dyn Error>>
         "direct",
         "--embedding",
         MODEL,
-        "--embedding",
-        IMAGE,
         "--endpoint",
         &endpoint,
     ];
@@ -152,6 +150,55 @@ fn shared_vision_model_across_cli_daemon_and_mcp() -> Result<(), Box<dyn Error>>
         assert_eq!(backend.requests.load(Ordering::SeqCst), before);
     }
     check_mcp_inputs(guard.listen.parse::<SocketAddr>()?.port(), root)?;
+    assert_command_success(&guard.stop()?);
+    Ok(())
+}
+
+#[test]
+fn unchanged_refresh_needs_no_remote_grant_in_either_mode() -> Result<(), Box<dyn Error>> {
+    let _permit = server_test_permit();
+    let binary = PathBuf::from(env!("CARGO_BIN_EXE_zg"));
+    let home = TempDir::new()?;
+    let workspace = TempDir::new()?;
+    let root = workspace.path();
+    let backend = embeddings()?;
+    let endpoint = format!("http://{}/vision", backend.address);
+    std::fs::write(root.join("tiny.png"), PNG)?;
+    std::fs::write(root.join("report.txt"), "A report about fruit")?;
+    let configure = |command: &mut Command| {
+        isolate(command, root, home.path());
+        command
+            .env("ZVEC_GREP_EMBEDDING", MODEL)
+            .env("ZVEC_GREP_ENDPOINT", &endpoint);
+    };
+    let run = |mode: &str, args: &[&str]| -> std::io::Result<Output> {
+        let mut command = Command::new(&binary);
+        configure(&mut command);
+        command
+            .args(["--mode", mode, "--index"])
+            .args(args)
+            .output()
+    };
+    assert_command_success(&run("direct", &["--allow-remote"])?);
+    assert!(root.join(".zvec-grep/index/image").is_dir());
+    let (mut guard, _) = start_server(&binary, &home, "full", None, configure)?;
+    let before = backend.requests.load(Ordering::SeqCst);
+    assert!(before > 0);
+    for mode in ["direct", "server"] {
+        assert_command_success(&run(mode, &[])?);
+        // Pinning the same model and returning to inheritance affect only future choices.
+        assert_command_success(&run(
+            mode,
+            &["--embedding", "text=qwen/qwen3-vl-embedding"],
+        )?);
+        assert_command_success(&run(mode, &["--embedding", "text=default"])?);
+    }
+    std::fs::write(root.join("new.png"), PNG)?;
+    for mode in ["direct", "server"] {
+        let denied = run(mode, &[])?;
+        assert!(!denied.status.success(), "{mode}");
+    }
+    assert_eq!(backend.requests.load(Ordering::SeqCst), before);
     assert_command_success(&guard.stop()?);
     Ok(())
 }
@@ -209,9 +256,9 @@ fn independent_models_search_only_compatible_filtered_collections() -> Result<()
         "--mode",
         "server",
         "--embedding",
-        "qwen/text-embedding-v4",
+        MODEL,
         "--embedding",
-        IMAGE,
+        "text=qwen/text-embedding-v4",
     ])?);
     for mode in ["direct", "server"] {
         let query = |args: &[&str], calls: usize| -> std::io::Result<String> {

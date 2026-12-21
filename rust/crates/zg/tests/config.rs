@@ -1211,11 +1211,13 @@ fn explicit_remote_credentials_and_consent_reach_index_execution() {
         );
 
         // Consent to send content does not authorize forwarding the saved key.
-        let denied = fixture.run(&[args.as_slice(), &["--endpoint", updated]].concat());
-        let error = String::from_utf8_lossy(&denied.stderr);
-        assert!(!denied.status.success(), "{mode}");
-        assert!(error.contains("different endpoint"), "{mode}: {error}");
-        assert_eq!(read_manifest(), before, "{mode}");
+        for invocation in [args.as_slice(), &args[..3]] {
+            let denied = fixture.run(&[invocation, &["--endpoint", updated]].concat());
+            let error = String::from_utf8_lossy(&denied.stderr);
+            assert!(!denied.status.success(), "{mode}");
+            assert!(error.contains("different endpoint"), "{mode}: {error}");
+            assert_eq!(read_manifest(), before, "{mode}");
+        }
 
         index(&["--endpoint", updated, "--api-key", "replacement-key"]);
         let rotated = read_manifest();

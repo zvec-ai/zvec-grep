@@ -16,7 +16,7 @@ use crate::{
         index::IndexOptions,
     },
     domain::{
-        CollectionKind, ContentIndex, ContentKind, FileRecord, IndexDescriptor, IndexState,
+        CollectionKind, ContentIndex, ContentKind, FileId, FileRecord, IndexDescriptor, IndexState,
         Workspace, model::ModelConfig,
     },
     models::{ModelError, ModelRuntimeLease, ModelRuntimeManager, ModelRuntimeRequest},
@@ -318,6 +318,27 @@ struct QueryPlan {
     requests: BTreeMap<String, ModelRuntimeRequest>,
 }
 
+/// Apply the same file selection to files that a waiting refresh may publish.
+pub(in crate::pipelines) fn pending_file_matcher<'a>(
+    root: &Path,
+    options: &'a ContextOptions,
+) -> crate::EngineResult<impl Fn(&Path, Option<u64>) -> bool + 'a> {
+    let filter = &options.filter;
+    let globs = crate::file_selection::GlobMatcher::new(root, &filter.globs)?;
+    let types = crate::file_selection::file_types(&filter.file_types, &filter.excluded_file_types)?;
+    let formats = super::format_filter::compile_format_filter(filter);
+    Ok(move |path: &Path, modified: Option<u64>| {
+        globs.matches_path(path)
+            && super::pipeline::matches_file_filters(
+                filter,
+                &types,
+                formats.as_ref(),
+                path,
+                modified,
+            )
+    })
+}
+
 /// Use the same file selection during remote consent, model acquisition and recall.
 /// Without this check a search scoped to code could send text to a vision model.
 pub(crate) fn populated_targets(
@@ -325,14 +346,31 @@ pub(crate) fn populated_targets(
     storage: &IndexStore,
     options: &ContextOptions,
     targets: &[ContentIndex],
+    replaced: &BTreeSet<FileId>,
 ) -> crate::EngineResult<BTreeSet<CollectionKind>> {
     let kinds = targets.iter().map(|target| target.kind).collect::<Vec<_>>();
-    // A text-only search needs no model selection. Keep its native filter
-    // validation (and diagnostics) on the original search route.
-    if kinds == [CollectionKind::Text] && options.query_image.is_none() {
+    // Local text-only searches do not need an extra lookup for remote consent.
+    if kinds == [CollectionKind::Text]
+        && targets[0].embedding.model().provider() == "local"
+        && options.query_image.is_none()
+    {
         return Ok(BTreeSet::from([CollectionKind::Text]));
     }
-    let filter = super::pipeline::compile_search_filter(root, &options.filter, storage)?;
+    let mut filter = super::pipeline::compile_search_filter(root, &options.filter, storage)?;
+    if !replaced.is_empty() {
+        let filter = filter.get_or_insert_default();
+        if let Some(ids) = &mut filter.file_ids {
+            ids.retain(|id| !replaced.contains(id));
+        } else {
+            filter.file_ids = Some(
+                storage
+                    .list_file_paths()?
+                    .into_iter()
+                    .filter_map(|(id, _)| (!replaced.contains(&id)).then_some(id))
+                    .collect(),
+            );
+        }
+    }
     storage.filtered_kinds(&kinds, filter.as_ref())
 }
 
@@ -351,7 +389,13 @@ fn query_plan(
     let targets = query_targets(descriptor, options, request.input())?;
     let mut plan = QueryPlan {
         populated_kinds: if request.uses_vectors() {
-            populated_targets(workspace.source_root(), storage, options, &targets)?
+            populated_targets(
+                workspace.source_root(),
+                storage,
+                options,
+                &targets,
+                &BTreeSet::new(),
+            )?
         } else {
             BTreeSet::from([CollectionKind::Text])
         },
@@ -468,7 +512,7 @@ pub(in crate::pipelines) fn acquire_search_model(
     let schema = workspace
         .index()
         .descriptor()
-        .map(IndexDescriptor::default_embedding_model)
+        .map(IndexDescriptor::text_embedding_model)
         .ok_or_else(|| {
             workspace_index_unavailable(
                 workspace.layout().storage_dir(),

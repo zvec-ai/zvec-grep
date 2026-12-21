@@ -1829,6 +1829,10 @@ mod error_tests {
 }
 
 #[cfg(test)]
+#[path = "../tests/support/embedding.rs"]
+mod embedding_server;
+
+#[cfg(test)]
 mod query_authorization_tests {
     use super::*;
 
@@ -1855,6 +1859,9 @@ mod query_authorization_tests {
             return;
         };
         let root = std::path::PathBuf::from(root);
+        std::fs::write(root.join("guide.txt"), "bookstore").expect("document");
+        let provider = embedding_server::EmbeddingServer::start().expect("embedding provider");
+        let endpoint = format!("http://{}/embeddings", provider.address);
         let engine = ZvecGrep::new();
         engine
             .index(zg_engine::api::index::IndexOptions {
@@ -1868,11 +1875,15 @@ mod query_authorization_tests {
                     endpoint: None,
                     device: zg_engine::api::index::options::Device::Auto,
                 }),
-                endpoint: Some("https://query.test/embeddings".into()),
+                endpoint: Some(endpoint.clone()),
                 ..zg_engine::api::index::IndexOptions::default()
             })
             .await
-            .expect("empty remote index without network");
+            .expect("remote index");
+        assert_eq!(
+            provider.requests.load(std::sync::atomic::Ordering::Acquire),
+            1
+        );
         let make = || ContextOptions {
             root: Some(root.clone()),
             query: Some("bookstore".into()),
@@ -1890,10 +1901,7 @@ mod query_authorization_tests {
         );
         assert_eq!(once.authorized_remote.len(), 1);
         assert_eq!(once.authorized_remote[0].model, "qwen/text-embedding-v4");
-        assert_eq!(
-            once.authorized_remote[0].endpoint,
-            "https://query.test/embeddings"
-        );
+        assert_eq!(once.authorized_remote[0].endpoint, endpoint);
         assert!(!root.join(".zvec-grep/authorization.json").exists());
         assert!(
             String::from_utf8(prompt)

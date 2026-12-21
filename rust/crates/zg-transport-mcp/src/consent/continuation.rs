@@ -341,6 +341,7 @@ mod tests {
     async fn wire_continuation_accepts_object_reordering_but_rejects_value_and_array_changes() {
         tokio::time::timeout(std::time::Duration::from_secs(15), async {
             let root = tempfile::tempdir().expect("workspace");
+            std::fs::write(root.path().join("main.rs"), "fn main() {}").expect("document");
             let (server_io, client_io) = tokio::io::duplex(65536);
             let task = tokio::spawn(async move {
                 Server(Arc::new(ContinuationState::default()))
@@ -441,6 +442,7 @@ mod tests {
     async fn wire_continuation_binds_arguments_expires_and_redeems_atomically() {
         tokio::time::timeout(std::time::Duration::from_secs(15), async {
             let root = tempfile::tempdir().expect("valid consent test fixture");
+            std::fs::write(root.path().join("guide.txt"), "pending document").expect("document");
             let state = Arc::new(ContinuationState::default());
             let (server_io, client_io) = tokio::io::duplex(65536);
             let server_state = state.clone();

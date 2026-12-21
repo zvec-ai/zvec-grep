@@ -14,10 +14,15 @@ impl IndexDescriptor {
     }
 
     pub(super) fn validate_embedding_config(&self) -> EngineResult<()> {
+        if self.image_disabled && self.embedding_routes.contains_key(&ContentKind::Image) {
+            return Err(EngineError::invalid_argument(
+                "disabled image collection cannot have an embedding override",
+            ));
+        }
         for (kind, embedding) in &self.embedding_routes {
-            if *kind != ContentKind::Image {
+            if *kind == ContentKind::Code {
                 return Err(EngineError::invalid_argument(
-                    "text and code share the default embedding model; only image can be configured separately",
+                    "text and code share the text embedding model",
                 ));
             }
             if !embedding.model().supports_content(*kind) {

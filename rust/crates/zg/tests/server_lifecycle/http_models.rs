@@ -184,6 +184,12 @@ fn configured_http_models_survive_config_removal_and_daemon_restart() -> Result<
     assert_command_success(&run(&["--index", "--mode", "direct"])?);
     assert_command_success(&run(&["--auth", "revoke"])?);
     let previous = embedding.request_count();
+    assert_command_success(&run(&["--index", "--mode", "direct"])?);
+    assert_eq!(embedding.request_count(), previous);
+    std::fs::write(
+        workspace.path().join("pending.md"),
+        "pending authentication update",
+    )?;
     let denied = run(&["--index", "--mode", "direct"])?;
     assert!(!denied.status.success());
     let error = String::from_utf8_lossy(&denied.stderr);
@@ -201,6 +207,8 @@ fn configured_http_models_survive_config_removal_and_daemon_restart() -> Result<
         "--scope",
         "workspace",
     ])?);
+    assert_command_success(&run(&["--index", "--mode", "direct"])?);
+    assert!(embedding.request_count() > previous);
     for mode in ["direct", "server", "server"] {
         let mut daemon = if mode == "server" {
             Some(start_server(&binary, &home, "full", None, configure)?.0)

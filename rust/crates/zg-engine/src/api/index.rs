@@ -63,10 +63,13 @@ pub mod options {
         pub changes: Vec<WorkspaceChange>,
         #[serde(default)]
         pub scan: ScanRulesUpdate,
-        /// The model used to embed documents and source code.
+        /// Default model for all supported collections without an override.
         pub embedding: Option<EmbeddingModelSpec>,
-        /// Explicit image model, or `off` to disable image indexing. Omission
-        /// preserves a compatible workspace's binding. New indexes default to off.
+        /// Override for documents and code. `default` restores inheritance.
+        /// Omitting a collection setting preserves the saved choice.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub text_embedding: Option<String>,
+        /// Override for images. `off` disables images and `default` restores inheritance.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub image_embedding: Option<String>,
         /// Caller-resolved default. An explicit or saved model takes precedence,

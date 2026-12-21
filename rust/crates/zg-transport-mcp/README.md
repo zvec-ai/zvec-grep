@@ -31,7 +31,10 @@ Search filters narrow a request; they do not rewrite persisted scan policy.
 Index requests own scan-policy updates. Reject unknown inputs and preserve the
 distinction between omission and an explicit reset.
 
-Set `embeddingRoutes.image` on `zvec_grep_index` to enable image indexing.
+On `zvec_grep_index`, a multimodal `embedding` can index both text and images.
+Set `embeddingRoutes.text` or `embeddingRoutes.image` to override one collection.
+Omit a setting to keep it, use `"default"` to inherit again, or use `"off"`
+for images to disable them. See [embedding models](../zg-engine/README.md#embedding-models).
 For `zvec_grep_search`, set `kinds` to `["image"]` to search images by description
 or supply `queryImage` with a server-visible absolute path or Base64 data.
 Image results report the path, format and byte count.
