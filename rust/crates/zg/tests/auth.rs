@@ -205,6 +205,34 @@ fn remembered_model_grants_coexist_and_remain_scoped_to_each_destination() {
 }
 
 #[test]
+fn image_consent_is_explicit_and_visible_in_workspace_status() {
+    let fixture = Fixture::new();
+    let grant = |model| {
+        fixture.success(&[
+            "--auth",
+            "grant",
+            "--capability",
+            "embedding",
+            "--scope",
+            "workspace",
+            "--embedding",
+            model,
+        ])
+    };
+    let status = || fixture.success(&["--auth", "status", "--color", "never"]);
+    grant("qwen/qwen3-vl-embedding");
+    assert!(status().contains("Target      qwen/qwen3-vl-embedding"));
+    grant("image=qwen/qwen3-vl-embedding");
+    assert!(status().contains("Target      image=qwen/qwen3-vl-embedding"));
+    grant("qwen/qwen3-vl-embedding");
+    assert!(!status().contains("image="));
+    assert_eq!(
+        fixture.success(&["--auth", "revoke"]),
+        "Revoked 1 Remote Embedding Workspace grant(s).\n",
+    );
+}
+
+#[test]
 fn indexing_requires_matching_consent_before_credentials_or_network() {
     let fixture = Fixture::new();
     let args = [

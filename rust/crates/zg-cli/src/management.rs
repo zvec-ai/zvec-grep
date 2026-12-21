@@ -409,7 +409,8 @@ pub fn write_authorization_status(
             for grant in &status.grants {
                 writeln!(
                     writer,
-                    "  {} · {}",
+                    "  {}{} · {}",
+                    if grant.images { "image=" } else { "" },
                     clean(&grant.model),
                     clean(&grant.endpoint_host)
                 )?;
@@ -450,12 +451,12 @@ pub fn write_authorization_status(
             writeln!(writer)?;
         }
         write_status_field(&mut writer, theme, "Scope", &[theme.success("Workspace")])?;
-        write_status_field(
-            &mut writer,
-            theme,
-            "Target",
-            std::slice::from_ref(&grant.model),
-        )?;
+        let target = if grant.images {
+            format!("image={}", grant.model)
+        } else {
+            grant.model.clone()
+        };
+        write_status_field(&mut writer, theme, "Target", &[target])?;
         write_status_field(
             &mut writer,
             theme,
@@ -764,6 +765,7 @@ mod tests {
             root: "/workspace".into(),
             path: "/workspace/.zvec-grep/authorization.json".into(),
             grants: vec![AuthorizationGrantStatus {
+                images: false,
                 model: "qwen/text-embedding-v4".into(),
                 endpoint: "https://provider.test:8443/v1/embeddings".into(),
                 endpoint_host: "provider.test:8443".into(),

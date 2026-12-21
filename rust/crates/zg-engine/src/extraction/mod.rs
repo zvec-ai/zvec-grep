@@ -3,6 +3,7 @@
 mod chunking;
 mod embedding_input;
 mod extractors;
+pub(crate) mod image;
 mod service;
 mod source_map;
 #[cfg(test)]

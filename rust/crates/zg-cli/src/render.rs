@@ -466,10 +466,12 @@ fn main_help() -> String {
 
 const MAIN_HELP_BODY: &str = r#"Usage:
   zg <query> [options]
+  zg --input <path> [options]
   zg --<management-command> [options]
 
 Search:
   <query>        Search indexed context (no command prefix)
+  --input        Search with an image file
   --rg           Run managed ripgrep on working files or a Git revision
 
 Relationships:
@@ -543,6 +545,7 @@ A query does not refresh or build the index.";
 const SEARCH_HELP: &str = r#"Usage:
   zg <query> [options]
   zg --hybrid <query> --fts <query> --vector <query> [--fuse]
+  zg --input <path> [--kind image]
   zg --rg [rg-options] <pattern> [path...]
   zg --rg --rev <rev> [rg-options] <pattern> [path...]
   zg --rg --files [discovery-options] [path...]
@@ -552,6 +555,7 @@ Search routes:
   --hybrid <query>                  Add an explicit hybrid query
   --fts <query>                     Add an exact/lexical query
   --vector <query>                  Add a semantic/vector query
+  --input <path>                    Use a PNG, JPEG or static WebP image as the vector query
   --fuse                            Fuse all query groups into one ranked list
   --rg                              Run exhaustive managed ripgrep
 
@@ -564,6 +568,13 @@ Positional arguments are joined with spaces, even if separately quoted:
 The warning is written to stderr when multiple nonempty positional arguments
 include one with internal whitespace. Shell quote characters are not available.
 --hybrid, --fts, and --vector remain separate, repeatable queries.
+For example, zg --vector "a red bicycle" --kind image searches indexed images
+by description. zg --input bicycle.jpg --kind image searches by visual similarity.
+Use --input on its own with optional result filters. A bare bicycle.jpg keeps
+the usual path lookup behavior.
+Without --kind, searches target every enabled collection that accepts the input.
+Images use vector search only. Results from the same model share a ranking.
+Different models have separate rankings and each gets its own --limit.
 Managed --rg keeps its pattern and path arguments separate.
 An ordinary single path-shaped query such as auth.ts first matches current file
 names without reading contents. If no name matches, current source is searched
@@ -612,6 +623,7 @@ File filters:
   --iglob <glob>                    Case-insensitive path glob; repeatable
   -t, --type <format>               Include an engine format, e.g. rust or markdown
   -T, --type-not <format>           Exclude an engine format; repeatable
+  --kind <text|image>               Select a collection. Text includes code. Repeatable
   --category <category>             Include an engine category, e.g. code or document
   --category-not <category>         Exclude a file category; repeatable
   --modified-after <time>           Only files modified after a date or epoch milliseconds
@@ -699,7 +711,8 @@ are expanded before direct/server dispatch. Editing mappings does not change
 saved analysis; use --rebuild --fts-lang <name> to apply an updated preset.
 
 Embedding options:
-  --embedding <model>               Single text embedding model for this workspace
+  --embedding <model>               Model for text and code
+  --embedding image=<model|off>     Enable or disable image indexing independently
   --api-key <key>                   Embedding provider API key
   --endpoint <url>                  Embedding provider endpoint
   --model-cache <path>              Local model cache directory
@@ -765,7 +778,11 @@ cancel. Non-interactive indexing requires --allow-remote or a workspace grant.
 
 Workspaces are identified by their root paths; different roots may share a directory name.
 
-This version indexes text only with one embedding model per workspace.
+Text and code share the text collection. Images are skipped until explicitly
+enabled with --embedding image=qwen/qwen3-vl-embedding. Omitted models keep
+their saved settings. Use --rebuild to add or remove the image collection.
+Remote image embedding sends the image file to the provider. Configure credentials
+and endpoints per model when using two different remote models.
 For a new index, zg --index uses --embedding, then ZVEC_GREP_EMBEDDING, then
 the configured default, then a workspace recommendation: local/potion-code-16m-v2
 for code or local/bekko-256-int8 for text. Analysis uses index scan rules and
@@ -806,6 +823,7 @@ const STATUS_HELP: &str = r"Usage:
   zg --status [root] [--mode <direct|server|auto>] [--check-ready]
 
 Shows Coverage, Embedding, FTS, and Index dir for the nearest workspace.
+Image shows the separately configured image model when enabled.
 Coverage includes the file counts and any non-ready state; unavailable
 statistics are shown as Unavailable with the current state.
 
@@ -831,8 +849,8 @@ Model options:
 
 Remote models support --endpoint; local models support --device. At least one
 model option is required. --default may be used alone or with a runtime option.
-Each workspace uses one model for text content. Existing indexes continue to
-use their stored model.
+The default model applies to text and code. Set an image model separately with
+zg --index --embedding image=qwen/qwen3-vl-embedding.
 
 FTS options:
   --fts-lang <name>                  Built-in language or user-defined preset; list with fts langs
@@ -866,9 +884,9 @@ Manage the Remote Embedding grant stored in the Workspace index directory
 (authorization.json, under .zvec-grep by default). Workspace grants are shared
 by zg CLI and zg MCP.
 
---embedding selects the Remote Embedding model to authorize; it does not run
-embedding. If omitted, auth grant uses the existing Workspace index model, then
-ZVEC_GREP_EMBEDDING.
+Use --embedding image=qwen/qwen3-vl-embedding to authorize sending images.
+A grant for text alone does not authorize images. Without --embedding, auth
+grant uses the existing text model, then ZVEC_GREP_EMBEDDING.
 
 --endpoint selects the exact provider URL to authorize; otherwise the stored
 index endpoint, ZVEC_GREP_ENDPOINT, or provider default is used. Grants bind the
@@ -1008,7 +1026,7 @@ const VERSION_HELP: &str = r"Usage:
 const MODELS_HELP: &str = r"Usage:
   zg --help models
 
-Supported text embedding models (one per workspace):
+Supported embedding models:
   MODEL                               RUNTIME  INPUT       DIMS  TOKENS  BACKEND
   ----------------------------------  -------  ----------  ----  ------  ---------------
   local/all-minilm-l6-v2              local    text         384     256  transformers
@@ -1024,16 +1042,16 @@ Supported text embedding models (one per workspace):
   local/potion-multilingual-128m      local    text         256    1024  model2vec
   local/potion-retrieval-32m          local    text         512    1024  model2vec
   local/qwen3-embedding-0.6b          local    text        1024    8192  llama-cpp
-  qwen/qwen3-vl-embedding             remote   text        2560   32000  qwen
+  qwen/qwen3-vl-embedding             remote   text,image  2560   32000  qwen
   qwen/qwen3.7-text-embedding         remote   text        1024  128000  qwen
   qwen/qwen3.7-text-embedding-flash   remote   text        1024  128000  qwen
   qwen/text-embedding-v4              remote   text        1024    8192  qwen
 
 Local models are downloaded to the model cache on first use. Remote models
 require provider credentials plus --allow-remote or a Workspace authorization.
-This version uses text input only, including for models with image capabilities.
+Use --embedding image=qwen/qwen3-vl-embedding to set the image model.
 
-Existing indexes keep their stored model. See zg --help environment for
+Existing indexes keep their stored models. See zg --help environment for
 new-index model selection and runtime precedence.";
 
 const FILE_TYPES_HELP: &str = r"Usage:
@@ -1092,7 +1110,13 @@ Documents and data:
   Markdown and PDF preserve heading structure; other formats use text chunks.
   PDF results include physical page numbers. Scanned pages require a text layer.
 
-Images and other non-text content are not indexed in this version.
+Images (with an image-capable model):
+  TYPE   FILES
+  -----  -------------------------
+  jpeg   .jpg, .jpeg, .jpe, .jfif
+  png    .png
+  webp   .webp (static)
+  Each image is indexed as one vector. Use --input <path> to query with an image.
 
 Other text:
   Unknown non-binary extensions and extensionless files use text chunks.
@@ -1105,7 +1129,7 @@ Skipped binary types:
   Documents  .doc, .docx, .ppt, .pptx, .xls, .xlsx
   Media      .mp3, .mp4, .mov, .avi, .mkv
   Databases  .db, .sqlite
-  Files detected as binary by content are also skipped.
+  Binary content in a text or code file is also skipped.
 
 Indexing rules:
   Default size limits:
@@ -1115,7 +1139,8 @@ Indexing rules:
   Text   256 MiB
   Data   16 MiB
   Image  10 MiB
-  Empty files are skipped. Use --max-filesize to override the size limit.
+  Empty files are skipped. Use --max-filesize to override the scan size limit.
+  Image inputs are limited to 10 MiB encoded and 40 million pixels.
   Common dependencies, build output, generated files, and lock files are
   ignored by default. .git and .zvec-grep are always skipped.";
 

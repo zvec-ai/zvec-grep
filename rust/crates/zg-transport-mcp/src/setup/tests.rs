@@ -341,6 +341,7 @@ fn model_and_authorization_forms_follow_the_negotiated_protocol() {
     let authorization = Phase::Authorization {
         options: Box::default(),
         target: IndexAuthorization {
+            images: false,
             index_dir: None,
             workspace_roots: vec![root.clone()],
             root,

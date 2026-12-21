@@ -22,6 +22,8 @@ use crossterm::{
 };
 use tokio_util::sync::CancellationToken;
 use zg_engine::{
+    EngineError,
+    api::context::{ContextOptions, options::CollectionKind},
     api::index::setup::{EmbeddingChoice, IndexSetup},
     authorization::IndexAuthorization,
 };
@@ -36,6 +38,25 @@ const NO_INDEX_SUFFIX: &str = " has not been indexed yet.";
 const COMPACT_NO_INDEX_PREFIX: &str = "Not indexed: ";
 const LOCAL_MODEL_TABS: &str = "  [ Local models ]    Remote models";
 const REMOTE_MODEL_TABS: &str = "    Local models    [ Remote models ]";
+
+/// First-time image searches need a model that accepts images for their target kinds.
+#[must_use]
+pub fn missing_image_index_error(request: &ContextOptions, root: &Path) -> Option<EngineError> {
+    if request.query_image.is_none() && !request.target_kinds.contains(&CollectionKind::Image) {
+        return None;
+    }
+    let model = match request.target_kinds.as_slice() {
+        [CollectionKind::Text] => "qwen/qwen3-vl-embedding",
+        [_, _] if request.query_image.is_some() => {
+            "qwen/qwen3-vl-embedding --embedding image=qwen/qwen3-vl-embedding"
+        }
+        _ => "local/potion-code-16m-v2 --embedding image=qwen/qwen3-vl-embedding",
+    };
+    Some(EngineError::not_found(format!(
+        "No index found in {}. To enable image search, first index this workspace with an image-capable model, e.g. `zg --index --embedding {model}`.",
+        crate::output_path(root).display()
+    )))
+}
 
 struct TerminalSession {
     was_raw: bool,
@@ -814,6 +835,32 @@ mod tests {
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    #[test]
+    fn missing_image_index_guidance_preserves_the_requested_collections() {
+        use zg_engine::api::context::options::QueryImage;
+        let root = std::env::temp_dir();
+        let mut request = ContextOptions::default();
+        assert!(missing_image_index_error(&request, &root).is_none());
+        request.query_image = Some(QueryImage::Path {
+            path: root.join("photo.jpg"),
+        });
+        let command = |request: &ContextOptions| {
+            missing_image_index_error(request, &root)
+                .expect("image model guidance")
+                .to_string()
+        };
+        assert!(command(&request).contains(
+            "--embedding local/potion-code-16m-v2 --embedding image=qwen/qwen3-vl-embedding"
+        ));
+        request.target_kinds = vec![CollectionKind::Text];
+        assert!(command(&request).contains("--embedding qwen/qwen3-vl-embedding"));
+        assert!(!command(&request).contains("image="));
+        request.target_kinds.push(CollectionKind::Image);
+        assert!(command(&request).contains(
+            "--embedding qwen/qwen3-vl-embedding --embedding image=qwen/qwen3-vl-embedding"
+        ));
     }
 
     #[test]

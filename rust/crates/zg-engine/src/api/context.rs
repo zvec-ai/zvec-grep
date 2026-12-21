@@ -9,11 +9,52 @@ pub mod stage_trace;
 
 /// Options accepted by [`crate::ZvecGrep::context`].
 pub mod options {
-    pub use crate::domain::{FileCategory, FileFormat, GlobRule, SymbolType};
+    pub use crate::domain::{CollectionKind, FileCategory, FileFormat, GlobRule, SymbolType};
 
     use std::path::PathBuf;
 
     use serde::{Deserialize, Serialize};
+
+    /// An encoded image supplied independently of the workspace being searched.
+    #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+    #[serde(tag = "source", rename_all = "snake_case", deny_unknown_fields)]
+    pub enum QueryImage {
+        /// A file on the engine host. Clients resolve paths before forwarding requests.
+        Path { path: PathBuf },
+        /// Encoded PNG, JPEG or static WebP. The wire representation uses base64.
+        Bytes {
+            format: FileFormat,
+            #[serde(
+                serialize_with = "crate::utils::base64_bytes::serialize",
+                deserialize_with = "deserialize_image_bytes"
+            )]
+            data: Vec<u8>,
+        },
+    }
+
+    impl std::fmt::Debug for QueryImage {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match self {
+                Self::Path { path } => f.debug_struct("Path").field("path", path).finish(),
+                Self::Bytes { format, data } => f
+                    .debug_struct("Bytes")
+                    .field("format", format)
+                    .field("size", &data.len())
+                    .finish(),
+            }
+        }
+    }
+
+    impl QueryImage {
+        /// Maximum size of an encoded image supplied to a search.
+        pub const MAX_BYTES: u64 = crate::extraction::image::MAX_IMAGE_BYTES;
+    }
+
+    fn deserialize_image_bytes<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<u8>, D::Error> {
+        crate::utils::base64_bytes::deserialize_bounded(deserializer, QueryImage::MAX_BYTES)
+    }
 
     #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
     pub struct ContextRoute {
@@ -57,6 +98,8 @@ pub mod options {
     #[allow(clippy::struct_excessive_bools)]
     pub struct ContextOptions {
         pub query: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub query_image: Option<QueryImage>,
         pub queries: Vec<String>,
         pub rg: bool,
         /// Search a Git revision with managed rg. Omit to search the working tree.
@@ -65,6 +108,9 @@ pub mod options {
         pub rg_options: RgOptions,
         pub rg_paths: Vec<PathBuf>,
         pub routes: Vec<ContextRoute>,
+        /// Collections to search. An empty list selects all compatible collections.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub target_kinds: Vec<CollectionKind>,
         pub fuse: bool,
         /// Workspace root. `None` uses the process working directory.
         pub root: Option<PathBuf>,
@@ -101,17 +147,16 @@ pub mod options {
         /// Allows remote embedding for this operation without persisting a grant.
         #[serde(default)]
         pub allow_remote: bool,
-        /// Exact destinations approved by interactive consent for this operation.
-        /// Separate from the explicit blanket `allow_remote` option.
+        /// Destinations approved for the query input. Also applies to refreshes unless scoped below.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pub authorized_remote: Vec<crate::authorization::IndexAuthorization>,
+        /// When present, only these one-time grants cover workspace content during refresh.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub authorized_refresh: Option<Vec<crate::authorization::IndexAuthorization>>,
         #[serde(default)]
         pub api_key: Option<String>,
         #[serde(default)]
         pub endpoint: Option<String>,
-        /// Model disclosed by an interactive caller; reject a changed index model.
-        #[serde(default)]
-        pub authorization_model: Option<String>,
         #[serde(default)]
         pub device: Option<crate::api::index::options::Device>,
         #[serde(default)]
@@ -125,7 +170,103 @@ pub mod options {
     }
 
     impl ContextOptions {
+        /// Whether this input and target selection permit a lexical-only fallback.
+        #[must_use]
+        pub fn can_use_fts_only(&self) -> bool {
+            self.query_image.is_none()
+                && (self.target_kinds.is_empty()
+                    || self
+                        .target_kinds
+                        .iter()
+                        .any(|kind| *kind != CollectionKind::Image))
+        }
+
+        /// Approve exactly the destination and data categories shown by the consent prompt.
+        pub fn authorize_once(&mut self, scope: &crate::authorization::QueryAuthorization) {
+            let refresh = self
+                .authorized_refresh
+                .get_or_insert_with(|| self.authorized_remote.clone());
+            if scope.workspace_content || scope.workspace_images {
+                let mut target = scope.target.clone();
+                target.images = scope.workspace_images;
+                if !refresh.contains(&target) {
+                    refresh.push(target);
+                }
+            }
+            if scope.query_text || scope.query_image {
+                let mut target = scope.target.clone();
+                target.images = scope.query_image;
+                if !self.authorized_remote.contains(&target) {
+                    self.authorized_remote.push(target);
+                }
+            }
+        }
+
+        pub(crate) fn waits_for_refresh(&self) -> bool {
+            self.refresh
+                .map_or(self.auto_update, |policy| policy == RefreshPolicy::Wait)
+        }
+
+        /// Destinations authorized to receive file contents during this query's refresh.
+        #[must_use]
+        pub fn refresh_authorizations(&self) -> &[crate::authorization::IndexAuthorization] {
+            self.authorized_refresh
+                .as_deref()
+                .unwrap_or(&self.authorized_remote)
+        }
+
+        /// Check an explicit target before a caller schedules indexing or asks for consent.
+        /// A missing index is left to the caller's normal setup flow.
+        ///
+        /// # Errors
+        /// Returns an error for invalid options, unreadable manifests or unavailable collections.
+        pub fn validate_index_targets(&self) -> crate::EngineResult<()> {
+            use crate::pipelines::indexed_search::context::{
+                QueryInput, normalize_context_request,
+            };
+            self.validate_file_selection()?;
+            if !self.target_kinds.is_empty() || self.query_image.is_some() {
+                // A resident waiting search can schedule indexing before entering
+                // the engine's query execution path. Reject corrupt input first.
+                let input = if self.query_image.is_some() && self.waits_for_refresh() {
+                    normalize_context_request(self)?.input()
+                } else {
+                    QueryInput::inspect(self)?
+                };
+                let root = crate::utils::resolve_directory(self.root.as_deref())?;
+                if let Some((root, layout)) = crate::workspace::find_nearest_workspace(&root)? {
+                    crate::pipelines::indexed_search::service::validate_existing_targets(
+                        &root, &layout, self, input,
+                    )?;
+                }
+            }
+            Ok(())
+        }
+
         pub(crate) fn validate_file_selection(&self) -> crate::EngineResult<()> {
+            if self.query_image.is_some()
+                && (self.query.is_some()
+                    || !self.queries.is_empty()
+                    || !self.routes.is_empty()
+                    || self.rg
+                    || self.fuse
+                    || self.prefer_symbol)
+            {
+                return Err(crate::EngineError::invalid_argument(
+                    "an image query cannot be combined with text queries, routes, rg, fusion or symbol preference",
+                ));
+            }
+            if self.rg && !self.target_kinds.is_empty() {
+                return Err(crate::EngineError::invalid_argument(
+                    "collection targets apply to indexed searches only",
+                ));
+            }
+            let mut seen = std::collections::HashSet::new();
+            if self.target_kinds.iter().any(|kind| !seen.insert(kind)) {
+                return Err(crate::EngineError::invalid_argument(
+                    "target kinds must be distinct",
+                ));
+            }
             if self.revision.is_some() {
                 if !self.rg {
                     return Err(crate::EngineError::invalid_argument(
@@ -173,12 +314,14 @@ pub mod options {
         fn default() -> Self {
             Self {
                 query: None,
+                query_image: None,
                 queries: Vec::new(),
                 rg: false,
                 revision: None,
                 rg_options: RgOptions::default(),
                 rg_paths: Vec::new(),
                 routes: Vec::new(),
+                target_kinds: Vec::new(),
                 fuse: false,
                 root: None,
                 limit: None,
@@ -202,9 +345,9 @@ pub mod options {
                 lock_timeout_ms: None,
                 allow_remote: false,
                 authorized_remote: Vec::new(),
+                authorized_refresh: None,
                 api_key: None,
                 endpoint: None,
-                authorization_model: None,
                 device: None,
                 model_cache: None,
                 on_progress: None,
@@ -270,6 +413,36 @@ pub mod options {
     #[cfg(test)]
     mod selection_tests {
         use super::*;
+
+        #[test]
+        fn one_time_image_consent_is_scoped_to_query_or_refresh() {
+            use crate::authorization::{IndexAuthorization, QueryAuthorization};
+
+            for (query_image, workspace_images) in [(true, false), (false, true)] {
+                let scope = QueryAuthorization {
+                    target: IndexAuthorization {
+                        root: "/project".into(),
+                        workspace_roots: vec!["/project".into()],
+                        index_dir: None,
+                        model: "vision".into(),
+                        endpoint: "https://example.org/embed".into(),
+                        endpoint_host: "example.org".into(),
+                        images: true,
+                    },
+                    query_text: !query_image,
+                    query_image,
+                    workspace_content: true,
+                    workspace_images,
+                };
+                let mut request = ContextOptions::default();
+                request.authorize_once(&scope);
+                request.authorize_once(&scope);
+                assert_eq!(request.authorized_remote.len(), 1);
+                assert_eq!(request.authorized_remote[0].images, query_image);
+                assert_eq!(request.refresh_authorizations().len(), 1);
+                assert_eq!(request.refresh_authorizations()[0].images, workspace_images);
+            }
+        }
 
         #[test]
         fn git_revision_is_optional_on_the_wire_and_requires_rg() {
@@ -552,6 +725,9 @@ pub mod result {
 
     #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
     pub struct ContextGroupResult {
+        /// Ranking groups indexing this query group's own item list.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub result_groups: Vec<IndexResultGroup>,
         pub id: String,
         pub query: String,
         pub role: ContextQueryGroupRole,
@@ -580,6 +756,8 @@ pub mod result {
         /// In-process evidence from the workspace that served this read.
         #[serde(skip)]
         pub scan: Option<std::sync::Arc<crate::api::index::options::ScanRules>>,
+        #[serde(skip)]
+        pub images_enabled: bool,
     }
 
     pub use crate::domain::PdfRect;
@@ -597,7 +775,7 @@ pub mod result {
     #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
     pub struct ContextItem {
         pub kind: ContextItemKind,
-        /// One-based position in the final result order.
+        /// One-based position in the result group or the ungrouped result list.
         pub rank: usize,
         #[serde(with = "crate::api::native_path")]
         pub absolute_path: PathBuf,
@@ -701,8 +879,19 @@ pub mod result {
     #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
     pub struct IndexDiagnostics {
         pub hits_returned: usize,
+        /// Contiguous slices of the returned items, each ranked in one score space.
+        #[serde(default)]
+        pub result_groups: Vec<IndexResultGroup>,
         pub query_groups: Vec<IndexQueryGroupDiagnostics>,
         pub routes: Vec<IndexRouteDiagnostics>,
+    }
+
+    #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+    pub struct IndexResultGroup {
+        pub kinds: Vec<super::options::CollectionKind>,
+        pub models: Vec<String>,
+        pub item_start: usize,
+        pub item_count: usize,
     }
 
     #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

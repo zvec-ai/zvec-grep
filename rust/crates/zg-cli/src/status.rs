@@ -9,7 +9,7 @@ use zg_engine::{
     api::index::options::{FileFormat, ScanRules},
     api::info::{
         InfoResult,
-        result::{IndexStats, IndexStatus, WorkspaceIndexInfo},
+        result::{IndexStats, IndexStatus, WorkspaceIndexEmbedding, WorkspaceIndexInfo},
     },
 };
 
@@ -142,27 +142,28 @@ fn write_embedding(
     index: Option<&WorkspaceIndexInfo>,
     terminal: bool,
 ) -> io::Result<()> {
+    let describe = |embedding: &WorkspaceIndexEmbedding| {
+        vec![
+            format!(
+                "{}/{}",
+                human_text(&embedding.provider, terminal),
+                human_text(&embedding.model, terminal)
+            ),
+            format!(
+                "{} dimensions {} {}",
+                format_count(embedding.dimension),
+                theme.muted("·"),
+                human_text(&embedding.metric, terminal)
+            ),
+        ]
+    };
     let values = index
         .and_then(|index| index.embedding.as_ref())
-        .map_or_else(
-            || vec!["Not configured".into()],
-            |embedding| {
-                vec![
-                    format!(
-                        "{}/{}",
-                        human_text(&embedding.provider, terminal),
-                        human_text(&embedding.model, terminal)
-                    ),
-                    format!(
-                        "{} dimensions {} {}",
-                        format_count(embedding.dimension),
-                        theme.muted("·"),
-                        human_text(&embedding.metric, terminal)
-                    ),
-                ]
-            },
-        );
+        .map_or_else(|| vec!["Not configured".into()], describe);
     write_status_field(writer, theme, "Embedding", &values)?;
+    if let Some(image) = index.and_then(|index| index.image_embedding.as_ref()) {
+        write_status_field(writer, theme, "Image", &describe(image))?;
+    }
     let fts = index.and_then(|index| index.fts.as_ref()).map_or_else(
         || "Not configured".into(),
         |fts| {
@@ -248,8 +249,7 @@ pub(crate) fn scan_filters(scan: &ScanRules) -> String {
 mod tests {
     use super::*;
     use zg_engine::api::info::result::{
-        FailedFile, IndexCompatibility, InfoSource, WorkspaceIndexEmbedding, WorkspaceIndexFts,
-        WorkspaceIndexPolicy,
+        FailedFile, IndexCompatibility, InfoSource, WorkspaceIndexFts, WorkspaceIndexPolicy,
     };
 
     fn ready() -> InfoResult {
@@ -262,6 +262,7 @@ mod tests {
             index_path: "/workspace/.zvec-grep/index".into(),
             source: InfoSource::Index,
             workspace_index: Some(WorkspaceIndexInfo {
+                image_embedding: None,
                 path: "/workspace/.zvec-grep".into(),
                 root: "/workspace".into(),
                 scan: ScanRules::default(),
@@ -329,6 +330,24 @@ mod tests {
         )
         .expect("terminal output");
         assert_eq!(String::from_utf8(bytes).expect("UTF-8"), expected);
+    }
+
+    #[test]
+    fn status_shows_the_image_model_when_enabled() {
+        let mut info = ready();
+        info.workspace_index
+            .as_mut()
+            .expect("index")
+            .image_embedding = Some(WorkspaceIndexEmbedding {
+            provider: "qwen".into(),
+            model: "qwen3-vl-embedding".into(),
+            dimension: 2560,
+            metric: "cosine".into(),
+            input_budget: None,
+        });
+        let status = render(&info, ColorMode::Never);
+        assert!(status.contains("Embedding   qwen/text-embedding-v4"));
+        assert!(status.contains("Image       qwen/qwen3-vl-embedding"));
     }
 
     #[test]

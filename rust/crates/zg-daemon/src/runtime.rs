@@ -29,6 +29,9 @@ use crate::{
     workspace_runtime::WorkspaceRuntimeManager,
 };
 
+// A 10 MiB image query expands to about 13.4 MiB in a base64 JSON request.
+const MAX_IMAGE_REQUEST_BODY: usize = 16 * 1024 * 1024;
+
 #[derive(Clone)]
 struct ControlState {
     shutdown: CancellationToken,
@@ -118,7 +121,7 @@ pub(crate) async fn run_server(
             "::1".to_owned(),
             config.listen.socket_addr().to_string(),
         ])
-        .with_max_request_body_bytes(1024 * 1024);
+        .with_max_request_body_bytes(MAX_IMAGE_REQUEST_BODY);
     let mcp_service = StreamableHttpService::new(
         move || Ok(mcp_server.clone()),
         Arc::new(crate::mcp_sessions::BoundedSessionManager::default()),
@@ -127,7 +130,11 @@ pub(crate) async fn run_server(
     let app = Router::new()
         .route("/healthz", get(health))
         .route("/control/shutdown", post(request_shutdown))
-        .route("/admin/execute", post(execute_command))
+        .route(
+            "/admin/execute",
+            post(execute_command)
+                .layer(axum::extract::DefaultBodyLimit::max(MAX_IMAGE_REQUEST_BODY)),
+        )
         .route("/admin/index", post(stream_index))
         .nest_service("/mcp", mcp_service)
         .layer(axum::middleware::from_fn_with_state(
@@ -306,14 +313,23 @@ async fn execute_command(
                 .await
                 .map(DaemonReply::IndexSetup),
         ),
-        DaemonCommand::QueryAuthorization(request) => engine_execution(
-            zg_engine::authorization::query_authorizations(&request)
-                .map(DaemonReply::QueryAuthorization),
-        ),
-        DaemonCommand::IndexAuthorization(request) => engine_execution(
-            zg_engine::authorization::index_authorizations(&request)
-                .map(DaemonReply::IndexAuthorization),
-        ),
+        DaemonCommand::QueryAuthorization(mut request) => {
+            crate::workspace_runtime::normalize_query_refresh(&mut request);
+            authorization_preflight(&state.shutdown, move |signal| {
+                request.signal = Some(signal);
+                zg_engine::authorization::query_authorizations(&request)
+                    .map(DaemonReply::QueryAuthorization)
+            })
+            .await
+        }
+        DaemonCommand::IndexAuthorization(mut request) => {
+            authorization_preflight(&state.shutdown, move |signal| {
+                request.signal = Some(signal);
+                zg_engine::authorization::index_authorizations(&request)
+                    .map(DaemonReply::IndexAuthorization)
+            })
+            .await
+        }
         DaemonCommand::GrantIndexAuthorization(target) => engine_execution(
             zg_engine::authorization::grant_index(&target)
                 .map(|()| DaemonReply::GrantIndexAuthorization),
@@ -375,6 +391,20 @@ async fn execute_command(
         ),
     };
     (StatusCode::OK, Json(result))
+}
+
+async fn authorization_preflight(
+    shutdown: &CancellationToken,
+    resolve: impl FnOnce(CancellationToken) -> Result<DaemonReply, zg_engine::EngineError>
+    + Send
+    + 'static,
+) -> ExecutionResult {
+    let signal = shutdown.child_token();
+    let _guard = signal.clone().drop_guard();
+    match tokio::task::spawn_blocking(move || resolve(signal)).await {
+        Ok(result) => engine_execution(result),
+        Err(error) => internal_failure(&format!("Authorization worker failed: {error}")),
+    }
 }
 
 fn engine_execution(result: Result<DaemonReply, zg_engine::EngineError>) -> ExecutionResult {

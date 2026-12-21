@@ -53,7 +53,9 @@ impl<'a> SearchFreshness<'a> {
             .as_ref()
             .zip(reply.workspace_index.as_ref())
             .is_some_and(|(watch, index)| {
-                watch.session.registration_intact() && index.scan.as_deref() == Some(&watch.scan)
+                watch.session.registration_intact()
+                    && index.images_enabled == watch.images_enabled
+                    && index.scan.as_deref() == Some(&watch.scan)
             })
         {
             after.reconciliation = None;
@@ -190,6 +192,7 @@ impl WorkspaceRuntime {
         let full = options.changes.is_empty()
             || options.changes.contains(&super::IndexChange::Rescan)
             || options.reset_paths
+            || options.image_embedding.is_some()
             || options.scan != ScanRulesUpdate::default();
         let revision = self.dirty_revision.load(Ordering::Acquire);
         let full_epoch = (reason == JobReason::Watch && full).then_some(state.required_epoch);

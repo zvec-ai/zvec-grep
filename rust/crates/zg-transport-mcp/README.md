@@ -31,9 +31,14 @@ Search filters narrow a request; they do not rewrite persisted scan policy.
 Index requests own scan-policy updates. Reject unknown inputs and preserve the
 distinction between omission and an explicit reset.
 
+Set `embeddingRoutes.image` on `zvec_grep_index` to enable image indexing.
+For `zvec_grep_search`, set `kinds` to `["image"]` to search images by description
+or supply `queryImage` with a server-visible absolute path or Base64 data.
+Image results report the path, format and byte count.
+
 Preview changes presentation, not retrieval or ranking. Use the engine's
 `content_range` and match coordinates for source numbering and highlighting;
-do not infer source ranges from rendered text. Indexed full previews contain
+do not infer source ranges from rendered text. Indexed full text previews contain
 the complete stored entity, not the whole file. Freshness and diagnostics are
 part of the MCP text response, whereas CLI diagnostics use stderr.
 

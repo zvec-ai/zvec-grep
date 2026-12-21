@@ -219,7 +219,7 @@ fn prepare_image(
     if bytes.is_empty() {
         return Ok(None);
     }
-    ImageContent::new(bytes, format)
+    super::image::prepare_image(bytes, format)
         .map(PreparedSource::Image)
         .map(Some)
 }

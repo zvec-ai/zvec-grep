@@ -51,7 +51,6 @@ use crate::{
 
 use super::{
     graph_assembly, input_budget::index_chunk_options, model_progress, storage::IndexStorage,
-    supports_text_indexing,
 };
 
 const MAX_SKIPPED_FILE_SAMPLES: usize = 20;
@@ -139,14 +138,15 @@ pub(crate) struct IndexingContext<'context> {
 struct IndexOperationState<'a> {
     extraction: ExtractionOperation<'a>,
     timings: TimingCollector,
-    model_prepared: bool,
+    prepared_models: std::collections::HashSet<String>,
+    deferred_image_error: Option<EngineError>,
 }
 
 #[cfg(test)]
 pub(super) async fn index_workspace(
     context: &IndexingContext<'_>,
 ) -> Result<IndexResult, EngineError> {
-    index_workspace_with_snapshot(context, None).await
+    index_workspace_with_snapshot(context, None, None).await
 }
 
 /// Discovery reused from workspace analysis still belongs to the first scan.
@@ -158,12 +158,14 @@ pub(super) struct TimedScan {
 pub(super) async fn index_workspace_with_snapshot(
     context: &IndexingContext<'_>,
     snapshot: Option<TimedScan>,
+    deferred_image_error: Option<EngineError>,
 ) -> Result<IndexResult, EngineError> {
-    validate_context(context)?;
+    validate_context(context, deferred_image_error.is_some())?;
     let mut operation = IndexOperationState {
         extraction: context.extractor.start_operation(),
         timings: TimingCollector::default(),
-        model_prepared: false,
+        prepared_models: std::collections::HashSet::new(),
+        deferred_image_error,
     };
     let started = Instant::now();
     let (snapshot, discovery_time) = match snapshot {
@@ -739,21 +741,34 @@ async fn index_candidates_inner<'context>(
     progress_base: Option<ProgressBase>,
     running: &mut FuturesUnordered<EmbeddingFuture<'context>>,
 ) -> Result<IndexWriteStats, EngineError> {
-    let policy =
-        resolve_index_batch_policy(context.embedding_concurrency, context.embedding_models[0])?;
-    let scheduler = Arc::new(EmbeddingScheduler::new(policy));
-    let max_batch_size = context.embedding_models[0].info().model().max_batch_size();
+    let mut batches = std::collections::BTreeMap::new();
+    let mut task_limit = 1;
+    for &model in context.embedding_models {
+        let policy = resolve_index_batch_policy(context.embedding_concurrency, model)?;
+        let scheduler = Arc::new(EmbeddingScheduler::new(policy));
+        task_limit = task_limit.max(scheduler.task_concurrency());
+        batches.insert(
+            model.info().model().reference(),
+            ModelBatch {
+                model,
+                scheduler,
+                files: Vec::new(),
+                fragments: 0,
+                image_bytes: 0,
+            },
+        );
+    }
     let mut stats = IndexWriteStats::default();
-    let mut current_batch = Vec::new();
-    let mut current_fragments = 0;
-
     report_indexing(
         context,
         &stats,
         diff,
         progress_base,
         None,
-        Some(scheduler.snapshot()),
+        batches
+            .values()
+            .next()
+            .map(|batch| batch.scheduler.snapshot()),
     );
 
     let candidates = std::mem::take(&mut diff.candidates);
@@ -836,47 +851,52 @@ async fn index_candidates_inner<'context>(
             continue;
         }
 
-        if prepared.fragments.len() > max_batch_size {
-            if !current_batch.is_empty() {
-                ensure_model_prepared(context, &mut operation.model_prepared).await?;
-                push_embedding(
-                    running,
-                    std::mem::take(&mut current_batch),
-                    context,
-                    Arc::clone(&scheduler),
-                );
-                current_fragments = 0;
-            }
-            ensure_model_prepared(context, &mut operation.model_prepared).await?;
-            push_embedding(running, vec![prepared], context, Arc::clone(&scheduler));
-        } else {
-            if current_fragments > 0
-                && current_fragments + prepared.fragments.len() > max_batch_size
-            {
-                ensure_model_prepared(context, &mut operation.model_prepared).await?;
-                push_embedding(
-                    running,
-                    std::mem::take(&mut current_batch),
-                    context,
-                    Arc::clone(&scheduler),
-                );
-                current_fragments = 0;
-            }
-            current_fragments += prepared.fragments.len();
-            current_batch.push(prepared);
-            if current_fragments == max_batch_size {
-                ensure_model_prepared(context, &mut operation.model_prepared).await?;
-                push_embedding(
-                    running,
-                    std::mem::take(&mut current_batch),
-                    context,
-                    Arc::clone(&scheduler),
-                );
-                current_fragments = 0;
-            }
+        // A standalone image is one complete entity. All textual fragments,
+        // including code, share the workspace's default runtime.
+        let reference = &prepared.fragments[0].model;
+        if prepared
+            .fragments
+            .iter()
+            .any(|fragment| &fragment.model != reference)
+        {
+            return Err(EngineError::internal(
+                "a source spans multiple embedding models",
+            ));
+        }
+        let image_bytes = prepared
+            .entities
+            .iter()
+            .find_map(|entity| match entity.content() {
+                Content::Image(image) => Some(image.data().len() as u64),
+                Content::Text(_) | Content::Code(_) => None,
+            });
+        if image_bytes.is_some()
+            && let Some(error) = operation.deferred_image_error.take()
+        {
+            return Err(error);
+        }
+        let batch = batches
+            .get_mut(reference)
+            .ok_or_else(|| EngineError::internal("no embedding runtime for prepared file"))?;
+        let maximum = batch.model.info().model().max_batch_size();
+        let image_bytes = image_bytes.unwrap_or_default();
+        if batch.fragments + prepared.fragments.len() > maximum
+            || batch.image_bytes + image_bytes > crate::extraction::image::MAX_IMAGE_BYTES
+        {
+            batch
+                .flush(context, &mut operation.prepared_models, running)
+                .await?;
+        }
+        batch.fragments += prepared.fragments.len();
+        batch.image_bytes += image_bytes;
+        batch.files.push(prepared);
+        if batch.fragments >= maximum {
+            batch
+                .flush(context, &mut operation.prepared_models, running)
+                .await?;
         }
 
-        if running.len() >= scheduler.task_concurrency()
+        while running.len() >= task_limit
             && let Some(outcome) = running.next().await
         {
             apply_embedding_outcome(
@@ -890,9 +910,22 @@ async fn index_candidates_inner<'context>(
         }
     }
 
-    if !current_batch.is_empty() {
-        ensure_model_prepared(context, &mut operation.model_prepared).await?;
-        push_embedding(running, current_batch, context, Arc::clone(&scheduler));
+    for batch in batches.values_mut() {
+        batch
+            .flush(context, &mut operation.prepared_models, running)
+            .await?;
+        if running.len() >= task_limit
+            && let Some(outcome) = running.next().await
+        {
+            apply_embedding_outcome(
+                context,
+                diff,
+                progress_base,
+                &mut operation.timings,
+                &mut stats,
+                outcome,
+            )?;
+        }
     }
     while let Some(outcome) = running.next().await {
         apply_embedding_outcome(
@@ -908,50 +941,58 @@ async fn index_candidates_inner<'context>(
     Ok(stats)
 }
 
-async fn ensure_model_prepared(
-    context: &IndexingContext<'_>,
-    prepared: &mut bool,
-) -> Result<(), EngineError> {
-    if *prepared {
-        return Ok(());
-    }
-    throw_if_cancelled(context.signal.as_ref())?;
-    let model = context.embedding_models[0];
-    model
-        .prepare(
-            EmbeddingPrepareOptions {
-                signal: context.signal.clone(),
-                ..EmbeddingPrepareOptions::default()
-            },
-            context.on_progress.clone(),
-        )
-        .await
-        .map_err(|error| {
-            error
-                .wrap(
-                    "Unable to prepare embedding model",
-                    Some(format!("model={}", model.info().model().reference())),
-                )
-                .into_engine_error()
-        })?;
-    throw_if_cancelled(context.signal.as_ref())?;
-    *prepared = true;
-    Ok(())
+struct ModelBatch<'a> {
+    model: &'a dyn IndexEmbeddingRuntime,
+    scheduler: Arc<EmbeddingScheduler>,
+    files: Vec<PreparedFile>,
+    fragments: usize,
+    image_bytes: u64,
 }
 
-fn push_embedding<'context>(
-    running: &mut FuturesUnordered<EmbeddingFuture<'context>>,
-    files: Vec<PreparedFile>,
-    context: &'context IndexingContext<'context>,
-    scheduler: Arc<EmbeddingScheduler>,
-) {
-    running.push(Box::pin(embed_prepared_files(
-        files,
-        context.embedding_models[0],
-        scheduler,
-        context.signal.clone(),
-        context.on_progress.clone(),
-    )));
+impl<'a> ModelBatch<'a> {
+    async fn flush(
+        &mut self,
+        context: &IndexingContext<'_>,
+        prepared: &mut std::collections::HashSet<String>,
+        running: &mut FuturesUnordered<EmbeddingFuture<'a>>,
+    ) -> Result<(), EngineError> {
+        if self.files.is_empty() {
+            return Ok(());
+        }
+        let reference = self.model.info().model().reference();
+        if !prepared.contains(&reference) {
+            throw_if_cancelled(context.signal.as_ref())?;
+            self.model
+                .prepare(
+                    EmbeddingPrepareOptions {
+                        signal: context.signal.clone(),
+                        ..EmbeddingPrepareOptions::default()
+                    },
+                    context.on_progress.clone(),
+                )
+                .await
+                .map_err(|error| {
+                    error
+                        .wrap(
+                            "Unable to prepare embedding model",
+                            Some(format!("model={reference}")),
+                        )
+                        .into_engine_error()
+                })?;
+            throw_if_cancelled(context.signal.as_ref())?;
+            prepared.insert(reference);
+        }
+        self.fragments = 0;
+        self.image_bytes = 0;
+        running.push(Box::pin(embed_prepared_files(
+            std::mem::take(&mut self.files),
+            self.model,
+            Arc::clone(&self.scheduler),
+            context.signal.clone(),
+            context.on_progress.clone(),
+        )));
+        Ok(())
+    }
 }
 
 async fn drain_embedding_futures(running: &mut FuturesUnordered<EmbeddingFuture<'_>>) {
@@ -1096,8 +1137,13 @@ async fn extract_candidate(
     };
     // The model is read after preparation, so a path with no text leaves the
     // index even when no embedding model is ready yet.
-    let model = model_for_content(context, ContentKind::Text)?;
-    let options = index_chunk_options(model.info().max_input_tokens(), source.text());
+    let kind = if FileCategory::Image.matches_any(formats) {
+        ContentKind::Image
+    } else {
+        ContentKind::Text
+    };
+    let model = model_for_content(context, kind)?;
+    let options = index_chunk_options(model.max_input_tokens(), source.text());
     let graph = context
         .workspace
         .index()
@@ -1172,7 +1218,6 @@ async fn prepare_candidate(
             Ok((
                 entity.id().clone(),
                 model_for_content(context, entity.content().kind())?
-                    .info()
                     .model()
                     .reference(),
             ))
@@ -1236,34 +1281,17 @@ fn graph_language(formats: &[FileFormat]) -> FileFormat {
 fn model_for_content<'a>(
     context: &'a IndexingContext<'_>,
     kind: ContentKind,
-) -> Result<&'a dyn IndexEmbeddingRuntime, EngineError> {
-    if !matches!(kind, ContentKind::Text | ContentKind::Code) {
-        return Err(EngineError::unsupported(format!(
-            "cannot embed {kind} content: this index stores text and code vectors only",
-            kind = kind.as_str(),
-        )));
-    }
-    let index =
-        context.workspace.index().descriptor().ok_or_else(|| {
-            EngineError::invalid_argument("indexing requires an enabled workspace")
-        })?;
-    let reference = index
-        .embedding_model_for(kind)
+) -> Result<&'a EmbeddingModelInfo, EngineError> {
+    context
+        .workspace
+        .index()
+        .descriptor()
+        .and_then(|index| index.embedding_model_for(kind))
         .ok_or_else(|| {
             EngineError::unsupported(format!(
                 "no embedding model configured for {} content",
                 kind.as_str(),
             ))
-        })?
-        .model()
-        .reference();
-    context
-        .embedding_models
-        .iter()
-        .copied()
-        .find(|model| model.info().model().reference() == reference)
-        .ok_or_else(|| {
-            EngineError::invalid_argument(format!("embedding runtime is missing for {reference}"))
         })
 }
 
@@ -1318,6 +1346,9 @@ fn lexical_text(
     metadata: Option<&EntityMetadata>,
     code_path: Option<&Path>,
 ) -> String {
+    let (Content::Text(text) | Content::Code(text)) = content else {
+        return String::new();
+    };
     let mut output = String::new();
     if let Some(normalized) = code_path.and_then(normalized_code_path) {
         output.push_str(&normalized);
@@ -1347,22 +1378,9 @@ fn lexical_text(
             }
         }
     }
-    append_contents(&mut output, std::slice::from_ref(content));
+    output.push_str(text);
+    output.push('\n');
     output
-}
-
-fn append_contents(output: &mut String, contents: &[Content]) {
-    for content in contents {
-        match content {
-            Content::Text(text) | Content::Code(text) => output.push_str(text),
-            Content::Image(image) => {
-                output.push_str("[image:");
-                output.push_str(image.format().as_str());
-                output.push(']');
-            }
-        }
-        output.push('\n');
-    }
 }
 
 /// Entities bound for one file, kept in extraction-ordinal space.
@@ -2160,7 +2178,7 @@ fn describe_files(files: &[PreparedFile]) -> String {
     }
 }
 
-fn validate_context(context: &IndexingContext<'_>) -> Result<(), EngineError> {
+fn validate_context(context: &IndexingContext<'_>, defer_image: bool) -> Result<(), EngineError> {
     if context.storage.is_read_only() {
         return Err(EngineError::invalid_argument(
             "indexing requires writable workspace storage",
@@ -2171,39 +2189,126 @@ fn validate_context(context: &IndexingContext<'_>) -> Result<(), EngineError> {
             "indexing requires an enabled workspace",
         ));
     }
-    if context.embedding_models.len() != 1 {
-        return Err(EngineError::invalid_argument(
-            "indexing requires exactly one embedding model",
-        ));
-    }
     let index = context
         .workspace
         .index()
         .descriptor()
         .expect("enabled workspace");
-    if context.embedding_models.len() != index.embeddings().len() {
-        return Err(EngineError::invalid_argument(
-            "runtime models differ from workspace models",
-        ));
-    }
+    let mut expected = index
+        .embeddings()
+        .into_iter()
+        .map(|model| (model.model().reference(), model))
+        .collect::<HashMap<_, _>>();
     for model in context.embedding_models {
-        let schema = index
-            .embeddings()
-            .into_iter()
-            .find(|schema| schema.model().reference() == model.info().model().reference())
+        let schema = expected
+            .remove(&model.info().model().reference())
             .ok_or_else(|| {
-                EngineError::invalid_argument("runtime model is not in workspace index")
+                EngineError::invalid_argument("unexpected or duplicate workspace embedding model")
             })?;
         schema
             .ensure_index_compatible(model.info())
             .map_err(|error| error.with_help("Rebuild the index with `zg --index --rebuild`."))?;
         let _ = resolve_index_batch_policy(context.embedding_concurrency, *model)?;
     }
+    if defer_image
+        && let Some(image) = index.embedding_model_for(ContentKind::Image)
+        && image != index.default_embedding_model()
+    {
+        expected.remove(&image.model().reference());
+    }
+    if !expected.is_empty() {
+        return Err(EngineError::invalid_argument(
+            "workspace embedding runtime is missing",
+        ));
+    }
     Ok(())
 }
 
 fn host_root(workspace: &Workspace) -> Result<RootSpec, EngineError> {
     ScanPolicy::workspace_root_spec(workspace)
+}
+
+fn image_byte_limit(model: &EmbeddingModelInfo) -> u64 {
+    let limit = crate::extraction::image::MAX_IMAGE_BYTES;
+    model
+        .max_image_bytes()
+        .map_or(limit, |bytes| limit.min(bytes as u64))
+}
+
+/// Check metadata first, then decode only changed candidates until one would
+/// actually be embedded. Corrupt images are reported by the indexing pass.
+pub(super) fn pending_images(
+    root: &Path,
+    scan: &crate::domain::ScanRules,
+    model: &EmbeddingModelInfo,
+    changes: &[WorkspaceChange],
+    stored: &[FileRecord],
+    signal: Option<CancellationToken>,
+) -> Result<bool, EngineError> {
+    let control = task_control(signal);
+    let mut scope = ChangeScope::from_changes(root, changes)?;
+    scope.include_unfinished(root, stored);
+    let snapshot = zg_host_native::discover_sync(
+        &ScanRequest {
+            roots: vec![ScanPolicy::root_spec(root, scan, true)?],
+            scope_paths: scope.scan_paths(),
+        },
+        &control,
+    )
+    .map_err(map_host_error)?;
+    let existing = stored
+        .iter()
+        .map(|file| (file.relative_path().as_path(), file))
+        .collect::<HashMap<_, _>>();
+    let maximum = image_byte_limit(model);
+    for file in snapshot.files {
+        throw_if_cancelled(Some(&control.cancellation))?;
+        if file.size_bytes == 0 || file.size_bytes > maximum {
+            continue;
+        }
+        let formats =
+            FileFormat::from_file_name(file.relative_path.file_name().unwrap_or_default());
+        let Some(format) = formats.iter().copied().find(|format| {
+            matches!(
+                format,
+                FileFormat::Png | FileFormat::Jpeg | FileFormat::Webp
+            )
+        }) else {
+            continue;
+        };
+        let previous = existing.get(file.relative_path.as_path());
+        if previous.is_some_and(|record| file_is_unchanged(record, &file)) {
+            continue;
+        }
+        let batch = zg_host_native::read_batch_sync(
+            &ReadBatchRequest {
+                files: vec![file.clone()],
+            },
+            &control,
+        );
+        let source = match batch
+            .map_err(map_host_error)
+            .and_then(|batch| checked_source(batch, &file))
+        {
+            Ok(source) => source,
+            Err(error)
+                if matches!(error.code(), EngineError::CANCELLED | EngineError::INTERNAL) =>
+            {
+                return Err(error);
+            }
+            Err(_) => continue,
+        };
+        if previous.is_some_and(|record| {
+            !record.index_status().needs_indexing()
+                && record.snapshot().content_hash.as_deref() == Some(&sha256_hex(&source.bytes))
+        }) {
+            continue;
+        }
+        if crate::extraction::image::prepare_image(source.bytes, format).is_ok() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 async fn classify_files(
@@ -2231,6 +2336,11 @@ fn scanned_files(
     skipped: &mut Vec<SkippedFile>,
     signal: &CancellationToken,
 ) -> Result<Vec<ScannedFile>, EngineError> {
+    let image_limit = workspace
+        .index()
+        .descriptor()
+        .and_then(|index| index.embedding_model_for(ContentKind::Image))
+        .map(image_byte_limit);
     let existing = stored
         .iter()
         .map(|file| (file.relative_path(), file))
@@ -2253,7 +2363,8 @@ fn scanned_files(
         let known_limit = workspace
             .scan()
             .max_file_size_bytes()
-            .unwrap_or(MIN_DEFAULT_FILE_SIZE_BYTES);
+            .unwrap_or(MIN_DEFAULT_FILE_SIZE_BYTES)
+            .min(image_limit.unwrap_or(u64::MAX));
         if discovered.size_bytes <= known_limit
             && existing
                 .get(&relative_path)
@@ -2282,8 +2393,13 @@ fn scanned_files(
             }
         };
         let explicit_maximum = workspace.scan().max_file_size_bytes();
-        let maximum = explicit_maximum.unwrap_or_else(|| default_file_size_limit(&formats));
-        let reason = if !supports_text_indexing(&formats) {
+        let image = FileCategory::Image.matches_any(&formats);
+        let mut maximum = explicit_maximum.unwrap_or_else(|| default_file_size_limit(&formats));
+        if image && let Some(limit) = image_limit {
+            maximum = maximum.min(limit);
+        }
+        let supported = (!image || image_limit.is_some()) && crate::extraction::supports(&formats);
+        let reason = if !supported {
             Some(if FileCategory::Binary.matches_any(&formats) {
                 SkippedFileReason::Binary
             } else {
@@ -2318,7 +2434,7 @@ fn scanned_files(
 
 pub(super) fn default_file_size_limit(formats: &[FileFormat]) -> u64 {
     if FileCategory::Image.matches_any(formats) {
-        10 * 1024 * 1024
+        crate::extraction::image::MAX_IMAGE_BYTES
     } else if FileCategory::Data.matches_any(formats) {
         16 * 1024 * 1024
     } else if FileCategory::Code.matches_any(formats) {
@@ -2333,7 +2449,7 @@ async fn read_source(
     control: &TaskControl,
     file: &DiscoveredFile,
 ) -> Result<HostSource, EngineError> {
-    let mut sources = scanner
+    let sources = scanner
         .read_batch(
             &ReadBatchRequest {
                 files: vec![file.clone()],
@@ -2342,6 +2458,13 @@ async fn read_source(
         )
         .await
         .map_err(map_host_error)?;
+    checked_source(sources, file)
+}
+
+fn checked_source(
+    mut sources: Vec<HostSource>,
+    file: &DiscoveredFile,
+) -> Result<HostSource, EngineError> {
     if sources.len() != 1 {
         return Err(EngineError::internal(format!(
             "native scanner returned {} sources for one requested file",
@@ -3349,6 +3472,7 @@ mod tests {
                 snapshot: ScanSnapshot::default(),
                 elapsed: Duration::from_secs(60),
             }),
+            None,
         )
         .await
         .expect("index with precomputed discovery");
@@ -5003,57 +5127,129 @@ mod tests {
         assert_eq!(scanner.reads.load(Ordering::Acquire), reads);
     }
 
+    fn image_runtime() -> ConcurrentModel {
+        let mut image = ConcurrentModel::new();
+        let mut metadata = serde_json::to_value(&image.info).expect("model metadata");
+        metadata["model"]["name"] = serde_json::json!("image");
+        metadata["maxImageBytes"] = serde_json::json!(1024);
+        image.info = serde_json::from_value(metadata).expect("valid model metadata");
+        image
+    }
+
+    fn image_workspace(root: &Path, text: &ConcurrentModel, image: &ConcurrentModel) -> Workspace {
+        let descriptor = IndexDescriptor::new(
+            crate::domain::FtsConfig::default(),
+            std::collections::BTreeMap::new(),
+            std::collections::BTreeMap::from([(ContentKind::Image, image.info.clone())]),
+            text.info.clone(),
+            false,
+        )
+        .expect("index descriptor");
+        Workspace::new(
+            root,
+            crate::domain::WorkspaceLayout::new(root).expect("layout"),
+            crate::domain::ScanRules::default(),
+            crate::workspace::CURRENT_INDEX_VERSION,
+            Some(uuid::Uuid::new_v4().to_string()),
+            1,
+            1,
+            None,
+            crate::domain::IndexState::Enabled(Box::new(descriptor)),
+        )
+        .expect("workspace")
+    }
+
     #[tokio::test]
-    async fn unsupported_model_schemas_fail_before_embedding_or_storage_writes() {
-        use std::collections::BTreeMap;
+    async fn image_binding_routes_whole_images_separately_and_reuses_a_shared_runtime() {
+        for shared in [false, true] {
+            let directory = tempdir().expect("workspace");
+            let root = directory.path();
+            std::fs::write(root.join("note.txt"), "text").expect("source");
+            std::fs::write(root.join("lib.rs"), "fn f() {}").expect("source");
+            let path = root.join("photo.png");
+            image::DynamicImage::new_rgb8(2, 2)
+                .save(&path)
+                .expect("valid PNG");
+            let text = ConcurrentModel::new();
+            let image = image_runtime();
+            let storage = MemoryStorage::default();
+            let workspace = image_workspace(root, &text, if shared { &text } else { &image });
+            let mut models: Vec<&dyn IndexEmbeddingRuntime> = vec![&text];
+            if !shared {
+                models.push(&image);
+            }
+            let context = IndexingContext {
+                workspace: &workspace,
+                storage: &storage,
+                scanner: &NativeScanner::new(),
+                extractor: &crate::extraction::ExtractionService::default(),
+                embedding_models: &models,
+                embedding_concurrency: Some(1),
+                on_progress: None,
+                signal: None,
+                changes: &[],
+            };
+            let result = index_workspace(&context).await.expect("index mixed files");
+            assert_eq!(result.files_failed, 0, "{result:?}");
+            assert_eq!(result.files_added, 3);
+            assert_eq!(text.prepare_calls.load(Ordering::Acquire), 1);
+            assert_eq!(
+                image.prepare_calls.load(Ordering::Acquire),
+                usize::from(!shared)
+            );
+            assert_eq!(image.calls.load(Ordering::Acquire), usize::from(!shared));
+            let files = storage.list_files().expect("indexed files");
+            for file in &files {
+                let entries = storage.entries.lock().expect("entries");
+                let fragments = &entries[&file.id()];
+                if file.relative_path().as_path() == Path::new("photo.png") {
+                    assert_eq!(fragments.len(), 1);
+                    assert!(fragments[0].fts_text.is_empty());
+                    assert_eq!(
+                        fragments[0].model,
+                        if shared { "local/test" } else { "local/image" }
+                    );
+                } else {
+                    assert!(fragments.iter().all(|f| f.model == "local/test"));
+                }
+            }
+            let pending = || pending_images(root, workspace.scan(), &image.info, &[], &files, None);
+            assert!(!pending().expect("unchanged image"));
+            let denied = || Some(EngineError::permission_denied("image consent required"));
+            let unchanged = index_workspace_with_snapshot(&context, None, denied())
+                .await
+                .expect("no image consent needed for unchanged files");
+            assert_eq!(unchanged.files_unchanged, 3);
+            image::DynamicImage::new_rgb8(10, 10)
+                .save(&path)
+                .expect("new PNG");
+            assert!(pending().expect("changed image"));
+            let error = index_workspace_with_snapshot(&context, None, denied())
+                .await
+                .expect_err("new pixels require consent even on a shared runtime");
+            assert_eq!(error.code(), EngineError::PERMISSION_DENIED);
+            std::fs::write(&path, b"corrupt").expect("broken image");
+            assert!(!pending().expect("corrupt images never leave the workspace"));
+            let result = index_workspace_with_snapshot(&context, None, denied())
+                .await
+                .expect("corrupt file is a local failure");
+            assert_eq!(result.files_failed, 1);
+            assert_eq!(storage.entries.lock().expect("entries").len(), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_or_duplicate_models_fail_before_embedding_or_storage_writes() {
         let directory = tempdir().expect("workspace");
         std::fs::write(directory.path().join("note.txt"), "text").expect("source");
         let first = ConcurrentModel::new();
-        let mut second = ConcurrentModel::new();
-        {
-            let mut metadata = serde_json::to_value(&second.info).expect("model metadata");
-            metadata["model"]["name"] = serde_json::json!("image");
-            second.info = serde_json::from_value(metadata).expect("valid model metadata");
-        }
-        {
-            let mut metadata = serde_json::to_value(&second.info).expect("model metadata");
-            metadata["maxImageBytes"] = serde_json::json!(1024);
-            second.info = serde_json::from_value(metadata).expect("valid model metadata");
-        }
+        let second = image_runtime();
         let storage = MemoryStorage::default();
         let scanner = NativeScanner::default();
+        let workspace = image_workspace(directory.path(), &first, &second);
         for multiple in [true, false] {
-            let mut workspace = workspace(directory.path());
-            workspace = {
-                let index = crate::domain::IndexState::Enabled(Box::new(
-                    IndexDescriptor::new(
-                        crate::domain::FtsConfig::default(),
-                        std::collections::BTreeMap::new(),
-                        BTreeMap::from([(ContentKind::Image, second.info.clone())]),
-                        first.info.clone(),
-                        false,
-                    )
-                    .expect("index descriptor"),
-                ));
-                crate::domain::Workspace::new(
-                    workspace.source_root(),
-                    workspace.layout().clone(),
-                    workspace.scan().clone(),
-                    workspace.index_version(),
-                    if matches!(index, crate::domain::IndexState::Enabled(_)) {
-                        workspace.storage_generation().map(str::to_owned)
-                    } else {
-                        None
-                    },
-                    workspace.created_epoch_ms(),
-                    workspace.updated_epoch_ms(),
-                    workspace.model_cache_dir().map(ToOwned::to_owned),
-                    index,
-                )
-                .expect("workspace")
-            };
             let models: Vec<&dyn IndexEmbeddingRuntime> = if multiple {
-                vec![&first, &second]
+                vec![&first, &first]
             } else {
                 vec![&second]
             };

@@ -26,6 +26,9 @@ use std::{
 /// Resolved workspace and destination disclosed before an index operation.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct IndexAuthorization {
+    /// This destination is allowed to receive image bytes in addition to text.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub images: bool,
     /// Candidate storage disclosed with consent; omitted uses the saved location.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub index_dir: Option<PathBuf>,
@@ -47,6 +50,7 @@ pub struct AuthorizationStatus {
 /// A remote destination approved for a workspace.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AuthorizationGrantStatus {
+    pub images: bool,
     pub model: String,
     pub endpoint: String,
     pub endpoint_host: String,
@@ -81,23 +85,40 @@ fn authorizations_for_manifest(
     root: &Path,
     existing: Option<&Workspace>,
 ) -> Result<Vec<IndexAuthorization>, EngineError> {
-    Ok(authorization_for_manifest(options, root, existing)?
-        .into_iter()
-        .collect())
+    use crate::pipelines::indexing::{embedding_policy, service};
+    let text =
+        embedding_policy::configured_selection(existing, options)?.map(|selection| selection.model);
+    let image = service::image_reference(existing, options);
+    let mut targets = Vec::new();
+    if let Some(model) = image.as_ref() {
+        service::validate_image_destination(options, text.as_deref(), model)?;
+        let mut image_options = options.clone();
+        if Some(model) != text.as_ref() {
+            image_options.embedding = None;
+        }
+        if let Some(target) =
+            authorization_for_model(&image_options, root, existing, model.clone(), true)?
+            && service::has_pending_images(existing, options)?
+        {
+            targets.push(target);
+        }
+    }
+    if let Some(model) = text
+        && !targets.iter().any(|target| target.model == model)
+        && let Some(target) = authorization_for_model(options, root, existing, model, false)?
+    {
+        targets.insert(0, target);
+    }
+    Ok(targets)
 }
 
-fn authorization_for_manifest(
+fn authorization_for_model(
     options: &crate::api::index::IndexOptions,
     workspace_root: &Path,
     existing: Option<&Workspace>,
+    model: String,
+    images: bool,
 ) -> Result<Option<IndexAuthorization>, EngineError> {
-    let Some(selection) =
-        crate::pipelines::indexing::embedding_policy::configured_selection(existing, options)?
-    else {
-        // Scene-based defaults only select local models and need no remote grant.
-        return Ok(None);
-    };
-    let model = selection.model;
     let saved = existing
         .and_then(|m| m.index().descriptor())
         .and_then(|index| index.embedding_config(&model));
@@ -125,13 +146,13 @@ fn authorization_for_manifest(
             .or_else(|| saved.and_then(|runtime| runtime.endpoint.as_deref())),
     )?;
     let root = fs::canonicalize(workspace_root).map_err(io)?;
-    if approved_destination(&root, &model, &endpoint, &options.authorized_remote)
+    if approved_destination(&root, &model, &endpoint, &options.authorized_remote, images)
         || read_grants_at(
             &root,
             &crate::workspace::location::candidate(&root, options.index_dir.as_deref())?,
         )?
         .iter()
-        .any(|g| g.model == model && g.endpoint == endpoint)
+        .any(|g| g.model == model && g.endpoint == endpoint && (!images || g.images))
     {
         return Ok(None);
     }
@@ -140,6 +161,7 @@ fn authorization_for_manifest(
     let endpoint_host = format_endpoint_host(&url);
     let workspace_roots = vec![root.clone()];
     Ok(Some(IndexAuthorization {
+        images,
         index_dir: options.index_dir.clone(),
         root,
         workspace_roots,
@@ -158,9 +180,17 @@ fn format_endpoint_host(url: &reqwest::Url) -> String {
 
 /// Destination and data categories requiring consent for an indexed query.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "consent must disclose each independently authorized data category"
+)]
 pub struct QueryAuthorization {
     pub target: IndexAuthorization,
     pub query_text: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub query_image: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub workspace_images: bool,
     pub workspace_content: bool,
 }
 
@@ -180,14 +210,20 @@ pub fn query_authorizations(
     options: &crate::api::context::ContextOptions,
 ) -> Result<Vec<QueryAuthorization>, EngineError> {
     use crate::api::context::options::RefreshPolicy;
+    use crate::{
+        api::index::IndexOptions,
+        pipelines::indexed_search::{
+            context::QueryInput,
+            service::{populated_targets, query_targets},
+        },
+    };
     if options.rg {
         return Ok(Vec::new());
     }
-    let request = crate::pipelines::indexed_search::context::normalize_context_request(options)?;
-    let query_text = request.uses_vectors();
-    let workspace_content = options
+    let input = QueryInput::inspect(options)?;
+    let refresh = options
         .refresh
-        .map_or(options.auto_update, |refresh| refresh != RefreshPolicy::Off);
+        .map_or(options.auto_update, |policy| policy != RefreshPolicy::Off);
     let root = resolve_directory(options.root.as_deref())?;
     let Some((root, layout)) = find_nearest_workspace(&root)? else {
         return Ok(Vec::new());
@@ -195,44 +231,99 @@ pub fn query_authorizations(
     let Some(manifest) = read_workspace_manifest(&root, &layout)? else {
         return Ok(Vec::new());
     };
-    if manifest.index().descriptor().is_none() {
+    let Some(index) = manifest.index().descriptor() else {
+        return Ok(Vec::new());
+    };
+    let targets = query_targets(index, options, input)?;
+    if options.allow_remote {
         return Ok(Vec::new());
     }
-    if options.allow_remote || (!query_text && !workspace_content) {
-        return Ok(Vec::new());
-    }
-    let mut authorizations: Vec<QueryAuthorization> = Vec::new();
-    for (enabled, endpoint, sends_query) in [
-        (query_text, options.endpoint.clone(), true),
-        (workspace_content, None, false),
-    ] {
-        if !enabled {
-            continue;
-        }
-        let targets = authorizations_for_manifest(
-            &crate::api::index::IndexOptions {
-                root: Some(root.clone()),
-                endpoint,
-                authorized_remote: options.authorized_remote.clone(),
-                ..crate::api::index::IndexOptions::default()
-            },
-            &root,
-            Some(&manifest),
-        )?;
-        for target in targets {
-            if let Some(previous) = authorizations.iter_mut().find(|item| item.target == target) {
-                previous.query_text |= sends_query;
-                previous.workspace_content |= !sends_query;
-            } else {
+    let mut authorizations = Vec::new();
+    if input.uses_vectors() {
+        let request = IndexOptions {
+            root: Some(root.clone()),
+            endpoint: options.endpoint.clone(),
+            authorized_remote: options.authorized_remote.clone(),
+            ..IndexOptions::default()
+        };
+        let mut seen = std::collections::BTreeSet::new();
+        let mut populated = None;
+        for table in &targets {
+            let model = table.embedding.model().reference();
+            if !seen.insert(model.clone()) || table.embedding.model().provider() == "local" {
+                continue;
+            }
+            let image = options.query_image.is_some();
+            if let Some(target) =
+                authorization_for_model(&request, &root, Some(&manifest), model.clone(), image)?
+            {
+                // A wait refresh may add new images after disclosure. For a
+                // published snapshot, use exactly the same filters as retrieval.
+                if !options.waits_for_refresh() && (index.content_indexes().len() > 1 || image) {
+                    if populated.is_none() {
+                        populated =
+                            crate::storage::IndexStore::inspect_published(&layout, |store| {
+                                populated_targets(manifest.source_root(), store, options, &targets)
+                            })?;
+                    }
+                    if let Some(kinds) = &populated
+                        && !targets.iter().any(|t| {
+                            kinds.contains(&t.kind) && t.embedding.model().reference() == model
+                        })
+                    {
+                        continue;
+                    }
+                }
                 authorizations.push(QueryAuthorization {
                     target,
-                    query_text: sends_query,
-                    workspace_content: !sends_query,
+                    query_text: !image,
+                    query_image: image,
+                    workspace_images: false,
+                    workspace_content: false,
                 });
             }
         }
     }
+    if refresh {
+        let request = IndexOptions {
+            root: Some(root.clone()),
+            authorized_remote: options.refresh_authorizations().to_vec(),
+            ..IndexOptions::default()
+        };
+        for target in authorizations_for_manifest(&request, &root, Some(&manifest))? {
+            merge_refresh_target(
+                &mut authorizations,
+                target,
+                &index.default_embedding_model().model().reference(),
+            );
+        }
+    }
     Ok(authorizations)
+}
+
+fn merge_refresh_target(
+    authorizations: &mut Vec<QueryAuthorization>,
+    target: IndexAuthorization,
+    text_model: &str,
+) {
+    let workspace_content = target.model == text_model;
+    let workspace_images = target.images;
+    if let Some(previous) = authorizations
+        .iter_mut()
+        .find(|item| item.target.model == target.model && item.target.endpoint == target.endpoint)
+    {
+        previous.workspace_content |= workspace_content;
+        previous.workspace_images |= workspace_images;
+        previous.target.images |= workspace_images;
+    } else {
+        authorizations.push(QueryAuthorization {
+            target,
+            query_text: false,
+            query_image: false,
+            workspace_content,
+            workspace_images,
+        });
+    }
 }
 
 /// Persists a destination explicitly approved by the terminal user.
@@ -248,6 +339,7 @@ pub fn grant_index(target: &IndexAuthorization) -> Result<(), EngineError> {
     )?;
     persist_grant_at(
         Grant {
+            images: target.images,
             version: 1,
             root,
             username: authorization_username()?,
@@ -265,6 +357,8 @@ pub fn grant_index(target: &IndexAuthorization) -> Result<(), EngineError> {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Grant {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    images: bool,
     version: u32,
     root: PathBuf,
     /// Username at explicit authorization; independent of manifest updates.
@@ -427,6 +521,8 @@ pub fn grant(
     model: Option<&str>,
     endpoint: Option<&str>,
 ) -> Result<String, EngineError> {
+    let images = model.is_some_and(|m| m.starts_with("image="));
+    let model = model.map(|m| m.strip_prefix("image=").unwrap_or(m));
     let (root, layout, was_registered) = workspace_target(root, false)?;
     let manifest = inspect_workspace_manifest(&root, &layout)?.into_workspace(true)?;
     let config = crate::config::read()?;
@@ -450,6 +546,11 @@ pub fn grant(
                 "Choose a remote model with --embedding or ZVEC_GREP_EMBEDDING",
             )
         })?;
+    if images && remote_model_is_text(&model)? {
+        return Err(EngineError::invalid_argument(
+            "Image authorization requires a remote embedding model that accepts images",
+        ));
+    }
     let endpoint = remote_endpoint(
         &model,
         endpoint.or_else(|| {
@@ -461,6 +562,7 @@ pub fn grant(
         }),
     )?;
     let grant = Grant {
+        images,
         version: 1,
         root: root.clone(),
         username: authorization_username()?,
@@ -616,6 +718,7 @@ pub fn status_snapshot(root: &Path) -> Result<AuthorizationStatus, EngineError> 
             let endpoint_host = reqwest::Url::parse(&grant.endpoint)
                 .map_or_else(|_| grant.endpoint.clone(), |url| format_endpoint_host(&url));
             AuthorizationGrantStatus {
+                images: grant.images,
                 model: grant.model,
                 endpoint: grant.endpoint,
                 endpoint_host,
@@ -644,7 +747,18 @@ pub fn status(root: &Path) -> Result<String, EngineError> {
     let destinations = status
         .grants
         .iter()
-        .map(|grant| format!("Model: {}\nEndpoint: {}", grant.model, grant.endpoint))
+        .map(|grant| {
+            format!(
+                "Model: {}{}\nEndpoint: {}",
+                grant.model,
+                if grant.images {
+                    " (includes images)"
+                } else {
+                    ""
+                },
+                grant.endpoint
+            )
+        })
         .collect::<Vec<_>>()
         .join("\n");
     Ok(format!(
@@ -778,10 +892,14 @@ fn approved_destination(
     model: &str,
     endpoint: &str,
     targets: &[IndexAuthorization],
+    images: bool,
 ) -> bool {
-    targets
-        .iter()
-        .any(|target| target.root == root && target.model == model && target.endpoint == endpoint)
+    targets.iter().any(|target| {
+        target.root == root
+            && target.model == model
+            && target.endpoint == endpoint
+            && (!images || target.images)
+    })
 }
 
 pub(crate) fn require_with_targets(
@@ -791,16 +909,17 @@ pub(crate) fn require_with_targets(
     once: bool,
     targets: &[IndexAuthorization],
     index_dir: Option<&Path>,
+    images: bool,
 ) -> Result<(), EngineError> {
     let root = fs::canonicalize(root).map_err(io)?;
-    if once || approved_destination(&root, model, endpoint, targets) {
+    if once || approved_destination(&root, model, endpoint, targets, images) {
         return Ok(());
     }
     // The first external build reads consent before its storage is registered.
     let layout = crate::workspace::location::candidate(&root, index_dir)?;
     if read_grants_at(&root, &layout)?
         .iter()
-        .any(|g| g.model == model && g.endpoint == endpoint)
+        .any(|g| g.model == model && g.endpoint == endpoint && (!images || g.images))
     {
         return Ok(());
     }
@@ -809,8 +928,9 @@ pub(crate) fn require_with_targets(
             "Remote embedding authorization required for {model} at {endpoint}. Pass --allow-remote for this command only, or approve remote embedding interactively."
         )));
     }
+    let prefix = if images { "image=" } else { "" };
     Err(EngineError::permission_denied(format!(
-        "Remote embedding authorization required for {model} at {endpoint}. Run zg --auth grant \"{}\" --capability embedding --scope workspace --embedding {model} --endpoint \"{endpoint}\", or pass --allow-remote for this command only.",
+        "Remote embedding authorization required for {model} at {endpoint}. Run zg --auth grant \"{}\" --capability embedding --scope workspace --embedding {prefix}{model} --endpoint \"{endpoint}\", or pass --allow-remote for this command only.",
         root.display()
     )))
 }
@@ -889,6 +1009,7 @@ mod tests {
             );
             assert!(
                 persist_grant(Grant {
+                    images: false,
                     version: 1,
                     root,
                     username: "authorization-test".into(),
@@ -955,6 +1076,7 @@ mod tests {
         };
         let root = fs::canonicalize(root).expect("parent root");
         persist_grant(Grant {
+            images: false,
             version: 1,
             root: root.clone(),
             username: authorization_username().expect("username"),
@@ -1256,6 +1378,7 @@ mod tests {
             false,
             &targets,
             None,
+            false,
         )
         .expect("exact approved destination");
         let other_root = tempfile::tempdir().expect("different workspace");
@@ -1276,7 +1399,9 @@ mod tests {
                 target.endpoint.as_str(),
             ),
         ] {
-            assert!(require_with_targets(root, model, endpoint, false, &targets, None).is_err());
+            assert!(
+                require_with_targets(root, model, endpoint, false, &targets, None, false).is_err()
+            );
         }
         let once = IndexOptions {
             allow_remote: true,
@@ -1763,6 +1888,7 @@ mod tests {
 
         // P1: A stale explicit grant resolved while registered must not write back after drop.
         let stale_first_grant = Grant {
+            images: false,
             version: 1,
             root: first.clone(),
             username: authorization_username().expect("username"),
@@ -1780,6 +1906,7 @@ mod tests {
         let missing = first.parent().expect("parent").join("removed-storage");
         let missing_layout = WorkspaceLayout::at(missing.clone()).expect("missing layout");
         let stale_missing_grant = Grant {
+            images: false,
             version: 1,
             root: first.clone(),
             username: authorization_username().expect("username"),

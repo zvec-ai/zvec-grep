@@ -804,12 +804,7 @@ async fn catalog_name_predicates_filter_both_native_search_routes() -> TestResul
         .map(|entry| entry.map(|entry| entry.path()))
         .collect::<Result<Vec<_>, _>>()?
         .into_iter()
-        .filter(|path| {
-            path.file_name()
-                .expect("collection name")
-                .to_string_lossy()
-                .starts_with("fragments_")
-        })
+        .filter(|path| path.file_name().expect("collection name").to_string_lossy() == "text")
         .collect::<Vec<_>>();
     assert_eq!(collections.len(), 1, "one native model collection");
     let collection_path = &collections[0];

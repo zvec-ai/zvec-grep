@@ -125,7 +125,27 @@ Embedding vectors are stored as IEEE binary16. The engine keeps embeddings and q
 
 ### Embedding models
 
-Each workspace uses an embedding model for semantic search. Local models run on your machine and may need an initial download; remote models send content or queries to an external service and require authorization. Changing the model or encountering an incompatible index format requires rebuilding the index.
+Documents and code share the `text` collection and its embedding model.
+Image indexing is opt-in, even if the text model accepts images. For example,
+to use local text embeddings and remote image embeddings on a new workspace, run
+
+```sh
+zg --index --embedding local/potion-code-16m-v2 --embedding image=qwen/qwen3-vl-embedding
+```
+
+The `image` collection supports static PNG, JPEG and WebP files up to 10 MiB
+and 40 megapixels, with at most 16,384 pixels per side. The index retains
+original bytes, including embedded metadata. Changing models, enabling or
+disabling images (`--embedding image=off`), or changing the index format
+requires `zg --index --rebuild` for an existing index.
+
+Use `zg "red bicycle" --kind image` to search by description or
+`zg --input bike.jpg` to search by example. Without `--kind`, vector queries
+go to every compatible collection, which can send text to a remote image model.
+A shared model produces one ranking. Different models have separate rankings
+and limits. Full-text search uses only `text`.
+
+Local models may require an initial download. Remote models require authorization.
 
 Model selection runs at the shared engine boundary for Direct, Server and MCP.
 An existing compatible index keeps its stored model unless a replacement is
@@ -215,7 +235,14 @@ For llama.cpp, C is the concurrent context limit on CPU, Metal and CUDA:
 
 The public [authorization module](src/authorization.rs) supports consent
 preflight independently of engine operations. Inspecting or granting consent
-does not load models, open index storage or send remote requests.
+does not load models or send remote requests. Preflight may read the index
+and scan for pending images to identify which destinations need consent.
+Text-only grants do not cover image uploads. To approve both text and image
+uploads to the vision model for the workspace, run
+
+```sh
+zg --auth grant --capability embedding --scope workspace --embedding image=qwen/qwen3-vl-embedding
+```
 
 API credentials and permission to send data are separate. CLI, daemon and MCP
 check the same workspace grants for the effective destination on each operation;

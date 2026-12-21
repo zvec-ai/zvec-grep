@@ -42,8 +42,8 @@ use zg_engine::{
         context::{
             ContextOptions, ContextResult,
             options::{
-                ContextRoute, ContextRouteMode, FileCategory, FileFormat, QueryFilter,
-                RefreshPolicy, SymbolType,
+                CollectionKind, ContextRoute, ContextRouteMode, FileCategory, FileFormat,
+                QueryFilter, QueryImage, RefreshPolicy, SymbolType,
             },
         },
         index::{
@@ -93,6 +93,7 @@ macro_rules! search_routing_rules {
         "- For a semantic or mixed workspace task, start discovery with focused zvec_grep_search before broad file discovery.\n",
         "- Preserve the question's concepts, relationships, and constraints from the user request and established context in semantic queries. Treat inferred names as supplemental hypotheses, not replacements for or constraints on the stated intent.\n",
         "- `query` creates one primary hybrid FTS-plus-vector group; `queries` creates one or more primary hybrid groups; `fts` and `vector` add supplemental lexical-only or semantic-only route groups. These are retrieval routes, not hard constraints. Without `fuse`, each query group keeps its ranked results; set `fuse: true` to collapse every group into one ranked search plan.\n",
+        "- Use `queryImage` alone for visual similarity. Select `kinds` to restrict results to text (including code) or images. Each embedding model has its own ranking and `limit`.\n",
         "- For a fused mixed search, use arguments such as {\"root\":\"/absolute/workspace\",\"query\":\"how are results ranked and fused\",\"fts\":[\"RRF\",\"score\"],\"fuse\":true}.\n",
         "- Search results include bounded source snippets by default. Set preview: \"full\" for each complete stored entity; this does not expand to the entire file or change ranking. Treat sufficient returned content as already-read evidence, and open only the cited file or range when a required detail falls outside it.\n",
         "- If semantic retrieval remains irrelevant, fall back to ", $exact, ".\n",
@@ -484,7 +485,7 @@ impl ZvecGrepMcpServer {
 
     #[tool(
         name = "zvec_grep_search",
-        description = "Search a workspace index for semantic, relational, cross-file, or multi-hop evidence such as architecture, call chains, dependencies, lifecycle, data or control flow, design rationale, and comparisons. Use it when exact lookup alone cannot answer a workspace-grounded question. Results start with freshness and any global index diagnostics, followed by CLI-formatted bounded source snippets; set preview: \"full\" to return each complete stored entity without changing retrieval or ranking. Treat sufficient returned content as already-read evidence without a status preflight. Use native Grep or rg instead when exact lookup alone is sufficient. A missing index can request user model selection and authorization; accepted setup starts a background build and returns indexing status. Retry after completion.",
+        description = "Search a workspace index for semantic, relational, cross-file, or multi-hop evidence such as architecture, call chains, dependencies, lifecycle, data or control flow, design rationale, and comparisons. Use text to find images by description, or pass queryImage to search by example. Set kinds to restrict the result types. Image hits include the path, format and size. Use it when exact lookup alone cannot answer a workspace-grounded question. Results start with freshness and any global index diagnostics, followed by CLI-formatted bounded source snippets; set preview: \"full\" to return each complete stored entity without changing retrieval or ranking. Treat sufficient returned content as already-read evidence without a status preflight. Use native Grep or rg instead when exact lookup alone is sufficient. A missing index can request user model selection and authorization; accepted setup starts a background build and returns indexing status. Retry after completion.",
         annotations(
             title = "Search with zvec-grep",
             read_only_hint = false,
@@ -500,7 +501,7 @@ impl ZvecGrepMcpServer {
     ) -> Result<CallToolResponse, ErrorData> {
         let preview = input.preview;
         let mut request = input
-            .into_request()
+            .into_provider_request(self.index_operations.supports_background_indexing())
             .map_err(|message| ErrorData::invalid_params(message, None))?;
         if setup::SetupState::is_continuation(&context) {
             return self
@@ -742,6 +743,7 @@ impl ZvecGrepMcpServer {
 // the request. Both paths should give the caller the same actionable error.
 fn list_argument_example(tool: &str, field: &str) -> Option<&'static str> {
     match (tool, field) {
+        (AGENT_TOOL_NAME, "kinds") => Some(r#"["image"]"#),
         (AGENT_TOOL_NAME, "queries" | "fts" | "vector") => Some(r#"["parse request"]"#),
         (AGENT_TOOL_NAME, "fileTypes" | "excludedFileTypes") => Some(r#"["ts"]"#),
         (AGENT_TOOL_NAME | "zvec_grep_index", "includedFormats" | "excludedFormats") => {
@@ -858,7 +860,15 @@ impl ServerHandler for ZvecGrepMcpServer {
             }
             context.extensions.insert(setup::SetupCall(request.clone()));
             if !setup::is_setup_state(&request) {
-                match self.consent_state.prepare(&request, &mut context) {
+                match self
+                    .consent_state
+                    .prepare(
+                        &request,
+                        &mut context,
+                        self.index_operations.supports_background_indexing(),
+                    )
+                    .await
+                {
                     Ok(Some(result)) => return Ok(result),
                     Ok(None) => {}
                     Err(error) => return Err(error),
@@ -959,6 +969,18 @@ pub struct SearchInput {
     /// One primary hybrid-search group.
     #[schemars(length(max = 4000))]
     pub query: Option<String>,
+    /// A PNG, JPEG or static WebP query, up to 10 MiB, from an absolute server-visible
+    /// path or base64-encoded bytes.
+    /// Use it on its own with optional result filters, including kinds.
+    #[serde(default)]
+    #[schemars(with = "serde_json::Value", extend("oneOf" = [
+        {"type": "object", "additionalProperties": false, "required": ["source", "path"],
+         "properties": {"source": {"const": "path"}, "path": {"type": "string", "minLength": 1}}},
+        {"type": "object", "additionalProperties": false, "required": ["source", "format", "data"],
+         "properties": {"source": {"const": "bytes"}, "format": {"enum": ["png", "jpeg", "webp"]},
+                        "data": {"type": "string", "contentEncoding": "base64"}}}
+    ]))]
+    pub query_image: Option<QueryImage>,
     /// One or more primary hybrid-search groups.
     #[schemars(length(max = 32), inner(length(max = 4000)), extend("type" = "array"))]
     pub queries: Option<Vec<String>>,
@@ -968,7 +990,7 @@ pub struct SearchInput {
     /// Supplemental semantic/vector-route groups.
     #[schemars(length(max = 32), inner(length(max = 4000)), extend("type" = "array"))]
     pub vector: Option<Vec<String>>,
-    /// Maximum returned items per query group or fused plan.
+    /// Maximum hits per query group or fused plan, applied separately to each model.
     #[schemars(range(min = 1, max = 50), extend("type" = "integer"))]
     pub limit: Option<usize>,
     /// CLI source display: short bounds snippets; full returns each complete stored entity without changing retrieval or ranking. Freshness precedes results.
@@ -989,6 +1011,13 @@ pub struct SearchInput {
     /// Exclude matching file-name formats, taking precedence over included formats.
     #[schemars(length(max = 128), inner(length(max = 1024)), extend("type" = "array"))]
     pub excluded_formats: Option<Vec<String>>,
+    /// Target collections. Text includes documents and code. By default all collections
+    /// accepting the query input participate. Results from different models rank separately.
+    #[serde(default)]
+    #[schemars(with = "Vec<String>", extend("maxItems" = 2, "uniqueItems" = true, "items" = {
+        "type": "string", "enum": [CollectionKind::Text, CollectionKind::Image]
+    }))]
+    pub kinds: Vec<CollectionKind>,
     /// Categories inferred from indexed file names, such as code or document.
     #[schemars(length(max = 128), inner(length(max = 1024)), extend("type" = "array"))]
     pub categories: Option<Vec<String>>,
@@ -999,7 +1028,7 @@ pub struct SearchInput {
     /// Must be positive. ORT caps requests above pool capacity; it never resizes server pools or changes their shared CPU thread budget.
     #[schemars(range(min = 1), extend("type" = "integer"))]
     pub embedding_concurrency: Option<usize>,
-    /// Collapse all query groups into one ranked plan.
+    /// Fuse text queries into one ranked plan per model.
     #[schemars(extend("type" = "boolean"))]
     pub fuse: Option<bool>,
     /// Prefer exact indexed symbols.
@@ -1024,6 +1053,14 @@ pub struct SearchInput {
     /// Allow eventual search to schedule a background index update.
     #[serde(default = "default_auto_update")]
     pub auto_update: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EmbeddingRoutesInput {
+    /// Set the image model, or use "off" to stop indexing images.
+    #[schemars(length(min = 1, max = 256))]
+    pub image: String,
 }
 
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
@@ -1062,7 +1099,10 @@ pub struct IndexInput {
     /// Permanently remove the workspace index and its saved storage location.
     #[schemars(extend("type" = "boolean"))]
     pub drop: Option<bool>,
-    /// Single embedding model for this workspace; this version indexes text only.
+    /// Set an image model explicitly. Omit to keep the saved setting.
+    /// Adding or removing the collection on an existing index requires rebuild.
+    pub embedding_routes: Option<EmbeddingRoutesInput>,
+    /// Model for the shared text and code collection.
     #[schemars(length(min = 1, max = 256))]
     pub embedding: Option<String>,
     /// Explicitly rebuild the existing index.
@@ -1386,6 +1426,8 @@ struct WorkspaceIndexOutput {
     #[serde(skip_serializing_if = "Option::is_none")]
     embedding: Option<IndexedEmbeddingOutput>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    image_embedding: Option<IndexedEmbeddingOutput>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     fts: Option<IndexedFtsOutput>,
     #[serde(skip_serializing_if = "Option::is_none")]
     index_version: Option<u32>,
@@ -1660,9 +1702,25 @@ impl RelationshipInput {
     }
 }
 
+fn validate_query_image(image: &QueryImage) -> Result<(), String> {
+    match image {
+        QueryImage::Path { path } if !path.is_absolute() => {
+            Err("queryImage.path must be an absolute path visible to the server".into())
+        }
+        QueryImage::Bytes { format, .. }
+            if !matches!(
+                format,
+                FileFormat::Png | FileFormat::Jpeg | FileFormat::Webp
+            ) =>
+        {
+            Err("queryImage accepts PNG, JPEG or static WebP".into())
+        }
+        _ => Ok(()),
+    }
+}
+
 impl SearchInput {
-    fn into_request(self) -> Result<ContextOptions, String> {
-        let root = absolute_root(&self.root)?;
+    fn validate_search_limits(&self) -> Result<(), String> {
         if self.embedding_concurrency == Some(0) {
             return Err("embeddingConcurrency must be greater than zero".to_owned());
         }
@@ -1675,13 +1733,37 @@ impl SearchInput {
         if self.symbol_types.len() > 7 {
             return Err("symbolTypes accepts at most 7 values".to_owned());
         }
+        Ok(())
+    }
+
+    fn into_provider_request(
+        mut self,
+        supports_background_indexing: bool,
+    ) -> Result<ContextOptions, String> {
+        self.auto_update &= supports_background_indexing;
+        self.into_request()
+    }
+
+    fn into_request(self) -> Result<ContextOptions, String> {
+        let root = absolute_root(&self.root)?;
+        self.validate_search_limits()?;
 
         let mut queries = normalize_optional_one(self.query, "query")?;
         queries.extend(normalize_query_list(self.queries, "queries")?);
         let fts = normalize_query_list(self.fts, "fts")?;
         let vector = normalize_query_list(self.vector, "vector")?;
-        if queries.is_empty() && fts.is_empty() && vector.is_empty() {
-            return Err("zvec_grep_search requires query, queries, fts, or vector".to_owned());
+        let has_text = !(queries.is_empty() && fts.is_empty() && vector.is_empty());
+        if let Some(image) = &self.query_image {
+            if has_text || self.fuse == Some(true) || self.prefer_symbol == Some(true) {
+                return Err(
+                    "queryImage cannot be combined with text queries, fuse or preferSymbol".into(),
+                );
+            }
+            validate_query_image(image)?;
+        } else if !has_text {
+            return Err(
+                "zvec_grep_search requires query, queries, fts, vector or queryImage".into(),
+            );
         }
 
         let routes = fts
@@ -1699,7 +1781,9 @@ impl SearchInput {
             self.auto_update || matches!(self.freshness, FreshnessInput::WaitForFresh);
 
         let request = ContextOptions {
+            target_kinds: self.kinds,
             query: None,
+            query_image: self.query_image,
             root: Some(root.clone()),
             queries,
             routes,
@@ -1772,6 +1856,22 @@ impl From<DeviceInput> for Device {
 }
 
 impl IndexInput {
+    fn validate_credentials(&self) -> Result<(), String> {
+        if let Some(api_key) = &self.api_key {
+            validate_text("apiKey", api_key, 1, 8_192)?;
+        }
+        if let Some(endpoint) = &self.endpoint {
+            validate_text("endpoint", endpoint, 1, 2_048)?;
+            let valid = endpoint.parse::<http::Uri>().is_ok_and(|uri| {
+                matches!(uri.scheme_str(), Some("http" | "https")) && uri.authority().is_some()
+            });
+            if !valid {
+                return Err("endpoint must be an absolute HTTP(S) URL".to_owned());
+            }
+        }
+        Ok(())
+    }
+
     fn into_request(self) -> Result<IndexToolRequest, String> {
         let root = absolute_root(&self.root)?;
         if self.embedding_concurrency == Some(0) {
@@ -1790,18 +1890,7 @@ impl IndexInput {
                 include_counts: false,
             }));
         }
-        if let Some(api_key) = &self.api_key {
-            validate_text("apiKey", api_key, 1, 8_192)?;
-        }
-        if let Some(endpoint) = &self.endpoint {
-            validate_text("endpoint", endpoint, 1, 2_048)?;
-            let valid = endpoint.parse::<http::Uri>().is_ok_and(|uri| {
-                matches!(uri.scheme_str(), Some("http" | "https")) && uri.authority().is_some()
-            });
-            if !valid {
-                return Err("endpoint must be an absolute HTTP(S) URL".to_owned());
-            }
-        }
+        self.validate_credentials()?;
 
         let scan = ScanRulesUpdate {
             globs: self.globs.map(normalize_globs).transpose()?,
@@ -1824,6 +1913,12 @@ impl IndexInput {
         };
         if let Some(paths) = &scan.ignore_files {
             validate_scoped_paths(&root, paths, "ignore file")?;
+        }
+        let image_embedding = self
+            .embedding_routes
+            .map(|routes| routes.image.trim().to_owned());
+        if let Some(reference) = &image_embedding {
+            validate_text("embeddingRoutes.image", reference, 1, 256)?;
         }
         let embedding = if let Some(reference) = self.embedding {
             let reference = reference.trim().to_owned();
@@ -1864,6 +1959,7 @@ impl IndexInput {
                 reset_paths: self.reset_paths.unwrap_or(false),
                 scan,
                 embedding,
+                image_embedding,
                 endpoint: self.endpoint,
                 device: self.device.map(Into::into),
                 api_key: self.api_key,
@@ -1881,6 +1977,7 @@ impl IndexInput {
             || self.device.is_some()
             || self.endpoint.is_some()
             || self.embedding.is_some()
+            || self.embedding_routes.is_some()
             || self.rebuild.is_some()
             || self.graph_indexing.is_some()
             || self.fts_lang.is_some()
@@ -2359,12 +2456,8 @@ impl From<InfoResult> for IndexStatusOutput {
             root: output_path(&info.root).display().to_string(),
             path: output_path(&info.path).display().to_string(),
             root_paths: vec![RootSpecOutput::new(&info.root, &info.scan)],
-            embedding: info.embedding.map(|embedding| IndexedEmbeddingOutput {
-                provider: embedding.provider,
-                model: embedding.model,
-                dimension: embedding.dimension,
-                metric: embedding.metric,
-            }),
+            embedding: info.embedding.map(Into::into),
+            image_embedding: info.image_embedding.map(Into::into),
             fts: info.fts.map(|fts| IndexedFtsOutput {
                 tokenizer: fts.tokenizer,
                 filters: fts.filters,
@@ -2509,6 +2602,17 @@ const fn index_job_state(state: IndexOperationState) -> IndexJobState {
         IndexOperationState::Succeeded => IndexJobState::Succeeded,
         IndexOperationState::Failed => IndexJobState::Failed,
         IndexOperationState::Cancelled => IndexJobState::Cancelled,
+    }
+}
+
+impl From<zg_engine::api::info::result::WorkspaceIndexEmbedding> for IndexedEmbeddingOutput {
+    fn from(embedding: zg_engine::api::info::result::WorkspaceIndexEmbedding) -> Self {
+        Self {
+            provider: embedding.provider,
+            model: embedding.model,
+            dimension: embedding.dimension,
+            metric: embedding.metric,
+        }
     }
 }
 
@@ -2662,6 +2766,7 @@ mod tests {
         SearchInput {
             root: test_root().display().to_string(),
             query: Some("call chain".to_owned()),
+            query_image: None,
             queries: None,
             fts: Some(vec!["run".to_owned()]),
             vector: None,
@@ -2672,6 +2777,7 @@ mod tests {
             excluded_file_types: None,
             included_formats: None,
             excluded_formats: None,
+            kinds: Vec::new(),
             categories: None,
             excluded_categories: None,
 
@@ -2819,6 +2925,13 @@ mod tests {
             index_policy: super::WorkspaceIndexPolicy::Enabled,
             source: super::InfoSource::Index,
             workspace_index: Some(WorkspaceIndexInfo {
+                image_embedding: Some(zg_engine::api::info::result::WorkspaceIndexEmbedding {
+                    provider: "qwen".into(),
+                    model: "qwen3-vl-embedding".into(),
+                    dimension: 2560,
+                    metric: "cosine".into(),
+                    input_budget: None,
+                }),
                 path: root.join(".zvec-grep"),
                 root,
                 scan: super::ScanRules::default(),
@@ -2866,6 +2979,7 @@ mod tests {
         assert!(workspace.get("id").is_none());
         assert!(workspace.get("embeddings").is_none());
         assert!(workspace.get("embedding_routes").is_none());
+        assert_eq!(workspace["image_embedding"]["model"], "qwen3-vl-embedding");
         assert_eq!(files["entities"], count);
         assert_eq!(files["indexed_size_bytes"], count + 3);
         assert!(files.get("truncated_fragments").is_none());
@@ -2884,13 +2998,73 @@ mod tests {
     }
 
     #[test]
+    fn search_accepts_an_image_in_place_of_text_and_preserves_the_target_kinds() {
+        use super::{CollectionKind, FileFormat, QueryImage};
+        let path = test_root().join("sample.png");
+        let schema =
+            serde_json::to_value(schemars::schema_for!(SearchInput)).expect("search schema");
+        assert_eq!(
+            schema["properties"]["kinds"]["items"]["enum"],
+            serde_json::json!(["text", "image"])
+        );
+        let request = |image| {
+            serde_json::json!({
+                "root": test_root(), "queryImage": image, "kinds": ["image"]
+            })
+        };
+        let mapped = |value| {
+            serde_json::from_value::<SearchInput>(value)
+                .map_err(|e| e.to_string())
+                .and_then(SearchInput::into_request)
+        };
+        let schema = jsonschema::validator_for(&schema).expect("valid search schema");
+        let image = serde_json::json!({"source":"path", "path":path});
+        let path_request = request(image.clone());
+        assert!(schema.is_valid(&path_request));
+        let options = mapped(path_request).expect("absolute image path");
+        assert!(
+            matches!(options.query_image, Some(QueryImage::Path { path: received }) if received == path)
+        );
+        assert_eq!(options.target_kinds, [CollectionKind::Image]);
+        let data = request(serde_json::json!({"source":"bytes", "format":"png", "data":"AQID"}));
+        assert!(schema.is_valid(&data));
+        assert!(matches!(mapped(data).expect("wire bytes").query_image,
+            Some(QueryImage::Bytes { format: FileFormat::Png, data }) if data == [1, 2, 3]));
+        for (field, value) in [
+            ("query", serde_json::json!("a bicycle")),
+            ("fts", serde_json::json!("bike")),
+            ("vector", serde_json::json!("bike")),
+            ("fuse", serde_json::json!(true)),
+            ("preferSymbol", serde_json::json!(true)),
+        ] {
+            let mut mixed = request(image.clone());
+            mixed[field] = value;
+            assert!(mapped(mixed).is_err(), "{field}");
+        }
+        for invalid in [
+            serde_json::json!({"source":"path","path":"relative.png"}),
+            serde_json::json!({"source":"bytes","format":"png","data":"%%%"}),
+            serde_json::json!({"source":"bytes","format":"gif","data":"AQID"}),
+        ] {
+            assert!(mapped(request(invalid)).is_err());
+        }
+    }
+
+    #[test]
     fn wait_for_fresh_survives_request_mapping() {
         let mut search = input();
         search.freshness = FreshnessInput::WaitForFresh;
         search.auto_update = false;
-        let request = search.into_request().expect("search input should map");
+        let request = search.into_provider_request(false).expect("direct search");
         let value = serde_json::to_value(request).expect("request should serialize");
         assert_eq!(value["refresh"], "wait");
+    }
+
+    #[test]
+    fn direct_search_skips_background_refresh_during_consent_and_execution() {
+        let request = input().into_provider_request(false).expect("direct search");
+        assert!(!request.auto_update);
+        assert_eq!(request.refresh, Some(super::RefreshPolicy::Off));
     }
 
     #[test]
@@ -3133,6 +3307,7 @@ mod tests {
             index_policy: super::WorkspaceIndexPolicy::Enabled,
             source: super::InfoSource::Index,
             workspace_index: Some(WorkspaceIndexInfo {
+                image_embedding: None,
                 path: root.join(".zvec-grep"),
                 root,
                 scan,
@@ -3245,6 +3420,7 @@ mod tests {
                     index_policy: super::WorkspaceIndexPolicy::Enabled,
                     source: super::InfoSource::Index,
                     workspace_index: Some(WorkspaceIndexInfo {
+                        image_embedding: None,
                         root,
                         path: home,
                         scan: super::ScanRules::default(),
@@ -3727,10 +3903,11 @@ mod tests {
     }
 
     #[test]
-    fn index_input_accepts_one_model_and_rejects_model_routes() {
+    fn index_input_accepts_text_and_image_models_only() {
         let parsed: IndexInput = serde_json::from_value(serde_json::json!({
             "root": test_root(),
             "embedding": "local/potion-code-16m-v2",
+            "embeddingRoutes": {"image":"qwen/qwen3-vl-embedding"},
             "device": "cpu"
         }))
         .expect("single model input");
@@ -3739,6 +3916,10 @@ mod tests {
         else {
             panic!("index");
         };
+        assert_eq!(
+            options.image_embedding.as_deref(),
+            Some("qwen/qwen3-vl-embedding")
+        );
         let model = options.embedding.expect("selected model");
         assert_eq!(model.reference, "local/potion-code-16m-v2");
         assert_eq!(model.device, super::Device::Cpu);
@@ -3756,7 +3937,7 @@ mod tests {
         let schema =
             serde_json::to_value(schemars::schema_for!(IndexInput)).expect("index input schema");
         assert!(schema["properties"].get("embedding").is_some());
-        assert!(schema["properties"].get("embeddingRoutes").is_none());
+        assert!(schema["properties"].get("embeddingRoutes").is_some());
         assert!(schema["properties"].get("includeHidden").is_some());
         assert!(schema["properties"].get("hidden").is_none());
         assert!(schema["properties"].get("useDefaultIgnores").is_some());
@@ -4345,6 +4526,7 @@ mod tests {
             device: None,
             endpoint: None,
             drop: None,
+            embedding_routes: None,
             embedding: Some("potion-base-8M".to_owned()),
             rebuild: Some(false),
             reset_paths: None,

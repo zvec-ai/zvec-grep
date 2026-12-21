@@ -269,6 +269,30 @@ impl RuntimeWatcherFactory for EngineWatcherFactory {
     }
 }
 
+// A waiting search can schedule indexing before the engine validates the query.
+// Keep manifest reads and image decoding off the async executor.
+async fn validate_wait_query(request: ContextOptions) -> Result<ContextOptions, EngineError> {
+    let validate = move || {
+        request.validate_index_targets()?;
+        Ok::<_, EngineError>(request)
+    };
+    tokio::task::spawn_blocking(validate)
+        .await
+        .map_err(|error| EngineError::internal(format!("Query validation failed: {error}")))?
+}
+
+/// Use the same effective refresh policy for consent and execution.
+pub(crate) fn normalize_query_refresh(request: &mut ContextOptions) -> RefreshPolicy {
+    let policy = request.refresh.unwrap_or(if request.auto_update {
+        RefreshPolicy::Background
+    } else {
+        RefreshPolicy::Off
+    });
+    request.auto_update = false;
+    request.refresh = Some(policy);
+    policy
+}
+
 impl WorkspaceRuntimeManager {
     #[cfg(test)]
     pub(crate) fn native(engine: Arc<ZvecGrep>) -> Self {
@@ -349,7 +373,9 @@ impl WorkspaceRuntimeManager {
         let canonical_root = canonical_root(options.root.as_deref())?;
         options.root = Some(canonical_root.clone());
         let runtime = self.runtime(canonical_root, &options)?;
-        let reconfigure = options.reset_paths || options.scan != ScanRulesUpdate::default();
+        let reconfigure = options.reset_paths
+            || options.image_embedding.is_some()
+            || options.scan != ScanRulesUpdate::default();
         let template = index_template(&options);
         runtime.require_reconciliation();
         let target_revision = runtime.dirty_revision.load(Ordering::Acquire);
@@ -848,19 +874,16 @@ impl WorkspaceRuntimeManager {
             });
         }
         let activity = self.existing_activity(request.root.as_deref())?;
-        let policy = request.refresh.unwrap_or(if request.auto_update {
-            RefreshPolicy::Background
-        } else {
-            RefreshPolicy::Off
-        });
-        request.auto_update = false;
-        request.refresh = Some(policy);
+        let policy = normalize_query_refresh(&mut request);
+        if policy == RefreshPolicy::Wait {
+            request = validate_wait_query(request).await?;
+        }
         let options = IndexOptions {
             root: request.root.clone(),
             on_progress: request.on_progress.clone(),
             signal: request.signal.clone(),
             allow_remote: request.allow_remote,
-            authorized_remote: request.authorized_remote.clone(),
+            authorized_remote: request.refresh_authorizations().to_vec(),
             embedding_concurrency: request.embedding_concurrency,
             lock_timeout_ms: request.lock_timeout_ms,
             runtime_device: request.device,
@@ -1476,6 +1499,7 @@ fn index_template(options: &IndexOptions) -> IndexOptions {
     template.fts = None;
     template.auto_code_filter = None;
     template.embedding = None;
+    template.image_embedding = None;
     template.embedding_default = None;
     template
 }
@@ -1582,6 +1606,7 @@ mod tests {
 
         let template = super::index_template(&IndexOptions {
             auto_code_filter: Some(false),
+            image_embedding: Some("qwen/qwen3-vl-embedding".into()),
             api_key: Some("one-operation-key".into()),
             endpoint: Some("https://example.test/embeddings".into()),
             device: Some(Device::Cpu),
@@ -1610,6 +1635,7 @@ mod tests {
         assert!(template.api_key.is_none());
         assert!(template.endpoint.is_none());
         assert!(template.embedding.is_none());
+        assert!(template.image_embedding.is_none());
         assert!(template.embedding_default.is_none());
         assert!(template.auto_code_filter.is_none());
         assert!(template.device.is_none());
@@ -1668,6 +1694,7 @@ mod tests {
             };
             let session = self.watch(&request, control).await?;
             Ok(super::WorkspaceWatch {
+                images_enabled: false,
                 session,
                 scan: ScanRules::default(),
             })
@@ -2607,6 +2634,7 @@ mod tests {
                     allow_remote: true,
                     embedding_concurrency: Some(8),
                     authorized_remote: vec![zg_engine::authorization::IndexAuthorization {
+                        images: false,
                         index_dir: None,
                         root: root.clone(),
                         workspace_roots: vec![root.clone()],

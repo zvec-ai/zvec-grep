@@ -15,6 +15,11 @@ impl IndexDescriptor {
 
     pub(super) fn validate_embedding_config(&self) -> EngineResult<()> {
         for (kind, embedding) in &self.embedding_routes {
+            if *kind != ContentKind::Image {
+                return Err(EngineError::invalid_argument(
+                    "text and code share the default embedding model; only image can be configured separately",
+                ));
+            }
             if !embedding.model().supports_content(*kind) {
                 return Err(EngineError::invalid_argument(format!(
                     "embedding route for {} refers to model {}, which does not support this content kind",

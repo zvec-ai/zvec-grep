@@ -152,7 +152,7 @@ struct ScheduledJob {
     snapshot: Mutex<IndexJobSnapshot>,
     options: Mutex<Option<IndexOptions>>,
     cancellation: CancellationToken,
-    explicit_fts: bool,
+    separate_job: bool,
     storage_directory: Option<PathBuf>,
     shared: AtomicBool,
     result: Mutex<Option<IndexResult>>,
@@ -210,11 +210,11 @@ impl IndexJobScheduler {
                 || options.rebuild
                 || has_selection_update(&options)
                 || changes_graph_setting(lock(&tail.options).as_ref(), &options);
-            // An explicit FTS request must check the saved analysis with its own
-            // rebuild flag, after every preceding request has finished.
+            // FTS and image collection changes must check the saved configuration
+            // with their own rebuild flag, credentials and one-time grants.
             if !tail.cancellation.is_cancelled()
-                && !tail.explicit_fts
-                && !has_fts_update(&options)
+                && !tail.separate_job
+                && !requires_separate_job(&options)
                 && tail.storage_directory
                     == options
                         .expected_index_dir
@@ -467,7 +467,7 @@ fn create_job(
             progress: None,
             error: None,
         }),
-        explicit_fts: has_fts_update(&options),
+        separate_job: requires_separate_job(&options),
         storage_directory: options
             .expected_index_dir
             .clone()
@@ -632,12 +632,14 @@ fn finish_job(inner: &Arc<SchedulerInner>, job: &Arc<ScheduledJob>) {
     }
 }
 
-fn has_fts_update(options: &IndexOptions) -> bool {
-    options.fts.is_some() || options.auto_code_filter.is_some()
+fn requires_separate_job(options: &IndexOptions) -> bool {
+    options.fts.is_some() || options.auto_code_filter.is_some() || options.image_embedding.is_some()
 }
 
 fn has_selection_update(options: &IndexOptions) -> bool {
-    options.reset_paths || options.scan != ScanRulesUpdate::default()
+    options.reset_paths
+        || options.image_embedding.is_some()
+        || options.scan != ScanRulesUpdate::default()
 }
 
 fn merge_options(current: &mut Option<IndexOptions>, mut incoming: IndexOptions) {
@@ -2255,6 +2257,18 @@ mod tests {
     }
 
     #[test]
+    fn image_settings_schedule_a_separate_full_scan() {
+        for model in ["qwen/qwen3-vl-embedding", "off"] {
+            let update = IndexOptions {
+                image_embedding: Some(model.into()),
+                ..IndexOptions::default()
+            };
+            assert!(super::has_selection_update(&update));
+            assert!(super::requires_separate_job(&update));
+        }
+    }
+
+    #[test]
     fn nested_git_updates_keep_false_and_omission_until_reset() {
         let mut pending = Some(IndexOptions {
             scan: ScanRulesUpdate {
@@ -2416,6 +2430,7 @@ mod tests {
     #[test]
     fn merged_refresh_preserves_target_scoped_once_consent() {
         let target = zg_engine::authorization::IndexAuthorization {
+            images: false,
             index_dir: None,
             root: std::env::temp_dir(),
             workspace_roots: vec![std::env::temp_dir()],

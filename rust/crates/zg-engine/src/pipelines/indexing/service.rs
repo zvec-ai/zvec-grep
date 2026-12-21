@@ -16,7 +16,7 @@ use crate::{
         index::{
             IndexOptions, IndexResult,
             embedding::EmbeddingScene,
-            options::EmbeddingModelSpec,
+            options::{EmbeddingModelSpec, ScanRulesUpdate},
             progress::{
                 DETAIL_SAVING_INDEX, IndexProgress, IndexProgressPhase, IndexProgressReporter,
             },
@@ -30,7 +30,8 @@ use crate::{
         },
     },
     domain::{
-        FileRecord, FtsConfigUpdate, IndexDescriptor, IndexState, Workspace, WorkspaceLayout,
+        ContentKind, FileRecord, FtsConfigUpdate, IndexDescriptor, IndexState, Workspace,
+        WorkspaceLayout,
         model::{Device, EncryptedApiKey, HttpAuth, HttpEmbeddingConfig, ModelConfig},
     },
     models::{
@@ -191,6 +192,7 @@ impl WorkspaceIndexService {
                     self.scanner.as_ref(),
                     &requested_root,
                     &scan,
+                    image_reference(existing.as_ref(), &options).is_some(),
                     options.signal.clone(),
                 )
                 .await?;
@@ -228,9 +230,7 @@ impl WorkspaceIndexService {
         // model: it is applied only by an explicit rebuild, and a plain refresh
         // is rejected by the descriptor compatibility check below.
         let graph = resolve_graph_indexing(existing.as_ref(), &options);
-        if options.reset_paths
-            || options.scan != crate::api::index::options::ScanRulesUpdate::default()
-        {
+        if options.reset_paths || options.scan != ScanRulesUpdate::default() {
             // A changed selection can admit files outside a watcher's narrow change scope.
             options.changes.clear();
         }
@@ -263,26 +263,31 @@ impl WorkspaceIndexService {
                 device: Device::Auto,
             });
         }
-        // Resolve only at the shared index boundary; query runtimes never read these overrides.
-        options.embedding_concurrency = resolve_index_concurrency(
-            &embedding_reference(existing.as_ref(), &options)?,
-            options.embedding_concurrency,
-        )
-        .map_err(ModelError::into_engine_error)?;
+        // Only the local runtime may inherit llama.cpp context parallelism.
+        // In a mixed index the image model determines the shared batch setting.
+        let batch_model = image_reference(existing.as_ref(), &options).unwrap_or_else(|| {
+            options
+                .embedding
+                .as_ref()
+                .expect("selected text model")
+                .reference
+                .clone()
+        });
+        options.embedding_concurrency =
+            resolve_index_concurrency(&batch_model, options.embedding_concurrency)
+                .map_err(ModelError::into_engine_error)?;
         // Extraction models are local even when embeddings use an HTTP backend.
         let extraction_cache =
             index_model_cache(&crate::config::read()?, existing.as_ref(), &options);
-        let IndexModels {
-            runtimes: acquired,
-            descriptor,
-        } = acquire_index_models(models, existing.as_ref(), &options, fts, graph)?;
+        let acquired = acquire_index_models(models, existing.as_ref(), &options, fts, graph)?;
+        let descriptor = &acquired.descriptor;
         if !rebuilding
             && let Some(previous) = existing
                 .as_ref()
                 .and_then(|workspace| workspace.index().descriptor())
         {
             previous
-                .ensure_index_compatible(&descriptor)
+                .ensure_index_compatible(descriptor)
                 .map_err(|error| {
                     error.with_help(if descriptor.graph() {
                         "Rebuild the index with `zg --index --rebuild --graph`."
@@ -296,8 +301,8 @@ impl WorkspaceIndexService {
             &layout,
             existing.as_ref(),
             &options,
-            &acquired,
-            &descriptor,
+            &acquired.runtimes,
+            descriptor,
             scan,
             rebuilding,
         )?;
@@ -370,7 +375,7 @@ impl WorkspaceIndexService {
         &self,
         workspace: &Workspace,
         rebuilding: bool,
-        models: Vec<ModelRuntimeLease>,
+        models: IndexModels,
         extractor: crate::extraction::ExtractionService,
         options: &IndexOptions,
         home_lock: Arc<LockGuard>,
@@ -381,18 +386,12 @@ impl WorkspaceIndexService {
         } else {
             workspace.layout().index_dir()
         };
+        let descriptor = workspace.index().descriptor().expect("indexed workspace");
         let storage = IndexStore::open(WorkspaceIndexStorageOptions::ReadWrite {
-            graph_enabled: workspace
-                .index()
-                .descriptor()
-                .is_some_and(IndexDescriptor::graph),
+            graph_enabled: descriptor.graph(),
             storage_path: storage_path.to_path_buf(),
-            embeddings: models.iter().map(|model| model.info().clone()).collect(),
-            fts: workspace
-                .index()
-                .descriptor()
-                .expect("indexed workspace")
-                .fts(),
+            indexes: descriptor.content_indexes(),
+            fts: descriptor.fts(),
         })
         .map_err(|mut error| {
             if let Some(help) = error.help() {
@@ -407,7 +406,7 @@ impl WorkspaceIndexService {
         let writer = self.writers.register(
             crate::pipelines::indexed_search::writer::WriterSession::new(
                 storage,
-                models,
+                models.runtimes,
                 workspace.clone(),
                 home_lock,
             ),
@@ -447,6 +446,7 @@ impl WorkspaceIndexService {
                 changes: &options.changes,
             },
             snapshot,
+            models.deferred_image_error,
         ))
         .await;
         // Cross-file resolution runs once per pass, after every file snapshot is
@@ -868,7 +868,7 @@ fn index_workspace_state(
             .to_owned()
     };
     let now = epoch_millis();
-    let configs = models
+    let mut configs = models
         .iter()
         .map(|model| {
             Ok((
@@ -877,6 +877,31 @@ fn index_workspace_state(
             ))
         })
         .collect::<Result<BTreeMap<_, _>, EngineError>>()?;
+    // A refresh with no image work may have no image lease or credential.
+    // Preserve the binding so a future change can still use its destination.
+    if let Some(image) = descriptor.embedding_model_for(ContentKind::Image)
+        && let std::collections::btree_map::Entry::Vacant(entry) =
+            configs.entry(image.model().reference())
+    {
+        let reference = entry.key();
+        let mut saved = active
+            .and_then(|workspace| workspace.index().descriptor())
+            .and_then(|index| index.embedding_config(reference))
+            .cloned()
+            .unwrap_or_default();
+        let endpoint = crate::authorization::remote_endpoint(
+            reference,
+            options.endpoint.as_deref().or(saved.endpoint.as_deref()),
+        )?;
+        if saved.endpoint.as_deref() != Some(&endpoint) {
+            saved.api_key = None;
+        }
+        saved.endpoint = Some(endpoint);
+        if let Some(key) = &options.api_key {
+            saved.api_key = Some(encrypt_api_key(layout, reference, key)?);
+        }
+        entry.insert(saved);
+    }
     let descriptor = IndexDescriptor::new(
         descriptor.fts(),
         configs,
@@ -948,6 +973,7 @@ fn normalize_model_paths(options: &mut IndexOptions) -> Result<(), EngineError> 
 struct IndexModels {
     runtimes: Vec<ModelRuntimeLease>,
     descriptor: IndexDescriptor,
+    deferred_image_error: Option<EngineError>,
 }
 
 fn index_model_cache(
@@ -984,6 +1010,24 @@ fn saved_model_cache(
         })
 }
 
+/// Validate shared command-line overrides before prompting or acquiring a model.
+pub(crate) fn validate_image_destination(
+    options: &IndexOptions,
+    text: Option<&str>,
+    image: &str,
+) -> Result<crate::domain::EmbeddingModelInfo, EngineError> {
+    if text.is_some_and(|text| text != image && !text.starts_with("local/"))
+        && (options.endpoint.is_some()
+            || options.api_key.is_some()
+            || options.runtime_api_key.is_some())
+    {
+        return Err(EngineError::invalid_argument(
+            "Configure credentials and endpoints per model when indexing with two remote models.",
+        ));
+    }
+    image_model(image)
+}
+
 fn acquire_index_models(
     models: &ModelRuntimeManager,
     existing: Option<&Workspace>,
@@ -991,6 +1035,10 @@ fn acquire_index_models(
     fts: crate::domain::FtsConfig,
     graph: bool,
 ) -> Result<IndexModels, EngineError> {
+    let text = embedding_reference(existing, options)?;
+    let image = image_reference(existing, options)
+        .map(|reference| validate_image_destination(options, Some(&text), &reference))
+        .transpose()?;
     let model = acquire_model(models, existing, options)?;
     let configs = model
         .configured_http()
@@ -1009,7 +1057,10 @@ fn acquire_index_models(
     let descriptor = IndexDescriptor::new(
         fts,
         configs,
-        std::collections::BTreeMap::new(),
+        image
+            .map(|info| (ContentKind::Image, info))
+            .into_iter()
+            .collect(),
         model.info().clone(),
         graph,
     )?;
@@ -1021,20 +1072,69 @@ fn acquire_index_models(
             "text indexing requires a model that supports text content",
         ));
     }
+    let mut runtimes = vec![model];
+    let mut deferred_image_error = None;
+    if let Some(image) = descriptor.embedding_model_for(ContentKind::Image) {
+        let reference = image.model().reference();
+        let result = if reference == text {
+            // The shared runtime is already authorized for text only.
+            let endpoint = runtimes[0]
+                .configured_endpoint()
+                .ok_or_else(|| EngineError::internal("image embedding endpoint is missing"))?;
+            crate::authorization::require_with_targets(
+                &resolve_directory(options.root.as_deref())?,
+                &reference,
+                endpoint,
+                options.allow_remote,
+                &options.authorized_remote,
+                options.index_dir.as_deref(),
+                true,
+            )
+            .map(|()| None)
+        } else {
+            let mut image_options = options.clone();
+            image_options.embedding = None;
+            image_options.device = None;
+            image_options.runtime_device = None;
+            acquire_runtime(models, existing, &image_options, reference, true).map(Some)
+        };
+        match result {
+            Ok(Some(model)) => runtimes.push(model),
+            Ok(None) => {}
+            Err(error) if error.code() == EngineError::PERMISSION_DENIED => {
+                // Defer denial until extraction produces an image. The preflight
+                // snapshot cannot authorize a file added while awaiting admission.
+                deferred_image_error = Some(error);
+            }
+            Err(error) => return Err(error),
+        }
+    }
     Ok(IndexModels {
-        runtimes: vec![model],
+        runtimes,
         descriptor,
+        deferred_image_error,
     })
+}
+
+fn acquire_model(
+    models: &ModelRuntimeManager,
+    existing: Option<&Workspace>,
+    options: &IndexOptions,
+) -> Result<ModelRuntimeLease, EngineError> {
+    let reference = embedding_reference(existing, options)?;
+    acquire_runtime(models, existing, options, reference, false)
 }
 
 #[expect(
     clippy::too_many_lines,
     reason = "Keep model resolution, saved configuration, and consent in execution order"
 )]
-fn acquire_model(
+fn acquire_runtime(
     models: &ModelRuntimeManager,
     existing: Option<&Workspace>,
     options: &IndexOptions,
+    reference: String,
+    images: bool,
 ) -> Result<ModelRuntimeLease, EngineError> {
     if let Some(embedding) = &options.embedding
         && embedding.revision.is_some()
@@ -1043,23 +1143,28 @@ fn acquire_model(
             "embedding revision overrides are not supported by the catalog-backed runtime",
         ));
     }
-    let reference = embedding_reference(existing, options)?;
     let config = crate::config::read()?;
     let provider = reference.split('/').next().unwrap_or_default();
     let local = provider == "local";
-    if (!local && options.device.is_some()) || (local && options.endpoint.is_some()) {
+    if (!local && options.device.is_some())
+        || (local && options.endpoint.is_some() && image_reference(existing, options).is_none())
+    {
         return Err(EngineError::invalid_argument(
             "device requires a local model; endpoint requires a remote model",
         ));
     }
     let existing_index = existing.and_then(|workspace| workspace.index().descriptor());
     let existing_runtime = existing_index.and_then(|index| index.embedding_config(&reference));
-    let explicit_endpoint = options.endpoint.as_deref().or_else(|| {
-        options
-            .embedding
-            .as_ref()
-            .and_then(|embedding| embedding.endpoint.as_deref())
-    });
+    let explicit_endpoint = options
+        .endpoint
+        .as_deref()
+        .or_else(|| {
+            options
+                .embedding
+                .as_ref()
+                .and_then(|embedding| embedding.endpoint.as_deref())
+        })
+        .filter(|_| !local);
     let http = crate::config::resolve_http_model(
         &config,
         &reference,
@@ -1077,16 +1182,13 @@ fn acquire_model(
             options.allow_remote,
             &options.authorized_remote,
             options.index_dir.as_deref(),
+            images,
         )?;
         (http.http, Some(endpoint))
     } else {
-        let endpoint = options.endpoint.clone().or_else(|| {
-            options
-                .embedding
-                .as_ref()
-                .and_then(|embedding| embedding.endpoint.clone())
-                .or_else(|| existing_runtime.and_then(|runtime| runtime.endpoint.clone()))
-        });
+        let endpoint = explicit_endpoint
+            .map(str::to_owned)
+            .or_else(|| existing_runtime.and_then(|runtime| runtime.endpoint.clone()));
         let endpoint = if local {
             endpoint
         } else {
@@ -1099,6 +1201,7 @@ fn acquire_model(
                 options.allow_remote,
                 &options.authorized_remote,
                 options.index_dir.as_deref(),
+                images,
             )?;
             Some(endpoint)
         };
@@ -1114,6 +1217,7 @@ fn acquire_model(
         http_descriptor.as_ref(),
         existing,
         existing_runtime,
+        endpoint.as_deref(),
         requested_key,
     )?;
     let device = if local {
@@ -1137,6 +1241,12 @@ fn acquire_model(
     } else {
         index_model_cache(&config, existing, options)
     };
+    let concurrency = if local && image_reference(existing, options).is_some() {
+        resolve_index_concurrency(&reference, options.embedding_concurrency)
+            .map_err(ModelError::into_engine_error)?
+    } else {
+        options.embedding_concurrency
+    };
     let request = ModelRuntimeRequest::new(
         reference,
         ModelConfig {
@@ -1145,7 +1255,7 @@ fn acquire_model(
             endpoint,
             device,
         },
-        options.embedding_concurrency,
+        concurrency,
     )
     .with_cache_dir(cache_dir);
     models
@@ -1170,11 +1280,22 @@ pub(in crate::pipelines) fn resolve_remote_api_key(
     http: Option<&HttpEmbeddingConfig>,
     workspace: Option<&Workspace>,
     saved_runtime: Option<&ModelConfig<EncryptedApiKey>>,
+    endpoint: Option<&str>,
     explicit_key: Option<&str>,
 ) -> Result<Option<String>, EngineError> {
     let provider = reference.split('/').next().unwrap_or_default();
     if provider == "local" {
         return Ok(None);
+    }
+    if explicit_key.is_none()
+        && http.is_none_or(|http| http.auth == HttpAuth::Bearer)
+        && let Some(saved) = saved_runtime
+        && saved.api_key.is_some()
+        && saved.endpoint.as_deref() != endpoint
+    {
+        return Err(EngineError::invalid_argument(
+            "A saved API key cannot be forwarded to a different endpoint. Supply an explicit API key for this destination.",
+        ));
     }
     if let Some(http) = http {
         return match http.auth {
@@ -1255,6 +1376,63 @@ fn resolve_scan(
     options.scan.apply(&scan)
 }
 
+/// An image-capable text model alone never opts a workspace into sending images.
+pub(crate) fn image_reference(
+    existing: Option<&Workspace>,
+    options: &IndexOptions,
+) -> Option<String> {
+    match options.image_embedding.as_deref() {
+        Some("off") => None,
+        Some(reference) => Some(reference.to_owned()),
+        None => existing
+            .and_then(|workspace| workspace.index().descriptor())
+            .and_then(|index| index.embedding_model_for(ContentKind::Image))
+            .map(|image| image.model().reference()),
+    }
+}
+
+fn image_model(reference: &str) -> Result<crate::domain::EmbeddingModelInfo, EngineError> {
+    crate::models::get_embedding_model_catalog_entry(reference)
+        .map(crate::models::EmbeddingCatalogEntry::embedding_info)
+        .filter(|info| info.model().supports_content(ContentKind::Image))
+        .ok_or_else(|| EngineError::invalid_argument(
+            "Image indexing requires an image-capable embedding model, e.g. qwen/qwen3-vl-embedding.",
+        ))
+}
+
+/// Consent preview only. A newly added image must still be authorized at execution.
+pub(crate) fn has_pending_images(
+    existing: Option<&Workspace>,
+    options: &IndexOptions,
+) -> Result<bool, EngineError> {
+    let Some(reference) = image_reference(existing, options) else {
+        return Ok(false);
+    };
+    let model = image_model(&reference)?;
+    let root = resolve_directory(options.root.as_deref())?;
+    let mut options = options.clone();
+    options.scan.normalize_ignore_paths(&root)?;
+    let scan = resolve_scan(existing.map(Workspace::scan), &options)?;
+    let stored = match existing {
+        Some(workspace) if !options.rebuild && workspace.index_enabled() => {
+            IndexStore::inspect_published(workspace.layout(), IndexStore::list_files)?
+                .unwrap_or_default()
+        }
+        _ => Vec::new(),
+    };
+    if options.rebuild || options.reset_paths || options.scan != ScanRulesUpdate::default() {
+        options.changes.clear();
+    }
+    super::pipeline::pending_images(
+        &root,
+        &scan,
+        &model,
+        &options.changes,
+        &stored,
+        options.signal,
+    )
+}
+
 fn saved_embedding_config(
     layout: &WorkspaceLayout,
     existing: Option<&Workspace>,
@@ -1271,6 +1449,11 @@ fn saved_embedding_config(
                 .cloned()
         })
         .unwrap_or_default();
+    // A temporary credential may have authorized a new destination. Keep the
+    // previous saved key only when the model still uses its original endpoint.
+    if model.configured_endpoint() != stored.endpoint.as_deref() {
+        stored.api_key = None;
+    }
     if let Some(http) = model.configured_http() {
         let mut config = ModelConfig {
             http: Some(http.clone()),
@@ -1790,21 +1973,7 @@ mod tests {
         )
         .expect("workspace");
 
-        // Global provider keys must never be applied to http/ models.
-        let global = serde_json::json!({"providers": {"http": {"apiKey": "provider-key"}}});
-        let resolve = |ws, saved, explicit| {
-            super::resolve_remote_api_key(&global, "http/private", Some(&http), ws, saved, explicit)
-                .expect("resolve bearer key")
-        };
-        assert_eq!(
-            resolve(Some(&workspace), Some(&saved_config), Some("override")),
-            Some("override".into())
-        );
-        assert_eq!(
-            resolve(Some(&workspace), Some(&saved_config), None),
-            Some("saved-http-token".into())
-        );
-        assert_eq!(resolve(None, None, None), None);
+        assert_http_key_selection(&workspace, &saved_config, &http);
 
         // runtime_api_key overrides without altering the saved encrypted key.
         let models = ModelRuntimeManager::new();
@@ -1852,6 +2021,48 @@ mod tests {
             .is_err()
         );
         models.close();
+    }
+
+    fn assert_http_key_selection(
+        workspace: &Workspace,
+        saved_config: &super::ModelConfig<super::EncryptedApiKey>,
+        http: &super::HttpEmbeddingConfig,
+    ) {
+        // Global provider keys must never be applied to http/ models.
+        let global = serde_json::json!({"providers": {"http": {"apiKey": "provider-key"}}});
+        let resolve = |ws, saved, explicit| {
+            super::resolve_remote_api_key(
+                &global,
+                "http/private",
+                Some(http),
+                ws,
+                saved,
+                saved_config.endpoint.as_deref(),
+                explicit,
+            )
+            .expect("resolve bearer key")
+        };
+        assert_eq!(
+            resolve(Some(workspace), Some(saved_config), Some("override")),
+            Some("override".into())
+        );
+        assert_eq!(
+            resolve(Some(workspace), Some(saved_config), None),
+            Some("saved-http-token".into())
+        );
+        assert_eq!(resolve(None, None, None), None);
+        assert!(
+            super::resolve_remote_api_key(
+                &global,
+                "http/private",
+                Some(http),
+                Some(workspace),
+                Some(saved_config),
+                Some("https://elsewhere.test/v1/embeddings"),
+                None,
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -2683,6 +2894,145 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn image_keys_are_bound_to_one_remote_destination_even_without_image_work() {
+        const VL: &str = "qwen/qwen3-vl-embedding";
+        let directory = tempdir().expect("workspace");
+        let root = directory.path();
+        let models = ModelRuntimeManager::new();
+        let service = WorkspaceIndexService::new();
+        let mut options = empty_index_options(root);
+        options.image_embedding = Some(VL.into());
+        options.endpoint = Some("https://images.example.test/v1/embeddings".into());
+        options.api_key = Some("image-secret".into());
+        let layout = WorkspaceLayout::new(root).expect("layout");
+        let image_config = || {
+            let saved = super::read_workspace_manifest(root, &layout)
+                .expect("manifest")
+                .expect("workspace");
+            let descriptor = saved.index().descriptor().expect("descriptor");
+            assert!(
+                descriptor
+                    .embedding_config("local/potion-code-16m-v2")
+                    .expect("local")
+                    .api_key
+                    .is_none()
+            );
+            descriptor.embedding_config(VL).expect("image").clone()
+        };
+        service
+            .index(&models, options.clone())
+            .await
+            .expect("save image destination");
+        let original = image_config();
+        assert!(original.api_key.is_some());
+        options.api_key = None;
+        options.endpoint = None;
+        service
+            .index(&models, options.clone())
+            .await
+            .expect("refresh");
+        assert_eq!(image_config(), original);
+        options.endpoint = Some("https://other.example.test/v1/embeddings".into());
+        service
+            .index(&models, options.clone())
+            .await
+            .expect("change image destination");
+        let changed = image_config();
+        assert_eq!(changed.endpoint, options.endpoint);
+        assert!(changed.api_key.is_none());
+        for (endpoint, key, temporary) in [
+            (options.endpoint.clone(), None, None),
+            (None, Some("saved".into()), None),
+            (None, None, Some("temporary".into())),
+        ] {
+            let mut request = options.clone();
+            request.embedding.as_mut().expect("text").reference = "qwen/text-embedding-v4".into();
+            request.endpoint = endpoint;
+            request.api_key = key;
+            request.runtime_api_key = temporary;
+            request.rebuild = true;
+            request.allow_remote = true;
+            let error = service
+                .index(&models, request)
+                .await
+                .expect_err("ambiguous destination");
+            assert_eq!(error.code(), crate::EngineError::INVALID_ARGUMENT);
+            assert!(error.message().contains("two remote models"));
+        }
+        assert_eq!(image_config(), changed);
+    }
+
+    #[tokio::test]
+    async fn image_binding_must_be_explicit_and_persists_until_disabled_with_a_rebuild() {
+        const VL: &str = "qwen/qwen3-vl-embedding";
+        let directory = tempdir().expect("workspace");
+        let root = directory.path();
+        let models = ModelRuntimeManager::new();
+        let service = WorkspaceIndexService::new();
+        let mut options = empty_index_options(root);
+        let layout = WorkspaceLayout::new(root).expect("layout");
+        let binding = || {
+            let saved = super::read_workspace_manifest(root, &layout).expect("manifest");
+            super::image_reference(saved.as_ref(), &IndexOptions::default())
+        };
+        let mut shared = options.clone();
+        shared.embedding.as_mut().expect("model").reference = VL.into();
+        shared.api_key = Some("test-credential".into());
+        shared.allow_remote = true;
+        let acquire = |options: &IndexOptions| {
+            super::acquire_index_models(
+                &models,
+                None,
+                options,
+                crate::domain::FtsConfig::default(),
+                false,
+            )
+            .expect("embedding metadata")
+        };
+        let text_only = acquire(&shared);
+        assert_eq!(text_only.descriptor.content_indexes().len(), 1);
+        shared.image_embedding = Some(VL.into());
+        let both = acquire(&shared);
+        assert_eq!(both.descriptor.content_indexes().len(), 2);
+        assert_eq!(both.runtimes.len(), 1);
+        options.image_embedding = Some("local/potion-code-16m-v2".into());
+        let error = service
+            .index(&models, options.clone())
+            .await
+            .expect_err("not an image model");
+        assert_eq!(error.code(), crate::EngineError::INVALID_ARGUMENT);
+        options.image_embedding = Some(VL.into());
+        service
+            .index(&models, options.clone())
+            .await
+            .expect("no pixels require no credentials");
+        assert_eq!(binding().as_deref(), Some(VL));
+        options.image_embedding = None;
+        for rebuild in [false, true] {
+            options.rebuild = rebuild;
+            service
+                .index(&models, options.clone())
+                .await
+                .expect("preserve image binding");
+            assert_eq!(binding().as_deref(), Some(VL));
+        }
+        options.rebuild = false;
+        options.image_embedding = Some("off".into());
+        let error = service
+            .index(&models, options.clone())
+            .await
+            .expect_err("rebuild required");
+        assert!(error.help().is_some_and(|help| help.contains("--rebuild")));
+        assert_eq!(binding().as_deref(), Some(VL));
+        options.rebuild = true;
+        service
+            .index(&models, options)
+            .await
+            .expect("disable image indexing");
+        assert_eq!(binding(), None);
+    }
+
+    #[tokio::test]
     async fn auto_code_filter_shares_one_walk_and_skips_unneeded_analysis() {
         use std::sync::{Arc, Mutex};
         use zg_host_native::{
@@ -3000,7 +3350,7 @@ mod tests {
                 fts: descriptor.fts(),
                 graph_enabled: false,
                 storage_path: workspace.layout().index_dir().to_path_buf(),
-                embeddings: vec![model_info.clone()],
+                indexes: descriptor.content_indexes(),
             })
             .expect("seed storage");
             let model = FixtureEmbedding(model_info);

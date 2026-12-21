@@ -1,4 +1,5 @@
 use super::*;
+use crate::domain::EmbeddingModelInfo;
 use crate::domain::{
     ByteRange, Content, FileIndexStatus, FileSnapshot, MarkdownMetadata, Range, SymbolType,
     TextRange,
@@ -47,7 +48,7 @@ fn metadata_store(path: &Path) -> Fragments {
     super::super::zvec::initialize().expect("initialize zvec");
     Fragments::open(
         IndexLayout::new(path),
-        &[model()],
+        &[ContentIndex::text(model())],
         &FtsConfig::default(),
         false,
     )
@@ -60,16 +61,22 @@ fn fts_language_presets_work_with_the_native_analyzer_and_stem_english_by_defaul
     for preset in crate::config::fts_languages::builtins().into_values() {
         let root = tempfile::tempdir().expect("storage");
         let layout = IndexLayout::new(root.path());
-        let store = Fragments::open(layout, &[model()], &preset.config, false)
-            .unwrap_or_else(|error| panic!("{}: {error}", preset.name));
+        let store = Fragments::open(
+            layout,
+            &[ContentIndex::text(model())],
+            &preset.config,
+            false,
+        )
+        .unwrap_or_else(|error| panic!("{}: {error}", preset.name));
         let (file, entities, mut entries) = metadata_fragments(1, "fixture");
         entries.truncate(1);
         entries[0].fts_text = "running".into();
         write_fixture(&store, &file, &entities, &entries);
         store.flush().expect("flush");
         drop(store);
-        let reopened = Fragments::open(layout, &[model()], &preset.config, true)
-            .unwrap_or_else(|error| panic!("reopen {}: {error}", preset.name));
+        let reopened =
+            Fragments::open(layout, &[ContentIndex::text(model())], &preset.config, true)
+                .unwrap_or_else(|error| panic!("reopen {}: {error}", preset.name));
         let query = if preset.name == "en" {
             "runs"
         } else {
@@ -122,7 +129,8 @@ fn configured_fts_analysis_controls_real_queries_and_survives_reopening() {
             filters: filters.into_iter().map(str::to_owned).collect(),
             extra_params: parameters.as_object().expect("parameters").clone(),
         };
-        let store = Fragments::open(layout, &[model()], &config, false).expect("custom analyzer");
+        let store = Fragments::open(layout, &[ContentIndex::text(model())], &config, false)
+            .expect("custom analyzer");
         for (index, text) in texts.into_iter().enumerate() {
             let (file, entities, mut entries) =
                 metadata_fragments(u32::try_from(index + 1).expect("file id"), "fixture");
@@ -132,7 +140,8 @@ fn configured_fts_analysis_controls_real_queries_and_survives_reopening() {
         }
         store.flush().expect("flush");
         drop(store);
-        let reopened = Fragments::open(layout, &[model()], &config, true).expect("reopen");
+        let reopened =
+            Fragments::open(layout, &[ContentIndex::text(model())], &config, true).expect("reopen");
         for (query, expected) in queries {
             assert_eq!(
                 reopened
@@ -296,7 +305,7 @@ fn metadata_fields_are_indexed_and_allow_entities_without_filter_values() {
     let temporary = tempfile::tempdir().expect("temporary storage");
     let store = metadata_store(temporary.path());
     {
-        let collection = &store.indexes["fixture/fixture"];
+        let collection = &store.indexes[&CollectionKind::Text];
         let schema = collection.schema().expect("retrieval schema");
         for IndexField::String(name) in EntityMetadata::index_schema() {
             assert!(schema.has_field(name), "missing metadata field: {name}");
@@ -331,7 +340,7 @@ fn metadata_fields_are_indexed_and_allow_entities_without_filter_values() {
         write_fixture(&store, &source, &entities, &entries);
         store.flush().expect("flush fragments");
         {
-            let collection = &store.indexes["fixture/fixture"];
+            let collection = &store.indexes[&CollectionKind::Text];
             for entry in &entries {
                 let doc = fragment_document(collection, entry.fragment_id.as_str());
                 for IndexField::String(name) in EntityMetadata::index_schema() {
@@ -383,6 +392,9 @@ fn symbol_filters_distinguish_classes_enums_and_unclassified_entities() {
     write_fixture(&store, &source, &entities, &entries);
     store.flush().expect("flush storage");
 
+    let vector = |filter: Option<&str>| {
+        store.search_vector(CollectionKind::Text, &entries[1].vector, 10, filter)
+    };
     for (index, symbol_type) in [SymbolType::Class, SymbolType::Enum]
         .into_iter()
         .enumerate()
@@ -394,10 +406,7 @@ fn symbol_filters_distinguish_classes_enums_and_unclassified_entities() {
         let filter = build_filter(Some(&filter), &DIRECTORY_LOOKUP).expect("symbol filter");
         for (hits, count) in [
             (store.search_fts("orchard", 10, filter.as_deref()), 1),
-            (
-                store.search_vector("fixture/fixture", &entries[1].vector, 10, filter.as_deref()),
-                2,
-            ),
+            (vector(filter.as_deref()), 2),
         ] {
             let hits = hits.expect("filtered results");
             assert_eq!(hits.len(), count);
@@ -426,15 +435,7 @@ fn symbol_filters_distinguish_classes_enums_and_unclassified_entities() {
             store.search_fts("orchard", 10, None),
             store.search_fts("orchard", 10, classified.as_deref()),
         ),
-        (
-            store.search_vector("fixture/fixture", &entries[1].vector, 10, None),
-            store.search_vector(
-                "fixture/fixture",
-                &entries[1].vector,
-                10,
-                classified.as_deref(),
-            ),
-        ),
+        (vector(None), vector(classified.as_deref())),
     ] {
         let all = all.expect("unfiltered results");
         assert!(
@@ -521,7 +522,7 @@ fn filename_like_negation_propagates_native_query_errors() {
     ] {
         let mut query = SearchQuery::scalar(10).expect("native query");
         query.set_filter(sql).expect("native filter");
-        let native_error = store.indexes["fixture/fixture"]
+        let native_error = store.indexes[&CollectionKind::Text]
             .query(&query)
             .err()
             .expect("the pinned zvec release does not parse NOT LIKE");
@@ -537,7 +538,12 @@ fn filename_like_negation_propagates_native_query_errors() {
             ),
             (
                 "search vector index",
-                store.search_vector("fixture/fixture", &[1.0, 0.0, 0.0], 10, filter.as_deref()),
+                store.search_vector(
+                    CollectionKind::Text,
+                    &[1.0, 0.0, 0.0],
+                    10,
+                    filter.as_deref(),
+                ),
             ),
         ] {
             let error = result.expect_err("native rejection reaches the caller");
@@ -584,7 +590,12 @@ fn assert_filter_file_ids(store: &Fragments, path: &StoragePathFilter, expected:
         ),
         (
             "vector",
-            store.search_vector("fixture/fixture", &[1.0, 0.0, 0.0], 100, filter.as_deref()),
+            store.search_vector(
+                CollectionKind::Text,
+                &[1.0, 0.0, 0.0],
+                100,
+                filter.as_deref(),
+            ),
             2,
         ),
     ] {
@@ -606,7 +617,7 @@ fn assert_filter_file_ids(store: &Fragments, path: &StoragePathFilter, expected:
 fn reopen_filter_store(path: &Path) -> Fragments {
     Fragments::open(
         IndexLayout::new(path),
-        &[model()],
+        &[ContentIndex::text(model())],
         &FtsConfig::default(),
         true,
     )
@@ -751,7 +762,13 @@ fn fragment_ownership_is_checked_across_model_collections() {
     }
     let store = Fragments::open(
         IndexLayout::new(home.path()),
-        &[model(), other],
+        &[
+            ContentIndex::text(model()),
+            ContentIndex {
+                kind: CollectionKind::Image,
+                embedding: other,
+            },
+        ],
         &FtsConfig::default(),
         false,
     )
@@ -792,7 +809,7 @@ fn embeddings_round_trip_as_fp16_and_remain_searchable() {
     store.flush().expect("flush storage");
 
     let collection = store
-        .collection("fixture/fixture")
+        .collection(CollectionKind::Text)
         .expect("model collection");
     let stored = collection
         .fetch(&[entries[1].fragment_id.as_str()])
@@ -812,7 +829,7 @@ fn embeddings_round_trip_as_fp16_and_remain_searchable() {
     );
 
     let hits = store
-        .search_vector("fixture/fixture", &entries[1].vector, 1, None)
+        .search_vector(CollectionKind::Text, &entries[1].vector, 1, None)
         .expect("vector search");
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].document_id, entries[1].fragment_id.as_str());
@@ -855,27 +872,13 @@ fn query_limits_and_nul_text_preserve_native_boundaries() {
 }
 
 #[test]
-fn exact_symbol_lookup_collects_all_models_and_deduplicates_large_fragment_sets() {
+fn exact_symbol_lookup_deduplicates_large_fragment_sets() {
     super::super::zvec::initialize().expect("initialize zvec");
     let root = tempfile::tempdir().expect("storage");
     let first = model();
-    let second = EmbeddingModelInfo::new(
-        crate::domain::model::ModelInfo::new(
-            first.model().provider(),
-            "second",
-            first.model().content_kinds().iter().copied(),
-            first.model().max_batch_size(),
-        )
-        .expect("second model metadata"),
-        first.dimension(),
-        first.metric(),
-        first.max_input_tokens(),
-        first.max_image_bytes(),
-    )
-    .expect("second model");
     let store = Fragments::open(
         IndexLayout::new(root.path()),
-        &[first.clone(), second.clone()],
+        &[ContentIndex::text(first.clone())],
         &FtsConfig::default(),
         false,
     )
@@ -914,11 +917,6 @@ fn exact_symbol_lookup_collects_all_models_and_deduplicates_large_fragment_sets(
                     fts_text: "harvest".into(),
                 })
                 .collect();
-        }
-        if i == 124 {
-            for projection in &mut projections {
-                projection.model = second.model().reference();
-            }
         }
         entities.push(owner);
         entries.extend(projections);

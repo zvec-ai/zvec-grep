@@ -63,8 +63,12 @@ pub mod options {
         pub changes: Vec<WorkspaceChange>,
         #[serde(default)]
         pub scan: ScanRulesUpdate,
-        /// The single model used to embed text content in this workspace.
+        /// The model used to embed documents and source code.
         pub embedding: Option<EmbeddingModelSpec>,
+        /// Explicit image model, or `off` to disable image indexing. Omission
+        /// preserves a compatible workspace's binding. New indexes default to off.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub image_embedding: Option<String>,
         /// Caller-resolved default. An explicit or saved model takes precedence,
         /// but first builds can reuse the workspace analysis after model selection.
         /// Daemon clients must check setup capabilities before sending this

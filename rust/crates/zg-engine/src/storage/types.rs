@@ -6,8 +6,8 @@ use std::{
 };
 
 use crate::domain::{
-    Entity, EntityFragment, EntityId, FileId, FileRecord, FragmentId, SourcePath, SymbolType,
-    model::EmbeddingModelInfo,
+    CollectionKind, ContentIndex, Entity, EntityFragment, EntityId, FileId, FileRecord, FragmentId,
+    SourcePath, SymbolType,
 };
 
 /// Opening options. With `graph_enabled: false`, neither mode opens SQLite;
@@ -21,7 +21,7 @@ pub(crate) enum WorkspaceIndexStorageOptions {
     ReadWrite {
         storage_path: PathBuf,
         graph_enabled: bool,
-        embeddings: Vec<EmbeddingModelInfo>,
+        indexes: Vec<ContentIndex>,
         fts: crate::domain::FtsConfig,
     },
 }
@@ -99,7 +99,7 @@ pub(crate) struct StorageSearchFilter {
     pub symbol_types: Option<Vec<SymbolType>>,
 }
 
-/// Boolean predicates over metadata projected into each model collection.
+/// Boolean predicates over metadata projected into each retrieval collection.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum StoragePathFilter {
     All,
@@ -121,6 +121,7 @@ pub(crate) enum StorageSearchPath {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct StorageSearchHit {
+    pub collection: CollectionKind,
     pub document_id: String,
     pub entity_id: EntityId,
     pub file_id: FileId,

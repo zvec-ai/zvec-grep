@@ -41,7 +41,7 @@ impl Fixture {
             fts: crate::domain::FtsConfig::default(),
             graph_enabled: true,
             storage_path: storage_home.clone(),
-            embeddings: vec![schema()],
+            indexes: vec![crate::domain::ContentIndex::text(schema())],
         })
         .expect("writable index");
         let local = write_symbols(
@@ -98,7 +98,7 @@ impl Fixture {
             fts: crate::domain::FtsConfig::default(),
             graph_enabled: true,
             storage_path: self.storage_home().to_owned(),
-            embeddings: vec![schema()],
+            indexes: vec![crate::domain::ContentIndex::text(schema())],
         })
         .expect("open test storage")
     }

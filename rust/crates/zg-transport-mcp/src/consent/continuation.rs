@@ -17,10 +17,11 @@ pub(super) struct ContinuationApproval {
 }
 
 impl ContinuationState {
-    pub(crate) fn prepare(
+    pub(crate) async fn prepare(
         &self,
         request: &rmcp::model::CallToolRequestParams,
         context: &mut RequestContext<RoleServer>,
+        supports_background_indexing: bool,
     ) -> Result<Option<rmcp::model::CallToolResponse>, rmcp::ErrorData> {
         use rmcp::model::ProtocolVersion;
         let invalid = || rmcp::ErrorData::invalid_params("Invalid or expired requestState", None);
@@ -45,13 +46,15 @@ impl ContinuationState {
             "zvec_grep_search" => {
                 let input: crate::SearchInput =
                     serde_json::from_value(arguments.clone()).map_err(parse_error)?;
-                let options = input.into_request().map_err(mapping_error)?;
+                let options = input
+                    .into_provider_request(supports_background_indexing)
+                    .map_err(mapping_error)?;
                 (
-                    match authorization::query_authorizations(&options) {
+                    match super::query_targets(&options, &context.ct).await {
                         Ok(targets) => targets,
                         Err(error) => return Ok(Some(crate::error_result(&error).into())),
                     },
-                    true,
+                    options.can_use_fts_only(),
                 )
             }
             "zvec_grep_index" => {
@@ -59,16 +62,12 @@ impl ContinuationState {
                     serde_json::from_value(arguments.clone()).map_err(parse_error)?;
                 match input.into_request().map_err(mapping_error)? {
                     crate::IndexToolRequest::Index { options, .. } => (
-                        match authorization::index_authorizations(&options) {
+                        match super::index_targets(&options, &context.ct).await {
                             Ok(targets) => targets,
                             Err(error) => return Ok(Some(crate::error_result(&error).into())),
                         }
                         .into_iter()
-                        .map(|target| authorization::QueryAuthorization {
-                            target,
-                            query_text: false,
-                            workspace_content: true,
-                        })
+                        .map(super::index_disclosure)
                         .collect(),
                         false,
                     ),
@@ -255,6 +254,7 @@ mod tests {
             for allow_fts in [false, true] {
                 let targets = vec![authorization::QueryAuthorization {
                     target: authorization::IndexAuthorization {
+                        images: false,
                         index_dir: None,
                         root: input.clone().into(),
                         workspace_roots: vec![source.into(), input.clone().into()],
@@ -263,6 +263,8 @@ mod tests {
                         endpoint_host: "embedding.example.test".into(),
                     },
                     query_text: allow_fts,
+                    query_image: !allow_fts,
+                    workspace_images: !allow_fts,
                     workspace_content: true,
                 }];
                 let original = targets.clone();
@@ -271,20 +273,22 @@ mod tests {
                 else {
                     panic!("consent must require input");
                 };
-                assert_eq!(
-                    disclosed_targets(&required),
-                    serde_json::json!([{
-                        "target": {
-                            "root": expected,
-                            "workspace_roots": [expected_source, expected],
-                            "model": "remote/test-model",
-                            "endpoint": "https://embedding.example.test/v1",
-                            "endpoint_host": "embedding.example.test",
-                        },
-                        "query_text": allow_fts,
-                        "workspace_content": true,
-                    }]),
-                );
+                let mut expected_targets = serde_json::json!([{
+                    "target": {
+                        "root": expected,
+                        "workspace_roots": [expected_source, expected],
+                        "model": "remote/test-model",
+                        "endpoint": "https://embedding.example.test/v1",
+                        "endpoint_host": "embedding.example.test",
+                    },
+                    "query_text": allow_fts,
+                    "workspace_content": true,
+                }]);
+                if !allow_fts {
+                    expected_targets[0]["query_image"] = serde_json::json!(true);
+                    expected_targets[0]["workspace_images"] = serde_json::json!(true);
+                }
+                assert_eq!(disclosed_targets(&required), expected_targets);
                 assert_eq!(required.request_state.as_deref(), Some("opaque-state"));
                 assert_eq!(targets, original, "authorization targets must not change");
             }
@@ -310,7 +314,7 @@ mod tests {
                     .into_parts();
                 context.extensions.insert(parts);
             }
-            if let Some(required) = self.0.prepare(&request, &mut context)? {
+            if let Some(required) = self.0.prepare(&request, &mut context, true).await? {
                 return Ok(required);
             }
             let input: crate::IndexInput = serde_json::from_value(serde_json::Value::Object(

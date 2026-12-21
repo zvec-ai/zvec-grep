@@ -127,7 +127,7 @@ fn write_unclosed_text(
         fts: crate::domain::FtsConfig::default(),
         graph_enabled: false,
         storage_path: storage_home.to_path_buf(),
-        embeddings: vec![schema()],
+        indexes: vec![crate::domain::ContentIndex::text(schema())],
     })
     .expect("writable storage");
     let relative_path = SourcePath::new("source.txt").expect("source path");

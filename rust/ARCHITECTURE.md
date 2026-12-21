@@ -53,8 +53,12 @@ file-name lookup and its literal-source fallback without creating an index.
 
 Indexing coordinates the native scanner, source extraction, model runtimes,
 and zvec storage. Scan rules belong to the persisted workspace; query filters
-narrow retrieval without rewriting those rules. Text and code share one
-embedding model per workspace; images are currently skipped.
+narrow retrieval without rewriting those rules. Text and code share the `text`
+collection, BM25 statistics and embedding model.
+An explicit image model enables a vector-only `image` collection. The original
+encoded image belongs to its entity. When both collections use one model, the
+engine embeds the query once and merges the two vector rankings before fusion.
+Different models produce independent result groups.
 
 The workspace layer owns manifests, portable paths, credentials, locks,
 and recoverable index publication under `.zvec-grep/`. See the

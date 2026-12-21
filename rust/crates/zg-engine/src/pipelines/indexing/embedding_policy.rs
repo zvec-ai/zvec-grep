@@ -125,7 +125,8 @@ pub(super) async fn select_for_index(
     }) {
         return Ok((configured.expect("resolved selection"), None));
     }
-    let (analysis, snapshot) = analyze(scanner, root, scan, options.signal.clone()).await?;
+    let images = super::service::image_reference(existing, options).is_some();
+    let (analysis, snapshot) = analyze(scanner, root, scan, images, options.signal.clone()).await?;
     let mut selection = configured.unwrap_or_else(|| EmbeddingSelection {
         model: analysis.recommended_model.clone(),
         source: EmbeddingSelectionSource::Automatic,
@@ -139,6 +140,7 @@ pub(super) async fn analyze(
     scanner: &dyn WorkspaceScannerPort,
     root: &Path,
     scan: &ScanRules,
+    images: bool,
     signal: Option<CancellationToken>,
 ) -> Result<(EmbeddingAnalysis, TimedScan), EngineError> {
     throw_if_cancelled(signal.as_ref())?;
@@ -147,7 +149,7 @@ pub(super) async fn analyze(
     let snapshot = scanner
         .discover(
             &ScanRequest {
-                roots: vec![ScanPolicy::root_spec(root, scan)?],
+                roots: vec![ScanPolicy::root_spec(root, scan, images)?],
                 scope_paths: Vec::new(),
             },
             &control,

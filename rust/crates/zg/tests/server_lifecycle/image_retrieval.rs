@@ -1,0 +1,255 @@
+use super::*;
+
+const MODEL: &str = "qwen/qwen3-vl-embedding";
+const IMAGE: &str = "image=qwen/qwen3-vl-embedding";
+const PNG: &[u8] = &[
+    137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 4, 0,
+    0, 0, 181, 28, 12, 2, 0, 0, 0, 11, 73, 68, 65, 84, 120, 218, 99, 100, 248, 15, 0, 1, 5, 1, 1,
+    39, 24, 227, 102, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+];
+const ENCODED: &str =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+
+fn embeddings() -> std::io::Result<EmbeddingServer> {
+    EmbeddingServer::start_with_handler(|mut stream, _| {
+        let (_, request) = read_embedding_request(&stream)?;
+        if request["model"] == "text-embedding-v4" {
+            let mut vector = vec![0; 1024];
+            vector[1] = 1;
+            let data = request["input"]
+                .as_array()
+                .expect("text inputs")
+                .iter()
+                .enumerate()
+                .map(|(index, text)| {
+                    assert!(text.is_string());
+                    json!({"index":index, "embedding":vector})
+                })
+                .collect::<Vec<_>>();
+            return write_embedding_response(&mut stream, &json!({"data":data}));
+        }
+        assert_eq!(request["model"], "qwen3-vl-embedding");
+        let vectors = request["input"]["contents"]
+            .as_array()
+            .expect("contents")
+            .iter()
+            .enumerate()
+            .map(|(index, item)| {
+                let mut vector = vec![0; 2560];
+                if let Some(data) = item["image"].as_str() {
+                    assert_eq!(data, format!("data:image/png;base64,{ENCODED}"));
+                    vector[0] = 1;
+                } else if item["text"] == "tiny picture" {
+                    vector[0] = 1;
+                } else {
+                    vector[1] = 1;
+                }
+                json!({"index":index, "embedding":vector})
+            })
+            .collect::<Vec<_>>();
+        write_embedding_response(&mut stream, &json!({"output":{"embeddings":vectors}}))
+    })
+}
+
+fn isolate(command: &mut Command, root: &Path, home: &Path) {
+    for (key, _) in std::env::vars_os() {
+        if key.to_string_lossy().starts_with("ZVEC_GREP_") {
+            command.env_remove(key);
+        }
+    }
+    command
+        .current_dir(root)
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .env("ZVEC_GREP_HOME", home)
+        .env("ZVEC_GREP_API_KEY", "fixture");
+}
+
+#[test]
+fn shared_vision_model_across_cli_daemon_and_mcp() -> Result<(), Box<dyn Error>> {
+    let _permit = server_test_permit();
+    let binary = PathBuf::from(env!("CARGO_BIN_EXE_zg"));
+    let home = TempDir::new()?;
+    let workspace = TempDir::new()?;
+    let root = workspace.path();
+    let backend = embeddings()?;
+    let endpoint = format!("http://{}/vision", backend.address);
+    std::fs::write(root.join("tiny.png"), PNG)?;
+    std::fs::write(root.join("report.txt"), "A report about fruit")?;
+    let configure = |command: &mut Command| isolate(command, root, home.path());
+    let run = |args: &[&str]| -> std::io::Result<Output> {
+        let mut command = Command::new(&binary);
+        configure(&mut command);
+        command.args(args).output()
+    };
+    let grant = |model: &str| -> std::io::Result<()> {
+        assert_command_success(&run(&[
+            "--auth",
+            "grant",
+            "--capability",
+            "embedding",
+            "--scope",
+            "workspace",
+            "--embedding",
+            model,
+            "--endpoint",
+            &endpoint,
+        ])?);
+        Ok(())
+    };
+    grant(MODEL)?;
+    let index = [
+        "--index",
+        "--mode",
+        "direct",
+        "--embedding",
+        MODEL,
+        "--embedding",
+        IMAGE,
+        "--endpoint",
+        &endpoint,
+    ];
+    let denied = run(&index)?;
+    assert!(!denied.status.success());
+    assert_eq!(backend.requests.load(Ordering::SeqCst), 0);
+    grant(IMAGE)?;
+    assert_command_success(&run(&index)?);
+    for kind in ["image", "text"] {
+        assert!(root.join(".zvec-grep/index").join(kind).is_dir());
+    }
+    let (mut guard, _) = start_server(&binary, &home, "full", None, configure)?;
+    for mode in ["direct", "server"] {
+        let query = |args: &[&str]| -> std::io::Result<String> {
+            let mut all = vec!["--mode", mode, "--refresh", "off", "--limit", "1"];
+            all.extend_from_slice(args);
+            let before = backend.requests.load(Ordering::SeqCst);
+            let output = run(&all)?;
+            assert_command_success(&output);
+            assert_eq!(
+                backend.requests.load(Ordering::SeqCst),
+                before + 1,
+                "{args:?}"
+            );
+            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        };
+        for result in [
+            query(&["--vector", "tiny picture"])?,
+            query(&["--input", "tiny.png"])?,
+        ] {
+            assert!(
+                result.contains("tiny.png") && result.contains("image:png"),
+                "{result}"
+            );
+            assert!(!result.contains("report.txt"), "{result}");
+        }
+        let text = query(&["--input", "tiny.png", "--kind", "text"])?;
+        assert!(text.contains("report.txt"), "{text}");
+        let picture = query(&["tiny picture", "--kind", "image"])?;
+        assert!(picture.contains("tiny.png"), "{picture}");
+        let before = backend.requests.load(Ordering::SeqCst);
+        let invalid = run(&["--mode", mode, "--fts", "tiny", "--kind", "image"])?;
+        assert!(!invalid.status.success());
+        assert_eq!(backend.requests.load(Ordering::SeqCst), before);
+    }
+    check_mcp_inputs(guard.listen.parse::<SocketAddr>()?.port(), root)?;
+    assert_command_success(&guard.stop()?);
+    Ok(())
+}
+
+fn check_mcp_inputs(port: u16, root: &Path) -> Result<(), Box<dyn Error>> {
+    for input in [
+        json!({"source":"path","path":root.join("tiny.png")}),
+        json!({"source":"bytes","format":"png","data":ENCODED}),
+    ] {
+        let result = rpc(&modern_post(
+            port,
+            "tools/call",
+            json!({
+                "name":"zvec_grep_search","arguments":{
+                    "root":root,"queryImage":input,"kinds":["image"],"autoUpdate":false
+                }
+            }),
+            "",
+        )?);
+        let text = result["result"]["content"][0]["text"]
+            .as_str()
+            .expect("text");
+        assert!(
+            text.contains("tiny.png") && text.contains("image:png"),
+            "{result}"
+        );
+        assert!(!text.contains(ENCODED));
+    }
+    Ok(())
+}
+
+#[test]
+fn independent_models_search_only_compatible_filtered_collections() -> Result<(), Box<dyn Error>> {
+    let _permit = server_test_permit();
+    let binary = PathBuf::from(env!("CARGO_BIN_EXE_zg"));
+    let home = TempDir::new()?;
+    let workspace = TempDir::new()?;
+    let root = workspace.path();
+    let backend = embeddings()?;
+    let endpoint = format!("http://{}/mock", backend.address);
+    std::fs::write(root.join("tiny.png"), PNG)?;
+    std::fs::write(root.join("report.rs"), "fn orchard() {}")?;
+    let configure = |command: &mut Command| {
+        isolate(command, root, home.path());
+        command.env("ZVEC_GREP_ENDPOINT", &endpoint);
+    };
+    let run = |args: &[&str]| -> std::io::Result<Output> {
+        let mut command = Command::new(&binary);
+        configure(&mut command);
+        command.args(args).arg("--allow-remote").output()
+    };
+    let (mut guard, _) = start_server(&binary, &home, "full", None, configure)?;
+    assert_command_success(&run(&[
+        "--index",
+        "--mode",
+        "server",
+        "--embedding",
+        "qwen/text-embedding-v4",
+        "--embedding",
+        IMAGE,
+    ])?);
+    for mode in ["direct", "server"] {
+        let query = |args: &[&str], calls: usize| -> std::io::Result<String> {
+            let mut all = vec!["--mode", mode, "--refresh", "off", "--limit", "1"];
+            all.extend_from_slice(args);
+            let before = backend.requests.load(Ordering::SeqCst);
+            let output = run(&all)?;
+            assert_command_success(&output);
+            assert_eq!(
+                backend.requests.load(Ordering::SeqCst),
+                before + calls,
+                "{args:?}"
+            );
+            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        };
+        let both = query(&["tiny picture"], 2)?;
+        assert!(
+            both.contains("report.rs") && both.contains("tiny.png"),
+            "{both}"
+        );
+        let code = query(&["--vector", "orchard", "--category", "code"], 1)?;
+        assert!(
+            code.contains("report.rs") && !code.contains("tiny.png"),
+            "{code}"
+        );
+        let image = query(&["--input", "tiny.png"], 1)?;
+        assert!(
+            !image.contains("report.rs") && image.contains("tiny.png"),
+            "{image}"
+        );
+        let before = backend.requests.load(Ordering::SeqCst);
+        assert!(
+            !run(&["--mode", mode, "--input", "tiny.png", "--kind", "text"])?
+                .status
+                .success()
+        );
+        assert_eq!(backend.requests.load(Ordering::SeqCst), before);
+    }
+    assert_command_success(&guard.stop()?);
+    Ok(())
+}

@@ -39,7 +39,7 @@ fn options(path: &Path, read_only: bool, graph_enabled: bool) -> WorkspaceIndexS
             fts: crate::domain::FtsConfig::default(),
             graph_enabled,
             storage_path: path.to_owned(),
-            embeddings: vec![
+            indexes: vec![ContentIndex::text(
                 EmbeddingModelInfo::new(
                     ModelInfo::new(
                         "fixture",
@@ -54,7 +54,7 @@ fn options(path: &Path, read_only: bool, graph_enabled: bool) -> WorkspaceIndexS
                     None,
                 )
                 .expect("embedding model"),
-            ],
+            )],
         }
     }
 }
@@ -277,7 +277,7 @@ fn default_storage_skips_graph_io_and_preserves_existing_database() {
     );
     assert_eq!(
         store
-            .search_vector("fixture/graph", &[1.0, 0.0, 0.0], 10, None)
+            .search_vector(CollectionKind::Text, &[1.0, 0.0, 0.0], 10, None)
             .expect("vector search")
             .len(),
         1
@@ -584,7 +584,7 @@ fn unavailable_graph_preserves_canonical_reads_and_rejects_writes_without_recrea
         );
         assert_eq!(
             reader
-                .search_vector("fixture/graph", &[1.0, 0.0, 0.0], 10, None)
+                .search_vector(CollectionKind::Text, &[1.0, 0.0, 0.0], 10, None)
                 .expect("vector search")
                 .len(),
             1

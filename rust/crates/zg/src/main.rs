@@ -808,6 +808,9 @@ async fn ensure_query_index(
         )
         .into());
     }
+    if let Some(error) = zg_cli::missing_image_index_error(request, &info.root) {
+        return Err(error.into());
+    }
     if !prompt_for_missing_index {
         return Err(EngineError::not_found(format!(
             "No index found in {}. Run `zg --index --embedding <model>` to build it, then retry the query. Run `zg --help models` to list supported models.",
@@ -1037,9 +1040,8 @@ async fn authorize_query_with_io(
     let mut decisions = Vec::new();
     for authorization in &targets {
         let decision = zg_cli::prompt_query_authorization(
-            &authorization.target,
-            authorization.query_text,
-            authorization.workspace_content,
+            authorization,
+            request.can_use_fts_only(),
             &mut input,
             &mut output,
         )?;
@@ -1065,7 +1067,7 @@ async fn authorize_query_with_io(
     for (authorization, decision) in targets.iter().zip(decisions) {
         match decision {
             QueryAuthorizationDecision::Once => {
-                request.authorized_remote.push(authorization.target.clone());
+                request.authorize_once(authorization);
             }
             QueryAuthorizationDecision::Workspace => {
                 grant_authorization(&authorization.target, server_home.as_deref()).await?;
@@ -1074,11 +1076,6 @@ async fn authorize_query_with_io(
                 unreachable!()
             }
         }
-    }
-    // A single remote query destination can retain the legacy binding. Multiple
-    // models keep their individual saved endpoints instead of a global override.
-    if targets.len() == 1 {
-        request.authorization_model = Some(targets[0].target.model.clone());
     }
     Ok(())
 }
@@ -1674,6 +1671,7 @@ mod status_diagnostics_tests {
             index_path: "/workspace/.zvec-grep/index".into(),
             source: InfoSource::Index,
             workspace_index: Some(WorkspaceIndexInfo {
+                image_embedding: None,
                 path: "/workspace/.zvec-grep".into(),
                 root: "/workspace".into(),
                 scan: zg_engine::api::index::options::ScanRules::default(),
@@ -1893,8 +1891,8 @@ mod query_authorization_tests {
         assert_eq!(once.authorized_remote.len(), 1);
         assert_eq!(once.authorized_remote[0].model, "qwen/text-embedding-v4");
         assert_eq!(
-            once.authorization_model.as_deref(),
-            Some("qwen/text-embedding-v4")
+            once.authorized_remote[0].endpoint,
+            "https://query.test/embeddings"
         );
         assert!(!root.join(".zvec-grep/authorization.json").exists());
         assert!(

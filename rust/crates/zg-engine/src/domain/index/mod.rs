@@ -11,6 +11,50 @@ use super::{
     model::{EmbeddingModelInfo, EncryptedApiKey, ModelConfig},
 };
 
+/// Retrieval collections are independent of the source entity's content type.
+/// Code and prose share a single corpus for both lexical and vector retrieval.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CollectionKind {
+    Text,
+    Image,
+}
+
+impl CollectionKind {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Image => "image",
+        }
+    }
+}
+
+impl From<ContentKind> for CollectionKind {
+    fn from(kind: ContentKind) -> Self {
+        match kind {
+            ContentKind::Text | ContentKind::Code => Self::Text,
+            ContentKind::Image => Self::Image,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ContentIndex {
+    pub kind: CollectionKind,
+    pub embedding: EmbeddingModelInfo,
+}
+
+impl ContentIndex {
+    pub(crate) fn text(embedding: EmbeddingModelInfo) -> Self {
+        Self {
+            kind: CollectionKind::Text,
+            embedding,
+        }
+    }
+}
+
 mod embedding;
 mod fts;
 mod layout;
@@ -98,13 +142,24 @@ impl IndexDescriptor {
     }
 
     pub(crate) fn embedding_model_for(&self, kind: ContentKind) -> Option<&EmbeddingModelInfo> {
-        if let Some(embedding) = self.embedding_routes.get(&kind) {
-            return Some(embedding);
+        if kind == ContentKind::Image {
+            return self.embedding_routes.get(&kind);
         }
         self.default_embedding_model
             .model()
             .supports_content(kind)
             .then_some(&self.default_embedding_model)
+    }
+
+    pub(crate) fn content_indexes(&self) -> Vec<ContentIndex> {
+        let mut indexes = vec![ContentIndex::text(self.default_embedding_model.clone())];
+        if let Some(embedding) = self.embedding_model_for(ContentKind::Image) {
+            indexes.push(ContentIndex {
+                kind: CollectionKind::Image,
+                embedding: embedding.clone(),
+            });
+        }
+        indexes
     }
 
     pub(crate) fn embeddings(&self) -> Vec<&EmbeddingModelInfo> {
@@ -205,26 +260,29 @@ mod tests {
     }
 
     #[test]
-    fn resolves_each_kind_through_its_route_or_default() {
-        let code = embedding("code", [Code]);
-        let index = descriptor([(Code, code.clone())]);
-        assert_eq!(index.embedding_model_for(Code), Some(&code));
+    fn only_explicit_images_create_a_second_collection() {
+        let mut index = descriptor([]);
+        index.default_embedding_model = embedding("vision", [Text, Code, Image]);
         assert_eq!(
-            index.embedding_model_for(Text),
-            Some(index.default_embedding_model())
+            index.embedding_model_for(Code),
+            index.embedding_model_for(Text)
         );
         assert_eq!(index.embedding_model_for(Image), None);
-    }
-
-    #[test]
-    fn routing_to_the_default_reuses_the_model_and_index() {
-        let saved = descriptor([]);
-        let default = saved.default_embedding_model();
-        let routed = descriptor([(Text, default.clone())]);
-        assert_eq!(routed.embeddings(), [default]);
-        saved
-            .ensure_index_compatible(&routed)
-            .expect("same effective model");
+        assert_eq!(index.content_indexes().len(), 1);
+        let mut routed = index.clone();
+        routed
+            .embedding_routes
+            .insert(Image, index.default_embedding_model.clone());
+        assert_eq!(routed.content_indexes().len(), 2);
+        assert_eq!(routed.embeddings().len(), 1);
+        assert!(index.ensure_index_compatible(&routed).is_err());
+        for kind in [Text, Code] {
+            let mut invalid = index.clone();
+            invalid
+                .embedding_routes
+                .insert(kind, index.default_embedding_model.clone());
+            assert!(invalid.validate_embedding_config().is_err());
+        }
     }
 
     #[test]
@@ -248,7 +306,8 @@ mod tests {
     #[test]
     fn changed_embedding_route_names_the_kind_and_models() {
         let saved = descriptor([]);
-        let requested = descriptor([(Text, embedding("other", [Text]))]);
+        let mut requested = descriptor([]);
+        requested.default_embedding_model = embedding("other", [Text, Code]);
         let error = saved
             .ensure_index_compatible(&requested)
             .expect_err("changed route");

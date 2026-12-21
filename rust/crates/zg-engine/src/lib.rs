@@ -47,6 +47,7 @@ pub struct ZvecGrep {
 pub struct WorkspaceWatch {
     pub session: std::sync::Arc<dyn zg_host_native::WorkspaceWatchSessionPort>,
     pub scan: api::index::options::ScanRules,
+    pub images_enabled: bool,
 }
 
 #[allow(clippy::missing_errors_doc)]
@@ -209,7 +210,11 @@ impl ZvecGrep {
         let workspace = info
             .workspace_index
             .ok_or_else(|| EngineError::invalid_argument("workspace configuration is missing"))?;
-        let root = file_selection::ScanPolicy::root_spec(&workspace.root, &workspace.scan)?;
+        let root = file_selection::ScanPolicy::root_spec(
+            &workspace.root,
+            &workspace.scan,
+            workspace.image_embedding.is_some(),
+        )?;
         let session = zg_host_native::NativeWatcherFactory::default()
             .watch(&zg_host_native::WatchRequest { root }, control)
             .await
@@ -217,6 +222,7 @@ impl ZvecGrep {
         Ok(WorkspaceWatch {
             session,
             scan: workspace.scan,
+            images_enabled: workspace.image_embedding.is_some(),
         })
     }
 

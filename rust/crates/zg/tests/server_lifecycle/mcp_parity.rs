@@ -3,6 +3,9 @@ use super::*;
 #[path = "embedding_policy.rs"]
 mod embedding_policy;
 
+#[path = "image_retrieval.rs"]
+mod image_retrieval;
+
 #[path = "fts_languages.rs"]
 mod fts_languages;
 

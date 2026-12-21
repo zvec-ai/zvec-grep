@@ -665,15 +665,12 @@ async fn text_and_code_share_one_model_and_support_incremental_search() -> TestR
     assert_eq!(kinds, BTreeSet::from(["code".into(), "text".into()]));
     let schema_before = fs::read(info.index_path.join("schema.json"))?;
     let schema: Value = serde_json::from_slice(&schema_before)?;
-    assert_eq!(schema["embeddings"].as_array().expect("models").len(), 1);
+    assert_eq!(schema["indexes"].as_array().expect("models").len(), 1);
     assert!(schema.get("tables").is_none());
     assert_eq!(
         fs::read_dir(&info.index_path)?
             .filter_map(Result::ok)
-            .filter(|entry| entry
-                .file_name()
-                .to_string_lossy()
-                .starts_with("fragments_"))
+            .filter(|entry| entry.file_name().to_string_lossy() == "text")
             .count(),
         1,
     );
@@ -765,7 +762,7 @@ async fn one_text_model_indexes_text_and_skips_images_without_embedding_them() -
             .as_ref()
             .expect("workspace")
             .index_version,
-        Some(3)
+        Some(4)
     );
     let collections = model_collections(&info.index_path)?;
     assert_eq!(collections.len(), 1);
@@ -778,7 +775,7 @@ async fn one_text_model_indexes_text_and_skips_images_without_embedding_them() -
     let manifest: Value =
         serde_json::from_slice(&fs::read(root.join(".zvec-grep/manifest.json"))?)?;
     assert!(manifest.get("manifestVersion").is_none());
-    assert_eq!(manifest["indexVersion"], 3);
+    assert_eq!(manifest["indexVersion"], 4);
     assert_eq!(
         manifest["index"]["descriptor"]["defaultEmbeddingModel"]["model"]["name"],
         "text-embedding-v4"
@@ -1683,7 +1680,7 @@ async fn public_engine_recovers_pending_files_without_skipping_unchanged_sources
             entry
                 .file_name()
                 .to_str()
-                .is_some_and(|name| name == "entities" || name.starts_with("fragments_"))
+                .is_some_and(|name| name == "entities" || name == "text")
         })
         .map(|entry| entry.path())
         .collect::<Vec<_>>();
@@ -2142,7 +2139,7 @@ fn model_collections(index_path: &Path) -> Result<Vec<PathBuf>, Box<dyn std::err
             entry
                 .file_name()
                 .to_str()
-                .is_some_and(|name| name.starts_with("fragments_"))
+                .is_some_and(|name| name == "text")
         })
         .map(|entry| entry.path())
         .collect())

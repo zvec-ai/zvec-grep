@@ -52,7 +52,7 @@ fn write_fixture(root: &Path, texts: &[&[(u32, &str)]], names: &[&str], offsets:
     let store = IndexStore::open(WorkspaceIndexStorageOptions::ReadWrite {
         graph_enabled: false,
         storage_path: layout.index_dir().into(),
-        embeddings: vec![schema.clone()],
+        indexes: vec![crate::domain::ContentIndex::text(schema.clone())],
         fts: fts.clone(),
     })
     .expect("store");
@@ -658,7 +658,7 @@ async fn pdf_rg_borrows_published_writer_and_excludes_failed_files() {
     let storage = IndexStore::open(WorkspaceIndexStorageOptions::ReadWrite {
         graph_enabled: false,
         storage_path: layout.index_dir().into(),
-        embeddings: vec![descriptor.default_embedding_model().clone()],
+        indexes: descriptor.content_indexes(),
         fts: descriptor.fts(),
     })
     .expect("store");

@@ -4,7 +4,7 @@ use std::{collections::HashSet, path::PathBuf};
 
 use crate::{
     EngineError, EngineResult,
-    domain::FileId,
+    domain::{CollectionKind, FileId},
     storage::{
         IndexStore, IndexedSourceFile,
         types::{StorageSearchFilter, StorageSearchHit, StoredFileAttributes, StoredSearchData},
@@ -29,7 +29,7 @@ pub(crate) trait SearchStorage: Send + Sync {
     ) -> EngineResult<Vec<StorageSearchHit>>;
     fn search_vector(
         &self,
-        model: &str,
+        kind: CollectionKind,
         vector: &[f32],
         limit: usize,
         filter: Option<&StorageSearchFilter>,
@@ -68,11 +68,11 @@ impl SearchStorage for IndexStore {
 
     fn search_vector(
         &self,
-        model: &str,
+        kind: CollectionKind,
         vector: &[f32],
         limit: usize,
         filter: Option<&StorageSearchFilter>,
     ) -> EngineResult<Vec<StorageSearchHit>> {
-        self.search_vector(model, vector, limit, filter)
+        self.search_vector(kind, vector, limit, filter)
     }
 }

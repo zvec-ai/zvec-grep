@@ -1,6 +1,7 @@
 use std::{sync::Arc, time::Duration};
 
 use async_trait::async_trait;
+use base64::{display::Base64Display, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
@@ -16,7 +17,7 @@ use crate::models::{
 };
 
 const REMOTE_TIMEOUT: Duration = Duration::from_secs(60);
-const MAX_MULTIMODAL_IMAGES: usize = 10;
+const MAX_MULTIMODAL_IMAGES: usize = 5;
 
 pub(crate) struct QwenEmbeddingModel {
     entry: QwenConfig,
@@ -128,11 +129,41 @@ impl QwenEmbeddingModel {
         trace_headers: Option<EmbeddingTraceHeaders>,
     ) -> Result<EmbeddingResult, ModelError> {
         validate_multimodal_inputs(self.entry, inputs)?;
+        // The provider accepts 20 independent items, with at most five images
+        // in any one HTTP request. Keep text-only batches at their normal size.
+        let mut remaining = inputs;
+        let mut vectors = Vec::with_capacity(inputs.len());
+        while !remaining.is_empty() {
+            let next_image = remaining
+                .iter()
+                .enumerate()
+                .filter(|(_, input)| matches!(input.as_slice(), [Content::Image(_)]))
+                .nth(MAX_MULTIMODAL_IMAGES)
+                .map_or(remaining.len(), |(index, _)| index);
+            let (batch, rest) = remaining.split_at(next_image);
+            vectors.extend(
+                self.embed_multimodal_batch(batch, signal.clone(), trace_headers.clone())
+                    .await?,
+            );
+            remaining = rest;
+        }
+        Ok(EmbeddingResult {
+            vectors,
+            truncated: Vec::new(),
+        })
+    }
+
+    async fn embed_multimodal_batch(
+        &self,
+        inputs: &[Vec<Content>],
+        signal: Option<CancellationToken>,
+        trace_headers: Option<EmbeddingTraceHeaders>,
+    ) -> Result<Vec<Vec<f32>>, ModelError> {
         let request_contents = inputs
             .iter()
             .map(|input| match input.as_slice() {
                 [Content::Text(text) | Content::Code(text)] => Ok(json!({ "text": text })),
-                [Content::Image(image)] => Ok(json!({ "image": bytes_to_base64(image.data()) })),
+                [Content::Image(image)] => Ok(json!({ "image": format!("data:image/{};base64,{}", image.format().as_str(), Base64Display::new(image.data(), &STANDARD)) })),
                 _ => Err(ModelError::unsupported(
                     "Qwen multimodal embedding requires one text or image content per input",
                 )),
@@ -187,10 +218,7 @@ impl QwenEmbeddingModel {
             }
             vectors[index] = Some(parse_vector(object.get("embedding"), self.entry, index)?);
         }
-        Ok(EmbeddingResult {
-            vectors: collect_vectors(vectors, self.entry)?,
-            truncated: Vec::new(),
-        })
+        collect_vectors(vectors, self.entry)
     }
 
     async fn send(
@@ -733,7 +761,6 @@ fn validate_multimodal_inputs(
     entry: QwenConfig,
     inputs: &[Vec<Content>],
 ) -> Result<(), ModelError> {
-    let mut image_count = 0;
     for (index, input) in inputs.iter().enumerate() {
         let [content] = input.as_slice() else {
             return Err(ModelError::new(
@@ -745,7 +772,6 @@ fn validate_multimodal_inputs(
         let Content::Image(image) = content else {
             continue;
         };
-        image_count += 1;
         if !matches!(
             image.format(),
             FileFormat::Jpeg | FileFormat::Png | FileFormat::Webp
@@ -761,36 +787,7 @@ fn validate_multimodal_inputs(
             ));
         }
     }
-    if image_count > MAX_MULTIMODAL_IMAGES {
-        return Err(ModelError::new(
-            crate::EngineError::INVALID_ARGUMENT,
-            "Qwen3 VL embedding image count exceeds model limit",
-            Some(format!(
-                "model={} imageCount={image_count} maxImageCount={MAX_MULTIMODAL_IMAGES}",
-                entry.model
-            )),
-        ));
-    }
     Ok(())
-}
-
-fn bytes_to_base64(bytes: &[u8]) -> String {
-    const CHARS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut output = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let first = chunk[0];
-        let second = chunk.get(1).copied();
-        let third = chunk.get(2).copied();
-        output.push(char::from(CHARS[usize::from(first >> 2)]));
-        output.push(char::from(
-            CHARS[usize::from(((first & 3) << 4) | second.unwrap_or(0) >> 4)],
-        ));
-        output.push(second.map_or('=', |second| {
-            char::from(CHARS[usize::from(((second & 15) << 2) | third.unwrap_or(0) >> 6)])
-        }));
-        output.push(third.map_or('=', |third| char::from(CHARS[usize::from(third & 63)])));
-    }
-    output
 }
 
 fn model_name(entry: QwenConfig) -> &'static str {
