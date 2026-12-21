@@ -100,6 +100,13 @@ async fn check_pending_consent(home: &Path) {
         }),
         ..IndexOptions::default()
     };
+    let document = consent_root.join("note.txt");
+    assert!(
+        crate::authorization::index_authorizations(&options)
+            .expect("empty workspace")
+            .is_empty()
+    );
+    fs::write(&document, "pending text").expect("pending document");
     let consent = crate::authorization::index_authorization(&options)
         .expect("preflight")
         .expect("consent required");
@@ -124,6 +131,8 @@ async fn check_pending_consent(home: &Path) {
             .is_none()
     );
     assert!(!consent_root.join(".zvec-grep").exists());
+    // Publish the registration without sending data to the example endpoint.
+    fs::remove_file(&document).expect("remove pending document");
     options.runtime_api_key = Some("test-key".into());
     crate::ZvecGrep::new()
         .index(options)
@@ -139,6 +148,8 @@ async fn check_pending_consent(home: &Path) {
         index_dir: Some(storage.clone()),
         ..IndexOptions::default()
     };
+    prepare_index(&mut registered_recheck.clone()).expect("unchanged index needs no grant");
+    fs::write(&document, "new text").expect("new document");
     let registered_err =
         prepare_index(&mut registered_recheck).expect_err("registered missing consent");
     let registered_help = registered_err.help().expect("registered consent help");
@@ -148,6 +159,20 @@ async fn check_pending_consent(home: &Path) {
             && registered_help.contains("--embedding qwen/text-embedding-v4")
             && registered_help.contains("--endpoint \"https://provider.test/embeddings\""),
         "{registered_help}"
+    );
+
+    fs::remove_file(&document).expect("remove text");
+    image::RgbImage::new(1, 1)
+        .save(consent_root.join("photo.png"))
+        .expect("new image");
+    registered_recheck.image_embedding = Some("qwen/qwen3-vl-embedding".into());
+    registered_recheck.rebuild = true;
+    let image_error = prepare_index(&mut registered_recheck).expect_err("missing image consent");
+    assert!(
+        image_error
+            .help()
+            .expect("image grant")
+            .contains("--embedding image=qwen/qwen3-vl-embedding")
     );
 
     // Non-regular authorization files in a registered external storage must still be rejected consistently.

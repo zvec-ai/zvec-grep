@@ -640,8 +640,9 @@ fn prepare_index_from_config(options: &mut IndexOptions, config: &Value) -> Engi
             .next()
         {
             let help = if was_registered {
+                let prefix = if target.images { "image=" } else { "" };
                 format!(
-                    "Run `zg --auth grant \"{}\" --capability embedding --scope workspace --embedding {} --endpoint \"{}\"`, or pass --allow-remote for this operation.",
+                    "Run `zg --auth grant \"{}\" --capability embedding --scope workspace --embedding {prefix}{} --endpoint \"{}\"`, or pass --allow-remote for this operation.",
                     target.root.display(),
                     target.model,
                     target.endpoint,
