@@ -1,7 +1,7 @@
 //! Managed-rg presentation preserves file paths, all matches and requested context.
 
 use rmcp::model::{CallToolResult, ContentBlock};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use zg_engine::api::{
     context::{
         ContextResult,
@@ -34,6 +34,33 @@ pub(crate) fn files(reply: &FilesResult, limit: Option<usize>, null: bool) -> Ca
     }
 }
 
+pub(crate) fn matching_files(reply: &ContextResult, limit: Option<usize>) -> String {
+    let paths: BTreeSet<_> = reply.items.iter().map(|item| &item.relative_path).collect();
+    let count = limit.unwrap_or(paths.len());
+    let truncated = count < paths.len();
+    let mut lines: Vec<_> = paths
+        .into_iter()
+        .take(count)
+        .map(|path| path.display().to_string())
+        .collect();
+    if lines.is_empty() {
+        lines.push(empty_result(reply).to_owned());
+    }
+    if truncated {
+        lines.push("More files were omitted by the explicit output bound. Remove or increase the trailing `head` bound to see them.".to_owned());
+    }
+    lines.extend(zg_cli::rg_warnings(reply).map(|warning| format!("Warning: {warning}")));
+    lines.join("\n")
+}
+
+fn empty_result(reply: &ContextResult) -> &'static str {
+    if reply.diagnostics.empty_reason == Some(EmptyReason::NoSearchableFiles) {
+        "No searchable files."
+    } else {
+        "No matches."
+    }
+}
+
 pub(crate) fn format(reply: &ContextResult) -> String {
     let mut lines = Vec::new();
     let mut items: Vec<_> = reply.items.iter().collect();
@@ -50,14 +77,7 @@ pub(crate) fn format(reply: &ContextResult) -> String {
         }
     }
     if files.is_empty() {
-        lines.push(
-            if reply.diagnostics.empty_reason == Some(EmptyReason::NoSearchableFiles) {
-                "No searchable files."
-            } else {
-                "No matches."
-            }
-            .to_owned(),
-        );
+        lines.push(empty_result(reply).to_owned());
     }
     let revision = reply
         .diagnostics
@@ -203,6 +223,32 @@ mod tests {
                 content.text,
                 "notes.md\n  1-\t# Orchard\n  2:\tneedle\n  3-\tafter\nsource.rs\n  1-\tpub fn orchard() {\n  2:\t    let fruit = \"needle\";\n  3-\t}"
             );
+            std::fs::write(directory.path().join("notes.md"), "needle\nneedle\n")
+                .expect("duplicate matches");
+            std::fs::write(directory.path().join("miss.txt"), "unrelated\n").expect("non-match");
+            for (command, expected, truncated) in [
+                ("rg -nl needle .", "notes.md\nsource.rs", false),
+                ("rg --files-with-matches needle . | head -1", "notes.md", true),
+                ("rg -l absent .", "No matches.", false),
+            ] {
+                let mut request = CallToolRequestParams::new("zvec_grep_rg");
+                request.arguments = serde_json::json!({
+                    "root": directory.path(),
+                    "command": command
+                })
+                .as_object()
+                .cloned();
+                let reply = client.call_tool(request).await.expect("matching file list");
+                assert!(!reply.is_error.unwrap_or(false));
+                let text = &reply.content[0].as_text().expect("file list text").text;
+                if truncated {
+                    let (files, notice) = text.split_once('\n').expect("truncation notice");
+                    assert_eq!(files, expected);
+                    assert!(notice.starts_with("More files were omitted"));
+                } else {
+                    assert_eq!(text, expected);
+                }
+            }
             assert!(!directory.path().join(".zvec-grep").exists());
             client.cancel().await.expect("close client");
             task.await.expect("server task").expect("server stop");

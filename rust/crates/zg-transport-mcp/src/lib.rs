@@ -35,7 +35,7 @@ use rmcp::{
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use zg_cli::{ParsedRgArgs, files_options, output_path, parse_rg_args};
+use zg_cli::{ParsedRgArgs, files_options, output_path, parse_mcp_rg_args};
 use zg_engine::{
     EngineError, ErrorReport, ErrorSite, ZvecGrep,
     api::{
@@ -630,7 +630,7 @@ impl ZvecGrepMcpServer {
 
     #[tool(
         name = "zvec_grep_rg",
-        description = "Run exhaustive ripgrep across workspace material without an index. Pass a command starting with `rg`; it is parsed as arguments and never executed by a shell. Results are exhaustive unless a trailing `| head -N` explicitly bounds them.",
+        description = "Run exhaustive ripgrep across workspace material without an index. Pass a command starting with `rg`; it is parsed as arguments and never executed by a shell. Use `-l` or `--files-with-matches` to return matching paths once each. A trailing `| head -N` limits lines or matching paths.",
         annotations(
             title = "Search with managed ripgrep",
             read_only_hint = true,
@@ -663,6 +663,16 @@ impl ZvecGrepMcpServer {
                 },
             );
         }
+        let matching_files_limit = if parsed.files_with_matches {
+            let limit = request.limit.take();
+            let options = &mut request.rg_options;
+            options.max_count = Some(options.max_count.map_or(1, |count| count.min(1)));
+            options.before_context = 0;
+            options.after_context = 0;
+            limit
+        } else {
+            None
+        };
         Ok(
             match request::run(&context, |progress, signal| {
                 request.on_progress = progress;
@@ -671,6 +681,12 @@ impl ZvecGrepMcpServer {
             })
             .await
             {
+                Ok(reply) if parsed.files_with_matches => {
+                    CallToolResult::success(vec![ContentBlock::text(rg_format::matching_files(
+                        &reply,
+                        matching_files_limit,
+                    ))])
+                }
                 Ok(reply) => context_result_to_tool_result(&reply),
                 Err(error) => error_result(&error),
             },
@@ -1910,7 +1926,7 @@ impl RgInput {
         let root = absolute_root(&self.root)?;
         validate_text("command", &self.command, 1, MAX_QUERY_CHARS)?;
         let (args, limit) = parse_rg_command(&self.command)?;
-        let mut parsed = parse_rg_args(&args, true).map_err(|error| error.to_string())?;
+        let mut parsed = parse_mcp_rg_args(&args).map_err(|error| error.to_string())?;
         let request = &mut parsed.request;
         if request.follow {
             return Err(
@@ -4266,6 +4282,9 @@ mod tests {
             "rg --files --ignore-file ../secret".to_owned(),
             format!("rg --files '{}'", outside.display()),
             "rg --files --json".to_owned(),
+            "rg --files -l needle".to_owned(),
+            "rg --files-with-matches".to_owned(),
+            "rg -l -f ../outside-patterns".to_owned(),
             "rg --files=true".to_owned(),
             "rg --null needle".to_owned(),
             "rg --files | head -0".to_owned(),

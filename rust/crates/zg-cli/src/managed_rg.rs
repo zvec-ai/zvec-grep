@@ -13,6 +13,8 @@ pub enum ManagedRgArgumentError {
     UnsupportedOption(String),
     #[error("{0} changes rg output and cannot be used with managed --rg")]
     OutputOption(String),
+    #[error("--files and --files-with-matches select different output modes")]
+    ConflictingFileModes,
     #[error("{option} requires a value")]
     MissingOptionValue { option: String },
     #[error("invalid value {value:?} for {option}")]
@@ -33,6 +35,7 @@ pub fn parse_managed_rg_args(args: &[String]) -> Result<ContextOptions, ManagedR
 pub struct ParsedRgArgs {
     pub request: ContextOptions,
     pub files: bool,
+    pub files_with_matches: bool,
     pub null: bool,
 }
 
@@ -46,6 +49,23 @@ pub fn parse_rg_args(
     args: &[String],
     allow_files: bool,
 ) -> Result<ParsedRgArgs, ManagedRgArgumentError> {
+    parse_with_file_modes(args, allow_files, false)
+}
+
+/// Parses the scoped MCP dialect, including matching-file output.
+///
+/// # Errors
+///
+/// Returns an error for unsupported flags, conflicting file modes or invalid search arguments.
+pub fn parse_mcp_rg_args(args: &[String]) -> Result<ParsedRgArgs, ManagedRgArgumentError> {
+    parse_with_file_modes(args, true, true)
+}
+
+fn parse_with_file_modes(
+    args: &[String],
+    allow_files: bool,
+    allow_files_with_matches: bool,
+) -> Result<ParsedRgArgs, ManagedRgArgumentError> {
     let mut request = ContextOptions {
         rg: true,
         ..ContextOptions::default()
@@ -55,6 +75,7 @@ pub fn parse_rg_args(
     let mut positionals = Vec::new();
     let mut unrestricted = 0;
     let mut files = false;
+    let mut files_with_matches = false;
     let mut null = false;
     while index < args.len() {
         let arg = &args[index];
@@ -78,12 +99,17 @@ pub fn parse_rg_args(
             } else {
                 match name.as_str() {
                     "--files" if allow_files => files = true,
+                    "--files-with-matches" if allow_files_with_matches => files_with_matches = true,
                     "--null" if allow_files => null = true,
                     _ => apply_switch(&name, &mut request)?,
                 }
             }
         } else {
             for (offset, flag) in arg.char_indices().skip(1) {
+                if flag == 'l' && allow_files_with_matches {
+                    files_with_matches = true;
+                    continue;
+                }
                 if flag == '0' && allow_files {
                     null = true;
                     continue;
@@ -118,6 +144,9 @@ pub fn parse_rg_args(
         }
         index += 1;
     }
+    if files && files_with_matches {
+        return Err(ManagedRgArgumentError::ConflictingFileModes);
+    }
     if null && !files {
         return Err(ManagedRgArgumentError::OutputOption("--null".into()));
     }
@@ -131,6 +160,7 @@ pub fn parse_rg_args(
     Ok(ParsedRgArgs {
         request,
         files,
+        files_with_matches,
         null,
     })
 }

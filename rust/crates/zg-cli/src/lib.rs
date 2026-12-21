@@ -78,7 +78,8 @@ pub use install::{
     write_integration_upgrade_summary,
 };
 pub use managed_rg::{
-    ManagedRgArgumentError, ParsedRgArgs, files_options, parse_managed_rg_args, parse_rg_args,
+    ManagedRgArgumentError, ParsedRgArgs, files_options, parse_managed_rg_args, parse_mcp_rg_args,
+    parse_rg_args,
 };
 pub use path_lookup::{write_path_lookup_result, write_path_lookup_with_terminals};
 pub use render::{
