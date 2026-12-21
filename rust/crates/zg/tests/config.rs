@@ -517,6 +517,7 @@ fn version_mismatch_rebuild_uses_current_fts_defaults_in_direct_and_server_modes
         assert!(String::from_utf8_lossy(&refresh.stderr).contains("--rebuild"));
         fixture.success(&["--index", "--rebuild", "--mode", mode]);
         let rebuilt = read_manifest();
+        assert_eq!(rebuilt["indexVersion"], 3);
         assert_ne!(rebuilt["storageGeneration"], previous["storageGeneration"]);
         assert_eq!(
             rebuilt["index"]["descriptor"]["fts"],
@@ -1160,93 +1161,96 @@ fn binary_consumes_color_and_debug_options() {
 
 #[test]
 fn explicit_remote_credentials_and_consent_reach_index_execution() {
-    let fixture = Fixture::new();
-    fixture.success(&[
-        "--index",
-        "--mode",
-        "direct",
-        "--embedding",
-        "qwen/text-embedding-v4",
-        "--api-key",
-        "test-key",
-        "--allow-remote",
-        "--endpoint",
-        "https://example.test/embeddings",
-    ]);
-    let manifest: serde_json::Value = serde_json::from_slice(
-        &fs::read(fixture.root.path().join(".zvec-grep/manifest.json")).expect("manifest"),
-    )
-    .expect("JSON");
-    assert_eq!(
-        manifest["index"]["descriptor"]["embeddingConfigs"]["qwen/text-embedding-v4"]["endpoint"],
-        "https://example.test/embeddings"
-    );
-    let credentials = manifest["index"]["descriptor"]["embeddingConfigs"]["qwen/text-embedding-v4"]
-        ["apiKey"]
-        .clone();
-    assert!(credentials["nonce"].is_string());
-    assert!(credentials["ciphertext"].is_string());
-    assert!(
-        !serde_json::to_string(&manifest)
-            .expect("manifest JSON")
-            .contains("test-key")
-    );
-    assert_eq!(
-        fs::read(fixture.root.path().join(".zvec-grep/credentials.key"))
-            .expect("workspace key")
-            .len(),
-        32
-    );
-    fixture.success(&[
-        "--index",
-        "--mode",
-        "direct",
-        "--allow-remote",
-        "--endpoint",
-        "https://example.test/updated",
-    ]);
-    let manifest: serde_json::Value = serde_json::from_slice(
-        &fs::read(fixture.root.path().join(".zvec-grep/manifest.json")).expect("manifest"),
-    )
-    .expect("JSON");
-    assert_eq!(
-        manifest["index"]["descriptor"]["embeddingConfigs"]["qwen/text-embedding-v4"]["endpoint"],
-        "https://example.test/updated"
-    );
-    assert_eq!(
-        manifest["index"]["descriptor"]["embeddingConfigs"]["qwen/text-embedding-v4"]["apiKey"],
-        credentials
-    );
-    let runtimes = manifest["index"]["descriptor"]["embeddingConfigs"].clone();
-    fs::write(fixture.root.path().join("empty.txt"), "")
-        .expect("trigger refresh without embedding");
-    let query = fixture.run(&[
-        "--mode",
-        "direct",
-        "--fts",
-        "needle",
-        "--refresh",
-        "wait",
-        "--allow-remote",
-        "--api-key",
-        "temporary-key",
-        "--endpoint",
-        "https://temporary.test/embeddings",
-    ]);
-    assert!(
-        matches!(query.status.code(), Some(0 | 1)),
-        "{}",
-        String::from_utf8_lossy(&query.stderr)
-    );
-    let after = fs::read(fixture.root.path().join(".zvec-grep/manifest.json"))
-        .expect("manifest after refresh");
-    let after: serde_json::Value = serde_json::from_slice(&after).expect("manifest JSON");
-    assert_eq!(after["index"]["descriptor"]["embeddingConfigs"], runtimes);
-    assert!(
-        !serde_json::to_string(&after)
-            .expect("manifest JSON")
-            .contains("temporary-key")
-    );
+    let model = "qwen/text-embedding-v4";
+    let original = "https://example.test/embeddings";
+    let updated = "https://example.test/updated";
+    for mode in ["direct", "server"] {
+        let fixture = Fixture::new();
+        let _cleanup = ServerCleanup(&fixture);
+        if mode == "server" {
+            fixture.success(&[
+                "--server",
+                "on",
+                "--listen",
+                &format!("127.0.0.1:{}", available_port()),
+            ]);
+        }
+        let args = ["--index", "--mode", mode, "--allow-remote"];
+        let index = |flags: &[&str]| fixture.success(&[args.as_slice(), flags].concat());
+        let manifest_path = fixture.root.path().join(".zvec-grep/manifest.json");
+        let read_manifest = || -> serde_json::Value {
+            serde_json::from_slice(&fs::read(&manifest_path).expect("manifest")).expect("JSON")
+        };
+        index(&[
+            "--embedding",
+            model,
+            "--api-key",
+            "test-key",
+            "--endpoint",
+            original,
+        ]);
+        let initial = read_manifest();
+        let saved = &initial["index"]["descriptor"]["embeddingConfigs"][model];
+        assert_eq!(saved["endpoint"], original);
+        let credentials = &saved["apiKey"];
+        assert!(credentials["nonce"].is_string());
+        assert!(credentials["ciphertext"].is_string());
+        assert!(!initial.to_string().contains("test-key"));
+        assert_eq!(
+            fs::read(fixture.root.path().join(".zvec-grep/credentials.key"))
+                .expect("workspace key")
+                .len(),
+            32
+        );
+
+        index(&["--endpoint", original]);
+        let before = read_manifest();
+        assert_eq!(
+            &before["index"]["descriptor"]["embeddingConfigs"][model],
+            saved
+        );
+
+        // Consent to send content does not authorize forwarding the saved key.
+        let denied = fixture.run(&[args.as_slice(), &["--endpoint", updated]].concat());
+        let error = String::from_utf8_lossy(&denied.stderr);
+        assert!(!denied.status.success(), "{mode}");
+        assert!(error.contains("different endpoint"), "{mode}: {error}");
+        assert_eq!(read_manifest(), before, "{mode}");
+
+        index(&["--endpoint", updated, "--api-key", "replacement-key"]);
+        let rotated = read_manifest();
+        let runtimes = &rotated["index"]["descriptor"]["embeddingConfigs"];
+        assert_eq!(runtimes[model]["endpoint"], updated);
+        let replacement = &runtimes[model]["apiKey"];
+        assert!(replacement["nonce"].is_string());
+        assert!(replacement["ciphertext"].is_string());
+        assert_ne!(replacement["ciphertext"], credentials["ciphertext"]);
+        assert!(!rotated.to_string().contains("replacement-key"));
+
+        fs::write(fixture.root.path().join("empty.txt"), "")
+            .expect("trigger refresh without embedding");
+        let query = fixture.run(&[
+            "--mode",
+            mode,
+            "--fts",
+            "needle",
+            "--refresh",
+            "wait",
+            "--allow-remote",
+            "--api-key",
+            "temporary-key",
+            "--endpoint",
+            "https://temporary.test/embeddings",
+        ]);
+        assert!(
+            matches!(query.status.code(), Some(0 | 1)),
+            "{}",
+            String::from_utf8_lossy(&query.stderr)
+        );
+        let after = read_manifest();
+        assert_eq!(&after["index"]["descriptor"]["embeddingConfigs"], runtimes);
+        assert!(!after.to_string().contains("temporary-key"));
+    }
 }
 
 #[test]

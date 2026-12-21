@@ -39,9 +39,8 @@ cached separately.
   Search, status, and automatic refresh checks use this same recovery path;
   unrelated storage failures remain errors.
 - **Compatibility.** `indexVersion` determines index compatibility.
-  Version 4 stores document and code projections in `text` and optional image
-  vectors in `image`. Incompatible indexes require `zg --index --rebuild`.
-  Supply any custom index settings again.
+  The current format is v3, with PDF source mappings. Incompatible indexes
+  require `zg --index --rebuild`. Supply any custom index settings again.
   The rebuild applies new-index defaults to omitted options.
 
 ## Read and write coordination
@@ -83,6 +82,8 @@ requires rebuilding against the destination's actual files.
 
 Explicit indexing API keys are encrypted in the manifest. Inherited environment
 or global credentials and query-only keys are not persisted.
+If the workspace has a saved key, supply `--api-key` again when changing
+`--endpoint`, even when only the URL path changes.
 `credentials.key` must travel with the index; copying the workspace also copies
 access to its saved credentials.
 
