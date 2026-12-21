@@ -128,6 +128,10 @@ pub(super) struct LexicalMatchBuilder {
 }
 
 impl LexicalMatchBuilder {
+    pub(super) fn is_empty(&self) -> bool {
+        self.matches.is_empty()
+    }
+
     pub(super) fn push(
         &mut self,
         range: TextRange,

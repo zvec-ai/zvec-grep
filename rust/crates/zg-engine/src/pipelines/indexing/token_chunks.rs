@@ -1,10 +1,12 @@
 //! Refine extraction ranges before fragment IDs and projections are assigned.
 
+use std::path::Path;
+
 use tokio_util::sync::CancellationToken;
 
 use crate::{
     EngineError,
-    domain::{ByteRange, Content, Range, content_has_value},
+    domain::{ByteRange, Content, ContentKind, Range, content_has_value},
     extraction::{ExtractedEntity, vector_metadata_text},
     models::{IndexChunker, ModelError},
     utils::slice_text,
@@ -18,6 +20,7 @@ pub(super) fn is_indexable(entity: &ExtractedEntity) -> bool {
 /// Limits follow the same flattened fragment order as the storage projections.
 pub(super) fn refine(
     entities: &mut [ExtractedEntity],
+    relative_path: &Path,
     chunker: &dyn IndexChunker,
     max_chars: Option<usize>,
     signal: Option<&CancellationToken>,
@@ -29,7 +32,8 @@ pub(super) fn refine(
                 "Token chunking requires text or code",
             ));
         };
-        let mut prefix = vector_metadata_text(entity.metadata.as_ref(), max_chars);
+        let code_path = (entity.content.kind() == ContentKind::Code).then_some(relative_path);
+        let mut prefix = vector_metadata_text(entity.metadata.as_ref(), code_path, max_chars);
         if !prefix.is_empty() {
             prefix.push('\n');
         }
