@@ -177,8 +177,6 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
         }
         _ => {}
     }
-    let lexical_only = matches!(&plan, CliPlan::Files { .. })
-        || matches!(&plan, CliPlan::Query { request, .. } if request.rg);
     #[cfg(target_os = "macos")]
     if may_initialize_metal(&plan) {
         install_darwin_metal_residency_mitigation()?;
@@ -194,6 +192,7 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
             operation: IndexOperation::Build(options),
             ..
         } => (Some(*output), options.index_dir.clone()),
+        CliPlan::MatchingFiles { .. } => (Some(output_options()), None),
         CliPlan::Query { output, .. }
         | CliPlan::Status { output, .. }
         | CliPlan::Index { output, .. } => (Some(*output), None),
@@ -207,7 +206,7 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
         );
     }
 
-    let result = execute_plan_with_runtime(plan, lexical_only);
+    let result = execute_plan_with_runtime(plan);
     if let Err(error) = &result
         && let Some(output) = error_presentation
         && let Some(report) = engine_error_report(error.as_ref())
@@ -225,10 +224,9 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
     result
 }
 
-fn execute_plan_with_runtime(
-    plan: CliPlan,
-    lexical_only: bool,
-) -> Result<ExitCode, Box<dyn Error>> {
+fn execute_plan_with_runtime(plan: CliPlan) -> Result<ExitCode, Box<dyn Error>> {
+    let lexical_only = matches!(&plan, CliPlan::Files { .. } | CliPlan::MatchingFiles { .. })
+        || matches!(&plan, CliPlan::Query { request, .. } if request.rg);
     // The grep walker owns its search threads; a Tokio worker pool would duplicate them.
     let runtime = if lexical_only {
         Builder::new_current_thread().enable_all().build()?
@@ -284,6 +282,7 @@ fn may_initialize_metal(plan: &CliPlan) -> bool {
             ServerPlan::Stdio(_) | ServerPlan::On(_) | ServerPlan::Off(_) | ServerPlan::Status(_),
         )
         | CliPlan::Files { .. }
+        | CliPlan::MatchingFiles { .. }
         | CliPlan::Relationships { .. }
         | CliPlan::Status { .. }
         | CliPlan::Auth(_)
@@ -318,6 +317,9 @@ fn install_darwin_metal_residency_mitigation() -> io::Result<()> {
 async fn execute_plan(plan: CliPlan) -> Result<ExitCode, Box<dyn Error>> {
     match plan {
         CliPlan::Files { request, null } => return Ok(execute_files(*request, null).await),
+        CliPlan::MatchingFiles { request, null } => {
+            return execute_matching_files(*request, null).await;
+        }
         CliPlan::Relationships {
             direction,
             color,
@@ -472,7 +474,46 @@ async fn execute_files(options: zg_engine::api::files::FilesOptions, null: bool)
             return ExitCode::from(2);
         }
     };
-    for error in &result.errors {
+    write_paths(&result.paths, null, &result.errors)
+}
+
+async fn execute_matching_files(
+    mut request: ContextOptions,
+    null: bool,
+) -> Result<ExitCode, Box<dyn Error>> {
+    let limit = request.limit.take();
+    let engine = ZvecGrep::new();
+    let result = engine.context(request).await;
+    engine.close();
+    let reply = match result {
+        Ok(reply) => reply,
+        Err(error) => {
+            report_error(&error);
+            return Ok(ExitCode::from(2));
+        }
+    };
+    let files = zg_cli::matching_files(&reply, limit);
+    for warning in &files.warnings {
+        report_warning(warning);
+    }
+    if output_options().debug {
+        eprintln!(
+            "Diagnostics: {}",
+            serde_json::to_string(&reply.diagnostics)?
+        );
+    }
+    let errors: Vec<_> = reply
+        .diagnostics
+        .rg
+        .iter()
+        .flat_map(|rg| &rg.missing_paths)
+        .map(|path| format!("Search path not found: {}", path.display()))
+        .collect();
+    Ok(write_paths(&files.paths, null, &errors))
+}
+
+fn write_paths(paths: &[std::path::PathBuf], null: bool, errors: &[String]) -> ExitCode {
+    for error in errors {
         let _ = zg_cli::write_error_message(
             io::stderr().lock(),
             error,
@@ -480,15 +521,13 @@ async fn execute_files(options: zg_engine::api::files::FilesOptions, null: bool)
             zg_cli::stderr_supports_ansi(),
         );
     }
-    if let Err(error) = zg_cli::write_file_paths(io::stdout().lock(), &result.paths, null)
-        && error.kind() != io::ErrorKind::BrokenPipe
-    {
+    if let Err(error) = zg_cli::write_file_paths(zg_cli::stdout(), paths, null) {
         report_error(&error);
         return ExitCode::from(2);
     }
-    if !result.errors.is_empty() {
+    if !errors.is_empty() {
         ExitCode::from(2)
-    } else if result.paths.is_empty() {
+    } else if paths.is_empty() {
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS

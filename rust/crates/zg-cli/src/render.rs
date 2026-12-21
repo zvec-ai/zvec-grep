@@ -629,15 +629,16 @@ without changing the working tree. Paths, globs and file types narrow the search
 Matching: -F, -i/-s/-S, -w/-x, -v, -U, --multiline-dotall, --crlf, -a.
 Bounds: -A/-B/-C, -m/--max-count (per file), -j/--threads (0 = automatic).
 Discovery: -u/-uu/-uuu, --no-ignore-*, --one-file-system, globs and types.
-File listing: --files prints all selected paths without reading their contents;
--0/--null uses NUL separators. No index or daemon is needed in any client mode.
-The list is sorted and has no headings or result limit. Recursive discovery
+File listing: -l/--files-with-matches prints each matching path once.
+--limit counts matching files. --files lists all selected paths without reading
+their contents. Both lists are sorted and support -0/--null for NUL separators.
+No index or daemon is needed in any client mode. Recursive discovery
 skips .git and .zvec-grep; explicit file inputs are still listed.
 --limit is rejected with --files.
-Exit status for --files: 0 = files found, 1 = no files, 2 = discovery error.
+File listing exit status: 0 = files found, 1 = no files, 2 = search or discovery error.
 Patterns preserve whitespace; -e accepts empty patterns and leading "-".
 Unicode BOM decoding is automatic. PCRE2, compressed search, explicit encoding,
-and options that replace rg's output format are not supported.
+and other options that replace rg's output format are not supported.
 
 Environment:
   ZVEC_GREP_MODE         Default client mode: direct, server, or auto

@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use thiserror::Error;
-use zg_engine::api::context::ContextOptions;
+use zg_engine::api::context::{ContextOptions, ContextResult, result::ContextItemStatus};
 
 use crate::parse_byte_size;
 
@@ -31,12 +31,17 @@ pub fn parse_managed_rg_args(args: &[String]) -> Result<ContextOptions, ManagedR
     Ok(parse_rg_args(args, false)?.request)
 }
 
-/// Parsed content-search or metadata-only file-listing arguments.
+/// Parsed managed-ripgrep arguments shared by the CLI and MCP.
 pub struct ParsedRgArgs {
     pub request: ContextOptions,
-    pub files: bool,
-    pub files_with_matches: bool,
-    pub null: bool,
+    pub output: RgOutput,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RgOutput {
+    Matches,
+    Files { null: bool },
+    MatchingFiles { null: bool },
 }
 
 /// Parses managed-ripgrep arguments, optionally allowing file-listing output.
@@ -48,23 +53,6 @@ pub struct ParsedRgArgs {
 pub fn parse_rg_args(
     args: &[String],
     allow_files: bool,
-) -> Result<ParsedRgArgs, ManagedRgArgumentError> {
-    parse_with_file_modes(args, allow_files, false)
-}
-
-/// Parses the scoped MCP dialect, including matching-file output.
-///
-/// # Errors
-///
-/// Returns an error for unsupported flags, conflicting file modes or invalid search arguments.
-pub fn parse_mcp_rg_args(args: &[String]) -> Result<ParsedRgArgs, ManagedRgArgumentError> {
-    parse_with_file_modes(args, true, true)
-}
-
-fn parse_with_file_modes(
-    args: &[String],
-    allow_files: bool,
-    allow_files_with_matches: bool,
 ) -> Result<ParsedRgArgs, ManagedRgArgumentError> {
     let mut request = ContextOptions {
         rg: true,
@@ -83,30 +71,29 @@ fn parse_with_file_modes(
             positionals.push(arg.clone());
         } else if arg == "--" {
             options_finished = true;
-        } else if let Some(long) = arg.strip_prefix("--") {
-            let (name, inline) = long
+        } else if arg.starts_with("--") {
+            let (name, inline) = arg
                 .split_once('=')
-                .map_or((long, None), |(name, value)| (name, Some(value)));
-            let name = format!("--{name}");
-            if takes_value(&name) {
+                .map_or((arg.as_str(), None), |(name, value)| (name, Some(value)));
+            if takes_value(name) {
                 let value = match inline {
                     Some(value) => value.to_owned(),
-                    None => take_value(args, &mut index, &name)?,
+                    None => take_value(args, &mut index, name)?,
                 };
-                apply_value(&name, &value, &mut request)?;
+                apply_value(name, &value, &mut request)?;
             } else if inline.is_some() {
                 return Err(ManagedRgArgumentError::UnsupportedOption(arg.clone()));
             } else {
-                match name.as_str() {
+                match name {
                     "--files" if allow_files => files = true,
-                    "--files-with-matches" if allow_files_with_matches => files_with_matches = true,
+                    "--files-with-matches" if allow_files => files_with_matches = true,
                     "--null" if allow_files => null = true,
-                    _ => apply_switch(&name, &mut request)?,
+                    _ => apply_switch(name, &mut request)?,
                 }
             }
         } else {
             for (offset, flag) in arg.char_indices().skip(1) {
-                if flag == 'l' && allow_files_with_matches {
+                if flag == 'l' && allow_files {
                     files_with_matches = true;
                     continue;
                 }
@@ -121,14 +108,8 @@ fn parse_with_file_modes(
                     request.rg_options.text |= unrestricted >= 3;
                     continue;
                 }
-                let name = short_option(flag).ok_or_else(|| {
-                    let flag = format!("-{flag}");
-                    if is_output_option(&flag) {
-                        ManagedRgArgumentError::OutputOption(flag)
-                    } else {
-                        ManagedRgArgumentError::UnsupportedOption(flag)
-                    }
-                })?;
+                let name =
+                    short_option(flag).ok_or_else(|| unsupported_option(format!("-{flag}")))?;
                 if takes_value(name) {
                     let rest = &arg[offset + flag.len_utf8()..];
                     let value = if rest.is_empty() {
@@ -144,12 +125,21 @@ fn parse_with_file_modes(
         }
         index += 1;
     }
-    if files && files_with_matches {
-        return Err(ManagedRgArgumentError::ConflictingFileModes);
-    }
-    if null && !files {
-        return Err(ManagedRgArgumentError::OutputOption("--null".into()));
-    }
+    let output = match (files, files_with_matches) {
+        (true, true) => return Err(ManagedRgArgumentError::ConflictingFileModes),
+        (true, false) => RgOutput::Files { null },
+        (false, true) => {
+            let options = &mut request.rg_options;
+            options.max_count = Some(options.max_count.map_or(1, |count| count.min(1)));
+            options.before_context = 0;
+            options.after_context = 0;
+            RgOutput::MatchingFiles { null }
+        }
+        (false, false) if null => {
+            return Err(ManagedRgArgumentError::OutputOption("--null".into()));
+        }
+        (false, false) => RgOutput::Matches,
+    };
     if !files && request.queries.is_empty() && request.rg_options.pattern_files.is_empty() {
         if positionals.is_empty() {
             return Err(ManagedRgArgumentError::MissingPattern);
@@ -157,12 +147,39 @@ fn parse_with_file_modes(
         request.query = Some(positionals.remove(0));
     }
     request.rg_paths = positionals.into_iter().map(PathBuf::from).collect();
-    Ok(ParsedRgArgs {
-        request,
-        files,
-        files_with_matches,
-        null,
-    })
+    Ok(ParsedRgArgs { request, output })
+}
+
+pub struct MatchingFiles {
+    pub paths: Vec<PathBuf>,
+    pub warnings: Vec<String>,
+    pub truncated: bool,
+}
+
+/// The engine groups matches by path. Keep its order, including Git tree byte order.
+#[must_use]
+pub fn matching_files(reply: &ContextResult, limit: Option<usize>) -> MatchingFiles {
+    let mut groups = reply
+        .items
+        .chunk_by(|a, b| a.relative_path == b.relative_path);
+    let mut paths = Vec::new();
+    let mut warnings = Vec::new();
+    for group in groups.by_ref().take(limit.unwrap_or(reply.items.len())) {
+        let path = &group[0].relative_path;
+        if group
+            .iter()
+            .any(|item| item.status == ContextItemStatus::PossiblyStale)
+        {
+            warnings.push(format!("{} (status: possibly_stale)", path.display()));
+        }
+        paths.push(path.clone());
+    }
+    warnings.extend(crate::rg_warnings(reply));
+    MatchingFiles {
+        paths,
+        warnings,
+        truncated: groups.next().is_some(),
+    }
 }
 
 /// Extracts the file-selection options used by metadata-only file discovery.
@@ -289,10 +306,7 @@ fn apply_switch(name: &str, request: &mut ContextOptions) -> Result<(), ManagedR
         "--one-file-system" => options.one_file_system = true,
         "--glob-case-insensitive" => options.glob_case_insensitive = true,
         "--no-glob-case-insensitive" => options.glob_case_insensitive = false,
-        name if is_output_option(name) => {
-            return Err(ManagedRgArgumentError::OutputOption(name.to_owned()));
-        }
-        _ => return Err(ManagedRgArgumentError::UnsupportedOption(name.to_owned())),
+        _ => return Err(unsupported_option(name.to_owned())),
     }
     Ok(())
 }
@@ -388,6 +402,14 @@ fn apply_value(
         }
     }
     Ok(())
+}
+
+fn unsupported_option(name: String) -> ManagedRgArgumentError {
+    if is_output_option(&name) {
+        ManagedRgArgumentError::OutputOption(name)
+    } else {
+        ManagedRgArgumentError::UnsupportedOption(name)
+    }
 }
 
 fn is_output_option(value: &str) -> bool {

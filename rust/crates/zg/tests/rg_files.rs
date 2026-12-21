@@ -38,6 +38,60 @@ fn assert_files(output: &Output, expected: &[&str]) {
 }
 
 #[test]
+fn matching_files_count_unique_paths_in_all_modes() -> Result<(), Box<dyn Error>> {
+    let root = TempDir::new()?;
+    fs::write(root.path().join("a.rs"), "needle\nneedle\n")?;
+    fs::write(root.path().join("b.rs"), "needle\n")?;
+    fs::write(root.path().join("c.rs"), "other\n")?;
+    fs::write(root.path().join("d.md"), "needle\n")?;
+    for mode in ["direct", "server", "auto"] {
+        let search = |args: &[&str]| {
+            Command::new(env!("CARGO_BIN_EXE_zg"))
+                .current_dir(root.path())
+                .args(["--mode", mode, "--rg"])
+                .args(args)
+                .output()
+                .expect("run matching file search")
+        };
+        assert_files(
+            &search(&["-nl", "-C1", "-g", "*.rs", "needle", "."]),
+            &["a.rs", "b.rs"],
+        );
+        assert_files(
+            &search(&[
+                "--files-with-matches",
+                "needle",
+                ".",
+                "a.rs",
+                "--limit",
+                "2",
+            ]),
+            &["a.rs", "b.rs"],
+        );
+        let null = search(&["-l0", "-e", "needle", "b.rs"]);
+        assert!(null.status.success(), "{null:?}");
+        assert_eq!(null.stdout, b"b.rs\0");
+        for args in [["-l", "absent"], ["-lm0", "needle"]] {
+            let empty = search(&args);
+            assert_eq!(empty.status.code(), Some(1), "{empty:?}");
+            assert!(
+                empty.stdout.is_empty() && empty.stderr.is_empty(),
+                "{empty:?}"
+            );
+        }
+        let invalid = search(&["-l", "["]);
+        assert_eq!(invalid.status.code(), Some(2), "{invalid:?}");
+        assert!(invalid.stdout.is_empty() && !invalid.stderr.is_empty());
+        let partial = search(&["-l", "needle", "missing", "b.rs"]);
+        assert_eq!(partial.status.code(), Some(2), "{partial:?}");
+        assert_eq!(partial.stdout, b"b.rs\n");
+        assert!(String::from_utf8_lossy(&partial.stderr).contains("missing"));
+    }
+    assert!(!root.path().join(".zvec-grep").exists());
+    Ok(())
+}
+
+#[test]
 fn all_modes_list_all_files_without_content_models_index_or_daemon() -> Result<(), Box<dyn Error>> {
     let root = TempDir::new()?;
     let home = TempDir::new()?;

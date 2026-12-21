@@ -35,7 +35,7 @@ use rmcp::{
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use zg_cli::{ParsedRgArgs, files_options, output_path, parse_mcp_rg_args};
+use zg_cli::{ParsedRgArgs, RgOutput, files_options, output_path, parse_rg_args};
 use zg_engine::{
     EngineError, ErrorReport, ErrorSite, ZvecGrep,
     api::{
@@ -648,7 +648,7 @@ impl ZvecGrepMcpServer {
             .into_request()
             .map_err(|message| ErrorData::invalid_params(message, None))?;
         let mut request = parsed.request;
-        if parsed.files {
+        if let RgOutput::Files { null } = parsed.output {
             let limit = request.limit;
             let mut options = files_options(request);
             return Ok(
@@ -658,39 +658,26 @@ impl ZvecGrepMcpServer {
                 })
                 .await
                 {
-                    Ok(reply) => rg_format::files(&reply, limit, parsed.null),
+                    Ok(reply) => rg_format::files(&reply, limit, null),
                     Err(error) => error_result(&error),
                 },
             );
         }
-        let matching_files_limit = if parsed.files_with_matches {
-            let limit = request.limit.take();
-            let options = &mut request.rg_options;
-            options.max_count = Some(options.max_count.map_or(1, |count| count.min(1)));
-            options.before_context = 0;
-            options.after_context = 0;
-            limit
-        } else {
-            None
+        let matching_files = match parsed.output {
+            RgOutput::MatchingFiles { null } => Some((request.limit.take(), null)),
+            _ => None,
         };
-        Ok(
-            match request::run(&context, |progress, signal| {
-                request.on_progress = progress;
-                request.signal = Some(signal);
-                self.engine.context(request)
-            })
-            .await
-            {
-                Ok(reply) if parsed.files_with_matches => {
-                    CallToolResult::success(vec![ContentBlock::text(rg_format::matching_files(
-                        &reply,
-                        matching_files_limit,
-                    ))])
-                }
-                Ok(reply) => context_result_to_tool_result(&reply),
-                Err(error) => error_result(&error),
-            },
-        )
+        let result = request::run(&context, |progress, signal| {
+            request.on_progress = progress;
+            request.signal = Some(signal);
+            self.engine.context(request)
+        })
+        .await;
+        Ok(match (result, matching_files) {
+            (Ok(reply), Some((limit, null))) => rg_format::matching_files(&reply, limit, null),
+            (Ok(reply), None) => context_result_to_tool_result(&reply),
+            (Err(error), _) => error_result(&error),
+        })
     }
 
     #[tool(
@@ -1926,7 +1913,7 @@ impl RgInput {
         let root = absolute_root(&self.root)?;
         validate_text("command", &self.command, 1, MAX_QUERY_CHARS)?;
         let (args, limit) = parse_rg_command(&self.command)?;
-        let mut parsed = parse_mcp_rg_args(&args).map_err(|error| error.to_string())?;
+        let mut parsed = parse_rg_args(&args, true).map_err(|error| error.to_string())?;
         let request = &mut parsed.request;
         if request.follow {
             return Err(
@@ -1935,7 +1922,7 @@ impl RgInput {
         }
         request.limit = limit;
         validate_scoped_paths(&root, &request.rg_paths, "search path")?;
-        if !parsed.files {
+        if !matches!(parsed.output, RgOutput::Files { .. }) {
             validate_scoped_paths(&root, &request.rg_options.pattern_files, "pattern file")?;
         }
         validate_scoped_paths(&root, &request.ignore_files, "ignore file")?;
@@ -4225,7 +4212,7 @@ mod tests {
         }
         .into_request()
         .expect("managed rg should map");
-        assert!(!request.files);
+        assert_eq!(request.output, zg_cli::RgOutput::Matches);
         let request = request.request;
         assert_eq!(request.root, Some(test_root()));
         assert_eq!(request.query.as_deref(), Some("resident manager"));
@@ -4264,12 +4251,16 @@ mod tests {
             }
             .into_request()
             .expect("file discovery request");
-            assert!(parsed.files);
+            assert_eq!(
+                parsed.output,
+                zg_cli::RgOutput::Files {
+                    null: command.contains("--null") || command.contains("-0")
+                }
+            );
             assert_eq!(parsed.request.root, Some(test_root()));
             assert!(parsed.request.query.is_none());
             if command.contains("src") {
                 assert_eq!(parsed.request.rg_paths, [PathBuf::from("src")]);
-                assert!(parsed.null);
             }
             if command.contains("head") {
                 assert_eq!(parsed.request.limit, Some(2));

@@ -78,8 +78,8 @@ pub use install::{
     write_integration_upgrade_summary,
 };
 pub use managed_rg::{
-    ManagedRgArgumentError, ParsedRgArgs, files_options, parse_managed_rg_args, parse_mcp_rg_args,
-    parse_rg_args,
+    ManagedRgArgumentError, MatchingFiles, ParsedRgArgs, RgOutput, files_options, matching_files,
+    parse_managed_rg_args, parse_rg_args,
 };
 pub use path_lookup::{write_path_lookup_result, write_path_lookup_with_terminals};
 pub use render::{
@@ -662,7 +662,7 @@ impl QueryArgs {
                 .insert(self.values.len() - self.literal_value_count, "--".into());
         }
         let parsed = managed_rg::parse_rg_args(&self.values, true)?;
-        if parsed.files && self.revision.is_some() {
+        if matches!(parsed.output, RgOutput::Files { .. }) && self.revision.is_some() {
             return Err(CliError::FilesWithRevision);
         }
         Ok(parsed)
@@ -841,6 +841,10 @@ pub struct ServerStatusArgs {
 pub enum CliPlan {
     Files {
         request: Box<FilesOptions>,
+        null: bool,
+    },
+    MatchingFiles {
+        request: Box<ContextOptions>,
         null: bool,
     },
     Relationships {
@@ -1644,12 +1648,10 @@ fn query_plan(mut args: QueryArgs, current_dir: PathBuf) -> Result<CliPlan, CliE
     let path_lookup = uses_path_lookup(&args);
     let home = args.home.clone();
     let output = args.output_options();
-    let mut files = false;
-    let mut null = false;
+    let mut rg_output = RgOutput::Matches;
     let mut request = if args.rg {
         let parsed = args.parse_rg_query()?;
-        files = parsed.files;
-        null = parsed.null;
+        rg_output = parsed.output;
         parsed.request
     } else {
         let positional_query = args.positional_query_parts().collect::<Vec<_>>().join(" ");
@@ -1718,23 +1720,25 @@ fn query_plan(mut args: QueryArgs, current_dir: PathBuf) -> Result<CliPlan, CliE
         .into_iter()
         .map(|path| resolve_from(request.root.as_deref().expect("query root"), Some(&path)))
         .collect();
-    if files {
-        if args.limit.is_some() {
-            return Err(CliError::FilesWithLimit);
-        }
-        return Ok(CliPlan::Files {
+    match rg_output {
+        RgOutput::Files { .. } if args.limit.is_some() => Err(CliError::FilesWithLimit),
+        RgOutput::Files { null } => Ok(CliPlan::Files {
             request: Box::new(managed_rg::files_options(request)),
             null,
-        });
+        }),
+        RgOutput::MatchingFiles { null } => Ok(CliPlan::MatchingFiles {
+            request: Box::new(request),
+            null,
+        }),
+        RgOutput::Matches => Ok(CliPlan::Query {
+            mode,
+            home,
+            request: Box::new(request),
+            path_lookup,
+            prompt_for_missing_index: std::io::stdin().is_terminal() && stderr_supports_ansi(),
+            output,
+        }),
     }
-    Ok(CliPlan::Query {
-        mode,
-        home,
-        request: Box::new(request),
-        path_lookup,
-        prompt_for_missing_index: std::io::stdin().is_terminal() && stderr_supports_ansi(),
-        output,
-    })
 }
 
 fn uses_path_lookup(args: &QueryArgs) -> bool {
@@ -2138,6 +2142,8 @@ mod tests {
             vec!["zg", "--files"],
             vec!["zg", "--rg", "--files", "--limit", "1"],
             vec!["zg", "--rg", "--null", "needle"],
+            vec!["zg", "--rg", "--files", "-l", "needle"],
+            vec!["zg", "--rg", "--files-with-matches"],
             vec!["zg", "--rg", "--files", "--hybrid", "query"],
             vec!["zg", "--rg", "--files", "--refresh", "wait"],
             vec!["zg", "--rg", "--files", "--check-workspace"],

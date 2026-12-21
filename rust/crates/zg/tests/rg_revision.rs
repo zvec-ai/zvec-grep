@@ -128,6 +128,10 @@ fn revision_and_context_ignore_checkout_changes_in_both_modes() -> Result<(), Bo
 
     for mode in ["direct", "server"] {
         assert_eq!(
+            repo.search(mode, "HEAD^", &["-l", "needle"]),
+            "removed.txt\nsource.txt\n"
+        );
+        assert_eq!(
             repo.search(mode, "HEAD^", &["-C1", "-F", "needle"]),
             "removed.txt\n  1: needle gone\n\nsource.txt\n  1: before\nneedle old\nafter \t\n"
         );
@@ -223,6 +227,8 @@ fn parallel_queries_keep_git_order_per_file_limits_and_unique_paths() -> Result<
     repo.commit("paths");
     let expected = rows.join("\n");
     for (mode, threads) in [("direct", "-j1"), ("server", "-j4")] {
+        let first = [threads, "-l", "--limit", "1", "Needle", "src"];
+        assert_eq!(repo.search(mode, "HEAD", &first), "src/deep.rs\n");
         let output = repo
             .zg(mode)
             .args([

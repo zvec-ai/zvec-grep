@@ -10,16 +10,23 @@ use zg_engine::api::{
     files::FilesResult,
 };
 
+const FILES_TRUNCATED: &str = "More files were omitted by the explicit output bound. Remove or increase the trailing `head` bound to see them.";
+
+fn path_list(paths: &[std::path::PathBuf], separator: char) -> ContentBlock {
+    let mut text = String::new();
+    for path in paths {
+        text.push_str(&path.to_string_lossy());
+        text.push(separator);
+    }
+    ContentBlock::text(text)
+}
+
 pub(crate) fn files(reply: &FilesResult, limit: Option<usize>, null: bool) -> CallToolResult {
     let count = limit.unwrap_or(reply.paths.len()).min(reply.paths.len());
-    let mut paths = String::new();
-    for path in &reply.paths[..count] {
-        paths.push_str(&path.to_string_lossy());
-        paths.push(if null { '\0' } else { '\n' });
-    }
-    let mut content = vec![ContentBlock::text(paths)];
+    let separator = if null { '\0' } else { '\n' };
+    let mut content = vec![path_list(&reply.paths[..count], separator)];
     if count < reply.paths.len() {
-        content.push(ContentBlock::text("More files were omitted by the explicit output bound. Remove or increase the trailing `head` bound to see them."));
+        content.push(ContentBlock::text(FILES_TRUNCATED));
     }
     content.extend(
         reply
@@ -34,32 +41,31 @@ pub(crate) fn files(reply: &FilesResult, limit: Option<usize>, null: bool) -> Ca
     }
 }
 
-pub(crate) fn matching_files(reply: &ContextResult, limit: Option<usize>) -> String {
-    let mut paths = BTreeMap::new();
-    for item in &reply.items {
-        *paths.entry(&item.relative_path).or_insert(false) |=
-            item.status == ContextItemStatus::PossiblyStale;
-    }
-    let count = limit.unwrap_or(paths.len());
-    let truncated = count < paths.len();
+pub(crate) fn matching_files(
+    reply: &ContextResult,
+    limit: Option<usize>,
+    null: bool,
+) -> CallToolResult {
+    let files = zg_cli::matching_files(reply, limit);
     let mut lines = Vec::new();
-    let mut warnings = Vec::new();
-    for (path, stale) in paths.into_iter().take(count) {
-        let path = path.display().to_string();
-        if stale {
-            warnings.push(format!("Warning: {path} (status: possibly_stale)"));
-        }
-        lines.push(path);
-    }
-    if lines.is_empty() {
+    let mut content = Vec::new();
+    if null {
+        content.push(path_list(&files.paths, '\0'));
+    } else if files.paths.is_empty() {
         lines.push(empty_result(reply).to_owned());
+    } else {
+        lines.extend(files.paths.iter().map(|path| path.display().to_string()));
     }
-    if truncated {
-        lines.push("More files were omitted by the explicit output bound. Remove or increase the trailing `head` bound to see them.".to_owned());
+    if files.truncated {
+        lines.push(FILES_TRUNCATED.to_owned());
     }
-    lines.extend(warnings);
-    lines.extend(zg_cli::rg_warnings(reply).map(|warning| format!("Warning: {warning}")));
-    lines.join("\n")
+    for warning in files.warnings {
+        lines.push(format!("Warning: {warning}"));
+    }
+    if !lines.is_empty() {
+        content.push(ContentBlock::text(lines.join("\n")));
+    }
+    CallToolResult::success(content)
 }
 
 fn empty_result(reply: &ContextResult) -> &'static str {
@@ -226,6 +232,9 @@ mod tests {
             std::fs::write(directory.path().join("miss.txt"), "unrelated\n").expect("non-match");
             for (command, expected, truncated) in [
                 ("rg -nl needle .", "notes.md\nsource.rs", false),
+                ("rg -l --null needle .", "notes.md\0source.rs\0", false),
+                ("rg -l needle . notes.md | head -2", "notes.md\nsource.rs", false),
+                ("rg -lm0 needle .", "No matches.", false),
                 ("rg --files-with-matches needle . | head -1", "notes.md", true),
                 ("rg -l absent .", "No matches.", false),
             ] {
@@ -407,16 +416,25 @@ mod tests {
         let mut fresh = result.items[0].clone();
         fresh.relative_path = "guide.pdf".into();
         result.items[0].status = ContextItemStatus::PossiblyStale;
-        result.items.push(fresh);
         result.items.push(result.items[0].clone());
+        result.items.insert(0, fresh);
 
+        let all = matching_files(&result, None, false);
         assert_eq!(
-            matching_files(&result, None),
+            all.content[0].as_text().expect("paths").text,
             "guide.pdf\nmanual.pdf\nWarning: manual.pdf (status: possibly_stale)"
         );
-        let limited = matching_files(&result, Some(1));
+        let limited = matching_files(&result, Some(1), false);
+        let limited = &limited.content[0].as_text().expect("paths").text;
         assert!(limited.starts_with("guide.pdf\nMore files were omitted"));
         assert!(!limited.contains("possibly_stale"));
+        let null = matching_files(&result, None, true);
+        assert_eq!(
+            null.content[0].as_text().expect("paths").text,
+            "guide.pdf\0manual.pdf\0"
+        );
+        let warning = &null.content[1].as_text().expect("warning").text;
+        assert!(warning.contains("possibly_stale"));
     }
 
     #[test]

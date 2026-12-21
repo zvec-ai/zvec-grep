@@ -57,13 +57,14 @@ fn unreadable_index_warns_without_blocking_raw_pdf_search() -> Result<(), Box<dy
     fs::create_dir(root.path().join(".zvec-grep"))?;
     fs::write(root.path().join(".zvec-grep/manifest.json"), "not json")?;
     fs::write(root.path().join("raw.pdf"), "%PDF-1.7\nrecovery")?;
-    let output = Command::new(env!("CARGO_BIN_EXE_zg"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_zg"));
+    command
         .current_dir(root.path())
         .env("ZVEC_GREP_HOME", home.path())
         .args([
             "--mode", "direct", "--color", "never", "--rg", "-F", "recovery",
-        ])
-        .output()?;
+        ]);
+    let output = command.output()?;
     assert!(output.status.success(), "{output:?}");
     let stdout = String::from_utf8(output.stdout)?;
     let stderr = String::from_utf8(output.stderr)?;
@@ -78,5 +79,10 @@ fn unreadable_index_warns_without_blocking_raw_pdf_search() -> Result<(), Box<dy
     );
     assert!(stderr.contains("manifest"), "{stderr}");
     assert!(!stderr.contains("possibly_stale"), "{stderr}");
+
+    let paths = command.arg("-l0").output()?;
+    assert!(paths.status.success(), "{paths:?}");
+    assert_eq!(paths.stdout, b"raw.pdf\0");
+    assert!(String::from_utf8(paths.stderr)?.contains("Warning: Cannot read extraction index"));
     Ok(())
 }
