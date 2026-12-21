@@ -1,6 +1,5 @@
 export const PILOT_PROTOCOL = "retrieval-pilots-mcp-full-v1";
 export const PILOT_PREVIEW = "full";
-export const AACR_LOOKUP_CONTROLS = ["Q09", "Q213"];
 export const PILOT_QA_SCORING = Object.freeze({
   version: 2,
   entity_match: "contains",
@@ -84,30 +83,6 @@ export const PILOT_SUITES = {
         "Quarry's function-level positives are projected to unique files.",
         "These are pilot file metrics, not the official Quarry function recall.",
       ].join(" "),
-    },
-  },
-  aacr: {
-    suite: "aacr",
-    goldVersion: 2,
-    lockFile: "aacr.json",
-    taskCount: 10,
-    model: "local/potion-code-16m-v2",
-    targetKind: "positive_units",
-    breakdownBy: "repository",
-    indexTimeoutMinutes: 60,
-    fileExtensions: {
-      PHP: "php",
-      Rust: "rs",
-      Python: "py",
-      C: "c",
-      Go: "go",
-      Java: "java",
-    },
-    report: {
-      comparison: "AACR traces",
-      title: "AACR search traces",
-      overview: "AACR / natural code-review searches",
-      note: "Semantic diagnostics use source-reviewed AI labels. Q09 and Q213 are reported separately as exact-lookup controls.",
     },
   },
 };

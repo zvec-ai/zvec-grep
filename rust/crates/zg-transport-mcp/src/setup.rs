@@ -39,6 +39,11 @@ use crate::{
 #[derive(Clone)]
 pub(crate) struct SetupCall(pub(crate) CallToolRequestParams);
 
+fn has_published_manifest(root: &Path) -> bool {
+    zg_engine::workspace_location::resolve(root)
+        .is_ok_and(|storage| storage.join("manifest.json").is_file())
+}
+
 pub(crate) fn is_setup_state(request: &CallToolRequestParams) -> bool {
     request
         .request_state
@@ -127,7 +132,7 @@ impl SetupState {
             requested
                 .ancestors()
                 .find(|root| {
-                    !root.join(".zvec-grep/manifest.json").is_file()
+                    !has_published_manifest(root)
                         && provider.runtime_snapshot(root).is_some_and(|snapshot| {
                             matches!(
                                 snapshot.job_state,
@@ -140,7 +145,7 @@ impl SetupState {
         if requested
             .ancestors()
             .take_while(|path| *path != root)
-            .any(|path| path.join(".zvec-grep/manifest.json").is_file())
+            .any(has_published_manifest)
         {
             return None;
         }
