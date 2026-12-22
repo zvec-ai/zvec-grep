@@ -4,8 +4,9 @@ These pilots use the Rust public MCP search route. They run independently of
 the frozen SWE-QA20 suite and report File metrics and diagnostic Entity metrics.
 
 `config.mjs` is the editable registry for pilot suite metadata: lock filename,
-expected query count, embedding model, gold projection, report labels, optional
-breakdown, and index timeout. PR comparison titles come from its
+expected query count, embedding model, optional FTS language preset (`zh` for
+DuRetrieval; omitted/default otherwise), gold projection, report labels,
+optional breakdown, and index timeout. PR comparison titles come from its
 `report.comparison` field. Quarry's indexed language extensions live there
 too. Original queries, relevance labels, corpus revisions, and source hashes
 remain in the pinned `data/*.json` files. Adding a pilot still requires a
@@ -38,10 +39,6 @@ runner and combined report free of repeated suite-specific constants.
   queries, qrels and target IDs. This is a ten-query pilot on the C-MTEB corpus
   subset, not a score on DuReader's original full 8.09-million-passage corpus.
 
-- **AACR search traces** use 10 queries from seven pinned PR snapshots, with
-  eight semantic diagnostics and two separately reported exact-lookup controls. See
-  [inputs, source-review scope and reproduction](AACR.md).
-
 Each suite uses its own specified embedding model. The MCP requests use the
 same fixed mode order (hybrid, fts, vector), explicit `preview: "full"`,
 `limit: 10`, no agent, and five calls per query; all five results supply quality and stability, while the fifth
@@ -58,7 +55,7 @@ overall nDCG, while these pilots use a query average. Absolute scores across
 suites do not share a corpus or relevance definition.
 
 Indexed Entity and Fragment totals sum the independently built corpus indexes:
-six for BEIR, one for DuRetrieval, twenty for Quarry and seven for AACR. Shared content across
+six for BEIR, one for DuRetrieval and twenty for Quarry. Shared content across
 separate indexes is counted in each index; modes and repeated calls do not
 multiply counts. The JSON retains each index's counts. Missing counts remain
 N/A, including Fragment counts from older candidates that did not expose them.
@@ -74,21 +71,21 @@ Full preview displays each retrieved Entity's complete content; short preview
 displays excerpts. Preserve earlier default-short artifacts and use their
 matching scorer for review.
 
-The five code/text suites use the same public response parser. It tolerates one empty
+The four code/text suites use the same public response parser. It tolerates one empty
 trailing source line immediately after a result's public range, matching the
 Rust MCP presentation of files ending in a newline. Nonempty or further
 out-of-range source lines are still rejected.
 
-After one shared Rust package build, SWE-QA20, BEIR, DuRetrieval, Quarry and AACR
+After one shared Rust package build, SWE-QA20, BEIR, DuRetrieval and Quarry
 run alongside the [complete ViDoRe v3 HR PDF suite](../pdf/hr/README.md)
-in six parallel suite jobs. BEIR, DuRetrieval and PDF use
-`local/bekko-256-int8`; the three code suites use
+in five parallel suite jobs. BEIR, DuRetrieval and PDF use
+`local/bekko-256-int8`; the two code suites use
 `local/potion-code-16m-v2`. These configured models are the default `local`
-workflow choice. The optional `remote` choice overrides all six suites with
+workflow choice. The optional `remote` choice overrides all five suites with
 `qwen/qwen3.7-text-embedding` without changing the pinned dataset files. Each
 job publishes its own aggregate metrics and
 per-question results, including failed questions. The final `Retrieval results`
-job publishes one page with all six suite sections, even if a suite fails.
+job publishes one page with all five suite sections, even if a suite fails.
 
 BEIR and DuRetrieval's Parquet readers are pinned in separate requirements
 files and installed only in their CI jobs. A local run needs the corresponding
@@ -98,9 +95,9 @@ original query/qrel records are checked in.
 
 ## Gold and scoring
 
-All four pilots support the opt-in [Gold stage diagnostic](../README.md#gold-coverage-by-retrieval-stage).
+All three pilots support the opt-in [Gold stage diagnostic](../README.md#gold-coverage-by-retrieval-stage).
 Add `--gold-stages` to the local `expansion/run.mjs` command with `--suite beir`,
-`--suite duretrieval`, `--suite quarry`, or `--suite aacr`.
+`--suite duretrieval`, or `--suite quarry`.
 The shared runner receives captures through MCP response metadata and matches
 them against each suite's verified File and Entity targets. New suites reuse
 this path after preparing their corpus and Gold; ZG has no suite-specific
@@ -111,11 +108,6 @@ capture or scoring rules.
 | BEIR | Original positive document qrels | Original SciFact evidence sentences where available, LLM-annotated evidence spans for NFCorpus and FiQA, and the paired ArguAna argument body |
 | DuRetrieval | Original positive passage qrels | LLM-annotated answer spans within the published passages |
 | Quarry | Unique paths of original positive units | Original function ranges on the pinned preimage, with indentation and separators outside the function excluded |
-| AACR | Reviewed semantic File targets. Q09 and Q213 are reported separately. | Reviewed semantic Entity targets. Q09 has one two-span target; Q213 has one function target. |
-
-AACR is scored with the same File and Entity rules as the other suites. Its
-eight semantic queries feed the aggregate means. The exact-lookup controls
-Q09 and Q213 are reported separately.
 
 ZG's [Gold manifests](gold/) are assembled, annotated, and checked with LLM
 assistance against the pinned data above. Entity scores are diagnostic, not
@@ -128,11 +120,8 @@ rules; manifest hashes and Git commits identify each generated Gold version.
 Unresolved targets do not enter Entity scoring. A case without any established
 Entity target remains unscored.
 
-Each suite has one Gold manifest, `gold/<suite>.json`, the only Gold file the
-runner reads. Authored suites also keep `gold/<suite>-review.json` (review scope)
-and `gold/<suite>-source-licenses.json` (licenses of quoted sources) beside it;
-they stay outside the manifest because its whole-file hash is the Gold identity
-bound into reports.
+Each pilot reads its Gold manifest from `gold/<suite>.json`. Reports record the
+whole-file hash as the Gold identity.
 
 BEIR writes a title and a blank line before the body. DuRetrieval writes the
 unchanged passage. The runner checks these materialized bytes before indexing.

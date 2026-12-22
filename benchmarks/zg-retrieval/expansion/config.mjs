@@ -1,6 +1,5 @@
 export const PILOT_PROTOCOL = "retrieval-pilots-mcp-full-v1";
 export const PILOT_PREVIEW = "full";
-export const AACR_LOOKUP_CONTROLS = ["Q09", "Q213"];
 export const PILOT_QA_SCORING = Object.freeze({
   version: 2,
   entity_match: "contains",
@@ -14,7 +13,8 @@ export const PILOT_FILE_RECALL_METRICS = [1, 5, 10].map(
 // Suite metadata lives here; original queries, gold labels, and source hashes
 // remain in the corresponding data/*.json lock files.
 // targetKind selects document qrels or unique source-file paths; a null
-// breakdownBy omits the grouped score table.
+// breakdownBy omits the grouped score table; a null ftsLang preserves zg's
+// default FTS settings instead of passing --fts-lang.
 export const PILOT_SUITES = {
   beir: {
     suite: "beir20",
@@ -22,6 +22,7 @@ export const PILOT_SUITES = {
     lockFile: "beir20.json",
     taskCount: 20,
     model: "local/bekko-256-int8",
+    ftsLang: null,
     targetKind: "qrels",
     breakdownBy: "dataset",
     indexTimeoutMinutes: 180,
@@ -43,6 +44,7 @@ export const PILOT_SUITES = {
     lockFile: "duretrieval10.json",
     taskCount: 10,
     model: "local/bekko-256-int8",
+    ftsLang: "zh",
     targetKind: "qrels",
     breakdownBy: null,
     indexTimeoutMinutes: 300,
@@ -63,6 +65,7 @@ export const PILOT_SUITES = {
     lockFile: "quarry20.json",
     taskCount: 20,
     model: "local/potion-code-16m-v2",
+    ftsLang: null,
     targetKind: "positive_units",
     breakdownBy: "language",
     indexTimeoutMinutes: 40,
@@ -84,30 +87,6 @@ export const PILOT_SUITES = {
         "Quarry's function-level positives are projected to unique files.",
         "These are pilot file metrics, not the official Quarry function recall.",
       ].join(" "),
-    },
-  },
-  aacr: {
-    suite: "aacr",
-    goldVersion: 2,
-    lockFile: "aacr.json",
-    taskCount: 10,
-    model: "local/potion-code-16m-v2",
-    targetKind: "positive_units",
-    breakdownBy: "repository",
-    indexTimeoutMinutes: 60,
-    fileExtensions: {
-      PHP: "php",
-      Rust: "rs",
-      Python: "py",
-      C: "c",
-      Go: "go",
-      Java: "java",
-    },
-    report: {
-      comparison: "AACR traces",
-      title: "AACR search traces",
-      overview: "AACR / natural code-review searches",
-      note: "Semantic diagnostics use source-reviewed AI labels. Q09 and Q213 are reported separately as exact-lookup controls.",
     },
   },
 };

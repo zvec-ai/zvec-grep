@@ -157,6 +157,13 @@ fn write_rg_context_result(
         writeln!(writer, "{}", heading("No matches.".into()))?;
         return Ok(());
     }
+    // Git matches already exclude LF. Keep every other byte,
+    // including whitespace in the match or the final line of a context window.
+    let revision = result
+        .diagnostics
+        .rg
+        .as_ref()
+        .is_some_and(|rg| rg.revision.is_some());
     let mut previous_path: Option<&Path> = None;
     for item in &result.items {
         if previous_path != Some(item.relative_path.as_path()) {
@@ -166,7 +173,7 @@ fn write_rg_context_result(
             writeln!(
                 writer,
                 "{}",
-                heading(output_path(&item.relative_path).display().to_string())
+                heading(rg_path_heading(&item.relative_path, revision))
             )?;
             previous_path = Some(item.relative_path.as_path());
         }
@@ -174,7 +181,11 @@ fn write_rg_context_result(
             write_pdf_rg_preview(&mut writer, item, color)?;
             continue;
         }
-        let content = item.content.trim_end();
+        let content = if revision {
+            item.content.as_str()
+        } else {
+            item.content.trim_end()
+        };
         let content = if color {
             highlight_ranges(content, lexical_content_ranges(item))
         } else {
@@ -187,6 +198,21 @@ fn write_rg_context_result(
         }
     }
     Ok(())
+}
+
+/// Escape invalid bytes in revision headings so different Git names remain distinct.
+#[must_use]
+pub fn rg_path_heading(path: &Path, revision: bool) -> String {
+    let path = output_path(path);
+    if !revision {
+        return path.display().to_string();
+    }
+    // Reserve the opening quote for escaped paths, even when a real
+    // filename happens to look exactly like an escaped heading.
+    match path.to_str() {
+        Some(text) if !text.starts_with('"') => text.to_owned(),
+        _ => format!("\"{}\"", path.as_os_str().as_encoded_bytes().escape_ascii()),
+    }
 }
 
 /// Writes one PDF lexical entity's fields and selected context windows.
@@ -293,14 +319,21 @@ pub(crate) fn write_unindexed_warning(
     Ok(())
 }
 
-/// Search fallback diagnostics shared by terminal and MCP presentation.
+/// Search warnings shared by terminal and MCP presentation.
 pub fn rg_warnings(result: &ContextResult) -> impl Iterator<Item = String> + '_ {
     result.diagnostics.rg.iter().flat_map(|rg| {
         let unavailable = (!rg.unindexed_files.is_empty()).then(|| format!(
             "searching {} files as raw content because no usable extraction index is available; run `zg --index` in their workspace to search extracted text.",
             rg.unindexed_files.len()
         ));
-        unavailable.into_iter().chain(rg.index_warnings.iter().cloned())
+        let skipped = rg.skipped_non_utf8_paths.map(|count| {
+            let noun = if count.get() == 1 { "path" } else { "paths" };
+            format!("skipped {count} Git {noun} because this platform cannot represent non-UTF-8 names.")
+        });
+        unavailable
+            .into_iter()
+            .chain(rg.index_warnings.iter().cloned())
+            .chain(skipped)
     })
 }
 
@@ -437,7 +470,7 @@ const MAIN_HELP_BODY: &str = r#"Usage:
 
 Search:
   <query>        Search indexed context (no command prefix)
-  --rg           Run managed ripgrep
+  --rg           Run managed ripgrep on working files or a Git revision
 
 Relationships:
   --callers      Show incoming call sites for a symbol
@@ -463,6 +496,7 @@ Examples:
   zg "where authentication is validated"
   zg --fts "AuthService"
   zg --rg -F "AuthService" src
+  zg --rg --rev HEAD -Fi "AuthService" src
   zg --rg --files src -g '*.ts'
   zg --index --embedding local/potion-code-16m-v2
   zg --status
@@ -510,6 +544,7 @@ const SEARCH_HELP: &str = r#"Usage:
   zg <query> [options]
   zg --hybrid <query> --fts <query> --vector <query> [--fuse]
   zg --rg [rg-options] <pattern> [path...]
+  zg --rg --rev <rev> [rg-options] <pattern> [path...]
   zg --rg --files [discovery-options] [path...]
 
 Search routes:
@@ -585,6 +620,12 @@ File filters:
   --prefer-symbol                   Prefer exact indexed symbols
 
 Managed --rg uses the embedded Rust regex engine (--engine default).
+By default --rg searches current files, including uncommitted changes.
+At a Git repository root, use --rev <rev> to search the regular files tracked
+at a commit, including hidden and ignored files. All modes read local Git objects
+without changing the working tree. Paths, globs and file types narrow the search.
+--rev conflicts with --files, --follow, --ignore-file and modification time filters.
+
 Matching: -F, -i/-s/-S, -w/-x, -v, -U, --multiline-dotall, --crlf, -a.
 Bounds: -A/-B/-C, -m/--max-count (per file), -j/--threads (0 = automatic).
 Discovery: -u/-uu/-uuu, --no-ignore-*, --one-file-system, globs and types.
@@ -1201,6 +1242,18 @@ mod output_tests {
             external_output.contains(&expected_command),
             "{external_output}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn revision_headings_distinguish_escaped_bytes_from_literal_names() {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+        let raw = Path::new(OsStr::from_bytes(b"file-\xff"));
+        let escaped = rg_path_heading(raw, true);
+        assert_eq!(escaped, "\"file-\\xff\"");
+        let literal = Path::new(&escaped);
+        assert_ne!(rg_path_heading(literal, true), escaped);
+        assert_eq!(rg_path_heading(literal, false), escaped);
     }
 
     #[cfg(unix)]

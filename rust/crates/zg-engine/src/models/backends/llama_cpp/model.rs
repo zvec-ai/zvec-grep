@@ -41,6 +41,7 @@ use crate::models::{
         ModelError, input_text, validate_inputs, validate_result,
     },
 };
+use crate::utils::replace_nul_with_space;
 
 mod policy;
 use crate::models::runtime::llama_config::LlamaResources;
@@ -344,18 +345,7 @@ impl EmbeddingModel for LlamaCppEmbeddingModel {
     ) -> Result<EmbeddingResult, ModelError> {
         validate_inputs(&self.info, inputs)?;
         check_cancelled(options.signal.as_ref())?;
-        let texts = inputs
-            .iter()
-            .map(|input| {
-                let text = input_text(input)?;
-                if text.contains('\0') {
-                    return Err(ModelError::invalid_argument(
-                        "llama.cpp embedding input must not contain NUL bytes",
-                    ));
-                }
-                Ok(format_text(&text, options.purpose, self.entry.format))
-            })
-            .collect::<Result<Vec<_>, ModelError>>()?;
+        let texts = format_inputs(inputs, options.purpose, self.entry.format)?;
         let model = self
             .ensure_loaded(
                 options.on_progress.clone(),
@@ -805,13 +795,25 @@ fn lock_llama_mutex<T>(mutex: &StdMutex<T>) -> StdMutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+fn format_inputs(
+    inputs: &[Vec<Content>],
+    purpose: EmbeddingPurpose,
+    format: &str,
+) -> Result<Vec<String>, ModelError> {
+    inputs
+        .iter()
+        .map(|input| Ok(format_text(&input_text(input)?, purpose, format)))
+        .collect()
+}
+
 fn format_text(text: &str, purpose: EmbeddingPurpose, format: &str) -> String {
+    let text = replace_nul_with_space(text);
     if format == "qwen3" {
         return match purpose {
             EmbeddingPurpose::Query => {
                 format!("Instruct: Retrieve relevant documents for the given query\nQuery: {text}")
             }
-            EmbeddingPurpose::Document => text.to_owned(),
+            EmbeddingPurpose::Document => text.into_owned(),
         };
     }
     match purpose {

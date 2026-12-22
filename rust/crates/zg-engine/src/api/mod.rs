@@ -4,5 +4,6 @@ pub mod context;
 pub mod files;
 pub mod index;
 pub mod info;
+mod native_path;
 pub mod paths;
 pub mod relationships;

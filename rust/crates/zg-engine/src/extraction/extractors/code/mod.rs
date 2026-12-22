@@ -29,8 +29,8 @@ use self::graph::{
 };
 use super::plain_text::extract_plain_text_entities;
 use crate::extraction::{
-    ChunkOptions, ExtractedEntity, ExtractionOutput, TextSource, chunk_options_for_metadata,
-    chunking::text_fragments,
+    ChunkOptions, ExtractedEntity, ExtractionOutput, TextSource,
+    chunk_options_for_metadata_with_path, chunking::text_fragments,
 };
 
 const DEFAULT_CODE_CHUNK_CHARS: usize = 3_600;
@@ -88,7 +88,7 @@ fn extract_code(
         let fragments = extract_script_blocks(source, max_chars, overlap_chars)?;
         return if fragments.is_empty() {
             Ok(ExtractionOutput {
-                fragments: extract_plain_text_entities(source.text, max_chars, overlap_chars),
+                fragments: extract_plain_code_entities(source, max_chars, overlap_chars),
                 graph: None,
             })
         } else {
@@ -258,7 +258,7 @@ fn assemble_output(
             .then(|| partition_walk(graph_context, entity_heads))
             .filter(|graph| !graph.directives.is_empty());
         return ExtractionOutput {
-            fragments: extract_plain_text_entities(source.text, max_chars, overlap_chars),
+            fragments: extract_plain_code_entities(source, max_chars, overlap_chars),
             graph: partitioned,
         };
     }
@@ -309,6 +309,24 @@ fn resolve_options(options: ChunkOptions) -> Result<(usize, usize), EngineError>
     Ok((max_chars, overlap_chars))
 }
 
+/// Reserves space for the `file:` prefix before slicing metadata-free code text.
+fn plain_code_chunk_options(
+    source: &TextSource,
+    max_chars: usize,
+    overlap_chars: usize,
+) -> (usize, usize) {
+    chunk_options_for_metadata_with_path(max_chars, overlap_chars, None, Some(source.relative_path))
+}
+
+fn extract_plain_code_entities(
+    source: &TextSource,
+    max_chars: usize,
+    overlap_chars: usize,
+) -> Vec<ExtractedEntity> {
+    let (content_max, content_overlap) = plain_code_chunk_options(source, max_chars, overlap_chars);
+    extract_plain_text_entities(source.text, content_max, content_overlap)
+}
+
 /// What a file no adapter parses still yields: its text, chunked, and no
 /// graph. Nothing was walked, so there are no edges to partition.
 fn fallback_output(
@@ -317,7 +335,7 @@ fn fallback_output(
     overlap_chars: usize,
 ) -> ExtractionOutput {
     ExtractionOutput {
-        fragments: extract_plain_text_entities(source.text, max_chars, overlap_chars),
+        fragments: extract_plain_code_entities(source, max_chars, overlap_chars),
         graph: None,
     }
 }
@@ -1029,8 +1047,12 @@ fn append_entity(
     output: &mut Vec<ExtractedEntity>,
 ) {
     let metadata = code_entity_metadata(entity);
-    let (content_max, content_overlap) =
-        chunk_options_for_metadata(max_chars, overlap_chars, Some(&metadata));
+    let (content_max, content_overlap) = chunk_options_for_metadata_with_path(
+        max_chars,
+        overlap_chars,
+        Some(&metadata),
+        Some(source.relative_path),
+    );
     let range = TextRange::from_coordinates(
         entity.node.start_byte(),
         entity.end_node.end_byte(),
@@ -1140,6 +1162,7 @@ fn append_code_gaps(
         return;
     }
 
+    let (gap_max, gap_overlap) = plain_code_chunk_options(source, max_chars, overlap_chars);
     let line_offsets = line_byte_offsets(source.text);
     for (start, end) in gaps {
         let gap = &source.text[start..end];
@@ -1148,7 +1171,7 @@ fn append_code_gaps(
             continue;
         }
         let text_start = start + (gap.len() - gap.trim_start().len());
-        let chunks = extract_plain_text_entities(text, max_chars, overlap_chars);
+        let chunks = extract_plain_text_entities(text, gap_max, gap_overlap);
         let remapped = remap_script_block_entities(source, chunks, &line_offsets, text_start);
         output.extend(remapped);
     }
