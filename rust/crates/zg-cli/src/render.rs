@@ -524,7 +524,7 @@ const DEFINITION_HELP: &str = r"Usage:
 
 Use name, scope::name, scope.name, or ::name for top-level definitions.
 Reads an existing index without graph access or refresh. With no index, uses
-embedded grep and parses up to 128 matching code files (1 MiB each).
+embedded grep and parses up to 128 matching code files (2 MiB each).
 An incomplete scan is marked. A miss does not prove absence.
 Returns up to 10 locations by default (maximum 50) and marks omitted matches.
 Narrow with a scope or a workspace-relative glob.";

@@ -461,7 +461,7 @@ impl ZvecGrepMcpServer {
 impl ZvecGrepMcpServer {
     #[tool(
         name = "zvec_grep_find_definition",
-        description = "Find definitions and declarations of a known symbol. Returns workspace-relative paths, one-based lines and signature previews when available (up to 512 characters including …). Use name, scope::name or scope.name, including Java packages. Use ::name for top-level only. Narrow ambiguous names with globs. Reads an existing index without refreshing or requiring a graph. Without an index, scans up to 128 matching source files (1 MiB each). Incomplete scans are marked. A miss does not prove absence.",
+        description = "Find definitions and declarations of a known symbol. Returns workspace-relative paths, one-based lines and signature previews when available (up to 512 characters including …). Use name, scope::name or scope.name, including Java packages. Use ::name for top-level only. Narrow ambiguous names with globs. Reads an existing index without refreshing or requiring a graph. Without an index, scans up to 128 matching source files (2 MiB each). Incomplete scans are marked. A miss does not prove absence.",
         annotations(
             title = "Find symbol definitions",
             read_only_hint = true,

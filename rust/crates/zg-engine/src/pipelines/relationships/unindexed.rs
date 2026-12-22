@@ -23,7 +23,7 @@ use crate::{
 };
 
 const MAX_FILES: usize = 128;
-const MAX_FILE_BYTES: u64 = 1_048_576;
+const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 
 pub(super) async fn search(
     lexical: &LexicalSearchService,

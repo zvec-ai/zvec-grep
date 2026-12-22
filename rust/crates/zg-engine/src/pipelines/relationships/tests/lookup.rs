@@ -549,17 +549,27 @@ async fn unindexed_definitions_confirm_syntax_scope_and_ordered_globs() {
 async fn unindexed_scan_marks_incomplete_and_does_not_mask_invalid_indexes() {
     let dir = tempfile::tempdir().expect("workspace");
     let root = dir.path();
-    fs::write(
-        root.join("large.rs"),
-        format!("fn run() {{}}\n//{}", "x".repeat(1_048_576)),
-    )
-    .expect("large source");
+    let file = root.join("large.rs");
+    let body = "\nfn run() {}";
+    let mut source = " ".repeat(2 * 1024 * 1024 - body.len());
+    source.push_str(body);
+    fs::write(&file, &source).expect("source at the size limit");
     let engine = ZvecGrep::new();
     let request = DefinitionOptions {
         root: Some(root.into()),
         symbol: "run".into(),
         ..DefinitionOptions::default()
     };
+    let result = engine
+        .find_definition(request.clone())
+        .await
+        .expect("exactly 2 MiB");
+    assert!(!result.scan_incomplete);
+    assert_eq!(result.matches.len(), 1);
+    assert_eq!(result.matches[0].symbol.start_line, 2);
+
+    source.push('\n');
+    fs::write(&file, source).expect("one byte over the limit");
     let result = engine
         .find_definition(request.clone())
         .await
