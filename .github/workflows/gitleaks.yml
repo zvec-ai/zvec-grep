@@ -1,0 +1,86 @@
+name: PR secret scanning
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited, ready_for_review]
+
+# All Git objects are public. No token, PR checkout, or contributor scripts are needed.
+permissions: {}
+
+concurrency:
+  group: gitleaks-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  scan:
+    name: Gitleaks PR scan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+    steps:
+      - name: Fetch the PR history without checking out files
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ && "$HEAD_SHA" =~ ^[0-9a-f]{40}$ && "$PR_NUMBER" =~ ^[0-9]+$ ]]
+          git init -q history
+          # A newly opened PR can trigger this job before its Git ref is visible.
+          for delay in 0 3 8 15 30; do
+            sleep "$delay"
+            if git -C history fetch --quiet --no-tags --no-recurse-submodules \
+              "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" \
+              "$BASE_SHA" "+refs/pull/$PR_NUMBER/head:refs/heads/pr" && \
+              [[ "$(git -C history rev-parse refs/heads/pr)" == "$HEAD_SHA" ]]; then
+              break
+            fi
+          done
+          test "$(git -C history rev-parse refs/heads/pr)" = "$HEAD_SHA"
+          git -C history merge-base "$BASE_SHA" "$HEAD_SHA" >/dev/null
+          echo "PR commits: $(git -C history rev-list --count "$BASE_SHA..$HEAD_SHA")"
+
+      - name: Verify and install Gitleaks
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSL --proto '=https' --retry 3 --max-time 90 \
+            https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz \
+            -o gitleaks.tar.gz
+          echo '551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  gitleaks.tar.gz' | sha256sum -c -
+          tar -xzf gitleaks.tar.gz gitleaks
+
+      - name: Check every commit introduced by this PR
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Keep rules outside the scanned tree. Use built-in detectors as well as project-specific patterns.
+          cat > scan.toml <<'TOML'
+          [extend]
+          useDefault = true
+
+          [[rules]]
+          id = "aliyun-access-key-secret"
+          description = "Alibaba Cloud AccessKey Secret in an assignment"
+          regex = '''(?i)\b(?:alibaba_cloud_access_key_secret|aliyun_access_key_secret|access[_-]?key[_-]?secret)["']?[ \t]*[:=][ \t]*["']?([a-z0-9]{30})\b'''
+          secretGroup = 1
+
+          [[rules]]
+          id = "bailian-api-key"
+          description = "Bailian workspace, subscription, or legacy-style API key"
+          regex = '''\bsk-(?:(?:ws|sp)-[A-Za-z0-9._-]{16,}|[A-Za-z0-9]{20,})'''
+          TOML
+
+          # A secret and an incomplete scan must both fail the required check.
+          result=0
+          ./gitleaks git --config scan.toml --ignore-gitleaks-allow --no-banner \
+            --redact=100 --exit-code=2 \
+            --log-opts="--full-history --diff-merges=first-parent $BASE_SHA..$HEAD_SHA" \
+            history > /dev/null 2>&1 || result=$?
+          case "$result" in
+            0) echo "Gitleaks found no secrets in the PR commits." ;;
+            2) echo "::error::Gitleaks detected a potential secret. Remove it from all PR commits and rotate any exposed credentials." ;;
+            *) echo "::error::Gitleaks could not complete the scan." ;;
+          esac
+          exit "$result"
