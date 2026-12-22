@@ -143,15 +143,21 @@ fn select(
 impl<'a> Snapshot<'a> {
     pub(super) fn open(
         root: &'a Path,
-        revision: &str,
+        plan: &ripgrep::Plan,
         query: &'a RevisionQuery<'a>,
-    ) -> EngineResult<Self> {
+    ) -> EngineResult<Option<Self>> {
+        let revision = plan.revision().expect("revision plan");
         let repo = open(root);
         // Full commit IDs need no subprocess. Leave ref syntax, tags and abbreviations to Git.
         let tree = match repo.as_ref().and_then(|r| commit_tree(r, revision)) {
             Some(tree) => tree,
             None => git::resolve(root, revision)?,
         };
+        // Validate paths and resolve the revision even when no match is possible.
+        // Leave the paths unchecked for diagnostics when skipping tree traversal.
+        if !plan.is_listing() && !plan.matches_possible() {
+            return Ok(None);
+        }
         let files = if let Some(repo) = &repo {
             let id = ObjectId::from_hex(tree.as_bytes()).map_err(object_error)?;
             let mut files = select(&repo.to_thread_local(), id, query)?;
@@ -168,7 +174,7 @@ impl<'a> Snapshot<'a> {
             files,
         };
         tracing::debug!(source = snapshot.backend(), %tree, "rg revision source");
-        Ok(snapshot)
+        Ok(Some(snapshot))
     }
 
     pub(super) fn backend(&self) -> &'static str {

@@ -17,7 +17,7 @@ use super::extracted::{index_warning, indexed_entities};
 use crate::{
     EngineError, EngineResult,
     api::context::result::ContextItemStatus,
-    domain::{Content, Entity, Workspace, WorkspaceLayout},
+    domain::{Content, Entity, FileFormat, Workspace, WorkspaceLayout, formats_for_path},
     pipelines::freshness::file_freshness_status,
     storage::read_session::ReadSessionLease,
     workspace::{
@@ -46,6 +46,10 @@ impl PdfSources {
     /// None lets rg apply its usual binary detection and raw file handling.
     pub(crate) fn read(&self, path: &Path) -> io::Result<Option<SourceText>> {
         let path = path.canonicalize()?;
+        // A .pdf alias can point to an indexed text file without PDF source maps.
+        if !formats_for_path(&path).contains(&FileFormat::Pdf) {
+            return Ok(None);
+        }
         let Some(index) = self.index(path.parent().unwrap_or(&path))? else {
             return Ok(None);
         };

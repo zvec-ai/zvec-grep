@@ -273,6 +273,12 @@ def main():
                             check(all(math.isfinite(v) for v in (x, y, width, height)) and width >= 0 and height >= 0, coords)
                         check(any(abs(float(x)) > 1 or abs(float(y)) > 1 for x, y, _, _ in boxes), "Boxes unexpectedly normalized")
             check_rg(execute, "rg-real", "Andreas Gal", {"paper.pdf": "1"}, "-t", "pdf")
+            if os.name != "nt":
+                alias = workspace / "alias.pdf"
+                alias.symlink_to("notes.md")
+                err = check_rg(execute, "rg-pdf-alias", "Orchid recovery", {"alias.pdf": None}, path="alias.pdf")
+                check(not err, err)
+                alias.unlink()
 
             fixture(workspace / "pages.pdf", [["Orchid recovery requires five minutes.", "Keep the original journal before retrying."],
                                             ["Cobalt verification completes the recovery.", "Confirm the journal before accepting more requests."]])
@@ -290,6 +296,9 @@ def main():
             check("zg --index" in err, err)
             check_rg(execute, "rg-mixed", "Orchid recovery", mixed, "-g", "!broken.pdf")
             check_rg(execute, "rg-page-two", "Cobalt verification", {"pages.pdf": "2"}, "-t", "pdf", "-g", "!broken.pdf")
+            check_rg(execute, "rg-pdf-zero-bytes", "Orchid", {}, "--max-bytes", "0", path="pages.pdf")
+            check_rg(execute, "rg-pdf-prefix", "recovery", {"pages.pdf": "1"}, "--max-bytes", "48", path="pages.pdf")
+            check_rg(execute, "rg-pdf-beyond-prefix", "Cobalt verification", {}, "--max-bytes", "48", path="pages.pdf")
             out, _ = execute("rg-json", ["--rg", "--no-config", "--json", "-F", "Cobalt verification", "pages.pdf"])
             hits = [event["data"] for event in map(json.loads, out.splitlines()) if event["type"] == "match"]
             check(len(hits) == 1 and hits[0].get("pages") == [2] and hits[0]["lines"]["text"].startswith("Cobalt"), out)

@@ -278,6 +278,26 @@ fn suffix_filters_respect_hidden_files_glob_rules_and_depth() -> Result<(), Box<
 }
 
 #[test]
+fn max_bytes_searches_only_the_blob_prefix() -> Result<(), Box<dyn Error>> {
+    let repo = Repo::new();
+    fs::write(repo.root.path().join("text"), "prefix needle suffix\n")?;
+    // Binary detection must also stop at the byte limit.
+    fs::write(repo.root.path().join("binary"), b"prefix needle tail\0\n")?;
+    repo.commit("base");
+    for cap in ["0", "12"] {
+        assert!(
+            repo.search_status("direct", "HEAD", &["--max-bytes", cap, "needle"], 1)
+                .is_empty()
+        );
+    }
+    assert_eq!(
+        repo.search("direct", "HEAD", &["--max-bytes", "13", "needle"]),
+        "HEAD:binary:prefix needle\nHEAD:text:prefix needle\n"
+    );
+    Ok(())
+}
+
+#[test]
 fn directory_exclusions_start_below_each_explicit_search_path() -> Result<(), Box<dyn Error>> {
     let repo = Repo::new();
     let root = repo.root.path();
@@ -533,14 +553,48 @@ fn invalid_revisions_and_escaping_paths_never_search_the_worktree() -> Result<()
     let repo = Repo::new();
     fs::write(repo.root.path().join("file"), "needle")?;
     repo.commit("base");
+    fs::write(repo.root.path().join("empty"), "")?;
     for (rev, path) in [("missing", "."), ("HEAD:file", "."), ("HEAD", "../file")] {
-        let output = repo
-            .zg("direct")
-            .args(["--rev", rev, "needle", path])
-            .output()?;
-        assert_eq!(output.status.code(), Some(2), "{rev} {path}: {output:?}");
-        assert!(output.stdout.is_empty(), "{output:?}");
+        for pattern in [&["needle"][..], &["-f", "empty"], &["-m0", "needle"]] {
+            let args = [pattern, &[path]].concat();
+            assert!(repo.search_status("direct", rev, &args, 2).is_empty());
+        }
     }
+    for args in [["-f", "empty"], ["-m0", "needle"]] {
+        assert!(repo.search_status("direct", "HEAD", &args, 1).is_empty());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn structured_empty_patterns_still_validate_the_revision() -> Result<(), Box<dyn Error>> {
+    use zg_engine::api::context::{ContextOptions, options::RgOptions};
+
+    let repo = Repo::new();
+    fs::write(repo.root.path().join("empty"), "")?;
+    repo.commit("base");
+    let engine = zg_engine::ZvecGrep::new();
+    let request = |rev: &str| ContextOptions {
+        root: Some(repo.root.path().to_owned()),
+        rg: true,
+        revision: Some(rev.into()),
+        rg_paths: vec!["empty".into()],
+        rg_options: RgOptions {
+            pattern_files: vec!["empty".into()],
+            ..RgOptions::default()
+        },
+        ..ContextOptions::default()
+    };
+    let error = engine
+        .context(request("missing"))
+        .await
+        .expect_err("invalid revision");
+    assert_eq!(error.code(), zg_engine::EngineError::INVALID_ARGUMENT);
+    let result = engine.context(request("HEAD")).await?;
+    engine.close();
+    assert!(result.items.is_empty());
+    let rg = result.diagnostics.rg.expect("rg diagnostics");
+    assert!(rg.missing_paths.is_empty() && rg.searched_paths.is_empty());
     Ok(())
 }
 

@@ -169,9 +169,10 @@ fn relative(root: &Path, path: &Path) -> EngineResult<PathBuf> {
 /// Native --rev uses the same printer and worker as the filesystem CLI. Only
 /// selection and blob reads happen here. Never search a checkout for missing paths.
 pub(super) fn print(plan: &ripgrep::Plan, root: &Path) -> anyhow::Result<bool> {
-    let revision = plan.revision().expect("revision plan");
     let query = RevisionQuery::new(root, plan, None)?;
-    let snapshot = objects::Snapshot::open(root, revision, &query)?;
+    let Some(snapshot) = objects::Snapshot::open(root, plan, &query)? else {
+        return Ok(false);
+    };
     let skipped = query.skipped_non_utf8_paths.load(Ordering::Relaxed);
     if skipped != 0 {
         ripgrep::message(format_args!(
@@ -196,9 +197,10 @@ pub(super) fn search(
     request: &PatternSearchRequest,
     plan: &ripgrep::Plan,
 ) -> EngineResult<PatternSearchReply> {
-    let revision = request.revision.as_deref().expect("revision request");
     let query = RevisionQuery::new(root, plan, Some(request))?;
-    let snapshot = objects::Snapshot::open(root, revision, &query)?;
+    let Some(snapshot) = objects::Snapshot::open(root, plan, &query)? else {
+        return Ok(super::empty_reply(root, request, &CheckedPaths::default()));
+    };
     let source = snapshot.backend();
     let truncated = std::sync::Arc::new(AtomicBool::new(false));
     let mut matches = Vec::new();

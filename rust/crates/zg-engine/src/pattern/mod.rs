@@ -140,9 +140,6 @@ impl PatternSearchService {
                     .filter(|n| *n > 0)
                     .unwrap_or(threads);
                 let plan = compile(&root, &request, threads)?;
-                if !plan.matches_possible() {
-                    return Ok(empty_reply(&root, &request, &CheckedPaths::default()));
-                }
                 return revision::search(&root, &request, &plan);
             }
             let paths = check_paths(&root, &request.paths);
