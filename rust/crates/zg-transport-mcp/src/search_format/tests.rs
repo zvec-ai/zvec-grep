@@ -463,7 +463,10 @@ impl IndexOperationProvider for FixedSearch {
         panic!("preview must not submit an index operation");
     }
 
-    async fn drop_index(&self, _options: InfoOptions) -> Result<bool, EngineError> {
+    async fn drop_index(
+        &self,
+        _options: InfoOptions,
+    ) -> Result<zg_engine::api::info::DropResult, EngineError> {
         panic!("preview must not drop an index");
     }
 

@@ -1403,8 +1403,8 @@ async fn public_engine_persists_searches_updates_and_drops_real_storage() -> Tes
             .any(|item| item.relative_path == Path::new("auth.rs"))
     );
 
-    assert!(engine.drop_index(info_options(root)).await?);
-    assert!(!engine.drop_index(info_options(root)).await?);
+    assert!(engine.drop_index(info_options(root)).await?.removed);
+    assert!(!engine.drop_index(info_options(root)).await?.removed);
     assert!(!info.index_path.exists());
     assert!(!after_rebuild.index_path.exists());
     assert!(!engine.info(info_options(root)).await?.indexed);
@@ -1416,7 +1416,7 @@ async fn public_engine_persists_searches_updates_and_drops_real_storage() -> Tes
     assert!(orphaned_index_path.is_dir());
     fs::remove_file(root.join(".zvec-grep/manifest.json"))?;
     assert!(
-        engine.drop_index(info_options(root)).await?,
+        engine.drop_index(info_options(root)).await?.removed,
         "orphaned backend can be removed"
     );
     assert!(!orphaned_index_path.exists());
@@ -2082,7 +2082,7 @@ async fn copied_workspaces_keep_credentials_and_update_independently() -> TestRe
         1
     );
     assert!(fts_paths(&engine, &copied, "meadow").await?.is_empty());
-    assert!(engine.drop_index(info_options(&copied)).await?);
+    assert!(engine.drop_index(info_options(&copied)).await?.removed);
     assert!(engine.info(info_options(&original)).await?.indexed);
     assert_eq!(
         fts_paths(&engine, &original, "meadow").await?,

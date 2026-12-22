@@ -73,6 +73,7 @@ impl ExtractedMatcher {
         };
         let mut collected = LexicalMatchBuilder::default();
         let mut sink = MatchSink {
+            keep_cr: false,
             matcher: &self.matcher,
             signal: self.request.signal.as_ref(),
             results: &mut collected,

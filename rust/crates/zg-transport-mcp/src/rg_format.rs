@@ -59,12 +59,13 @@ pub(crate) fn format(reply: &ContextResult) -> String {
             .to_owned(),
         );
     }
+    let revision = reply
+        .diagnostics
+        .rg
+        .as_ref()
+        .is_some_and(|rg| rg.revision.is_some());
     for file in files {
-        lines.push(
-            zg_cli::output_path(&file[0].relative_path)
-                .display()
-                .to_string(),
-        );
+        lines.push(zg_cli::rg_path_heading(&file[0].relative_path, revision));
         lines.extend(source(&file).into_iter().map(|text| format!("  {text}")));
     }
     if reply.coverage == ContextCoverage::RgTruncated {
@@ -238,7 +239,7 @@ mod tests {
     }
 
     #[test]
-    fn fallback_warnings_are_visible_with_and_without_matches() {
+    fn search_warnings_are_visible_with_and_without_matches() {
         let fixture: serde_json::Value =
             serde_json::from_str(include_str!("../../../compat/mcp/rg-presentation.json"))
                 .expect("fixtures");
@@ -246,6 +247,8 @@ mod tests {
             serde_json::from_value(fixture["cases"][0]["result"].clone()).expect("result");
         result.coverage = ContextCoverage::RgExhaustive;
         result.diagnostics.rg = Some(zg_engine::api::context::result::RgDiagnostics {
+            revision: None,
+            skipped_non_utf8_paths: std::num::NonZeroUsize::new(2),
             unindexed_files: vec!["manual.pdf".into()],
             index_warnings: vec![
                 "Cannot read extraction index: permission denied; searching raw files instead."
@@ -275,6 +278,7 @@ mod tests {
                 "{output}"
             );
             assert!(output.contains("zg --index"), "{output}");
+            assert!(output.contains("Warning: skipped 2 Git paths"), "{output}");
             assert!(
                 output.contains("Warning: Cannot read extraction index: permission denied"),
                 "{output}"

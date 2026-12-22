@@ -185,16 +185,12 @@ fn status_shows_only_four_fields_and_respects_explicit_color_policy() {
         .lines()
         .filter_map(|line| line.strip_prefix("  "))
         .filter(|line| !line.starts_with(' '))
-        .filter_map(|line| line.split_whitespace().next())
+        .filter_map(|line| line.get(..12).map(str::trim_end))
         .collect::<Vec<_>>();
-    assert_eq!(fields, ["Coverage", "Embedding", "FTS", "Storage"]);
+    assert_eq!(fields, ["Coverage", "Embedding", "FTS", "Index dir"]);
     assert!(plain.contains("  Embedding   Not configured\n"), "{plain}");
     assert!(plain.contains("  FTS         Not configured\n"), "{plain}");
-    let storage = std::path::Path::new(".zvec-grep").join("index");
-    assert!(
-        plain.contains(&format!("\n  Storage     {}", storage.display())),
-        "{plain}"
-    );
+    assert!(plain.contains("\n  Index dir   .zvec-grep\n"), "{plain}");
     assert!(!plain.contains("\u{1b}["), "{plain}");
     assert!(!plain.contains("Root:"), "{plain}");
     assert!(!plain.contains("Index path:"), "{plain}");
@@ -213,11 +209,11 @@ fn status_shows_only_four_fields_and_respects_explicit_color_policy() {
     let colored = run("always", true);
     assert!(colored.contains("index not configured"), "{colored:?}");
     assert!(
-        colored.contains(&format!("\u{1b}[36m{}\u{1b}[0m", storage.display())),
+        colored.contains("\u{1b}[36m.zvec-grep\u{1b}[0m"),
         "{colored:?}"
     );
     assert!(
-        colored.contains("\u{1b}[2mStorage     \u{1b}[0m"),
+        colored.contains("\u{1b}[2mIndex dir   \u{1b}[0m"),
         "{colored:?}"
     );
     assert!(
@@ -960,17 +956,43 @@ fn workspace_checks_follow_the_selected_transport() {
     assert_eq!(checked.stderr, reconciled.stderr);
 }
 
-#[test]
-fn online_workspace_check_detects_scan_rules_changed_by_direct_indexing() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn waited_refresh_repairs_scan_rules_changed_by_direct_indexing() {
+    check_scan_rule_repair("wait").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn background_refresh_repairs_scan_rules_changed_by_direct_indexing() {
+    check_scan_rule_repair("background").await;
+}
+
+async fn check_scan_rule_repair(refresh: &str) {
     let mut fixture = Fixture::new();
+    let embedding = GatedEmbedding::start().await;
     let hidden = fixture.root.path().join(".hidden");
     fs::create_dir(&hidden).expect("existing hidden directory");
+    fixture.success(&[
+        "--auth",
+        "grant",
+        "--capability",
+        "embedding",
+        "--scope",
+        "workspace",
+        "--embedding",
+        "qwen/text-embedding-v4",
+        "--endpoint",
+        &embedding.endpoint,
+    ]);
     fixture.success(&[
         "--index",
         "--mode",
         "direct",
         "--embedding",
-        "local/potion-code-16m-v2",
+        "qwen/text-embedding-v4",
+        "--endpoint",
+        &embedding.endpoint,
+        "--api-key",
+        "local-test-key",
     ]);
     fixture.start_server();
     let check = |mode, refresh| {
@@ -993,6 +1015,39 @@ fn online_workspace_check_detects_scan_rules_changed_by_direct_indexing() {
         assert_eq!(result.stdout, b"No matches.\n");
         assert_eq!(result.stderr, b"status: possibly_stale\n");
     }
+    let wait_for_hit = |name: &str| {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let result = fixture.success(&check("auto", "off"));
+            if String::from_utf8_lossy(&result.stdout).contains(name)
+                && result.stderr == b"status: fresh\n"
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{result:?}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let result = fixture.success(&check("server", refresh));
+    if refresh == "wait" {
+        assert!(
+            String::from_utf8_lossy(&result.stdout).contains("new.txt"),
+            "{result:?}"
+        );
+        assert_eq!(result.stderr, b"status: fresh\n");
+    } else {
+        assert_eq!(result.stdout, b"No matches.\n");
+        assert_eq!(result.stderr, b"status: possibly_stale\n");
+        wait_for_hit("new.txt");
+    }
+
+    // The initial repair is complete. Only an event from the new watcher can add this file.
+    fs::write(hidden.join("later.txt"), "needle").expect("new hidden file");
+    wait_for_hit("later.txt");
+    fixture.success(&["--index", "--mode", "direct", "--reset-paths"]);
+    let narrowed = fixture.success(&check("server", "wait"));
+    assert_eq!(narrowed.stdout, b"No matches.\n");
+    assert_eq!(narrowed.stderr, b"status: fresh\n");
 }
 
 #[test]

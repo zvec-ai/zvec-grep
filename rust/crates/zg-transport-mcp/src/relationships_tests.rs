@@ -115,7 +115,10 @@ impl IndexOperationProvider for RelationshipsOnly {
         panic!("relationship reads must not submit index jobs")
     }
 
-    async fn drop_index(&self, _: InfoOptions) -> Result<bool, EngineError> {
+    async fn drop_index(
+        &self,
+        _: InfoOptions,
+    ) -> Result<zg_engine::api::info::DropResult, EngineError> {
         panic!("relationship reads must not drop indexes")
     }
 

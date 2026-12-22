@@ -38,7 +38,7 @@ use crate::{
     },
     extraction::{
         ExtractedEntity, ExtractionOperation, ExtractionRequest, ExtractionService,
-        vector_content_for_fragment,
+        normalized_code_path, vector_content_for_fragment_with_path,
     },
     file_selection::ScanPolicy,
     models::{
@@ -1178,7 +1178,11 @@ async fn prepare_candidate(
             ))
         })
         .collect::<Result<HashMap<_, _>, EngineError>>()?;
-    let mut fragments = prepare_fragments(&bound.entities, chunk_options.max_chunk_chars)?;
+    let mut fragments = prepare_fragments(
+        &bound.entities,
+        file.relative_path().as_path(),
+        chunk_options.max_chunk_chars,
+    )?;
     for fragment in &mut fragments {
         fragment.model = owners[&fragment.entity_id].clone();
     }
@@ -1265,11 +1269,13 @@ fn model_for_content<'a>(
 
 fn prepare_fragments(
     entities: &[Entity],
+    relative_path: &Path,
     max_chars: Option<usize>,
 ) -> Result<Vec<PreparedFragment>, EngineError> {
     entities
         .iter()
         .flat_map(|entity| {
+            let code_path = (entity.content().kind() == ContentKind::Code).then_some(relative_path);
             entity.fragments().iter().map(move |fragment| {
                 let content = match (fragment.range.clone(), entity.content()) {
                     (Range::Full, content) => Cow::Borrowed(content),
@@ -1294,10 +1300,11 @@ fn prepare_fragments(
                     model: String::new(),
                     entity_id: entity.id().clone(),
                     fragment_id: fragment.id.clone(),
-                    fts_text: lexical_text(&content, entity.metadata()),
-                    embedding_content: vector_content_for_fragment(
+                    fts_text: lexical_text(&content, entity.metadata(), code_path),
+                    embedding_content: vector_content_for_fragment_with_path(
                         &content,
                         entity.metadata(),
+                        code_path,
                         max_chars,
                     ),
                 })
@@ -1306,8 +1313,16 @@ fn prepare_fragments(
         .collect()
 }
 
-fn lexical_text(content: &Content, metadata: Option<&EntityMetadata>) -> String {
+fn lexical_text(
+    content: &Content,
+    metadata: Option<&EntityMetadata>,
+    code_path: Option<&Path>,
+) -> String {
     let mut output = String::new();
+    if let Some(normalized) = code_path.and_then(normalized_code_path) {
+        output.push_str(&normalized);
+        output.push('\n');
+    }
     if let Some(metadata) = metadata {
         match metadata {
             EntityMetadata::Code(code) => {
@@ -2188,7 +2203,7 @@ fn validate_context(context: &IndexingContext<'_>) -> Result<(), EngineError> {
 }
 
 fn host_root(workspace: &Workspace) -> Result<RootSpec, EngineError> {
-    ScanPolicy::root_spec(workspace.source_root(), workspace.scan())
+    ScanPolicy::workspace_root_spec(workspace)
 }
 
 async fn classify_files(
@@ -2712,8 +2727,12 @@ mod tests {
                 panic!("code content expected");
             };
             assert!(!content.contains("recallneedle"));
-            let prepared =
-                prepare_fragments(&bound.entities, options.max_chunk_chars).expect("index inputs");
+            let prepared = prepare_fragments(
+                &bound.entities,
+                source.relative_path,
+                options.max_chunk_chars,
+            )
+            .expect("index inputs");
             assert!(!prepared.is_empty());
             for item in prepared {
                 assert!(item.fts_text.contains("recallneedle"), "{format:?}");
@@ -2725,6 +2744,222 @@ mod tests {
                 assert!(!embedding_text.contains("diagnostic_only"));
             }
         }
+    }
+
+    #[test]
+    fn code_fragment_inputs_include_normalized_relative_path() {
+        for (format, path, expected_path, text) in [
+            (
+                FileFormat::Rust,
+                "pathneedle/docs.rs",
+                "pathneedle/docs.rs",
+                "pub fn verify() -> bool { true }",
+            ),
+            (
+                FileFormat::TypeScript,
+                r"pathneedle\nested\docs.ts",
+                "pathneedle/nested/docs.ts",
+                "export function verify(): boolean { return true; }",
+            ),
+        ] {
+            let source = TextSource {
+                relative_path: Path::new(path),
+                formats: &[format],
+                text,
+            };
+            let options = crate::extraction::ChunkOptions::default();
+            let extracted = extract_for_indexing(source, options).expect("extract code");
+            let bound = bind_entities(FileId::new(42), extracted.fragments).expect("bind entities");
+            assert_eq!(bound.entities.len(), 1, "{format:?}");
+            let entity = &bound.entities[0];
+            let Content::Code(content) = entity.content() else {
+                panic!("code content expected");
+            };
+            assert!(!content.contains("pathneedle"));
+            assert!(!format!("{:?}", entity.metadata()).contains("pathneedle"));
+
+            let prepared = prepare_fragments(
+                &bound.entities,
+                source.relative_path,
+                options.max_chunk_chars,
+            )
+            .expect("index inputs");
+            assert!(!prepared.is_empty());
+            for item in prepared {
+                assert!(
+                    item.fts_text.starts_with(&format!("{expected_path}\n")),
+                    "{format:?}: fts_text missing normalized path prefix: {:?}",
+                    item.fts_text
+                );
+                let [Content::Code(embedding_text)] = item.embedding_content.as_slice() else {
+                    panic!("code embedding expected");
+                };
+                assert!(
+                    embedding_text.contains(&format!("file: {expected_path}\n")),
+                    "{format:?}: embedding_content missing normalized file header: {embedding_text:?}"
+                );
+            }
+        }
+
+        for (format, path, text) in [
+            (FileFormat::Text, "pathneedle/notes.txt", "plain body"),
+            (
+                FileFormat::Markdown,
+                "pathneedle/README.md",
+                "# Heading\n\nmarkdown body",
+            ),
+        ] {
+            let source = TextSource {
+                relative_path: Path::new(path),
+                formats: &[format],
+                text,
+            };
+            let options = crate::extraction::ChunkOptions::default();
+            let extracted = extract_for_indexing(source, options).expect("extract non-code");
+            let bound = bind_entities(FileId::new(43), extracted.fragments).expect("bind entities");
+            let prepared = prepare_fragments(
+                &bound.entities,
+                source.relative_path,
+                options.max_chunk_chars,
+            )
+            .expect("non-code inputs");
+            assert!(!prepared.is_empty());
+            for item in prepared {
+                assert!(!item.fts_text.contains("pathneedle"), "{format:?}");
+                let [Content::Text(embedding_text)] = item.embedding_content.as_slice() else {
+                    panic!("text embedding expected");
+                };
+                assert!(!embedding_text.contains("pathneedle"), "{format:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn fallback_code_fragments_fit_chunk_budget_with_path_header() {
+        let max_chars = 1_024;
+        let fallback_options = crate::extraction::ChunkOptions {
+            max_chunk_chars: Some(max_chars),
+            chunk_overlap_chars: Some(153),
+        };
+        for (format, path, expected_path, text) in [
+            (
+                FileFormat::Rust,
+                "pathneedle/x.rs",
+                "pathneedle/x.rs",
+                format!("//{}tail\n", "a,".repeat(509)),
+            ),
+            (
+                FileFormat::Svelte,
+                "pathneedle/view.svelte",
+                "pathneedle/view.svelte",
+                format!("<p>x{}tail</p>\n", "a,".repeat(506)),
+            ),
+            (
+                FileFormat::Ruby,
+                r"pathneedle\script.rb",
+                "pathneedle/script.rb",
+                format!("# {}tail\n", "a,".repeat(509)),
+            ),
+        ] {
+            let source = TextSource {
+                relative_path: Path::new(path),
+                formats: &[format],
+                text: &text,
+            };
+            let extracted =
+                extract_for_indexing(source, fallback_options).expect("extract fallback code");
+            let bound = bind_entities(FileId::new(44), extracted.fragments).expect("bind entities");
+            let prepared = prepare_fragments(
+                &bound.entities,
+                source.relative_path,
+                fallback_options.max_chunk_chars,
+            )
+            .expect("fallback index inputs");
+            assert!(
+                prepared.len() > 1,
+                "{format:?}: near-limit fallback file should split once path budget is reserved"
+            );
+            for item in &prepared {
+                assert!(
+                    item.fts_text.starts_with(&format!("{expected_path}\n")),
+                    "{format:?}: fts_text missing normalized path"
+                );
+                let [Content::Code(embedding_text)] = item.embedding_content.as_slice() else {
+                    panic!("code embedding expected");
+                };
+                assert!(
+                    embedding_text.starts_with(&format!("file: {expected_path}\n")),
+                    "{format:?}: embedding_content missing normalized file header"
+                );
+                assert!(
+                    crate::utils::utf16_len(embedding_text) <= max_chars,
+                    "{format:?}: embedding_content length {} exceeded {max_chars}",
+                    crate::utils::utf16_len(embedding_text)
+                );
+            }
+            let last = prepared.last().expect("final fragment");
+            assert!(last.fts_text.contains("tail"), "{format:?}");
+            let [Content::Code(last_embedding)] = last.embedding_content.as_slice() else {
+                panic!("code embedding expected");
+            };
+            assert!(last_embedding.contains("tail"), "{format:?}");
+        }
+    }
+
+    #[test]
+    fn multi_fragment_structured_code_entity_carries_path_and_fits_budget() {
+        let body = (0..40)
+            .map(|index| format!("    let step_{index} = compute_value({index});"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let text = format!("pub fn run() {{\n{body}\n    let final_marker = true;\n}}\n");
+        let source = TextSource {
+            relative_path: Path::new("pathneedle/long_fn.rs"),
+            formats: &[FileFormat::Rust],
+            text: &text,
+        };
+        let max_chars = 512;
+        let options = crate::extraction::ChunkOptions {
+            max_chunk_chars: Some(max_chars),
+            chunk_overlap_chars: Some(64),
+        };
+        let extracted = extract_for_indexing(source, options).expect("extract structured code");
+        let bound = bind_entities(FileId::new(45), extracted.fragments).expect("bind entities");
+        assert_eq!(bound.entities.len(), 1);
+        let entity = &bound.entities[0];
+        assert!(entity.fragments().len() > 1);
+        assert!(
+            entity
+                .fragments()
+                .iter()
+                .all(|fragment| matches!(fragment.range, Range::Byte(_)))
+        );
+
+        let prepared = prepare_fragments(
+            &bound.entities,
+            source.relative_path,
+            options.max_chunk_chars,
+        )
+        .expect("prepare multi-fragment entity");
+        assert_eq!(prepared.len(), entity.fragments().len());
+        for item in &prepared {
+            assert!(item.fts_text.starts_with("pathneedle/long_fn.rs\n"));
+            let [Content::Code(embedding_text)] = item.embedding_content.as_slice() else {
+                panic!("code embedding expected");
+            };
+            assert!(embedding_text.contains("file: pathneedle/long_fn.rs\n"));
+            assert!(
+                crate::utils::utf16_len(embedding_text) <= max_chars,
+                "embedding length {} exceeded {max_chars}",
+                crate::utils::utf16_len(embedding_text)
+            );
+        }
+        let last = prepared.last().expect("final fragment");
+        assert!(last.fts_text.contains("final_marker"));
+        let [Content::Code(last_embedding)] = last.embedding_content.as_slice() else {
+            panic!("code embedding expected");
+        };
+        assert!(last_embedding.contains("final_marker"));
     }
 
     #[test]
@@ -2771,8 +3006,12 @@ mod tests {
                 );
             }
         }
-        let prepared =
-            prepare_fragments(&bound.entities, options.max_chunk_chars).expect("embedding inputs");
+        let prepared = prepare_fragments(
+            &bound.entities,
+            source.relative_path,
+            options.max_chunk_chars,
+        )
+        .expect("embedding inputs");
         assert_eq!(
             prepared.len(),
             bound
@@ -3416,7 +3655,8 @@ mod tests {
         )
         .expect("entity");
         let entities = vec![entity];
-        let mut fragments = prepare_fragments(&entities, None).expect("prepare both projections");
+        let mut fragments = prepare_fragments(&entities, Path::new("README.md"), None)
+            .expect("prepare both projections");
         for (fragment, body) in fragments.iter_mut().zip(bodies) {
             assert_eq!(fragment.fts_text, format!("Heading\nParent\n{body}\n"));
             let [Content::Text(embedding)] = fragment.embedding_content.as_slice() else {
