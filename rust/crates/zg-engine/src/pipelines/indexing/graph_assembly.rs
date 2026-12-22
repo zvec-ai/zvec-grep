@@ -153,7 +153,6 @@ fn file_pending_refs(
                 metadata.insert("constructs".to_owned(), serde_json::json!(site));
             }
             if reference.accessor_read {
-                // A property read is a call only when the member is an accessor.
                 metadata.insert("getterRead".to_owned(), serde_json::json!(true));
             }
             if let Some(end) = reference.scope_end {

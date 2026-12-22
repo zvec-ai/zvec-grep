@@ -97,8 +97,6 @@ fn callee_text_of(node: Node<'_>, source: &[u8]) -> Option<String> {
     }
     for field in CALLEE_FIELDS {
         if let Some(target) = node.child_by_field_name(field) {
-            // C++ `work<int>(1)` calls `work`: the template arguments qualify
-            // the callee, they do not change its name.
             if target.kind() == "template_function"
                 && let Some(name) = target.child_by_field_name("name")
             {
@@ -645,8 +643,6 @@ fn visit_for_calls(
         && node.kind() == "compound_assignment_expr"
         && let Some(method) = rust_compound_assignment_method(node, source)
     {
-        // `s += v` dispatches through the receiver's `AddAssign` impl, so the
-        // left operand names the receiver the member rule has to pin.
         let receiver = node
             .child_by_field_name("left")
             .and_then(|left| rust_compound_assignment_receiver(left, source));
@@ -3636,7 +3632,6 @@ fn rust_binding_of(
             node_text(name, source).to_owned(),
         ));
     }
-    // `let x = X;`: a unit struct value names its own type.
     if value.kind() == "identifier" {
         let name = node_text(value, source);
         if name.chars().next().is_some_and(char::is_uppercase) {
@@ -4131,8 +4126,7 @@ fn ts_binding_of(node: Node<'_>, source: &[u8]) -> Option<(String, String)> {
         }
         // `const x = new X()`: the constructor expression spells the type.
         // `const x = makeX()`: a bare call binds the registered factory's
-        // return type. An explicit annotation is authoritative, including for
-        // `let x: X;` which has no initializer to read.
+        // return type.
         "variable_declarator" => {
             let name = node.child_by_field_name("name")?;
             if name.kind() != "identifier" {

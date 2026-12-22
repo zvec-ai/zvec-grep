@@ -81,9 +81,6 @@ fn pointer_annotation_range(tokens: &[Token<'_>], next: usize) -> Option<(usize,
     }
     let after = tokens.get(next + 1)?;
     if is_plain_identifier(after) {
-        // `Type* name MACRO(...)`: the trailing annotation starts after the
-        // declarator name, so the first identifier is that name rather than a
-        // macro sitting between the type and it.
         if tokens.get(next + 2).is_some_and(|token| token.text == b"(") {
             return None;
         }

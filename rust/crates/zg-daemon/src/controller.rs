@@ -822,9 +822,6 @@ pub async fn server_status(home: &Path) -> Result<DaemonStatus, DaemonError> {
 }
 
 async fn read_running_instance(home: &Path) -> Result<Option<DaemonInstanceRecord>, DaemonError> {
-    // Windows recycles the PID of a process that just exited, so a leftover
-    // record can name this very process; only a record whose lock token is held
-    // here counts as a live owner in that case.
     Ok(read_instance_record(home)
         .await?
         .filter(|record| record_owner_alive(&record.hostname, record.pid, record.instance_token)))

@@ -438,9 +438,6 @@ pub(crate) fn qualifier_evidence(signature: Option<&str>) -> Option<String> {
                 '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | '=' | ',' | ';' | ':'
             )
     }) {
-        // A token that carries the reference qualifier writes it joined to the
-        // word (`const&`) as often as apart (`const &`); each `&` is one
-        // qualifier of its own, so `&&` never collapses into `&`.
         for part in token.split_inclusive('&') {
             match part.strip_suffix('&') {
                 Some(word) => {

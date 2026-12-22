@@ -197,10 +197,6 @@ fn parse_code(
     code_format: FileFormat,
 ) -> Option<tree_sitter::Tree> {
     let mut tree = parser.parse(source, None)?;
-    // Annotation macros sit where the C++ grammar expects a type or declarator,
-    // so a declaration carrying one recovers with `ERROR` nodes that lose the
-    // name it declares. Reparse a masked copy when that yields a cleaner tree:
-    // the mask keeps every byte offset, so nodes still slice the original text.
     if matches!(code_format, FileFormat::C | FileFormat::Cpp) && tree.root_node().has_error() {
         let masked = cpp_annotations::mask_annotation_macros(source);
         if masked != source
@@ -292,10 +288,7 @@ fn assemble_output(
         // its translation units when it carries preprocessor directives — a
         // header of nothing but `#define`s and `#include`s is exactly that, and
         // the resolver needs those directives to read the includer's macro
-        // state. Free code outside declarations (`describe(...)` bodies, a
-        // script's top-level calls) records references on the file scope, so
-        // those are kept too. The graph is therefore kept when the scan
-        // recorded one.
+        // state. The graph is therefore kept when the scan recorded one.
         let partitioned = graph_context
             .is_collecting()
             .then(|| partition_walk(graph_context, entity_heads))
@@ -683,9 +676,6 @@ fn walk_entity_node<'tree>(
         } else {
             None
         };
-        // JS/TS constructor calls belong to the enclosing class: the class
-        // is the callable the hierarchy surfaces, while the constructor entity
-        // keeps its field bindings for `this.field` resolution.
         let call_owner_index = if matches!(format, FileFormat::TypeScript | FileFormat::JavaScript)
             && entity.node.kind() == "method_definition"
             && entity
@@ -983,10 +973,6 @@ fn walk_code_node_inner<'tree>(
             scan_call_edges(child, owner, source, format, graph_context, Some(&boundary));
             scan_binding_declarations(child, owner, source, format, graph_context, Some(&boundary));
         }
-        // Code outside every declaration (`describe(...)` callbacks, a
-        // script's top-level statements) has no entity owner, so its calls
-        // and bindings belong to the file scope. The boundary leaves nested
-        // entities and scopes to their own walks.
         let free_code_scan = !is_entity
             && !is_scope
             && !free_code_scanned

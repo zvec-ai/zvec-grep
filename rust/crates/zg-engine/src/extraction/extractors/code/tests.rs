@@ -2982,9 +2982,10 @@ fn walk_collects_contains_edges_and_pending_references() {
     );
     assert_eq!(names[1].raw_text.as_deref(), Some("extends Base"));
     assert_eq!((names[1].line, names[1].column), (3, 13));
-    // The constructor's body belongs to the enclosing class: JS/TS surfaces
-    // the class as the callable owner. Both `this.init` spellings stay; the
-    // constructor entity itself keeps no call edges.
+    // The constructor's own scan attributes both method-body calls to
+    // itself; the sites differ, so each `this.init` spelling stays.
+    // The class-level scan skips member subtrees, so the class no
+    // longer duplicates the same call sites.
     assert_eq!(names[2].ref_kind, GraphEdgeKind::Calls);
     assert_eq!(
         (names[2].owner_index, names[2].ref_name.as_str()),
@@ -3113,7 +3114,7 @@ fn partitions_in_file_references_after_the_walk() {
 
     // Everything else stays pending in walk order: the import (file-owned),
     // the undeclared extends target, the receiver-qualified call attributed
-    // to the constructor's class, and the imported-but-undeclared `helper`.
+    // to the constructor, and the imported-but-undeclared `helper`.
     let pending = &graph.pending;
     assert_eq!(pending.len(), 4);
     assert_eq!(pending[0].ref_kind, GraphEdgeKind::Imports);

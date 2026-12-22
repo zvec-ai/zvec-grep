@@ -652,10 +652,6 @@ fn classify_names(
         });
     }
     if let Some(outcome) = binding_shadowed_outcome(store, stored, caches)? {
-        // A body that binds the name itself owns every bare call of it: the
-        // parameter of `void run(std::function<void()> cb)` is what `cb()`
-        // calls, so neither the member the class imports with `using` nor the
-        // one it inherits may answer ahead of that binding.
         return Ok(outcome);
     }
     if let Some(resolution) = resolve_using_member(store, snapshot, stored, caches)? {
@@ -668,9 +664,6 @@ fn classify_names(
         });
     }
     if let Some(outcome) = resolve_implicit_this_member(store, snapshot, stored, caches)? {
-        // A bare call written in a class body reads the class's own members
-        // through the implicit `this` before the namespaces around it — unless
-        // the body binds that name itself, which leaves the call unresolved.
         return Ok(outcome);
     }
     if let Some(resolution) = resolve_object_member(store, snapshot, stored, caches)? {
@@ -1143,10 +1136,6 @@ fn callable_targets<'s>(
     }
     if let Some(site) = construction_site(stored) {
         if site == "value" && stored.language == "cpp" {
-            // A C++ call initializing a value may name a factory function or
-            // a constructor. A class template spelling (`scan_data<T...>()`)
-            // names a specialization rather than the indexed template entity,
-            // so its type candidate does not answer.
             let templated = stored
                 .reference
                 .metadata
@@ -1169,9 +1158,7 @@ fn callable_targets<'s>(
                 .collect();
         }
         // C and C++ `new X()` builds through the constructor the index mints
-        // under `X::X`, so the class itself cannot answer the call. The same
-        // holds for C++ functional construction (`auto x = X()`): when the
-        // class has no constructor entity the site has no call target. The
+        // under `X::X`, so the class itself cannot answer the call. The
         // bare-call rule stays off too: it guards against borrowing a member of
         // the enclosing class, while a construction names its own type.
         return hits
@@ -1334,9 +1321,6 @@ fn prefer_definitions<T: Borrow<NameIndexEntry>>(
     snapshot: &ResolutionSnapshot,
     hits: Vec<T>,
 ) -> Vec<T> {
-    /// One definition's evidence: its counted parameters, the normalized
-    /// parameter list that tells its overload apart and the file declaring the
-    /// class it belongs to.
     type Evidence = (Option<u32>, Option<String>, Option<u32>);
     // Without a bodyless declaration there is nothing to supersede. Most
     // names only have definitions; avoid rebuilding their parameter map for
@@ -1392,8 +1376,6 @@ fn prefer_definitions<T: Borrow<NameIndexEntry>>(
 /// in it (`foo`, `ns::foo`) leaves the identity to the qualified name alone.
 fn member_class_file(snapshot: &ResolutionSnapshot, hit: &NameIndexEntry) -> Option<u32> {
     let (scope, _) = hit.qualified_name.rsplit_once("::")?;
-    // The reference language is not threaded here: the caller already gated the
-    // candidate set, and an unknown reference format keeps every class candidate.
     class_declaration_file(snapshot, scope, Some(hit.file_id), "")
 }
 
@@ -1618,7 +1600,6 @@ fn typescript_config_bases(
             Ok(None) => continue,
             Err(()) => return Some(Vec::new()),
         };
-        // Exact mappings win, then the matching wildcard with longest prefix.
         let mapping = config
             .paths
             .iter()
@@ -2411,8 +2392,6 @@ fn python_submodule_bindings(statement: &str, specifier: &str) -> Vec<AliasBindi
     let Some((module, names)) = rest.split_once(" import ") else {
         return Vec::new();
     };
-    // Relative modules address the importing package's path, which the alias
-    // target rule does not place; leave them to the import/path rules.
     if module.trim() != specifier || specifier.starts_with('.') {
         return Vec::new();
     }
@@ -2706,7 +2685,6 @@ fn alias_target_base_in(
         }
         _ => return None,
     };
-    // Python and Rust specifiers address the workspace root.
     Some(vec![module])
 }
 
@@ -2798,30 +2776,18 @@ fn declarations_in<'a>(
         let Some((declaring, _)) = hit.qualified_name.rsplit_once("::") else {
             continue;
         };
-        // A class template's name is one name however its arguments are
-        // spelled: `omt_node<omtdata_t, true>::get_marked` is a member of
-        // `omt_node`, the scope the bound type names.
         if declaring != scope.name {
             let scope_head = scope_head.get_or_insert_with(|| type_head(&scope.name));
             if type_head(declaring) != **scope_head {
                 continue;
             }
         }
-        // A scope the name index places nowhere keeps every candidate: the
-        // comparison has nothing to expect, and asking for each candidate's
-        // declaring file would scan for an answer the match discards.
         let Some(expected) = scope.declared_in else {
             found.push(*hit);
             continue;
         };
         let keep = match class_declaration_file(snapshot, declaring, Some(hit.file_id), language) {
             Some(actual) => actual == expected,
-            // The body is written where the index cannot place its class:
-            // an out-of-line definition in a `.cc` that reads its header.
-            // Only a unit that reads the declaring file defines that
-            // class's member; a body in a namesake class's unit belongs to
-            // the other class, and keeping it here would let it displace
-            // the declaration this scope owns.
             None if language == "cpp" => {
                 unit_includes(store, snapshot, caches, language, hit.file_id, expected)?
             }
@@ -3318,9 +3284,6 @@ fn resolve_implicit_this_member(
     if local_binding_shadows(store, stored, caches)? {
         return Ok(Some(Outcome::Deferred));
     }
-    // A call site outside any class scope has no implicit `this`; one owned by
-    // a namespace function (`ns::helper`) has no class to read first either,
-    // which the hierarchy walk below answers by finding no scope.
     if snapshot
         .entity_record(&reference.owner_id)
         .is_none_or(|owner| !owner.qualified_name.contains("::"))
@@ -3429,19 +3392,12 @@ fn resolve_undeclared_type_member(
         return None;
     }
     let trimmed = bound_type.trim();
-    // A `decltype(...)` or construction marker still needs comprehension the
-    // general rules do not have; the unique-member fallback must not guess one
-    // from the call's own name.
     if trimmed.starts_with("decltype(")
         || trimmed.starts_with("construct:(")
         || trimmed.starts_with("call:(")
     {
         return None;
     }
-    // An iterator of a standard container walks a type the library chose
-    // (`std::vector<int>::iterator` is an `int`), not the project class its
-    // tail could name. A template instantiation nobody declares is likewise
-    // the library's own shape rather than a generated project type.
     let spelled = unwrap_binding_type(bound_type);
     if spelled.trim_start_matches("::").starts_with("std::") && iterator_element(&spelled).is_some()
     {
@@ -3452,12 +3408,6 @@ fn resolve_undeclared_type_member(
         return None;
     }
     let head = type_head(&element);
-    // Nobody may add declarations to `std`, so a member read through a
-    // standard-library type belongs to the library whatever the workspace
-    // happens to declare: `saved_key_.clear()` on a `std::string` is not
-    // `leveldb::Slice::clear`, and `Statistics::load` is not
-    // `std::atomic<bool>::load`. Generated types are the case this rule serves,
-    // and they never spell `std`.
     let head = head.strip_prefix("::").unwrap_or(&head);
     if head == "std" || head.starts_with("std::") {
         return None;
@@ -3994,8 +3944,6 @@ fn unit_visible_hits<'a>(
         stored.file_id,
         &hits,
     )?;
-    // Narrowing to nothing states no evidence either way, and narrowing nothing
-    // is no narrowing at all.
     if visible.is_empty() || visible.len() == hits.len() {
         return Ok(hits);
     }
@@ -4352,15 +4300,10 @@ fn type_root_scope_in(
     // `ui::Widget` even when another file's namespace declares a namesake.
     let candidates = match compatible_candidates(snapshot, tail, &stored.language) {
         Some(hits) if global => {
-            // The spelling states the name exactly, but it still states no
-            // file: two classes may spell one qualified name, and only the one
-            // the unit's includes reach answers its calls.
             let hits = global_spelled_under(&hits, &head);
             Some(unit_visible_hits(store, snapshot, stored, hits, caches)?)
         }
         Some(hits) if head.contains("::") => {
-            // A qualified spelling names one class by scope alone, so the same
-            // visibility the bare name reads decides between namesakes.
             let hits = spelled_under(&hits, &head);
             Some(unit_visible_hits(store, snapshot, stored, hits, caches)?)
         }
@@ -4372,8 +4315,6 @@ fn type_root_scope_in(
                 Some(nested) => nested,
                 None => enclosing_scope_hits(snapshot, stored, hits),
             };
-            // Two files may spell one class name; the unit's own includes say
-            // which of them its calls reach.
             let hits = unit_visible_hits(store, snapshot, stored, hits, caches)?;
             Some(unit_spelled_hits(
                 store, snapshot, stored, &head, hits, caches,
@@ -5071,9 +5012,6 @@ fn expand_base_level(
             let hit = match candidates.as_slice() {
                 [] => None,
                 [hit] => Some(*hit),
-                // A namesake elsewhere in the workspace must not hide the
-                // base: an unqualified clause is read in the scope that
-                // encloses the derived class.
                 _ => enclosing_scope_hit(&scope.name, &lookup, &candidates),
             };
             if let Some(hit) = hit {

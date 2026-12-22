@@ -109,9 +109,6 @@ fn collect_relationships(
         } else {
             definitions
         };
-        // Which class a prototype belongs to is read from the same snapshot as
-        // the entities themselves: the two together decide which locations an
-        // answer reports.
         prefer_definitions(view, definitions)
     })?;
     let mut matches = Vec::new();
@@ -198,13 +195,7 @@ fn prefer_definitions(
     storage: &ReadView<'_>,
     definitions: Vec<StoredEntity>,
 ) -> EngineResult<Vec<StoredEntity>> {
-    /// One definition's evidence: the symbol its qualified name spells, the
-    /// parameters it counts, the list its signature states and the class the
-    /// member belongs to.
     type Evidence = (String, Option<usize>, Option<String>, Option<MemberClass>);
-    // Without a bodyless declaration there is nothing to supersede. Most
-    // names only have definitions; avoid rebuilding their parameter map for
-    // every reference to the same name.
     if !definitions.iter().any(is_declaration) {
         return Ok(definitions);
     }
@@ -237,9 +228,6 @@ fn prefer_definitions(
             };
             let parameters = parameter_evidence(metadata.signature.as_deref());
             let class = member_class(storage, &stored)?;
-            // A qualified name does not identify a C++ overload, so the pair
-            // also matches the parameters: `void f(int);` and `void f() {}`
-            // share a scope without naming one member.
             defined.iter().any(|(defined, arity, list, owner)| {
                 *defined == symbol
                     && same_parameters(
@@ -278,7 +266,6 @@ fn member_class(
     let Some(metadata) = code_metadata(stored) else {
         return Ok(None);
     };
-    // A scope-less symbol is free-standing: no class holds it.
     let Some(scope) = metadata.scope.as_deref().filter(|scope| !scope.is_empty()) else {
         return Ok(None);
     };
@@ -381,7 +368,6 @@ fn same_class(declared: Option<&MemberClass>, defined: Option<&MemberClass>) -> 
                     _ => declared.unique && defined.unique,
                 }
         }
-        // A member whose qualified name carries no class is no class's member.
         _ => true,
     }
 }
@@ -439,12 +425,6 @@ fn collect_match(
         |_| false,
         signal,
     )?;
-    // Repeating call sites are distinct relationship evidence: the
-    // relationship pipeline returns one edge per recorded site. Call-hierarchy
-    // consumers collapse sites themselves when their contract asks for one
-    // entry per caller/callee pair.
-    // A call through a base reference dispatches into the body that overrides
-    // the base member, so those callers answer for this definition too.
     if direction == Direction::In && edges.len() <= limit {
         let inherited = inherited_callers(
             storage,
@@ -461,9 +441,6 @@ fn collect_match(
     }
     let truncated = edges.len() > limit;
     edges.truncate(limit);
-    // The query direction picks the other endpoint, not the root's position in
-    // the edge: an inherited caller may be the queried body itself, and its
-    // relationship is still the incoming one the query asked for.
     let endpoints: Vec<_> = edges
         .iter()
         .map(|(edge, _)| match (direction, edge.source == edge.target) {
@@ -527,12 +504,6 @@ fn inherited_callers(
         return Ok(Vec::new());
     }
     let members = overridden_members(storage, stored, signal)?;
-    // A call site that spells the base scope calls that implementation directly,
-    // whatever the object it is written through would dispatch to
-    // (`Derived::Func() { Base::Func(); }`). It answers nothing here, and the
-    // body it is written in is irrelevant: a helper beside the override spells
-    // it the same way. A call through a base reference states no scope and does
-    // dispatch (`Base& b = *this; b.f();`), so it stays a caller.
     let skip = |edge: &FileEdge| {
         matches!(
             edge.provenance,
@@ -574,7 +545,6 @@ fn overridden_members(
     if metadata.language != Some(Language::Cpp) {
         return Ok(Vec::new());
     }
-    // A scope-less symbol is free-standing: no class holds it and nothing dispatches to it.
     let (Some(member), Some(scope)) = (
         metadata
             .symbol_name
@@ -589,9 +559,6 @@ fn overridden_members(
     if bases.is_empty() {
         return Ok(Vec::new());
     }
-    // A base's member is what that class body declares: the qualified name is
-    // shared by every target that declares the class, and their members are
-    // different symbols however alike they look.
     let mut candidates: Vec<(usize, EntityId)> = Vec::new();
     for (distance, base) in &bases {
         check_cancelled(signal)?;
@@ -604,14 +571,6 @@ fn overridden_members(
     if candidates.is_empty() {
         return Ok(Vec::new());
     }
-    // A call dispatches only through a virtual member that takes the derived
-    // body's own parameters and qualifiers: an arity alone cannot tell `int`
-    // from `double`, and a member qualified `const` is another overload. The
-    // specifier is written once, though, and not always on the entity the call
-    // reaches: `virtual void Func();` stands in the header while the body that
-    // carries the call sites writes plain `void Base::Func()`, so the two
-    // spellings are one member and either one marks it. An override that
-    // repeats only `override` marks its own member the same way.
     let declared: HashMap<EntityId, CodeMetadata> = storage
         .fetch_code_metadata(
             &candidates
@@ -639,12 +598,6 @@ fn overridden_members(
             .then_some((*distance, id, base))
         })
         .collect();
-    // Virtual status is inherited too: `Base` writes `virtual void f()`,
-    // `Mid : Base` writes plain `void f() {}`, and `Leaf : Mid` still
-    // overrides a virtual member. Candidates follow the base walk nearest
-    // first, so a virtual spelling at the same distance (the declaration and
-    // body of one member) or at a greater one (a higher base) marks this one.
-    // Siblings at one distance are separate classes and mark nothing.
     let virtual_members: Vec<bool> = matched
         .iter()
         .map(|(distance, id, base)| {
@@ -780,8 +733,6 @@ fn classes_named(
     signal: Option<&CancellationToken>,
 ) -> EngineResult<Vec<EntityId>> {
     check_cancelled(signal)?;
-    // A scope may spell its separators either way, so both sides of the
-    // comparison below are read in the one form the qualified name states.
     let qualified = qualified.replace('.', "::");
     let (class_name, class_scope) = split_symbol(&qualified);
     if class_name.is_empty() {
@@ -794,10 +745,6 @@ fn classes_named(
         None,
         MAX_SYMBOL_MATCHES,
     )?;
-    // `select_symbols` reads a missing scope as "any scope", which is what a
-    // name-only query wants. The qualified name here states the scope, so the
-    // global `Base` must not count the `other::Base` a second target declares:
-    // that namesake would look like an ambiguity the workspace does not have.
     let metadata: HashMap<EntityId, CodeMetadata> = storage
         .fetch_code_metadata(&matched.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>())?
         .into_iter()
@@ -807,9 +754,6 @@ fn classes_named(
         .into_iter()
         .filter(|(id, _)| {
             metadata.get(id).is_some_and(|metadata| {
-                // Rust reaches a named item through its modules, so the
-                // spelling alone does not place it; `select_symbols` already
-                // answered that question there.
                 metadata.language == Some(Language::Rust)
                     || qualified_metadata(metadata)
                         .is_some_and(|spelled| spelled.replace('.', "::") == qualified)
@@ -873,7 +817,6 @@ fn member_classes(
     signal: Option<&CancellationToken>,
 ) -> EngineResult<Vec<EntityId>> {
     let (class_name, class_scope) = split_symbol(scope);
-    // A scope that names no class (`A::`) holds the member in no body.
     if class_name.is_empty() {
         return Ok(Vec::new());
     }
@@ -1210,8 +1153,6 @@ fn neighborhood(
                 check_cancelled(signal)?;
             }
             if batch.is_empty() {
-                // Only rows the caller skipped so far: what follows may still
-                // answer, so read further instead of stopping here.
                 if drained {
                     break 'read;
                 }

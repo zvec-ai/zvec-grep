@@ -273,8 +273,6 @@ fn named_type(
             [] => {}
             [hit] => return Ok(Some(Type::Class((*hit).clone()))),
             _ => {
-                // One qualified name, two declarations: the reference reaches
-                // the class its translation unit includes, and only that one.
                 let visible =
                     super::unit_hits(store, snapshot, caches, "cpp", context.file, &hits)?;
                 return match visible.as_slice() {
@@ -494,10 +492,6 @@ fn member(
     let branched = collect_base_scopes(store, snapshot, caches, &root, &mut scopes, "cpp", 8)?;
     let mut inherited = None;
     for scope in scopes {
-        // A member is written in the class body the unit reads, so only the
-        // spellings that class declares are its members: a namesake class in a
-        // file the unit never pulls in declares members of its own under the
-        // very same qualified name.
         let members: Vec<&NameIndexEntry> =
             super::declarations_in(store, snapshot, caches, "cpp", &hits, &scope)?;
         let hit = match members.as_slice() {
@@ -534,19 +528,12 @@ fn member_spelling<'a>(
     members: &[&'a NameIndexEntry],
     arity: Option<usize>,
 ) -> crate::EngineResult<Option<&'a NameIndexEntry>> {
-    // A member belongs to the class body the unit read, so a same-named member
-    // of a namesake class in a file the unit never pulls in is not what the
-    // call reaches.
     let visible = super::unit_hits(store, snapshot, caches, "cpp", context.file, members)?;
     let seen = if visible.is_empty() {
         members
     } else {
         visible.as_slice()
     };
-    // A class read through a header offers two spellings of one member — the
-    // declaration and the body implementing it — and the pair is one symbol.
-    // It is settled before the overload count, which would otherwise see two
-    // members accepting the same call and decline to choose.
     let paired = super::prefer_definitions(snapshot, seen.to_vec());
     let spelling = match paired.as_slice() {
         [hit] => Some(*hit),
@@ -597,8 +584,6 @@ fn paired_body<'a>(
             (Some(declared), None) => {
                 super::unit_includes(store, snapshot, caches, "cpp", hit.file_id, declared)?
             }
-            // A spelling whose class the workspace cannot place states nothing
-            // about where its body is written, so the body still stands for it.
             (None, _) => true,
         };
         if pairs {
@@ -852,10 +837,6 @@ pub(super) fn resolve_receiver(
             return Ok(None);
         }
         let Some(ty) = variable_type(store, snapshot, caches, &context, receiver, 16)? else {
-            // The binding exists but names something this rule cannot
-            // materialize — a container element, an iterator, a subscript or
-            // another step the extractor recorded. Hand the receiver to the
-            // general typed-receiver rules instead of blocking them.
             return Ok(None);
         };
         ty
