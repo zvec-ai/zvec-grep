@@ -1125,7 +1125,7 @@ fn append_entity(
     });
 }
 
-// Go, PHP and C# retain all code outside declarations. JS/TS also needs the bodies of
+// PHP and C# retain all code outside declarations. JS/TS also needs the bodies of
 // callbacks with no symbol owner: excluding their local variables must not
 // remove their contents from retrieval. C/C++ keeps the text no entity bounded
 // — a file whose only entity owns a call still has to answer for the constants,
@@ -1139,18 +1139,21 @@ fn append_code_gaps(
     overlap_chars: usize,
     output: &mut Vec<ExtractedEntity>,
 ) {
-    if output.is_empty()
-        || !matches!(
-            format,
-            FileFormat::C
-                | FileFormat::Cpp
-                | FileFormat::CSharp
-                | FileFormat::Go
-                | FileFormat::JavaScript
-                | FileFormat::Php
-                | FileFormat::TypeScript
-        )
-    {
+    let include_gaps = match format {
+        // When constants are the only Go symbols, extracting them replaces the
+        // whole-file fallback. Keep imports and variables searchable too.
+        FileFormat::Go => entities
+            .iter()
+            .all(|entity| entity.symbol_type == Some(SymbolType::Value)),
+        FileFormat::C
+        | FileFormat::Cpp
+        | FileFormat::CSharp
+        | FileFormat::JavaScript
+        | FileFormat::Php
+        | FileFormat::TypeScript => true,
+        _ => false,
+    };
+    if output.is_empty() || !include_gaps {
         return;
     }
     let mut covered = Vec::with_capacity(entities.len() * 2);
