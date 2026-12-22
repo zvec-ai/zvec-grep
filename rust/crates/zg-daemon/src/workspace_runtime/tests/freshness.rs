@@ -1542,6 +1542,7 @@ async fn public_wait_reuses_reconciliation_without_engine_rescan() {
 struct BufferedWatcher {
     session: ManualWatchSession,
     registration_failed: AtomicBool,
+    fail_flush: AtomicBool,
     sender: mpsc::Sender<WorkspaceChangeBatch>,
     pending: AtomicBool,
     flushed: mpsc::UnboundedSender<()>,
@@ -1555,6 +1556,30 @@ impl WorkspaceWatchSessionPort for BufferedWatcher {
 
     async fn next_changes(&self, control: &TaskControl) -> Result<WorkspaceChangeBatch, HostError> {
         self.session.next_changes(control).await
+    }
+
+    async fn flush(&self) -> Result<(), HostError> {
+        if self.fail_flush.load(Ordering::Acquire) {
+            // Native flush can publish a rescan before returning the registration error.
+            self.sender
+                .send(WorkspaceChangeBatch {
+                    changes: vec![WorkspaceChange::Rescan],
+                })
+                .await
+                .expect("initial rescan");
+            drop(
+                self.sender
+                    .reserve_many(self.sender.max_capacity())
+                    .await
+                    .expect("rescan drained"),
+            );
+            self.registration_failed.store(true, Ordering::Release);
+            return Err(HostError::storage_failure(
+                "watcher",
+                "registration refresh failed",
+            ));
+        }
+        Ok(())
     }
 
     async fn flush_pending(&self) -> Result<(), HostError> {
@@ -1593,6 +1618,7 @@ fn buffered_watcher() -> (Arc<BufferedWatcher>, mpsc::UnboundedReceiver<()>) {
     let (flushed, barriers) = mpsc::unbounded_channel();
     let watcher = Arc::new(BufferedWatcher {
         registration_failed: AtomicBool::new(false),
+        fail_flush: AtomicBool::new(false),
         session: ManualWatchSession {
             receiver: Arc::new(tokio::sync::Mutex::new(receiver)),
             closes: Arc::new(AtomicUsize::new(0)),
@@ -1602,6 +1628,161 @@ fn buffered_watcher() -> (Arc<BufferedWatcher>, mpsc::UnboundedReceiver<()>) {
         flushed,
     });
     (watcher, barriers)
+}
+
+#[tokio::test]
+async fn scan_repair_keeps_a_repeated_observation_during_registration() {
+    #[derive(Default)]
+    struct PausedFactory {
+        registering: tokio::sync::Notify,
+        resume: tokio::sync::Notify,
+    }
+
+    #[async_trait]
+    impl WorkspaceWatcherFactoryPort for PausedFactory {
+        async fn watch(
+            &self,
+            _request: &WatchRequest,
+            _control: &TaskControl,
+        ) -> Result<Arc<dyn WorkspaceWatchSessionPort>, HostError> {
+            self.registering.notify_one();
+            self.resume.notified().await;
+            Ok(buffered_watcher().0)
+        }
+    }
+
+    let workspace = tempdir().expect("workspace");
+    let root = workspace.path().canonicalize().expect("root");
+    let factory = Arc::new(PausedFactory::default());
+    let manager = WorkspaceRuntimeManager::new(
+        Arc::new(RecordingExecutor::default()),
+        factory.clone(),
+        SchedulerConfig::default(),
+    );
+    let runtime = manager
+        .runtime(root, &IndexOptions::default())
+        .expect("runtime");
+    let register = |observed: Arc<ScanRules>| async {
+        let (result, ()) = tokio::join!(manager.ensure_watching(Arc::clone(&runtime)), async {
+            factory.registering.notified().await;
+            runtime.observe_scan_for_refresh(observed);
+            factory.resume.notify_one();
+        });
+        result.expect("register watcher");
+    };
+    let a = Arc::new(ScanRules::default());
+    let b = Arc::new(
+        super::super::ScanRulesUpdate {
+            include_hidden: Some(true),
+            ..Default::default()
+        }
+        .apply(&a)
+        .expect("changed rules"),
+    );
+    register(a.clone()).await;
+    // Both searches see B, but the factory read A between the searches.
+    runtime.observe_scan_for_refresh(b.clone());
+    register(b.clone()).await;
+    assert_eq!(
+        super::super::lock(&runtime.freshness)
+            .pending_scan
+            .as_deref(),
+        Some(b.as_ref())
+    );
+    // A subsequent registration covers the latest observation.
+    register(a).await;
+    assert!(
+        super::super::lock(&runtime.freshness)
+            .pending_scan
+            .is_none()
+    );
+    manager.shutdown_all().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn first_flush_failure_keeps_the_only_session_for_native_recovery() {
+    let workspace = tempdir().expect("workspace");
+    let root = workspace.path().canonicalize().expect("root");
+    let (initial, _) = buffered_watcher();
+    initial.fail_flush.store(true, Ordering::Release);
+    let executor = Arc::new(RecordingExecutor::default());
+    let manager = WorkspaceRuntimeManager::new(
+        executor.clone(),
+        Arc::new(BufferedWatcherFactory(initial.clone().into())),
+        SchedulerConfig::default(),
+    );
+    let runtime = manager
+        .runtime(root.clone(), &IndexOptions::default())
+        .expect("runtime");
+    assert!(manager.ensure_watching(Arc::clone(&runtime)).await.is_err());
+    runtime.settle_jobs(&manager.inner.scheduler, None).await;
+    assert_eq!(initial.session.closes.load(Ordering::Acquire), 0);
+    // The native backend retries independently and emits a rescan upon recovery.
+    initial.fail_flush.store(false, Ordering::Release);
+    deliver(&manager, &initial.sender, &root, WorkspaceChange::Rescan).await;
+    assert_eq!(executor.calls.lock().expect("jobs").len(), 2);
+    assert!(
+        !runtime.is_reconciled(),
+        "a registration gap invalidates coverage"
+    );
+    manager.shutdown_all().await.expect("shutdown");
+    assert_eq!(initial.session.closes.load(Ordering::Acquire), 1);
+}
+
+#[tokio::test]
+async fn scan_repair_keeps_the_old_session_when_the_first_flush_fails() {
+    let workspace = tempdir().expect("workspace");
+    let root = workspace.path().canonicalize().expect("root");
+    let (initial, _) = buffered_watcher();
+    let factory = Arc::new(BufferedWatcherFactory(initial.clone().into()));
+    let executor = Arc::new(RecordingExecutor::default());
+    let manager = WorkspaceRuntimeManager::new(
+        executor.clone(),
+        factory.clone(),
+        SchedulerConfig::default(),
+    );
+    let runtime = manager
+        .runtime(root.clone(), &IndexOptions::default())
+        .expect("runtime");
+    manager
+        .ensure_watching(Arc::clone(&runtime))
+        .await
+        .expect("warm watcher");
+    simulate_previous_scan_rules(&runtime);
+    runtime.observe_scan_for_refresh(Arc::new(ScanRules::default()));
+    let (failed, _) = buffered_watcher();
+    failed.fail_flush.store(true, Ordering::Release);
+    *factory.0.lock().expect("next session") = failed.clone();
+    let result = tokio::time::timeout(
+        Duration::from_secs(2),
+        manager.ensure_watching(Arc::clone(&runtime)),
+    )
+    .await
+    .expect("drain during flush");
+    assert!(result.is_err());
+    runtime.settle_jobs(&manager.inner.scheduler, None).await;
+    assert_eq!(initial.session.closes.load(Ordering::Acquire), 0);
+    assert_eq!(failed.session.closes.load(Ordering::Acquire), 1);
+    assert!(!runtime.is_reconciled());
+    *factory.0.lock().expect("next session") = buffered_watcher().0;
+    deliver(
+        &manager,
+        &initial.sender,
+        &root,
+        WorkspaceChange::Upsert("still-watched.txt".into()),
+    )
+    .await;
+    assert_eq!(
+        executor.calls.lock().expect("jobs").len(),
+        2,
+        "initial rescan and old watcher's upsert"
+    );
+    manager
+        .ensure_watching(Arc::clone(&runtime))
+        .await
+        .expect("retry");
+    assert_eq!(initial.session.closes.load(Ordering::Acquire), 1);
+    manager.shutdown_all().await.expect("shutdown");
 }
 
 #[tokio::test]

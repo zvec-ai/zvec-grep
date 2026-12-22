@@ -158,16 +158,31 @@ struct WatcherHandle {
 }
 
 impl WatcherHandle {
-    async fn wait_for_pending_batches(&self) -> Result<(), EngineError> {
-        let (sender, receiver) = oneshot::channel();
-        self.barrier
-            .send(sender)
-            .await
-            .map_err(|_| EngineError::resource_closed("workspace watcher has stopped"))?;
-        receiver
-            .await
-            .map_err(|_| EngineError::resource_closed("workspace watcher barrier was interrupted"))
+    async fn close(self) -> Result<(), WorkspaceRuntimeError> {
+        self.cancellation.cancel();
+        let close_result = self.session.close().await;
+        let join_result = self.task.await;
+        close_result?;
+        join_result.map_err(|error| {
+            WorkspaceRuntimeError::Watcher(HostError::internal(format!(
+                "workspace watcher orchestration failed: {error}"
+            )))
+        })?;
+        Ok(())
     }
+}
+
+async fn wait_for_pending_batches(
+    barrier: &mpsc::Sender<oneshot::Sender<()>>,
+) -> Result<(), EngineError> {
+    let (sender, receiver) = oneshot::channel();
+    barrier
+        .send(sender)
+        .await
+        .map_err(|_| EngineError::resource_closed("workspace watcher has stopped"))?;
+    receiver
+        .await
+        .map_err(|_| EngineError::resource_closed("workspace watcher barrier was interrupted"))
 }
 
 #[derive(Clone, Debug)]
@@ -460,7 +475,7 @@ impl WorkspaceRuntimeManager {
             if state.background_scan_repair {
                 return Ok(true);
             }
-            if state.pending_scan.is_some() && state.watch.is_some() {
+            if state.pending_scan.is_some() && runtime.watcher_active.load(Ordering::Acquire) {
                 state.background_scan_repair = true;
                 drop(state);
                 let manager = self.clone();
@@ -615,7 +630,7 @@ impl WorkspaceRuntimeManager {
             .flush_pending()
             .await
             .map_err(map_host_error)?;
-        handle.wait_for_pending_batches().await
+        wait_for_pending_batches(&handle.barrier).await
     }
 
     /// Explicit inspection always reads disk. The runtime keeps the observation for cheap
@@ -1091,17 +1106,11 @@ impl WorkspaceRuntimeManager {
             *lock(&runtime.pending_watcher_configuration) = Some(completed);
         }
         let pending = lock(&runtime.pending_watcher_configuration).clone();
-        let pending_scan = lock(&runtime.freshness).pending_scan.clone();
         let configured_job = pending.as_ref().map(|(id, _)| *id);
-        if let Some(handle) = watcher.as_ref()
-            && !handle.task.is_finished()
-            && pending_scan.is_none()
-            && (configured_job.is_none() || handle.configured_job == configured_job)
-        {
+        if !runtime.begin_watch_registration(watcher.as_ref(), configured_job) {
             lock(&runtime.pending_watcher_configuration).take();
             return Ok(());
         }
-        runtime.require_reconciliation();
         let cancellation = self.inner.shutdown.child_token();
         let watch = self
             .inner
@@ -1119,58 +1128,46 @@ impl WorkspaceRuntimeManager {
             session.close().await?;
             return Ok(());
         }
+        let (barrier, barriers) = mpsc::channel(1);
+        let weak_runtime = Arc::downgrade(&runtime);
+        let mut batches = Box::pin(watch_loop(
+            Arc::downgrade(&self.inner),
+            weak_runtime.clone(),
+            Arc::clone(&session),
+            cancellation.clone(),
+            barriers,
+        ));
         // Prepare the new policy before retiring the current session. A failed
         // initialization leaves the previous watcher running.
-        if pending_scan.is_some() && watcher.is_some() && !session.registration_intact() {
-            // A native session may be retrying registration even though creation succeeded.
+        let replacing = runtime.watcher_active.load(Ordering::Acquire);
+        if replacing
+            && let Err(error) =
+                initialize_replacement(session.as_ref(), &barrier, &mut batches).await
+        {
             cancellation.cancel();
-            session.close().await?;
-            return Err(HostError::storage_failure(
-                "workspace watcher",
-                "replacement watcher could not register the workspace",
-            )
-            .into());
-        }
-        if let Some(previous) = watcher.take() {
-            previous.cancellation.cancel();
-            if let Err(error) = previous.session.close().await {
-                warn!(%error, "previous watcher close failed during replacement");
+            drop(batches);
+            if let Err(close_error) = session.close().await {
+                warn!(%close_error, "replacement watcher close failed");
             }
-            if let Err(error) = previous.task.await {
-                warn!(%error, "previous watcher task failed during replacement");
-            }
+            return Err(error);
         }
         if let Some((_, template)) = pending {
             *lock(&runtime.index_template) = template;
             lock(&runtime.pending_watcher_configuration).take();
         }
-        {
-            let mut state = lock(&runtime.freshness);
-            // A later refresh can observe another direct write while registration is in flight.
-            if state.pending_scan.as_ref().map(Arc::as_ptr)
-                == pending_scan.as_ref().map(Arc::as_ptr)
-                || state.pending_scan.as_deref() == Some(&watch.scan)
-            {
-                state.pending_scan = None;
-            }
-            state.watch = Some(watch);
-        }
-        runtime.watcher_active.store(true, Ordering::Release);
-        let weak_inner = Arc::downgrade(&self.inner);
-        let weak_runtime = Arc::downgrade(&runtime);
-        let task_session = Arc::clone(&session);
+        runtime.install_watch(watch, watcher.as_ref());
         let task_cancellation = cancellation.clone();
-        let (barrier, barriers) = mpsc::channel(1);
         let task = tokio::spawn(async move {
-            watch_loop(
-                weak_inner,
-                weak_runtime,
-                task_session,
-                task_cancellation,
-                barriers,
-            )
-            .await;
+            batches.await;
+            if let Some(runtime) = weak_runtime.upgrade() {
+                // A retiring loop must not invalidate the successor's proof.
+                let mut state = lock(&runtime.freshness);
+                if !task_cancellation.is_cancelled() {
+                    runtime.watcher_stopped(&mut state);
+                }
+            }
         });
+        let previous = watcher.take();
         let handle = watcher.insert(WatcherHandle {
             configured_job,
             barrier,
@@ -1178,10 +1175,19 @@ impl WorkspaceRuntimeManager {
             session,
             task,
         });
-        // Cover the interval between indexing and installing a watcher, including
-        // first activation. A barrier ensures the daemon has queued the reconciliation.
-        handle.session.flush().await?;
-        handle.wait_for_pending_batches().await?;
+        if let Some(previous) = previous
+            && let Err(error) = previous.close().await
+        {
+            warn!(%error, "previous watcher close failed during replacement");
+        }
+        // On first activation the native session is the only source of background
+        // recovery. Keep its retry loop running even if the first flush fails.
+        if !replacing
+            && let Err(error) = reconcile_watcher(handle.session.as_ref(), &handle.barrier).await
+        {
+            lock(&runtime.freshness).watch = None;
+            return Err(error);
+        }
         Ok(())
     }
 
@@ -1194,21 +1200,12 @@ impl WorkspaceRuntimeManager {
     }
 
     async fn close_watcher(runtime: &WorkspaceRuntime) -> Result<(), WorkspaceRuntimeError> {
-        let handle = runtime.watcher.lock().await.take();
-        let Some(handle) = handle else {
+        let mut watcher = runtime.watcher.lock().await;
+        let Some(handle) = watcher.take() else {
             return Ok(());
         };
-        handle.cancellation.cancel();
-        let close_result = handle.session.close().await;
-        let join_result = handle.task.await;
-        runtime.watcher_active.store(false, Ordering::Release);
-        close_result?;
-        join_result.map_err(|error| {
-            WorkspaceRuntimeError::Watcher(HostError::internal(format!(
-                "workspace watcher orchestration failed: {error}"
-            )))
-        })?;
-        Ok(())
+        runtime.watcher_stopped(&mut lock(&runtime.freshness));
+        handle.close().await
     }
 }
 
@@ -1429,6 +1426,45 @@ impl Drop for RuntimeManagerInner {
     }
 }
 
+async fn reconcile_watcher(
+    session: &dyn WorkspaceWatchSessionPort,
+    barrier: &mpsc::Sender<oneshot::Sender<()>>,
+) -> Result<(), WorkspaceRuntimeError> {
+    // Cover the interval between indexing and installing a watcher, including
+    // first activation. A barrier ensures the daemon has queued the reconciliation.
+    session.flush().await?;
+    wait_for_pending_batches(barrier).await?;
+    Ok(())
+}
+
+async fn initialize_replacement(
+    session: &dyn WorkspaceWatchSessionPort,
+    barrier: &mpsc::Sender<oneshot::Sender<()>>,
+    batches: impl Future<Output = ()>,
+) -> Result<(), WorkspaceRuntimeError> {
+    let check_registration = || {
+        // Native registration may be retrying after creation or after a gap during flush.
+        if !session.registration_intact() {
+            return Err(HostError::storage_failure(
+                "workspace watcher",
+                "replacement watcher could not register the workspace",
+            )
+            .into());
+        }
+        Ok(())
+    };
+    check_registration()?;
+    // Drain the bounded stream during flush, but keep it scoped to this
+    // request until the replacement is ready to take over.
+    tokio::select! {
+        () = batches => Err(EngineError::resource_closed("workspace watcher stopped during registration").into()),
+        result = reconcile_watcher(session, barrier) => {
+            result?;
+            check_registration()
+        }
+    }
+}
+
 async fn watch_loop(
     weak_inner: Weak<RuntimeManagerInner>,
     weak_runtime: Weak<WorkspaceRuntime>,
@@ -1437,11 +1473,14 @@ async fn watch_loop(
     mut barriers: mpsc::Receiver<oneshot::Sender<()>>,
 ) {
     let control = TaskControl::new(cancellation);
+    let mut initialized = false;
     loop {
         let changes = tokio::select! {
             biased;
+            () = control.cancellation.cancelled() => break,
             batch = session.next_changes(&control) => batch,
             Some(acknowledge) = barriers.recv() => {
+                initialized = true;
                 let _ = acknowledge.send(());
                 continue;
             }
@@ -1501,18 +1540,15 @@ async fn watch_loop(
                 return;
             };
             runtime.complete_job(&completed);
-            if completed.job.state != JobState::Succeeded {
+            // Batches before the first barrier belong to registration itself.
+            // A failed flush can emit a rescan; it must not retry itself in a loop.
+            if completed.job.state != JobState::Succeeded || !initialized {
                 return;
             }
             if let Err(error) = manager.ensure_watching(Arc::clone(&runtime)).await {
                 warn!(%error, "watch successor could not activate pending configuration");
             }
         });
-    }
-    if let Some(runtime) = weak_runtime.upgrade() {
-        runtime.require_reconciliation();
-        runtime.watcher_active.store(false, Ordering::Release);
-        lock(&runtime.freshness).watch = None;
     }
 }
 
