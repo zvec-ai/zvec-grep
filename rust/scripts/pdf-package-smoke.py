@@ -58,11 +58,12 @@ def check_rg(execute, label, needle, expected, *filters, path=".", **kwargs):
     # the filename even when searching a single raw PDF.
     args = ["--rg", "--no-config", "-H", "-F", needle, *filters, path]
     out, err = execute(label, args, (0,) if expected else (1,), **kwargs)
-    found = set()
+    found = {}
     for line in out.splitlines():
         name, _, text = line.partition(":")
         check(needle in text, f"{label}: {line!r}")
-        found.add(Path(name).as_posix())
+        pages = re.match(r"\[pages: ([\d,]+)\] ", text)
+        found[Path(name).as_posix()] = pages[1] if pages else None
     check(found == expected, f"{label}: expected {expected}, got {out!r}")
     return err
 
@@ -145,7 +146,7 @@ def remote_layout_cache_smoke(execute, workspace, home, env, cache, provider):
             fixture(root / "added.pdf", [["Cobalt verification completes the recovery."]])
             index(f"{provider}-cache-incremental", ["--index", "--allow-remote"], ["2 scanned", "1 added", "1 unchanged"])
             check(saved_cache() == str(cache), "Incremental index lost the saved model cache")
-            check_rg(execute, f"{provider}-cache-rg", "Cobalt verification", {"added.pdf"},
+            check_rg(execute, f"{provider}-cache-rg", "Cobalt verification", {"added.pdf": "1"},
                      cwd=root, environment=isolated_env)
 
             if provider == "http":
@@ -271,7 +272,7 @@ def main():
                             x, y, width, height = map(float, coords)
                             check(all(math.isfinite(v) for v in (x, y, width, height)) and width >= 0 and height >= 0, coords)
                         check(any(abs(float(x)) > 1 or abs(float(y)) > 1 for x, y, _, _ in boxes), "Boxes unexpectedly normalized")
-            check_rg(execute, "rg-real", "Andreas Gal", {"paper.pdf"}, "-t", "pdf")
+            check_rg(execute, "rg-real", "Andreas Gal", {"paper.pdf": "1"}, "-t", "pdf")
 
             fixture(workspace / "pages.pdf", [["Orchid recovery requires five minutes.", "Keep the original journal before retrying."],
                                             ["Cobalt verification completes the recovery.", "Confirm the journal before accepting more requests."]])
@@ -282,24 +283,27 @@ def main():
             check("empty.pdf" in out + err and "OCR is not enabled" in out + err, out + err)
             out, _ = execute("query-isolation", ["Orchid recovery", "--preview", "short", "--limit", "3", "--refresh", "off"])
             check("notes.md" in out and "pages.pdf" in out and "broken.pdf" not in out, out)
-            mixed = {"pages.pdf", "notes.md"}
+            mixed = {"pages.pdf": "1", "notes.md": None}
             err = check_rg(execute, "rg-unavailable", "Orchid recovery", mixed)
             check("zg --index" in err and "searching 1 files as raw content" in err, err)
-            err = check_rg(execute, "rg-explicit-unavailable", "truncated document", {"broken.pdf"}, path="broken.pdf")
+            err = check_rg(execute, "rg-explicit-unavailable", "truncated document", {"broken.pdf": None}, path="broken.pdf")
             check("zg --index" in err, err)
             check_rg(execute, "rg-mixed", "Orchid recovery", mixed, "-g", "!broken.pdf")
-            check_rg(execute, "rg-page-two", "Cobalt verification", {"pages.pdf"}, "-t", "pdf", "-g", "!broken.pdf")
+            check_rg(execute, "rg-page-two", "Cobalt verification", {"pages.pdf": "2"}, "-t", "pdf", "-g", "!broken.pdf")
+            out, _ = execute("rg-json", ["--rg", "--no-config", "--json", "-F", "Cobalt verification", "pages.pdf"])
+            hits = [event["data"] for event in map(json.loads, out.splitlines()) if event["type"] == "match"]
+            check(len(hits) == 1 and hits[0].get("pages") == [2] and hits[0]["lines"]["text"].startswith("Cobalt"), out)
             fixture(workspace / "broken.pdf", [["Repaired document preserves searchable recovery instructions."]])
             fixture(workspace / "pages.pdf", [["Updated orchid instructions replace the earlier waiting period."]])
             out, _ = execute("index-retry-modified", ["--index"])
             check("0 failed" in out and "1 retried" in out and "1 modified" in out, out)
-            check_rg(execute, "rg-repaired", "Repaired document", {"broken.pdf"})
-            check_rg(execute, "rg-updated", "Updated orchid", {"pages.pdf"})
-            check_rg(execute, "rg-stale", "Cobalt verification", set())
+            check_rg(execute, "rg-repaired", "Repaired document", {"broken.pdf": "1"})
+            check_rg(execute, "rg-updated", "Updated orchid", {"pages.pdf": "1"})
+            check_rg(execute, "rg-stale", "Cobalt verification", {})
             (workspace / "pages.pdf").unlink()
             out, _ = execute("index-deleted", ["--index"])
             check("1 deleted" in out, out)
-            check_rg(execute, "rg-deleted", "Updated orchid", set())
+            check_rg(execute, "rg-deleted", "Updated orchid", {})
             for provider in ["http", "qwen"]:
                 remote_layout_cache_smoke(execute, workspace, home, env, cache, provider)
             report["passed"] = True

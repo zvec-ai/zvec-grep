@@ -11,6 +11,8 @@ use std::{
     },
 };
 
+use ripgrep::SourceText;
+
 use super::extracted::{index_warning, indexed_entities};
 use crate::{
     EngineError, EngineResult,
@@ -42,7 +44,7 @@ struct PdfIndex {
 
 impl PdfSources {
     /// None lets rg apply its usual binary detection and raw file handling.
-    pub(crate) fn read(&self, path: &Path) -> io::Result<Option<Vec<u8>>> {
+    pub(crate) fn read(&self, path: &Path) -> io::Result<Option<SourceText>> {
         let path = path.canonicalize()?;
         let Some(index) = self.index(path.parent().unwrap_or(&path))? else {
             return Ok(None);
@@ -139,8 +141,9 @@ fn fallback<T>(path: &Path, error: EngineError) -> io::Result<Option<T>> {
 
 /// Overlapping entities share bytes in the original Markdown. Keep each byte
 /// once, and bound omitted whitespace to the PDF serializer's page separator.
-fn document(entities: &[Entity]) -> Vec<u8> {
-    let mut bytes = Vec::new();
+fn document(entities: &[Entity]) -> SourceText {
+    let mut source = SourceText::default();
+    let bytes = &mut source.bytes;
     let mut end = 0;
     for entity in entities {
         let (Content::Text(text), Some(map)) = (entity.content(), entity.source_map()) else {
@@ -150,10 +153,19 @@ fn document(entities: &[Entity]) -> Vec<u8> {
         if start > end && !bytes.is_empty() {
             bytes.extend_from_slice(&b"\n\n"[..(start - end).min(2)]);
         }
-        if let Some(suffix) = text.get(end.saturating_sub(start)..) {
+        let overlap = end.saturating_sub(start);
+        if let Some(suffix) = text.get(overlap..) {
+            // Clip blocks to the new suffix and account for shortened separators.
+            let project = |offset: usize| bytes.len() + offset.saturating_sub(overlap);
+            for part in &map.parts {
+                let range = project(part.range.start)..project(part.range.end);
+                if !range.is_empty() {
+                    source.pages.push(range, part.block.page);
+                }
+            }
             bytes.extend_from_slice(suffix.as_bytes());
             end = start + text.len();
         }
     }
-    bytes
+    source
 }

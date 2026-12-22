@@ -2215,7 +2215,7 @@ checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
 [[package]]
 name = "globset"
 version = "0.4.22"
-source = "git+https://github.com/zvec-ai/ripgrep.git?rev=9da88793925802be6daeeaf96116e07c486f8b07#9da88793925802be6daeeaf96116e07c486f8b07"
+source = "git+https://github.com/zvec-ai/ripgrep.git?rev=cf1713fcd88b550e0bbe3e0805775d7bd9776521#cf1713fcd88b550e0bbe3e0805775d7bd9776521"
 dependencies = [
  "aho-corasick",
  "bstr",
@@ -2227,7 +2227,7 @@ dependencies = [
 [[package]]
 name = "grep"
 version = "0.4.2"
-source = "git+https://github.com/zvec-ai/ripgrep.git?rev=9da88793925802be6daeeaf96116e07c486f8b07#9da88793925802be6daeeaf96116e07c486f8b07"
+source = "git+https://github.com/zvec-ai/ripgrep.git?rev=cf1713fcd88b550e0bbe3e0805775d7bd9776521#cf1713fcd88b550e0bbe3e0805775d7bd9776521"
 dependencies = [
  "grep-cli",
  "grep-matcher",
@@ -2240,7 +2240,7 @@ dependencies = [
 [[package]]
 name = "grep-cli"
 version = "0.1.13"
-source = "git+https://github.com/zvec-ai/ripgrep.git?rev=9da88793925802be6daeeaf96116e07c486f8b07#9da88793925802be6daeeaf96116e07c486f8b07"
+source = "git+https://github.com/zvec-ai/ripgrep.git?rev=cf1713fcd88b550e0bbe3e0805775d7bd9776521#cf1713fcd88b550e0bbe3e0805775d7bd9776521"
 dependencies = [
  "bstr",
  "globset",
@@ -2253,7 +2253,7 @@ dependencies = [
 [[package]]
 name = "grep-matcher"
 version = "0.1.10"
-source = "git+https://github.com/zvec-ai/ripgrep.git?rev=9da88793925802be6daeeaf96116e07c486f8b07#9da88793925802be6daeeaf96116e07c486f8b07"
+source = "git+https://github.com/zvec-ai/ripgrep.git?rev=cf1713fcd88b550e0bbe3e0805775d7bd9776521#cf1713fcd88b550e0bbe3e0805775d7bd9776521"
 dependencies = [
  "memchr",
 ]
@@ -2261,7 +2261,7 @@ dependencies = [
 [[package]]
 name = "grep-pcre2"
 version = "0.1.11"
-source = "git+https://github.com/zvec-ai/ripgrep.git?rev=9da88793925802be6daeeaf96116e07c486f8b07#9da88793925802be6daeeaf96116e07c486f8b07"
+source = "git+https://github.com/zvec-ai/ripgrep.git?rev=cf1713fcd88b550e0bbe3e0805775d7bd9776521#cf1713fcd88b550e0bbe3e0805775d7bd9776521"
 dependencies = [
  "grep-matcher",
  "log",
@@ -2271,7 +2271,7 @@ dependencies = [
 [[package]]
 name = "grep-printer"
 version = "0.3.2"
-source = "git+https://github.com/zvec-ai/ripgrep.git?rev=9da88793925802be6daeeaf96116e07c486f8b07#9da88793925802be6daeeaf96116e07c486f8b07"
+source = "git+https://github.com/zvec-ai/ripgrep.git?rev=cf1713fcd88b550e0bbe3e0805775d7bd9776521#cf1713fcd88b550e0bbe3e0805775d7bd9776521"
 dependencies = [
  "bstr",
  "grep-matcher",
@@ -2285,7 +2285,7 @@ dependencies = [
 [[package]]
 name = "grep-regex"
 version = "0.1.15"
-source = "git+https://github.com/zvec-ai/ripgrep.git?rev=9da88793925802be6daeeaf96116e07c486f8b07#9da88793925802be6daeeaf96116e07c486f8b07"
+source = "git+https://github.com/zvec-ai/ripgrep.git?rev=cf1713fcd88b550e0bbe3e0805775d7bd9776521#cf1713fcd88b550e0bbe3e0805775d7bd9776521"
 dependencies = [
  "bstr",
  "grep-matcher",
@@ -2297,7 +2297,7 @@ dependencies = [
 [[package]]
 name = "grep-searcher"
 version = "0.1.18"
-source = "git+https://github.com/zvec-ai/ripgrep.git?rev=9da88793925802be6daeeaf96116e07c486f8b07#9da88793925802be6daeeaf96116e07c486f8b07"
+source = "git+https://github.com/zvec-ai/ripgrep.git?rev=cf1713fcd88b550e0bbe3e0805775d7bd9776521#cf1713fcd88b550e0bbe3e0805775d7bd9776521"
 dependencies = [
  "bstr",
  "encoding_rs",
@@ -2621,7 +2621,7 @@ dependencies = [
 [[package]]
 name = "ignore"
 version = "0.4.35"
-source = "git+https://github.com/zvec-ai/ripgrep.git?rev=9da88793925802be6daeeaf96116e07c486f8b07#9da88793925802be6daeeaf96116e07c486f8b07"
+source = "git+https://github.com/zvec-ai/ripgrep.git?rev=cf1713fcd88b550e0bbe3e0805775d7bd9776521#cf1713fcd88b550e0bbe3e0805775d7bd9776521"
 dependencies = [
  "crossbeam-deque",
  "globset",
@@ -4389,7 +4389,7 @@ dependencies = [
 [[package]]
 name = "ripgrep"
 version = "16.0.0"
-source = "git+https://github.com/zvec-ai/ripgrep.git?rev=9da88793925802be6daeeaf96116e07c486f8b07#9da88793925802be6daeeaf96116e07c486f8b07"
+source = "git+https://github.com/zvec-ai/ripgrep.git?rev=cf1713fcd88b550e0bbe3e0805775d7bd9776521#cf1713fcd88b550e0bbe3e0805775d7bd9776521"
 dependencies = [
  "anyhow",
  "bstr",

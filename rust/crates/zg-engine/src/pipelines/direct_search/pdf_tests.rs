@@ -203,8 +203,9 @@ fn native_pdf_source_merges_overlaps_and_uses_the_nearest_index() {
     ] {
         let source = sources
             .read(&directory.join("manual.pdf"))
-            .expect("read index");
-        assert_eq!(source.as_deref(), Some(expected.as_bytes()));
+            .expect("read index")
+            .expect("indexed PDF");
+        assert_eq!(source.bytes, expected.as_bytes());
     }
     let missing = root.path().join("unindexed.pdf");
     fs::write(&missing, b"%PDF-1.7\nraw").expect("raw PDF");
@@ -212,7 +213,7 @@ fn native_pdf_source_merges_overlaps_and_uses_the_nearest_index() {
 }
 
 #[test]
-fn native_pdf_warns_about_stale_indexed_text() {
+fn native_pdf_reports_match_pages_and_warns_about_stale_text() {
     // rg owns process-wide logging and writes directly to stdout and stderr.
     const MESSAGES: &str = "ZG_TEST_PDF_MESSAGES";
     if let Some(flag) = std::env::var_os(MESSAGES) {
@@ -229,12 +230,22 @@ fn native_pdf_warns_about_stale_indexed_text() {
         return;
     }
 
-    let root = fixture_with_pages(&[&[(1, "indexed needle\n")]]);
+    // The first hit follows an overlapping UTF-8 prefix. The second spans
+    // two pages after a gap in the original Markdown.
+    let root = fixture_with_offsets(
+        &[
+            &[(1, "中😀 ind")],
+            &[(1, "😀 indexed "), (2, "needle\n")],
+            &[(3, "second nee"), (4, "dle\n")],
+        ],
+        &["manual.pdf"],
+        &[0, "中".len(), 100],
+    );
     let search = |flag: &str| {
         let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
             .args([
                 "--exact",
-                "pipelines::direct_search::pdf_tests::native_pdf_warns_about_stale_indexed_text",
+                "pipelines::direct_search::pdf_tests::native_pdf_reports_match_pages_and_warns_about_stale_text",
                 "--nocapture",
             ])
             .current_dir(root.path())
@@ -244,7 +255,9 @@ fn native_pdf_warns_about_stale_indexed_text() {
         assert!(output.status.success(), "{output:?}");
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(
-            stdout.contains("indexed needle\n") && !stdout.contains("Warning:"),
+            stdout.contains("[pages: 2] 中😀 indexed needle\n")
+                && stdout.contains("[pages: 3,4] second needle\n")
+                && !stdout.contains("Warning:"),
             "{stdout}"
         );
         String::from_utf8_lossy(&output.stderr).into_owned()
