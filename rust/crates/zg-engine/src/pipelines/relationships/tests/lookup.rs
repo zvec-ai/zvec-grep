@@ -1,5 +1,40 @@
 use super::*;
 
+#[tokio::test]
+async fn find_definition_returns_only_exact_locations() {
+    let fixture = Fixture::new();
+    let request = |name: &str| DefinitionOptions {
+        root: Some(fixture.root.clone()),
+        symbol: name.into(),
+        ..DefinitionOptions::default()
+    };
+    for name in ["red.run", "red::run"] {
+        let matches = fixture
+            .engine
+            .find_definition(request(name))
+            .await
+            .expect("qualified lookup");
+        assert!(!matches.truncated);
+        assert_eq!(matches.matches.len(), 1);
+        let matches = matches.matches;
+        assert_eq!(matches[0].symbol.name, "red::run");
+        assert_eq!(matches[0].symbol.start_line, 2);
+        assert!(
+            serde_json::to_value(&matches[0])
+                .expect("match")
+                .get("edges")
+                .is_none()
+        );
+    }
+    let missing = fixture
+        .engine
+        .find_definition(request("green::run"))
+        .await
+        .expect("miss");
+    assert!(missing.matches.is_empty());
+    assert!(!missing.truncated);
+}
+
 #[test]
 fn invalid_queries_fail_validation() {
     for (symbol, limit) in [
@@ -149,6 +184,24 @@ async fn common_names_are_bounded_after_scope_filtering_without_fts_fallback() {
         .expect_err("too many definitions even with a small edge limit");
     assert_eq!(error.code(), EngineError::INVALID_ARGUMENT);
     assert!(error.message().contains("more than 10 indexed definitions"));
+    for (name, limit, expected, truncated) in [
+        ("new", None, 10, true),
+        ("new", Some(1), 1, true),
+        ("new", Some(11), 11, true),
+        ("Other::new", Some(10), 10, false),
+    ] {
+        let result = engine
+            .find_definition(DefinitionOptions {
+                root: Some(fixture.root.clone()),
+                symbol: name.into(),
+                limit,
+                ..DefinitionOptions::default()
+            })
+            .await
+            .expect("bounded definition lookup");
+        assert_eq!(result.matches.len(), expected, "{name}");
+        assert_eq!(result.truncated, truncated, "{name}");
+    }
     let suggestions = fixture.callers("MissingScope::new").await;
     assert!(suggestions.matches.is_empty());
     assert_eq!(suggestions.suggestions.len(), 5);

@@ -5,7 +5,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     EngineError, EngineRuntimeSnapshot, ZvecGrep,
-    api::relationships::{Direction, RelationshipOptions, RelationshipResult},
+    api::relationships::{DefinitionOptions, Direction, RelationshipOptions, RelationshipResult},
     domain::{
         CodeMetadata, Content, ContentKind, Entity, EntityFragment, EntityId, EntityMetadata,
         FileIndexStatus, FileRecord, FileSnapshot, FragmentId, FtsConfig, IndexDescriptor,

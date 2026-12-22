@@ -394,6 +394,18 @@ async fn disabled_workspaces_reject_old_graphs_before_read_admission() {
             lock_timeout_ms: Some(0),
             ..fixture.options("run")
         };
+        if state == "missing" {
+            let definitions = engine
+                .find_definition(DefinitionOptions {
+                    root: options.root.clone(),
+                    symbol: options.symbol.clone(),
+                    lock_timeout_ms: options.lock_timeout_ms,
+                    ..DefinitionOptions::default()
+                })
+                .await
+                .expect("no graph required");
+            assert_eq!(definitions.matches.len(), 3);
+        }
         for result in [
             engine.callers(options.clone()).await,
             engine.callees(options).await,

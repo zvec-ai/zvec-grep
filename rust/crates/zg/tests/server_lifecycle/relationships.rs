@@ -124,12 +124,50 @@ fn assert_persisted_calls(file: &Path) -> Result<(), Box<dyn Error>> {
         assert_eq!(mcp["result"]["content"][0]["text"], replies[0]);
         assert!(mcp["result"].get("structuredContent").is_none());
     }
+    assert_definitions(&binary, home.path(), workspace.path(), &mut bridge, file)?;
     assert_suggestions(&binary, home.path(), workspace.path(), &mut bridge, file)?;
     if file.to_str().is_some() {
         assert_glob_filters(&binary, home.path(), workspace.path(), &mut bridge)?;
     }
     bridge.close()?;
     assert_command_success(&guard.stop()?);
+    Ok(())
+}
+
+fn assert_definitions(
+    binary: &Path,
+    home: &Path,
+    workspace: &Path,
+    bridge: &mut StdioBridge,
+    file: &Path,
+) -> Result<(), Box<dyn Error>> {
+    let mut arguments = json!({"root": workspace, "symbol": "target", "limit": "1"});
+    if let Some(path) = file.to_str() {
+        arguments["glob"] = json!(json!([path]).to_string());
+    }
+    let definition = bridge.request(&json!({
+        "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+        "params": {"name": "zvec_grep_find_definition", "arguments": arguments}
+    }))?;
+    for mode in ["direct", "server", "auto"] {
+        let output = Command::new(binary)
+            .args(["--find-definition", "target", "--limit", "1"])
+            .arg(workspace)
+            .args(["--mode", mode, "--home"])
+            .arg(home)
+            .output()?;
+        assert_command_success(&output);
+        let text = String::from_utf8(output.stdout)?;
+        assert_eq!(definition["result"]["content"][0]["text"], text);
+        assert!(
+            text.starts_with(&format!("target  {}:1", file.display())),
+            "{text}"
+        );
+        assert!(
+            !text.contains("caller") && !text.contains("call at") && !text.contains("Callers"),
+            "{text}"
+        );
+    }
     Ok(())
 }
 

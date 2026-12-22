@@ -58,17 +58,24 @@ use zg_engine::{
             result::{IndexCompatibility, InfoSource, WorkspaceIndexPolicy},
         },
         relationships::{
-            Direction, MAX_RELATIONSHIP_EDGES, MAX_RELATIONSHIP_SYMBOL_CHARS, MAX_SYMBOL_MATCHES,
+            DefinitionOptions, DefinitionResult, Direction, MAX_DEFINITION_LIMIT,
+            MAX_RELATIONSHIP_EDGES, MAX_RELATIONSHIP_SYMBOL_CHARS, MAX_SYMBOL_MATCHES,
             RelationshipOptions, RelationshipResult,
         },
     },
 };
 
 pub const AGENT_TOOL_NAME: &str = "zvec_grep_search";
-pub const AGENT_TOOL_NAMES: [&str; 3] = ["zvec_grep_callees", "zvec_grep_callers", AGENT_TOOL_NAME];
-pub const FULL_TOOL_NAMES: [&str; 8] = [
+pub const AGENT_TOOL_NAMES: [&str; 4] = [
     "zvec_grep_callees",
     "zvec_grep_callers",
+    "zvec_grep_find_definition",
+    AGENT_TOOL_NAME,
+];
+pub const FULL_TOOL_NAMES: [&str; 9] = [
+    "zvec_grep_callees",
+    "zvec_grep_callers",
+    "zvec_grep_find_definition",
     "zvec_grep_index",
     "zvec_grep_index_drop",
     "zvec_grep_index_status",
@@ -259,6 +266,14 @@ pub trait IndexOperationProvider: Send + Sync {
         engine.context(request).await
     }
 
+    async fn find_definition(
+        &self,
+        engine: &ZvecGrep,
+        request: DefinitionOptions,
+    ) -> Result<DefinitionResult, EngineError> {
+        engine.find_definition(request).await
+    }
+
     async fn relationships(
         &self,
         engine: &ZvecGrep,
@@ -443,6 +458,44 @@ impl ZvecGrepMcpServer {
 
 #[tool_router]
 impl ZvecGrepMcpServer {
+    #[tool(
+        name = "zvec_grep_find_definition",
+        description = "Find exact indexed symbol definitions and declarations with workspace-relative paths, one-based lines and signatures when available. Use scope::name, scope.name or ::name for top-level names. Narrow by globs when several symbols share a name. Reads the existing index without refreshing or requiring a graph.",
+        annotations(
+            title = "Find symbol definitions",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn find_definition(
+        &self,
+        Parameters(input): Parameters<DefinitionInput>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let mut request = input
+            .into_request()
+            .map_err(|message| ErrorData::invalid_params(message, None))?;
+        let result = request::run(&context, |_, signal| async move {
+            request.signal = Some(signal);
+            self.index_operations
+                .find_definition(&self.engine, request)
+                .await
+        })
+        .await;
+        let matches = match result {
+            Ok(matches) => matches,
+            Err(error) => return Ok(error_result(&error)),
+        };
+        let mut bytes = Vec::new();
+        zg_cli::write_definitions(&mut bytes, &matches, zg_cli::ColorMode::Never, false)
+            .expect("writing definitions to a byte buffer cannot fail");
+        Ok(CallToolResult::success(vec![ContentBlock::text(
+            String::from_utf8(bytes).expect("definition output is UTF-8"),
+        )]))
+    }
+
     #[tool(
         name = "zvec_grep_callers",
         description = "Incoming call sites for a symbol. Shows caller definitions and call-site locations in the caller files.",
@@ -792,7 +845,11 @@ impl ServerHandler for ZvecGrepMcpServer {
                 }
                 if matches!(
                     request.name.as_ref(),
-                    AGENT_TOOL_NAME | "zvec_grep_callers" | "zvec_grep_callees" | "zvec_grep_index"
+                    AGENT_TOOL_NAME
+                        | "zvec_grep_callers"
+                        | "zvec_grep_callees"
+                        | "zvec_grep_find_definition"
+                        | "zvec_grep_index"
                 ) {
                     if field == "insensitiveGlobs" {
                         return Err(ErrorData::invalid_params(
@@ -932,6 +989,38 @@ pub enum GlobListInput {
 // Advertise optional scalars and lists using a single schema type. Some tool
 // parsers stringify values for nullable unions. Omit unused fields. Only the
 // index limits that use null to clear a saved setting stay nullable.
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DefinitionInput {
+    /// Absolute workspace root visible to the daemon.
+    #[schemars(length(min = 1, max = 1024))]
+    pub root: String,
+    /// Exact symbol, such as `update` or `Widget::update`.
+    #[schemars(length(min = 1, max = MAX_RELATIONSHIP_SYMBOL_CHARS))]
+    pub symbol: String,
+    /// Ordered workspace-relative glob rules, such as `["src/**", "!src/tests/**"]`.
+    #[serde(default, alias = "glob")]
+    #[schemars(with = "GlobListInput")]
+    globs: Option<DefinitionGlobs>,
+    /// Maximum returned locations. Defaults to 10, capped at 50. Output marks omitted results.
+    #[schemars(with = "Option<usize>", range(min = 1, max = MAX_DEFINITION_LIMIT), extend("type" = "integer"))]
+    limit: Option<DefinitionLimit>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(untagged)]
+enum DefinitionGlobs {
+    List(GlobListInput),
+    Text(String),
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(untagged)]
+enum DefinitionLimit {
+    Count(usize),
+    Text(String),
+}
+
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RelationshipInput {
@@ -1652,6 +1741,41 @@ impl RelationshipInput {
                 .unwrap_or_default(),
             limit: self.limit,
             ..RelationshipOptions::default()
+        };
+        request
+            .validate()
+            .map_err(|error| error.message().to_owned())?;
+        Ok(request)
+    }
+}
+
+impl DefinitionInput {
+    fn into_request(self) -> Result<DefinitionOptions, String> {
+        let globs = match self.globs {
+            Some(DefinitionGlobs::List(list)) => normalize_globs(list)?,
+            // Some model tool adapters serialize an array as a string or use the singular key.
+            Some(DefinitionGlobs::Text(value)) => {
+                let list = serde_json::from_str(&value)
+                    .unwrap_or_else(|_| GlobListInput::Strings(vec![value]));
+                normalize_globs(list)?
+            }
+            None => Vec::new(),
+        };
+        let limit = match self.limit {
+            Some(DefinitionLimit::Count(count)) => Some(count),
+            Some(DefinitionLimit::Text(value)) => Some(
+                value
+                    .parse()
+                    .map_err(|_| "definition limit must be an integer")?,
+            ),
+            None => None,
+        };
+        let request = DefinitionOptions {
+            root: Some(absolute_root(&self.root)?),
+            symbol: self.symbol,
+            globs,
+            limit,
+            ..DefinitionOptions::default()
         };
         request
             .validate()
@@ -3199,7 +3323,7 @@ mod tests {
             let arguments = match tool.name.as_ref() {
                 "zvec_grep_search" => serde_json::json!({"root": test_root(), "query": "needle"}),
                 "zvec_grep_rg" => serde_json::json!({"root": test_root(), "command": "rg needle"}),
-                "zvec_grep_callers" | "zvec_grep_callees" => {
+                "zvec_grep_callers" | "zvec_grep_callees" | "zvec_grep_find_definition" => {
                     serde_json::json!({"root": test_root(), "symbol": "run"})
                 }
                 "zvec_grep_server_status" => serde_json::json!({}),
@@ -3397,7 +3521,39 @@ mod tests {
     }
 
     #[test]
-    fn full_server_exposes_all_eight_tools() {
+    fn definition_accepts_trace_argument_spellings_and_rejects_invalid_limits() {
+        let parse = |json| {
+            serde_json::from_value::<super::DefinitionInput>(json)
+                .map_err(|error| error.to_string())?
+                .into_request()
+        };
+        for args in [
+            serde_json::json!({"root": test_root(), "symbol":"run","glob":"src/**","limit":"2"}),
+            serde_json::json!({"root": test_root(), "symbol":"run","glob":"[\"src/**\"]","limit":2}),
+            serde_json::json!({"root": test_root(), "symbol":"run","globs":["src/**"],"limit":2}),
+        ] {
+            let request = parse(args).expect("trace argument spelling");
+            assert_eq!(request.limit, Some(2));
+            assert_eq!(request.globs, vec!["src/**".into()]);
+        }
+        for limit in [
+            serde_json::json!(0),
+            serde_json::json!(51),
+            serde_json::json!("many"),
+        ] {
+            assert!(
+                parse(serde_json::json!({"root":test_root(),"symbol":"run","limit":limit}))
+                    .is_err()
+            );
+        }
+        assert!(
+            parse(serde_json::json!({"root":test_root(),"symbol":"run","glob":"a","globs":["b"]}))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn full_server_exposes_all_tools() {
         let server =
             ZvecGrepMcpServer::full_direct(Arc::new(ZvecGrep::new()), Arc::new(FixedStatus));
         let names = server

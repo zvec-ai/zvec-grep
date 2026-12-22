@@ -2,7 +2,7 @@ mod compact;
 mod context;
 mod relationships;
 
-pub use relationships::write_relationships;
+pub use relationships::{write_definitions, write_relationships};
 
 #[cfg(test)]
 use crate::highlight::QueryHighlighter;
@@ -428,6 +428,7 @@ pub fn help_text(topic: Option<&str>) -> Result<String, HelpTopicError> {
     let text = match topic {
         None => return Ok(main_help()),
         Some("search") => SEARCH_HELP,
+        Some("find-definition") => DEFINITION_HELP,
         Some("callers" | "callees") => RELATIONSHIP_HELP,
         Some("index") => INDEX_HELP,
         Some("status") => STATUS_HELP,
@@ -473,8 +474,9 @@ Search:
   --rg           Run managed ripgrep on working files or a Git revision
 
 Relationships:
-  --callers      Show incoming call sites for a symbol
-  --callees      Show outgoing call sites for a symbol
+  --find-definition  Find exact symbol definitions in an existing index
+  --callers          Show incoming call sites for a symbol
+  --callees          Show outgoing call sites for a symbol
 
 Management:
   --index        Build, rebuild, or drop the workspace index
@@ -516,6 +518,14 @@ Run zg --help models or zg --help file-types for supported indexing capabilities
 Run zg --help environment for all variables, scopes, aliases, and precedence.
 Run zg --help search or zg --help <topic> for specific help.
 Use zg -h/--help for this page and zg -v/--version for the version."#;
+
+const DEFINITION_HELP: &str = r"Usage:
+  zg --find-definition <symbol> [root] [-g GLOB] [--iglob GLOB] [--limit N] [--mode direct|server|auto]
+
+Use name, scope::name, scope.name, or ::name for top-level definitions.
+Returns indexed locations and signatures without graph access or refresh.
+Returns up to 10 locations by default (maximum 50) and marks omitted matches.
+Narrow with a scope or a workspace-relative glob.";
 
 const RELATIONSHIP_HELP: &str = r"Usage:
   zg --callers <symbol> [root] [options]
@@ -905,7 +915,7 @@ when the client disconnects.
 
 The server listens on loopback. Authentication is disabled by default; pass a
 token file or set ZVEC_GREP_SERVER_TOKEN to require Bearer authentication.
-The public MCP endpoint defaults to the agent toolset (indexed search and callers/callees).
+The public MCP endpoint defaults to the agent toolset (indexed search, definitions and callers/callees).
 Use --mcp-toolset full, or ZVEC_GREP_MCP_TOOLSET=full, to expose managed rg and
 the four index and status tools. CLI managed rg, index, and status commands
 continue to use the daemon's internal administration endpoint.

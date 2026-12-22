@@ -23,7 +23,10 @@ use zg_daemon::{DaemonStatus, ListenAddress, McpToolset as DaemonMcpToolset, Ser
 use zg_daemon_protocol::{DaemonCommand, DaemonReply};
 use zg_engine::{
     EngineError, ZvecGrep,
-    api::{context::ContextOptions, relationships::RelationshipOptions},
+    api::{
+        context::ContextOptions,
+        relationships::{DefinitionOptions, RelationshipOptions},
+    },
 };
 
 static DAEMON_LOGGING: AtomicBool = AtomicBool::new(false);
@@ -284,6 +287,7 @@ fn may_initialize_metal(plan: &CliPlan) -> bool {
             ServerPlan::Stdio(_) | ServerPlan::On(_) | ServerPlan::Off(_) | ServerPlan::Status(_),
         )
         | CliPlan::Files { .. }
+        | CliPlan::FindDefinition { .. }
         | CliPlan::Relationships { .. }
         | CliPlan::Status { .. }
         | CliPlan::Auth(_)
@@ -318,6 +322,12 @@ fn install_darwin_metal_residency_mitigation() -> io::Result<()> {
 async fn execute_plan(plan: CliPlan) -> Result<ExitCode, Box<dyn Error>> {
     match plan {
         CliPlan::Files { request, null } => return Ok(execute_files(*request, null).await),
+        CliPlan::FindDefinition {
+            color,
+            mode,
+            home,
+            request,
+        } => execute_find_definition(mode, home.as_deref(), request, color).await,
         CliPlan::Relationships {
             direction,
             color,
@@ -613,6 +623,33 @@ async fn start_installed_server(outcome: &InstallOutcome) -> Result<DaemonStatus
     };
     let executable = std::env::current_exe()?;
     Ok(zg_daemon::start_server(&executable, &config).await?)
+}
+
+async fn execute_find_definition(
+    mode: ClientMode,
+    home: Option<&Path>,
+    request: DefinitionOptions,
+    color: zg_cli::ColorMode,
+) -> Result<(), Box<dyn Error>> {
+    let result = if use_server(mode, home).await? {
+        let home = zg_daemon::resolve_home(home.map(Path::to_owned))?;
+        match zg_daemon::execute_command(&home, DaemonCommand::FindDefinition(request)).await? {
+            DaemonReply::FindDefinition(result) => result,
+            _ => return Err(protocol_mismatch("find_definition")),
+        }
+    } else {
+        let engine = ZvecGrep::new();
+        let result = engine.find_definition(request).await;
+        engine.close();
+        result?
+    };
+    zg_cli::write_definitions(
+        zg_cli::stdout(),
+        &result,
+        color,
+        zg_cli::stdout_supports_ansi(),
+    )?;
+    Ok(())
 }
 
 async fn execute_relationships(

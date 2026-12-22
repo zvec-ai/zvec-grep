@@ -666,7 +666,7 @@ fn server_on_exposes_agent_search_and_relationships_and_off_stops_it() -> Result
     );
     assert!(response.contains("\"isError\":true"));
 
-    for (id, name) in [(10, "callers"), (11, "callees")] {
+    for (id, name) in [(10, "callers"), (11, "callees"), (12, "find_definition")] {
         let call = json!({
             "jsonrpc": "2.0", "id": id, "method": "tools/call",
             "params": {"name": format!("zvec_grep_{name}"), "arguments": {"root": home.path(), "symbol": "run"}}
@@ -679,7 +679,7 @@ fn server_on_exposes_agent_search_and_relationships_and_off_stops_it() -> Result
         assert!(response.contains("\"isError\":true"), "{name}: {response}");
         for mode in ["direct", "server"] {
             let output = Command::new(&guard.binary)
-                .arg(format!("--{name}"))
+                .arg(format!("--{}", name.replace('_', "-")))
                 .arg("run")
                 .arg(home.path())
                 .args(["--mode", mode, "--home"])
@@ -786,6 +786,7 @@ fn full_toolset_exposes_lifecycle_tools_and_runs_managed_rg() -> Result<(), Box<
     });
     let response = post_json(port, Some(&session), &list.to_string())?;
     for name in [
+        "zvec_grep_find_definition",
         "zvec_grep_callers",
         "zvec_grep_callees",
         "zvec_grep_search",
@@ -1096,7 +1097,7 @@ fn default_connections_reuse_either_toolset_and_explicit_conflicts_fail()
                 .as_array()
                 .ok_or("tool list")?
                 .len(),
-            if profile == "agent" { 3 } else { 8 }
+            if profile == "agent" { 4 } else { 9 }
         );
         bridge.close()?;
         let current: serde_json::Value =
@@ -1416,7 +1417,7 @@ fn concurrent_stdio_bootstraps_share_one_resident_daemon() -> Result<(), Box<dyn
     let tools = list["result"]["tools"]
         .as_array()
         .ok_or("tools/list did not return an array")?;
-    assert_eq!(tools.len(), 8);
+    assert_eq!(tools.len(), 9);
 
     for bridge in bridges {
         bridge.close()?;

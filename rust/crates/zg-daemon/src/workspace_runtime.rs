@@ -26,7 +26,9 @@ use zg_engine::{
             options::{ScanRules, ScanRulesUpdate, WorkspaceChange as IndexChange},
         },
         info::{DropResult, InfoOptions, InfoResult, result::IndexStatusSnapshot},
-        relationships::{Direction, RelationshipOptions, RelationshipResult},
+        relationships::{
+            DefinitionOptions, DefinitionResult, Direction, RelationshipOptions, RelationshipResult,
+        },
     },
 };
 use zg_host_native::{
@@ -1241,6 +1243,18 @@ impl IndexOperationProvider for WorkspaceRuntimeManager {
         options: InfoOptions,
     ) -> Result<InfoResult, EngineError> {
         WorkspaceRuntimeManager::info(self, engine, options).await
+    }
+
+    async fn find_definition(
+        &self,
+        engine: &ZvecGrep,
+        mut request: DefinitionOptions,
+    ) -> Result<DefinitionResult, EngineError> {
+        if request.signal.is_none() {
+            request.signal = Some(self.inner.shutdown.child_token());
+        }
+        let _activity = self.existing_activity(request.root.as_deref())?;
+        engine.find_definition(request).await
     }
 
     async fn relationships(

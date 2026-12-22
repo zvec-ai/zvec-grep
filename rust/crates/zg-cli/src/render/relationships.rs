@@ -1,13 +1,51 @@
 use std::io::{self, Write};
 
 use zg_engine::api::relationships::{
-    Direction, GraphEdgeKind, RelationshipResult, SymbolDefinition,
+    DefinitionResult, Direction, GraphEdgeKind, RelationshipResult, SymbolDefinition,
 };
 
 use crate::{
     ColorMode, output_path,
     theme::{StatusTheme, clean},
 };
+
+/// Writes exact definition locations and available signatures for CLI and MCP.
+///
+/// # Errors
+/// Returns the underlying writer error.
+pub fn write_definitions(
+    mut writer: impl Write,
+    result: &DefinitionResult,
+    color: ColorMode,
+    terminal: bool,
+) -> io::Result<()> {
+    let theme = StatusTheme::new(color, terminal);
+    if result.matches.is_empty() {
+        writeln!(writer, "No matches.")?;
+    }
+    for item in &result.matches {
+        let symbol = &item.symbol;
+        write!(writer, "{}", definition(symbol, theme))?;
+        if symbol.end_line > symbol.start_line {
+            write!(writer, "-{}", symbol.end_line)?;
+        }
+        if item.declaration {
+            write!(writer, " (declaration)")?;
+        }
+        writeln!(writer)?;
+        if let Some(signature) = &item.signature {
+            writeln!(writer, "  {}", clean(signature))?;
+        }
+    }
+    if result.truncated {
+        writeln!(
+            writer,
+            "{}",
+            theme.warning("... more matches omitted; narrow the scope or globs")
+        )?;
+    }
+    Ok(())
+}
 
 /// Writes relationship matches and suggestions in the shared CLI/MCP text format.
 /// Text coordinates are one-based; structured API columns remain zero-based.

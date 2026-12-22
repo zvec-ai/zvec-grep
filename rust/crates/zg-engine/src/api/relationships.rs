@@ -53,18 +53,7 @@ impl RelationshipOptions {
     /// # Errors
     /// Returns an invalid-argument error for an empty/overlong symbol, invalid glob, or out-of-range limit.
     pub fn validate(&self) -> crate::EngineResult<()> {
-        let symbol = self.symbol.trim();
-        if symbol.is_empty() || symbol.chars().count() > MAX_RELATIONSHIP_SYMBOL_CHARS {
-            return Err(crate::EngineError::invalid_argument(format!(
-                "symbol must contain between 1 and {MAX_RELATIONSHIP_SYMBOL_CHARS} characters",
-            )));
-        }
-        if symbol.ends_with("::") {
-            return Err(crate::EngineError::invalid_argument(
-                "expected a symbol name after '::', e.g. 'Foo::bar'",
-            ));
-        }
-        crate::file_selection::GlobMatcher::new(Path::new(""), &self.globs)?;
+        validate_symbol(&self.symbol, &self.globs)?;
         if self.limit == Some(0) {
             return Err(crate::EngineError::invalid_argument(
                 "relationship limit must be positive",
@@ -82,6 +71,65 @@ impl RelationshipOptions {
     }
 }
 
+/// Default number of source locations returned by a definition lookup.
+pub const DEFAULT_DEFINITION_LIMIT: usize = 10;
+/// Maximum number of source locations returned by a definition lookup.
+pub const MAX_DEFINITION_LIMIT: usize = 50;
+
+/// Locate exact symbols in an existing workspace index without loading models or graph edges.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DefinitionOptions {
+    /// Workspace location. `None` uses the working directory.
+    pub root: Option<PathBuf>,
+    /// Exact name or qualification such as `scope::name`, `scope.name` or `::name`.
+    pub symbol: String,
+    /// Ordered workspace-relative glob rules.
+    pub globs: Vec<GlobRule>,
+    /// Maximum number of returned locations.
+    pub limit: Option<usize>,
+    /// Maximum workspace lock wait in milliseconds; defaults to 30 seconds.
+    pub lock_timeout_ms: Option<u64>,
+    /// Runtime-only cooperative cancellation.
+    #[serde(skip)]
+    pub signal: Option<tokio_util::sync::CancellationToken>,
+}
+
+impl DefinitionOptions {
+    /// Validate lookup parameters before opening storage or contacting a daemon.
+    ///
+    /// # Errors
+    /// Returns an invalid-argument error for malformed symbols, globs or limits.
+    pub fn validate(&self) -> crate::EngineResult<()> {
+        validate_symbol(&self.symbol, &self.globs)?;
+        if self
+            .limit
+            .is_some_and(|limit| !(1..=MAX_DEFINITION_LIMIT).contains(&limit))
+        {
+            return Err(crate::EngineError::invalid_argument(format!(
+                "definition limit must be between 1 and {MAX_DEFINITION_LIMIT}",
+            )));
+        }
+        Ok(())
+    }
+}
+
+fn validate_symbol(symbol: &str, globs: &[GlobRule]) -> crate::EngineResult<()> {
+    let symbol = symbol.trim();
+    if symbol.is_empty() || symbol.chars().count() > MAX_RELATIONSHIP_SYMBOL_CHARS {
+        return Err(crate::EngineError::invalid_argument(format!(
+            "symbol must contain between 1 and {MAX_RELATIONSHIP_SYMBOL_CHARS} characters",
+        )));
+    }
+    if symbol.ends_with("::") {
+        return Err(crate::EngineError::invalid_argument(
+            "expected a symbol name after '::', e.g. 'Foo::bar'",
+        ));
+    }
+    crate::file_selection::GlobMatcher::new(Path::new(""), globs)?;
+    Ok(())
+}
+
 /// A definition in workspace-relative source coordinates.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -91,6 +139,25 @@ pub struct SymbolDefinition {
     pub file_path: PathBuf,
     pub start_line: usize,
     pub end_line: usize,
+}
+
+/// One exact indexed source location, which can be a body or a declaration.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DefinitionMatch {
+    #[serde(flatten)]
+    pub symbol: SymbolDefinition,
+    pub declaration: bool,
+    pub signature: Option<String>,
+}
+
+/// The exact source locations found for a symbol lookup.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DefinitionResult {
+    pub matches: Vec<DefinitionMatch>,
+    /// Whether additional indexed matches were omitted by the limit.
+    pub truncated: bool,
 }
 
 /// One resolved edge. `symbol` describes the opposite endpoint when available.

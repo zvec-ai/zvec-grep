@@ -2,9 +2,13 @@
 
 use std::path::Path;
 
+use tokio_util::sync::CancellationToken;
+
 use crate::{
     EngineError, EngineResult,
-    api::relationships::{Direction, RelationshipOptions, RelationshipResult},
+    api::relationships::{
+        DefinitionOptions, DefinitionResult, Direction, RelationshipOptions, RelationshipResult,
+    },
     domain::IndexDescriptor,
     pipelines::{
         indexing::service::WorkspaceIndexService,
@@ -18,7 +22,7 @@ use crate::{
     workspace::{find_nearest_workspace, lock::LockWait, manifest::read_workspace_manifest},
 };
 
-use super::pipeline::{normalize, query_symbols};
+use super::pipeline;
 
 pub(crate) async fn query(
     indexing: &WorkspaceIndexService,
@@ -26,10 +30,55 @@ pub(crate) async fn query(
     read_sessions: Option<&ReadSessionCache>,
     direction: Direction,
 ) -> EngineResult<RelationshipResult> {
-    let (name, scope) = normalize(options)?;
-    let wait = LockWait::new(options.signal.as_ref(), options.lock_timeout_ms)?;
+    options.validate()?;
+    let read = SymbolRead {
+        root: options.root.as_deref(),
+        signal: options.signal.as_ref(),
+        lock_timeout_ms: options.lock_timeout_ms,
+        require_graph: true,
+    };
+    let request = options.clone();
+    read_index(indexing, read, read_sessions, move |storage| {
+        pipeline::query_symbols(storage, &request, direction)
+    })
+    .await
+}
+
+pub(crate) async fn find_definition(
+    indexing: &WorkspaceIndexService,
+    options: &DefinitionOptions,
+    read_sessions: Option<&ReadSessionCache>,
+) -> EngineResult<DefinitionResult> {
+    options.validate()?;
+    let read = SymbolRead {
+        root: options.root.as_deref(),
+        signal: options.signal.as_ref(),
+        lock_timeout_ms: options.lock_timeout_ms,
+        require_graph: false,
+    };
+    let request = options.clone();
+    read_index(indexing, read, read_sessions, move |storage| {
+        pipeline::definitions(storage, &request)
+    })
+    .await
+}
+
+struct SymbolRead<'a> {
+    root: Option<&'a Path>,
+    signal: Option<&'a CancellationToken>,
+    lock_timeout_ms: Option<u64>,
+    require_graph: bool,
+}
+
+async fn read_index<T: Send + 'static>(
+    indexing: &WorkspaceIndexService,
+    read: SymbolRead<'_>,
+    read_sessions: Option<&ReadSessionCache>,
+    query: impl FnOnce(&IndexStore) -> EngineResult<T> + Send + 'static,
+) -> EngineResult<T> {
+    let wait = LockWait::new(read.signal, read.lock_timeout_ms)?;
     wait.check_cancelled()?;
-    let requested = resolve_directory(options.root.as_deref())?;
+    let requested = resolve_directory(read.root)?;
     let (source_root, layout) = find_nearest_workspace(&requested)?.ok_or_else(missing_index)?;
     let workspace = read_workspace_manifest(&source_root, &layout)?.ok_or_else(missing_index)?;
     if !workspace.index_enabled() {
@@ -37,10 +86,11 @@ pub(crate) async fn query(
     }
     // Reject disabled workspaces before waiting for a reader or borrowing a writer.
     // Storage still uses the current configuration after admission, since a rebuild may intervene.
-    if !workspace
-        .index()
-        .descriptor()
-        .is_some_and(IndexDescriptor::graph)
+    if read.require_graph
+        && !workspace
+            .index()
+            .descriptor()
+            .is_some_and(IndexDescriptor::graph)
     {
         return Err(workspace_error(
             EngineError::unsupported("graph support is disabled")
@@ -57,14 +107,12 @@ pub(crate) async fn query(
         |_| Ok(Some(())),
     )
     .await?;
-    let request = options.clone();
     let read_sessions = read_sessions.cloned();
     // The blocking task owns admission and storage leases. Aborting the async
     // caller must not release them while native reads are still running.
     let result = tokio::task::spawn_blocking(move || {
         let run = |storage: &IndexStore| {
-            query_symbols(storage, &name, scope.as_deref(), &request, direction)
-                .map_err(|error| workspace_error(error, &source_root))
+            query(storage).map_err(|error| workspace_error(error, &source_root))
         };
         let _lock = match source {
             ReadSource::Writer { lease, .. } => return run(&lease.session.storage),
@@ -83,9 +131,7 @@ pub(crate) async fn query(
         Ok(result)
     })
     .await
-    .map_err(|error| {
-        EngineError::internal(format!("relationship query worker failed: {error}"))
-    })??;
+    .map_err(|error| EngineError::internal(format!("symbol query worker failed: {error}")))??;
     wait.check_cancelled()?;
     Ok(result)
 }

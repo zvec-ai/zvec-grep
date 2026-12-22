@@ -12,6 +12,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     EngineError, EngineResult,
     api::relationships::{
+        DEFAULT_DEFINITION_LIMIT, DefinitionMatch, DefinitionOptions, DefinitionResult,
         MAX_SYMBOL_MATCHES, RelationshipEdge, RelationshipOptions, RelationshipResult,
         SymbolDefinition, SymbolRelationships,
     },
@@ -29,11 +30,6 @@ use crate::{
 const MAX_SYMBOL_SUGGESTIONS: usize = 5;
 const ENDPOINT_BATCH_SIZE: usize = 256;
 
-pub(super) fn normalize(options: &RelationshipOptions) -> EngineResult<(String, Option<String>)> {
-    options.validate()?;
-    Ok(split_symbol(options.symbol.trim()))
-}
-
 fn split_symbol(symbol: &str) -> (String, Option<String>) {
     let (absolute, path) = symbol
         .strip_prefix("::")
@@ -49,35 +45,91 @@ fn split_symbol(symbol: &str) -> (String, Option<String>) {
 
 pub(super) fn query_symbols(
     storage: &impl RelationshipStorage,
-    name: &str,
-    scope: Option<&str>,
     options: &RelationshipOptions,
     direction: Direction,
 ) -> EngineResult<RelationshipResult> {
     check_cancelled(options.signal.as_ref())?;
-    let filter = resolve_glob_filter(
+    let filter = symbol_filter(storage, &options.globs)?;
+    let mut result = collect_relationships(storage, Some(&filter), options, direction)?;
+    result
+        .matches
+        .sort_by(|a, b| compare_symbols(&a.symbol, &b.symbol));
+    Ok(result)
+}
+
+fn compare_symbols(a: &SymbolDefinition, b: &SymbolDefinition) -> std::cmp::Ordering {
+    a.file_path
+        .cmp(&b.file_path)
+        .then_with(|| a.start_line.cmp(&b.start_line))
+        .then_with(|| a.name.cmp(&b.name))
+}
+
+fn symbol_filter(
+    storage: &impl RelationshipStorage,
+    globs: &[crate::domain::GlobRule],
+) -> EngineResult<StorageSearchFilter> {
+    resolve_glob_filter(
         std::path::Path::new(""),
-        &options.globs,
+        globs,
         || storage.has_non_unicode_file_names(),
         false,
         || storage.list_file_paths(),
-    )?;
-    let mut result =
-        collect_relationships(storage, name, scope, Some(&filter), options, direction)?;
-    result.matches.sort_by(|a, b| {
-        a.symbol
-            .file_path
-            .cmp(&b.symbol.file_path)
-            .then_with(|| a.symbol.start_line.cmp(&b.symbol.start_line))
-            .then_with(|| a.symbol.name.cmp(&b.symbol.name))
-    });
-    Ok(result)
+    )
+}
+
+pub(super) fn definitions(
+    storage: &impl RelationshipStorage,
+    options: &DefinitionOptions,
+) -> EngineResult<DefinitionResult> {
+    check_cancelled(options.signal.as_ref())?;
+    let filter = symbol_filter(storage, &options.globs)?;
+    let limit = options.limit.unwrap_or(DEFAULT_DEFINITION_LIMIT);
+    storage.read_snapshot(|view| {
+        check_cancelled(options.signal.as_ref())?;
+        let (_, _, mut selected) = select_exact(&options.symbol, |name, scope| {
+            select_symbols(view, name, scope, Some(&filter), limit + 1)
+        })?;
+        let truncated = selected.len() > limit;
+        selected.truncate(limit);
+        let mut matches: Vec<_> = load_symbols(view, selected)?
+            .into_iter()
+            .filter_map(|stored| {
+                let EntityMetadata::Code(code) = stored.entity.metadata()? else {
+                    return None;
+                };
+                Some(DefinitionMatch {
+                    symbol: describe(&stored)?,
+                    declaration: code.is_declaration,
+                    signature: code.signature.clone(),
+                })
+            })
+            .collect();
+        matches.sort_by(|a, b| compare_symbols(&a.symbol, &b.symbol));
+        Ok(DefinitionResult { matches, truncated })
+    })
+}
+
+fn select_exact<T>(
+    symbol: &str,
+    mut select: impl FnMut(&str, Option<&str>) -> EngineResult<Vec<T>>,
+) -> EngineResult<(String, Option<String>, Vec<T>)> {
+    // Preserve literal dots (e.g. api::user.get) before trying dotted qualification.
+    let symbol = symbol.trim();
+    let (mut name, mut scope) = split_symbol(symbol);
+    let mut matches = select(&name, scope.as_deref())?;
+    if matches.is_empty()
+        && name
+            .rsplit_once('.')
+            .is_some_and(|(scope, name)| !scope.is_empty() && !name.is_empty())
+    {
+        (name, scope) = split_symbol(&symbol.replace('.', "::"));
+        matches = select(&name, scope.as_deref())?;
+    }
+    Ok((name, scope, matches))
 }
 
 fn collect_relationships(
     storage: &impl RelationshipStorage,
-    name: &str,
-    scope: Option<&str>,
     filter: Option<&StorageSearchFilter>,
     options: &RelationshipOptions,
     direction: Direction,
@@ -85,24 +137,12 @@ fn collect_relationships(
     check_cancelled(options.signal.as_ref())?;
     // Selection reads metadata, file records and bodies together: file_id alone
     // cannot detect a same-ID rewrite between these steps.
-    // Preserve literal dots (e.g. api::user.get) before trying dotted qualification.
-    let dotted = split_symbol(&options.symbol.trim().replace('.', "::"));
-    let (mut name, mut scope) = (name, scope);
-    let definitions = storage.read_snapshot(|view| {
+    let (name, scope, definitions) = storage.read_snapshot(|view| {
         check_cancelled(options.signal.as_ref())?;
         view.ensure_graph()?;
-        let definitions = find_symbols(view, name, scope, filter)?;
-        if definitions.is_empty()
-            && name
-                .rsplit_once('.')
-                .is_some_and(|(scope, name)| !scope.is_empty() && !name.is_empty())
-        {
-            name = &dotted.0;
-            scope = dotted.1.as_deref();
+        select_exact(&options.symbol, |name, scope| {
             find_symbols(view, name, scope, filter)
-        } else {
-            Ok(definitions)
-        }
+        })
     })?;
     let definitions = prefer_definitions(definitions);
     let mut matches = Vec::new();
@@ -131,7 +171,7 @@ fn collect_relationships(
     if matches.is_empty() {
         if scope.is_some() {
             suggestions = storage
-                .read_snapshot(|view| suggest_exact_symbols(view, name, filter))
+                .read_snapshot(|view| suggest_exact_symbols(view, &name, filter))
                 .unwrap_or_default()
                 .iter()
                 .filter_map(describe)
@@ -141,7 +181,7 @@ fn collect_relationships(
             // Suggestions are optional: FTS syntax/storage errors must not turn
             // a successful exact lookup with no usable matches into a failed query.
             suggestions = storage
-                .read_snapshot(|view| suggest_symbols(view, name, filter))
+                .read_snapshot(|view| suggest_symbols(view, &name, filter))
                 .unwrap_or_default()
                 .iter()
                 .filter_map(describe)
