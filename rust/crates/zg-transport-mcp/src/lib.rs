@@ -94,9 +94,9 @@ macro_rules! workspace_evidence_rules {
 
 macro_rules! search_routing_rules {
     ($exact:literal, $focused:literal) => { concat!(
-        "- Use zvec_grep_find_definition for the definition or signature of a known symbol. Read the returned range for details.\n",
-        "- Use ", $exact, " for literals, regexes, all occurrences, or current files outside the index. Check the source this way if a definition lookup misses.\n",
-        "- Use zvec_grep_search first when the relevant terms or symbols are unknown, or when the answer requires architecture, lifecycle, call relationships, dependencies, data or control flow, design rationale, comparison, or synthesis across files or components.\n",
+        "- Use zvec_grep_find_definition to locate a known symbol's definition or inspect its signature.\n",
+        "- Use ", $exact, " first only when exact lookup alone is sufficient, such as locating a literal, filename, configuration key, error message, regex match, or exhaustive occurrence list.\n",
+        "- Use zvec_grep_search first when wording or location is unknown, or when the answer requires architecture, lifecycle, call relationships, dependencies, data or control flow, design rationale, comparison, or synthesis across files or components.\n",
         "- When user-provided or verified exact symbols are present but the answer spans multiple files, components, stages, implementations, or relationships, treat the task as mixed: call zvec_grep_search with the semantic intent and those anchors, then use ", $focused, " for focused verification.\n",
         "- For a semantic or mixed workspace task, start discovery with focused zvec_grep_search before broad file discovery.\n",
         "- Preserve the question's concepts, relationships, and constraints from the user request and established context in semantic queries. Treat inferred names as supplemental hypotheses, not replacements for or constraints on the stated intent.\n",
@@ -143,8 +143,9 @@ macro_rules! compact_workspace_rules {
         concat!(
             "Use zvec-grep for workspace evidence.\n",
             "- Search local code, docs, config, or data when the request or prior context calls for local evidence, including questions about how this project works. Use external sources for unrelated questions.\n",
-            "- Use zvec_grep_find_definition for the definition or signature of a known symbol. Use ", $exact, " for literals, regexes, and all occurrences. Use zvec_grep_search for unknown terms, architecture, relationships, or cross-file synthesis. For mixed tasks search the intent with known anchors, then verify with ", $focused, ".\n",
-            "- For questions about whether related local material exists without an exact anchor, try one focused semantic search. If irrelevant, report insufficient indexed evidence. For missing definitions, check with ", $exact, ".\n",
+            "- Use zvec_grep_find_definition to locate a known symbol's definition or inspect its signature.\n",
+            "- Use ", $exact, " for other exact-only lookups. Use zvec_grep_search for unknown wording or locations and for architecture, relationships, or cross-file synthesis. For mixed tasks search the intent with known anchors, then verify with ", $focused, ".\n",
+            "- For questions about whether related local material exists without an exact anchor, try one focused semantic search. If irrelevant, report insufficient indexed evidence. For exact-only tasks, fall back to ", $exact, " if the index is missing or search fails.\n",
             "- Use sufficient snippets as evidence. Open cited ranges for missing details, stop when evidence suffices, and avoid delegating solely to locate material.\n",
             "- Pass an absolute root visible to the daemon. Read freshness and background_refresh without a status preflight. Use sufficient served_from_current_index results immediately.\n",
             "- Use zvec_grep_callers or zvec_grep_callees for resolved calls in graph-enabled indexes. Empty results are inconclusive. Enable with zg --index --graph (add --rebuild for an existing index).\n",
@@ -538,7 +539,7 @@ impl ZvecGrepMcpServer {
 
     #[tool(
         name = "zvec_grep_search",
-        description = "Search a workspace index for semantic, relational, cross-file, or multi-hop evidence such as architecture, call chains, dependencies, lifecycle, data or control flow, design rationale, and comparisons. Use it when exact lookup alone cannot answer a workspace-grounded question. Results start with freshness and any global index diagnostics, followed by CLI-formatted bounded source snippets; set preview: \"full\" to return each complete stored entity without changing retrieval or ranking. Treat sufficient returned content as already-read evidence without a status preflight. Use zvec_grep_find_definition for the definition or signature of a known symbol. Use native Grep or rg instead for literal matches, regexes, or all occurrences. A missing index can request user model selection and authorization; accepted setup starts a background build and returns indexing status. Retry after completion.",
+        description = "Search a workspace index for semantic, relational, cross-file, or multi-hop evidence such as architecture, call chains, dependencies, lifecycle, data or control flow, design rationale, and comparisons. Use it when exact lookup alone cannot answer a workspace-grounded question. Results start with freshness and any global index diagnostics, followed by CLI-formatted bounded source snippets; set preview: \"full\" to return each complete stored entity without changing retrieval or ranking. Treat sufficient returned content as already-read evidence without a status preflight. Use zvec_grep_find_definition to locate a known symbol's definition or inspect its signature. Use native Grep or rg instead for other exact-only lookups. A missing index can request user model selection and authorization; accepted setup starts a background build and returns indexing status. Retry after completion.",
         annotations(
             title = "Search with zvec-grep",
             read_only_hint = false,
@@ -3500,7 +3501,9 @@ mod tests {
                 server.toolset
             );
             assert!(instructions.contains("Use zvec_grep_find_definition"));
-            assert!(instructions.contains(&format!("Use {exact_tool} for literals")));
+            assert!(
+                instructions.contains(&format!("Use {exact_tool} for other exact-only lookups"))
+            );
             assert!(instructions.contains("Require explicit user authorization"));
             assert!(instructions.contains("Respect declined or cancelled setup."));
             assert!(instructions.contains("Use sufficient served_from_current_index results"));
