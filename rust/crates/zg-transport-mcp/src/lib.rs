@@ -46,6 +46,7 @@ use zg_engine::{
                 RefreshPolicy, SymbolType,
             },
         },
+        definitions::{DefinitionOptions, DefinitionResult, MAX_DEFINITION_LIMIT},
         index::{
             IndexOptions,
             options::{
@@ -58,10 +59,10 @@ use zg_engine::{
             result::{IndexCompatibility, InfoSource, WorkspaceIndexPolicy},
         },
         relationships::{
-            DefinitionOptions, DefinitionResult, Direction, MAX_DEFINITION_LIMIT,
-            MAX_RELATIONSHIP_EDGES, MAX_RELATIONSHIP_SYMBOL_CHARS, MAX_SYMBOL_MATCHES,
+            Direction, MAX_RELATIONSHIP_EDGES, MAX_RELATIONSHIP_SYMBOL_CHARS, MAX_SYMBOL_MATCHES,
             RelationshipOptions, RelationshipResult,
         },
+        symbols::MAX_SYMBOL_CHARS,
     },
 };
 
@@ -1037,7 +1038,7 @@ pub struct DefinitionInput {
     #[schemars(length(min = 1, max = 1024))]
     pub root: String,
     /// Exact symbol, such as `update`, `Widget::update` or `org.example.Widget.update`.
-    #[schemars(length(min = 1, max = MAX_RELATIONSHIP_SYMBOL_CHARS))]
+    #[schemars(length(min = 1, max = MAX_SYMBOL_CHARS))]
     pub symbol: String,
     /// Ordered workspace-relative glob rules, such as `["src/**", "!src/tests/**"]`.
     #[serde(default)]

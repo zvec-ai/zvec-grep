@@ -1,27 +1,27 @@
 //! Match canonical symbols, read selected edges, and assemble bounded result groups.
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{HashMap, HashSet},
     ops::ControlFlow,
-    path::{Path, PathBuf},
+    path::PathBuf,
 };
-
-use super::{rust_modules::RustModules, storage::RelationshipStorage};
 
 use tokio_util::sync::CancellationToken;
 
 use crate::{
     EngineError, EngineResult,
     api::relationships::{
-        DEFAULT_DEFINITION_LIMIT, DefinitionMatch, DefinitionOptions, DefinitionResult,
         MAX_SYMBOL_MATCHES, RelationshipEdge, RelationshipOptions, RelationshipResult,
-        SymbolDefinition, SymbolRelationships,
+        SymbolRelationships,
     },
-    domain::{
-        CodeMetadata, Entity, EntityId, EntityMetadata, FileEdge, FileRecord, GraphEdgeKind,
-        Language, Range, SymbolType,
+    domain::{Entity, EntityId, EntityMetadata, FileEdge, FileRecord, GraphEdgeKind},
+    pipelines::symbols::{
+        lookup::{
+            check_cancelled, compare_symbols, describe, lexical_scope, load_symbols, select_exact,
+            symbol_filter, visit_symbols,
+        },
+        storage::SymbolStorage,
     },
-    pipelines::indexed_search::path_filter::resolve_glob_filter,
     storage::{
         ReadView,
         graph::Direction,
@@ -32,21 +32,8 @@ use crate::{
 const MAX_SYMBOL_SUGGESTIONS: usize = 5;
 const ENDPOINT_BATCH_SIZE: usize = 256;
 
-pub(super) fn split_symbol(symbol: &str) -> (String, Option<String>) {
-    let (absolute, path) = symbol
-        .strip_prefix("::")
-        .map_or((false, symbol), |rest| (true, rest));
-    let (scope, name) = match path.rsplit_once("::") {
-        Some((scope, name)) => (Some(scope), name),
-        // `::main` names a top-level definition; plain `main` matches any scope.
-        None if absolute => (Some(""), path),
-        None => (None, path),
-    };
-    (name.to_owned(), scope.map(|scope| scope.replace('.', "::")))
-}
-
 pub(super) fn query_symbols(
-    storage: &impl RelationshipStorage,
+    storage: &impl SymbolStorage,
     options: &RelationshipOptions,
     direction: Direction,
 ) -> EngineResult<RelationshipResult> {
@@ -59,175 +46,8 @@ pub(super) fn query_symbols(
     Ok(result)
 }
 
-pub(super) fn compare_symbols(a: &SymbolDefinition, b: &SymbolDefinition) -> std::cmp::Ordering {
-    a.file_path
-        .cmp(&b.file_path)
-        .then_with(|| a.start_line.cmp(&b.start_line))
-        .then_with(|| a.name.cmp(&b.name))
-}
-
-fn symbol_filter(
-    storage: &impl RelationshipStorage,
-    globs: &[crate::domain::GlobRule],
-) -> EngineResult<StorageSearchFilter> {
-    resolve_glob_filter(
-        std::path::Path::new(""),
-        globs,
-        || storage.has_non_unicode_file_names(),
-        false,
-        || storage.list_file_paths(),
-    )
-}
-
-pub(super) fn definitions(
-    storage: &impl RelationshipStorage,
-    options: &DefinitionOptions,
-) -> EngineResult<DefinitionResult> {
-    check_cancelled(options.signal.as_ref())?;
-    let filter = symbol_filter(storage, &options.globs)?;
-    let limit = options.limit.unwrap_or(DEFAULT_DEFINITION_LIMIT);
-    storage.read_snapshot(|view| {
-        check_cancelled(options.signal.as_ref())?;
-        let (_, _, groups) = select_exact(&options.symbol, |name, scope| {
-            definition_groups(view, name, scope, &filter, options, limit)
-        })?;
-        load_definitions(view, groups, limit, options.signal.as_ref())
-    })
-}
-
-#[derive(Eq, Ord, PartialEq, PartialOrd)]
-pub(super) enum DefinitionRank {
-    Definition,
-    Implementation,
-    Declaration,
-}
-
-pub(super) fn definition_rank(code: &CodeMetadata) -> DefinitionRank {
-    if code.is_declaration {
-        return DefinitionRank::Declaration;
-    }
-    // Graph-free indexes classify both structs and impl blocks as Class and
-    // leave declares_type unset. The indexed signature retains the impl keyword.
-    if code.language == Some(Language::Rust)
-        && code.symbol_type == Some(SymbolType::Class)
-        && !code.declares_type
-        && code.signature.as_deref().is_some_and(|signature| {
-            signature
-                .split(|c: char| c.is_whitespace() || c == '<')
-                .any(|word| word == "impl")
-        })
-    {
-        return DefinitionRank::Implementation;
-    }
-    DefinitionRank::Definition
-}
-
-fn definition_groups(
-    view: &ReadView<'_>,
-    name: &str,
-    scope: Option<&str>,
-    filter: &StorageSearchFilter,
-    options: &DefinitionOptions,
-    limit: usize,
-) -> EngineResult<Vec<(FileRecord, Vec<EntityId>)>> {
-    let mut groups = BTreeMap::new();
-    let mut relative = BTreeMap::new();
-    visit_symbols(
-        view,
-        name,
-        scope,
-        Some(filter),
-        Some(options),
-        |id, file, code| {
-            let groups = if matches_relative_cpp(code, &options.symbol) {
-                &mut relative
-            } else {
-                &mut groups
-            };
-            let key = (definition_rank(code), file.relative_path().clone());
-            let (_, ids) = groups
-                .entry(key)
-                .or_insert_with(|| (file.clone(), Vec::new()));
-            ids.push(id.clone());
-            // Each group has at least one candidate. One extra group is
-            // enough to tell whether the result was truncated.
-            if groups.len() > limit + 1 {
-                groups.pop_last();
-            }
-            ControlFlow::Continue(())
-        },
-    )?;
-    if groups.is_empty() {
-        groups = relative;
-    }
-    Ok(groups.into_values().collect())
-}
-
-fn load_definitions(
-    view: &ReadView<'_>,
-    groups: Vec<(FileRecord, Vec<EntityId>)>,
-    limit: usize,
-    signal: Option<&CancellationToken>,
-) -> EngineResult<DefinitionResult> {
-    let truncated = groups.iter().map(|(_, ids)| ids.len()).sum::<usize>() > limit;
-    // Lines live in the entity payload. Only load files that can still
-    // contribute a result, including ties in the file at the cutoff.
-    let mut matches = Vec::new();
-    for (file, ids) in groups {
-        let start = matches.len();
-        for batch in ids.chunks(128) {
-            check_cancelled(signal)?;
-            let selected = batch.iter().map(|id| (id.clone(), file.clone())).collect();
-            for stored in load_symbols(view, selected)? {
-                if let Some(EntityMetadata::Code(code)) = stored.entity.metadata()
-                    && let Some(symbol) = describe(&stored)
-                {
-                    matches.push(DefinitionMatch {
-                        symbol,
-                        declaration: code.is_declaration,
-                        signature: code.signature.clone(),
-                    });
-                }
-            }
-            matches[start..].sort_by(|a, b| compare_symbols(&a.symbol, &b.symbol));
-            matches.truncate(limit);
-        }
-        if matches.len() == limit {
-            break;
-        }
-    }
-    Ok(DefinitionResult {
-        matches,
-        truncated,
-        scan_incomplete: false,
-    })
-}
-
-pub(super) fn dotted_symbol(symbol: &str, name: &str) -> Option<(String, Option<String>)> {
-    name.rsplit_once('.')
-        .filter(|(scope, name)| !scope.is_empty() && !name.is_empty())
-        .map(|_| split_symbol(&symbol.replace('.', "::")))
-}
-
-fn select_exact<T>(
-    symbol: &str,
-    mut select: impl FnMut(&str, Option<&str>) -> EngineResult<Vec<T>>,
-) -> EngineResult<(String, Option<String>, Vec<T>)> {
-    // Preserve literal dots (e.g. api::user.get) before trying dotted qualification.
-    let symbol = symbol.trim();
-    let (mut name, mut scope) = split_symbol(symbol);
-    let mut matches = select(&name, scope.as_deref())?;
-    if matches.is_empty()
-        && let Some(dotted) = dotted_symbol(symbol, &name)
-    {
-        (name, scope) = dotted;
-        matches = select(&name, scope.as_deref())?;
-    }
-    Ok((name, scope, matches))
-}
-
 fn collect_relationships(
-    storage: &impl RelationshipStorage,
+    storage: &impl SymbolStorage,
     filter: Option<&StorageSearchFilter>,
     options: &RelationshipOptions,
     direction: Direction,
@@ -290,13 +110,6 @@ fn collect_relationships(
         matches,
         suggestions,
     })
-}
-
-pub(super) fn check_cancelled(signal: Option<&CancellationToken>) -> EngineResult<()> {
-    if signal.is_some_and(CancellationToken::is_cancelled) {
-        return Err(EngineError::cancelled("relationship query was cancelled"));
-    }
-    Ok(())
 }
 
 /// Drops the pure declarations among equally named definitions.
@@ -406,40 +219,6 @@ fn collect_match(
     }))
 }
 
-fn describe(stored: &StoredEntity) -> Option<SymbolDefinition> {
-    let Some(EntityMetadata::Code(metadata)) = stored.entity.metadata() else {
-        return None;
-    };
-    describe_symbol(
-        metadata,
-        stored.file.relative_path().as_path(),
-        &stored.entity.source_range(),
-    )
-}
-
-pub(super) fn describe_symbol(
-    metadata: &CodeMetadata,
-    path: &Path,
-    range: &Range,
-) -> Option<SymbolDefinition> {
-    let name = metadata
-        .symbol_name
-        .as_deref()
-        .filter(|name| !name.is_empty())?;
-    let Range::Text(range) = range else {
-        return None;
-    };
-    Some(SymbolDefinition {
-        name: match metadata.scope.as_deref().filter(|scope| !scope.is_empty()) {
-            Some(scope) => format!("{scope}::{name}"),
-            None => name.to_owned(),
-        },
-        file_path: path.to_path_buf(),
-        start_line: range.start_line(),
-        end_line: range.end_line(),
-    })
-}
-
 /// Bounded best-effort suggestions, never relationship query roots.
 /// Do not require the requested scope: a misspelled scope is a useful retry case.
 fn suggest_symbols(
@@ -519,127 +298,23 @@ fn select_symbols(
     limit: usize,
 ) -> EngineResult<Vec<(EntityId, FileRecord)>> {
     let mut selected = Vec::new();
-    visit_symbols(storage, name, scope, filter, None, |id, file, _| {
-        selected.push((id.clone(), file.clone()));
-        if selected.len() == limit {
-            ControlFlow::Break(())
-        } else {
-            ControlFlow::Continue(())
-        }
-    })?;
-    Ok(selected)
-}
-
-fn visit_symbols(
-    storage: &ReadView<'_>,
-    name: &str,
-    scope: Option<&str>,
-    filter: Option<&StorageSearchFilter>,
-    definition: Option<&DefinitionOptions>,
-    mut visit: impl FnMut(&EntityId, &FileRecord, &CodeMetadata) -> ControlFlow<()>,
-) -> EngineResult<()> {
-    if name.is_empty() {
-        return Err(EngineError::invalid_argument(
-            "symbol name must not be empty",
-        ));
-    }
-    let ids = storage.find_symbol_entity_ids(name, filter)?;
-    let mut modules = RustModules::default();
-    'batches: for batch in ids.chunks(128) {
-        check_cancelled(definition.and_then(|request| request.signal.as_ref()))?;
-        let mut owners: HashMap<_, _> = storage
-            .fetch_code_metadata(batch)?
-            .into_iter()
-            .filter_map(|(id, (file_id, metadata))| {
-                if metadata.symbol_name.as_deref() != Some(name) {
-                    return None;
-                }
-                let module = scope.filter(|scope| {
-                    !matches_scope(&metadata, scope, definition.is_some())
-                        && !definition.is_some_and(|q| matches_relative_cpp(&metadata, &q.symbol))
-                });
-                (module.is_none() || metadata.language == Some(Language::Rust))
-                    .then_some((id, (file_id, metadata, module)))
-            })
-            .collect();
-        let file_ids: Vec<_> = owners
-            .values()
-            .map(|(file_id, _, _)| *file_id)
-            .collect::<HashSet<_>>()
-            .into_iter()
-            .collect();
-        let files = storage.fetch_files(&file_ids)?;
-        for id in batch {
-            if let Some((file_id, metadata, module)) = owners.remove(id)
-                && let Some(file) = files
-                    .get(&file_id)
-                    .filter(|file| file.index_status().is_indexed())
-            {
-                if let Some(scope) = module
-                    && !modules.matches_scope(storage, file, &metadata, scope)?
-                {
-                    continue;
-                }
-                if visit(id, file, &metadata).is_break() {
-                    break 'batches;
-                }
+    visit_symbols(
+        storage,
+        name,
+        scope,
+        filter,
+        None,
+        |code, scope| lexical_scope(code) == scope,
+        |id, file, _| {
+            selected.push((id.clone(), file.clone()));
+            if selected.len() == limit {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
             }
-        }
-    }
-    Ok(())
-}
-
-// Only fall back from Type::method to a namespace-qualified C++ function.
-// Absolute queries and explicit namespace paths must match in full.
-pub(super) fn matches_relative_cpp(code: &CodeMetadata, symbol: &str) -> bool {
-    let symbol = symbol.trim();
-    let Some((owner, name)) = symbol.split_once("::").or_else(|| symbol.split_once('.')) else {
-        return false;
-    };
-    code.language == Some(Language::Cpp)
-        && code.symbol_type == Some(SymbolType::Function)
-        && !owner.is_empty()
-        && code.symbol_name.as_deref() == Some(name)
-        && code
-            .scope
-            .as_deref()
-            .and_then(|s| s.rsplit_once("::"))
-            .is_some_and(|(_, last)| last == owner)
-}
-
-pub(super) fn matches_scope(code: &CodeMetadata, scope: &str, include_package: bool) -> bool {
-    let lexical = code.scope.as_deref().unwrap_or("").replace('.', "::");
-    if lexical == scope {
-        return true;
-    }
-    if !include_package {
-        return false;
-    }
-    let Some(package) = code.package.as_deref().filter(|p| !p.is_empty()) else {
-        return false;
-    };
-    let package = package.replace('.', "::");
-    if lexical.is_empty() {
-        scope == package
-    } else {
-        scope == format!("{package}::{lexical}")
-    }
-}
-
-fn load_symbols(
-    storage: &ReadView<'_>,
-    selected: Vec<(EntityId, FileRecord)>,
-) -> EngineResult<Vec<StoredEntity>> {
-    let ids: Vec<_> = selected.iter().map(|(id, _)| id.clone()).collect();
-    let mut entities = storage.fetch_entities(&ids)?;
-    // Selection already read and checked these records under the same store lock.
-    Ok(selected
-        .into_iter()
-        .filter_map(|(id, file)| {
-            let entity = entities.remove(&id)?;
-            (entity.file_id() == file.id()).then_some(StoredEntity { entity, file })
-        })
-        .collect())
+        },
+    )?;
+    Ok(selected)
 }
 
 /// Filter resolved edges by endpoint visibility before applying the limit.

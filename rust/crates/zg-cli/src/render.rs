@@ -1,8 +1,10 @@
 mod compact;
 mod context;
+mod definitions;
 mod relationships;
 
-pub use relationships::{write_definitions, write_relationships};
+pub use definitions::write_definitions;
+pub use relationships::write_relationships;
 
 #[cfg(test)]
 use crate::highlight::QueryHighlighter;
@@ -24,7 +26,22 @@ use zg_engine::api::context::{
     result::{ContentRange, ContextItem},
 };
 
-use crate::{WorkspaceStatus, highlight::highlight_ranges, output_path, theme::StatusTheme};
+use crate::{
+    WorkspaceStatus,
+    highlight::highlight_ranges,
+    output_path,
+    theme::{StatusTheme, clean},
+};
+use zg_engine::api::symbols::SymbolDefinition;
+
+fn definition(symbol: &SymbolDefinition, theme: StatusTheme) -> String {
+    let location = format!(
+        "{}:{}",
+        output_path(&symbol.file_path).display(),
+        symbol.start_line
+    );
+    format!("{}  {}", clean(&symbol.name), theme.path(&clean(&location)))
+}
 
 /// Writes a warning with a trailing blank line, highlighting its label and commands.
 /// # Errors

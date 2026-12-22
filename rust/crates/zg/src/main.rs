@@ -23,8 +23,7 @@ use zg_daemon_protocol::{DaemonCommand, DaemonReply};
 use zg_engine::{
     EngineError, ZvecGrep,
     api::{
-        context::ContextOptions,
-        relationships::{DefinitionOptions, RelationshipOptions},
+        context::ContextOptions, definitions::DefinitionOptions, relationships::RelationshipOptions,
     },
 };
 

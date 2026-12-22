@@ -55,12 +55,13 @@ use zg_engine::api::{
             ContextRoute, ContextRouteMode, FileCategory, FileFormat, QueryFilter, SymbolType,
         },
     },
+    definitions::DefinitionOptions,
     index::{
         IndexOptions,
         options::{Device, EmbeddingModelSpec, GlobRule, ScanRulesUpdate},
     },
     info::InfoOptions,
-    relationships::{DefinitionOptions, RelationshipOptions},
+    relationships::RelationshipOptions,
 };
 
 pub use authorization::{

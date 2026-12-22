@@ -21,14 +21,12 @@ mod workspace;
 
 use api::{
     context::{ContextOptions, ContextResult},
+    definitions::{DefinitionOptions, DefinitionResult},
     files::{FilesOptions, FilesResult},
     index::{IndexOptions, IndexResult},
     info::{DropResult, InfoOptions, InfoResult},
     paths::{PathLookupResult, PathsOptions, PathsResult},
-    relationships::{
-        DefinitionOptions, DefinitionResult, Direction, GraphEdgeKind, RelationshipOptions,
-        RelationshipResult,
-    },
+    relationships::{Direction, GraphEdgeKind, RelationshipOptions, RelationshipResult},
 };
 
 pub use error::{EngineError, EngineResult, ErrorReport, ErrorSite};

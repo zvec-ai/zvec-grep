@@ -178,14 +178,14 @@ impl RustModules {
     }
 }
 
-pub(super) fn is_crate_root(file: &Path) -> bool {
+pub(crate) fn is_crate_root(file: &Path) -> bool {
     matches!(
         file.file_name().and_then(|n| n.to_str()),
         Some("lib.rs" | "main.rs")
     )
 }
 
-pub(super) fn file_module<'a>(metadata: &CodeMetadata, scope: &'a str) -> Option<&'a str> {
+pub(crate) fn file_module<'a>(metadata: &CodeMetadata, scope: &'a str) -> Option<&'a str> {
     if metadata.language != Some(Language::Rust) || scope.is_empty() {
         return None;
     }

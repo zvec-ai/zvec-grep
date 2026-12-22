@@ -23,9 +23,10 @@ use zg_engine::{
             options::{ContextRoute, ContextRouteMode, QueryFilter, RefreshPolicy, SymbolType},
             result::{ContextItem, ContextItemStatus, EntityMetadata},
         },
+        definitions::DefinitionOptions,
         index::{FtsConfigUpdate, IndexOptions, options::WorkspaceChange},
         info::InfoOptions,
-        relationships::{DefinitionOptions, RelationshipOptions},
+        relationships::RelationshipOptions,
     },
 };
 
@@ -578,10 +579,18 @@ async fn find_definition_disambiguates_java_packages() -> TestResult {
         )?;
     }
     let engine = ZvecGrep::new();
-    for indexed in [false, true] {
-        if indexed {
+    for graph in [None, Some(false), Some(true)] {
+        if graph == Some(false) {
             configure_remote_model(root, server.address)?;
-            engine.index(index_options(root)).await?;
+        }
+        if graph.is_some() {
+            engine
+                .index(IndexOptions {
+                    graph_indexing: graph,
+                    rebuild: true,
+                    ..index_options(root)
+                })
+                .await?;
         }
         for (symbol, expected) in [
             ("org.example.alpha.Handler", &["alpha/Handler.java"][..]),
@@ -615,6 +624,24 @@ async fn find_definition_disambiguates_java_packages() -> TestResult {
                 "{symbol}"
             );
         }
+    }
+    // Relationship roots use lexical scope only, even in the same graph-enabled index.
+    for (symbol, expected) in [("Handler.parse", 2), ("org.example.alpha.Handler.parse", 0)] {
+        let request = RelationshipOptions {
+            root: Some(root.into()),
+            symbol: symbol.into(),
+            ..RelationshipOptions::default()
+        };
+        assert_eq!(
+            engine.callers(request.clone()).await?.matches.len(),
+            expected,
+            "{symbol}"
+        );
+        assert_eq!(
+            engine.callees(request).await?.matches.len(),
+            expected,
+            "{symbol}"
+        );
     }
     Ok(())
 }

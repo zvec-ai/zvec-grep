@@ -7,15 +7,14 @@ use crate::{
     EngineError,
     api::{
         context::{ContextOptions, ContextResult},
+        definitions::{DefinitionOptions, DefinitionResult},
         index::{IndexOptions, IndexResult},
         info::{DropResult, InfoOptions, InfoResult},
-        relationships::{
-            DefinitionOptions, DefinitionResult, Direction, RelationshipOptions, RelationshipResult,
-        },
+        relationships::{Direction, RelationshipOptions, RelationshipResult},
     },
     models::ModelRuntimeManager,
     pipelines::{
-        direct_search::DirectSearchService, indexed_search,
+        definitions, direct_search::DirectSearchService, indexed_search,
         indexing::service::WorkspaceIndexService, relationships,
     },
     storage::read_session::ReadSessionCache,
@@ -97,7 +96,7 @@ impl EngineService {
         options: DefinitionOptions,
     ) -> Result<DefinitionResult, EngineError> {
         self.ensure_open()?;
-        relationships::service::find_definition(
+        definitions::service::find_definition(
             &self.indexing,
             self.direct_search.pattern(),
             &options,

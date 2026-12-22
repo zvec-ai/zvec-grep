@@ -7,9 +7,10 @@ use serde::{Deserialize, Serialize};
 use zg_engine::ErrorReport;
 use zg_engine::api::{
     context::{ContextOptions, ContextResult},
+    definitions::{DefinitionOptions, DefinitionResult},
     index::{IndexOptions, IndexResult, progress::IndexProgress},
     info::{DropResult, InfoOptions, InfoResult},
-    relationships::{DefinitionOptions, DefinitionResult, RelationshipOptions, RelationshipResult},
+    relationships::{RelationshipOptions, RelationshipResult},
 };
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

@@ -1,69 +1,12 @@
 use std::io::{self, Write};
 
-use zg_engine::api::relationships::{
-    DefinitionResult, Direction, GraphEdgeKind, RelationshipResult, SymbolDefinition,
-};
+use zg_engine::api::relationships::{Direction, GraphEdgeKind, RelationshipResult};
 
+use super::definition;
 use crate::{
     ColorMode, output_path,
     theme::{StatusTheme, clean},
 };
-
-/// Writes exact definition locations and available signatures for CLI and MCP.
-///
-/// # Errors
-/// Returns the underlying writer error.
-pub fn write_definitions(
-    mut writer: impl Write,
-    result: &DefinitionResult,
-    color: ColorMode,
-    terminal: bool,
-) -> io::Result<()> {
-    let theme = StatusTheme::new(color, terminal);
-    if result.matches.is_empty() {
-        writeln!(writer, "No matches.")?;
-    }
-    for item in &result.matches {
-        let symbol = &item.symbol;
-        write!(writer, "{}", definition(symbol, theme))?;
-        if symbol.end_line > symbol.start_line {
-            write!(writer, "-{}", symbol.end_line)?;
-        }
-        if item.declaration {
-            write!(writer, " (declaration)")?;
-        }
-        writeln!(writer)?;
-        if let Some(signature) = &item.signature {
-            writeln!(writer, "  {}", signature_preview(signature))?;
-        }
-    }
-    if result.scan_incomplete {
-        writeln!(
-            writer,
-            "{}",
-            theme.warning("... source scan incomplete; narrow the globs or use an index")
-        )?;
-    }
-    if result.truncated {
-        writeln!(
-            writer,
-            "{}",
-            theme.warning("... more matches omitted; narrow the scope or globs")
-        )?;
-    }
-    Ok(())
-}
-
-fn signature_preview(signature: &str) -> String {
-    const MAX_CHARS: usize = 512;
-    let mut chars = signature.chars();
-    let mut preview: String = chars.by_ref().take(MAX_CHARS).collect();
-    if chars.next().is_some() {
-        preview.pop();
-        preview.push('…');
-    }
-    clean(&preview)
-}
 
 /// Writes relationship matches and suggestions in the shared CLI/MCP text format.
 /// Text coordinates are one-based; structured API columns remain zero-based.
@@ -163,31 +106,10 @@ pub fn write_relationships(
     Ok(())
 }
 
-fn definition(symbol: &SymbolDefinition, theme: StatusTheme) -> String {
-    let location = format!(
-        "{}:{}",
-        output_path(&symbol.file_path).display(),
-        symbol.start_line
-    );
-    format!("{}  {}", clean(&symbol.name), theme.path(&clean(&location)))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zg_engine::api::relationships::{RelationshipEdge, SymbolRelationships};
-
-    #[test]
-    fn signature_preview_keeps_the_marker_inside_the_character_limit() {
-        let prefix = "名".repeat(511);
-        let exact = format!("{prefix}🦀");
-        assert_eq!(signature_preview(&exact), exact);
-        assert_eq!(
-            signature_preview(&format!("{exact}x")),
-            format!("{prefix}…")
-        );
-        assert_eq!(signature_preview("fn f(\nx: i32\t)"), "fn f( x: i32 )");
-    }
+    use zg_engine::api::relationships::{RelationshipEdge, SymbolDefinition, SymbolRelationships};
 
     fn symbol(name: &str, path: &str) -> SymbolDefinition {
         SymbolDefinition {

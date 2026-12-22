@@ -3,7 +3,7 @@ use super::*;
 use crate::{
     EngineResult,
     domain::FileId,
-    pipelines::relationships::{pipeline::query_symbols, storage::RelationshipStorage},
+    pipelines::{relationships::pipeline::query_symbols, symbols::storage::SymbolStorage},
     storage::{ReadView, graph::Direction},
 };
 use std::{
@@ -37,7 +37,7 @@ impl<'a> ObservedStore<'a> {
     }
 }
 
-impl RelationshipStorage for ObservedStore<'_> {
+impl SymbolStorage for ObservedStore<'_> {
     fn list_file_paths(&self) -> EngineResult<Vec<(FileId, PathBuf)>> {
         self.store.list_file_paths()
     }

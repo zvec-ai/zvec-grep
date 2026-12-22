@@ -6,16 +6,16 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use super::pipeline::{
-    check_cancelled, compare_symbols, definition_rank, describe_symbol, dotted_symbol,
-    matches_relative_cpp, matches_scope, split_symbol,
+use super::{definition_rank, matches_relative_cpp, matches_scope};
+use crate::pipelines::symbols::{
+    lookup::{check_cancelled, compare_symbols, describe_symbol, dotted_symbol, split_symbol},
+    rust_modules::{file_module, is_crate_root},
 };
-use super::rust_modules::{file_module, is_crate_root};
 use crate::{
     EngineError, EngineResult,
     api::{
         context::options::{RgGlob, RgOptions},
-        relationships::{
+        definitions::{
             DEFAULT_DEFINITION_LIMIT, DefinitionMatch, DefinitionOptions, DefinitionResult,
         },
     },
@@ -181,7 +181,7 @@ impl SourceScan {
         let Some(scope) = scope else {
             return Ok(true);
         };
-        if matches_scope(code, scope, true) {
+        if matches_scope(code, scope) {
             return Ok(true);
         }
         let Some(module) = file_module(code, scope) else {

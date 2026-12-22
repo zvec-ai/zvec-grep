@@ -21,14 +21,13 @@ use zg_engine::{
     EngineError, ErrorSite, WorkspaceWatch, ZvecGrep,
     api::{
         context::{ContextOptions, ContextResult, options::RefreshPolicy},
+        definitions::{DefinitionOptions, DefinitionResult},
         index::{
             IndexOptions, IndexResult,
             options::{ScanRules, ScanRulesUpdate, WorkspaceChange as IndexChange},
         },
         info::{DropResult, InfoOptions, InfoResult, result::IndexStatusSnapshot},
-        relationships::{
-            DefinitionOptions, DefinitionResult, Direction, RelationshipOptions, RelationshipResult,
-        },
+        relationships::{Direction, RelationshipOptions, RelationshipResult},
     },
 };
 use zg_host_native::{
