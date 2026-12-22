@@ -11,6 +11,13 @@ use crate::EngineResult;
 
 type Hit<'s> = &'s NameIndexEntry;
 
+#[derive(Clone, Copy)]
+enum MemberLookup {
+    Call,
+    SuperCall,
+    InheritedProperty,
+}
+
 fn only<'s>(hits: &[Hit<'s>]) -> Option<Hit<'s>> {
     match hits {
         [hit] => Some(*hit),
@@ -242,7 +249,7 @@ impl<'s> Lookup<'_, 's> {
         &mut self,
         owner: Hit<'s>,
         name: &str,
-        skip_self: bool,
+        lookup: MemberLookup,
     ) -> EngineResult<Vec<Hit<'s>>> {
         let mut level = vec![owner];
         let mut seen = HashSet::new();
@@ -253,13 +260,24 @@ impl<'s> Lookup<'_, 's> {
                 if !seen.insert(&ty.entity_id) {
                     continue;
                 }
-                if depth != 0 || !skip_self {
+                if depth != 0 || matches!(lookup, MemberLookup::Call) {
                     let inherited = depth > 0
                         && self
                             .owners
                             .iter()
                             .any(|scope| scope.entity_id == owner.entity_id);
-                    found.extend(self.accessible_members(ty, name, inherited)?);
+                    let hits = self.accessible_members(ty, name, inherited)?;
+                    // An inapplicable overload does not hide the next level.
+                    // Keep all applicable hits so ambiguity still stops lookup.
+                    match lookup {
+                        MemberLookup::InheritedProperty => found.extend(
+                            hits.into_iter()
+                                .filter(|hit| hit.symbol_type == Some(SymbolType::Value)),
+                        ),
+                        MemberLookup::Call | MemberLookup::SuperCall => {
+                            found.extend(self.applicable(&hits, None)?);
+                        }
+                    }
                 }
                 if !found.is_empty() {
                     continue;
@@ -305,11 +323,11 @@ impl<'s> Lookup<'_, 's> {
         Ok(count >= total.saturating_sub(defaults) && (count <= total || variadic.is_some()))
     }
 
-    fn select(
+    fn applicable(
         &mut self,
         hits: &[Hit<'s>],
         extension: Option<Hit<'s>>,
-    ) -> EngineResult<Option<Hit<'s>>> {
+    ) -> EngineResult<Vec<Hit<'s>>> {
         let mut matched = Vec::new();
         for &hit in hits {
             match hit.symbol_type {
@@ -340,33 +358,41 @@ impl<'s> Lookup<'_, 's> {
                 matched.push(hit);
             }
         }
-        Ok(only(&matched))
+        Ok(matched)
+    }
+
+    fn instance_candidates(&mut self, ty: Hit<'s>, name: &str) -> EngineResult<Vec<Hit<'s>>> {
+        let members = self.members(ty, name, MemberLookup::Call)?;
+        if !members.is_empty() {
+            return Ok(members);
+        }
+        let extensions = self.named(self.owners[0], name)?;
+        self.applicable(&extensions, Some(ty))
     }
 
     fn instance(&mut self, ty: Hit<'s>, name: &str) -> EngineResult<Option<Hit<'s>>> {
-        let members = self.members(ty, name, false)?;
-        if !members.is_empty() {
-            return self.select(&members, None);
+        Ok(only(&self.instance_candidates(ty, name)?))
+    }
+
+    fn property_call(&mut self, property: Hit<'s>, name: &str) -> EngineResult<Option<Hit<'s>>> {
+        if self.binding(property, "<object>")?.is_some() {
+            return self.instance(property, name);
         }
-        let extensions = self.named(self.owners[0], name)?;
-        self.select(&extensions, Some(ty))
+        // Top-level, script and inherited properties use the imports at
+        // their declaration, not the caller's imports.
+        if let Some(bound) = self.binding(property, "<value>")?
+            && let Some(ty) = self.ty(property, bound.trim_end_matches("()"))?
+        {
+            return self.instance(ty, name);
+        }
+        Ok(None)
     }
 
     fn qualified_call(&mut self, receiver: &str, name: &str) -> EngineResult<Option<Hit<'s>>> {
         let candidates = self.named(self.owners[0], receiver.trim_end_matches("()"))?;
         if let Some(target) = only(&candidates) {
             if target.symbol_type == Some(SymbolType::Value) && !receiver.ends_with("()") {
-                if self.binding(target, "<object>")?.is_some() {
-                    return self.instance(target, name);
-                }
-                // Top-level properties (including script values) use the
-                // imports at their declaration, not the caller's imports.
-                if let Some(bound) = self.binding(target, "<value>")?
-                    && let Some(ty) = self.ty(target, bound.trim_end_matches("()"))?
-                {
-                    return self.instance(ty, name);
-                }
-                return Ok(None);
+                return self.property_call(target, name);
             }
             if !target.declares_type {
                 return Ok(None);
@@ -382,7 +408,7 @@ impl<'s> Lookup<'_, 's> {
                 .into_iter()
                 .filter(|hit| hit.declares_type)
                 .collect::<Vec<_>>();
-            return self.select(&nested, None);
+            return Ok(only(&self.applicable(&nested, None)?));
         }
         if !candidates.is_empty() {
             return Ok(None);
@@ -391,7 +417,7 @@ impl<'s> Lookup<'_, 's> {
         // arbitrary instance member with the same dotted spelling.
         let mut hits = exact(self.snapshot, self.site.file_id, &qualified(receiver, name));
         hits.retain(|hit| hit.package.as_deref() == Some(receiver));
-        self.select(&hits, None)
+        Ok(only(&self.applicable(&hits, None)?))
     }
 
     // An anonymous object is indexed under the property holding it. Its
@@ -415,7 +441,10 @@ impl<'s> Lookup<'_, 's> {
             };
             return self.instance(ty, name);
         }
-        let variable = receiver.unwrap_or(name);
+        // A call result such as Worker() must still respect a local Worker.
+        // The binding's type alone does not establish its return type.
+        let invoked = receiver.is_some_and(|r| r.ends_with("()"));
+        let variable = receiver.map_or(name.as_str(), |r| r.trim_end_matches("()"));
         let field = variable.strip_prefix("this.");
         let binding_name = field.unwrap_or(variable);
         for i in 0..self.owners.len() {
@@ -423,8 +452,10 @@ impl<'s> Lookup<'_, 's> {
             let scope = self.receiver_scope(owner)?;
             if matches!(receiver, Some("this" | "super")) {
                 if scope {
-                    let members = self.members(owner, name, receiver == Some("super"))?;
-                    return self.select(&members, None);
+                    if receiver == Some("this") {
+                        return self.instance(owner, name);
+                    }
+                    return Ok(only(&self.members(owner, name, MemberLookup::SuperCall)?));
                 }
                 continue;
             }
@@ -434,9 +465,9 @@ impl<'s> Lookup<'_, 's> {
             if let Some(bound) = self.binding(owner, binding_name)? {
                 if receiver.is_none() && bound == "<local>" {
                     let local = self.member_candidates(owner, name)?;
-                    return self.select(&local, None);
+                    return Ok(only(&self.applicable(&local, None)?));
                 }
-                if receiver.is_none() || bound == "?" {
+                if receiver.is_none() || invoked || bound == "?" {
                     return Ok(None);
                 }
                 if bound == "<object>" {
@@ -450,25 +481,35 @@ impl<'s> Lookup<'_, 's> {
                 };
                 return self.instance(ty, name);
             }
+            if scope && receiver.is_some() {
+                let properties =
+                    self.members(owner, binding_name, MemberLookup::InheritedProperty)?;
+                if !properties.is_empty() {
+                    return match (only(&properties), invoked) {
+                        (Some(property), false) => self.property_call(property, name),
+                        _ => Ok(None),
+                    };
+                }
+            }
             if receiver.is_none()
                 && owner.symbol_type == Some(SymbolType::Function)
                 && let Some(ext) = self.binding(owner, "<extension>")?
                 && let Some(ty) = self.ty(owner, &ext)?
             {
-                let members = self.members(ty, name, false)?;
+                let members = self.instance_candidates(ty, name)?;
                 if !members.is_empty() {
-                    return self.select(&members, None);
+                    return Ok(only(&members));
                 }
             }
             if scope && receiver.is_none() {
-                let members = self.members(owner, name, false)?;
+                let members = self.instance_candidates(owner, name)?;
                 if !members.is_empty() {
-                    return self.select(&members, None);
+                    return Ok(only(&members));
                 }
                 if let Some(companion) = self.companion(owner)? {
                     let members = self.member_candidates(companion, name)?;
                     if !members.is_empty() {
-                        return self.select(&members, None);
+                        return Ok(only(&self.applicable(&members, None)?));
                     }
                 }
             }
@@ -483,6 +524,6 @@ impl<'s> Lookup<'_, 's> {
             return self.qualified_call(receiver, name);
         }
         let hits = self.named(current, name)?;
-        self.select(&hits, None)
+        Ok(only(&self.applicable(&hits, None)?))
     }
 }

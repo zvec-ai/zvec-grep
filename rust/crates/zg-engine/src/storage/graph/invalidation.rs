@@ -151,17 +151,7 @@ impl SqliteGraphStorage {
                 [STALE_NAME],
             )?;
             requeued += requeue_csharp_declared_type_dependents(&tx)?;
-            // A call through a property can also depend on imports and types
-            // in the property declaration's file, one step beyond the caller.
-            requeued += tx.execute(
-                "WITH stale(name) AS (SELECT name FROM zg_stale_names WHERE kind=?1),
-                      direct(file_id) AS (SELECT file_id FROM zg_kotlin_dependencies WHERE declared=0 AND name IN stale),
-                      indirect(name) AS (SELECT name FROM zg_kotlin_dependencies WHERE declared=1 AND file_id IN direct)
-                 UPDATE edges SET status='pending', target=NULL, provenance=NULL, candidates=NULL
-                 WHERE file_id IN (SELECT file_id FROM direct UNION SELECT file_id FROM zg_kotlin_dependencies WHERE declared=0 AND name IN indirect)
-                   AND language='kotlin' AND status='resolved' AND kind IN ('calls','extends','implements')",
-                [STALE_NAME],
-            )?;
+            requeued += requeue_kotlin_dependents(&tx)?;
         }
         tx.execute("DELETE FROM zg_stale_names", [])?;
         tx.commit()?;
@@ -302,6 +292,25 @@ pub(super) fn replace_csharp_dependencies(
         insert.execute(params![file_id, name, false])?;
     }
     Ok(())
+}
+
+// A base or property can rebind through an import several files away from
+// the caller. UNION visits each dependent file once, even for cyclic imports.
+fn requeue_kotlin_dependents(tx: &Transaction<'_>) -> Result<usize> {
+    Ok(tx.execute(
+        "WITH RECURSIVE affected(file_id) AS (
+             SELECT file_id FROM zg_kotlin_dependencies
+             WHERE declared=0 AND name IN (SELECT name FROM zg_stale_names WHERE kind=?1)
+             UNION
+             SELECT dependent.file_id FROM affected
+             JOIN zg_kotlin_dependencies AS symbol ON symbol.file_id=affected.file_id AND symbol.declared=1
+             JOIN zg_kotlin_dependencies AS dependent ON dependent.name=symbol.name AND dependent.declared=0
+         )
+         UPDATE edges SET status='pending', target=NULL, provenance=NULL, candidates=NULL
+         WHERE file_id IN affected AND language='kotlin' AND status IN ('resolved','failed')
+           AND kind IN ('calls','extends','implements') AND reference_name IS NOT NULL",
+        [STALE_NAME],
+    )?)
 }
 
 /// A property's type, base or import alias can change without touching a

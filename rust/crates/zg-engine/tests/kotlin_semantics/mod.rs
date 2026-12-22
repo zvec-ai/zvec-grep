@@ -222,6 +222,99 @@ class Host {
 }
 
 #[tokio::test]
+async fn kotlin_receiver_lookup_checks_applicability_and_shadowing() {
+    check_case(Case {
+        name: "Kotlin member lookup",
+        files: vec![
+            SourceFile {
+                path: "Base.kt",
+                source: r"package api
+import app.A as Client
+open class Base(val worker: Client) {
+    protected val other = Client()
+    private val hidden = Client()
+    fun run() {}
+}
+",
+            },
+            SourceFile {
+                path: "Use.kt",
+                source: r"package app
+import api.Base
+class A { fun run() {} }
+class B { fun run() {} }
+val worker = B()
+val other = B()
+val hidden = B()
+class Child : Base(A()) {
+    fun run(i: Int) {}
+    fun check() { this.run(); run(); this.run(1) }
+    fun inherited() { worker.run(); this.worker.run(); other.run(); hidden.run() }
+}
+class Worker { fun run(i: Int) {}; fun invoke() { this.run(); run() } }
+fun Worker.run() {}
+fun use(worker: Worker) { worker.run(); worker.run(1) }
+class Overloaded {
+    fun run(i: Int) {}
+    fun run(s: String) {}
+}
+fun Overloaded.run(i: Int) {}
+fun ambiguous(x: Overloaded) = x.run(1)
+fun shadow(A: () -> B) = A().run()
+fun construct() = A().run()
+",
+            },
+        ],
+        queries: vec![
+            callees("Child::check", &["Base::run", "Base::run", "Child::run"]),
+            callees(
+                "Child::inherited",
+                &["A::run", "A::run", "A::run", "B::run"],
+            ),
+            callees("use", &["run", "Worker::run"]),
+            callees("Worker::invoke", &["run", "run"]),
+            callees("ambiguous", &[]),
+            callees("shadow", &[]),
+            callees("construct", &["A", "A::run"]),
+        ],
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn kotlin_transitive_base_rebinding_matches_rebuild() {
+    let directory = tempfile::tempdir().expect("source workspace");
+    let root = directory.path().canonicalize().expect("canonical root");
+    let server = EmbeddingServer::start().expect("local embedding server");
+    configure_remote_model(&root, server.address).expect("embedding configuration");
+    for (file, source) in [
+        ("Base.kt", "package api\nopen class Base { fun run() {} }\n"),
+        // The type reference back to Grandchild also exercises cyclic dependencies.
+        (
+            "Child.kt",
+            "package app\nimport api.*\nopen class Child : Base() { fun visit(x: Grandchild) {} }\n",
+        ),
+        ("Grandchild.kt", "package app\nclass Grandchild : Child()\n"),
+        (
+            "Use.kt",
+            "package app\nfun Grandchild.run() {}\nfun check(x: Grandchild) = x.run()\n",
+        ),
+    ] {
+        fs::write(root.join(file), source).expect("source");
+    }
+    let inherited = [callees("check", &["Base::run"])];
+    let extension = [callees("check", &["run"])];
+    check_indexed_queries(&root, true, "inherited", &inherited).await;
+    let local = root.join("Local.kt");
+    fs::write(&local, "package app\nopen class Base\n").expect("local base");
+    check_indexed_queries(&root, false, "local base refresh", &extension).await;
+    check_indexed_queries(&root, true, "local base rebuild", &extension).await;
+    fs::remove_file(local).expect("remove local base");
+    check_indexed_queries(&root, false, "inherited again", &inherited).await;
+    check_indexed_queries(&root, true, "restored rebuild", &inherited).await;
+}
+
+#[tokio::test]
 async fn kotlin_incremental_import_changes_match_rebuild() {
     let directory = tempfile::tempdir().expect("source workspace");
     let root = directory.path().canonicalize().expect("canonical root");

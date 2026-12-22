@@ -253,12 +253,14 @@ fn declaration(root: Node<'_>, owner: usize, source: &[u8], ctx: &mut WalkContex
         ctx.add_declare_binding(owner, name, ty, start.0, start.1, None);
     };
     collect_parameter_range(root, owner, ctx);
-    if root.kind() == "property_declaration"
-        && root
-            .parent()
-            .is_some_and(|parent| parent.kind() == "source_file")
-        && let Some(ty) = property_type(root, source)
-    {
+    // A subclass can use this property from a different file. Resolve the
+    // type with the property's imports, including constructor properties.
+    let value_type = match root.kind() {
+        "property_declaration" => property_type(root, source),
+        "class_parameter" => type_name(root, source),
+        _ => None,
+    };
+    if let Some(ty) = value_type {
         declare(ctx, "<value>", &ty);
     }
     if matches!(root.kind(), "object_declaration" | "companion_object")
