@@ -8,58 +8,6 @@ pub enum AuthorizationDecision {
     Cancel,
 }
 
-/// Displays the remote indexing disclosure and reads one explicit decision.
-///
-/// # Errors
-/// Returns terminal I/O errors. Empty, invalid, and EOF input cancel the operation.
-pub fn prompt_index_authorization(
-    target: &IndexAuthorization,
-    mut input: impl BufRead,
-    mut output: impl Write,
-) -> io::Result<AuthorizationDecision> {
-    let roots = target
-        .workspace_roots
-        .iter()
-        .take(2)
-        .map(|root| {
-            let root = crate::output_path(root);
-            label(
-                &root
-                    .file_name()
-                    .unwrap_or(root.as_os_str())
-                    .to_string_lossy(),
-                32,
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(", ");
-    let extra = if target.workspace_roots.len() > 2 {
-        format!(" +{}", target.workspace_roots.len() - 2)
-    } else {
-        String::new()
-    };
-    let data = if target.images {
-        "selected workspace files including images"
-    } else {
-        "selected workspace files"
-    };
-    writeln!(
-        output,
-        "Remote embedding authorization\n  Send {data}?\n\n  Workspace  {roots}{extra}\n  Model      {}\n  Endpoint   {}\n  ! API charges may apply.\n\n  1. Allow once\n  2. Allow for this workspace\n  3. Cancel",
-        label(&target.model, 72),
-        label(&target.endpoint_host, 72)
-    )?;
-    write!(output, "Choose [1-3] (blank cancels): ")?;
-    output.flush()?;
-    let mut answer = String::new();
-    input.read_line(&mut answer)?;
-    Ok(match answer.trim() {
-        "1" => AuthorizationDecision::Once,
-        "2" => AuthorizationDecision::Workspace,
-        _ => AuthorizationDecision::Cancel,
-    })
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum QueryAuthorizationDecision {
     Once,
@@ -68,46 +16,97 @@ pub enum QueryAuthorizationDecision {
     Cancel,
 }
 
+pub(super) const WORKSPACE_SCOPE: [&str; 2] = [
+    "Workspace access lets all remote embedding models and endpoints receive",
+    "queries, text, code and images, including future watcher updates.",
+];
+
+/// Displays the remote indexing disclosure and reads one explicit decision.
+///
+/// # Errors
+/// Returns terminal I/O errors. Empty, invalid, and EOF input cancel the operation.
+pub fn prompt_index_authorization(
+    targets: &[IndexAuthorization],
+    input: impl BufRead,
+    mut output: impl Write,
+) -> io::Result<AuthorizationDecision> {
+    writeln!(output, "Remote embedding authorization")?;
+    for target in targets {
+        let data = if target.images {
+            "selected workspace files including images"
+        } else {
+            "selected workspace files"
+        };
+        write_destination(&mut output, target, data)?;
+    }
+    Ok(match read_decision(input, output, false)? {
+        QueryAuthorizationDecision::Once => AuthorizationDecision::Once,
+        QueryAuthorizationDecision::Workspace => AuthorizationDecision::Workspace,
+        QueryAuthorizationDecision::Cancel | QueryAuthorizationDecision::FtsOnly => {
+            AuthorizationDecision::Cancel
+        }
+    })
+}
+
 /// Displays query-specific consent choices before any remote operation.
 /// # Errors
 /// Returns terminal I/O errors. Empty, invalid, and EOF input cancel.
 pub fn prompt_query_authorization(
-    authorization: &QueryAuthorization,
+    authorizations: &[QueryAuthorization],
     fts_fallback: bool,
-    mut input: impl BufRead,
+    input: impl BufRead,
     mut output: impl Write,
 ) -> io::Result<QueryAuthorizationDecision> {
-    let target = &authorization.target;
-    let data = [
-        authorization.query_text.then_some("query text"),
-        authorization.query_image.then_some("query image"),
-        authorization
-            .workspace_content
-            .then_some("selected workspace files"),
-        authorization.workspace_images.then_some("workspace images"),
-    ]
-    .into_iter()
-    .flatten()
-    .collect::<Vec<_>>()
-    .join(" and ");
+    writeln!(output, "Remote embedding authorization")?;
+    for authorization in authorizations {
+        let data = [
+            authorization.query_text.then_some("query text"),
+            authorization.query_image.then_some("query image"),
+            authorization
+                .workspace_content
+                .then_some("selected workspace files"),
+            authorization.workspace_images.then_some("workspace images"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" and ");
+        write_destination(&mut output, &authorization.target, &data)?;
+    }
+    read_decision(input, output, fts_fallback)
+}
+
+fn write_destination(
+    output: &mut impl Write,
+    target: &IndexAuthorization,
+    data: &str,
+) -> io::Result<()> {
+    use crate::theme::{clean, display_path};
+    writeln!(
+        output,
+        "  Send {data}?\n\n  Workspace  {}\n  Model      {}\n  Endpoint   {}\n",
+        clean(&display_path(&target.root)),
+        clean(&target.model),
+        clean(&target.endpoint_host)
+    )
+}
+
+fn read_decision(
+    mut input: impl BufRead,
+    mut output: impl Write,
+    fts_fallback: bool,
+) -> io::Result<QueryAuthorizationDecision> {
     let (choices, last) = if fts_fallback {
         ("3. Use FTS only\n  4. Cancel", 4)
     } else {
         ("3. Cancel", 3)
     };
-    let root = crate::output_path(&target.root);
-    let root = label(
-        &root
-            .file_name()
-            .unwrap_or(root.as_os_str())
-            .to_string_lossy(),
-        32,
-    );
+    for line in WORKSPACE_SCOPE {
+        writeln!(output, "  {line}")?;
+    }
     writeln!(
         output,
-        "Remote embedding authorization\n  Send {data}?\n\n  Workspace  {root}\n  Model      {}\n  Endpoint   {}\n  ! API charges may apply.\n\n  1. Allow once\n  2. Allow for this workspace\n  {choices}",
-        label(&target.model, 72),
-        label(&target.endpoint_host, 72)
+        "  ! API charges may apply.\n\n  1. Allow once\n  2. Allow for this workspace\n  {choices}"
     )?;
     write!(output, "Choose [1-{last}] (blank cancels): ")?;
     output.flush()?;
@@ -139,18 +138,6 @@ pub fn use_fts_only(request: &mut zg_engine::api::context::ContextOptions) {
     request.refresh = Some(RefreshPolicy::Off);
     request.auto_update = false;
     request.allow_remote = false;
-}
-
-fn label(value: &str, limit: usize) -> String {
-    let clean: String = value
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect();
-    if clean.chars().count() <= limit {
-        clean
-    } else {
-        clean.chars().take(limit - 1).chain(['…']).collect()
-    }
 }
 
 #[cfg(test)]
@@ -231,34 +218,59 @@ mod tests {
         ] {
             let mut output = Vec::new();
             assert_eq!(
-                prompt_query_authorization(&authorization, true, answer.as_bytes(), &mut output)
-                    .expect("prompt"),
+                prompt_query_authorization(
+                    std::slice::from_ref(&authorization),
+                    true,
+                    answer.as_bytes(),
+                    &mut output
+                )
+                .expect("prompt"),
                 expected
             );
         }
         let mut output = Vec::new();
-        let decision =
-            prompt_query_authorization(&authorization, true, "3\n".as_bytes(), &mut output)
-                .expect("prompt");
+        let decision = prompt_query_authorization(
+            std::slice::from_ref(&authorization),
+            true,
+            "3\n".as_bytes(),
+            &mut output,
+        )
+        .expect("prompt");
         assert_eq!(decision, QueryAuthorizationDecision::FtsOnly);
         let text = String::from_utf8(output).expect("UTF-8");
         assert!(text.contains("Send query text?"));
+        assert!(text.contains("all remote embedding models and endpoints"));
+        assert!(text.contains("images, including future watcher updates"));
         assert!(text.contains("  3. Use FTS only\n  4. Cancel\nChoose [1-4] (blank cancels): "));
 
-        let authorization = QueryAuthorization {
+        let image = QueryAuthorization {
+            target: IndexAuthorization {
+                images: true,
+                model: "qwen/qwen3-vl-embedding".into(),
+                endpoint: "https://images.example.test/embeddings".into(),
+                endpoint_host: "images.example.test".into(),
+                ..authorization.target.clone()
+            },
             query_image: true,
             workspace_images: true,
             query_text: false,
             workspace_content: false,
-            ..authorization
         };
         let mut output = Vec::new();
-        let decision =
-            prompt_query_authorization(&authorization, false, "3\n".as_bytes(), &mut output)
-                .expect("image prompt");
+        let decision = prompt_query_authorization(
+            &[authorization, image],
+            false,
+            "3\n".as_bytes(),
+            &mut output,
+        )
+        .expect("image prompt");
         assert_eq!(decision, QueryAuthorizationDecision::Cancel);
         let text = String::from_utf8(output).expect("UTF-8");
+        assert!(text.contains("Send query text?"));
+        assert!(text.contains("dashscope.aliyuncs.com"));
         assert!(text.contains("Send query image and workspace images?"));
+        assert!(text.contains("images.example.test"));
+        assert_eq!(text.matches("Choose [").count(), 1);
         assert!(text.contains("3. Cancel\nChoose [1-3]"));
         assert!(!text.contains("Use FTS only"));
     }
@@ -274,6 +286,14 @@ mod tests {
             endpoint: "https://dashscope.aliyuncs.com/embeddings".into(),
             endpoint_host: "dashscope.aliyuncs.com".into(),
         };
+        let vision = IndexAuthorization {
+            images: true,
+            model: "qwen/qwen3-vl-embedding".into(),
+            endpoint: "https://images.example.test/embeddings".into(),
+            endpoint_host: "images.example.test".into(),
+            ..target.clone()
+        };
+        let targets = [target, vision];
         for (answer, expected) in [
             ("1\n", AuthorizationDecision::Once),
             ("2\n", AuthorizationDecision::Workspace),
@@ -284,12 +304,16 @@ mod tests {
         ] {
             let mut output = Vec::new();
             assert_eq!(
-                prompt_index_authorization(&target, answer.as_bytes(), &mut output)
+                prompt_index_authorization(&targets, answer.as_bytes(), &mut output)
                     .expect("prompt"),
                 expected
             );
             let text = String::from_utf8(output).expect("UTF-8 prompt");
-            assert!(text.contains("Send selected workspace files?\n\n  Workspace  docs\n  Model      qwen/text-embedding-v4\n  Endpoint   dashscope.aliyuncs.com"));
+            assert!(text.contains("Send selected workspace files?\n\n  Workspace  /workspace/docs\n  Model      qwen/text-embedding-v4\n  Endpoint   dashscope.aliyuncs.com"));
+            assert!(text.contains("Send selected workspace files including images?"));
+            assert!(text.contains("qwen/qwen3-vl-embedding"));
+            assert!(text.contains("images.example.test"));
+            assert_eq!(text.matches("Choose [").count(), 1);
             assert!(text.ends_with(
                 "  1. Allow once\n  2. Allow for this workspace\n  3. Cancel\nChoose [1-3] (blank cancels): "
             ));
@@ -309,7 +333,12 @@ mod tests {
         };
         let mut output = Vec::new();
         assert_eq!(
-            prompt_index_authorization(&target, "\x1b\n".as_bytes(), &mut output).expect("prompt"),
+            prompt_index_authorization(
+                std::slice::from_ref(&target),
+                "\x1b\n".as_bytes(),
+                &mut output
+            )
+            .expect("prompt"),
             AuthorizationDecision::Cancel
         );
         let text = String::from_utf8(output).expect("UTF-8 prompt");

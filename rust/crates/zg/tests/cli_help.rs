@@ -66,6 +66,16 @@ fn every_documented_help_topic_is_available() {
 }
 
 #[test]
+fn auth_help_describes_workspace_and_command_permissions() {
+    let help = stdout(&["--help", "auth"]);
+    assert!(help.contains("zg --auth grant [root] --capability embedding --scope workspace\n"));
+    assert!(help.contains("all remote embedding models and endpoints"));
+    assert!(help.contains("images, including future watcher updates"));
+    assert!(help.contains("--allow-remote"));
+    assert!(!help.contains("--embedding") && !help.contains("--endpoint"));
+}
+
+#[test]
 fn integration_help_documents_pi_and_its_configuration_directory() {
     for topic in ["install", "uninstall"] {
         assert!(stdout(&["--help", topic]).contains("|pi|"));

@@ -366,6 +366,18 @@ impl WorkspaceIndexService {
         if rebuilding {
             cleanup_committed_build(&layout);
         }
+        // Before registration, status and revoke cannot find an external grant.
+        if options.save_workspace_grant
+            && let Some(target) = options
+                .authorized_remote
+                .iter()
+                .find(|target| target.root == requested_root && target.index_dir.is_some())
+            && let Err(error) = crate::authorization::grant_index(target)
+        {
+            indexed.warnings.push(format!(
+                "Index published, but workspace authorization was not saved: {error}"
+            ));
+        }
         if let (Some(reporter), Some(progress)) = (&options.on_progress, completed) {
             reporter.report(progress);
         }
@@ -3347,7 +3359,7 @@ mod tests {
             });
             service.scanner = scanner.clone();
             let options = inspected_fts(root);
-            let query = context(&service, &models, &options, None, false);
+            let query = context(&service, &models, &options, None, None);
             let writer = async {
                 scanner.entered.notified().await;
                 let _writer = LockWait::new(None, None)?
@@ -3486,7 +3498,7 @@ mod tests {
             });
             service.scanner = scanner.clone();
             let options = inspected_fts(root);
-            let result = context(&service, &models, &options, None, false)
+            let result = context(&service, &models, &options, None, None)
                 .await
                 .expect("query must keep hits across concurrent save");
             assert_eq!(scanner.reads.load(Ordering::Acquire), 1);
@@ -3544,7 +3556,7 @@ mod tests {
             let options = inspected_fts(root);
             let query = async {
                 update_scan.entered.notified().await;
-                context(&querying, &models, &options, None, false).await
+                context(&querying, &models, &options, None, None).await
             };
             let resume_update = async {
                 status_scan.entered.notified().await;

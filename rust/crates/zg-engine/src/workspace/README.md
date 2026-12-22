@@ -4,8 +4,8 @@ The workspace module manages workspace persistence and lifecycle.
 
 ## Storage layout
 
-Each workspace stores its settings and index in the source directory's fixed
-`.zvec-grep` child:
+By default, a workspace stores its settings and index in `.zvec-grep` under
+the source directory. Use `--index-dir` to select a different storage directory.
 
 ```text
 source/
@@ -15,7 +15,7 @@ source/
     ├── temp/               build and recovery data
     ├── locks/              workspace access coordination
     ├── credentials.key     optional key for saved encrypted API credentials
-    └── authorization.json  optional remote-service consent records
+    └── authorization.json  optional workspace embedding grant
 ```
 
 Temporary and optional entries are created when needed. Downloaded models are
@@ -88,8 +88,8 @@ If the workspace has a saved key, supply `--api-key` again when changing
 access to its saved credentials.
 
 `authorization.json` records remote-service consent separately from credentials.
-A grant binds the canonical source root, username, model and endpoint. Changes
-to those values need matching consent; ordinary manifest updates must not
-rewrite the grant. These records are saved user decisions, not signed protection
-against deliberate local edits. The [authorization API](../authorization.rs)
-owns inspection, granting and revocation.
+The [workspace grant](../../README.md#remote-authorization) binds the canonical
+source root and username. It remains valid across model and endpoint changes
+and ordinary rebuilds. When you approve a build with `--index-dir`, zg saves
+the grant after the index is published so `--auth status` and `--auth revoke`
+can find it. Local edits to this file can change the saved decision.

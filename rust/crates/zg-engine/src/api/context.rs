@@ -5,6 +5,20 @@ mod projection;
 pub use options::ContextOptions;
 pub use result::ContextResult;
 
+/// A validated query retained while a resident coordinator refreshes its index.
+/// The original options and normalized input stay together until execution.
+pub struct PreparedContext {
+    pub(crate) options: ContextOptions,
+    pub(crate) request: crate::pipelines::indexed_search::context::NormalizedContextRequest,
+}
+
+impl PreparedContext {
+    #[must_use]
+    pub fn options(&self) -> &ContextOptions {
+        &self.options
+    }
+}
+
 pub mod stage_trace;
 
 /// Options accepted by [`crate::ZvecGrep::context`].
@@ -215,32 +229,25 @@ pub mod options {
                 .unwrap_or(&self.authorized_remote)
         }
 
-        /// Check an explicit target before a caller schedules indexing or asks for consent.
+        /// Validate a query and snapshot its input before scheduling indexing.
         /// A missing index is left to the caller's normal setup flow.
         ///
         /// # Errors
         /// Returns an error for invalid options, unreadable manifests or unavailable collections.
-        pub fn validate_index_targets(&self) -> crate::EngineResult<()> {
-            use crate::pipelines::indexed_search::context::{
-                QueryInput, normalize_context_request,
-            };
-            self.validate_file_selection()?;
+        pub fn prepare_for_refresh(self) -> crate::EngineResult<super::PreparedContext> {
+            use crate::pipelines::indexed_search::{context, service};
+
+            let request = context::normalize_context_request(&self)?;
             if !self.target_kinds.is_empty() || self.query_image.is_some() {
-                // A resident waiting search can schedule indexing before entering
-                // the engine's query execution path. Reject corrupt input first.
-                let input = if self.query_image.is_some() && self.waits_for_refresh() {
-                    normalize_context_request(self)?.input()
-                } else {
-                    QueryInput::inspect(self)?
-                };
                 let root = crate::utils::resolve_directory(self.root.as_deref())?;
                 if let Some((root, layout)) = crate::workspace::find_nearest_workspace(&root)? {
-                    crate::pipelines::indexed_search::service::validate_existing_targets(
-                        &root, &layout, self, input,
-                    )?;
+                    service::validate_existing_targets(&root, &layout, &self, request.input())?;
                 }
             }
-            Ok(())
+            Ok(super::PreparedContext {
+                options: self,
+                request,
+            })
         }
 
         pub(crate) fn validate_file_selection(&self) -> crate::EngineResult<()> {
@@ -1091,7 +1098,7 @@ impl result::ContextItem {
 }
 
 impl result::PdfBox {
-    pub(crate) fn from_entity(entity: &crate::domain::Entity) -> Vec<Self> {
+    pub(crate) fn from_entity<I>(entity: &crate::domain::Entity<I>) -> Vec<Self> {
         entity
             .source_map()
             .map_or_else(Vec::new, |source| Self::from_source(source))
@@ -1112,7 +1119,7 @@ impl result::PdfBox {
 }
 
 impl result::ContentRange {
-    pub(crate) fn from_entity(entity: &crate::domain::Entity) -> Self {
+    pub(crate) fn from_entity<I>(entity: &crate::domain::Entity<I>) -> Self {
         let mut range: Self = entity.source_range().into();
         if let (
             Self::Pdf {

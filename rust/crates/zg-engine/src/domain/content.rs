@@ -32,13 +32,13 @@ impl ContentKind {
     rename_all = "snake_case",
     deny_unknown_fields
 )]
-pub enum Content {
+pub enum Content<I = ImageContent> {
     Text(String),
     Code(String),
-    Image(ImageContent),
+    Image(I),
 }
 
-impl Content {
+impl<I> Content<I> {
     #[must_use]
     pub fn kind(&self) -> ContentKind {
         match self {
@@ -47,7 +47,9 @@ impl Content {
             Self::Image(_) => ContentKind::Image,
         }
     }
+}
 
+impl Content {
     /// Returns a platform-independent SHA-256 fingerprint of the content kind and value.
     pub(crate) fn fingerprint(&self) -> [u8; 32] {
         match self {
@@ -59,6 +61,22 @@ impl Content {
 }
 
 // --- Image ---
+
+/// Search results need the image's format and encoded length but never its pixels.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ImageSummary {
+    pub format: FileFormat,
+    pub byte_len: usize,
+}
+
+impl From<&ImageContent> for ImageSummary {
+    fn from(image: &ImageContent) -> Self {
+        Self {
+            format: image.format(),
+            byte_len: image.data().len(),
+        }
+    }
+}
 
 /// Stores a complete encoded image resource and its format.
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]

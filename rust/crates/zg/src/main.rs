@@ -373,11 +373,7 @@ async fn execute_plan(plan: CliPlan) -> Result<ExitCode, Box<dyn Error>> {
                 return Ok(ExitCode::SUCCESS);
             }
             if matches!(args.action, zg_cli::AuthAction::Grant { .. }) {
-                zg_engine::authorization::grant(
-                    root,
-                    args.embedding.as_deref(),
-                    args.endpoint.as_deref(),
-                )?;
+                zg_engine::authorization::grant(root)?;
             }
             let status = zg_engine::authorization::status_snapshot(root)?;
             zg_cli::write_authorization_status(
@@ -1037,44 +1033,33 @@ async fn authorize_query_with_io(
     if targets.is_empty() {
         return Ok(());
     }
-    let mut decisions = Vec::new();
-    for authorization in &targets {
-        let decision = zg_cli::prompt_query_authorization(
-            authorization,
-            request.can_use_fts_only(),
-            &mut input,
-            &mut output,
-        )?;
-        match decision {
-            QueryAuthorizationDecision::Cancel => {
-                return Err(io::Error::other(
-                    "Remote Embedding authorization was declined. No remote data was sent.",
-                )
-                .into());
-            }
-            QueryAuthorizationDecision::FtsOnly => {
-                zg_cli::use_fts_only(request);
-                return Ok(());
-            }
-            QueryAuthorizationDecision::Once | QueryAuthorizationDecision::Workspace => {
-                decisions.push(decision);
-            }
+    let decision = zg_cli::prompt_query_authorization(
+        &targets,
+        request.can_use_fts_only(),
+        &mut input,
+        &mut output,
+    )?;
+    match decision {
+        QueryAuthorizationDecision::Cancel => {
+            return Err(io::Error::other(
+                "Remote Embedding authorization was declined. No remote data was sent.",
+            )
+            .into());
         }
+        QueryAuthorizationDecision::FtsOnly => {
+            zg_cli::use_fts_only(request);
+            return Ok(());
+        }
+        QueryAuthorizationDecision::Once | QueryAuthorizationDecision::Workspace => {}
     }
     if query_authorization_targets(request, server_home.as_deref()).await? != targets {
         return Err(io::Error::other("Workspace authorization scope changed while awaiting consent; retry to review all destinations").into());
     }
-    for (authorization, decision) in targets.iter().zip(decisions) {
-        match decision {
-            QueryAuthorizationDecision::Once => {
-                request.authorize_once(authorization);
-            }
-            QueryAuthorizationDecision::Workspace => {
-                grant_authorization(&authorization.target, server_home.as_deref()).await?;
-            }
-            QueryAuthorizationDecision::Cancel | QueryAuthorizationDecision::FtsOnly => {
-                unreachable!()
-            }
+    if decision == QueryAuthorizationDecision::Workspace {
+        grant_authorization(&targets[0].target, server_home.as_deref()).await?;
+    } else {
+        for target in &targets {
+            request.authorize_once(target);
         }
     }
     Ok(())
@@ -1307,31 +1292,25 @@ async fn authorize_index(
     if targets.is_empty() {
         return Ok(());
     }
-    let mut decisions = Vec::new();
-    for target in &targets {
-        let decision =
-            zg_cli::prompt_index_authorization(target, io::stdin().lock(), io::stderr().lock())?;
-        if decision == zg_cli::AuthorizationDecision::Cancel {
-            return Err(io::Error::other(
-                "Remote Embedding authorization was declined. No remote data was sent.",
-            )
-            .into());
-        }
-        decisions.push(decision);
+    let decision =
+        zg_cli::prompt_index_authorization(&targets, io::stdin().lock(), io::stderr().lock())?;
+    if decision == zg_cli::AuthorizationDecision::Cancel {
+        return Err(io::Error::other(
+            "Remote Embedding authorization was declined. No remote data was sent.",
+        )
+        .into());
     }
     if index_authorization_targets(request, server_home.as_deref()).await? != targets {
         return Err(io::Error::other("Workspace authorization scope changed while awaiting consent; retry to review all destinations").into());
     }
-    for (target, decision) in targets.iter().zip(decisions) {
-        match decision {
-            zg_cli::AuthorizationDecision::Once => request.authorized_remote.push(target.clone()),
-            zg_cli::AuthorizationDecision::Workspace => {
-                grant_authorization(target, server_home.as_deref()).await?;
-            }
-            zg_cli::AuthorizationDecision::Cancel => unreachable!(),
-        }
-    }
     request.root = Some(targets[0].root.clone());
+    let workspace = decision == zg_cli::AuthorizationDecision::Workspace;
+    if workspace && request.index_dir.is_none() {
+        grant_authorization(&targets[0], server_home.as_deref()).await?;
+    } else {
+        request.save_workspace_grant = workspace;
+        request.authorized_remote.extend(targets);
+    }
     Ok(())
 }
 

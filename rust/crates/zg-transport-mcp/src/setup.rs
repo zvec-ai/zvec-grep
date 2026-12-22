@@ -601,7 +601,7 @@ fn form(phase: &Phase, version: Option<&ProtocolVersion>) -> (String, Value) {
         }
         Phase::Authorization { target, .. } => (
             format!(
-                "Allow remote embedding? Workspace: {}. Model: {}. Destination: {}. The provider may receive selected workspace {}. API charges may apply. Allow once covers this background build only. A later query requires its own authorization. Workspace approval also authorizes later matching queries and refreshes. No workspace content has been sent. Cancel to exit.",
+                "Allow remote embedding for {}? {} at {} may receive selected workspace {}. API charges may apply. Allow once covers this background build only. {} Cancel to exit.",
                 zg_cli::output_path(&target.root).display(),
                 target.model,
                 target.endpoint,
@@ -609,7 +609,8 @@ fn form(phase: &Phase, version: Option<&ProtocolVersion>) -> (String, Value) {
                     "text and images"
                 } else {
                     "text"
-                }
+                },
+                consent::WORKSPACE_SCOPE,
             ),
             json!({"type": "object", "properties": {"decision": choice_property("Remote embedding authorization", &[
                 json!({"const": "allow_once", "title": "Allow once"}),

@@ -76,7 +76,7 @@ pub(crate) struct SearchEvidence {
 
 #[derive(Clone, Debug)]
 pub(crate) struct SearchHit {
-    pub entity: Entity,
+    pub entity: Entity<crate::domain::ImageSummary>,
     pub file: FileRecord,
     pub evidence: Vec<SearchEvidence>,
     /// Source coordinates of a nested result represented by this hit.
@@ -1165,7 +1165,13 @@ mod tests {
                         stored.entity.metadata().cloned(),
                         fragments,
                     )?;
-                    data.entities.insert(hit.entity_id.clone(), stored);
+                    data.entities.insert(
+                        hit.entity_id.clone(),
+                        StoredEntity {
+                            entity: stored.entity.search_projection(),
+                            file: stored.file,
+                        },
+                    );
                 }
                 if let Some(found) = self
                     .fts
@@ -1268,8 +1274,10 @@ mod tests {
             ..ContextOptions::default()
         };
         let preflight = request
-            .validate_index_targets()
-            .expect_err("daemon preflight rejects corrupt image");
+            .clone()
+            .prepare_for_refresh()
+            .err()
+            .expect("daemon preflight rejects corrupt image");
         let direct = crate::ZvecGrep::new()
             .context(request)
             .await
@@ -2232,8 +2240,13 @@ mod tests {
         let removed = hit(&stored, 1, StorageSearchPath::Fts, 1.0);
         for keep_fragment in [false, true] {
             let mut data = StoredSearchData::default();
-            data.entities
-                .insert(stored.entity.id().clone(), stored.clone());
+            data.entities.insert(
+                stored.entity.id().clone(),
+                StoredEntity {
+                    entity: stored.entity.search_projection(),
+                    file: stored.file.clone(),
+                },
+            );
             if keep_fragment {
                 data.fragments
                     .insert(retained.hit.document_id.clone(), retained.fragment.clone());

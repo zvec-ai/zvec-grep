@@ -35,7 +35,9 @@ use crate::{
 };
 
 use super::{
-    context::{QueryInput, context_from_index, normalize_context_request},
+    context::{
+        NormalizedContextRequest, QueryInput, context_from_index, normalize_context_request,
+    },
     pipeline::{RequestEmbeddingRuntime, SearchEmbeddingRuntime},
 };
 
@@ -44,7 +46,7 @@ pub(crate) async fn context(
     models: &ModelRuntimeManager,
     options: &ContextOptions,
     read_sessions: Option<&ReadSessionCache>,
-    refresh_completed: bool,
+    prepared: Option<NormalizedContextRequest>,
 ) -> Result<ContextResult, EngineError> {
     let mut options = std::borrow::Cow::Borrowed(options);
     if let Some(cache_dir) = &options.model_cache {
@@ -57,7 +59,8 @@ pub(crate) async fn context(
     let wait = LockWait::new(options.signal.as_ref(), options.lock_timeout_ms)?;
     wait.check_cancelled()?;
     let requested_root = resolve_directory(options.root.as_deref())?;
-    let request = normalize_context_request(options)?;
+    let refresh_completed = prepared.is_some();
+    let request = prepared.map_or_else(|| normalize_context_request(options), Ok)?;
     let Some((source_root, layout)) = find_nearest_workspace(&requested_root)? else {
         return Err(workspace_index_unavailable(
             &requested_root,

@@ -5,7 +5,7 @@ use crate::{
         ContentRange, ContextContentRole, ContextItem, ContextItemKind, ContextItemStatus,
         MatchedBy,
     },
-    domain::{Content, Entity, WorkspaceLayout},
+    domain::{Content, ContentKind, Entity, WorkspaceLayout},
     lexical::{
         extracted::{ExtractedFileState, ExtractedMatcher},
         types::{LexicalMatch, LexicalSearchRequest},
@@ -195,7 +195,7 @@ fn search_store(
             result.unavailable.push(path.clone());
             continue;
         };
-        let status = file_freshness_status(root, &file);
+        let status = file_freshness_status(root, &file, ContentKind::Text);
         entities.sort_by_key(|entity| entity.source_byte_offsets().map(|(start, _)| start));
         let mut state = ExtractedFileState::default();
         for entity in entities {

@@ -20,7 +20,7 @@ mod utils;
 mod workspace;
 
 use api::{
-    context::{ContextOptions, ContextResult},
+    context::{ContextOptions, ContextResult, PreparedContext},
     files::{FilesOptions, FilesResult},
     index::{IndexOptions, IndexResult},
     info::{DropResult, InfoOptions, InfoResult},
@@ -61,7 +61,7 @@ impl ZvecGrep {
 
     pub async fn context(&self, options: ContextOptions) -> EngineResult<ContextResult> {
         self.service
-            .context(options)
+            .context(options, None)
             .await
             .map_err(|error| error.report_here())
     }
@@ -98,8 +98,21 @@ impl ZvecGrep {
         &self,
         options: ContextOptions,
     ) -> EngineResult<ContextResult> {
+        if options.rg {
+            return self.context(options).await;
+        }
+        self.prepared_context_after_refresh(options.prepare_for_refresh()?)
+            .await
+    }
+
+    /// Run a query prepared with [`ContextOptions::prepare_for_refresh`] before
+    /// the coordinator waited for indexing. File inputs are never reopened.
+    pub async fn prepared_context_after_refresh(
+        &self,
+        prepared: PreparedContext,
+    ) -> EngineResult<ContextResult> {
         self.service
-            .context_after_refresh(options)
+            .context(prepared.options, Some(prepared.request))
             .await
             .map_err(|error| error.report_here())
     }

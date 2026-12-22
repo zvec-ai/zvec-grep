@@ -91,7 +91,7 @@ pub(crate) struct ExtractionOperation<'a> {
 
 impl ExtractionOperation<'_> {
     /// Prepares a source for extraction. Returns `Ok(None)` for binary content
-    /// at a text-typed path or for an empty image of a supported format.
+    /// at a text-typed path or for an empty or unsupported image.
     pub(crate) async fn prepare(
         &mut self,
         request: ExtractionRequest<'_>,
@@ -246,9 +246,12 @@ fn prepare_image(
     if bytes.is_empty() {
         return Ok(None);
     }
-    super::image::prepare_image(bytes, format)
-        .map(PreparedSource::Image)
-        .map(Some)
+    match super::image::prepare_image(bytes, format) {
+        Ok(image) => Ok(Some(PreparedSource::Image(image))),
+        // Indexing skips animations. An explicit query still reports the error.
+        Err(error) if error.code() == EngineError::UNSUPPORTED => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]

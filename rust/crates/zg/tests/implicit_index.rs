@@ -776,6 +776,53 @@ fn metal_startup_reexec_depends_on_the_query_and_environment() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn denied_scan_change_preserves_previously_indexed_files() {
+    let fixture = Fixture::new();
+    let embedding = GatedEmbedding::start().await;
+    fs::write(fixture.root.path().join("old.txt"), "orchard").expect("original file");
+    fixture.success(&[
+        "--index",
+        "--mode",
+        "direct",
+        "--embedding",
+        "qwen/text-embedding-v4",
+        "--endpoint",
+        &embedding.endpoint,
+        "--api-key",
+        "local-test-key",
+        "--allow-remote",
+    ]);
+    let search = || {
+        fixture
+            .success(&["--fts", "orchard", "--mode", "direct", "--refresh", "off"])
+            .stdout
+    };
+    let original = search();
+    assert!(String::from_utf8_lossy(&original).contains("old.txt"));
+
+    fs::write(fixture.root.path().join("new.md"), "orchard").expect("new file");
+    let update = ["--index", "--mode", "direct", "--glob", "*.md"];
+    let denied = fixture.command(&update).output().expect("denied update");
+    assert!(!denied.status.success());
+    assert!(String::from_utf8_lossy(&denied.stderr).contains("authorization required"));
+    assert_eq!(embedding.authorized_requests.load(Ordering::SeqCst), 1);
+    assert_eq!(search(), original);
+
+    success(
+        fixture
+            .command(&update)
+            .arg("--allow-remote")
+            .output()
+            .expect("authorized retry"),
+    );
+    let updated = String::from_utf8(search()).expect("search results");
+    assert!(
+        updated.contains("new.md") && !updated.contains("old.txt"),
+        "{updated}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn direct_queries_skip_workspace_discovery_unless_checked() {
     let embedding = GatedEmbedding::start().await;
     let fixture = Fixture::new();
@@ -978,10 +1025,6 @@ async fn check_scan_rule_repair(refresh: &str) {
         "embedding",
         "--scope",
         "workspace",
-        "--embedding",
-        "qwen/text-embedding-v4",
-        "--endpoint",
-        &embedding.endpoint,
     ]);
     fixture.success(&[
         "--index",
@@ -1986,6 +2029,66 @@ fn escaping_remote_authorization_leaves_no_index_or_grant() {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn external_workspace_consent_is_saved_only_after_a_successful_first_build() {
+    let embedding = GatedEmbedding::start().await;
+    for mode in ["direct", "server"] {
+        let mut fixture = Fixture::new();
+        let storage = fixture.user.path().join("external");
+        let grant = storage.join("authorization.json");
+        fs::write(fixture.root.path().join("note.txt"), "pending text").expect("document");
+        if mode == "server" {
+            fixture.start_server();
+        }
+        let args = [
+            "--index",
+            "--mode",
+            mode,
+            "--index-dir",
+            storage.to_str().expect("storage path"),
+            "--embedding",
+            "qwen/text-embedding-v4",
+            "--endpoint",
+            &embedding.endpoint,
+        ];
+        let approve = |with_key: bool| {
+            // Explicit --index checks stdout too. Route it to the fixture's stderr PTY.
+            let mut command = fixture.command_with_executable(
+                "/bin/sh",
+                &["-c", r#"exec "$@" >&2"#, "zg", env!("CARGO_BIN_EXE_zg")],
+            );
+            command.args(args);
+            if with_key {
+                command.args(["--api-key", "test-key"]);
+            }
+            terminal::run(command, &[("Choose [1-3]", b"2\n")])
+        };
+        let failed = approve(false);
+        let stderr = String::from_utf8_lossy(&failed.stderr);
+        assert!(
+            !failed.status.success() && stderr.contains("requires an API key"),
+            "{stderr}"
+        );
+        assert!(!grant.exists());
+
+        let denied = fixture
+            .command(&args)
+            .args(["--api-key", "test-key"])
+            .output()
+            .expect("noninteractive retry");
+        let stderr = String::from_utf8_lossy(&denied.stderr);
+        assert!(
+            !denied.status.success() && stderr.contains("authorization"),
+            "{stderr}"
+        );
+        success(approve(true));
+        assert!(grant.is_file());
+        fixture.success(&["--auth", "revoke"]);
+        assert!(!grant.exists());
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn matching_workspace_consent_skips_the_remote_authorization_screen() {
     let fixture = Fixture::new();
     let embedding = GatedEmbedding::start_with_credential(Some("setup-test-secret".into())).await;
@@ -2007,8 +2110,6 @@ async fn matching_workspace_consent_skips_the_remote_authorization_screen() {
         "embedding",
         "--scope",
         "workspace",
-        "--embedding",
-        "qwen/text-embedding-v4",
     ]);
     let output = success(terminal::run(
         fixture.command(&[

@@ -1,5 +1,5 @@
 use super::*;
-use crate::domain::{CodeMetadata, MarkdownMetadata, SymbolType};
+use crate::domain::{CodeMetadata, ImageContent, MarkdownMetadata, SymbolType};
 use serde_json::{Value, json};
 
 fn text_range() -> Range {
@@ -34,8 +34,8 @@ fn make_entity(
 fn round_trip(entity: &Entity) {
     let encoded = encode_entity(entity).expect("encode entity");
     assert_eq!(
-        decode_entity(&encoded, entity.metadata()).expect("decode entity"),
-        *entity
+        decode_entity(&encoded, entity.metadata(), Ok).expect("decode entity"),
+        entity.search_projection()
     );
 }
 
@@ -182,7 +182,7 @@ fn code_records_preserve_content_and_validate_utf8_fragment_ranges() {
 }
 
 fn assert_corrupt_entity(record: &Value) {
-    let error = decode_entity(&record.to_string(), None).expect_err("invalid stored entity");
+    let error = decode_entity(&record.to_string(), None, Ok).expect_err("invalid stored entity");
     assert_eq!(error.code(), EngineError::STORAGE_FAILURE, "{error}");
 }
 
@@ -215,7 +215,8 @@ fn entity_records_preserve_image_content_ranges_and_external_metadata() {
     round_trip(&entity());
     let record: Value =
         serde_json::from_str(&encode_entity(&entity()).expect("encode entity")).expect("JSON");
-    assert_eq!(record["content"]["value"]["data"], "AAH/");
+    assert_eq!(record["content"]["value"]["byte_len"], 3);
+    assert!(record["content"]["value"].get("data").is_none());
     assert_eq!(record["content"]["value"]["format"], "png");
     assert!(
         record.get("metadata").is_none(),
@@ -387,8 +388,8 @@ fn rejects_corrupt_identities_images_and_ranges() {
         ("format", json!("rust")),
         ("format", json!("not-a-format")),
         ("format", json!(65535)),
-        ("data", json!("")),
-        ("data", json!("invalid base64!")),
+        ("byte_len", json!(0)),
+        ("byte_len", json!(-1)),
     ] {
         let mut record = original.clone();
         record["content"]["value"][field] = value;
@@ -399,5 +400,5 @@ fn rejects_corrupt_identities_images_and_ranges() {
         record["source_range"][field] = json!(value);
         assert_corrupt_entity(&record);
     }
-    assert!(decode_entity("not JSON", None).is_err());
+    assert!(decode_entity("not JSON", None, Ok).is_err());
 }

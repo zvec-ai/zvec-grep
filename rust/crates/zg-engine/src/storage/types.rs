@@ -49,8 +49,8 @@ impl WorkspaceIndexStorageOptions {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct StoredEntity {
-    pub entity: Entity,
+pub(crate) struct StoredEntity<I = crate::domain::ImageContent> {
+    pub entity: Entity<I>,
     pub file: FileRecord,
 }
 
@@ -131,7 +131,7 @@ pub(crate) struct StorageSearchHit {
 
 #[derive(Default)]
 pub(crate) struct StoredSearchData {
-    pub entities: HashMap<EntityId, StoredEntity>,
+    pub entities: HashMap<EntityId, StoredEntity<crate::domain::ImageSummary>>,
     pub fragments: HashMap<String, EntityFragment>,
 }
 

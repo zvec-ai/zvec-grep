@@ -152,7 +152,12 @@ enabling or disabling images, or changing the index format requires
 
 The index retains the original bytes of static PNG, JPEG and WebP files,
 including embedded metadata. Limits are 10 MiB, 40 megapixels and 16,384
-pixels per side.
+pixels per side. Indexing skips animated PNG and WebP files. An explicit
+image query using either animation format reports an unsupported input.
+
+Image hits report the source path, format and byte count. Search checks the
+source size and modification time without loading the original image. A
+timestamp change alone can mark a hit as possibly stale.
 
 Use `zg "red bicycle" --kind image` to search by description or
 `zg --input bike.jpg` to search by example. Without `--kind`, vector queries
@@ -168,7 +173,16 @@ explicitly requested. Resolve the final selection after acquiring the writer
 lock so an index published while a request was queued takes precedence over
 the caller's default.
 
-Runtime HTTP models use `http/<alias>` entries in the global `models` configuration, specifying the endpoint, served model, vector shape, limits, authentication, and query/document prefixes alongside each other. For `bearer` authentication, `--api-key` takes precedence over `apiKeyEnv` and follows the workspace's encrypted indexing and temporary query credential policy. The workspace saves the resolved descriptor and authorized endpoint for subsequent indexing and search; global edits do not silently change an existing index's embedding space. HTTP models retain the same content-transfer authorization and runtime concurrency/cancellation boundaries as built-in remote models. See the [embedding model guide](https://zvec.org/en/docs/zvec-grep/embedding-models/) for configuration.
+Runtime HTTP models use `http/<alias>` entries in the global `models`
+configuration. Each entry defines the endpoint, served model, vector shape,
+limits, authentication and query/document prefixes. With `bearer`
+authentication, `--api-key` takes precedence over `apiKeyEnv` and follows
+the workspace's encrypted indexing and temporary query credential policy.
+The workspace saves the resolved descriptor and endpoint for indexing and
+search, so global edits cannot silently change the index's embedding space.
+HTTP models follow the same transfer authorization, concurrency and
+cancellation rules as built-in remote models. See the
+[embedding model guide](https://zvec.org/en/docs/zvec-grep/embedding-models/).
 
 ## Resource ownership
 
@@ -253,18 +267,24 @@ preflight independently of engine operations. Inspecting or granting consent
 does not load models or send remote requests. Preflight may read the index
 and inspect changed files. Indexing skips the prompt when there is nothing
 to embed. A remote query still needs permission to send its input.
-Text-only grants do not cover image uploads. To approve both text and image
-uploads to the vision model for the workspace, run
+
+Use `--allow-remote` for one command. To let all remote embedding models and
+endpoints receive this workspace's queries, text, code and original images,
+including future watcher updates, run
 
 ```sh
-zg --auth grant --capability embedding --scope workspace --embedding image=qwen/qwen3-vl-embedding
+zg --auth grant --capability embedding --scope workspace
 ```
 
-API credentials and permission to send data are separate. CLI, daemon and MCP
-check the same workspace grants for the effective destination on each operation;
-revocation affects new operations without restarting the daemon. Grant scope
-and credential persistence are described under
-[workspace consent](src/workspace/README.md#credentials-and-consent).
+Rebuild v2 indexes with `zg --index --rebuild`, supplying any custom settings
+again. Previous model-specific grants do not carry over. Review scripts that
+run `zg --auth grant` because they now approve all destinations. The command
+no longer accepts `--embedding` or `--endpoint`.
+
+CLI, daemon and MCP share the grant for the same workspace and user.
+Use `zg --auth status` to check it or `zg --auth revoke` to withdraw it for
+new operations. [API credentials](src/workspace/README.md#credentials-and-consent)
+remain separate.
 
 Single-operation consent covers that operation and its synchronous refresh,
 not later watcher jobs. Background work needs consent covering its own scope.

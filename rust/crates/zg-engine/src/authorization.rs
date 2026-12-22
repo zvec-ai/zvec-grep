@@ -46,16 +46,7 @@ pub struct IndexAuthorization {
 pub struct AuthorizationStatus {
     pub root: PathBuf,
     pub path: PathBuf,
-    pub grants: Vec<AuthorizationGrantStatus>,
-}
-
-/// A remote destination approved for a workspace.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct AuthorizationGrantStatus {
-    pub images: bool,
-    pub model: String,
-    pub endpoint: String,
-    pub endpoint_host: String,
+    pub granted: bool,
 }
 
 /// Resolves required consent without loading models, writing state, or sending data.
@@ -86,7 +77,7 @@ pub fn index_authorizations(
         BTreeSet::new(),
         None,
     )?;
-    // An image grant also covers text sent to the same destination.
+    // A single disclosure covers both kinds sent to the same destination.
     if let [text, image] = &targets[..]
         && text.model == image.model
         && text.endpoint == image.endpoint
@@ -171,12 +162,10 @@ fn authorization_for_model(
     )?;
     let root = fs::canonicalize(workspace_root).map_err(io)?;
     if approved_destination(&root, &model, &endpoint, &options.authorized_remote, images)
-        || read_grants_at(
+        || workspace_authorized(
             &root,
             &crate::workspace::location::candidate(&root, options.index_dir.as_deref())?,
         )?
-        .iter()
-        .any(|g| g.model == model && g.endpoint == endpoint && (!images || g.images))
     {
         return Ok(None);
     }
@@ -381,47 +370,32 @@ fn merge_refresh_target(authorizations: &mut Vec<QueryAuthorization>, target: In
     }
 }
 
-/// Persists a destination explicitly approved by the terminal user.
+/// Approves remote embedding for the workspace disclosed by the current operation,
+/// including future text and image requests to other remote models and endpoints.
 ///
 /// # Errors
 /// Returns errors for invalid destinations, an unknown username, or inaccessible consent.
 pub fn grant_index(target: &IndexAuthorization) -> Result<(), EngineError> {
     let root = fs::canonicalize(&target.root).map_err(io)?;
-    let endpoint = remote_endpoint(&target.model, Some(&target.endpoint))?;
+    remote_endpoint(&target.model, Some(&target.endpoint))?;
     let (layout, was_registered) = crate::workspace::location::candidate_with_registration(
         &root,
         target.index_dir.as_deref(),
     )?;
-    persist_grant_at(
-        Grant {
-            images: target.images,
-            version: 1,
-            root,
-            username: authorization_username()?,
-            capability: "embedding".into(),
-            scope: "workspace".into(),
-            model: target.model.clone(),
-            endpoint,
-        },
-        &layout,
-        target.index_dir.as_deref(),
-        was_registered,
-    )
+    persist_grant_at(&root, &layout, target.index_dir.as_deref(), was_registered)
 }
+
+const GRANT_VERSION: u32 = 2;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Grant {
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    images: bool,
     version: u32,
     root: PathBuf,
     /// Username at explicit authorization; independent of manifest updates.
     username: String,
     capability: String,
     scope: String,
-    model: String,
-    endpoint: String,
 }
 
 fn authorization_username() -> Result<String, EngineError> {
@@ -567,90 +541,39 @@ pub(crate) fn canonical_remote_endpoint(
     Ok(url.to_string())
 }
 
-/// Persists explicit workspace consent without loading a model or contacting a provider.
+/// Approves any remote embedding model and endpoint for the current user and workspace.
 ///
 /// # Errors
-/// Returns an error for invalid models, roots, an unknown username, or inaccessible consent.
-pub fn grant(
-    root: &Path,
-    model: Option<&str>,
-    endpoint: Option<&str>,
-) -> Result<String, EngineError> {
-    let images = model.is_some_and(|m| m.starts_with("image="));
-    let model = model.map(|m| m.strip_prefix("image=").unwrap_or(m));
+/// Returns an error for invalid roots, an unknown username, or inaccessible consent.
+pub fn grant(root: &Path) -> Result<String, EngineError> {
     let (root, layout, was_registered) = workspace_target(root, false)?;
-    let manifest = inspect_workspace_manifest(&root, &layout)?.into_workspace(true)?;
-    let config = crate::config::read()?;
-    let model = model
-        .map(str::to_owned)
-        .or_else(|| {
-            manifest
-                .as_ref()
-                .and_then(|m| m.index().descriptor())
-                .map(crate::domain::IndexDescriptor::text_embedding_model)
-                .map(|e| e.model().reference())
-        })
-        .or_else(|| {
-            env::var("ZVEC_GREP_EMBEDDING")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-        })
-        .or_else(|| crate::config::string(&config, &["defaults", "embedding"]))
-        .ok_or_else(|| {
-            EngineError::invalid_argument(
-                "Choose a remote model with --embedding or ZVEC_GREP_EMBEDDING",
-            )
-        })?;
-    if images && remote_model_is_text(&model)? {
-        return Err(EngineError::invalid_argument(
-            "Image authorization requires a remote embedding model that accepts images",
-        ));
-    }
-    let endpoint = remote_endpoint(
-        &model,
-        endpoint.or_else(|| {
-            manifest
-                .as_ref()
-                .and_then(|m| m.index().descriptor())
-                .and_then(|index| index.embedding_config(&model))
-                .and_then(|runtime| runtime.endpoint.as_deref())
-        }),
-    )?;
-    let grant = Grant {
-        images,
-        version: 1,
-        root: root.clone(),
-        username: authorization_username()?,
-        capability: "embedding".into(),
-        scope: "workspace".into(),
-        model,
-        endpoint,
-    };
-    persist_grant_at(grant, &layout, None, was_registered)?;
+    persist_grant_at(&root, &layout, None, was_registered)?;
     status(&root)
 }
 
-#[cfg(test)]
-fn persist_grant(grant: Grant) -> Result<(), EngineError> {
-    let (layout, was_registered) =
-        crate::workspace::location::candidate_with_registration(&grant.root, None)?;
-    persist_grant_at(grant, &layout, None, was_registered)
-}
-
 fn persist_grant_at(
-    grant: Grant,
+    root: &Path,
     layout: &WorkspaceLayout,
     explicit_index_dir: Option<&Path>,
     was_registered: bool,
 ) -> Result<(), EngineError> {
+    let grant = Grant {
+        version: GRANT_VERSION,
+        root: root.to_owned(),
+        username: authorization_username()?,
+        capability: "embedding".into(),
+        scope: "workspace".into(),
+    };
     if was_registered {
         if !directory_exists(layout.storage_dir())? {
             return Err(EngineError::resource_busy(
                 "Workspace storage registration changed; retry authorization",
             ));
         }
-    } else if explicit_index_dir.is_some() {
-        fs::create_dir_all(layout.storage_dir()).map_err(io)?;
+    } else if layout.storage_dir() != root.join(".zvec-grep") {
+        return Err(EngineError::resource_busy(
+            "External storage must be registered before saving workspace authorization",
+        ));
     } else {
         ensure_directory(layout.storage_dir())?;
     }
@@ -694,71 +617,98 @@ fn persist_grant_at(
             "Workspace storage registration changed; retry authorization",
         ));
     }
-    // Another workspace may have requested this empty directory during consent preflight.
-    if explicit_index_dir.is_some()
-        && read_grant_records(&grant.root, layout)?
-            .iter()
-            .any(|saved| saved.root != grant.root)
-    {
+    // A grant in explicit storage must still belong to the disclosed workspace.
+    let previous = authorization_owner(layout.authorization_path())?;
+    if explicit_index_dir.is_some() && previous.is_some_and(|saved| saved != root) {
         return Err(EngineError::invalid_argument(
             "Index directory belongs to another workspace",
         ));
     }
-    let mut grants = read_grants_at(&grant.root, layout)?;
-    grants.retain(|previous| previous.model != grant.model || previous.endpoint != grant.endpoint);
-    grants.push(grant);
-    let bytes = serde_json::to_vec_pretty(&grants).map_err(json)?;
+    let bytes = serde_json::to_vec_pretty(&grant).map_err(json)?;
     atomic_write(layout.authorization_path(), &bytes)?;
     sync_directory(layout.storage_dir())
 }
 
-#[cfg(test)]
-fn read_grants(root: &Path) -> Result<Vec<Grant>, EngineError> {
-    let layout = WorkspaceLayout::at(crate::workspace::location::resolve(root)?)?;
-    read_grants_at(root, &layout)
+/// Destination-scoped records establish storage ownership only. They never grant
+/// workspace-wide access, even when the request matches the old destination.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum GrantFile {
+    // Match arrays first so serde cannot decode a list as a positional Grant.
+    Destinations(Vec<serde_json::Value>),
+    Workspace(Grant),
 }
 
-fn read_grant_records(root: &Path, layout: &WorkspaceLayout) -> Result<Vec<Grant>, EngineError> {
-    let _ = file_exists(layout.authorization_lock_path())?;
-    let path = layout.authorization_path();
+impl GrantFile {
+    fn root(&self) -> Option<&Path> {
+        match self {
+            Self::Workspace(grant) => Some(&grant.root),
+            Self::Destinations(records) => records.first()?["root"].as_str().map(Path::new),
+        }
+    }
+
+    fn valid(&self) -> bool {
+        match self {
+            Self::Workspace(grant) => {
+                grant.version == GRANT_VERSION
+                    && grant.root.is_absolute()
+                    && !grant.username.trim().is_empty()
+                    && grant.capability == "embedding"
+                    && grant.scope == "workspace"
+            }
+            Self::Destinations(records) => records.iter().all(|record| {
+                record["version"] == 1
+                    && record["capability"] == "embedding"
+                    && record["scope"] == "workspace"
+                    && record["root"].as_str().is_some_and(|root| {
+                        Path::new(root).is_absolute() && Some(Path::new(root)) == self.root()
+                    })
+                    && record["username"].is_string()
+                    && record["model"].is_string()
+                    && record["endpoint"].is_string()
+            }),
+        }
+    }
+}
+
+fn read_grant(path: &Path) -> Result<Option<GrantFile>, EngineError> {
     if !file_exists(path)? {
-        return Ok(Vec::new());
+        return Ok(None);
     }
     let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(io(e)),
     };
-    let records: Vec<Grant> = serde_json::from_slice(&bytes).map_err(|error| {
+    let saved: GrantFile = serde_json::from_slice(&bytes).map_err(|error| {
         EngineError::invalid_argument(format!(
-            "Invalid workspace authorization format: {error}; run `zg --auth revoke \"{}\"`, then authorize again with `zg --auth grant`",
-            root.display()
+            "Invalid workspace authorization format in {}: {error}; run `zg --auth revoke`, then authorize again with `zg --auth grant`",
+            path.display()
         ))
     })?;
-    Ok(records)
+    if !saved.valid() {
+        return Err(EngineError::permission_denied(format!(
+            "Invalid workspace authorization in {}; run `zg --auth revoke`, then authorize again with `zg --auth grant`",
+            path.display()
+        )));
+    }
+    Ok(Some(saved))
 }
 
-fn read_grants_at(root: &Path, layout: &WorkspaceLayout) -> Result<Vec<Grant>, EngineError> {
-    let records = read_grant_records(root, layout)?;
-    let Some(username) = current_username() else {
-        return Ok(Vec::new());
-    };
-    records
-        .into_iter()
-        .filter(|grant| grant.root == root && grant.username == username)
-        .map(|grant| {
-            if grant.version != 1
-                || grant.capability != "embedding"
-                || grant.scope != "workspace"
-            {
-                return Err(EngineError::permission_denied(format!(
-                    "Invalid workspace authorization version, capability, or scope; run `zg --auth revoke \"{}\"`, then authorize again with `zg --auth grant`",
-                    root.display()
-                )));
-            }
-            Ok(grant)
-        })
-        .collect()
+pub(crate) fn authorization_owner(path: &Path) -> Result<Option<PathBuf>, EngineError> {
+    Ok(read_grant(path)?
+        .as_ref()
+        .and_then(GrantFile::root)
+        .map(Path::to_owned))
+}
+
+fn workspace_authorized(root: &Path, layout: &WorkspaceLayout) -> Result<bool, EngineError> {
+    let _ = file_exists(layout.authorization_lock_path())?;
+    Ok(matches!(
+        read_grant(layout.authorization_path())?,
+        Some(GrantFile::Workspace(grant))
+            if grant.root == root && current_username().as_deref() == Some(grant.username.as_str())
+    ))
 }
 
 /// Reports consent matching the current environment without creating any state.
@@ -767,23 +717,10 @@ fn read_grants_at(root: &Path, layout: &WorkspaceLayout) -> Result<Vec<Grant>, E
 /// Returns an error if existing consent cannot be read or validated.
 pub fn status_snapshot(root: &Path) -> Result<AuthorizationStatus, EngineError> {
     let (root, layout, _) = workspace_target(root, true)?;
-    let grants = read_grants_at(&root, &layout)?
-        .into_iter()
-        .map(|grant| {
-            let endpoint_host = reqwest::Url::parse(&grant.endpoint)
-                .map_or_else(|_| grant.endpoint.clone(), |url| format_endpoint_host(&url));
-            AuthorizationGrantStatus {
-                images: grant.images,
-                model: grant.model,
-                endpoint: grant.endpoint,
-                endpoint_host,
-            }
-        })
-        .collect();
     Ok(AuthorizationStatus {
+        granted: workspace_authorized(&root, &layout)?,
         path: layout.authorization_path().to_path_buf(),
         root,
-        grants,
     })
 }
 
@@ -793,31 +730,14 @@ pub fn status_snapshot(root: &Path) -> Result<AuthorizationStatus, EngineError> 
 /// Returns an error if existing consent cannot be read or validated.
 pub fn status(root: &Path) -> Result<String, EngineError> {
     let status = status_snapshot(root)?;
-    if status.grants.is_empty() {
+    if !status.granted {
         return Ok(format!(
             "Remote Embedding: not authorized\nRoot: {}",
             status.root.display()
         ));
     }
-    let destinations = status
-        .grants
-        .iter()
-        .map(|grant| {
-            format!(
-                "Model: {}{}\nEndpoint: {}",
-                grant.model,
-                if grant.images {
-                    " (includes images)"
-                } else {
-                    ""
-                },
-                grant.endpoint
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
     Ok(format!(
-        "Remote Embedding: authorized\nRoot: {}\nScope: workspace\n{destinations}",
+        "Remote Embedding: authorized\nRoot: {}\nScope: workspace\nAll remote embedding models and endpoints, including text and images",
         status.root.display()
     ))
 }
@@ -925,8 +845,9 @@ fn revoke_all_at(
         }
     }
     let count = match fs::read(path) {
-        Ok(bytes) => match serde_json::from_slice::<Vec<Grant>>(&bytes) {
-            Ok(records) => Some(records.len()),
+        Ok(bytes) => match serde_json::from_slice::<GrantFile>(&bytes) {
+            Ok(GrantFile::Workspace(_)) => Some(1),
+            Ok(GrantFile::Destinations(records)) => Some(records.len()),
             // Explicit revocation remains the recovery path for malformed consent.
             Err(_) => None,
         },
@@ -970,12 +891,9 @@ pub(crate) fn require_with_targets(
     if once || approved_destination(&root, model, endpoint, targets, images) {
         return Ok(());
     }
-    // The first external build reads consent before its storage is registered.
+    // A first external build can use only its operation's approval until publication.
     let layout = crate::workspace::location::candidate(&root, index_dir)?;
-    if read_grants_at(&root, &layout)?
-        .iter()
-        .any(|g| g.model == model && g.endpoint == endpoint && (!images || g.images))
-    {
+    if workspace_authorized(&root, &layout)? {
         return Ok(());
     }
     if index_dir.is_some() && !crate::workspace::location::is_registered(&root)? {
@@ -983,9 +901,8 @@ pub(crate) fn require_with_targets(
             "Remote embedding authorization required for {model} at {endpoint}. Pass --allow-remote for this command only, or approve remote embedding interactively."
         )));
     }
-    let prefix = if images { "image=" } else { "" };
     Err(EngineError::permission_denied(format!(
-        "Remote embedding authorization required for {model} at {endpoint}. Run zg --auth grant \"{}\" --capability embedding --scope workspace --embedding {prefix}{model} --endpoint \"{endpoint}\", or pass --allow-remote for this command only.",
+        "Remote embedding authorization required for {model} at {endpoint}. Run zg --auth grant \"{}\" --capability embedding --scope workspace, or pass --allow-remote for this command only.",
         root.display()
     )))
 }
@@ -1012,7 +929,8 @@ mod tests {
             fs::create_dir(&external).expect("external directory");
             symlink(&external, home.join(name)).expect("storage alias");
 
-            assert!(read_grants(&root).expect("read missing grants").is_empty());
+            let layout = WorkspaceLayout::new(&root).expect("workspace layout");
+            assert!(!workspace_authorized(&root, &layout).expect("read missing grant"));
             let path = home.join("authorization.json");
             fs::write(&path, b"invalid consent").expect("malformed consent");
             assert_eq!(revoke_all(&root).expect("revoke malformed consent"), None);
@@ -1050,9 +968,8 @@ mod tests {
             };
 
             assert!(
-                read_grants(&root)
-                    .err()
-                    .expect("reject reading alias")
+                status_snapshot(&root)
+                    .expect_err("reject reading alias")
                     .message()
                     .contains("symbolic link")
             );
@@ -1063,19 +980,10 @@ mod tests {
                     .contains("symbolic link")
             );
             assert!(
-                persist_grant(Grant {
-                    images: false,
-                    version: 1,
-                    root,
-                    username: "authorization-test".into(),
-                    capability: "embedding".into(),
-                    scope: "workspace".into(),
-                    model: "qwen/text-embedding-v4".into(),
-                    endpoint: "https://example.test/embeddings".into(),
-                })
-                .expect_err("reject writing alias")
-                .message()
-                .contains("symbolic link")
+                grant(&root)
+                    .expect_err("reject writing alias")
+                    .message()
+                    .contains("symbolic link")
             );
             assert_eq!(
                 fs::read(&external_grants).expect("external grants"),
@@ -1130,17 +1038,7 @@ mod tests {
             return;
         };
         let root = fs::canonicalize(root).expect("parent root");
-        persist_grant(Grant {
-            images: false,
-            version: 1,
-            root: root.clone(),
-            username: authorization_username().expect("username"),
-            capability: "embedding".into(),
-            scope: "workspace".into(),
-            model: "qwen/text-embedding-v4".into(),
-            endpoint: "https://parent.test/embeddings".into(),
-        })
-        .expect("parent grant");
+        grant(&root).expect("parent grant");
         fs::write(root.join(".zvec-grep/manifest.json"), b"{}").expect("parent workspace marker");
 
         for (name, orphaned_index) in [("grants-only", false), ("orphaned-index", true)] {
@@ -1152,37 +1050,28 @@ mod tests {
                 fs::create_dir_all(layout.index_dir()).expect("orphaned index");
                 let status = status_snapshot(&nested).expect("status without manifest");
                 assert_eq!(status.root, child);
-                assert!(status.grants.is_empty());
+                assert!(!status.granted);
             } else {
                 fs::create_dir(layout.storage_dir()).expect("child storage");
                 fs::write(layout.authorization_path(), b"[]")
                     .expect("child authorization boundary");
             }
-            grant(
-                &child,
-                Some("qwen/text-embedding-v4"),
-                Some("https://child.test/embeddings"),
-            )
-            .expect("child grant");
+            grant(&child).expect("child grant");
             if !orphaned_index {
                 fs::remove_file(layout.authorization_lock_path())
                     .expect("copied grants lack a lock");
             }
             let status = status_snapshot(&nested).expect("child status");
             assert_eq!(status.root, child);
-            assert_eq!(status.grants.len(), 1);
-            assert_eq!(status.grants[0].endpoint_host, "child.test");
+            assert!(status.granted);
             assert_eq!(revoke_all(&nested).expect("revoke child"), Some(1));
             assert_eq!(revoke_all(&nested).expect("repeat revoke"), Some(0));
             let status = status_snapshot(&nested).expect("revoked child status");
             assert_eq!(status.root, child);
-            assert!(status.grants.is_empty());
+            assert!(!status.granted);
             assert!(layout.authorization_lock_path().is_file());
             assert_eq!(layout.index_dir().exists(), orphaned_index);
-            assert_eq!(
-                status_snapshot(&root).expect("parent status").grants.len(),
-                1
-            );
+            assert!(status_snapshot(&root).expect("parent status").granted);
         }
     }
 
@@ -1284,23 +1173,11 @@ mod tests {
             assert_eq!(error.code(), EngineError::INVALID_ARGUMENT);
             assert!(error.message().contains("zg --auth revoke"));
             assert!(error.message().contains("zg --auth grant"));
-            assert!(
-                grant(
-                    &root,
-                    Some("qwen/text-embedding-v4"),
-                    Some("https://provider.test/embeddings")
-                )
-                .is_err()
-            );
+            assert!(grant(&root).is_err());
             assert_eq!(fs::read(&path).expect("preserved consent"), bytes);
             revoke(&root).expect("explicitly revoke incompatible consent");
             assert!(!path.exists());
-            grant(
-                &root,
-                Some("qwen/text-embedding-v4"),
-                Some("https://provider.test/embeddings"),
-            )
-            .expect("grant after revoke");
+            grant(&root).expect("grant after revoke");
             assert!(
                 index_authorizations(&options)
                     .expect("new grant is valid")
@@ -1333,17 +1210,8 @@ mod tests {
             "embeddingRuntime": {}
         })).expect("Node manifest fixture");
         fs::write(&path, &bytes).expect("old manifest");
-        grant(
-            &root,
-            Some("qwen/text-embedding-v4"),
-            Some("https://provider.test/embeddings"),
-        )
-        .expect("explicit authorization before rebuild");
-        let grants = read_grants(&fs::canonicalize(&root).expect("canonical root"))
-            .expect("verified grants");
-        assert_eq!(grants.len(), 1);
-        assert_eq!(grants[0].model, "qwen/text-embedding-v4");
-        assert_eq!(grants[0].endpoint, "https://provider.test/embeddings");
+        grant(&root).expect("explicit authorization before rebuild");
+        assert!(status_snapshot(&root).expect("verified grant").granted);
         assert_eq!(fs::read(&path).expect("unchanged manifest"), bytes);
     }
 
@@ -1359,25 +1227,26 @@ mod tests {
             .expect("layout")
             .authorization_path()
             .to_path_buf();
-        for field in ["version", "capability", "scope"] {
-            grant(
-                &root,
-                Some("qwen/text-embedding-v4"),
-                Some("https://provider.test/embeddings"),
-            )
-            .expect("valid authorization");
-            let mut records: Vec<Grant> =
-                serde_json::from_slice(&fs::read(&path).expect("grant")).expect("grant list");
+        for field in ["version", "capability", "scope", "array"] {
+            grant(&root).expect("valid authorization");
+            let mut record: serde_json::Value =
+                serde_json::from_slice(&fs::read(&path).expect("grant")).expect("grant record");
             match field {
-                "version" => records[0].version = 0,
-                "capability" => records[0].capability = "unknown".into(),
-                _ => records[0].scope = "once".into(),
+                "version" => record[field] = 1.into(),
+                "array" => {
+                    record = serde_json::json!([
+                        GRANT_VERSION,
+                        root,
+                        record["username"],
+                        "embedding",
+                        "workspace"
+                    ]);
+                }
+                _ => record[field] = "unknown".into(),
             }
-            let bytes = serde_json::to_vec(&records).expect("invalid authorization fixture");
+            let bytes = serde_json::to_vec(&record).expect("invalid authorization fixture");
             fs::write(&path, &bytes).expect("invalid authorization");
-            let error = read_grants(&root)
-                .err()
-                .expect("reject invalid authorization");
+            let error = status_snapshot(&root).expect_err("reject invalid authorization");
             assert_eq!(error.code(), EngineError::PERMISSION_DENIED);
             assert!(error.message().contains("zg --auth revoke"));
             assert!(error.message().contains("zg --auth grant"));
@@ -1437,6 +1306,16 @@ mod tests {
             false,
         )
         .expect("exact approved destination");
+        require_with_targets(
+            directory.path(),
+            &target.model,
+            &target.endpoint,
+            false,
+            &targets,
+            None,
+            true,
+        )
+        .expect_err("one-time approval to send text excludes images");
         let other_root = tempfile::tempdir().expect("different workspace");
         for (root, model, endpoint) in [
             (
@@ -1768,7 +1647,7 @@ mod tests {
         fs::create_dir(&original).expect("source directory");
         fs::write(original.join("source.md"), "document").expect("source");
         let endpoint = "https://provider.test/embeddings";
-        grant(&original, Some("qwen/text-embedding-v4"), Some(endpoint)).expect("original consent");
+        grant(&original).expect("original consent");
         let moved = directory.join("moved");
         fs::rename(original, &moved).expect("move source and storage");
         let layout = WorkspaceLayout::new(&moved).expect("moved layout");
@@ -1793,7 +1672,7 @@ mod tests {
             before
         );
 
-        grant(&moved, None, None).expect("explicitly approve new location");
+        grant(&moved).expect("explicitly approve new location");
         assert!(
             index_authorizations(&options)
                 .expect("new grant applies")
@@ -1886,9 +1765,9 @@ mod tests {
     }
 
     #[test]
-    fn disclosure_and_status_use_the_same_endpoint_host() {
+    fn disclosure_includes_endpoint_but_workspace_grant_covers_other_destinations() {
         let Some(root) = isolated_authorization_root(
-            "authorization::tests::disclosure_and_status_use_the_same_endpoint_host",
+            "authorization::tests::disclosure_includes_endpoint_but_workspace_grant_covers_other_destinations",
         ) else {
             return;
         };
@@ -1918,8 +1797,17 @@ mod tests {
             assert_eq!(target.endpoint_host, expected);
             grant_index(&target).expect("grant");
             let status = status_snapshot(&root).expect("verified status");
-            assert_eq!(status.grants.len(), 1);
-            assert_eq!(status.grants[0].endpoint_host, target.endpoint_host);
+            assert!(status.granted);
+            require_with_targets(
+                &root,
+                "qwen/qwen3-vl-embedding",
+                "https://vision.test/embeddings",
+                false,
+                &[],
+                None,
+                true,
+            )
+            .expect("workspace grant covers a different model, endpoint and images");
             assert_eq!(revoke_all(&root).expect("revoke"), Some(1));
         }
     }
@@ -2027,17 +1915,7 @@ mod tests {
             .expect("drop first");
 
         // P1: A stale explicit grant resolved while registered must not write back after drop.
-        let stale_first_grant = Grant {
-            images: false,
-            version: 1,
-            root: first.clone(),
-            username: authorization_username().expect("username"),
-            capability: "embedding".into(),
-            scope: "workspace".into(),
-            model: "qwen/text-embedding-v4".into(),
-            endpoint: "https://provider.test/embeddings".into(),
-        };
-        let err = persist_grant_at(stale_first_grant, &layout, Some(storage.as_path()), true)
+        let err = persist_grant_at(&first, &layout, Some(storage.as_path()), true)
             .expect_err("stale explicit grant after drop must fail");
         assert_eq!(err.code(), EngineError::RESOURCE_BUSY);
         assert!(!storage.join("authorization.json").exists());
@@ -2045,17 +1923,7 @@ mod tests {
         // P2-2: A stale registered grant must never recreate a removed external directory.
         let missing = first.parent().expect("parent").join("removed-storage");
         let missing_layout = WorkspaceLayout::at(missing.clone()).expect("missing layout");
-        let stale_missing_grant = Grant {
-            images: false,
-            version: 1,
-            root: first.clone(),
-            username: authorization_username().expect("username"),
-            capability: "embedding".into(),
-            scope: "workspace".into(),
-            model: "qwen/text-embedding-v4".into(),
-            endpoint: "https://provider.test/embeddings".into(),
-        };
-        let err = persist_grant_at(stale_missing_grant, &missing_layout, None, true)
+        let err = persist_grant_at(&first, &missing_layout, None, true)
             .expect_err("missing external directory must fail");
         assert_eq!(err.code(), EngineError::RESOURCE_BUSY);
         assert!(!missing.exists(), "must not recreate missing external dir");
@@ -2069,22 +1937,11 @@ mod tests {
             })
             .await
             .expect("second reuses storage");
-        grant(
-            &second,
-            Some("qwen/text-embedding-v4"),
-            Some("https://provider.test/embeddings"),
-        )
-        .expect("grant second");
+        grant(&second).expect("grant second");
         let err = revoke_all_at(&first, &layout, true)
             .expect_err("stale revoke for previous owner must fail");
         assert_eq!(err.code(), EngineError::RESOURCE_BUSY);
-        assert_eq!(
-            status_snapshot(&second)
-                .expect("second status")
-                .grants
-                .len(),
-            1
-        );
+        assert!(status_snapshot(&second).expect("second status").granted);
         engine.close();
     }
 }

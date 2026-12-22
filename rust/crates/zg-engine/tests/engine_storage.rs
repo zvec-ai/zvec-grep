@@ -899,6 +899,41 @@ async fn remote_consent_tracks_pending_text_and_image_inputs() -> TestResult {
 }
 
 #[tokio::test]
+async fn waited_search_keeps_the_query_image_read_before_refresh() -> TestResult {
+    use zg_engine::api::context::options::QueryImage;
+
+    let workspace = tempdir()?;
+    let root = workspace.path();
+    let inputs = tempdir()?;
+    let reference = inputs.path().join("example.png");
+    image::RgbImage::new(2, 2).save(&reference)?;
+    let server = EmbeddingServer::start()?;
+    let engine = ZvecGrep::new();
+    let index = qwen_index_options(root, &server, "qwen/qwen3-vl-embedding");
+    engine.index(index.clone()).await?;
+    let prepared = ContextOptions {
+        root: Some(root.to_owned()),
+        query_image: Some(QueryImage::Path {
+            path: reference.clone(),
+        }),
+        refresh: Some(RefreshPolicy::Wait),
+        allow_remote: true,
+        ..ContextOptions::default()
+    }
+    .prepare_for_refresh()?;
+
+    fs::copy(&reference, root.join("diagram.png"))?;
+    fs::write(&reference, b"replaced during refresh")?;
+    engine.index(index).await?;
+    let result = engine.prepared_context_after_refresh(prepared).await?;
+    assert_eq!(result.query, format!("image:{}", reference.display()));
+    assert_eq!(result.items[0].relative_path, Path::new("diagram.png"));
+    assert_eq!(server.multimodal_inputs.load(Ordering::Acquire), 2);
+    engine.close();
+    Ok(())
+}
+
+#[tokio::test]
 async fn text_override_can_rejoin_the_vision_default_after_reopening() -> TestResult {
     use zg_engine::api::context::options::{CollectionKind, QueryImage};
 
@@ -1036,6 +1071,76 @@ async fn image_opt_out_persists_until_default_inheritance_is_restored() -> TestR
     assert!(index_authorizations(&refresh)?.is_empty());
     assert_eq!(engine.index(refresh).await?.files_failed, 1);
     assert!(native_documents(&path)?.is_empty(), "stale image hit");
+    assert_eq!(server.requests.load(Ordering::Acquire), 1);
+    engine.close();
+    Ok(())
+}
+
+#[tokio::test]
+async fn animated_images_are_skipped_without_retrying_or_uploading() -> TestResult {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use zg_engine::{
+        api::{context::options::QueryImage, info::result::IndexStatus},
+        authorization::index_authorizations,
+    };
+
+    // Two 1x1 frames, red then blue, in each container.
+    let apng = STANDARD.decode(concat!(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAACGFjVEwAAAACAAAAAPONk3AA",
+        "AAAaZmNUTAAAAAAAAAABAAAAAQAAAAAAAAAAAAEACgAAWn8w0AAAAAxJREFUeJxj+M/AAAAD",
+        "AQEAyf6S7wAAABpmY1RMAAAAAQAAAAEAAAABAAAAAAAAAAAAAQAKAADBDNoEAAAAEGZkQVQA",
+        "AAACeJxjYGD4DwABAwEAaL/t9AAAAABJRU5ErkJggg==",
+    ))?;
+    let animated_webp = STANDARD.decode(concat!(
+        "UklGRoQAAABXRUJQVlA4WAoAAAACAAAAAAAAAAAAQU5JTQYAAAD/////AABBTk1GKAAAAAAA",
+        "AAAAAAAAAAAAAGQAAAJWUDhMDwAAAC8AAAAABxD9j/4HIqL/AQBBTk1GKAAAAAAAAAAAAAAA",
+        "AAAAAGQAAABWUDhMDwAAAC8AAAAABxDR//4HIqL/AQA=",
+    ))?;
+    let temporary = tempdir()?;
+    let root = temporary.path();
+    let server = EmbeddingServer::start()?;
+    let engine = ZvecGrep::new();
+    let png = root.join("diagram.png");
+    let webp = root.join("clip.webp");
+    image::RgbImage::new(2, 2).save(&png)?;
+    engine
+        .index(qwen_index_options(root, &server, "qwen/qwen3-vl-embedding"))
+        .await?;
+    let path = engine
+        .info(info_options(root))
+        .await?
+        .index_path
+        .join("image");
+    assert_eq!(native_documents(&path)?.len(), 1);
+
+    fs::write(&png, apng)?;
+    fs::write(&webp, animated_webp)?;
+    let refresh = IndexOptions {
+        root: Some(root.to_owned()),
+        ..IndexOptions::default()
+    };
+    assert!(index_authorizations(&refresh)?.is_empty());
+    let result = engine.index(refresh.clone()).await?;
+    assert_eq!(result.skipped_counts["unsupported"], 2);
+    assert_eq!((result.files_failed, result.files_pending), (0, 0));
+    assert!(native_documents(&path)?.is_empty(), "stale image hit");
+    assert_eq!(
+        engine.info(info_options(root)).await?.index_status(),
+        IndexStatus::Ready
+    );
+    assert_eq!(engine.index(refresh).await?.files_unchanged, 2);
+    for path in [png, webp] {
+        let error = engine
+            .context(ContextOptions {
+                root: Some(root.to_owned()),
+                query_image: Some(QueryImage::Path { path }),
+                refresh: Some(RefreshPolicy::Off),
+                ..ContextOptions::default()
+            })
+            .await
+            .expect_err("explicit image queries reject animations");
+        assert_eq!(error.code(), EngineError::UNSUPPORTED);
+    }
     assert_eq!(server.requests.load(Ordering::Acquire), 1);
     engine.close();
     Ok(())

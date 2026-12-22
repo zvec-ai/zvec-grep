@@ -149,7 +149,7 @@ fn pdf_markdown_search_round_trip_keeps_pages_and_blocks() {
         stored.file.relative_path().as_ref(),
         Path::new("manual.pdf")
     );
-    assert_eq!(stored.entity, entities[0]);
+    assert_eq!(stored.entity, entities[0].search_projection());
     let map = stored.entity.source_map().expect("PDF map");
     assert_eq!(
         map.locate(0..map.text_len)
@@ -445,7 +445,10 @@ fn stores_shared_metadata_once_and_filters_windows_by_owner_fields() {
         .load_search_hits(&hits)
         .expect("selected window details");
     assert_eq!(loaded.entities.len(), 1);
-    assert_eq!(loaded.entities[owner.id()].entity, *owner);
+    assert_eq!(
+        loaded.entities[owner.id()].entity,
+        owner.search_projection()
+    );
     assert_eq!(loaded.entities[owner.id()].file, source);
     assert_eq!(
         loaded.fragments[entities[0].fragments()[1].id.as_str()],
@@ -559,7 +562,10 @@ fn native_search_and_loading_preserve_compact_ids_without_reencoding() {
             .load_search_hits(std::slice::from_ref(window))
             .expect("load compact IDs");
         let owner = &entities[0];
-        assert_eq!(loaded.entities[owner.id()].entity, *owner);
+        assert_eq!(
+            loaded.entities[owner.id()].entity,
+            owner.search_projection()
+        );
         assert_eq!(loaded.fragments[window_id], owner.fragments()[1]);
     }
     let entity_doc = entity_document(&store, entity_id.as_str());
@@ -809,7 +815,7 @@ fn interrupted_replacements_remain_readable_and_retry_removes_stale_fragments() 
             .expect("partial data remains readable")
             .entities[entities[0].id()]
         .entity,
-        entities[0],
+        entities[0].search_projection(),
     );
     let (_, mut replacement, mut projections) = metadata_fragments(0, "new-owner");
     replacement[0] = Entity::new(

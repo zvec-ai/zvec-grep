@@ -510,7 +510,7 @@ Examples:
 Environment:
   ZVEC_GREP_HOME        Runtime and daemon state directory; Workspace indexes default to <root>/.zvec-grep unless --index-dir is set
   ZVEC_GREP_MODE        Default client mode: direct, server, or auto
-  ZVEC_GREP_EMBEDDING   Default model for new indexes and auth grant
+  ZVEC_GREP_EMBEDDING   Default model for new indexes
   ZVEC_GREP_API_KEY     Embedding provider credential fallback
   ZVEC_GREP_SERVER_URL  MCP server URL used by CLI clients
 
@@ -808,7 +808,7 @@ for omitted settings.
 
 Environment:
   ZVEC_GREP_MODE         Default client mode: direct, server, or auto
-  ZVEC_GREP_EMBEDDING    Default model for new indexes and auth grant
+  ZVEC_GREP_EMBEDDING    Default model for new indexes
   ZVEC_GREP_API_KEY      Embedding provider credential fallback
   ZVEC_GREP_ENDPOINT     Remote Embedding endpoint fallback
   ZVEC_GREP_MODEL_CACHE  Local embedding model cache directory
@@ -881,39 +881,25 @@ effect on the next explicit --fts-lang selection; saved defaults stay unchanged.
 Other global settings are stored in ~/.zvec-grep/config.json.";
 
 const AUTH_HELP: &str = r"Usage:
-  zg --auth grant [root] --capability embedding --scope workspace [--embedding <model>]
+  zg --auth grant [root] --capability embedding --scope workspace
   zg --auth status [root]
   zg --auth revoke [root]
 
-Manage the Remote Embedding grant stored in the Workspace index directory
-(authorization.json, under .zvec-grep by default). Workspace grants are shared
-by zg CLI and zg MCP.
+A workspace grant lets all remote embedding models and endpoints receive
+queries, text, code and images, including future watcher updates. This
+also applies after changing models or endpoints. Granting sends no data.
+Use zg --auth revoke to withdraw permission.
 
-Use --embedding image=qwen/qwen3-vl-embedding to authorize sending images.
-A grant for text alone does not authorize images. Without --embedding, auth
-grant uses the existing text model, then ZVEC_GREP_EMBEDDING.
+CLI, Server and MCP share authorization.json in the workspace index directory
+(.zvec-grep by default). A grant applies to the current username and canonical
+workspace root, including on other machines with a matching path and username.
+Moving the workspace or changing users requires a new grant.
 
---endpoint selects the exact provider URL to authorize; otherwise the stored
-index endpoint, ZVEC_GREP_ENDPOINT, or provider default is used. Grants bind the
-canonical source root, username, model, and endpoint. Moving the source or changing
-the username requires authorization again. A matching path and username can reuse
-the grant on another machine. Granting sends no remote data.
+Use --allow-remote on zg <query> or zg --index to authorize only that command.
+API credentials configure a provider but do not grant permission.
 
 Output:
-  --color <auto|always|never>       Color output (default: auto)
-
-Scopes used during operations:
-  once                              Current CLI command or Agent tool call only
-  workspace                         Persisted in this Workspace
-
-Use --allow-remote on zg <query> or zg --index to authorize Remote Embedding for
-that command only. This authorization is not persisted. API credentials
-configure a provider but do not grant permission.
-
-Environment used by auth grant:
-  ZVEC_GREP_EMBEDDING               Default model for new indexes and auth grant
-  ZVEC_GREP_API_KEY                 Embedding provider credential fallback
-  ZVEC_GREP_ENDPOINT                Remote Embedding endpoint fallback";
+  --color <auto|always|never>       Color output (default: auto)";
 
 const SERVER_HELP: &str = r"Usage:
   zg --server --stdio [--token-file <path>] [--mcp-toolset <agent|full>]
@@ -1162,7 +1148,7 @@ Client and Server:
   ZVEC_GREP_MCP_TOOLSET        Server MCP surface: agent or full
 
 Embedding:
-  ZVEC_GREP_EMBEDDING    Default model for new indexes and auth grant
+  ZVEC_GREP_EMBEDDING    Default model for new indexes
   ZVEC_GREP_API_KEY      Embedding provider credential fallback
   ZVEC_GREP_ENDPOINT     Remote Embedding endpoint fallback
   ZVEC_GREP_MODEL_CACHE  Local embedding model cache directory

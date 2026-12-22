@@ -678,8 +678,11 @@ pub fn prompt_setup_authorization(
                     "this background build only"
                 }
             ),
-            String::new(),
         ];
+        for line in crate::authorization::WORKSPACE_SCOPE {
+            lines.push(format!("  {line}"));
+        }
+        lines.push(String::new());
         for (index, choice) in [
             "Allow once",
             "Allow for this workspace",

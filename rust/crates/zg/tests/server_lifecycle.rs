@@ -743,10 +743,6 @@ fn full_toolset_exposes_lifecycle_tools_and_runs_managed_rg() -> Result<(), Box<
             "embedding",
             "--scope",
             "workspace",
-            "--embedding",
-            "qwen/text-embedding-v4",
-            "--endpoint",
-            &format!("http://{}/embeddings", embedding.address),
         ])
         .output()?;
     assert_command_success(&consent);
@@ -1167,10 +1163,6 @@ fn search_uses_workspace_runtime(toolset: &str) -> Result<(), Box<dyn Error>> {
             "embedding",
             "--scope",
             "workspace",
-            "--embedding",
-            "qwen/text-embedding-v4",
-            "--endpoint",
-            &endpoint,
         ])
         .output()?;
     assert_command_success(&consent);
@@ -1752,10 +1744,17 @@ fn stdio_remote_consent(protocol: &str) -> Result<(), Box<dyn Error>> {
     let (persisted, prompts) = bridge.request_with_consent(&index(5), "workspace")?;
     assert_eq!(prompts, 1);
     assert_eq!(persisted["result"]["isError"], false, "{persisted}");
-    let grants: serde_json::Value = serde_json::from_slice(&std::fs::read(&authorization)?)?;
-    assert_eq!(grants.as_array().map(Vec::len), Some(1));
-    assert_eq!(grants[0]["root"], json!(workspace.path().canonicalize()?));
-    assert_eq!(grants[0]["username"], "consent-user");
+    let grant: serde_json::Value = serde_json::from_slice(&std::fs::read(&authorization)?)?;
+    assert_eq!(
+        grant,
+        json!({
+            "version": 2,
+            "root": workspace.path().canonicalize()?,
+            "username": "consent-user",
+            "capability": "embedding",
+            "scope": "workspace"
+        })
+    );
     assert!(!home.path().join("authorization.key").exists());
     // Configuration lock lives under ~/.zvec-grep/locks; authorization and credentials must remain workspace-scoped.
     for entry in std::fs::read_dir(home.path().join(".zvec-grep"))? {

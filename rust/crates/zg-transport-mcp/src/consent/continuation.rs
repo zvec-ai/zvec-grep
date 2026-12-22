@@ -205,7 +205,7 @@ fn prompt(
     let requests = serde_json::from_value(json!({"remote_embedding_authorization": {
             "method": "elicitation/create", "params": {
                 "mode": "form",
-                "message": format!("Allow remote embedding? Disclosed workspace roots, models, endpoints and data categories: {}. Only explicit acceptance permits transmission. Do not enter credentials.", serde_json::to_string(&display_targets).map_err(parse_error)?),
+                "message": format!("Allow remote embedding? {} Allow once covers only the requests below. Do not enter credentials.\n{}", super::WORKSPACE_SCOPE, serde_json::to_string(&display_targets).map_err(parse_error)?),
                 "requestedSchema": {"type": "object", "properties": {"decision": {
                     "type": "string", "title": "Remote Embedding permission", "oneOf": choices, "default": "cancel"
                 }}, "required": ["decision"]}
@@ -225,10 +225,9 @@ mod tests {
         let message = wire["inputRequests"]["remote_embedding_authorization"]["params"]["message"]
             .as_str()
             .expect("consent message");
-        let targets = message
-            .strip_prefix("Allow remote embedding? Disclosed workspace roots, models, endpoints and data categories: ")
-            .and_then(|message| message.strip_suffix(". Only explicit acceptance permits transmission. Do not enter credentials."))
-            .expect("disclosed targets in consent message");
+        assert!(message.contains("any remote embedding model at any endpoint"));
+        assert!(message.contains("future watcher updates"));
+        let (_, targets) = message.split_once('\n').expect("disclosed targets");
         serde_json::from_str(targets).expect("disclosed target JSON")
     }
 

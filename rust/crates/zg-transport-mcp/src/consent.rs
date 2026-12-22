@@ -23,6 +23,8 @@ enum Decision {
     FtsOnly,
 }
 
+pub(crate) const WORKSPACE_SCOPE: &str = "Workspace approval allows any remote embedding model at any endpoint to receive text, code, images and queries from this workspace, including future watcher updates.";
+
 /// Discovering remote work can scan and extract changed files.
 async fn preflight<T: Send + 'static>(
     signal: &CancellationToken,
@@ -86,20 +88,19 @@ pub(crate) async fn index(
     if targets.is_empty() {
         return Ok(());
     }
-    let mut decisions = Vec::new();
-    for target in &targets {
-        decisions.push(ask(&index_disclosure(target.clone()), false, context).await?);
-    }
+    let disclosures = targets
+        .iter()
+        .cloned()
+        .map(index_disclosure)
+        .collect::<Vec<_>>();
+    let decision = ask(&disclosures, false, context).await?;
     if index_targets(options, &context.ct).await? != targets {
         return Err(EngineError::permission_denied(
             "Workspace authorization scope changed while awaiting consent; retry to review all destinations",
         ));
     }
-    for (target, decision) in targets.iter().zip(decisions) {
-        apply(decision, target, &mut options.authorized_remote)?;
-    }
     options.root = Some(targets[0].root.clone());
-    Ok(())
+    apply(decision, &targets, options)
 }
 
 pub(crate) async fn search(
@@ -110,25 +111,21 @@ pub(crate) async fn search(
     if targets.is_empty() {
         return Ok(());
     }
-    let mut decisions = Vec::new();
-    for required in &targets {
-        let decision = ask(required, options.can_use_fts_only(), context).await?;
-        if decision == Decision::FtsOnly {
-            zg_cli::use_fts_only(options);
-            return Ok(());
-        }
-        decisions.push(decision);
+    let decision = ask(&targets, options.can_use_fts_only(), context).await?;
+    if decision == Decision::FtsOnly {
+        zg_cli::use_fts_only(options);
+        return Ok(());
     }
     if query_targets(options, &context.ct).await? != targets {
         return Err(EngineError::permission_denied(
             "Workspace authorization scope changed while awaiting consent; retry to review all destinations",
         ));
     }
-    for (required, decision) in targets.iter().zip(decisions) {
-        match decision {
-            Decision::Once => options.authorize_once(required),
-            Decision::Workspace => authorization::grant_index(&required.target)?,
-            Decision::FtsOnly => unreachable!("FTS-only returns before applying grants"),
+    if decision == Decision::Workspace {
+        authorization::grant_index(&targets[0].target)?;
+    } else {
+        for required in &targets {
+            options.authorize_once(required);
         }
     }
     Ok(())
@@ -136,12 +133,17 @@ pub(crate) async fn search(
 
 fn apply(
     decision: Decision,
-    target: &IndexAuthorization,
-    authorized_remote: &mut Vec<IndexAuthorization>,
+    targets: &[IndexAuthorization],
+    options: &mut IndexOptions,
 ) -> Result<(), EngineError> {
     match decision {
-        Decision::Once => authorized_remote.push(target.clone()),
-        Decision::Workspace => authorization::grant_index(target)?,
+        Decision::Workspace if options.index_dir.is_none() => {
+            authorization::grant_index(&targets[0])?;
+        }
+        Decision::Once | Decision::Workspace => {
+            options.save_workspace_grant = decision == Decision::Workspace;
+            options.authorized_remote.extend_from_slice(targets);
+        }
         Decision::FtsOnly => {
             return Err(EngineError::permission_denied(
                 "FTS-only consent cannot authorize indexing",
@@ -151,22 +153,7 @@ fn apply(
     Ok(())
 }
 
-async fn ask(
-    required: &QueryAuthorization,
-    allow_fts: bool,
-    context: &RequestContext<RoleServer>,
-) -> Result<Decision, EngineError> {
-    if context.ct.is_cancelled() {
-        return Err(EngineError::cancelled("MCP authorization was cancelled"));
-    }
-    if let Some(approval) = context.extensions.get::<ContinuationApproval>() {
-        if approval.targets.contains(required) {
-            return Ok(approval.decision);
-        }
-        return Err(EngineError::permission_denied(
-            "Remote authorization scope changed; retry consent",
-        ));
-    }
+fn disclosure(required: &QueryAuthorization) -> String {
     let QueryAuthorization {
         target,
         query_text,
@@ -174,7 +161,7 @@ async fn ask(
         workspace_content,
         workspace_images,
     } = required;
-    let scope = format!(
+    format!(
         "Destination: {} (host: {}). Model: {}. Workspace: {}. Source roots: {}. Query text sent: {query_text}. Query image sent: {query_image}. Workspace content sent for indexing/refresh: {workspace_content}. Workspace images sent: {workspace_images}.",
         target.endpoint,
         target.endpoint_host,
@@ -186,7 +173,30 @@ async fn ask(
             .map(|root| zg_cli::output_path(root).display().to_string())
             .collect::<Vec<_>>()
             .join(", "),
-    );
+    )
+}
+
+async fn ask(
+    targets: &[QueryAuthorization],
+    allow_fts: bool,
+    context: &RequestContext<RoleServer>,
+) -> Result<Decision, EngineError> {
+    if context.ct.is_cancelled() {
+        return Err(EngineError::cancelled("MCP authorization was cancelled"));
+    }
+    if let Some(approval) = context.extensions.get::<ContinuationApproval>() {
+        if approval.targets == targets {
+            return Ok(approval.decision);
+        }
+        return Err(EngineError::permission_denied(
+            "Remote authorization scope changed; retry consent",
+        ));
+    }
+    let scope = targets
+        .iter()
+        .map(disclosure)
+        .collect::<Vec<_>>()
+        .join("\n");
     let supported = context
         .client_capabilities()
         .and_then(|caps| caps.elicitation)
@@ -194,7 +204,7 @@ async fn ask(
     if !supported {
         return Err(EngineError::permission_denied(format!(
             "{scope} {}",
-            unsupported_elicitation_message(target, allow_fts)?
+            unsupported_elicitation_message(&targets[0].target, allow_fts)?
         )));
     }
     let mut choices = vec!["once", "workspace", "cancel"];
@@ -209,11 +219,11 @@ async fn ask(
     let requested_schema = serde_json::json!({
         "type": "object", "properties": {"choice": {
             "type": "string", "enum": choices,
-            "description": format!("once: this operation only. workspace: persist consent for this root/model/endpoint and future watcher updates.{fallback} cancel: send nothing.")
+            "description": format!("Allow once covers this operation only. {WORKSPACE_SCOPE}{fallback} Cancel to send nothing.")
         }}, "required": ["choice"]
     });
     let message = format!(
-        "Allow remote embedding? {scope} Only explicit acceptance permits transmission. Do not enter credentials in this form."
+        "Allow remote embedding?\n{scope}\n{WORKSPACE_SCOPE} Do not enter credentials in this form."
     );
     let result = elicit_form(message, requested_schema, context).await?;
     decision(&result, allow_fts)
@@ -243,26 +253,16 @@ fn format_unsupported_elicitation_message(
     allow_fts: bool,
     grant_targets_root: bool,
 ) -> String {
-    let model = if target.images {
-        format!("image={}", target.model)
-    } else {
-        target.model.clone()
-    };
     if !allow_fts && !grant_targets_root {
-        if let Some(index_dir) = target.index_dir.as_deref() {
-            return format!(
-                "Remote embedding requires consent. This MCP client does not support form elicitation; run `zg --index \"{}\" --index-dir \"{}\" --embedding {} --endpoint \"{}\"` (preserving any scan/index options) interactively in a terminal or pass `--allow-remote` for the initial external build.",
-                zg_cli::output_path(&target.root).display(),
-                zg_cli::output_path(index_dir).display(),
-                model,
-                target.endpoint,
-            );
-        }
+        let storage = target
+            .index_dir
+            .as_deref()
+            .map_or_else(String::new, |path| {
+                format!(" --index-dir \"{}\"", zg_cli::output_path(path).display())
+            });
         return format!(
-            "Remote embedding requires consent. This MCP client does not support form elicitation; run `zg --index \"{}\" --embedding {} --endpoint \"{}\"` (preserving any scan/index options) interactively in a terminal or pass `--allow-remote` for the initial nested build.",
+            "This MCP client cannot request consent. Run `zg --index \"{}\"{storage}` in a terminal with the same model and endpoint settings, preserving any scan/index options. Use `--allow-remote` for one build.",
             zg_cli::output_path(&target.root).display(),
-            model,
-            target.endpoint,
         );
     }
     let fallback = if allow_fts {
@@ -271,10 +271,8 @@ fn format_unsupported_elicitation_message(
         ""
     };
     format!(
-        "Remote embedding requires consent. This MCP client does not support form elicitation; run `zg --auth grant \"{}\" --capability embedding --scope workspace --embedding {} --endpoint \"{}\"` in a terminal.{fallback}",
+        "This MCP client cannot request consent. {WORKSPACE_SCOPE} To approve, run `zg --auth grant \"{}\" --capability embedding --scope workspace` in a terminal.{fallback}",
         zg_cli::output_path(&target.root).display(),
-        model,
-        target.endpoint,
     )
 }
 
@@ -378,7 +376,13 @@ mod tests {
                 workspace_images: false,
                 workspace_content: true,
             };
-            Ok(match ask(&disclosure, true, &context).await {
+            let mut vision = disclosure.clone();
+            vision.target.model = "remote/vision".into();
+            vision.target.endpoint = "https://vision.example.test/v2".into();
+            vision.target.endpoint_host = "vision.example.test".into();
+            vision.target.images = true;
+            vision.workspace_images = true;
+            Ok(match ask(&[disclosure, vision], true, &context).await {
                 Ok(choice) => {
                     CallToolResult::success(vec![ContentBlock::text(format!("{choice:?}"))])
                 }
@@ -503,6 +507,11 @@ mod tests {
             };
             assert!(message.contains("https://embedding.example.test/v1"));
             assert!(message.contains("remote/test-model"));
+            assert!(message.contains("https://vision.example.test/v2"));
+            assert!(message.contains("remote/vision"));
+            assert!(message.contains("Workspace images sent: true"));
+            assert!(message.contains("any remote embedding model at any endpoint"));
+            assert!(message.contains("future watcher updates"));
             assert!(message.contains("consent-source"));
             assert!(message.contains("Query text sent: true"));
             assert!(message.contains("indexing/refresh: true"));
@@ -567,7 +576,7 @@ mod tests {
     }
 
     #[test]
-    fn once_consent_records_only_the_disclosed_destination() {
+    fn once_consent_records_only_the_disclosed_destinations() {
         let target = IndexAuthorization {
             images: false,
             index_dir: None,
@@ -577,9 +586,18 @@ mod tests {
             endpoint: "https://embedding.example.test/v1".into(),
             endpoint_host: "embedding.example.test".into(),
         };
-        let mut approved = Vec::new();
-        apply(Decision::Once, &target, &mut approved).expect("once");
-        assert_eq!(approved, vec![target]);
+        let mut approved = IndexOptions::default();
+        let targets = [
+            target.clone(),
+            IndexAuthorization {
+                model: "qwen/qwen3-vl-embedding".into(),
+                images: true,
+                ..target
+            },
+        ];
+        apply(Decision::Once, &targets, &mut approved).expect("once");
+        assert_eq!(approved.authorized_remote, targets);
+        assert!(!approved.save_workspace_grant);
     }
 
     #[test]
@@ -626,7 +644,9 @@ mod tests {
             ..external.clone()
         };
         let image_msg = format_unsupported_elicitation_message(&image_target, false, true);
-        assert!(image_msg.contains("--embedding image=qwen/qwen3-vl-embedding"));
+        assert_eq!(image_msg, registered_external_msg);
+        assert!(!image_msg.contains("--embedding"));
+        assert!(!image_msg.contains("--endpoint"));
         assert!(!image_msg.contains("FTS"));
         let default_index = IndexAuthorization {
             index_dir: None,

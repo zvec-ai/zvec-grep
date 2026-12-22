@@ -141,8 +141,6 @@ fn configured_http_models_survive_config_removal_and_daemon_restart() -> Result<
         "embedding",
         "--scope",
         "workspace",
-        "--embedding",
-        "http/fixture",
     ])?);
     assert_command_success(&run(&[
         "--index",
@@ -198,7 +196,7 @@ fn configured_http_models_survive_config_removal_and_daemon_restart() -> Result<
         "{error}"
     );
     assert_eq!(embedding.request_count(), previous);
-    // The saved definition must remain sufficient to grant permission after global removal.
+    // Workspace approval does not need a model in the global configuration.
     assert_command_success(&run(&[
         "--auth",
         "grant",

@@ -14,6 +14,7 @@ mod workspace;
 pub use content::Content;
 pub use content::ContentKind;
 pub use content::ImageContent;
+pub(crate) use content::ImageSummary;
 
 // Entities.
 pub(crate) use entity::Entity;

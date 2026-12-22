@@ -594,8 +594,6 @@ fn centralized_storage_under_user_configuration_directory_is_allowed() {
             "embedding",
             "--scope",
             "workspace",
-            "--embedding",
-            "qwen/text-embedding-v4",
         ])
         .current_dir(f.user.path())
         .env("USER", "zg-centralized-test-user")
@@ -710,8 +708,6 @@ fn home_auth_under_indexed_ancestor_does_not_leak_to_parent() {
             "embedding",
             "--scope",
             "workspace",
-            "--embedding",
-            "qwen/text-embedding-v4",
         ],
     );
     assert!(
@@ -758,7 +754,8 @@ fn home_auth_under_indexed_ancestor_does_not_leak_to_parent() {
     let parent_status = run(parent.path(), &["--auth", "status", "--color", "never"]);
     assert!(parent_status.status.success());
     assert!(
-        String::from_utf8_lossy(&parent_status.stdout).contains("qwen/text-embedding-v4"),
+        String::from_utf8_lossy(&parent_status.stdout)
+            .contains("All remote embedding models and endpoints"),
         "revoking HOME must not remove parent workspace grant"
     );
 
@@ -772,8 +769,6 @@ fn home_auth_under_indexed_ancestor_does_not_leak_to_parent() {
             "embedding",
             "--scope",
             "workspace",
-            "--embedding",
-            "qwen/text-embedding-v4",
         ],
     );
     assert!(!home_grant.status.success());
@@ -799,7 +794,10 @@ fn assert_home_auth_behavior(f: &Fixture, expect_existing_grant: bool) {
     );
     let stdout = String::from_utf8_lossy(&home_status.stdout);
     if expect_existing_grant {
-        assert!(stdout.contains("qwen/text-embedding-v4"), "{stdout}");
+        assert!(
+            stdout.contains("All remote embedding models and endpoints"),
+            "{stdout}"
+        );
     } else {
         assert!(stdout.contains("not authorized"), "{stdout}");
     }
@@ -822,8 +820,6 @@ fn assert_home_auth_behavior(f: &Fixture, expect_existing_grant: bool) {
             "embedding",
             "--scope",
             "workspace",
-            "--embedding",
-            "qwen/text-embedding-v4",
         ])
         .current_dir(f.user.path())
         .env("USER", "zg-centralized-test-user")
@@ -859,8 +855,6 @@ fn assert_unrelated_subdir_auth_behavior(f: &Fixture, dir: &Path) {
             "embedding",
             "--scope",
             "workspace",
-            "--embedding",
-            "qwen/text-embedding-v4",
         ])
         .current_dir(dir)
         .env("USER", "zg-centralized-test-user")

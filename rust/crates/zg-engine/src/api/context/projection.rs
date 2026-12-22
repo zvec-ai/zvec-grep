@@ -6,8 +6,8 @@ use crate::{
 };
 
 impl ContentRange {
-    pub(crate) fn project_text(
-        entity: &Entity,
+    pub(crate) fn project_text<I>(
+        entity: &Entity<I>,
         span: std::ops::Range<usize>,
     ) -> EngineResult<Self> {
         let (Content::Text(text) | Content::Code(text)) = entity.content() else {

@@ -95,6 +95,9 @@ pub mod options {
         /// Separate from the explicit blanket `allow_remote` option.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pub authorized_remote: Vec<crate::authorization::IndexAuthorization>,
+        /// For explicit storage, save interactive approval only once the index is discoverable.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        pub save_workspace_grant: bool,
         /// Encrypts and saves a remote API key in the workspace for subsequent operations.
         #[serde(default)]
         pub api_key: Option<String>,

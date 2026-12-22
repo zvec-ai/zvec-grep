@@ -1,7 +1,14 @@
 use super::*;
 
 const MODEL: &str = "qwen/qwen3-vl-embedding";
-const IMAGE: &str = "image=qwen/qwen3-vl-embedding";
+const GRANT: &[&str] = &[
+    "--auth",
+    "grant",
+    "--capability",
+    "embedding",
+    "--scope",
+    "workspace",
+];
 const PNG: &[u8] = &[
     137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 4, 0,
     0, 0, 181, 28, 12, 2, 0, 0, 0, 11, 73, 68, 65, 84, 120, 218, 99, 100, 248, 15, 0, 1, 5, 1, 1,
@@ -65,21 +72,6 @@ fn isolate(command: &mut Command, root: &Path, home: &Path) {
         .env("ZVEC_GREP_API_KEY", "fixture");
 }
 
-fn grant_args<'a>(model: &'a str, endpoint: &'a str) -> [&'a str; 10] {
-    [
-        "--auth",
-        "grant",
-        "--capability",
-        "embedding",
-        "--scope",
-        "workspace",
-        "--embedding",
-        model,
-        "--endpoint",
-        endpoint,
-    ]
-}
-
 #[test]
 fn shared_vision_model_across_cli_daemon_and_mcp() -> Result<(), Box<dyn Error>> {
     let _permit = server_test_permit();
@@ -97,7 +89,6 @@ fn shared_vision_model_across_cli_daemon_and_mcp() -> Result<(), Box<dyn Error>>
         configure(&mut command);
         command.args(args).output()
     };
-    assert_command_success(&run(&grant_args(MODEL, &endpoint))?);
     let index = [
         "--index",
         "--mode",
@@ -110,7 +101,7 @@ fn shared_vision_model_across_cli_daemon_and_mcp() -> Result<(), Box<dyn Error>>
     let denied = run(&index)?;
     assert!(!denied.status.success());
     assert_eq!(backend.requests.load(Ordering::SeqCst), 0);
-    assert_command_success(&run(&grant_args(IMAGE, &endpoint))?);
+    assert_command_success(&run(GRANT)?);
     assert_command_success(&run(&index)?);
     for kind in ["image", "text"] {
         assert!(root.join(".zvec-grep/index").join(kind).is_dir());
@@ -180,7 +171,7 @@ fn check_image_watch_repair(refresh: &str) -> Result<(), Box<dyn Error>> {
         assert_command_success(&output);
         Ok(output)
     };
-    run(&grant_args(IMAGE, &endpoint))?;
+    run(GRANT)?;
     run(&[
         "--index",
         "--mode",
@@ -356,8 +347,10 @@ fn independent_models_search_only_compatible_filtered_collections() -> Result<()
     let run = |args: &[&str]| -> std::io::Result<Output> {
         let mut command = Command::new(&binary);
         configure(&mut command);
-        command.args(args).arg("--allow-remote").output()
+        command.args(args).output()
     };
+    // One workspace grant covers both models for subsequent indexing and queries.
+    assert_command_success(&run(GRANT)?);
     let (mut guard, _) = start_server(&binary, &home, "full", None, configure)?;
     assert_command_success(&run(&[
         "--index",

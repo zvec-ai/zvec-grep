@@ -510,6 +510,9 @@ async fn run_index_pass(
         },
     );
 
+    // Keep files excluded by new scan rules if indexing aborts for lack of consent.
+    let mut stats =
+        index_candidates(context, operation, &control, &mut diff, progress_base).await?;
     let delete_started = Instant::now();
     delete_stale_files(context, &diff.deleted)?;
     operation.timings.record(
@@ -518,8 +521,6 @@ async fn run_index_pass(
         diff.deleted.len(),
     );
 
-    let mut stats =
-        index_candidates(context, operation, &control, &mut diff, progress_base).await?;
     // Preparation-time skips join the samples the scan already collected:
     // both describe paths that hold no indexable text.
     skipped.append(&mut stats.skipped);
@@ -1102,14 +1103,13 @@ fn commit_file(
     Ok(format!("indexed {}", file.file.relative_path().display()))
 }
 
-/// What preparing one candidate produced: the extraction to store, or the
-/// notice that its bytes are binary content, which no source index can carry.
+/// Preparation can detect unsupported content that file discovery cannot.
 enum CandidateExtraction {
     Extracted {
         extracted: crate::extraction::ExtractionOutput,
         chunk_options: crate::extraction::ChunkOptions,
     },
-    Skipped,
+    Skipped(SkippedFileReason),
 }
 
 async fn extract_candidate(
@@ -1120,6 +1120,7 @@ async fn extract_candidate(
     formats: &[FileFormat],
     bytes: Vec<u8>,
 ) -> Result<CandidateExtraction, EngineError> {
+    let image = FileCategory::Image.matches_any(formats);
     let Some(source) = extraction
         .prepare(ExtractionRequest {
             path,
@@ -1133,11 +1134,15 @@ async fn extract_candidate(
         })
         .await?
     else {
-        return Ok(CandidateExtraction::Skipped);
+        return Ok(CandidateExtraction::Skipped(if image {
+            SkippedFileReason::Unsupported
+        } else {
+            SkippedFileReason::Binary
+        }));
     };
     // The model is read after preparation, so a path with no text leaves the
     // index even when no embedding model is ready yet.
-    let kind = if FileCategory::Image.matches_any(formats) {
+    let kind = if image {
         ContentKind::Image
     } else {
         ContentKind::Text
@@ -1206,8 +1211,8 @@ async fn prepare_candidate(
             extracted,
             chunk_options,
         } => (extracted, chunk_options),
-        CandidateExtraction::Skipped => {
-            return Ok(skipped_candidate(file));
+        CandidateExtraction::Skipped(reason) => {
+            return Ok(PreparedCandidate::Skipped { file, reason });
         }
     };
     let bound = bind_indexed_entities(&file, extracted.fragments)?;
@@ -1506,15 +1511,6 @@ fn record_file_failed(stats: &mut IndexWriteStats, file: &FileRecord, reason: &s
     stats.files_failed += 1;
     stats.failed_files.push(file.relative_path().to_path_buf());
     stats.failed_reasons.push(reason.to_owned());
-}
-
-/// A path whose bytes are binary content leaves the index instead of failing
-/// the workspace. Malformed text stays a failure, so it reaches `record_file_failed`.
-fn skipped_candidate(file: FileRecord) -> PreparedCandidate {
-    PreparedCandidate::Skipped {
-        file,
-        reason: SkippedFileReason::Binary,
-    }
 }
 
 /// Keeps a skipped path in the index as a record with no content, so the next

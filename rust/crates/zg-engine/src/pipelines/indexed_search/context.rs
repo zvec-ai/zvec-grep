@@ -482,7 +482,7 @@ fn context_item_from_hit(
         content_windows: Vec::new(),
         pdf_boxes: crate::api::context::result::PdfBox::from_entity(&hit.entity),
         content_role: Some(target.content_role),
-        status: file_freshness_status(workspace_root, &hit.file),
+        status: file_freshness_status(workspace_root, &hit.file, hit.entity.content().kind()),
         score: Some(hit.score),
         matched_by: hit.matched_by,
         metadata: hit.entity.metadata().cloned(),
@@ -796,14 +796,12 @@ fn rank_as_f64(rank: usize) -> f64 {
     f64::from(u32::try_from(rank).unwrap_or(u32::MAX))
 }
 
-fn content_to_text(content: &Content) -> String {
+fn content_to_text(content: &Content<crate::domain::ImageSummary>) -> String {
     match content {
         Content::Text(text) | Content::Code(text) => text.clone(),
-        Content::Image(image) => format!(
-            "[image:{} bytes={}]",
-            image.format().as_str(),
-            image.data().len()
-        ),
+        Content::Image(image) => {
+            format!("[image:{} bytes={}]", image.format.as_str(), image.byte_len)
+        }
     }
 }
 
@@ -823,7 +821,7 @@ mod tests {
         },
     };
 
-    use super::{normalize_context_request, select_and_rank_context_items};
+    use super::{ContentKind, normalize_context_request, select_and_rank_context_items};
 
     #[test]
     fn pdf_context_returns_full_entity_and_maps_fragment_to_its_physical_page() {
@@ -838,31 +836,20 @@ mod tests {
         let text = "# Recovery\n\n等待 starts here\ncontinuation on the next physical page";
         let split = text.find("continuation").expect("split");
         let content = Content::Text(text.into());
+        let part = |range, page, id| PdfSourcePart {
+            range,
+            block: PdfBlock {
+                page,
+                id,
+                page_width: 612.0,
+                page_height: 792.0,
+                bbox: None,
+            },
+        };
         let map = PdfSourceMap {
             markdown_start: 100,
             text_len: text.len(),
-            parts: vec![
-                PdfSourcePart {
-                    range: 0..split,
-                    block: PdfBlock {
-                        page: 2,
-                        id: 1,
-                        page_width: 612.0,
-                        page_height: 792.0,
-                        bbox: None,
-                    },
-                },
-                PdfSourcePart {
-                    range: split..text.len(),
-                    block: PdfBlock {
-                        page: 4,
-                        id: 2,
-                        page_width: 612.0,
-                        page_height: 792.0,
-                        bbox: None,
-                    },
-                },
-            ],
+            parts: vec![part(0..split, 2, 1), part(split..text.len(), 4, 2)],
         };
         let source_range = Range::Pdf(map.locate(0..map.text_len).expect("location").into());
         let file_id = FileId::new(1);
@@ -888,7 +875,8 @@ mod tests {
             )
             .expect("entity")
             .with_source_map(Some(std::sync::Arc::new(map)))
-            .expect("source map"),
+            .expect("source map")
+            .search_projection(),
             file: FileRecord::new(
                 file_id,
                 SourcePath::new("manual.pdf").expect("path"),
@@ -966,7 +954,8 @@ mod tests {
                 None,
                 vec![fragment.clone(), full.clone()],
             )
-            .expect("entity"),
+            .expect("entity")
+            .search_projection(),
             file: FileRecord::new(
                 file_id,
                 crate::domain::SourcePath::new("file.txt").expect("source path"),
@@ -1070,7 +1059,8 @@ mod tests {
                     extracted.metadata,
                     vec![fragment.clone()],
                 )
-                .expect("entity"),
+                .expect("entity")
+                .search_projection(),
                 file: FileRecord::new(
                     file_id,
                     relative_path,
@@ -1165,7 +1155,8 @@ mod tests {
             stage_trace: None,
             hits: vec![SearchHit {
                 entity: Entity::new(id, source.id(), source_range, content, None, vec![fragment])
-                    .expect("entity"),
+                    .expect("entity")
+                    .search_projection(),
                 file: file.clone(),
                 evidence: Vec::new(),
                 nested_excerpt: None,
@@ -1256,13 +1247,13 @@ mod tests {
             assert_eq!(result.items[0].status, ContextItemStatus::Fresh);
         }
         assert_eq!(
-            super::file_freshness_status(&original_root, &file),
+            super::file_freshness_status(&original_root, &file, ContentKind::Text),
             ContextItemStatus::PossiblyStale
         );
         std::fs::write(moved_root.join("src/file.txt"), "changed contents")
             .expect("change moved source");
         assert_eq!(
-            super::file_freshness_status(&moved_root, &file),
+            super::file_freshness_status(&moved_root, &file, ContentKind::Text),
             ContextItemStatus::PossiblyStale
         );
         let mut future_indexed = file;
@@ -1273,9 +1264,32 @@ mod tests {
             })
             .expect("future indexed file");
         assert_eq!(
-            super::file_freshness_status(&moved_root, &future_indexed),
+            super::file_freshness_status(&moved_root, &future_indexed, ContentKind::Text),
             ContextItemStatus::PossiblyStale,
             "an index clock ahead of file mtime does not prove the source is unchanged"
+        );
+    }
+
+    #[test]
+    fn image_freshness_uses_metadata_even_when_the_original_hash_still_matches() {
+        use crate::domain::{FileId, FileIndexStatus, FileRecord, FileSnapshot, SourcePath};
+        let root = tempfile::tempdir().expect("root");
+        let bytes = b"unchanged";
+        std::fs::write(root.path().join("picture.png"), bytes).expect("source");
+        let file = FileRecord::new(
+            FileId::new(1),
+            SourcePath::new("picture.png").expect("path"),
+            FileSnapshot {
+                size_bytes: bytes.len() as u64,
+                modified_epoch_ms: Some(1),
+                content_hash: Some(crate::utils::sha256_hex(bytes)),
+            },
+            FileIndexStatus::NotIndexed,
+        )
+        .expect("file");
+        assert_eq!(
+            super::file_freshness_status(root.path(), &file, ContentKind::Image),
+            ContextItemStatus::PossiblyStale
         );
     }
 
@@ -1298,7 +1312,7 @@ mod tests {
         )
         .expect("file");
         assert_eq!(
-            super::file_freshness_status(directory.path(), &file),
+            super::file_freshness_status(directory.path(), &file, ContentKind::Text),
             ContextItemStatus::Fresh,
             "missing index/mtime/hash proof is not evidence of an updated file"
         );
@@ -1308,17 +1322,17 @@ mod tests {
         })
         .expect("file snapshot");
         assert_eq!(
-            super::file_freshness_status(directory.path(), &file),
+            super::file_freshness_status(directory.path(), &file, ContentKind::Text),
             ContextItemStatus::Fresh
         );
         std::fs::write(&path, "edited contents").expect("same-size update");
         assert_eq!(
-            super::file_freshness_status(directory.path(), &file),
+            super::file_freshness_status(directory.path(), &file, ContentKind::Text),
             ContextItemStatus::PossiblyStale
         );
         std::fs::remove_file(&path).expect("remove source");
         assert_eq!(
-            super::file_freshness_status(directory.path(), &file),
+            super::file_freshness_status(directory.path(), &file, ContentKind::Text),
             ContextItemStatus::PossiblyStale
         );
     }

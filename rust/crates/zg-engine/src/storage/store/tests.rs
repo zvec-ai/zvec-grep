@@ -919,7 +919,10 @@ fn persists_filters_and_replaces_complete_files() {
                 .is_empty()
         );
     }
-    assert_eq!(loaded.entities[entry.entity.id()].entity, entry.entity);
+    assert_eq!(
+        loaded.entities[entry.entity.id()].entity,
+        entry.entity.search_projection()
+    );
     let empty = StorageSearchFilter {
         file_ids: Some(Vec::new()),
         ..StorageSearchFilter::default()
@@ -1712,7 +1715,7 @@ fn collection_kinds_partition_fragments_and_failed_files_clear_every_partition()
         if model == CollectionKind::Image {
             assert_eq!(
                 loaded.entities[&hits[0].entity_id].entity.content(),
-                entries[1].entity.content()
+                entries[1].entity.search_projection().content()
             );
         }
     }
@@ -1913,7 +1916,10 @@ fn relocated_storage_preserves_identity_and_updates_only_the_snapshot() {
         .expect("directory query");
     assert_eq!(hits.len(), 1);
     let stored = writer.load_search_hits(&hits).expect("entity");
-    assert_eq!(stored.entities[entry.entity.id()].entity, entry.entity);
+    assert_eq!(
+        stored.entities[entry.entity.id()].entity,
+        entry.entity.search_projection()
+    );
     let mut refreshed = stored.entities[entry.entity.id()].file.clone();
     refreshed
         .set_snapshot(FileSnapshot {
@@ -1926,7 +1932,10 @@ fn relocated_storage_preserves_identity_and_updates_only_the_snapshot() {
         .expect("refresh timestamp");
     let updated = writer.load_search_hits(&hits).expect("preserved entity");
     assert_eq!(updated.entities[entry.entity.id()].file, refreshed);
-    assert_eq!(updated.entities[entry.entity.id()].entity, entry.entity);
+    assert_eq!(
+        updated.entities[entry.entity.id()].entity,
+        entry.entity.search_projection()
+    );
     assert_eq!(
         writer.list_file_attributes().expect("attributes")[0].modified_epoch_ms,
         Some(123_456)

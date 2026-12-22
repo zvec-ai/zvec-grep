@@ -94,6 +94,49 @@ fn table_preserves_entities_metadata_and_ownership_across_reopen() {
 }
 
 #[test]
+fn image_search_projects_metadata_without_reading_the_original() {
+    super::super::zvec::initialize().expect("native runtime");
+    let root = tempfile::tempdir().expect("storage");
+    let table = Entities::open(IndexLayout::new(root.path()), false).expect("entities");
+    let content = Content::Image(
+        ImageContent::new(vec![0, 255, 42, 0], crate::domain::FileFormat::Png).expect("image"),
+    );
+    let file = FileId::new(7);
+    let id = EntityId::new(file, &content, &Range::Full).expect("id");
+    let image = Entity::new(
+        id.clone(),
+        file,
+        Range::Full,
+        content,
+        None,
+        vec![EntityFragment {
+            id: FragmentId::new(&id, 0),
+            range: Range::Full,
+        }],
+    )
+    .expect("image entity");
+    let ids = std::slice::from_ref(&id);
+    table
+        .write(&[encode_doc(&image).expect("record")])
+        .expect("store image");
+    table.flush().expect("persist image");
+    drop(table);
+    let table = Entities::open(IndexLayout::new(root.path()), false).expect("reopen");
+    assert_eq!(table.fetch(ids).expect("original image")[&id], image);
+
+    // An unreadable original must not affect retrieval of the same hit.
+    let mut doc = encode_doc(&image).expect("record");
+    doc.add_binary("image_data", &[42])
+        .expect("truncate original");
+    table.write(&[doc]).expect("replace");
+    assert!(table.fetch(ids).is_err());
+    assert_eq!(
+        table.fetch_for_search(ids).expect("metadata")[&id],
+        image.search_projection()
+    );
+}
+
+#[test]
 fn canonical_columns_reject_mismatched_identity_and_corrupt_metadata() {
     super::super::zvec::initialize().expect("native runtime");
     let entity = entity(1, true);

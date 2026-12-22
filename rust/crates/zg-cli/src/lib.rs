@@ -137,10 +137,6 @@ pub struct AuthArgs {
     pub action: AuthAction,
     #[arg(global = true)]
     pub root: Option<PathBuf>,
-    #[arg(long, global = true)]
-    pub embedding: Option<String>,
-    #[arg(long, global = true)]
-    pub endpoint: Option<String>,
     #[arg(long, global = true, value_enum)]
     pub color: Option<ColorMode>,
 }

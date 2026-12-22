@@ -20,7 +20,7 @@ use zg_daemon_protocol::DaemonContextReply;
 use zg_engine::{
     EngineError, ErrorSite, WorkspaceWatch, ZvecGrep,
     api::{
-        context::{ContextOptions, ContextResult, options::RefreshPolicy},
+        context::{ContextOptions, ContextResult, PreparedContext, options::RefreshPolicy},
         index::{
             IndexOptions, IndexResult,
             options::{ScanRules, ScanRulesUpdate, WorkspaceChange as IndexChange},
@@ -293,12 +293,8 @@ impl RuntimeWatcherFactory for EngineWatcherFactory {
 
 // A waiting search can schedule indexing before the engine validates the query.
 // Keep manifest reads and image decoding off the async executor.
-async fn validate_wait_query(request: ContextOptions) -> Result<ContextOptions, EngineError> {
-    let validate = move || {
-        request.validate_index_targets()?;
-        Ok::<_, EngineError>(request)
-    };
-    tokio::task::spawn_blocking(validate)
+async fn prepare_wait_query(request: ContextOptions) -> Result<PreparedContext, EngineError> {
+    tokio::task::spawn_blocking(move || request.prepare_for_refresh())
         .await
         .map_err(|error| EngineError::internal(format!("Query validation failed: {error}")))?
 }
@@ -945,9 +941,6 @@ impl WorkspaceRuntimeManager {
         }
         let activity = self.existing_activity(request.root.as_deref())?;
         let policy = normalize_query_refresh(&mut request);
-        if policy == RefreshPolicy::Wait {
-            request = validate_wait_query(request).await?;
-        }
         let options = IndexOptions {
             root: request.root.clone(),
             on_progress: request.on_progress.clone(),
@@ -987,6 +980,8 @@ impl WorkspaceRuntimeManager {
             let after = SearchFreshness::after_read(result_activity.as_ref(), &reply);
             return Ok(self.finalize_search_reply(reply, before, after));
         }
+        let prepared = prepare_wait_query(request).await?;
+        let request = prepared.options();
         let requested_root = canonical_root(request.root.as_deref())
             .map_err(WorkspaceRuntimeError::into_engine_error)?;
         let root = lock(&self.inner.runtimes)
@@ -995,8 +990,8 @@ impl WorkspaceRuntimeManager {
             .max_by_key(|root| root.components().count())
             .cloned()
             .unwrap_or(requested_root);
-        let refresh_activity = wait_for_search_refresh(&request, async {
-            let info = wait_for_search_admission(&request, async {
+        let refresh_activity = wait_for_search_refresh(request, async {
+            let info = wait_for_search_admission(request, async {
                 self.inner
                     .scheduler
                     .wait_for_root_idle_with_progress(&root, request.on_progress.clone())
@@ -1032,7 +1027,7 @@ impl WorkspaceRuntimeManager {
         // Resident Wait reconciles delivered watcher events. OS notifications
         // still in flight belong to a later refresh, not a second disk scan.
         let before = SearchFreshness::capture(refresh_activity.as_ref());
-        let mut reply = engine.context_after_refresh(request).await?;
+        let mut reply = engine.prepared_context_after_refresh(prepared).await?;
         let after = SearchFreshness::after_read(refresh_activity.as_ref(), &reply);
         reply.background_refresh = Some("idle".to_owned());
         Ok(self.finalize_search_reply(reply, before, after))
@@ -1604,6 +1599,7 @@ fn index_template(options: &IndexOptions) -> IndexOptions {
     template.on_progress = None;
     template.allow_remote = false;
     template.authorized_remote.clear();
+    template.save_workspace_grant = false;
     template.runtime_api_key = None;
     template.runtime_device = None;
     template.runtime_model_cache = None;
@@ -2142,6 +2138,7 @@ mod tests {
                 &engine,
                 ContextOptions {
                     root: Some(workspace.path().to_path_buf()),
+                    query: Some("orchard".into()),
                     refresh: Some(RefreshPolicy::Wait),
                     lock_timeout_ms: Some(25),
                     ..Default::default()
@@ -2253,6 +2250,7 @@ mod tests {
         let signal = tokio_util::sync::CancellationToken::new();
         let request = ContextOptions {
             root: Some(root.clone()),
+            query: Some("orchard".into()),
             refresh: Some(RefreshPolicy::Wait),
             signal: Some(signal.clone()),
             on_progress: Some(reporter),
@@ -2290,6 +2288,7 @@ mod tests {
                 &ZvecGrep::new(),
                 ContextOptions {
                     root: Some(root.clone()),
+                    query: Some("orchard".into()),
                     refresh: Some(RefreshPolicy::Wait),
                     lock_timeout_ms: Some(10),
                     ..ContextOptions::default()
@@ -2767,6 +2766,7 @@ mod tests {
                     reset_paths: true,
                     allow_remote: true,
                     embedding_concurrency: Some(8),
+                    save_workspace_grant: true,
                     authorized_remote: vec![zg_engine::authorization::IndexAuthorization {
                         images: false,
                         index_dir: None,
@@ -2814,14 +2814,12 @@ mod tests {
             assert!(watched.fts.is_none());
             assert_eq!(watched.embedding_concurrency, None);
             assert_eq!(watched.scan, ScanRulesUpdate::default());
-            assert_eq!(
-                watched.graph_indexing, None,
-                "the graph switch is a saved setting, never a replayed request"
-            );
+            assert_eq!(watched.graph_indexing, None);
             assert!(!watched.rebuild);
             assert!(!watched.reset_paths);
             assert!(!watched.allow_remote);
             assert!(watched.authorized_remote.is_empty());
+            assert!(!watched.save_workspace_grant);
             assert_eq!(
                 watched.changes,
                 vec![IndexChange::Upsert("changed.rs".into())]

@@ -376,6 +376,10 @@ fn model_and_authorization_forms_follow_the_negotiated_protocol() {
             ),
         ] {
             let (message, schema) = form(phase, version.as_ref());
+            if field == "decision" {
+                assert!(message.contains("any remote embedding model at any endpoint"));
+                assert!(message.contains("future watcher updates"));
+            }
             let request = ElicitRequestParams::FormElicitationParams {
                 meta: None,
                 message,
@@ -388,20 +392,14 @@ fn model_and_authorization_forms_follow_the_negotiated_protocol() {
                 .is_some_and(|version| *version >= ProtocolVersion::V_2025_11_25)
             {
                 let choices = property["oneOf"].as_array().expect("titled choices");
-                assert_eq!(
+                let fields = |key: &str| {
                     choices
                         .iter()
-                        .map(|choice| choice["const"].clone())
-                        .collect::<Value>(),
-                    values
-                );
-                assert_eq!(
-                    choices
-                        .iter()
-                        .map(|choice| choice["title"].clone())
-                        .collect::<Value>(),
-                    titles
-                );
+                        .map(|choice| choice[key].clone())
+                        .collect::<Value>()
+                };
+                assert_eq!(fields("const"), values);
+                assert_eq!(fields("title"), titles);
                 assert!(property.get("enumNames").is_none());
             } else {
                 assert_eq!(property["enum"], values);
