@@ -139,6 +139,11 @@ const PYTHON: LanguageAdapter = LanguageAdapter {
         "function_definition",
     ],
 };
+const RUBY: LanguageAdapter = LanguageAdapter {
+    kind: Language::Ruby,
+    entity_types: &["module", "class", "method", "singleton_method"],
+    scope_types: &["module", "class"],
+};
 const RUST: LanguageAdapter = LanguageAdapter {
     kind: Language::Rust,
     entity_types: &[
@@ -207,6 +212,7 @@ pub(super) fn resolve_adapter(format: FileFormat) -> Option<&'static LanguageAda
         FileFormat::JavaScript => Some(&JAVASCRIPT),
         FileFormat::Php => Some(&PHP),
         FileFormat::Python => Some(&PYTHON),
+        FileFormat::Ruby => Some(&RUBY),
         FileFormat::Rust => Some(&RUST),
         FileFormat::TypeScript => Some(&TYPESCRIPT),
         _ => None,
@@ -273,7 +279,7 @@ impl LanguageAdapter {
             Language::C | Language::Cpp => nested_type_specifier(node)
                 .and_then(|specifier| extract_c_family_name(specifier, source))
                 .or_else(|| extract_c_family_name(node, source)),
-            Language::Go => field_text(node, "name", source),
+            Language::Go | Language::Ruby => field_text(node, "name", source),
             Language::CSharp => csharp::extract_name(node, source),
             Language::Java
                 if matches!(node.kind(), "field_declaration" | "constant_declaration") =>
@@ -362,6 +368,12 @@ impl LanguageAdapter {
             Language::Java if node.kind() == "field_declaration" => Some(SymbolType::Value),
             Language::JavaScript | Language::TypeScript => classify_javascript_typescript(node),
             Language::Php => classify_php(node),
+            Language::Ruby => match node.kind() {
+                "module" => Some(SymbolType::Module),
+                "class" => Some(SymbolType::Class),
+                "method" | "singleton_method" => Some(SymbolType::Function),
+                _ => None,
+            },
             _ => classify_code_node(node),
         }
     }
@@ -376,6 +388,14 @@ impl LanguageAdapter {
                 extract_generic_signature(definition, source)
             }
             Language::Php => extract_php_signature(node, source),
+            Language::Ruby => {
+                // Empty declarations end in `end`, while endless methods have an `=` before the body.
+                let last = node
+                    .child_by_field_name("parameters")
+                    .or_else(|| node.child_by_field_name("superclass"))
+                    .or_else(|| node.child_by_field_name("name"))?;
+                Some(extract_signature_prefix(node, source, last.end_byte()))
+            }
             Language::CSharp => csharp::extract_signature(node, source),
             _ => extract_generic_signature(node, source),
         }
@@ -399,6 +419,10 @@ impl LanguageAdapter {
                     | "lexical_declaration"
                     | "variable_declaration"
             ),
+            // Ruby puts comments before the first member outside body_statement.
+            Language::Ruby => {
+                parent.kind() == "body_statement" && declaration.prev_named_sibling().is_none()
+            }
             Language::Go => parent.kind() == "type_declaration",
             _ => false,
         }) {

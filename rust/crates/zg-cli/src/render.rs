@@ -1008,6 +1008,7 @@ Structured code (symbols and scopes):
   jsx         .jsx
   php         .php, .phtml
   python      .py
+  ruby        .rb, .rbw, .rake, .gemspec, Gemfile, Rakefile, config.ru, .irbrc
   rust        .rs
   tsx         .tsx
   typescript  .ts
@@ -1028,7 +1029,6 @@ Other code (plain-text chunks):
   kotlin      .kt, .kts
   less        .less
   makefile    Makefile
-  ruby        .rb
   scala       .scala
   scss        .scss
   sql         .sql
