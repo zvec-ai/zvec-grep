@@ -480,6 +480,37 @@ async fn literal_dotted_names_round_trip_before_qualified_fallback() {
 }
 
 #[tokio::test]
+async fn unindexed_rust_module_checks_respect_parent_edits_and_scan_limits() {
+    let dir = tempfile::tempdir().expect("workspace");
+    let root = dir.path();
+    let parent = root.join("main.rs");
+    fs::write(root.join("api.rs"), "pub fn build() {}").expect("module");
+    let engine = ZvecGrep::new();
+    for (source, count, incomplete) in [
+        ("mod api;".to_owned(), 1, false),
+        ("// mod api;".to_owned(), 0, false),
+        ("#[path = \"other.rs\"]\nmod api;".to_owned(), 0, false),
+        (
+            format!("mod api; //{}", "x".repeat(2 * 1024 * 1024)),
+            0,
+            true,
+        ),
+    ] {
+        fs::write(&parent, source).expect("crate root");
+        let result = engine
+            .find_definition(DefinitionOptions {
+                root: Some(root.to_owned()),
+                symbol: "crate::api::build".into(),
+                ..DefinitionOptions::default()
+            })
+            .await
+            .expect("query");
+        assert_eq!(result.matches.len(), count);
+        assert_eq!(result.scan_incomplete, incomplete);
+    }
+}
+
+#[tokio::test]
 async fn unindexed_definitions_confirm_syntax_scope_and_ordered_globs() {
     let dir = tempfile::tempdir().expect("temporary workspace");
     let root = dir.path();

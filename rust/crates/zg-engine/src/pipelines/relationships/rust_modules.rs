@@ -1,7 +1,7 @@
-//! Match file modules from indexed declarations without changing stored lexical scopes.
+//! Match Rust file modules from declarations without changing stored lexical scopes.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -35,15 +35,7 @@ impl RustModules {
         metadata: &CodeMetadata,
         scope: &str,
     ) -> EngineResult<bool> {
-        if metadata.language != Some(Language::Rust) || scope.is_empty() {
-            return Ok(false);
-        }
-        let scope = if scope == "crate" {
-            ""
-        } else {
-            scope.strip_prefix("crate::").unwrap_or(scope)
-        };
-        let Some(module) = enclosing_module(scope, metadata.scope.as_deref().unwrap_or("")) else {
+        let Some(module) = file_module(metadata, scope) else {
             return Ok(false);
         };
         self.file_matches(storage, file.relative_path().as_path(), module)
@@ -56,10 +48,7 @@ impl RustModules {
         module: &str,
     ) -> EngineResult<bool> {
         if module.is_empty() {
-            return Ok(matches!(
-                file.file_name().and_then(|name| name.to_str()),
-                Some("lib.rs" | "main.rs")
-            ));
+            return Ok(is_crate_root(file));
         }
         let key = (file.to_owned(), module.to_owned());
         if let Some(&matched) = self.matches.get(&key) {
@@ -186,6 +175,68 @@ impl RustModules {
         self.external.insert(declaration.id.clone(), external);
         Ok(external)
     }
+}
+
+pub(super) fn is_crate_root(file: &Path) -> bool {
+    matches!(
+        file.file_name().and_then(|n| n.to_str()),
+        Some("lib.rs" | "main.rs")
+    )
+}
+
+pub(super) fn file_module<'a>(metadata: &CodeMetadata, scope: &'a str) -> Option<&'a str> {
+    if metadata.language != Some(Language::Rust) || scope.is_empty() {
+        return None;
+    }
+    let scope = if scope == "crate" {
+        ""
+    } else {
+        scope.strip_prefix("crate::").unwrap_or(scope)
+    };
+    enclosing_module(scope, metadata.scope.as_deref().unwrap_or(""))
+}
+
+// Inspect the complete parent file. Extracted mod items may omit their
+// preceding #[path] attributes, which change the file that a declaration owns.
+pub(super) fn source_modules(text: &str) -> EngineResult<HashSet<String>> {
+    let mut parser = Parser::new();
+    parser
+        .set_language(&tree_sitter_rust::LANGUAGE.into())
+        .expect("Rust grammar");
+    let tree = parser
+        .parse(text, None)
+        .ok_or_else(|| crate::EngineError::internal("Rust module parse failed"))?;
+    let mut modules = HashSet::new();
+    let mut pending = vec![(tree.root_node(), String::new())];
+    while let Some((parent, prefix)) = pending.pop() {
+        let mut cursor = parent.walk();
+        let mut redirected = false;
+        for node in parent.named_children(&mut cursor) {
+            match node.kind() {
+                "line_comment" | "block_comment" => continue,
+                "attribute_item" => {
+                    redirected |= node
+                        .named_child(0)
+                        .and_then(|attr| attr.named_child(0))
+                        .is_some_and(|key| matches!(&text[key.byte_range()], "path" | "cfg_attr"));
+                    continue;
+                }
+                "mod_item" if !redirected && !node.has_error() => {
+                    if let Some(name) = node.child_by_field_name("name") {
+                        let module = format!("{prefix}{}", &text[name.byte_range()]);
+                        if let Some(body) = node.child_by_field_name("body") {
+                            pending.push((body, format!("{module}::")));
+                        } else {
+                            modules.insert(module);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            redirected = false;
+        }
+    }
+    Ok(modules)
 }
 
 fn enclosing_module<'a>(scope: &'a str, lexical_scope: &str) -> Option<&'a str> {

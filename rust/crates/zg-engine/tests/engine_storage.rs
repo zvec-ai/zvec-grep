@@ -352,6 +352,70 @@ async fn find_definition_ranks_bodies_and_types_before_truncating() -> TestResul
 }
 
 #[tokio::test]
+async fn find_definition_resolves_declared_rust_modules_with_and_without_an_index() -> TestResult {
+    let temporary = tempdir()?;
+    let root = temporary.path();
+    let src = root.join("crates/demo/src");
+    fs::create_dir_all(src.join("api/store"))?;
+    fs::create_dir_all(src.join("inline"))?;
+    fs::write(
+        src.join("lib.rs"),
+        "pub mod api;\nmod inline { mod leaf; }\nmod orphan {}\npub fn open() {}\n",
+    )?;
+    fs::write(src.join("api.rs"), "pub fn build() {}\nmod store;\n")?;
+    fs::write(
+        src.join("api/store/mod.rs"),
+        "pub struct Client;\nimpl Client { pub fn build() {} }\n",
+    )?;
+    fs::write(src.join("inline/leaf.rs"), "pub fn build() {}\n")?;
+    fs::write(src.join("orphan.rs"), "pub fn build() {}\n")?;
+    fs::write(src.join("missing.rs"), "pub fn build() {}\n")?;
+    let engine = ZvecGrep::new();
+    let server = EmbeddingServer::start()?;
+    for indexed in [false, true] {
+        if indexed {
+            configure_remote_model(root, server.address)?;
+            engine.index(index_options(root)).await?;
+        }
+        for (symbol, expected) in [
+            ("api::build", Some("api.rs")),
+            ("crate::api::build", Some("api.rs")),
+            ("crate::open", Some("lib.rs")),
+            ("crate::api::store::Client::build", Some("api/store/mod.rs")),
+            ("inline.leaf.build", Some("inline/leaf.rs")),
+            ("orphan::build", None),
+            ("missing::build", None),
+            ("wrong::api::build", None),
+        ] {
+            let result = engine
+                .find_definition(DefinitionOptions {
+                    root: Some(root.into()),
+                    symbol: symbol.into(),
+                    globs: if symbol == "api::build" {
+                        vec!["**/api.rs".into()]
+                    } else {
+                        Vec::new()
+                    },
+                    ..DefinitionOptions::default()
+                })
+                .await?;
+            let paths: Vec<_> = result
+                .matches
+                .into_iter()
+                .map(|m| m.symbol.file_path)
+                .collect();
+            let wanted: Vec<_> = expected
+                .map(|file| Path::new("crates/demo/src").join(file))
+                .into_iter()
+                .collect();
+            assert_eq!(paths, wanted, "{symbol}, indexed={indexed}");
+            assert!(!result.scan_incomplete);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn find_definition_disambiguates_java_packages() -> TestResult {
     let temporary = tempdir()?;
     let root = temporary.path();

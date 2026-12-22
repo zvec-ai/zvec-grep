@@ -1,10 +1,16 @@
 //! Search for the literal name, then confirm exact definitions in the syntax tree.
-use std::{io::Read, path::Path};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+    io::Read,
+    path::{Path, PathBuf},
+};
 
 use super::pipeline::{
     check_cancelled, compare_symbols, definition_rank, describe_symbol, dotted_symbol,
     matches_scope, split_symbol,
 };
+use super::rust_modules::{file_module, is_crate_root, source_modules};
 use crate::{
     EngineError, EngineResult,
     api::{
@@ -38,7 +44,13 @@ pub(super) async fn search(
     let request = candidate_request(name, options);
     let reply = lexical.search(root, &request).await?;
     let mut files = reply.matches;
-    let mut scan_incomplete = reply.diagnostics.skipped_non_utf8_paths.is_some();
+    let mut scan = SourceScan {
+        root: root.to_owned(),
+        incomplete: reply.diagnostics.skipped_non_utf8_paths.is_some(),
+        visited: 0,
+        bytes: Vec::new(),
+        modules: HashMap::new(),
+    };
     let limit = options.limit.unwrap_or(DEFAULT_DEFINITION_LIMIT);
     let signal = options.signal.clone().unwrap_or_default().child_token();
     let _guard = signal.clone().drop_guard();
@@ -46,24 +58,18 @@ pub(super) async fn search(
         prioritize_candidates(&mut files, dotted.as_ref().unwrap_or(&literal));
         let mut matches = Vec::new();
         let mut fallback = Vec::new();
-        let mut parsed = 0;
+
         for file in files {
             check_cancelled(Some(&signal))?;
             let formats = FileFormat::from_path(file.absolute_path())?;
             if !FileCategory::Code.matches_any(&formats) {
                 continue;
             }
-            if parsed == MAX_FILES {
-                scan_incomplete = true;
+            if scan.visited == MAX_FILES {
+                scan.incomplete = true;
                 break;
             }
-            parsed += 1;
-            let Some(bytes) = read_candidate(&file)? else {
-                scan_incomplete = true;
-                continue;
-            };
-            let Some(text) = decode_text(&bytes, true) else {
-                scan_incomplete = true;
+            let Some(text) = scan.read(file.absolute_path())? else {
                 continue;
             };
             // Qt translation catalogs also use .ts. Parsing their XML as
@@ -80,9 +86,11 @@ pub(super) async fn search(
                 let Some(EntityMetadata::Code(code)) = entity.metadata else {
                     continue;
                 };
-                let out = if is_match(&code, &literal) {
+                let out = if scan.is_match(file.relative_path(), &code, &literal)? {
                     &mut matches
-                } else if dotted.as_ref().is_some_and(|query| is_match(&code, query)) {
+                } else if let Some(query) = &dotted
+                    && scan.is_match(file.relative_path(), &code, query)?
+                {
                     &mut fallback
                 } else {
                     continue;
@@ -122,27 +130,121 @@ pub(super) async fn search(
         Ok(DefinitionResult {
             matches,
             truncated,
-            scan_incomplete,
+            scan_incomplete: scan.incomplete,
         })
     })
     .await
     .map_err(|error| EngineError::internal(format!("source lookup worker failed: {error}")))?
 }
 
-fn is_match(code: &CodeMetadata, (name, scope): &(String, Option<String>)) -> bool {
-    code.symbol_name.as_ref() == Some(name)
-        && scope
-            .as_ref()
-            .is_none_or(|scope| matches_scope(code, scope, true))
+struct SourceScan {
+    root: PathBuf,
+    visited: usize,
+    bytes: Vec<u8>,
+    incomplete: bool,
+    modules: HashMap<PathBuf, HashSet<String>>,
 }
 
-fn read_candidate(file: &LexicalMatch) -> EngineResult<Option<Vec<u8>>> {
-    let path = file.absolute_path();
-    let mut bytes = Vec::new();
-    std::fs::File::open(path)
-        .and_then(|input| input.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes))
-        .map_err(|error| EngineError::from_io(format!("reading {}", path.display()), &error))?;
-    Ok((bytes.len() as u64 <= MAX_FILE_BYTES).then_some(bytes))
+impl SourceScan {
+    fn read(&mut self, path: &Path) -> EngineResult<Option<Cow<'_, str>>> {
+        if self.visited == MAX_FILES {
+            self.incomplete = true;
+            return Ok(None);
+        }
+        self.visited += 1;
+        self.bytes.clear();
+        std::fs::File::open(path)
+            .and_then(|input| input.take(MAX_FILE_BYTES + 1).read_to_end(&mut self.bytes))
+            .map_err(|error| EngineError::from_io(format!("reading {}", path.display()), &error))?;
+        let text = if self.bytes.len() as u64 <= MAX_FILE_BYTES {
+            decode_text(&self.bytes, true)
+        } else {
+            None
+        };
+        self.incomplete |= text.is_none();
+        Ok(text)
+    }
+
+    fn is_match(
+        &mut self,
+        file: &Path,
+        code: &CodeMetadata,
+        (name, scope): &(String, Option<String>),
+    ) -> EngineResult<bool> {
+        if code.symbol_name.as_ref() != Some(name) {
+            return Ok(false);
+        }
+        let Some(scope) = scope else {
+            return Ok(true);
+        };
+        if matches_scope(code, scope, true) {
+            return Ok(true);
+        }
+        let Some(module) = file_module(code, scope) else {
+            return Ok(false);
+        };
+        self.matches_module(file, module)
+    }
+
+    fn matches_module(&mut self, file: &Path, module: &str) -> EngineResult<bool> {
+        if module.is_empty() {
+            return Ok(is_crate_root(file));
+        }
+
+        // Verify every component against the candidate before using it as a path.
+        let mut base = if file.ends_with("mod.rs") {
+            file.parent().expect("module parent").to_owned()
+        } else {
+            file.with_extension("")
+        };
+        for name in module.rsplit("::") {
+            if base.file_name().is_none_or(|part| part != name) {
+                return Ok(false);
+            }
+            base.pop();
+        }
+        let mut owners = [base.join("lib.rs"), base.join("main.rs")];
+        let mut pending = String::new();
+        for name in module.split("::") {
+            base.push(name);
+            if !pending.is_empty() {
+                pending.push_str("::");
+            }
+            pending.push_str(name);
+            // An inline parent keeps its children in the same declaring file.
+            if self.declares(&owners[0], &pending)? || self.declares(&owners[1], &pending)? {
+                pending.clear();
+                owners = [base.with_extension("rs"), base.join("mod.rs")];
+            }
+        }
+        Ok(pending.is_empty())
+    }
+
+    fn declares(&mut self, owner: &Path, module: &str) -> EngineResult<bool> {
+        if let Some(names) = self.modules.get(owner) {
+            return Ok(names.contains(module));
+        }
+        // A parent may not mention the target symbol or match its glob. Read
+        // it only to verify ownership, within the same file and byte limits.
+        let path = self.root.join(owner);
+        let mut names = HashSet::new();
+        let regular = match std::fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata.is_file(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => {
+                return Err(EngineError::from_io(
+                    format!("reading {}", path.display()),
+                    &e,
+                ));
+            }
+        };
+        if regular && let Some(text) = self.read(&path)? {
+            names = source_modules(&text)?;
+        }
+        let declared = names.contains(module);
+        self.modules.insert(owner.to_owned(), names);
+        Ok(declared)
+    }
 }
 
 fn candidate_request(name: &str, options: &DefinitionOptions) -> LexicalSearchRequest {
