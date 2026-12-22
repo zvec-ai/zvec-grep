@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 
-use grep::{
+use ripgrep::grep::{
     matcher::Matcher,
     regex::{RegexMatcher, RegexMatcherBuilder},
 };

@@ -96,10 +96,22 @@ fn search_help_describes_preview_modes_and_stable_defaults() {
     assert!(help.contains("--check-workspace"));
     assert!(help.contains("zg --rg --files [discovery-options] [path...]"));
     assert!(help.contains("-0/--null"));
+    assert!(help.contains("zg --rg --help"));
+    assert!(help.contains("--sort path"));
     assert!(help.contains("default: short"));
     assert!(help.contains("TTY affects only color"));
     assert!(!help.contains("--human"));
     assert!(!help.contains("zg query"));
+}
+
+#[test]
+fn rg_help_is_provided_by_the_embedded_ripgrep() {
+    let help = stdout(&["--rg", "--help"]);
+    assert!(help.contains("ripgrep"));
+    for flag in ["--json", "--pcre2", "--count-matches", "--type-list"] {
+        assert!(help.contains(flag), "{flag}");
+    }
+    assert!(stdout(&["--rg", "--version"]).starts_with("ripgrep "));
 }
 
 #[test]

@@ -408,7 +408,7 @@ fn closed_stdout_preserves_success_and_readiness_errors() {
 }
 
 #[test]
-fn partial_stdout_consumption_keeps_query_successful() {
+fn rg_broken_pipe_during_the_first_file_is_silent() {
     let fixture = Fixture::new();
     fs::write(
         fixture.root.path().join("source.txt"),
@@ -416,7 +416,7 @@ fn partial_stdout_consumption_keeps_query_successful() {
     )
     .expect("large search fixture");
     let mut child = fixture
-        .command(&["--rg", "needle", "source.txt", "--mode", "direct"])
+        .command(&["--rg", "-H", "needle", "source.txt", "--mode", "direct"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -427,7 +427,9 @@ fn partial_stdout_consumption_keeps_query_successful() {
     assert!(String::from_utf8_lossy(&prefix).contains("source.txt"));
     drop(stdout);
     let output = child.wait_with_output().expect("query completion");
-    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    // rg 16 only records a match after the file has finished printing.
+    // A closed pipe interrupts this file before any result is recorded.
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
     assert!(output.stderr.is_empty(), "{output:?}");
 }
 
@@ -1434,15 +1436,14 @@ fn disabled_workspace_is_not_rebuilt_from_a_nested_query_directory() {
 fn rg_never_inspects_or_builds_an_index_even_in_server_mode() {
     let fixture = Fixture::new();
     for mode in ["direct", "auto", "server"] {
-        // Invalid model defaults and an absent daemon must not affect managed rg.
-        let output = success(
-            fixture
-                .command(&["--mode", mode, "--color", "never", "--rg", "needle", "."])
-                .env("ZVEC_GREP_EMBEDDING", "unsupported/model")
-                .output()
-                .expect("rg query"),
-        );
-        assert_eq!(String::from_utf8_lossy(&output.stdout), "No matches.\n");
+        // Invalid model defaults and an absent daemon must not affect local rg.
+        let output = fixture
+            .command(&["--mode", mode, "--color", "never", "--rg", "needle", "."])
+            .env("ZVEC_GREP_EMBEDDING", "unsupported/model")
+            .output()
+            .expect("rg query");
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
         assert!(!String::from_utf8_lossy(&output.stderr).contains("No index found"));
         assert!(!fixture.root.path().join(".zvec-grep").exists());
     }

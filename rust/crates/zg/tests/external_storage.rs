@@ -474,19 +474,15 @@ fn relative_internal_storage_is_excluded_from_subsequent_indexing() {
         ],
     ] {
         let output = f.command(&args).output().expect("raw search");
-        assert!(
-            matches!(output.status.code(), Some(0 | 1)),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert!(
-            matches!(
-                String::from_utf8_lossy(&output.stdout).trim(),
-                "" | "No matches."
-            ),
-            "{}",
-            String::from_utf8_lossy(&output.stdout)
-        );
+        assert!(output.stdout.is_empty(), "{args:?}: {output:?}");
+        if args.contains(&"--files") {
+            assert_eq!(output.status.code(), Some(1), "{output:?}");
+            assert!(output.stderr.is_empty(), "{output:?}");
+        } else {
+            // rg treats an implicit search with no eligible input as an error.
+            assert_eq!(output.status.code(), Some(2), "{output:?}");
+            assert!(String::from_utf8_lossy(&output.stderr).contains("No files were searched"));
+        }
     }
     let root = fs::canonicalize(f.root.path()).expect("test fixture");
     assert_eq!(

@@ -1142,17 +1142,25 @@ fn invalid_config_commands_leave_no_config_file() {
 fn binary_consumes_color_and_debug_options() {
     let fixture = Fixture::new();
     fs::write(fixture.root.path().join("sample.txt"), "needle\n").expect("source");
-    let output = fixture.success(&["--rg", "--color", "always", "--debug", "needle"]);
+    let output = fixture.success(&[
+        "--rg",
+        "--color",
+        "always",
+        "--debug",
+        "-H",
+        "needle",
+        "sample.txt",
+    ]);
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(!stdout.contains("Context"));
     assert!(stdout.contains("sample.txt"));
-    assert!(stdout.contains("1: \x1b[1;33mneedle\x1b[0m"));
+    assert!(stdout.contains("\x1b[31mneedle\x1b[0m"), "{stdout:?}");
     assert!(stdout.contains("\x1b["));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("Diagnostics:"));
-    let output = fixture.success(&["--rg", "--color", "never", "needle"]);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("DEBUG"));
+    let output = fixture.success(&["--rg", "--color", "never", "-H", "needle", "sample.txt"]);
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
-        "sample.txt\n  1: needle\n"
+        "sample.txt:needle\n"
     );
     let removed = fixture.run(&["--rg", "--human", "needle"]);
     assert!(!removed.status.success());

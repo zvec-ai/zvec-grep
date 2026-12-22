@@ -6,8 +6,8 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use ignore::{
-    Match,
+use ripgrep::ignore::{
+    self, Match,
     gitignore::{Gitignore, GitignoreBuilder},
 };
 use zg_host_native::{HostError, PathPolicy, RootSpec};
