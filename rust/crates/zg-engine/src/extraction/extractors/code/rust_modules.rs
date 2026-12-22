@@ -42,32 +42,39 @@ pub(super) fn has_path_override(module: Node<'_>, text: &str) -> bool {
 }
 
 fn has_path_attribute(module: Node<'_>, text: &str) -> bool {
-    let mut sibling = module.prev_named_sibling();
-    while let Some(item) = sibling {
-        match item.kind() {
-            "line_comment" | "block_comment" => {}
-            "attribute_item" => {
-                if item
-                    .named_child(0)
-                    .is_some_and(|attr| redirects_module(attr, text))
-                {
-                    return true;
-                }
-            }
-            _ => break,
-        }
-        sibling = item.prev_named_sibling();
+    if std::iter::successors(module.prev_named_sibling(), Node::prev_named_sibling)
+        .filter(|node| !node.is_extra())
+        .take_while(|node| node.kind() == "attribute_item")
+        .any(|item| redirects_module(item, text))
+    {
+        return true;
     }
-    false
+    // An inline module can also set its directory with #![path] inside the body.
+    module.child_by_field_name("body").is_some_and(|body| {
+        body.named_children(&mut body.walk())
+            .filter(|node| !node.is_extra())
+            .take_while(|node| node.kind() == "inner_attribute_item")
+            .any(|item| redirects_module(item, text))
+    })
 }
 
 // A cfg_attr may only add documentation or lint settings. Only a path
 // assignment in its attribute list can redirect a conventional file module.
-fn redirects_module(attr: Node<'_>, text: &str) -> bool {
+fn redirects_module(item: Node<'_>, text: &str) -> bool {
+    let Some(attr) = item
+        .named_children(&mut item.walk())
+        .find(|node| node.kind() == "attribute")
+    else {
+        return false;
+    };
     let Some(key) = attr.named_child(0) else {
         return false;
     };
-    match &text[key.byte_range()] {
+    let identifier = |node: Node<'_>| {
+        let name = &text[node.byte_range()];
+        name.strip_prefix("r#").unwrap_or(name)
+    };
+    match identifier(key) {
         "path" => true,
         "cfg_attr" => {
             let mut pending = vec![attr];
@@ -85,7 +92,7 @@ fn redirects_module(attr: Node<'_>, text: &str) -> bool {
                     in_attributes |= child.kind() == ",";
                     path = in_attributes
                         && child.kind() == "identifier"
-                        && &text[child.byte_range()] == "path";
+                        && identifier(child) == "path";
                 }
             }
             false

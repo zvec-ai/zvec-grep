@@ -438,15 +438,11 @@ async fn find_definition_keeps_cpp_scopes_and_go_constants_with_and_without_an_i
     Ok(())
 }
 
-#[tokio::test]
-async fn find_definition_resolves_declared_rust_modules_with_and_without_an_index() -> TestResult {
-    let temporary = tempdir()?;
-    let root = temporary.path();
+fn write_rust_module_fixture(root: &Path) -> std::io::Result<()> {
     let src = root.join("crates/demo/src");
-    fs::create_dir_all(src.join("api/store"))?;
-    fs::create_dir_all(src.join("inline"))?;
-    fs::create_dir_all(src.join("moved"))?;
-    fs::create_dir_all(src.join("elsewhere"))?;
+    for dir in ["api/store", "inline", "moved", "inner", "elsewhere"] {
+        fs::create_dir_all(src.join(dir))?;
+    }
     fs::write(
         src.join("lib.rs"),
         r#"
@@ -455,11 +451,24 @@ pub mod api;
 #[path = "actual.rs"]
 // A comment does not detach the attribute.
 pub mod redirected;
+#[ /* ownership */ path = "actual.rs"]
+mod commented;
+#[r#path = "actual.rs"]
+mod raw;
+#[cfg_attr(all(), r#path = "actual.rs")]
+mod raw_conditional;
 #[cfg_attr(test, cfg_attr(unix, path = "other.rs"))]
 mod conditional;
 #[path = "elsewhere"]
 mod moved { mod leaf; }
-mod inline { mod leaf; }
+mod inner {
+    #![allow(dead_code)]
+    // The path applies to the parent, not just its first item.
+    #![path = "elsewhere"]
+    fn unrelated() {}
+    mod leaf;
+}
+mod inline { #![allow(dead_code)] mod leaf; }
 mod orphan {}
 pub fn open() {}
 "#,
@@ -467,10 +476,17 @@ pub fn open() {}
     for file in [
         "actual.rs",
         "redirected.rs",
+        "commented.rs",
+        "raw.rs",
+        "raw_conditional.rs",
         "conditional.rs",
         "moved/leaf.rs",
+        "inner/leaf.rs",
         "elsewhere/leaf.rs",
         "other.rs",
+        "inline/leaf.rs",
+        "orphan.rs",
+        "missing.rs",
     ] {
         fs::write(src.join(file), "pub fn build() {}")?;
     }
@@ -478,10 +494,14 @@ pub fn open() {}
     fs::write(
         src.join("api/store/mod.rs"),
         "pub struct Client;\nimpl Client { pub fn build() {} }\n",
-    )?;
-    fs::write(src.join("inline/leaf.rs"), "pub fn build() {}\n")?;
-    fs::write(src.join("orphan.rs"), "pub fn build() {}\n")?;
-    fs::write(src.join("missing.rs"), "pub fn build() {}\n")?;
+    )
+}
+
+#[tokio::test]
+async fn find_definition_resolves_declared_rust_modules_with_and_without_an_index() -> TestResult {
+    let temporary = tempdir()?;
+    let root = temporary.path();
+    write_rust_module_fixture(root)?;
     let engine = ZvecGrep::new();
     let server = EmbeddingServer::start()?;
     for graph in [None, Some(false), Some(true)] {
@@ -505,6 +525,10 @@ pub fn open() {}
             ("inline.leaf.build", Some("inline/leaf.rs")),
             ("redirected", Some("lib.rs")),
             ("crate::redirected::build", None),
+            ("crate::commented::build", None),
+            ("crate::raw::build", None),
+            ("crate::raw_conditional::build", None),
+            ("crate::inner::leaf::build", None),
             ("conditional::build", None),
             ("moved::leaf::build", None),
             ("orphan::build", None),
