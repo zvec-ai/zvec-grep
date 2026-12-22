@@ -1,12 +1,12 @@
 //! Match Rust file modules from declarations without changing stored lexical scopes.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     path::{Path, PathBuf},
     sync::Arc,
 };
 
-use tree_sitter::{Node, Parser};
+use tree_sitter::Parser;
 
 use crate::{
     EngineResult,
@@ -105,6 +105,7 @@ impl RustModules {
                 .filter(|(_, (_, metadata))| {
                     metadata.language == Some(Language::Rust)
                         && metadata.symbol_type == Some(SymbolType::Module)
+                        && !metadata.has_rust_path_override
                         && metadata.symbol_name.as_deref() == Some(name)
                 })
                 .map(|(id, _)| id.clone())
@@ -194,81 +195,6 @@ pub(super) fn file_module<'a>(metadata: &CodeMetadata, scope: &'a str) -> Option
         scope.strip_prefix("crate::").unwrap_or(scope)
     };
     enclosing_module(scope, metadata.scope.as_deref().unwrap_or(""))
-}
-
-// A cfg_attr may only add documentation or lint settings. Only a path
-// assignment in its attribute list can redirect a conventional file module.
-fn redirects_module(attr: Node<'_>, text: &str) -> bool {
-    let Some(key) = attr.named_child(0) else {
-        return false;
-    };
-    match &text[key.byte_range()] {
-        "path" => true,
-        "cfg_attr" => {
-            let mut pending = vec![attr];
-            while let Some(node) = pending.pop() {
-                let mut cursor = node.walk();
-                let mut in_attributes = false;
-                let mut path = false;
-                for child in node.children(&mut cursor).filter(|child| !child.is_extra()) {
-                    if child.kind() == "token_tree" && (node == attr || in_attributes) {
-                        pending.push(child);
-                    }
-                    if path && child.kind() == "=" {
-                        return true;
-                    }
-                    in_attributes |= child.kind() == ",";
-                    path = in_attributes
-                        && child.kind() == "identifier"
-                        && &text[child.byte_range()] == "path";
-                }
-            }
-            false
-        }
-        _ => false,
-    }
-}
-
-// Inspect the complete parent file. Extracted mod items may omit their
-// preceding #[path] attributes, which change the file that a declaration owns.
-pub(super) fn source_modules(text: &str) -> EngineResult<HashSet<String>> {
-    let mut parser = Parser::new();
-    parser
-        .set_language(&tree_sitter_rust::LANGUAGE.into())
-        .expect("Rust grammar");
-    let tree = parser
-        .parse(text, None)
-        .ok_or_else(|| crate::EngineError::internal("Rust module parse failed"))?;
-    let mut modules = HashSet::new();
-    let mut pending = vec![(tree.root_node(), String::new())];
-    while let Some((parent, prefix)) = pending.pop() {
-        let mut cursor = parent.walk();
-        let mut redirected = false;
-        for node in parent.named_children(&mut cursor) {
-            match node.kind() {
-                "line_comment" | "block_comment" => continue,
-                "attribute_item" => {
-                    redirected |= node
-                        .named_child(0)
-                        .is_some_and(|attr| redirects_module(attr, text));
-                    continue;
-                }
-                "mod_item" if !redirected && !node.has_error() => {
-                    if let Some(name) = node.child_by_field_name("name") {
-                        let module = format!("{prefix}{}", &text[name.byte_range()]);
-                        if let Some(body) = node.child_by_field_name("body") {
-                            pending.push((body, format!("{module}::")));
-                        } else {
-                            modules.insert(module);
-                        }
-                    }
-                }
-                _ => {}
-            }
-            redirected = false;
-        }
-    }
-    Ok(modules)
 }
 
 fn enclosing_module<'a>(scope: &'a str, lexical_scope: &str) -> Option<&'a str> {

@@ -27,8 +27,8 @@ pub(crate) use types::TextSource;
 pub(crate) use embedding_input::vector_content_for_fragment;
 pub(crate) use embedding_input::{normalized_code_path, vector_content_for_fragment_with_path};
 
-// Code outlines.
-pub(crate) use extractors::code::code_outline;
+// Code outlines and file modules.
+pub(crate) use extractors::code::{code_outline, rust_file_modules};
 
 // File-local graphs and name resolution.
 pub(crate) use extractors::code::graph::FILE_SCOPE_INDEX;

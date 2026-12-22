@@ -2,8 +2,10 @@ mod adapter;
 mod csharp_preprocessor;
 pub(in crate::extraction) mod graph;
 mod outline;
+mod rust_modules;
 
 pub(crate) use outline::code_outline;
+pub(crate) use rust_modules::rust_file_modules;
 
 use tree_sitter::{Language, Node, Parser};
 
@@ -1091,7 +1093,7 @@ fn append_entity(
     overlap_chars: usize,
     output: &mut Vec<ExtractedEntity>,
 ) {
-    let metadata = code_entity_metadata(entity);
+    let metadata = code_entity_metadata(entity, source.text);
     let (content_max, content_overlap) = chunk_options_for_metadata_with_path(
         max_chars,
         overlap_chars,
@@ -1259,7 +1261,7 @@ fn has_searchable_text(text: &str) -> bool {
         .any(char::is_alphanumeric)
 }
 
-fn code_entity_metadata(entity: &CodeEntity<'_>) -> EntityMetadata {
+fn code_entity_metadata(entity: &CodeEntity<'_>, source: &str) -> EntityMetadata {
     // Java scopes join with dots — `CallHierarchy.Base::bar` is the language's
     // own qualified-member spelling, and relationship queries split the symbol
     // at the last `::` expecting exactly that scope spelling.
@@ -1279,6 +1281,9 @@ fn code_entity_metadata(entity: &CodeEntity<'_>) -> EntityMetadata {
         is_exported: entity.is_exported,
         is_declaration: entity.is_declaration,
         is_conditional: entity.is_conditional,
+        has_rust_path_override: entity.format == FileFormat::Rust
+            && entity.node.kind() == "mod_item"
+            && rust_modules::has_path_override(entity.node, source),
         package: entity.package.clone(),
         has_internal_linkage: entity.has_internal_linkage,
         declares_type: entity.declares_type,

@@ -445,10 +445,35 @@ async fn find_definition_resolves_declared_rust_modules_with_and_without_an_inde
     let src = root.join("crates/demo/src");
     fs::create_dir_all(src.join("api/store"))?;
     fs::create_dir_all(src.join("inline"))?;
+    fs::create_dir_all(src.join("moved"))?;
+    fs::create_dir_all(src.join("elsewhere"))?;
     fs::write(
         src.join("lib.rs"),
-        "#[cfg_attr(docsrs, doc(cfg(feature = \"parsing\")))]\npub mod api;\nmod inline { mod leaf; }\nmod orphan {}\npub fn open() {}\n",
+        r#"
+#[cfg_attr(docsrs, doc(cfg(feature = "parsing")))]
+pub mod api;
+#[path = "actual.rs"]
+// A comment does not detach the attribute.
+pub mod redirected;
+#[cfg_attr(test, cfg_attr(unix, path = "other.rs"))]
+mod conditional;
+#[path = "elsewhere"]
+mod moved { mod leaf; }
+mod inline { mod leaf; }
+mod orphan {}
+pub fn open() {}
+"#,
     )?;
+    for file in [
+        "actual.rs",
+        "redirected.rs",
+        "conditional.rs",
+        "moved/leaf.rs",
+        "elsewhere/leaf.rs",
+        "other.rs",
+    ] {
+        fs::write(src.join(file), "pub fn build() {}")?;
+    }
     fs::write(src.join("api.rs"), "pub fn build() {}\nmod store;\n")?;
     fs::write(
         src.join("api/store/mod.rs"),
@@ -459,10 +484,18 @@ async fn find_definition_resolves_declared_rust_modules_with_and_without_an_inde
     fs::write(src.join("missing.rs"), "pub fn build() {}\n")?;
     let engine = ZvecGrep::new();
     let server = EmbeddingServer::start()?;
-    for indexed in [false, true] {
-        if indexed {
+    for graph in [None, Some(false), Some(true)] {
+        if graph == Some(false) {
             configure_remote_model(root, server.address)?;
-            engine.index(index_options(root)).await?;
+        }
+        if graph.is_some() {
+            engine
+                .index(IndexOptions {
+                    graph_indexing: graph,
+                    rebuild: true,
+                    ..index_options(root)
+                })
+                .await?;
         }
         for (symbol, expected) in [
             ("api::build", Some("api.rs")),
@@ -470,6 +503,10 @@ async fn find_definition_resolves_declared_rust_modules_with_and_without_an_inde
             ("crate::open", Some("lib.rs")),
             ("crate::api::store::Client::build", Some("api/store/mod.rs")),
             ("inline.leaf.build", Some("inline/leaf.rs")),
+            ("redirected", Some("lib.rs")),
+            ("crate::redirected::build", None),
+            ("conditional::build", None),
+            ("moved::leaf::build", None),
             ("orphan::build", None),
             ("missing::build", None),
             ("wrong::api::build", None),
@@ -495,7 +532,7 @@ async fn find_definition_resolves_declared_rust_modules_with_and_without_an_inde
                 .map(|file| Path::new("crates/demo/src").join(file))
                 .into_iter()
                 .collect();
-            assert_eq!(paths, wanted, "{symbol}, indexed={indexed}");
+            assert_eq!(paths, wanted, "{symbol}, graph={graph:?}");
             assert!(!result.scan_incomplete);
         }
     }

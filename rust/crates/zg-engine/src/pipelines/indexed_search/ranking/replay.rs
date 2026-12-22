@@ -165,6 +165,7 @@ pub(super) fn snapshot_candidates(case: &Case) -> Vec<SearchHit> {
                 is_exported: false,
                 is_declaration: false,
                 is_conditional: false,
+                has_rust_path_override: false,
                 package: candidate.package.clone(),
                 has_internal_linkage: false,
                 declares_type: false,

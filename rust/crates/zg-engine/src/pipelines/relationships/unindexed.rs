@@ -10,7 +10,7 @@ use super::pipeline::{
     check_cancelled, compare_symbols, definition_rank, describe_symbol, dotted_symbol,
     matches_relative_cpp, matches_scope, split_symbol,
 };
-use super::rust_modules::{file_module, is_crate_root, source_modules};
+use super::rust_modules::{file_module, is_crate_root};
 use crate::{
     EngineError, EngineResult,
     api::{
@@ -20,7 +20,7 @@ use crate::{
         },
     },
     domain::{CodeMetadata, EntityMetadata, FileCategory, FileFormat},
-    extraction::{ChunkOptions, TextSource, extract},
+    extraction::{ChunkOptions, TextSource, extract, rust_file_modules},
     lexical::{
         LexicalSearchService,
         types::{LexicalMatch, LexicalOptions, LexicalSearchRequest},
@@ -243,7 +243,7 @@ impl SourceScan {
             }
         };
         if regular && let Some(text) = self.read(&path)? {
-            names = source_modules(&text)?;
+            names = rust_file_modules(&text)?;
         }
         let declared = names.contains(module);
         self.modules.insert(owner.to_owned(), names);
