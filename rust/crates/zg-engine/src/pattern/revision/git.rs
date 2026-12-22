@@ -3,11 +3,12 @@
 
 use std::{
     io::{self, BufRead, BufReader, BufWriter, Read, Seek, Write},
-    path::{Path, PathBuf},
+    ops::ControlFlow,
+    path::Path,
     process::{Command, Stdio},
 };
 
-use super::{LexicalMatch, RevisionQuery};
+use super::{File, RevisionQuery};
 use crate::{EngineError, EngineResult};
 use gix::bstr::ByteSlice;
 
@@ -95,23 +96,19 @@ fn regular_file(mode: &str) -> bool {
     matches!(mode, "100644" | "100755")
 }
 
-fn files(
-    root: &Path,
-    tree: &str,
-    query: &RevisionQuery<'_>,
-) -> EngineResult<Vec<(PathBuf, String)>> {
+pub(super) fn files(root: &Path, tree: &str, query: &RevisionQuery<'_>) -> EngineResult<Vec<File>> {
     validate_oid(tree)?;
     // Include trees only when explicit arguments need existence diagnostics.
-    let flags = if query.paths.is_empty() {
-        "-rz"
-    } else {
+    let flags = if query.needs_path_diagnostics() {
         "-rtz"
+    } else {
+        "-rz"
     };
     let listing = output(root, &["ls-tree", flags, "--full-tree", tree, "--"])?;
     parse_files(&listing, query)
 }
 
-fn parse_files(listing: &[u8], query: &RevisionQuery<'_>) -> EngineResult<Vec<(PathBuf, String)>> {
+fn parse_files(listing: &[u8], query: &RevisionQuery<'_>) -> EngineResult<Vec<File>> {
     let mut files = Vec::new();
     for row in listing.split_inclusive(|&b| b == 0) {
         let row = row.strip_suffix(b"\0").ok_or_else(invalid_output)?;
@@ -122,16 +119,16 @@ fn parse_files(listing: &[u8], query: &RevisionQuery<'_>) -> EngineResult<Vec<(P
         let meta = std::str::from_utf8(&row[..tab]).map_err(|_| invalid_output())?;
         let (mode, entry) = meta.split_once(' ').ok_or_else(invalid_output)?;
         let name = &row[tab + 1..];
-        if !query.paths.is_empty()
+        if query.needs_path_diagnostics()
             && let Ok(path) = name.to_path()
         {
             query.record_entry(path, mode == "040000");
         }
         if regular_file(mode) {
             let oid = entry.strip_prefix("blob ").ok_or_else(invalid_output)?;
-            validate_oid(oid)?;
+            let oid = gix::ObjectId::from_hex(oid.as_bytes()).map_err(|_| invalid_output())?;
             if let Some(path) = query.selected_path(name) {
-                files.push((path.to_owned(), oid.to_owned()));
+                files.push((path.to_owned(), oid));
             }
         }
     }
@@ -142,20 +139,19 @@ fn batch_io(error: &io::Error) -> EngineError {
     EngineError::from_io("failed to read Git object batch", error)
 }
 
-fn blobs(
+pub(super) fn blobs<E: From<EngineError>>(
     root: &Path,
-    files: &[(PathBuf, String)],
-    max_bytes: Option<u64>,
-    mut consume: impl FnMut(&Path, &[u8]) -> EngineResult<()>,
-) -> EngineResult<()> {
-    if files.is_empty() || max_bytes == Some(0) {
+    files: &[File],
+    max_bytes: impl Fn(&Path) -> Option<u64>,
+    mut consume: impl FnMut(&Path, &[u8]) -> Result<ControlFlow<()>, E>,
+) -> Result<(), E> {
+    if files.is_empty() {
         return Ok(());
     }
     // Spool just the object names so neither side can block writing a full pipe.
     // Reuse one buffer for all objects, including binary and empty blobs.
     let mut input = BufWriter::new(tempfile::tempfile().map_err(|e| batch_io(&e))?);
     for (_, id) in files {
-        validate_oid(id)?;
         writeln!(input, "{id}").map_err(|e| batch_io(&e))?;
     }
     input.rewind().map_err(|e| batch_io(&e))?;
@@ -174,22 +170,28 @@ fn blobs(
             header.clear();
             reader.read_line(&mut header).map_err(|e| batch_io(&e))?;
             let mut fields = header.split_ascii_whitespace();
-            if fields.next() != Some(id.as_str()) || fields.next() != Some("blob") {
-                return Err(EngineError::storage_failure(format!(
-                    "Git blob {id} is unavailable"
-                )));
+            if fields
+                .next()
+                .and_then(|s| gix::ObjectId::from_hex(s.as_bytes()).ok())
+                .as_ref()
+                != Some(id)
+                || fields.next() != Some("blob")
+            {
+                return Err(
+                    EngineError::storage_failure(format!("Git blob {id} is unavailable")).into(),
+                );
             }
             let len = fields
                 .next()
                 .and_then(|s| s.parse::<usize>().ok())
                 .ok_or_else(invalid_output)?;
-            if max_bytes.is_some_and(|limit| len as u64 > limit) {
+            if max_bytes(path).is_some_and(|limit| len as u64 > limit) {
                 // Discard this record, including its LF, without allocating a blob-sized buffer.
                 let bytes = len as u64 + 1;
                 let copied = io::copy(&mut reader.by_ref().take(bytes), &mut io::sink())
                     .map_err(|e| batch_io(&e))?;
                 if copied != bytes {
-                    return Err(invalid_output());
+                    return Err(invalid_output().into());
                 }
                 continue;
             }
@@ -203,46 +205,31 @@ fn blobs(
                 .read_exact(&mut delimiter)
                 .map_err(|e| batch_io(&e))?;
             if delimiter[0] != b'\n' {
-                return Err(invalid_output());
+                return Err(invalid_output().into());
             }
-            consume(path, &data)?;
+            if consume(path, &data)?.is_break() {
+                return Ok(ControlFlow::Break(()));
+            }
         }
-        Ok(())
+        Ok::<_, E>(ControlFlow::Continue(()))
     })();
-    if result.is_err() {
+    if !matches!(result, Ok(ControlFlow::Continue(()))) {
         let _ = child.kill();
     }
     let status = child.wait().map_err(|e| batch_io(&e))?;
-    result?;
-    if !status.success() {
-        return Err(EngineError::storage_failure(format!(
-            "git cat-file exited with {status}"
-        )));
+    if result?.is_continue() && !status.success() {
+        return Err(
+            EngineError::storage_failure(format!("git cat-file exited with {status}")).into(),
+        );
     }
     Ok(())
-}
-
-pub(super) fn search(
-    root: &Path,
-    tree: &str,
-    query: &RevisionQuery<'_>,
-) -> EngineResult<Vec<LexicalMatch>> {
-    let selected = files(root, tree, query)?;
-    let mut worker = query.worker();
-    let mut hits = Vec::new();
-    blobs(
-        root,
-        &selected,
-        query.request.options.max_file_size_bytes,
-        |path, data| query.scan(&mut worker, path, data, &mut hits),
-    )?;
-    Ok(hits)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lexical::LexicalSearchRequest;
+    use crate::pattern::{PatternSearchRequest, compile};
+    use std::path::PathBuf;
 
     #[test]
     fn rejects_object_names_that_could_change_the_batch_or_command() {
@@ -261,14 +248,15 @@ mod tests {
 
     #[test]
     fn fallback_checks_trees_and_links_before_selecting_files() -> EngineResult<()> {
-        let request = LexicalSearchRequest {
+        let request = PatternSearchRequest {
             paths: [".", "links/", "links/link", "sub", "sub/child", "file/"]
                 .map(Into::into)
                 .into(),
-            ..LexicalSearchRequest::default()
+            ..PatternSearchRequest::default()
         };
-        let query = RevisionQuery::new(Path::new("."), &request, &["needle".into()])?;
-        let oid = "a".repeat(40);
+        let plan = compile(Path::new("."), &request, 1)?;
+        let query = RevisionQuery::new(Path::new("."), &plan, Some(&request))?;
+        let oid = gix::ObjectId::from_hex(&[b'a'; 40]).expect("object ID");
         let listing = format!(
             "040000 tree {oid}\tlinks\0\
              120000 blob {oid}\tlinks/link\0\
@@ -287,9 +275,10 @@ mod tests {
 
     #[test]
     fn fallback_counts_only_unrepresentable_selected_paths() -> EngineResult<()> {
-        let mut request = LexicalSearchRequest::default();
-        let query = RevisionQuery::new(Path::new("."), &request, &["needle".into()])?;
-        let oid = "a".repeat(40);
+        let mut request = PatternSearchRequest::default();
+        let plan = compile(Path::new("."), &request, 1)?;
+        let query = RevisionQuery::new(Path::new("."), &plan, Some(&request))?;
+        let oid = gix::ObjectId::from_hex(&[b'a'; 40]).expect("object ID");
         let mut listing = format!("120000 blob {oid}\tlink").into_bytes();
         listing.extend_from_slice(b"\xff\0");
         listing.extend_from_slice(format!("160000 commit {oid}\tmodule").as_bytes());
@@ -298,7 +287,7 @@ mod tests {
         listing.extend_from_slice(format!("100644 blob {oid}\tfile").as_bytes());
         listing.extend_from_slice(b"\xff\0");
         let selected = parse_files(&listing, &query)?;
-        assert_eq!(selected[0], (PathBuf::from("a\tb.rs"), oid.clone()));
+        assert_eq!(selected[0], (PathBuf::from("a\tb.rs"), oid));
         #[cfg(unix)]
         {
             assert_eq!(selected.len(), 2);
@@ -311,7 +300,8 @@ mod tests {
             usize::from(cfg!(not(unix)))
         );
         request.options.globs.push("*.rs".into());
-        let query = RevisionQuery::new(Path::new("."), &request, &["needle".into()])?;
+        let plan = compile(Path::new("."), &request, 1)?;
+        let query = RevisionQuery::new(Path::new("."), &plan, Some(&request))?;
         assert_eq!(
             parse_files(&listing, &query)?,
             [(PathBuf::from("a\tb.rs"), oid)]
@@ -322,7 +312,7 @@ mod tests {
 
     #[test]
     fn fallback_checks_raw_directory_bytes_before_counting_skips() -> EngineResult<()> {
-        let oid = "a".repeat(40);
+        let oid = gix::ObjectId::from_hex(&[b'a'; 40]).expect("object ID");
         let dir = "src/a\u{fffd}";
         let mut listing = format!("100644 blob {oid}\t{dir}/ok.rs\0").into_bytes();
         listing.extend_from_slice(format!("100644 blob {oid}\tsrc/a").as_bytes());
@@ -333,15 +323,16 @@ mod tests {
         let requested = PathBuf::from(format!("{dir}/"));
         // With both roots, the raw sibling is below src/ but exceeds its depth limit.
         for paths in [vec![requested.clone()], vec!["src/".into(), requested]] {
-            let mut request = LexicalSearchRequest {
+            let mut request = PatternSearchRequest {
                 paths,
-                ..LexicalSearchRequest::default()
+                ..PatternSearchRequest::default()
             };
             request.options.max_depth = Some(1);
-            let query = RevisionQuery::new(Path::new("."), &request, &["needle".into()])?;
+            let plan = compile(Path::new("."), &request, 1)?;
+            let query = RevisionQuery::new(Path::new("."), &plan, Some(&request))?;
             assert_eq!(
                 parse_files(&listing, &query)?,
-                [(PathBuf::from(format!("{dir}/ok.rs")), oid.clone())]
+                [(PathBuf::from(format!("{dir}/ok.rs")), oid)]
             );
             assert_eq!(
                 query
@@ -396,21 +387,43 @@ mod tests {
         run(&["add", "-A"])?;
         run(&["commit", "-qm", "head"])?;
         let b = resolve(root, "HEAD")?;
-        let request = LexicalSearchRequest::default();
-        let query = RevisionQuery::new(root, &request, &["needle".into()])?;
+        let request = PatternSearchRequest::default();
+        let plan = compile(root, &request, 1)?;
+        let query = RevisionQuery::new(root, &plan, Some(&request))?;
         let paths = files(root, &a, &query)?;
         let mut bytes = Vec::new();
-        blobs(root, &paths, None, |_, blob| {
-            bytes.push(blob.to_vec());
-            Ok(())
-        })?;
+        blobs::<EngineError>(
+            root,
+            &paths,
+            |_| None,
+            |_, blob| {
+                bytes.push(blob.to_vec());
+                Ok(ControlFlow::Continue(()))
+            },
+        )?;
         assert_eq!(bytes, [b"old\0bytes".to_vec(), vec![]]);
         let mut small = Vec::new();
-        blobs(root, &paths, Some(1), |path, _| {
-            small.push(path.to_owned());
-            Ok(())
-        })?;
+        blobs::<EngineError>(
+            root,
+            &paths,
+            |_| Some(1),
+            |path, _| {
+                small.push(path.to_owned());
+                Ok(ControlFlow::Continue(()))
+            },
+        )?;
         assert_eq!(small, [Path::new("d")]);
+        let mut visited = 0;
+        blobs::<EngineError>(
+            root,
+            &paths,
+            |_| None,
+            |_, _| {
+                visited += 1;
+                Ok(ControlFlow::Break(()))
+            },
+        )?;
+        assert_eq!(visited, 1);
         assert_ne!(a, b);
         assert_eq!(
             files(root, &b, &query)?

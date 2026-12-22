@@ -11,11 +11,14 @@ fn unindexed_workspace_searches_pdf_raw_bytes_and_ordinary_text() -> Result<(), 
         Command::new(env!("CARGO_BIN_EXE_zg"))
             .current_dir(root.path())
             .env("ZVEC_GREP_HOME", home.path())
-            .args(["--mode", "direct", "--color", "never"])
+            .env_remove("RIPGREP_CONFIG_PATH")
             .args(args)
             .output()
     };
-    for args in [vec!["--rg", "-F", "recovery", "."], vec!["missing.go"]] {
+    for args in [
+        vec!["--rg", "-F", "recovery", "."],
+        vec!["--mode", "direct", "--color", "never", "missing.go"],
+    ] {
         let output = run(&args)?;
         assert!(output.status.success(), "{output:?}");
         let stdout = String::from_utf8(output.stdout)?;
@@ -31,10 +34,7 @@ fn unindexed_workspace_searches_pdf_raw_bytes_and_ordinary_text() -> Result<(), 
     assert!(output.status.success(), "{output:?}");
     let stdout = String::from_utf8(output.stdout)?;
     let stderr = String::from_utf8(output.stderr)?;
-    assert!(
-        stdout.contains("raw.pdf") && stdout.contains("recovery"),
-        "{stdout}"
-    );
+    assert_eq!(stdout, "recovery missing.go\n");
     assert!(!stderr.contains("Warning:"), "{stderr}");
     fs::write(
         root.path().join("binary.pdf"),
@@ -42,10 +42,10 @@ fn unindexed_workspace_searches_pdf_raw_bytes_and_ordinary_text() -> Result<(), 
     )?;
     let output = run(&["--rg", "-F", "binary-needle", "binary.pdf"])?;
     assert!(output.status.success(), "{output:?}");
-    assert_eq!(String::from_utf8(output.stdout)?.trim(), "No matches.");
+    assert!(String::from_utf8(output.stdout)?.starts_with("binary file matches"));
     let output = run(&["--rg", "-a", "-F", "binary-needle", "binary.pdf"])?;
     assert!(output.status.success(), "{output:?}");
-    assert!(String::from_utf8(output.stdout)?.contains("binary-needle"));
+    assert_eq!(output.stdout, b"\0binary-needle\n");
     assert!(!root.path().join(".zvec-grep").exists());
     Ok(())
 }
@@ -57,13 +57,17 @@ fn unreadable_index_warns_without_blocking_raw_pdf_search() -> Result<(), Box<dy
     fs::create_dir(root.path().join(".zvec-grep"))?;
     fs::write(root.path().join(".zvec-grep/manifest.json"), "not json")?;
     fs::write(root.path().join("raw.pdf"), "%PDF-1.7\nrecovery")?;
-    let output = Command::new(env!("CARGO_BIN_EXE_zg"))
-        .current_dir(root.path())
-        .env("ZVEC_GREP_HOME", home.path())
-        .args([
-            "--mode", "direct", "--color", "never", "--rg", "-F", "recovery",
-        ])
-        .output()?;
+    fs::write(root.path().join("other.pdf"), "%PDF-1.7\nrecovery")?;
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_zg"))
+            .current_dir(root.path())
+            .env("ZVEC_GREP_HOME", home.path())
+            .env_remove("RIPGREP_CONFIG_PATH")
+            .arg("--rg")
+            .args(args)
+            .output()
+    };
+    let output = run(&["-F", "recovery", "."])?;
     assert!(output.status.success(), "{output:?}");
     let stdout = String::from_utf8(output.stdout)?;
     let stderr = String::from_utf8(output.stderr)?;
@@ -72,11 +76,25 @@ fn unreadable_index_warns_without_blocking_raw_pdf_search() -> Result<(), Box<dy
         "{stdout}"
     );
     assert!(!stdout.to_lowercase().contains("pages:"), "{stdout}");
-    assert!(
-        stderr.contains("Warning: Cannot read extraction index"),
+    assert!(stdout.contains("other.pdf"), "{stdout}");
+    assert_eq!(
+        stderr
+            .matches("Warning: Cannot read extraction index")
+            .count(),
+        1,
         "{stderr}"
     );
     assert!(stderr.contains("manifest"), "{stderr}");
     assert!(!stderr.contains("possibly_stale"), "{stderr}");
+
+    let silent = run(&["--no-messages", "recovery", "raw.pdf"])?;
+    assert!(silent.status.success(), "{silent:?}");
+    assert_eq!(silent.stdout, b"recovery\n");
+    assert!(silent.stderr.is_empty(), "{silent:?}");
+
+    let files = run(&["--files", "."])?;
+    assert!(files.status.success(), "{files:?}");
+    assert!(files.stderr.is_empty(), "{files:?}");
+    assert_eq!(fs::read_dir(root.path().join(".zvec-grep"))?.count(), 1);
     Ok(())
 }
