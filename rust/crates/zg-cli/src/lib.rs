@@ -2188,7 +2188,7 @@ mod tests {
     fn rg_separator_pattern_does_not_hide_following_options_or_literal_paths() {
         for option in ["-e", "-Fe", "--regexp"] {
             for literal_path in [false, true] {
-                let mut arguments = vec!["zg", "--rg", option, "--", "--limit", "3"];
+                let mut arguments = vec!["zg", "--rg", option, "--", "-m", "3"];
                 if literal_path {
                     arguments.extend(["--", "--human"]);
                 }

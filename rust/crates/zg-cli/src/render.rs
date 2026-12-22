@@ -595,8 +595,7 @@ At a Git repository root, use --rev <rev> to search regular files tracked
 at a commit without changing the working tree. Paths, globs and file types
 narrow the search. Use --rev with --files to list paths as REV:path.
 Use --modified-after and --modified-before for working files only.
-Use -m for a per-file limit or --limit for a global limit. The global
-limit uses one worker and cannot be combined with --files.
+Use -m/--max-count to limit matches per file.
 
 Environment:
   ZVEC_GREP_MODE         Default client mode: direct, server, or auto

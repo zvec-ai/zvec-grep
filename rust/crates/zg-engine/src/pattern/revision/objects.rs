@@ -87,7 +87,9 @@ fn select(
         let Some((mode, oid)) = lookup(repo, id, path)? else {
             continue;
         };
-        query.record_entry(path, mode.is_tree());
+        if query.needs_path_diagnostics() {
+            query.record_entry(path, mode.is_tree());
+        }
         let name =
             gix::path::to_unix_separators_on_windows(path.as_os_str().as_encoded_bytes().as_bstr());
         if mode.is_tree() {

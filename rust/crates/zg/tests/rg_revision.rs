@@ -2,6 +2,7 @@
 
 use std::{
     error::Error,
+    fmt::Write,
     fs,
     process::{Command, Output},
 };
@@ -209,14 +210,13 @@ fn parallel_queries_keep_git_order_per_file_limits_and_unique_paths() -> Result<
     fs::write(root.join("src/ignored.go"), "Needle ignored\n")?;
     fs::write(root.join("outside.rs"), "Needle outside\n")?;
     // The sibling deep.rs sorts before deep/ by Git tree byte order.
-    let mut rows = vec![String::from("HEAD:src/deep.rs:Needle first\n")];
+    let mut expected = String::from("HEAD:src/deep.rs:Needle first\n");
     for i in 0..129 {
         let name = format!("src/deep/{i:03}.rs");
         fs::write(root.join(&name), format!("Needle {i}\nneedle more\n"))?;
-        rows.push(format!("HEAD:{name}:Needle {i}\n"));
+        writeln!(expected, "HEAD:{name}:Needle {i}")?;
     }
     repo.commit("paths");
-    let expected = rows.concat();
     for (mode, threads) in [("direct", "-j1"), ("server", "-j4")] {
         let output = repo
             .zg(mode)
@@ -236,17 +236,6 @@ fn parallel_queries_keep_git_order_per_file_limits_and_unique_paths() -> Result<
             .output()?;
         assert!(output.status.success(), "{output:?}");
         assert_eq!(String::from_utf8(output.stdout)?, expected);
-        // A global budget spans blobs, even when -m resets and -j requests parallelism.
-        assert_eq!(
-            repo.search(
-                mode,
-                "HEAD",
-                &[
-                    threads, "-i", "-m1", "--limit", "2", "-g", "*.rs", "needle", "src"
-                ]
-            ),
-            rows[..2].concat()
-        );
     }
     Ok(())
 }
@@ -283,10 +272,6 @@ fn suffix_filters_respect_hidden_files_glob_rules_and_depth() -> Result<(), Box<
     }
     assert!(
         repo.search_status("direct", "HEAD", &["--max-filesize", "0", "needle"], 1)
-            .is_empty()
-    );
-    assert!(
-        repo.search_status("direct", "HEAD", &["needle", "src/lib.rs/"], 2)
             .is_empty()
     );
     Ok(())
@@ -344,7 +329,7 @@ fn directory_exclusions_start_below_each_explicit_search_path() -> Result<(), Bo
 }
 
 #[test]
-fn revision_paths_observe_entries_even_without_searchable_files() -> Result<(), Box<dyn Error>> {
+fn absent_paths_never_hide_matches_or_search_the_checkout() -> Result<(), Box<dyn Error>> {
     let repo = Repo::new();
     fs::write(repo.root.path().join("file"), "needle\n")?;
     repo.commit("base");
@@ -358,28 +343,22 @@ fn revision_paths_observe_entries_even_without_searchable_files() -> Result<(), 
     }
     repo.git(&["commit", "-qm", "links only"]);
 
-    for paths in [
-        &["links", "modules"][..],
-        &[".", "links", "modules", "links/link", "modules/sub"],
-    ] {
-        let output = repo
-            .zg("direct")
-            .args(["--rev", "HEAD", "-g", "*.rs", "needle", "--"])
-            .args(paths)
-            .output()?;
-        assert_eq!(output.status.code(), Some(1), "{output:?}");
-        assert!(output.stdout.is_empty());
-        assert!(output.stderr.is_empty());
-        for missing in ["missing", "modules/sub/child", "file/"] {
+    fs::write(repo.root.path().join("missing"), "needle in checkout\n")?;
+
+    for (selector, expected) in [("needle", "HEAD:file:needle\n"), ("--files", "HEAD:file\n")] {
+        for (paths, status, stdout) in [
+            (&["file", "missing"][..], 0, expected),
+            (&["missing", "modules/sub/child", "file/"], 1, ""),
+            (&["links", "modules", "links/link", "modules/sub"], 1, ""),
+        ] {
             let output = repo
                 .zg("direct")
-                .args(["--rev", "HEAD", "needle", "--"])
+                .args(["--rev", "HEAD", selector, "--"])
                 .args(paths)
-                .arg(missing)
                 .output()?;
-            assert_eq!(output.status.code(), Some(2), "{output:?}");
-            assert!(output.stdout.is_empty());
-            assert!(String::from_utf8_lossy(&output.stderr).contains(missing));
+            assert_eq!(output.status.code(), Some(status), "{output:?}");
+            assert_eq!(output.stdout, stdout.as_bytes());
+            assert!(output.stderr.is_empty(), "{output:?}");
         }
     }
     Ok(())
@@ -545,10 +524,6 @@ fn snapshot_skips_binary_files_links_and_submodules_and_supports_explicit_encodi
     assert_eq!(
         repo.search("direct", "HEAD", &["-al", "needle"]),
         "HEAD:binary\n"
-    );
-    assert!(
-        repo.search_status("direct", "HEAD", &["needle", "submodule/missing"], 2)
-            .is_empty()
     );
     Ok(())
 }

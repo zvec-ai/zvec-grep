@@ -56,6 +56,10 @@ impl<'a> RevisionQuery<'a> {
         })
     }
 
+    fn needs_path_diagnostics(&self) -> bool {
+        self.request.is_some() && !self.paths.is_empty()
+    }
+
     fn record_entry(&self, path: &Path, is_tree: bool) {
         for (prefix, directory, found) in &self.paths {
             if path == prefix && (!directory || is_tree) {
@@ -168,13 +172,6 @@ pub(super) fn print(plan: &ripgrep::Plan, root: &Path) -> anyhow::Result<bool> {
     let revision = plan.revision().expect("revision plan");
     let query = RevisionQuery::new(root, plan, None)?;
     let snapshot = objects::Snapshot::open(root, revision, &query)?;
-    for (path, (_, _, found)) in query.selection.paths.iter().zip(&query.paths) {
-        anyhow::ensure!(
-            found.load(Ordering::Relaxed),
-            "path not found in {revision}: {}",
-            path.display()
-        );
-    }
     let skipped = query.skipped_non_utf8_paths.load(Ordering::Relaxed);
     if skipped != 0 {
         ripgrep::message(format_args!(

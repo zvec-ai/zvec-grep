@@ -93,20 +93,13 @@ fn help_flags_select_single_known_topics_without_search_warnings() {
 #[test]
 fn literal_flags_and_command_words_do_not_warn_or_run_actions() {
     let root = tempfile::tempdir().expect("workspace");
-    std::fs::write(
-        root.path().join("source.txt"),
-        "query\n--index\n--human\n--help\n--mode\n--rg\n--rev\n--limit\n--\n",
-    )
-    .expect("fixture");
-    for word in [
-        "query", "--index", "--human", "--help", "--mode", "--rg", "--rev", "--limit", "--",
-    ] {
-        for pattern_option in ["--", "-e", "-Fe", "--regexp"] {
-            let mut arguments = vec!["--rg", "-H", pattern_option, word, "source.txt"];
-            if pattern_option != "--" {
-                arguments.extend(["--limit", "3"]);
-            }
-            let output = run(root.path(), &arguments);
+    let words = [
+        "query", "--index", "--human", "--help", "--mode", "--rg", "--rev", "-m", "--",
+    ];
+    std::fs::write(root.path().join("source.txt"), words.join("\n")).expect("fixture");
+    for word in words {
+        for option in ["--", "-e", "-Fe", "--regexp"] {
+            let output = run(root.path(), &["--rg", "-H", option, word, "source.txt"]);
             let stderr = String::from_utf8_lossy(&output.stderr);
             let stdout = String::from_utf8_lossy(&output.stdout);
             assert!(output.status.success(), "{word}: {stderr}");
@@ -127,7 +120,7 @@ fn native_rg_reports_invalid_extensions_and_index_only_options() {
         vec!["--rev=--help", "needle"],
         vec!["--rev", "HEAD", "--rev", "main", "needle"],
         vec!["--mode", "invalid", "needle"],
-        vec!["--limit", "0", "needle"],
+        vec!["--limit", "1", "needle"],
         vec![
             "--modified-after",
             "2000",
@@ -135,7 +128,6 @@ fn native_rg_reports_invalid_extensions_and_index_only_options() {
             "1000",
             "needle",
         ],
-        vec!["--files", "--limit", "1"],
         vec!["--files", "--hybrid", "query"],
         vec!["--files", "--refresh", "wait"],
         vec!["--files", "--check-workspace"],

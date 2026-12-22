@@ -18,11 +18,15 @@ A revision is resolved once per call. Pin a full commit ID across calls when a
 branch might move. gix reads local objects in process for full commit IDs.
 Named revisions, abbreviations and tags use `git rev-parse` to resolve the
 tree. If gix cannot open the repository, Git can supply the tree and blobs via
-`ls-tree` and `cat-file`. Missing objects and invalid revisions fail the
-query. A revision search never substitutes working-tree files for Git blobs.
+`ls-tree` and `cat-file`. A revision search never substitutes working-tree
+files for Git blobs.
 
-Use repository-relative paths to select files and directories. Search and
-`--files` label each path as `REV:path`. Use `--files -0` for NUL-delimited
+Use repository-relative paths to select files and directories. As with
+`git grep <pattern> <rev> -- <paths>`, paths absent from the tree are ignored.
+Search and `--files` exit with 0 for matches and 1 for no matches. Invalid
+revisions, paths outside the repository and object read errors exit with 2.
+
+Both modes label paths as `REV:path`. Use `--files -0` for NUL-delimited
 paths or `--json` for structured matches. On Unix, ripgrep preserves raw
 filename bytes. Other platforms report skipped unrepresentable paths.
 
@@ -33,9 +37,8 @@ modification times, `--pre` and compressed search require working files.
 Revision searches support ascending path order. `--rev --files` does not
 accept `--max-filesize`.
 
-Matches are printed in Git path order. Use `-j` to limit search threads,
-`-m` for a per-file limit, or `--limit` for a global bound. The global bound
-uses one worker to avoid reading past the last requested match.
+Matches are printed in Git path order. Use `-j` to limit search threads
+and `-m` to limit matches per file.
 
 ## Regression tests
 

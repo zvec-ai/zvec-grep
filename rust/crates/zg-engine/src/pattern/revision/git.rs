@@ -99,10 +99,10 @@ fn regular_file(mode: &str) -> bool {
 pub(super) fn files(root: &Path, tree: &str, query: &RevisionQuery<'_>) -> EngineResult<Vec<File>> {
     validate_oid(tree)?;
     // Include trees only when explicit arguments need existence diagnostics.
-    let flags = if query.paths.is_empty() {
-        "-rz"
-    } else {
+    let flags = if query.needs_path_diagnostics() {
         "-rtz"
+    } else {
+        "-rz"
     };
     let listing = output(root, &["ls-tree", flags, "--full-tree", tree, "--"])?;
     parse_files(&listing, query)
@@ -119,7 +119,7 @@ fn parse_files(listing: &[u8], query: &RevisionQuery<'_>) -> EngineResult<Vec<Fi
         let meta = std::str::from_utf8(&row[..tab]).map_err(|_| invalid_output())?;
         let (mode, entry) = meta.split_once(' ').ok_or_else(invalid_output)?;
         let name = &row[tab + 1..];
-        if !query.paths.is_empty()
+        if query.needs_path_diagnostics()
             && let Ok(path) = name.to_path()
         {
             query.record_entry(path, mode == "040000");

@@ -40,31 +40,7 @@ fn native_rg_propagates_miss_and_error_status() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn global_limit_counts_selected_files_for_negative_path_output() -> Result<(), Box<dyn Error>> {
-    let root = TempDir::new()?;
-    for (name, body) in [("a", "needle"), ("b", "other"), ("c", "other")] {
-        fs::write(root.path().join(name), body)?;
-    }
-    let output = Command::new(env!("CARGO_BIN_EXE_zg"))
-        .current_dir(root.path())
-        .args([
-            "--rg",
-            "--no-config",
-            "--limit=1",
-            "--files-without-match",
-            "needle",
-            "a",
-            "b",
-            "c",
-        ])
-        .output()?;
-    assert!(output.status.success(), "{output:?}");
-    assert_eq!(output.stdout, b"b\n");
-    Ok(())
-}
-
-#[test]
-fn global_limit_applies_across_files_with_rg_config() -> Result<(), Box<dyn Error>> {
+fn native_rg_applies_config_and_max_count_per_file() -> Result<(), Box<dyn Error>> {
     let root = TempDir::new()?;
     fs::write(root.path().join("a"), "NEEDLE\nneedle\n")?;
     fs::write(root.path().join("b"), "needle\n")?;
@@ -73,10 +49,10 @@ fn global_limit_applies_across_files_with_rg_config() -> Result<(), Box<dyn Erro
     let output = Command::new(env!("CARGO_BIN_EXE_zg"))
         .current_dir(root.path())
         .env("RIPGREP_CONFIG_PATH", config)
-        .args(["--rg", "-j1", "--limit", "1", "needle", "a", "b"])
+        .args(["--rg", "-j1", "-m1", "needle", "a", "b"])
         .output()?;
     assert!(output.status.success(), "{output:?}");
-    assert_eq!(output.stdout, b"a:1:NEEDLE\n");
+    assert_eq!(output.stdout, b"a:1:NEEDLE\nb:1:needle\n");
     Ok(())
 }
 
