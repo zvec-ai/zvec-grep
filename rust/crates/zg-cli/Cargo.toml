@@ -8,11 +8,10 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
-chrono.workspace = true
 clap.workspace = true
 crossterm = { workspace = true, features = ["bracketed-paste"] }
-grep.workspace = true
 hex = "0.4.3"
+ripgrep.workspace = true
 # Configuration objects can contain first-match rules whose order must survive edits.
 serde_json = { workspace = true, features = ["preserve_order"] }
 serde = { workspace = true, features = ["derive"] }

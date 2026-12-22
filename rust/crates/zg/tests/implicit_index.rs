@@ -185,16 +185,12 @@ fn status_shows_only_four_fields_and_respects_explicit_color_policy() {
         .lines()
         .filter_map(|line| line.strip_prefix("  "))
         .filter(|line| !line.starts_with(' '))
-        .filter_map(|line| line.split_whitespace().next())
+        .filter_map(|line| line.get(..12).map(str::trim_end))
         .collect::<Vec<_>>();
-    assert_eq!(fields, ["Coverage", "Embedding", "FTS", "Storage"]);
+    assert_eq!(fields, ["Coverage", "Embedding", "FTS", "Index dir"]);
     assert!(plain.contains("  Embedding   Not configured\n"), "{plain}");
     assert!(plain.contains("  FTS         Not configured\n"), "{plain}");
-    let storage = std::path::Path::new(".zvec-grep").join("index");
-    assert!(
-        plain.contains(&format!("\n  Storage     {}", storage.display())),
-        "{plain}"
-    );
+    assert!(plain.contains("\n  Index dir   .zvec-grep\n"), "{plain}");
     assert!(!plain.contains("\u{1b}["), "{plain}");
     assert!(!plain.contains("Root:"), "{plain}");
     assert!(!plain.contains("Index path:"), "{plain}");
@@ -213,11 +209,11 @@ fn status_shows_only_four_fields_and_respects_explicit_color_policy() {
     let colored = run("always", true);
     assert!(colored.contains("index not configured"), "{colored:?}");
     assert!(
-        colored.contains(&format!("\u{1b}[36m{}\u{1b}[0m", storage.display())),
+        colored.contains("\u{1b}[36m.zvec-grep\u{1b}[0m"),
         "{colored:?}"
     );
     assert!(
-        colored.contains("\u{1b}[2mStorage     \u{1b}[0m"),
+        colored.contains("\u{1b}[2mIndex dir   \u{1b}[0m"),
         "{colored:?}"
     );
     assert!(
@@ -412,7 +408,7 @@ fn closed_stdout_preserves_success_and_readiness_errors() {
 }
 
 #[test]
-fn partial_stdout_consumption_keeps_query_successful() {
+fn rg_broken_pipe_during_the_first_file_is_silent() {
     let fixture = Fixture::new();
     fs::write(
         fixture.root.path().join("source.txt"),
@@ -420,7 +416,7 @@ fn partial_stdout_consumption_keeps_query_successful() {
     )
     .expect("large search fixture");
     let mut child = fixture
-        .command(&["--rg", "needle", "source.txt", "--mode", "direct"])
+        .command(&["--rg", "-H", "needle", "source.txt", "--mode", "direct"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -431,7 +427,9 @@ fn partial_stdout_consumption_keeps_query_successful() {
     assert!(String::from_utf8_lossy(&prefix).contains("source.txt"));
     drop(stdout);
     let output = child.wait_with_output().expect("query completion");
-    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    // rg 16 only records a match after the file has finished printing.
+    // A closed pipe interrupts this file before any result is recorded.
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
     assert!(output.stderr.is_empty(), "{output:?}");
 }
 
@@ -960,17 +958,43 @@ fn workspace_checks_follow_the_selected_transport() {
     assert_eq!(checked.stderr, reconciled.stderr);
 }
 
-#[test]
-fn online_workspace_check_detects_scan_rules_changed_by_direct_indexing() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn waited_refresh_repairs_scan_rules_changed_by_direct_indexing() {
+    check_scan_rule_repair("wait").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn background_refresh_repairs_scan_rules_changed_by_direct_indexing() {
+    check_scan_rule_repair("background").await;
+}
+
+async fn check_scan_rule_repair(refresh: &str) {
     let mut fixture = Fixture::new();
+    let embedding = GatedEmbedding::start().await;
     let hidden = fixture.root.path().join(".hidden");
     fs::create_dir(&hidden).expect("existing hidden directory");
+    fixture.success(&[
+        "--auth",
+        "grant",
+        "--capability",
+        "embedding",
+        "--scope",
+        "workspace",
+        "--embedding",
+        "qwen/text-embedding-v4",
+        "--endpoint",
+        &embedding.endpoint,
+    ]);
     fixture.success(&[
         "--index",
         "--mode",
         "direct",
         "--embedding",
-        "local/potion-code-16m-v2",
+        "qwen/text-embedding-v4",
+        "--endpoint",
+        &embedding.endpoint,
+        "--api-key",
+        "local-test-key",
     ]);
     fixture.start_server();
     let check = |mode, refresh| {
@@ -993,6 +1017,39 @@ fn online_workspace_check_detects_scan_rules_changed_by_direct_indexing() {
         assert_eq!(result.stdout, b"No matches.\n");
         assert_eq!(result.stderr, b"status: possibly_stale\n");
     }
+    let wait_for_hit = |name: &str| {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let result = fixture.success(&check("auto", "off"));
+            if String::from_utf8_lossy(&result.stdout).contains(name)
+                && result.stderr == b"status: fresh\n"
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{result:?}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let result = fixture.success(&check("server", refresh));
+    if refresh == "wait" {
+        assert!(
+            String::from_utf8_lossy(&result.stdout).contains("new.txt"),
+            "{result:?}"
+        );
+        assert_eq!(result.stderr, b"status: fresh\n");
+    } else {
+        assert_eq!(result.stdout, b"No matches.\n");
+        assert_eq!(result.stderr, b"status: possibly_stale\n");
+        wait_for_hit("new.txt");
+    }
+
+    // The initial repair is complete. Only an event from the new watcher can add this file.
+    fs::write(hidden.join("later.txt"), "needle").expect("new hidden file");
+    wait_for_hit("later.txt");
+    fixture.success(&["--index", "--mode", "direct", "--reset-paths"]);
+    let narrowed = fixture.success(&check("server", "wait"));
+    assert_eq!(narrowed.stdout, b"No matches.\n");
+    assert_eq!(narrowed.stderr, b"status: fresh\n");
 }
 
 #[test]
@@ -1336,15 +1393,14 @@ fn disabled_workspace_is_not_rebuilt_from_a_nested_query_directory() {
 fn rg_never_inspects_or_builds_an_index_even_in_server_mode() {
     let fixture = Fixture::new();
     for mode in ["direct", "auto", "server"] {
-        // Invalid model defaults and an absent daemon must not affect managed rg.
-        let output = success(
-            fixture
-                .command(&["--mode", mode, "--color", "never", "--rg", "needle", "."])
-                .env("ZVEC_GREP_EMBEDDING", "unsupported/model")
-                .output()
-                .expect("rg query"),
-        );
-        assert_eq!(String::from_utf8_lossy(&output.stdout), "No matches.\n");
+        // Invalid model defaults and an absent daemon must not affect local rg.
+        let output = fixture
+            .command(&["--mode", mode, "--color", "never", "--rg", "needle", "."])
+            .env("ZVEC_GREP_EMBEDDING", "unsupported/model")
+            .output()
+            .expect("rg query");
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
         assert!(!String::from_utf8_lossy(&output.stderr).contains("No index found"));
         assert!(!fixture.root.path().join(".zvec-grep").exists());
     }

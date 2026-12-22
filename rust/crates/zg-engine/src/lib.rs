@@ -11,8 +11,8 @@ mod domain;
 mod error;
 mod extraction;
 mod file_selection;
-mod lexical;
 mod models;
+mod pattern;
 mod pipelines;
 mod service;
 mod storage;
@@ -23,7 +23,7 @@ use api::{
     context::{ContextOptions, ContextResult},
     files::{FilesOptions, FilesResult},
     index::{IndexOptions, IndexResult},
-    info::{InfoOptions, InfoResult},
+    info::{DropResult, InfoOptions, InfoResult},
     paths::{PathLookupResult, PathsOptions, PathsResult},
     relationships::{Direction, GraphEdgeKind, RelationshipOptions, RelationshipResult},
 };
@@ -65,9 +65,16 @@ impl ZvecGrep {
             .map_err(|error| error.report_here())
     }
 
+    /// Run the process-level rg interface once, before starting a logger or runtime.
+    /// Use [`Self::context`] with `rg` enabled for structured results.
+    #[must_use]
+    pub fn run_pattern_cli(args: &[std::ffi::OsString]) -> std::process::ExitCode {
+        pattern::run_cli(args)
+    }
+
     /// Enumerates current files without reading source contents or opening an index.
     pub async fn files(&self, options: FilesOptions) -> EngineResult<FilesResult> {
-        lexical::files::list(options)
+        pattern::files::list(options)
             .await
             .map_err(|error| error.report_here())
     }
@@ -220,7 +227,7 @@ impl ZvecGrep {
         })
     }
 
-    pub async fn drop_index(&self, options: InfoOptions) -> EngineResult<bool> {
+    pub async fn drop_index(&self, options: InfoOptions) -> EngineResult<DropResult> {
         self.service
             .drop_index(options)
             .await
@@ -268,6 +275,9 @@ impl Default for ZvecGrep {
         Self::new()
     }
 }
+
+/// Shared storage location resolution and registration for execution adapters.
+pub use workspace::location as workspace_location;
 
 #[cfg(test)]
 mod tests {

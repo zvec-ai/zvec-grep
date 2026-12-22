@@ -58,6 +58,7 @@ pub fn write_warning(
 pub fn write_index_incompatible_error(
     mut writer: impl Write,
     report: &zg_engine::ErrorReport,
+    index_dir: Option<&Path>,
     options: crate::OutputOptions,
     terminal: bool,
 ) -> io::Result<()> {
@@ -67,6 +68,9 @@ pub fn write_index_incompatible_error(
         "{}",
         theme.danger(&format!("Error: {}", report.message))
     )?;
+    let index_dir_flag = index_dir.map_or_else(String::new, |dir| {
+        format!(" --index-dir {}", quote_rebuild_root(dir))
+    });
     let command = if let Some(root) = report.workspace_root.as_deref() {
         let shell = if cfg!(windows) { " (PowerShell)" } else { "" };
         writeln!(
@@ -74,13 +78,16 @@ pub fn write_index_incompatible_error(
             "\nRebuild the index for {} to continue{shell}:",
             theme.path(&crate::theme::display_path(root))
         )?;
-        format!("zg --index --rebuild {}", quote_rebuild_root(root))
+        format!(
+            "zg --index --rebuild{index_dir_flag} {}",
+            quote_rebuild_root(root)
+        )
     } else {
         writeln!(
             writer,
-            "\nRun the rebuild command with the index directory to continue:"
+            "\nRun the rebuild command with the workspace directory to continue:"
         )?;
-        "zg --index --rebuild <index-directory>".to_owned()
+        format!("zg --index --rebuild{index_dir_flag} <workspace-directory>")
     };
     writeln!(writer, "  {}", theme.path(&command))?;
     if options.debug {
@@ -109,65 +116,40 @@ fn quote_rebuild_root(root: &Path) -> String {
     }
 }
 
-/// Writes only native file paths, separated by newlines or NUL bytes.
-///
-/// # Errors
-/// Returns the underlying writer error.
-pub fn write_file_paths(
-    mut writer: impl Write,
-    paths: &[std::path::PathBuf],
-    null: bool,
-) -> io::Result<()> {
-    for path in paths {
-        #[cfg(unix)]
-        {
-            use std::os::unix::ffi::OsStrExt;
-            writer.write_all(path.as_os_str().as_bytes())?;
-        }
-        #[cfg(not(unix))]
-        writer.write_all(path.to_string_lossy().as_bytes())?;
-        writer.write_all(if null { b"\0" } else { b"\n" })?;
-    }
-    writer.flush()
-}
-
-/// Writes a context reply in the stable CLI text layout.
-///
-/// # Errors
-///
-/// Returns the underlying writer error.
-pub fn write_context_result(writer: impl Write, result: &ContextResult) -> io::Result<()> {
-    write_rg_context_result(writer, result, false, |value| value)
-}
-
 fn write_rg_context_result(
     mut writer: impl Write,
     result: &ContextResult,
     color: bool,
-    heading: impl Fn(String) -> String,
 ) -> io::Result<()> {
     if result.items.is_empty() {
-        writeln!(writer, "{}", heading("No matches.".into()))?;
+        writeln!(writer, "No matches.")?;
         return Ok(());
     }
+    // Git matches already exclude LF. Keep every other byte,
+    // including whitespace in the match or the final line of a context window.
+    let revision = result
+        .diagnostics
+        .rg
+        .as_ref()
+        .is_some_and(|rg| rg.revision.is_some());
     let mut previous_path: Option<&Path> = None;
     for item in &result.items {
         if previous_path != Some(item.relative_path.as_path()) {
             if previous_path.is_some() {
                 writeln!(writer)?;
             }
-            writeln!(
-                writer,
-                "{}",
-                heading(output_path(&item.relative_path).display().to_string())
-            )?;
+            writeln!(writer, "{}", rg_path_heading(&item.relative_path, revision))?;
             previous_path = Some(item.relative_path.as_path());
         }
         if matches!(item.range, ContentRange::Pdf { .. }) {
             write_pdf_rg_preview(&mut writer, item, color)?;
             continue;
         }
-        let content = item.content.trim_end();
+        let content = if revision {
+            item.content.as_str()
+        } else {
+            item.content.trim_end()
+        };
         let content = if color {
             highlight_ranges(content, lexical_content_ranges(item))
         } else {
@@ -180,6 +162,21 @@ fn write_rg_context_result(
         }
     }
     Ok(())
+}
+
+/// Escape invalid bytes in revision headings so different Git names remain distinct.
+#[must_use]
+pub fn rg_path_heading(path: &Path, revision: bool) -> String {
+    let path = output_path(path);
+    if !revision {
+        return path.display().to_string();
+    }
+    // Reserve the opening quote for escaped paths, even when a real
+    // filename happens to look exactly like an escaped heading.
+    match path.to_str() {
+        Some(text) if !text.starts_with('"') => text.to_owned(),
+        _ => format!("\"{}\"", path.as_os_str().as_encoded_bytes().escape_ascii()),
+    }
 }
 
 /// Writes one PDF lexical entity's fields and selected context windows.
@@ -286,14 +283,21 @@ pub(crate) fn write_unindexed_warning(
     Ok(())
 }
 
-/// Search fallback diagnostics shared by terminal and MCP presentation.
+/// Search warnings shared by terminal and MCP presentation.
 pub fn rg_warnings(result: &ContextResult) -> impl Iterator<Item = String> + '_ {
     result.diagnostics.rg.iter().flat_map(|rg| {
         let unavailable = (!rg.unindexed_files.is_empty()).then(|| format!(
             "searching {} files as raw content because no usable extraction index is available; run `zg --index` in their workspace to search extracted text.",
             rg.unindexed_files.len()
         ));
-        unavailable.into_iter().chain(rg.index_warnings.iter().cloned())
+        let skipped = rg.skipped_non_utf8_paths.map(|count| {
+            let noun = if count.get() == 1 { "path" } else { "paths" };
+            format!("skipped {count} Git {noun} because this platform cannot represent non-UTF-8 names.")
+        });
+        unavailable
+            .into_iter()
+            .chain(rg.index_warnings.iter().cloned())
+            .chain(skipped)
     })
 }
 
@@ -370,7 +374,7 @@ pub fn write_context_with_options(
     use zg_engine::api::context::result::ContextSource;
     let theme = StatusTheme::new(options.color, terminal);
     if result.source == ContextSource::Rg {
-        return write_rg_context_result(writer, result, theme.color, |value| value);
+        return write_rg_context_result(writer, result, theme.color);
     }
     context::write(&mut writer, result, options, terminal)
 }
@@ -430,7 +434,7 @@ const MAIN_HELP_BODY: &str = r#"Usage:
 
 Search:
   <query>        Search indexed context (no command prefix)
-  --rg           Run managed ripgrep
+  --rg           Run embedded ripgrep on working files or a Git revision
 
 Relationships:
   --callers      Show incoming call sites for a symbol
@@ -456,6 +460,7 @@ Examples:
   zg "where authentication is validated"
   zg --fts "AuthService"
   zg --rg -F "AuthService" src
+  zg --rg --rev HEAD -Fi "AuthService" src
   zg --rg --files src -g '*.ts'
   zg --index --embedding local/potion-code-16m-v2
   zg --status
@@ -465,7 +470,7 @@ Examples:
   zg --install
 
 Environment:
-  ZVEC_GREP_HOME        Runtime and daemon state directory; Workspace indexes stay under <root>/.zvec-grep
+  ZVEC_GREP_HOME        Runtime and daemon state directory; Workspace indexes default to <root>/.zvec-grep unless --index-dir is set
   ZVEC_GREP_MODE        Default client mode: direct, server, or auto
   ZVEC_GREP_EMBEDDING   Default model for new indexes and auth grant
   ZVEC_GREP_API_KEY     Embedding provider credential fallback
@@ -503,6 +508,7 @@ const SEARCH_HELP: &str = r#"Usage:
   zg <query> [options]
   zg --hybrid <query> --fts <query> --vector <query> [--fuse]
   zg --rg [rg-options] <pattern> [path...]
+  zg --rg --rev <rev> [rg-options] <pattern> [path...]
   zg --rg --files [discovery-options] [path...]
 
 Search routes:
@@ -511,7 +517,7 @@ Search routes:
   --fts <query>                     Add an exact/lexical query
   --vector <query>                  Add a semantic/vector query
   --fuse                            Fuse all query groups into one ranked list
-  --rg                              Run exhaustive managed ripgrep
+  --rg                              Run embedded ripgrep locally
 
 Positional arguments are joined with spaces, even if separately quoted:
   zg connection pool timeout                 One query: connection pool timeout
@@ -522,7 +528,7 @@ Positional arguments are joined with spaces, even if separately quoted:
 The warning is written to stderr when multiple nonempty positional arguments
 include one with internal whitespace. Shell quote characters are not available.
 --hybrid, --fts, and --vector remain separate, repeatable queries.
-Managed --rg keeps its pattern and path arguments separate.
+The --rg route keeps its pattern and path arguments separate.
 An ordinary single path-shaped query such as auth.ts first matches current file
 names without reading contents. If no name matches, current source is searched
 literally. A complete miss returns No matches., including with a warm index.
@@ -577,19 +583,19 @@ File filters:
   --symbol-type <type>              alias, class, enum, function, interface, module, value
   --prefer-symbol                   Prefer exact indexed symbols
 
-Managed --rg uses the embedded Rust regex engine (--engine default).
-Matching: -F, -i/-s/-S, -w/-x, -v, -U, --multiline-dotall, --crlf, -a.
-Bounds: -A/-B/-C, -m/--max-count (per file), -j/--threads (0 = automatic).
-Discovery: -u/-uu/-uuu, --no-ignore-*, --one-file-system, globs and types.
-File listing: --files prints all selected paths without reading their contents;
--0/--null uses NUL separators. No index or daemon is needed in any client mode.
-The list is sorted and has no headings or result limit. Recursive discovery
-skips .git and .zvec-grep; explicit file inputs are still listed.
---limit is rejected with --files.
-Exit status for --files: 0 = files found, 1 = no files, 2 = discovery error.
-Patterns preserve whitespace; -e accepts empty patterns and leading "-".
-Unicode BOM decoding is automatic. PCRE2, compressed search, explicit encoding,
-and options that replace rg's output format are not supported.
+Use zg --rg --help for ripgrep's full flag list, including -P (PCRE2),
+--json, --count and --files. All client modes run ripgrep locally.
+With no path, ripgrep searches piped input or the current directory.
+Use -e for a pattern beginning with a dash and -- before literal paths.
+For file listings, use -0/--null for NUL separators or --sort path for
+sorted output. Recursive discovery skips .git and workspace storage.
+Exit codes are 0 for matches, 1 for no matches and 2 for errors.
+
+At a Git repository root, use --rev <rev> to search regular files tracked
+at a commit without changing the working tree. Paths, globs and file types
+narrow the search. Use --rev with --files to list paths as REV:path.
+Use --modified-after and --modified-before for working files only.
+Use -m/--max-count to limit matches per file.
 
 Environment:
   ZVEC_GREP_MODE         Default client mode: direct, server, or auto
@@ -606,6 +612,7 @@ const INDEX_HELP: &str = r"Usage:
   zg --index [root] --drop
 
 Index options:
+  --index-dir <DIR>                 Save the full workspace storage directory
   --rebuild                         Rebuild the existing index
   --graph[=true|false]               Enable or disable graph indexing; omitted keeps saved setting
   --fts-lang <name>                  Expand an FTS language preset; explicit FTS fields override it
@@ -622,6 +629,12 @@ Graph indexing defaults to disabled for new indexes. Changing it on an existing
 index requires --rebuild, for example: zg --index --rebuild --graph.
 
 Dropping an index runs immediately without a confirmation prompt.
+
+An explicit --index-dir is remembered in the user's config.json. Later commands
+and MCP tools only need the workspace root. Index data, locks, and temporary files
+stay in that directory. Existing data is not moved: drop the old index before
+changing a registered location. Dropping an index also removes its location setting,
+including when the original source directory was renamed or deleted.
 
 FTS settings apply to the whole workspace index. Without FTS options or global
 FTS defaults, a new workspace uses standard + lowercase with no extra parameters.
@@ -750,7 +763,7 @@ See zg --help environment for precedence and Server-mode scope.";
 const STATUS_HELP: &str = r"Usage:
   zg --status [root] [--mode <direct|server|auto>] [--check-ready]
 
-Shows Coverage, Embedding, FTS, and Storage for the nearest workspace.
+Shows Coverage, Embedding, FTS, and Index dir for the nearest workspace.
 Coverage includes the file counts and any non-ready state; unavailable
 statistics are shown as Unavailable with the current state.
 
@@ -807,8 +820,9 @@ const AUTH_HELP: &str = r"Usage:
   zg --auth status [root]
   zg --auth revoke [root]
 
-Manage the Remote Embedding grant stored in the Workspace under
-.zvec-grep/authorization.json. Workspace grants are shared by zg CLI and zg MCP.
+Manage the Remote Embedding grant stored in the Workspace index directory
+(authorization.json, under .zvec-grep by default). Workspace grants are shared
+by zg CLI and zg MCP.
 
 --embedding selects the Remote Embedding model to authorize; it does not run
 embedding. If omitted, auth grant uses the existing Workspace index model, then
@@ -851,12 +865,12 @@ The server listens on loopback. Authentication is disabled by default; pass a
 token file or set ZVEC_GREP_SERVER_TOKEN to require Bearer authentication.
 The public MCP endpoint defaults to the agent toolset (indexed search and callers/callees).
 Use --mcp-toolset full, or ZVEC_GREP_MCP_TOOLSET=full, to expose managed rg and
-the four index and status tools. CLI managed rg, index, and status commands
-continue to use the daemon's internal administration endpoint.
+the four index and status tools. The CLI runs zg --rg locally. Index and
+status commands can use the daemon's internal administration endpoint.
 --check-ready exits non-zero unless the server is ready.
 
 Environment:
-  ZVEC_GREP_HOME               Runtime and daemon state directory; Workspace indexes stay under <root>/.zvec-grep
+  ZVEC_GREP_HOME               Runtime and daemon state directory; Workspace indexes default to <root>/.zvec-grep unless --index-dir is set
   ZVEC_GREP_SERVER_URL         MCP server URL used by CLI clients
   ZVEC_GREP_SERVER_TOKEN       Server/client Bearer token
   ZVEC_GREP_SERVER_TOKEN_FILE  File containing the Server/client Bearer token
@@ -943,7 +957,7 @@ A single known positional topic with -h or --help selects that topic.
 Other search input with -h or --help shows search help.
 
 Topics:
-  search                             Indexed search and managed ripgrep
+  search                             Indexed search and embedded ripgrep
   index, status, config, auth         Workspace management
   server, install, uninstall          Server and agent integrations
   help, version                      Help and version output
@@ -1106,7 +1120,7 @@ Qwen credential aliases:
   QWEN_API_KEY       Qwen credential fallback after DASHSCOPE_API_KEY
 
 State:
-  ZVEC_GREP_HOME                    Runtime and daemon state directory; Workspace indexes stay under <root>/.zvec-grep
+  ZVEC_GREP_HOME                    Runtime and daemon state directory; Workspace indexes default to <root>/.zvec-grep unless --index-dir is set
 
 Advanced:
   ZVEC_GREP_METAL_KEEP_RESIDENCY       Set to 1 to keep llama.cpp Metal residency enabled (advanced)
@@ -1163,25 +1177,50 @@ mod output_tests {
     fn incompatible_index_without_a_root_requires_an_explicit_directory() {
         let report = zg_engine::EngineError::index_incompatible("missing root").report();
         let mut output = Vec::new();
-        write_index_incompatible_error(&mut output, &report, OutputOptions::default(), false)
+        write_index_incompatible_error(&mut output, &report, None, OutputOptions::default(), false)
             .expect("render recovery guidance");
         let output = String::from_utf8(output).expect("UTF-8 output");
-        assert!(output.contains("zg --index --rebuild <index-directory>"));
+        assert!(output.contains("zg --index --rebuild <workspace-directory>"));
         assert!(
             !output
                 .lines()
                 .any(|line| line.trim() == "zg --index --rebuild")
         );
+
+        let with_root = zg_engine::EngineError::index_incompatible("old version")
+            .with_workspace_root(Path::new("/work/app"))
+            .report();
+        let mut external_output = Vec::new();
+        write_index_incompatible_error(
+            &mut external_output,
+            &with_root,
+            Some(Path::new("/cache/app-index")),
+            OutputOptions::default(),
+            false,
+        )
+        .expect("render external recovery guidance");
+        let external_output = String::from_utf8(external_output).expect("UTF-8 output");
+        let expected_command = format!(
+            "zg --index --rebuild --index-dir {} {}",
+            quote_rebuild_root(Path::new("/cache/app-index")),
+            quote_rebuild_root(Path::new("/work/app")),
+        );
+        assert!(
+            external_output.contains(&expected_command),
+            "{external_output}"
+        );
     }
 
     #[cfg(unix)]
     #[test]
-    fn file_output_preserves_non_utf8_path_bytes() {
-        use std::os::unix::ffi::OsStringExt;
-        let path = std::path::PathBuf::from(std::ffi::OsString::from_vec(b"file-\xff.ts".to_vec()));
-        let mut output = Vec::new();
-        write_file_paths(&mut output, &[path], true).expect("file output");
-        assert_eq!(output, b"file-\xff.ts\0");
+    fn revision_headings_distinguish_escaped_bytes_from_literal_names() {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+        let raw = Path::new(OsStr::from_bytes(b"file-\xff"));
+        let escaped = rg_path_heading(raw, true);
+        assert_eq!(escaped, "\"file-\\xff\"");
+        let literal = Path::new(&escaped);
+        assert_ne!(rg_path_heading(literal, true), escaped);
+        assert_eq!(rg_path_heading(literal, false), escaped);
     }
 
     fn indexed_item() -> ContextItem {

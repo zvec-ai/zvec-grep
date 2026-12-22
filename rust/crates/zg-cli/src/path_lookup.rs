@@ -8,7 +8,7 @@ use std::{
 #[cfg(windows)]
 use std::path::{Component, Prefix};
 
-use grep::{matcher::Matcher, regex::RegexMatcherBuilder};
+use ripgrep::grep::{matcher::Matcher, regex::RegexMatcherBuilder};
 use zg_engine::api::{
     context::{
         ContextResult,

@@ -3,255 +3,90 @@ use std::{error::Error, fs, process::Command};
 use tempfile::TempDir;
 
 #[test]
-fn managed_rg_skips_structure_for_text_output_in_all_modes() -> Result<(), Box<dyn Error>> {
+fn direct_and_server_use_native_rg_for_text_search() -> Result<(), Box<dyn Error>> {
     let root = TempDir::new()?;
-    fs::write(root.path().join("notes.md"), "# Orchard\nneedle\n")?;
-    fs::write(
-        root.path().join("source.rs"),
-        "pub fn orchard() {\n    let fruit = \"needle\";\n}\n",
-    )?;
-
+    fs::write(root.path().join("source.rs"), "fn needle() {}\n")?;
     for mode in ["direct", "server"] {
-        for threads in ["0", "1", "2"] {
-            let output = Command::new(env!("CARGO_BIN_EXE_zg"))
-                .current_dir(root.path())
-                .args([
-                    "--mode", mode, "--debug", "--rg", "-j", threads, "needle", ".",
-                ])
-                .output()?;
-            assert!(
-                output.status.success(),
-                "{mode} -j{threads}: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            assert_eq!(
-                String::from_utf8(output.stdout)?,
-                "notes.md\n  2: needle\n\nsource.rs\n  2:     let fruit = \"needle\";\n"
-            );
-            let stderr = String::from_utf8(output.stderr)?;
-            let diagnostics = stderr
-                .lines()
-                .find_map(|line| line.strip_prefix("Diagnostics: "))
-                .ok_or("missing search diagnostics")?;
-            let diagnostics: serde_json::Value = serde_json::from_str(diagnostics)?;
-            assert!(diagnostics["structure"].is_null(), "{diagnostics}");
-            assert!(
-                diagnostics["timings"]
-                    .as_array()
-                    .ok_or("missing timing array")?
-                    .iter()
-                    .all(|timing| timing["name"] != "structure_enrichment"),
-                "{diagnostics}"
-            );
-        }
+        let output = Command::new(env!("CARGO_BIN_EXE_zg"))
+            .current_dir(root.path())
+            .args(["--mode", mode, "--debug", "--rg", "--no-config"])
+            .args(["-P", r"(?<=fn )needle", "source.rs"])
+            .output()?;
+        assert!(output.status.success(), "{mode}: {output:?}");
+        assert_eq!(output.stdout, b"fn needle() {}\n");
+        let stderr = String::from_utf8(output.stderr)?;
+        assert!(stderr.contains("DEBUG"), "{stderr}");
+        assert!(!stderr.contains("Diagnostics:"), "{stderr}");
+        assert!(!stderr.contains("structure_enrichment"), "{stderr}");
     }
     assert!(!root.path().join(".zvec-grep").exists());
     Ok(())
 }
 
 #[test]
-fn managed_rg_preserves_patterns_and_case_insensitive_globs() -> Result<(), Box<dyn Error>> {
+fn native_rg_propagates_miss_and_error_status() -> Result<(), Box<dyn Error>> {
     let root = TempDir::new()?;
-    fs::write(root.path().join("sample.rs"), "needle\n needle \nother\n")?;
-    fs::write(root.path().join("sample.txt"), "needle\n")?;
-    let cases: &[(&[&str], &str)] = &[
-        (
-            &["-F", " needle ", "sample.rs"],
-            "sample.rs\n  2:  needle\n",
-        ),
-        (&["-F", " ", "sample.rs"], "sample.rs\n  2:  needle\n"),
-        (
-            &["--iglob", "*.RS", "needle", "."],
-            "sample.rs\n  1: needle\n  2:  needle\n",
-        ),
-        (
-            &["-e", "", "sample.rs"],
-            "sample.rs\n  1: needle\n  2:  needle\n  3: other\n",
-        ),
-    ];
-    for mode in ["direct", "server"] {
-        for (args, expected) in cases {
-            let output = Command::new(env!("CARGO_BIN_EXE_zg"))
-                .current_dir(root.path())
-                .args(["--mode", mode, "--rg"])
-                .args(*args)
-                .output()?;
-            assert!(
-                output.status.success(),
-                "{mode} {args:?}: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            assert_eq!(
-                String::from_utf8(output.stdout)?,
-                *expected,
-                "{mode} {args:?}"
-            );
-        }
-    }
-    Ok(())
-}
-
-#[test]
-fn direct_and_server_modes_share_embedded_lexical_behavior() -> Result<(), Box<dyn Error>> {
-    let root = TempDir::new()?;
-    fs::write(
-        root.path().join("sample.txt"),
-        "before\nresident keyword search\nafter\n",
-    )?;
-    let binary = env!("CARGO_BIN_EXE_zg");
-    let run = |mode: &str| {
-        Command::new(binary)
-            .current_dir(root.path())
-            .args(["--mode", mode, "--rg", "-F", "resident keyword", "."])
-            .output()
-    };
-
-    let direct = run("direct")?;
-    let server = run("server")?;
-    assert!(
-        direct.status.success(),
-        "direct stderr: {}",
-        String::from_utf8_lossy(&direct.stderr)
-    );
-    assert!(
-        server.status.success(),
-        "server stderr: {}",
-        String::from_utf8_lossy(&server.stderr)
-    );
-    assert_eq!(direct.stdout, server.stdout);
-    assert_eq!(
-        String::from_utf8(direct.stdout)?,
-        "sample.txt\n  2: resident keyword search\n"
-    );
-    Ok(())
-}
-
-#[test]
-fn direct_and_server_modes_share_query_highlighting_and_color_policy() -> Result<(), Box<dyn Error>>
-{
-    let root = TempDir::new()?;
-    fs::write(root.path().join("needle.txt"), "İ 中文 🦀 Needle needle\n")?;
-    for color in ["always", "never", "auto"] {
-        let mut outputs = Vec::new();
-        for mode in ["direct", "server"] {
-            let output = Command::new(env!("CARGO_BIN_EXE_zg"))
-                .current_dir(root.path())
-                .args([
-                    "--mode",
-                    mode,
-                    "--color",
-                    color,
-                    "--rg",
-                    "-i",
-                    "needle",
-                    "needle.txt",
-                ])
-                .env("NO_COLOR", "1")
-                .output()?;
-            assert!(
-                output.status.success(),
-                "{mode}: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            let output = String::from_utf8(output.stdout)?;
-            assert_eq!(
-                output,
-                if color == "always" {
-                    "needle.txt\n  1: İ 中文 🦀 \x1b[1;33mNeedle\x1b[0m \x1b[1;33mneedle\x1b[0m\n"
-                } else {
-                    "needle.txt\n  1: İ 中文 🦀 Needle needle\n"
-                }
-            );
-            outputs.push(output);
-        }
-        assert_eq!(outputs[0], outputs[1]);
-    }
-    Ok(())
-}
-
-#[test]
-fn managed_rg_highlighting_uses_actual_patterns_and_matching_options() -> Result<(), Box<dyn Error>>
-{
-    let root = TempDir::new()?;
-    fs::write(root.path().join("patterns.txt"), "needle\n")?;
-    let cases: &[(&[&str], &str, &str)] = &[
-        (&[r"\d+"], "value=12345\n", "value=\x1b[1;33m12345\x1b[0m"),
-        (
-            &["-s", "needle"],
-            "Needle needle\n",
-            "Needle \x1b[1;33mneedle\x1b[0m",
-        ),
-        (
-            &["-w", "word"],
-            "word sword\n",
-            "\x1b[1;33mword\x1b[0m sword",
-        ),
-        (
-            &["-f", "patterns.txt"],
-            "needle patterns\n",
-            "\x1b[1;33mneedle\x1b[0m patterns",
-        ),
-        (
-            &["-e", "中文", "-e", "测试"],
-            "中文 测试\n",
-            "\x1b[1;33m中文\x1b[0m \x1b[1;33m测试\x1b[0m",
-        ),
-    ];
-    let mut failures = Vec::new();
-    for mode in ["direct", "server"] {
-        for (args, content, highlighted) in cases {
-            fs::write(root.path().join("sample.txt"), content)?;
-            let output = Command::new(env!("CARGO_BIN_EXE_zg"))
-                .current_dir(root.path())
-                .args(["--mode", mode, "--color", "always", "--rg"])
-                .args(*args)
-                .arg("sample.txt")
-                .output()?;
-            let expected = format!("sample.txt\n  1: {highlighted}\n");
-            let stdout = String::from_utf8(output.stdout)?;
-            if !output.status.success() || stdout != expected {
-                failures.push(format!(
-                    "{mode} {args:?}: {stdout:?}; stderr: {}",
-                    String::from_utf8_lossy(&output.stderr)
-                ));
-            }
-        }
-    }
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
-    Ok(())
-}
-
-#[test]
-fn managed_rg_preserves_mixed_glob_order_before_and_across_rg() -> Result<(), Box<dyn Error>> {
-    let root = TempDir::new()?;
-    fs::write(root.path().join("sample.rs"), "needle\n")?;
-    fs::write(root.path().join("unrelated.txt"), "needle\n")?;
-    let cases: &[(&[&str], bool)] = &[
-        (&["--iglob", "*.RS", "--glob", "!*.rs", "--rg"], false),
-        (&["--glob", "!*.rs", "--iglob", "*.RS", "--rg"], true),
-        (&["--iglob", "*.RS", "--rg", "--glob", "!*.rs"], false),
-        (&["--glob", "!*.rs", "--rg", "--iglob", "*.RS"], true),
-    ];
-    for (args, included) in cases {
+    fs::write(root.path().join("input"), "needle\n")?;
+    for (pattern, status) in [("absent", 1), ("[", 2)] {
         let output = Command::new(env!("CARGO_BIN_EXE_zg"))
             .current_dir(root.path())
-            .args(*args)
-            .args(["needle", "."])
+            .args(["--rg", "--no-config", pattern, "input"])
             .output()?;
-        assert!(
-            output.status.success(),
-            "{args:?}: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert_eq!(
-            String::from_utf8(output.stdout)?,
-            if *included {
-                "sample.rs\n  1: needle\n"
-            } else {
-                "No matches.\n"
-            },
-            "{args:?}"
-        );
+        assert_eq!(output.status.code(), Some(status), "{output:?}");
+        assert!(output.stdout.is_empty());
+        assert_eq!(output.stderr.is_empty(), status == 1, "{output:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn native_rg_applies_config_and_max_count_per_file() -> Result<(), Box<dyn Error>> {
+    let root = TempDir::new()?;
+    fs::write(root.path().join("a"), "NEEDLE\nneedle\n")?;
+    fs::write(root.path().join("b"), "needle\n")?;
+    let config = root.path().join("rg.conf");
+    fs::write(&config, "--ignore-case\n--line-number\n")?;
+    let output = Command::new(env!("CARGO_BIN_EXE_zg"))
+        .current_dir(root.path())
+        .env("RIPGREP_CONFIG_PATH", config)
+        .args(["--rg", "-j1", "-m1", "needle", "a", "b"])
+        .output()?;
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"a:1:NEEDLE\nb:1:needle\n");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn native_rg_preserves_non_utf8_paths_in_arguments_and_output() -> Result<(), Box<dyn Error>> {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+    let root = TempDir::new()?;
+    let file = OsStr::from_bytes(b"input-\xff.txt");
+    // A lossy argument conversion would silently select this different file.
+    fs::write(
+        root.path().join(file.to_string_lossy().as_ref()),
+        "needle\n",
+    )?;
+    // macOS file systems reject invalid UTF-8 names. On other Unix systems
+    // also verify that the printer emits the original bytes for real paths.
+    #[cfg(not(target_os = "macos"))]
+    fs::write(root.path().join(file), "needle\n")?;
+    for args in [vec!["-l0", "needle"], vec!["--files", "-0"]] {
+        let output = Command::new(env!("CARGO_BIN_EXE_zg"))
+            .current_dir(root.path())
+            .args(["--rg", "--no-config"])
+            .args(args)
+            .arg(file)
+            .output()?;
+        if cfg!(target_os = "macos") {
+            assert_eq!(output.status.code(), Some(2), "{output:?}");
+            assert!(output.stdout.is_empty());
+            assert!(String::from_utf8_lossy(&output.stderr).contains("input-"));
+        } else {
+            assert!(output.status.success(), "{output:?}");
+            assert_eq!(output.stdout, b"input-\xff.txt\0");
+            assert!(output.stderr.is_empty());
+        }
     }
     Ok(())
 }
@@ -506,11 +341,26 @@ async fn managed_rg_handles_crlf_nul_and_multiple_multiline_hits() -> Result<(),
     let reply = search_args(root.path(), &["--crlf", "-x", "needle", "crlf.txt"]).await?;
     assert_eq!(start_lines(&reply), [1]);
     assert_eq!(reply.items[0].content, "needle");
+    let across = r"^needle\r\nother$";
+    assert!(
+        search_args(root.path(), &[across, "crlf.txt"])
+            .await
+            .is_err()
+    );
+    let reply = search_args(root.path(), &["-U", "--crlf", across, "crlf.txt"]).await?;
+    assert_eq!(start_lines(&reply), [1]);
     // `nul.txt` is a reserved Windows device name, not a portable fixture name.
     let nul_path = root.path().join("contains-nul.txt");
     let nul_content = b"before\0needle\nafter\n";
     fs::write(&nul_path, nul_content)?;
     assert_eq!(fs::read(&nul_path)?, nul_content);
+    assert!(
+        search_args(root.path(), &[r"\x00", "contains-nul.txt"])
+            .await
+            .is_err()
+    );
+    let reply = search_args(root.path(), &["-a", r"\x00", "contains-nul.txt"]).await?;
+    assert_eq!(start_lines(&reply), [1]);
     let reply = search_args(root.path(), &["-a", "needle", "contains-nul.txt"]).await?;
     assert_eq!(start_lines(&reply), [1]);
     fs::write(

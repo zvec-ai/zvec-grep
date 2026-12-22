@@ -14,9 +14,9 @@ use crate::{
 };
 
 use super::{
-    CheckedPaths, build_walker, check_cancelled, is_hard_ignored_path, matches_modified_time,
-    run_blocking,
-    types::{LexicalOptions, LexicalSearchRequest},
+    check_cancelled, compile, matches_modified_time, run_blocking,
+    types::{PatternSearchRequest, ScanOptions},
+    walk, workspace_filter,
 };
 
 pub(crate) async fn list(options: FilesOptions) -> EngineResult<FilesResult> {
@@ -41,10 +41,10 @@ async fn list_with_selection(
         tokio_util::sync::CancellationToken::child_token,
     );
     let _cancel_on_drop = signal.clone().drop_guard();
-    let request = LexicalSearchRequest {
+    let request = PatternSearchRequest {
         signal: Some(signal),
         paths: options.paths,
-        options: LexicalOptions {
+        options: ScanOptions {
             matching: RgOptions {
                 glob_rules: options.globs,
                 glob_case_insensitive: options.glob_case_insensitive,
@@ -54,6 +54,8 @@ async fn list_with_selection(
                 no_ignore_parent: options.no_ignore_parent,
                 no_ignore_vcs: options.no_ignore_vcs,
                 one_file_system: options.one_file_system,
+                modified_after_epoch_ms: options.modified_after_epoch_ms,
+                modified_before_epoch_ms: options.modified_before_epoch_ms,
                 ..RgOptions::default()
             },
             hidden: options.hidden,
@@ -64,114 +66,49 @@ async fn list_with_selection(
             ignore_files: options.ignore_files,
             max_depth: options.max_depth,
             max_file_size_bytes: options.max_file_size_bytes,
-            modified_after_epoch_ms: options.modified_after_epoch_ms,
-            modified_before_epoch_ms: options.modified_before_epoch_ms,
-            ..LexicalOptions::default()
+            ..ScanOptions::default()
         },
-        ..LexicalSearchRequest::default()
+        ..PatternSearchRequest::default()
     };
     check_cancelled(&request)?;
-    run_blocking(move || list_sync(&root, request, policy.as_ref())).await
+    run_blocking(move || list_sync(&root, request, policy)).await
 }
 
 fn list_sync(
     root: &Path,
-    mut request: LexicalSearchRequest,
-    policy: Option<&Arc<dyn PathPolicy>>,
+    mut request: PatternSearchRequest,
+    policy: Option<Arc<dyn PathPolicy>>,
 ) -> EngineResult<FilesResult> {
-    let implicit_root = request.paths.is_empty();
-    let inputs = if implicit_root {
-        vec![PathBuf::from(".")]
-    } else {
-        std::mem::take(&mut request.paths)
-    };
     let mut result = FilesResult::default();
-    let policy_errors = Arc::new(Mutex::new(Vec::new()));
-    for input in inputs {
-        check_cancelled(&request)?;
-        if input.as_os_str().is_empty() {
+    let include = workspace_filter(root, &request.paths)?;
+    let explicit = !request.paths.is_empty();
+    request.paths.retain(|path| {
+        if path.as_os_str().is_empty() {
             result
                 .errors
                 .push("file discovery input path must not be empty".into());
-            continue;
-        }
-        if input == Path::new("-") {
+        } else if path == Path::new("-") {
             result.paths.push(PathBuf::from("<stdin>"));
-            continue;
+        } else {
+            return true;
         }
-        request.paths = vec![input.clone()];
-        // Let the walker report missing or inaccessible inputs rather than skipping them.
-        let checked = CheckedPaths {
-            existing: request.paths.clone(),
-            missing: Vec::new(),
-        };
-        let mut walker = build_walker(root, &request, &checked, 1)?;
-        if let Some(policy) = policy {
-            apply_policy(
-                &mut walker,
-                root,
-                Arc::clone(policy),
-                Arc::clone(&policy_errors),
-            );
-        }
-        for entry in walker.build() {
-            check_cancelled(&request)?;
-            let entry = match entry {
-                Ok(entry) => entry,
-                Err(error) => {
-                    result.errors.push(error.to_string());
-                    continue;
-                }
-            };
-            if let Some(error) = entry.error() {
-                result.errors.push(error.to_string());
-            }
-            let file = entry.file_type().is_some_and(|kind| kind.is_file())
-                || (entry.depth() == 0 && entry.path().is_file());
-            if !file
-                || request.options.max_file_size_bytes == Some(0)
-                || !matches_modified_time(entry.path(), &request)
-            {
-                continue;
-            }
-            let path = entry.into_path();
-            result.paths.push(if input.is_absolute() {
-                path
-            } else if implicit_root {
-                path.strip_prefix(root).unwrap_or(&path).to_path_buf()
-            } else {
-                let base = root.join(&input);
-                let suffix = path.strip_prefix(&base).unwrap_or(&path);
-                if suffix.as_os_str().is_empty() {
-                    input.clone()
-                } else {
-                    input.join(suffix)
-                }
-            });
-        }
-    }
+        false
+    });
     check_cancelled(&request)?;
-    result.errors.extend(std::mem::take(
-        &mut *policy_errors
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner),
-    ));
-    result.paths.sort();
-    Ok(result)
-}
-
-fn apply_policy(
-    walker: &mut ignore::WalkBuilder,
-    root: &Path,
-    policy: Arc<dyn PathPolicy>,
-    errors: Arc<Mutex<Vec<String>>>,
-) {
-    let root = root.to_path_buf();
+    if explicit && request.paths.is_empty() {
+        return Ok(result);
+    }
+    let plan = compile(root, &request, 1)?;
+    let mut walker = walk(&plan)?;
+    let policy_errors = Arc::new(Mutex::new(Vec::new()));
+    let errors = Arc::clone(&policy_errors);
     walker.filter_entry(move |entry| {
-        let relative = entry.path().strip_prefix(&root).unwrap_or(entry.path());
-        if is_hard_ignored_path(relative) {
+        if !include(entry) {
             return false;
         }
+        let Some(policy) = &policy else {
+            return true;
+        };
         let selected = if entry.file_type().is_some_and(|kind| kind.is_dir()) {
             policy.can_descend(entry.path())
         } else {
@@ -185,6 +122,51 @@ fn apply_policy(
             false
         })
     });
+
+    // The serial walker visits roots in order. Keep each argument's spelling,
+    // even when several arguments resolve to the same directory. Missing roots
+    // yield errors without a depth-zero entry.
+    let mut roots = request.paths.iter().zip(plan.selection().paths);
+    let mut current = None;
+    for entry in walker.build() {
+        check_cancelled(&request)?;
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                result.errors.push(error.to_string());
+                continue;
+            }
+        };
+        if let Some(error) = entry.error() {
+            result.errors.push(error.to_string());
+        }
+        if entry.depth() == 0 {
+            current = roots.find(|(_, base)| base.as_os_str() == entry.path().as_os_str());
+        }
+        let file = entry.file_type().is_some_and(|kind| kind.is_file())
+            || (entry.depth() == 0 && entry.path().is_file());
+        if !file
+            || request.options.max_file_size_bytes == Some(0)
+            || !matches_modified_time(entry.path(), &request)
+        {
+            continue;
+        }
+        let path = entry.path();
+        result.paths.push(match current {
+            None => path.strip_prefix(root).unwrap_or(path).to_path_buf(),
+            Some((input, _)) if input.is_absolute() => entry.into_path(),
+            Some((input, _)) if entry.depth() == 0 => input.clone(),
+            Some((input, base)) => input.join(path.strip_prefix(base).unwrap_or(path)),
+        });
+    }
+    check_cancelled(&request)?;
+    result.errors.append(
+        &mut policy_errors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    );
+    result.paths.sort();
+    Ok(result)
 }
 
 #[cfg(test)]
@@ -277,6 +259,27 @@ mod tests {
             assert_eq!(result.paths, [Path::new("./src/keep.rs")], "{input}");
             assert!(result.errors.is_empty(), "{input}: {:?}", result.errors);
         }
+    }
+
+    #[tokio::test]
+    async fn mixed_roots_keep_each_prefix_after_a_missing_input() -> EngineResult<()> {
+        let root = tempfile::tempdir().expect("workspace");
+        let file = root.path().join("keep");
+        std::fs::write(&file, "").expect("file");
+        let mut expected = [file, "./keep".into(), "keep".into(), "<stdin>".into()];
+        let mut paths = ["missing", ".", "keep", "-"].map(PathBuf::from).to_vec();
+        paths.push(root.path().to_owned());
+        let result = list(FilesOptions {
+            root: Some(root.path().to_owned()),
+            paths,
+            ..FilesOptions::default()
+        })
+        .await?;
+        expected.sort();
+        assert_eq!(result.paths, expected);
+        assert_eq!(result.errors.len(), 1);
+        assert!(result.errors[0].contains("missing"));
+        Ok(())
     }
 
     #[cfg(unix)]

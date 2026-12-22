@@ -1,19 +1,19 @@
 //! Reuse the embedded grep matcher and sink for extracted entity text.
-use super::{
-    LexicalMatch, LexicalMatchBuilder, LexicalSearchRequest, MatchSink, RegexMatcher,
-    build_matcher, build_searcher, check_cancelled, load_patterns,
-};
+use super::{Hits, PatternMatch, PatternSearchRequest, check_cancelled, worker};
 use crate::EngineError;
 use std::{
     collections::BTreeSet,
-    path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, Ordering},
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 pub(crate) struct ExtractedMatcher {
-    matcher: RegexMatcher,
-    request: LexicalSearchRequest,
-    pub(crate) truncated: AtomicBool,
+    worker: ripgrep::SearchWorker<Hits>,
+    request: PatternSearchRequest,
+    pub(crate) truncated: Arc<AtomicBool>,
 }
 
 /// Search limits and stop-on-nonmatch state belong to the source file, even
@@ -27,14 +27,15 @@ pub(crate) struct ExtractedFileState {
 }
 
 /// Per-entity observations, with matching-line identity in the source document.
-pub(super) struct SourceMatches<'a> {
+#[derive(Clone)]
+pub(super) struct SourceMatches {
     pub offset: u64,
-    pub seen: &'a mut BTreeSet<u64>,
+    pub seen: BTreeSet<u64>,
     pub first: Option<u64>,
     pub last_line: Option<usize>,
 }
 
-impl SourceMatches<'_> {
+impl SourceMatches {
     pub fn observe(&mut self, range: crate::domain::TextRange) -> std::io::Result<bool> {
         let start = self
             .offset
@@ -47,47 +48,47 @@ impl SourceMatches<'_> {
 }
 
 impl ExtractedMatcher {
-    pub(crate) fn new(root: &Path, request: &LexicalSearchRequest) -> Result<Self, EngineError> {
-        let patterns = load_patterns(root, request)?;
+    pub(crate) fn new(
+        plan: &ripgrep::Plan,
+        request: &PatternSearchRequest,
+    ) -> Result<Self, EngineError> {
+        let truncated = Arc::new(AtomicBool::new(false));
         Ok(Self {
-            matcher: build_matcher(&patterns, request)?,
+            worker: worker(plan, request, &truncated)?,
             request: request.clone(),
-            truncated: AtomicBool::new(false),
+            truncated,
         })
     }
+
     pub(crate) fn search(
-        &self,
+        &mut self,
         text: &str,
         source_offset: u64,
         state: &mut ExtractedFileState,
-    ) -> Result<Vec<LexicalMatch>, EngineError> {
+    ) -> Result<Vec<PatternMatch>, EngineError> {
         check_cancelled(&self.request)?;
         if state.stopped {
             return Ok(Vec::new());
         }
-        let mut positions = SourceMatches {
+        let reporter = self.worker.printer();
+        reporter.count = state.count;
+        reporter.source = Some(SourceMatches {
             offset: source_offset,
-            seen: &mut state.seen,
+            seen: std::mem::take(&mut state.seen),
             first: None,
             last_line: None,
-        };
-        let mut collected = LexicalMatchBuilder::default();
-        let mut sink = MatchSink {
-            matcher: &self.matcher,
-            signal: self.request.signal.as_ref(),
-            results: &mut collected,
-            options: &self.request.options.matching,
-            count: state.count,
-            source_matches: Some(&mut positions),
-            count_truncated: &self.truncated,
-        };
-        build_searcher(&self.request)
-            .search_slice(&self.matcher, text.as_bytes(), &mut sink)
+        });
+        let empty = Path::new("");
+        self.worker
+            .search_bytes(empty, text.as_bytes())
             .map_err(|e| EngineError::from_io("search extracted PDF text", &e))?;
-        let count = sink.count;
         check_cancelled(&self.request)?;
+        let reporter = self.worker.printer();
+        let positions = reporter.source.take().expect("PDF source");
+        state.seen = positions.seen;
+        let count = reporter.count;
         let mut matches = Vec::new();
-        collected.append_to(PathBuf::new(), PathBuf::new(), &mut matches);
+        reporter.append(empty, empty, &mut matches);
         if self.request.options.matching.stop_on_nonmatch {
             // The grep searcher handles gaps inside an entity. Carry its file
             // semantics across boundaries: after a previous match, this entity
