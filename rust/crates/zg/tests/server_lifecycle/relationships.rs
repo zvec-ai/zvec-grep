@@ -9,7 +9,12 @@ fn invalid_relationship_queries_do_not_start_a_daemon() -> Result<(), Box<dyn Er
         (" ", "1", "symbol must contain"),
         ("target", "0", "relationship limit must be positive"),
     ] {
-        for tool in ["--callers", "--callees"] {
+        for tool in ["--callers", "--callees", "--find-definition"] {
+            let message = if tool == "--find-definition" && limit == "0" {
+                "definition limit must be"
+            } else {
+                message
+            };
             let output = Command::new(&binary)
                 .args([tool, symbol, "--limit", limit, "--mode", "auto", "--home"])
                 .arg(&home)
@@ -24,6 +29,33 @@ fn invalid_relationship_queries_do_not_start_a_daemon() -> Result<(), Box<dyn Er
             );
         }
     }
+    Ok(())
+}
+
+#[test]
+fn unindexed_definitions_match_across_direct_daemon_and_mcp() -> Result<(), Box<dyn Error>> {
+    let _permit = server_test_permit();
+    let binary = PathBuf::from(env!("CARGO_BIN_EXE_zg"));
+    let home = TempDir::new()?;
+    let workspace = TempDir::new()?;
+    let file = Path::new("plain.rs");
+    std::fs::write(
+        workspace.path().join(file),
+        "fn target() {\n}\nfn caller() { target(); }\n",
+    )?;
+    let (mut guard, _) = start_server(&binary, &home, "agent", None, |_| {})?;
+    let mut bridge =
+        StdioBridge::spawn_with_toolset(&binary, home.path(), &guard.listen, Some("agent"))?;
+    bridge.request(&json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {"protocolVersion": "2025-03-26", "capabilities": {},
+            "clientInfo": {"name": "source-test", "version": "1"}}
+    }))?;
+    bridge.notify(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))?;
+    assert_definitions(&binary, home.path(), workspace.path(), &mut bridge, file)?;
+    assert!(!workspace.path().join(".zvec-grep").exists());
+    bridge.close()?;
+    assert_command_success(&guard.stop()?);
     Ok(())
 }
 

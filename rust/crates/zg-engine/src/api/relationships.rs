@@ -76,7 +76,7 @@ pub const DEFAULT_DEFINITION_LIMIT: usize = 10;
 /// Maximum number of source locations returned by a definition lookup.
 pub const MAX_DEFINITION_LIMIT: usize = 50;
 
-/// Locate exact symbols in an existing workspace index without loading models or graph edges.
+/// Locate exact symbols in the index or, when unindexed, by parsing matching source files.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct DefinitionOptions {
@@ -141,7 +141,7 @@ pub struct SymbolDefinition {
     pub end_line: usize,
 }
 
-/// One exact indexed source location, which can be a body or a declaration.
+/// One exact source location, which can be a body or a declaration.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DefinitionMatch {
@@ -156,8 +156,11 @@ pub struct DefinitionMatch {
 #[serde(rename_all = "camelCase")]
 pub struct DefinitionResult {
     pub matches: Vec<DefinitionMatch>,
-    /// Whether additional indexed matches were omitted by the limit.
+    /// Whether additional matches were omitted by the limit.
     pub truncated: bool,
+    /// The on-demand scan could not inspect every candidate within its budget.
+    #[serde(default)]
+    pub scan_incomplete: bool,
 }
 
 /// One resolved edge. `symbol` describes the opposite endpoint when available.

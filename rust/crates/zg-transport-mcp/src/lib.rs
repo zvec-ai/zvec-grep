@@ -460,7 +460,7 @@ impl ZvecGrepMcpServer {
 impl ZvecGrepMcpServer {
     #[tool(
         name = "zvec_grep_find_definition",
-        description = "Find exact indexed symbol definitions and declarations with workspace-relative paths, one-based lines and signatures when available. Use scope::name, scope.name or ::name for top-level names. Narrow by globs when several symbols share a name. Reads the existing index without refreshing or requiring a graph.",
+        description = "Find exact symbol definitions and declarations with workspace-relative paths, one-based lines and signatures when available. Use scope::name, scope.name or ::name for top-level names. Narrow by globs when several symbols share a name. Uses an existing index without refreshing or requiring a graph. Without an index, searches source and parses up to 128 matching code files (1 MiB each). Incomplete scans are marked. A miss does not prove absence.",
         annotations(
             title = "Find symbol definitions",
             read_only_hint = true,

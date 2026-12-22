@@ -474,7 +474,7 @@ Search:
   --rg           Run managed ripgrep on working files or a Git revision
 
 Relationships:
-  --find-definition  Find exact symbol definitions in an existing index
+  --find-definition  Find symbol definitions in the index or source files
   --callers          Show incoming call sites for a symbol
   --callees          Show outgoing call sites for a symbol
 
@@ -523,7 +523,9 @@ const DEFINITION_HELP: &str = r"Usage:
   zg --find-definition <symbol> [root] [-g GLOB] [--iglob GLOB] [--limit N] [--mode direct|server|auto]
 
 Use name, scope::name, scope.name, or ::name for top-level definitions.
-Returns indexed locations and signatures without graph access or refresh.
+Reads an existing index without graph access or refresh. With no index, uses
+embedded grep and parses up to 128 matching code files (1 MiB each).
+An incomplete scan is marked. A miss does not prove absence.
 Returns up to 10 locations by default (maximum 50) and marks omitted matches.
 Narrow with a scope or a workspace-relative glob.";
 

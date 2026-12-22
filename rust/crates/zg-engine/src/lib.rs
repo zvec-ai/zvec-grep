@@ -125,7 +125,7 @@ impl ZvecGrep {
             .map_err(|error| error.report_here())
     }
 
-    /// Return exact indexed symbol locations and signatures without reading the graph.
+    /// Find exact symbol locations and signatures using the index or an on-demand source scan.
     pub async fn find_definition(
         &self,
         options: DefinitionOptions,

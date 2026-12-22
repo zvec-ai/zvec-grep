@@ -3,7 +3,7 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     ops::ControlFlow,
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 use super::{rust_modules::RustModules, storage::RelationshipStorage};
@@ -32,7 +32,7 @@ use crate::{
 const MAX_SYMBOL_SUGGESTIONS: usize = 5;
 const ENDPOINT_BATCH_SIZE: usize = 256;
 
-fn split_symbol(symbol: &str) -> (String, Option<String>) {
+pub(super) fn split_symbol(symbol: &str) -> (String, Option<String>) {
     let (absolute, path) = symbol
         .strip_prefix("::")
         .map_or((false, symbol), |rest| (true, rest));
@@ -59,7 +59,7 @@ pub(super) fn query_symbols(
     Ok(result)
 }
 
-fn compare_symbols(a: &SymbolDefinition, b: &SymbolDefinition) -> std::cmp::Ordering {
+pub(super) fn compare_symbols(a: &SymbolDefinition, b: &SymbolDefinition) -> std::cmp::Ordering {
     a.file_path
         .cmp(&b.file_path)
         .then_with(|| a.start_line.cmp(&b.start_line))
@@ -96,13 +96,13 @@ pub(super) fn definitions(
 }
 
 #[derive(Eq, Ord, PartialEq, PartialOrd)]
-enum DefinitionRank {
+pub(super) enum DefinitionRank {
     Definition,
     Implementation,
     Declaration,
 }
 
-fn definition_rank(code: &CodeMetadata) -> DefinitionRank {
+pub(super) fn definition_rank(code: &CodeMetadata) -> DefinitionRank {
     if code.is_declaration {
         return DefinitionRank::Declaration;
     }
@@ -187,7 +187,17 @@ fn load_definitions(
             break;
         }
     }
-    Ok(DefinitionResult { matches, truncated })
+    Ok(DefinitionResult {
+        matches,
+        truncated,
+        scan_incomplete: false,
+    })
+}
+
+pub(super) fn dotted_symbol(symbol: &str, name: &str) -> Option<(String, Option<String>)> {
+    name.rsplit_once('.')
+        .filter(|(scope, name)| !scope.is_empty() && !name.is_empty())
+        .map(|_| split_symbol(&symbol.replace('.', "::")))
 }
 
 fn select_exact<T>(
@@ -199,11 +209,9 @@ fn select_exact<T>(
     let (mut name, mut scope) = split_symbol(symbol);
     let mut matches = select(&name, scope.as_deref())?;
     if matches.is_empty()
-        && name
-            .rsplit_once('.')
-            .is_some_and(|(scope, name)| !scope.is_empty() && !name.is_empty())
+        && let Some(dotted) = dotted_symbol(symbol, &name)
     {
-        (name, scope) = split_symbol(&symbol.replace('.', "::"));
+        (name, scope) = dotted;
         matches = select(&name, scope.as_deref())?;
     }
     Ok((name, scope, matches))
@@ -275,7 +283,7 @@ fn collect_relationships(
     })
 }
 
-fn check_cancelled(signal: Option<&CancellationToken>) -> EngineResult<()> {
+pub(super) fn check_cancelled(signal: Option<&CancellationToken>) -> EngineResult<()> {
     if signal.is_some_and(CancellationToken::is_cancelled) {
         return Err(EngineError::cancelled("relationship query was cancelled"));
     }
@@ -393,11 +401,23 @@ fn describe(stored: &StoredEntity) -> Option<SymbolDefinition> {
     let Some(EntityMetadata::Code(metadata)) = stored.entity.metadata() else {
         return None;
     };
+    describe_symbol(
+        metadata,
+        stored.file.relative_path().as_path(),
+        &stored.entity.source_range(),
+    )
+}
+
+pub(super) fn describe_symbol(
+    metadata: &CodeMetadata,
+    path: &Path,
+    range: &Range,
+) -> Option<SymbolDefinition> {
     let name = metadata
         .symbol_name
         .as_deref()
         .filter(|name| !name.is_empty())?;
-    let Range::Text(range) = stored.entity.source_range() else {
+    let Range::Text(range) = range else {
         return None;
     };
     Some(SymbolDefinition {
@@ -405,7 +425,7 @@ fn describe(stored: &StoredEntity) -> Option<SymbolDefinition> {
             Some(scope) => format!("{scope}::{name}"),
             None => name.to_owned(),
         },
-        file_path: stored.file.relative_path().to_path_buf(),
+        file_path: path.to_path_buf(),
         start_line: range.start_line(),
         end_line: range.end_line(),
     })
@@ -558,7 +578,7 @@ fn visit_symbols(
     Ok(())
 }
 
-fn matches_scope(code: &CodeMetadata, scope: &str, include_package: bool) -> bool {
+pub(super) fn matches_scope(code: &CodeMetadata, scope: &str, include_package: bool) -> bool {
     let lexical = code.scope.as_deref().unwrap_or("").replace('.', "::");
     if lexical == scope {
         return true;

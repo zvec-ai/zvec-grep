@@ -666,7 +666,7 @@ fn server_on_exposes_agent_search_and_relationships_and_off_stops_it() -> Result
     );
     assert!(response.contains("\"isError\":true"));
 
-    for (id, name) in [(10, "callers"), (11, "callees"), (12, "find_definition")] {
+    for (id, name) in [(10, "callers"), (11, "callees")] {
         let call = json!({
             "jsonrpc": "2.0", "id": id, "method": "tools/call",
             "params": {"name": format!("zvec_grep_{name}"), "arguments": {"root": home.path(), "symbol": "run"}}
@@ -679,7 +679,7 @@ fn server_on_exposes_agent_search_and_relationships_and_off_stops_it() -> Result
         assert!(response.contains("\"isError\":true"), "{name}: {response}");
         for mode in ["direct", "server"] {
             let output = Command::new(&guard.binary)
-                .arg(format!("--{}", name.replace('_', "-")))
+                .arg(format!("--{name}"))
                 .arg("run")
                 .arg(home.path())
                 .args(["--mode", mode, "--home"])

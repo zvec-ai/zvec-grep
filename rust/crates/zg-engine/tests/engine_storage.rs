@@ -291,7 +291,6 @@ async fn find_definition_ranks_bodies_and_types_before_truncating() -> TestResul
     let temporary = tempdir()?;
     let root = temporary.path();
     let server = EmbeddingServer::start()?;
-    configure_remote_model(root, server.address)?;
     fs::write(root.join("a.h"), "int compute(int x);\n")?;
     fs::write(root.join("z.c"), "int compute(int x) { return x; }\n")?;
     let mut source = String::from(
@@ -306,14 +305,19 @@ async fn find_definition_ranks_bodies_and_types_before_truncating() -> TestResul
         limit: Some(1),
         ..DefinitionOptions::default()
     };
-    for graph in [false, true] {
-        engine
-            .index(IndexOptions {
-                graph_indexing: Some(graph),
-                rebuild: true,
-                ..index_options(root)
-            })
-            .await?;
+    for graph in [None, Some(false), Some(true)] {
+        if graph == Some(false) {
+            configure_remote_model(root, server.address)?;
+        }
+        if graph.is_some() {
+            engine
+                .index(IndexOptions {
+                    graph_indexing: graph,
+                    rebuild: true,
+                    ..index_options(root)
+                })
+                .await?;
+        }
         let function = engine.find_definition(request("compute")).await?;
         assert!(function.truncated);
         assert_eq!(function.matches[0].symbol.file_path, Path::new("z.c"));
@@ -352,7 +356,6 @@ async fn find_definition_disambiguates_java_packages() -> TestResult {
     let temporary = tempdir()?;
     let root = temporary.path();
     let server = EmbeddingServer::start()?;
-    configure_remote_model(root, server.address)?;
     for package in ["alpha", "beta"] {
         fs::create_dir(root.join(package))?;
         fs::write(
@@ -363,38 +366,43 @@ async fn find_definition_disambiguates_java_packages() -> TestResult {
         )?;
     }
     let engine = ZvecGrep::new();
-    engine.index(index_options(root)).await?;
-    for (symbol, expected) in [
-        ("org.example.alpha.Handler", &["alpha/Handler.java"][..]),
-        ("org.example.alpha.Handler.parse", &["alpha/Handler.java"]),
-        ("org::example::beta::Handler::parse", &["beta/Handler.java"]),
-        ("org.example.beta.Handler::parse", &["beta/Handler.java"]),
-        ("org.example.unknown.Handler.parse", &[]),
-        ("org.example.alpha.parse", &[]),
-        (
-            "Handler.parse",
-            &["alpha/Handler.java", "beta/Handler.java"],
-        ),
-        ("::Handler", &["alpha/Handler.java", "beta/Handler.java"]),
-        ("::parse", &[]),
-    ] {
-        let result = engine
-            .find_definition(DefinitionOptions {
-                root: Some(root.into()),
-                symbol: symbol.into(),
-                ..DefinitionOptions::default()
-            })
-            .await?;
-        let paths: Vec<_> = result
-            .matches
-            .iter()
-            .map(|m| m.symbol.file_path.as_path())
-            .collect();
-        assert_eq!(
-            paths,
-            expected.iter().map(Path::new).collect::<Vec<_>>(),
-            "{symbol}"
-        );
+    for indexed in [false, true] {
+        if indexed {
+            configure_remote_model(root, server.address)?;
+            engine.index(index_options(root)).await?;
+        }
+        for (symbol, expected) in [
+            ("org.example.alpha.Handler", &["alpha/Handler.java"][..]),
+            ("org.example.alpha.Handler.parse", &["alpha/Handler.java"]),
+            ("org::example::beta::Handler::parse", &["beta/Handler.java"]),
+            ("org.example.beta.Handler::parse", &["beta/Handler.java"]),
+            ("org.example.unknown.Handler.parse", &[]),
+            ("org.example.alpha.parse", &[]),
+            (
+                "Handler.parse",
+                &["alpha/Handler.java", "beta/Handler.java"],
+            ),
+            ("::Handler", &["alpha/Handler.java", "beta/Handler.java"]),
+            ("::parse", &[]),
+        ] {
+            let result = engine
+                .find_definition(DefinitionOptions {
+                    root: Some(root.into()),
+                    symbol: symbol.into(),
+                    ..DefinitionOptions::default()
+                })
+                .await?;
+            let paths: Vec<_> = result
+                .matches
+                .iter()
+                .map(|m| m.symbol.file_path.as_path())
+                .collect();
+            assert_eq!(
+                paths,
+                expected.iter().map(Path::new).collect::<Vec<_>>(),
+                "{symbol}"
+            );
+        }
     }
     Ok(())
 }

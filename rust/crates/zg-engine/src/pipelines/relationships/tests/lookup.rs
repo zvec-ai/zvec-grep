@@ -26,6 +26,11 @@ async fn find_definition_returns_only_exact_locations() {
                 .is_none()
         );
     }
+    fs::write(
+        fixture.root.join("green.py"),
+        "class green:\n    def run(self): pass\n",
+    )
+    .expect("unindexed edit");
     let missing = fixture
         .engine
         .find_definition(request("green::run"))
@@ -472,4 +477,120 @@ async fn literal_dotted_names_round_trip_before_qualified_fallback() {
     for query in ["scope.", ".run"] {
         assert!(fixture.callers(query).await.matches.is_empty(), "{query}");
     }
+}
+
+#[tokio::test]
+async fn unindexed_definitions_confirm_syntax_scope_and_ordered_globs() {
+    let dir = tempfile::tempdir().expect("temporary workspace");
+    let root = dir.path();
+    fs::write(
+        root.join("api.py"),
+        "class Service:\n    def run(self):\n        pass\n\ndef run():\n    pass\n",
+    )
+    .expect("definitions");
+    fs::write(
+        root.join("usage.py"),
+        "def caller():\n    run() # def run():\n    missing()\n",
+    )
+    .expect("calls");
+    fs::write(root.join("other.py"), "def run():\n    pass\n").expect("another definition");
+    let engine = ZvecGrep::new();
+    let request = |symbol: &str| DefinitionOptions {
+        root: Some(root.to_owned()),
+        symbol: symbol.into(),
+        ..DefinitionOptions::default()
+    };
+    for name in ["Service.run", "Service::run"] {
+        let result = engine
+            .find_definition(request(name))
+            .await
+            .expect("qualified");
+        assert_eq!(result.matches.len(), 1);
+        let item = &result.matches[0];
+        assert_eq!(item.symbol.name, "Service::run");
+        assert_eq!((item.symbol.start_line, item.symbol.end_line), (2, 3));
+        assert!(
+            item.signature
+                .as_deref()
+                .is_some_and(|s| s.contains("def run"))
+        );
+        assert!(!result.truncated && !result.scan_incomplete);
+    }
+    let mut top = request("::run");
+    top.globs = vec![
+        crate::domain::GlobRule {
+            pattern: "*.PY".into(),
+            case_insensitive: true,
+        },
+        "!other.py".into(),
+    ];
+    let result = engine.find_definition(top).await.expect("filtered");
+    assert_eq!(result.matches.len(), 1);
+    assert_eq!(result.matches[0].symbol.start_line, 5);
+    for name in ["Missing.run", "missing"] {
+        assert!(
+            engine
+                .find_definition(request(name))
+                .await
+                .expect("miss")
+                .matches
+                .is_empty()
+        );
+    }
+    let mut limited = request("run");
+    limited.limit = Some(1);
+    let result = engine.find_definition(limited).await.expect("limited");
+    assert!(result.truncated);
+    assert_eq!(result.matches.len(), 1);
+    assert!(!root.join(".zvec-grep").exists());
+}
+
+#[tokio::test]
+async fn unindexed_scan_marks_incomplete_and_does_not_mask_invalid_indexes() {
+    let dir = tempfile::tempdir().expect("workspace");
+    let root = dir.path();
+    fs::write(
+        root.join("large.rs"),
+        format!("fn run() {{}}\n//{}", "x".repeat(1_048_576)),
+    )
+    .expect("large source");
+    let engine = ZvecGrep::new();
+    let request = DefinitionOptions {
+        root: Some(root.into()),
+        symbol: "run".into(),
+        ..DefinitionOptions::default()
+    };
+    let result = engine
+        .find_definition(request.clone())
+        .await
+        .expect("incomplete");
+    assert!(result.matches.is_empty() && result.scan_incomplete);
+    fs::create_dir(root.join(".zvec-grep")).expect("invalid index");
+    fs::write(root.join(".zvec-grep/manifest.json"), "{").expect("invalid manifest");
+    assert!(engine.find_definition(request).await.is_err());
+}
+
+#[tokio::test]
+async fn unindexed_scan_prioritizes_likely_definitions_over_uses() {
+    let dir = tempfile::tempdir().expect("workspace");
+    let root = dir.path();
+    for i in 0..129 {
+        fs::write(root.join(format!("a{i}.rs")), "fn call() { target(); }").expect("usage");
+    }
+    fs::write(
+        root.join("z.rs"),
+        "fn caller() { target(); }\nfn target() {}",
+    )
+    .expect("definition");
+    let result = ZvecGrep::new()
+        .find_definition(DefinitionOptions {
+            root: Some(root.into()),
+            symbol: "target".into(),
+            ..DefinitionOptions::default()
+        })
+        .await
+        .expect("scan");
+    assert!(result.scan_incomplete && !result.truncated);
+    assert_eq!(result.matches.len(), 1);
+    assert_eq!(result.matches[0].symbol.file_path, PathBuf::from("z.rs"));
 }

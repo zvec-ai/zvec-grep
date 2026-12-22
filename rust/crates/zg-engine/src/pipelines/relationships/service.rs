@@ -10,6 +10,7 @@ use crate::{
         DefinitionOptions, DefinitionResult, Direction, RelationshipOptions, RelationshipResult,
     },
     domain::IndexDescriptor,
+    lexical::LexicalSearchService,
     pipelines::{
         indexing::service::WorkspaceIndexService,
         read_access::{ReadSource, acquire_read_source},
@@ -41,11 +42,13 @@ pub(crate) async fn query(
     read_index(indexing, read, read_sessions, move |storage| {
         pipeline::query_symbols(storage, &request, direction)
     })
-    .await
+    .await?
+    .ok_or_else(missing_index)
 }
 
 pub(crate) async fn find_definition(
     indexing: &WorkspaceIndexService,
+    lexical: &LexicalSearchService,
     options: &DefinitionOptions,
     read_sessions: Option<&ReadSessionCache>,
 ) -> EngineResult<DefinitionResult> {
@@ -57,10 +60,15 @@ pub(crate) async fn find_definition(
         require_graph: false,
     };
     let request = options.clone();
-    read_index(indexing, read, read_sessions, move |storage| {
+    if let Some(result) = read_index(indexing, read, read_sessions, move |storage| {
         pipeline::definitions(storage, &request)
     })
-    .await
+    .await?
+    {
+        return Ok(result);
+    }
+    let root = resolve_directory(options.root.as_deref())?;
+    super::unindexed::search(lexical, &root, options).await
 }
 
 struct SymbolRead<'a> {
@@ -75,15 +83,20 @@ async fn read_index<T: Send + 'static>(
     read: SymbolRead<'_>,
     read_sessions: Option<&ReadSessionCache>,
     query: impl FnOnce(&IndexStore) -> EngineResult<T> + Send + 'static,
-) -> EngineResult<T> {
+) -> EngineResult<Option<T>> {
     let wait = LockWait::new(read.signal, read.lock_timeout_ms)?;
     wait.check_cancelled()?;
     let requested = resolve_directory(read.root)?;
-    let (source_root, layout) = find_nearest_workspace(&requested)?.ok_or_else(missing_index)?;
-    let workspace = read_workspace_manifest(&source_root, &layout)?.ok_or_else(missing_index)?;
-    if !workspace.index_enabled() {
-        return Err(missing_index());
-    }
+    // Only an unconfigured index allows a source scan. Propagate incompatible
+    // manifests, failed reads and indexes that disappear during admission.
+    let Some((source_root, layout)) = find_nearest_workspace(&requested)? else {
+        return Ok(None);
+    };
+    let Some(workspace) = read_workspace_manifest(&source_root, &layout)?
+        .filter(crate::domain::Workspace::index_enabled)
+    else {
+        return Ok(None);
+    };
     // Reject disabled workspaces before waiting for a reader or borrowing a writer.
     // Storage still uses the current configuration after admission, since a rebuild may intervene.
     if read.require_graph
@@ -133,7 +146,7 @@ async fn read_index<T: Send + 'static>(
     .await
     .map_err(|error| EngineError::internal(format!("symbol query worker failed: {error}")))??;
     wait.check_cancelled()?;
-    Ok(result)
+    Ok(Some(result))
 }
 
 fn workspace_error(error: EngineError, root: &Path) -> EngineError {

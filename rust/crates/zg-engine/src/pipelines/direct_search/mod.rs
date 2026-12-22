@@ -56,6 +56,10 @@ impl DirectSearchService {
         }
     }
 
+    pub(crate) fn lexical(&self) -> &LexicalSearchService {
+        &self.lexical
+    }
+
     pub(crate) fn with_writers(
         mut self,
         writers: crate::pipelines::indexed_search::writer::WriterContexts,

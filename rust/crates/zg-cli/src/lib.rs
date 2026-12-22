@@ -104,7 +104,7 @@ pub struct Cli {
 pub enum CommandLine {
     /// Search indexed context or run managed ripgrep.
     Query(QueryArgs),
-    /// Look up indexed definitions without reading call relationships.
+    /// Look up definitions in the index or directly in source files.
     FindDefinition(RelationshipArgs),
     /// Show persisted incoming call sites for a symbol.
     Callers(RelationshipArgs),

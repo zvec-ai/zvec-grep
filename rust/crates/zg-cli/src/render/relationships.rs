@@ -37,6 +37,13 @@ pub fn write_definitions(
             writeln!(writer, "  {}", clean(signature))?;
         }
     }
+    if result.scan_incomplete {
+        writeln!(
+            writer,
+            "{}",
+            theme.warning("... source scan incomplete; narrow the globs or use an index")
+        )?;
+    }
     if result.truncated {
         writeln!(
             writer,
