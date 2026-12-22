@@ -34,7 +34,7 @@ pub fn write_definitions(
         }
         writeln!(writer)?;
         if let Some(signature) = &item.signature {
-            writeln!(writer, "  {}", clean(signature))?;
+            writeln!(writer, "  {}", signature_preview(signature))?;
         }
     }
     if result.scan_incomplete {
@@ -52,6 +52,17 @@ pub fn write_definitions(
         )?;
     }
     Ok(())
+}
+
+fn signature_preview(signature: &str) -> String {
+    const MAX_CHARS: usize = 512;
+    let mut chars = signature.chars();
+    let mut preview: String = chars.by_ref().take(MAX_CHARS).collect();
+    if chars.next().is_some() {
+        preview.pop();
+        preview.push('…');
+    }
+    clean(&preview)
 }
 
 /// Writes relationship matches and suggestions in the shared CLI/MCP text format.
@@ -165,6 +176,18 @@ fn definition(symbol: &SymbolDefinition, theme: StatusTheme) -> String {
 mod tests {
     use super::*;
     use zg_engine::api::relationships::{RelationshipEdge, SymbolRelationships};
+
+    #[test]
+    fn signature_preview_keeps_the_marker_inside_the_character_limit() {
+        let prefix = "名".repeat(511);
+        let exact = format!("{prefix}🦀");
+        assert_eq!(signature_preview(&exact), exact);
+        assert_eq!(
+            signature_preview(&format!("{exact}x")),
+            format!("{prefix}…")
+        );
+        assert_eq!(signature_preview("fn f(\nx: i32\t)"), "fn f( x: i32 )");
+    }
 
     fn symbol(name: &str, path: &str) -> SymbolDefinition {
         SymbolDefinition {
