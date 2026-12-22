@@ -136,6 +136,30 @@ async fn exact_definitions_keep_scopes_order_and_per_symbol_limits() {
 }
 
 #[tokio::test]
+async fn definition_limit_uses_source_order_across_batches_and_skips_later_files() {
+    let fixture = Fixture::new();
+    let later = fixture.add_symbols("z2.rs", &[("build", None, 1, "fn build() {}")]);
+    let definitions: Vec<_> = (1..=150)
+        .map(|line| ("build", None, line, "fn build() {}"))
+        .collect();
+    fixture.add_symbols("a2.rs", &definitions);
+    corrupt_entity_bodies(fixture.storage_home(), std::slice::from_ref(later[0].id()));
+    let result = fixture
+        .engine
+        .find_definition(DefinitionOptions {
+            root: Some(fixture.root.clone()),
+            symbol: "build".into(),
+            limit: Some(3),
+            ..DefinitionOptions::default()
+        })
+        .await
+        .expect("only the first file needs bodies");
+    assert!(result.truncated);
+    let lines: Vec<_> = result.matches.iter().map(|m| m.symbol.start_line).collect();
+    assert_eq!(lines, [1, 2, 3]);
+}
+
+#[tokio::test]
 async fn common_names_are_bounded_after_scope_filtering_without_fts_fallback() {
     let fixture = Fixture::new();
     let common: Vec<_> = (1..=120)
