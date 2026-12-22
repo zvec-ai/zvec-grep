@@ -592,7 +592,8 @@ fn visit_symbols(
 // Only fall back from Type::method to a namespace-qualified C++ function.
 // Absolute queries and explicit namespace paths must match in full.
 pub(super) fn matches_relative_cpp(code: &CodeMetadata, symbol: &str) -> bool {
-    let Some((owner, name)) = symbol.trim().split_once("::") else {
+    let symbol = symbol.trim();
+    let Some((owner, name)) = symbol.split_once("::").or_else(|| symbol.split_once('.')) else {
         return false;
     };
     code.language == Some(Language::Cpp)

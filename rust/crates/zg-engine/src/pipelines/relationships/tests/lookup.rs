@@ -489,6 +489,26 @@ async fn unindexed_rust_module_checks_respect_parent_edits_and_scan_limits() {
     for (source, count, incomplete) in [
         ("mod api;".to_owned(), 1, false),
         ("// mod api;".to_owned(), 0, false),
+        (
+            "#[cfg_attr(test, allow(dead_code))] mod api;".to_owned(),
+            1,
+            false,
+        ),
+        (
+            "#[cfg_attr(test, doc = \"path = something\")] mod api;".to_owned(),
+            1,
+            false,
+        ),
+        (
+            "#[cfg_attr(test, path = \"other.rs\")] mod api;".to_owned(),
+            0,
+            false,
+        ),
+        (
+            "#[cfg_attr(test, cfg_attr(unix, path = \"other.rs\"))] mod api;".to_owned(),
+            0,
+            false,
+        ),
         ("#[path = \"other.rs\"]\nmod api;".to_owned(), 0, false),
         (
             format!("mod api; //{}", "x".repeat(2 * 1024 * 1024)),

@@ -384,6 +384,11 @@ async fn find_definition_keeps_cpp_scopes_and_go_constants_with_and_without_an_i
         }
         for (query, name, line) in [
             ("ColumnConst::getDataAt", "DB::ColumnConst::getDataAt", 4),
+            ("ColumnConst.getDataAt", "DB::ColumnConst::getDataAt", 4),
+            ("DB.ColumnConst.getDataAt", "DB::ColumnConst::getDataAt", 4),
+            ("::ColumnConst.getDataAt", "", 0),
+            ("wrong.ColumnConst.getDataAt", "", 0),
+            ("A.run", "A::run", 26),
             (
                 "DB::ColumnConst::getDataAt",
                 "DB::ColumnConst::getDataAt",
@@ -422,6 +427,10 @@ async fn find_definition_keeps_cpp_scopes_and_go_constants_with_and_without_an_i
             if let Some(hit) = result.matches.first() {
                 assert_eq!(hit.symbol.name, name);
                 assert_eq!(hit.symbol.start_line, line);
+                if matches!(query, "ColumnConst::insertA" | "ColumnConst::doInsertA") {
+                    assert_eq!(hit.symbol.end_line, 10, "{query}, indexed={indexed}");
+                    assert!(!hit.declaration, "{query}, indexed={indexed}");
+                }
                 assert!(!hit.signature.as_deref().unwrap_or_default().contains('#'));
             }
         }
@@ -438,7 +447,7 @@ async fn find_definition_resolves_declared_rust_modules_with_and_without_an_inde
     fs::create_dir_all(src.join("inline"))?;
     fs::write(
         src.join("lib.rs"),
-        "pub mod api;\nmod inline { mod leaf; }\nmod orphan {}\npub fn open() {}\n",
+        "#[cfg_attr(docsrs, doc(cfg(feature = \"parsing\")))]\npub mod api;\nmod inline { mod leaf; }\nmod orphan {}\npub fn open() {}\n",
     )?;
     fs::write(src.join("api.rs"), "pub fn build() {}\nmod store;\n")?;
     fs::write(

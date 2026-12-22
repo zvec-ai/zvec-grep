@@ -6,7 +6,7 @@ use std::{
     sync::Arc,
 };
 
-use tree_sitter::Parser;
+use tree_sitter::{Node, Parser};
 
 use crate::{
     EngineResult,
@@ -196,6 +196,39 @@ pub(super) fn file_module<'a>(metadata: &CodeMetadata, scope: &'a str) -> Option
     enclosing_module(scope, metadata.scope.as_deref().unwrap_or(""))
 }
 
+// A cfg_attr may only add documentation or lint settings. Only a path
+// assignment in its attribute list can redirect a conventional file module.
+fn redirects_module(attr: Node<'_>, text: &str) -> bool {
+    let Some(key) = attr.named_child(0) else {
+        return false;
+    };
+    match &text[key.byte_range()] {
+        "path" => true,
+        "cfg_attr" => {
+            let mut pending = vec![attr];
+            while let Some(node) = pending.pop() {
+                let mut cursor = node.walk();
+                let mut in_attributes = false;
+                let mut path = false;
+                for child in node.children(&mut cursor).filter(|child| !child.is_extra()) {
+                    if child.kind() == "token_tree" && (node == attr || in_attributes) {
+                        pending.push(child);
+                    }
+                    if path && child.kind() == "=" {
+                        return true;
+                    }
+                    in_attributes |= child.kind() == ",";
+                    path = in_attributes
+                        && child.kind() == "identifier"
+                        && &text[child.byte_range()] == "path";
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
 // Inspect the complete parent file. Extracted mod items may omit their
 // preceding #[path] attributes, which change the file that a declaration owns.
 pub(super) fn source_modules(text: &str) -> EngineResult<HashSet<String>> {
@@ -217,8 +250,7 @@ pub(super) fn source_modules(text: &str) -> EngineResult<HashSet<String>> {
                 "attribute_item" => {
                     redirected |= node
                         .named_child(0)
-                        .and_then(|attr| attr.named_child(0))
-                        .is_some_and(|key| matches!(&text[key.byte_range()], "path" | "cfg_attr"));
+                        .is_some_and(|attr| redirects_module(attr, text));
                     continue;
                 }
                 "mod_item" if !redirected && !node.has_error() => {

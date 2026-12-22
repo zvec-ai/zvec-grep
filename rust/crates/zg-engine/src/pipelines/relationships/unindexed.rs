@@ -57,7 +57,8 @@ pub(super) async fn search(
     tokio::task::spawn_blocking(move || {
         prioritize_candidates(&mut files, dotted.as_ref().unwrap_or(&literal));
         let mut matches = Vec::new();
-        let mut fallback = Vec::new();
+        let mut qualified = Vec::new();
+        let mut relative = Vec::new();
 
         for file in files {
             check_cancelled(Some(&signal))?;
@@ -88,15 +89,14 @@ pub(super) async fn search(
                 };
                 let out = if scan.is_match(file.relative_path(), &code, &literal)? {
                     &mut matches
+                } else if let Some(query) = &dotted
+                    && scan.is_match(file.relative_path(), &code, query)?
+                {
+                    &mut qualified
+                } else if matches_relative_cpp(&code, &symbol) {
+                    &mut relative
                 } else {
-                    let alternative = match &dotted {
-                        Some(query) => scan.is_match(file.relative_path(), &code, query)?,
-                        None => matches_relative_cpp(&code, &symbol),
-                    };
-                    if !alternative {
-                        continue;
-                    }
-                    &mut fallback
+                    continue;
                 };
                 if let Some(symbol) =
                     describe_symbol(&code, file.relative_path(), &entity.source_range)
@@ -112,7 +112,7 @@ pub(super) async fn search(
                 }
             }
             // A body in a later file can outrank an earlier declaration.
-            for group in [&mut matches, &mut fallback] {
+            for group in [&mut matches, &mut qualified, &mut relative] {
                 group.sort_by(|(a, left), (b, right)| {
                     a.cmp(b)
                         .then_with(|| compare_symbols(&left.symbol, &right.symbol))
@@ -121,9 +121,10 @@ pub(super) async fn search(
             }
         }
         check_cancelled(Some(&signal))?;
-        if matches.is_empty() {
-            matches = fallback;
-        }
+        let matches = [matches, qualified, relative]
+            .into_iter()
+            .find(|group| !group.is_empty())
+            .unwrap_or_default();
         let truncated = matches.len() > limit;
         let matches = matches
             .into_iter()

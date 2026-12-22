@@ -114,7 +114,16 @@ fn extract_code(
         return Ok(fallback_output(source, max_chars, overlap_chars));
     };
 
-    let Some((tree, input)) = parse_code(source.text, &language, code_format) else {
+    // The walk buffers containment edges and name references; the post-walk
+    // partition splits them into in-file resolved edges and pending refs.
+    // A workspace without graph storage gets a context that records nothing.
+    let mut graph_context = if collect_graph {
+        WalkContext::new()
+    } else {
+        WalkContext::disabled()
+    };
+    let Some((tree, input)) = parse_code(source.text, &language, code_format, &mut graph_context)
+    else {
         return Ok(fallback_output(source, max_chars, overlap_chars));
     };
     let bytes = input.as_ref();
@@ -127,14 +136,6 @@ fn extract_code(
         return Ok(fallback_output(source, max_chars, overlap_chars));
     }
     let mut entities = Vec::new();
-    // The walk buffers containment edges and name references; the post-walk
-    // partition splits them into in-file resolved edges and pending refs.
-    // A workspace without graph storage gets a context that records nothing.
-    let mut graph_context = if collect_graph {
-        WalkContext::new()
-    } else {
-        WalkContext::disabled()
-    };
     // Factory return types register before the entity walk so a bare-call
     // initializer binds its factory even when the factory is spelled after
     // the caller in this file. The scans below only feed the graph, so a walk
@@ -190,26 +191,29 @@ fn parse_code<'a>(
     source: &'a str,
     language: &Language,
     format: FileFormat,
+    context: &mut WalkContext,
 ) -> Option<(tree_sitter::Tree, Cow<'a, [u8]>)> {
     let mut parser = Parser::new();
     parser.set_language(language).ok()?;
     let tree = parser.parse(source, None)?;
     if format == FileFormat::Cpp
         && tree.root_node().is_error()
-        && let Some(input) = cpp_shared_body_input(source)
+        && let Some((input, offsets)) = cpp_shared_body_input(source)
         && let Some(recovered) = parser.parse(&input, None)
         && !recovered.root_node().has_error()
     {
+        context.cpp_shared_bodies = offsets;
         return Some((recovered, Cow::Owned(input)));
     }
     Some((tree, Cow::Borrowed(source.as_bytes())))
 }
 
 // Two alternative signatures sharing one body can flatten the entire class
-// into an ERROR node. Parse the first as a declaration and the second with
-// the body. Keep all byte and line offsets into the original source.
-fn cpp_shared_body_input(source: &str) -> Option<Vec<u8>> {
+// into an ERROR node. Give the first a temporary empty body in the #else
+// line. The walk maps it back to the real body without moving any offsets.
+fn cpp_shared_body_input(source: &str) -> Option<(Vec<u8>, Vec<usize>)> {
     let mut input = None;
+    let mut bodies = Vec::new();
     let signature = |s: &str| s.contains('(') && s.contains(')') && !s.contains([';', '{', '}']);
     for offsets in line_byte_offsets(source).windows(6) {
         let line = |i: usize| source[offsets[i]..offsets[i + 1]].trim();
@@ -226,9 +230,19 @@ fn cpp_shared_body_input(source: &str) -> Option<Vec<u8>> {
         for i in [0, 2, 4] {
             bytes[offsets[i]..offsets[i + 1] - 1].fill(b' ');
         }
-        bytes[offsets[2] - 1..=offsets[2]].copy_from_slice(b";\n");
+        bytes[offsets[2]..offsets[2] + 2].copy_from_slice(b"{}");
+        bodies.push(offsets[2]);
     }
-    input
+    input.map(|bytes| (bytes, bodies))
+}
+
+fn cpp_shared_body<'tree>(node: Node<'tree>, offsets: &[usize]) -> Option<Node<'tree>> {
+    if offsets.is_empty() || node.kind() != "function_definition" {
+        return None;
+    }
+    let body = node.child_by_field_name("body")?;
+    offsets.binary_search(&body.start_byte()).ok()?;
+    node.next_named_sibling()?.child_by_field_name("body")
 }
 
 /// Deepest nesting one parsed tree holds, read with a cursor rather than a
@@ -624,7 +638,7 @@ fn walk_entity_node<'tree>(
         }
         out.push(CodeEntity {
             node: entity,
-            end_node: entity,
+            end_node: cpp_shared_body(entity, &graph_context.cpp_shared_bodies).unwrap_or(entity),
             language: adapter.language(),
             name,
             symbol_type,
@@ -670,22 +684,12 @@ fn walk_entity_node<'tree>(
         } else {
             None
         };
-        scan_call_edges(
-            entity.node,
-            entity_index,
-            source,
-            format,
-            graph_context,
-            boundary,
-        );
-        scan_binding_declarations(
-            entity.node,
-            entity_index,
-            source,
-            format,
-            graph_context,
-            boundary,
-        );
+        // Both alternative C++ methods own the calls in the shared body.
+        let shared = (entity.end_node != entity.node).then_some(entity.end_node);
+        for part in std::iter::once(entity.node).chain(shared) {
+            scan_call_edges(part, entity_index, source, format, graph_context, boundary);
+            scan_binding_declarations(part, entity_index, source, format, graph_context, boundary);
+        }
         collect_inheritance_edges(entity.node, source, format, entity_index, graph_context);
     }
     // Synthetic members have no separate declaration walk. Descend their
@@ -1119,7 +1123,7 @@ fn append_entity(
     });
 }
 
-// PHP and C# retain all code outside declarations. JS/TS also needs the bodies of
+// Go, PHP and C# retain all code outside declarations. JS/TS also needs the bodies of
 // callbacks with no symbol owner: excluding their local variables must not
 // remove their contents from retrieval. C/C++ keeps the text no entity bounded
 // — a file whose only entity owns a call still has to answer for the constants,
@@ -1139,6 +1143,7 @@ fn append_code_gaps(
             FileFormat::C
                 | FileFormat::Cpp
                 | FileFormat::CSharp
+                | FileFormat::Go
                 | FileFormat::JavaScript
                 | FileFormat::Php
                 | FileFormat::TypeScript
@@ -1183,7 +1188,7 @@ fn append_code_gaps(
 
     // A JS/TS gap is a statement of a body no entity owns; only callbacks
     // carry contents worth searching, and indexing the rest would duplicate
-    // the statements between declarations. C/C++, C# and PHP gaps are the whole
+    // the statements between declarations. C/C++, Go, C# and PHP gaps are the whole
     // uncovered text, so they are taken as they are.
     if matches!(format, FileFormat::JavaScript | FileFormat::TypeScript) {
         let mut callbacks = Vec::new();

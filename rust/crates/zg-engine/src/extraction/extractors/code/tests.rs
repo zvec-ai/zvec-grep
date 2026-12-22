@@ -28,6 +28,60 @@ fn signature<'a>(fragments: &'a [super::ExtractedEntity], name: &str) -> &'a str
 }
 
 #[test]
+fn go_constants_preserve_unowned_source_in_the_index() {
+    let source = test_source(
+        &[FileFormat::Go],
+        "sys_bsd.go",
+        "package ipv4\nconst sockoptReceiveInterface = 1\nvar (\n ctlOpts = []int{42}\n sockOpts = 7\n)\n",
+    );
+    for output in [
+        extract_for_indexing(source, ChunkOptions::default()).expect("code extraction"),
+        crate::extraction::extract_without_graph(source, ChunkOptions::default())
+            .expect("code extraction"),
+    ] {
+        assert_eq!(
+            signature(&output.fragments, "sockoptReceiveInterface"),
+            "sockoptReceiveInterface = 1"
+        );
+        assert!(output.fragments.iter().any(|fragment| {
+            test_metadata(fragment).is_none()
+                && matches!(test_content(fragment), Content::Code(text)
+                if text.contains("ctlOpts = []int{42}") && text.contains("sockOpts = 7"))
+        }));
+    }
+}
+
+#[test]
+fn cpp_alternative_signatures_share_calls_and_ranges() {
+    use std::fmt::Write;
+    let mut header = String::from(
+        "namespace DB {\nclass ColumnConst final {\npublic:\n    int getDataAt(int) const { return 1; }\n",
+    );
+    for suffix in ["A", "B", "C"] {
+        writeln!(header, "#if !defined(DEBUG)\n    void insert{suffix}(int)\n#else\n    void doInsert{suffix}(int)\n#endif\n    {{ notify(); }}").expect("write header");
+    }
+    header.push_str("};\nint other() { return 1; }\n}\n");
+    let output = extract_for_indexing(
+        test_source(&[FileFormat::Cpp], "column.h", &header),
+        ChunkOptions::default(),
+    )
+    .expect("code extraction");
+    let graph = output.graph.expect("C++ graph");
+    for name in ["insertA", "doInsertA"] {
+        let item = named(&output.fragments, name);
+        assert!(
+            matches!(test_content(item), Content::Code(text) if text.ends_with("{ notify(); }"))
+        );
+        assert!(
+            graph.pending.iter().any(
+                |edge| edge.ref_name == "notify" && &output.fragments[edge.owner_index] == item
+            ),
+            "{name}"
+        );
+    }
+}
+
+#[test]
 #[expect(
     clippy::too_many_lines,
     reason = "one fixture verifies C# declaration metadata together"
