@@ -28,7 +28,7 @@ use crate::{
         EntityMetadata, FileId, FileRecord, FragmentId, FtsConfig, IndexField, IndexLayout,
         SourcePath, model::EmbeddingMetric,
     },
-    utils::sha256_hex_parts,
+    utils::{replace_nul_with_space, sha256_hex_parts},
 };
 
 const MAX_TOP_K: usize = 100_000;
@@ -111,7 +111,7 @@ impl Fragments {
             let kind = CollectionKind::from(owner.content().kind());
             if kind == CollectionKind::Text {
                 native(
-                    doc.add_string("text", &index_text(&entry.fts_text)),
+                    doc.add_string("text", &replace_nul_with_space(&entry.fts_text)),
                     "encode searchable text",
                 )?;
             }
@@ -226,7 +226,7 @@ impl Fragments {
         }
         let mut fts = native(Fts::new(), "create full-text request")?;
         native(
-            fts.set_match_string(&index_text(query)),
+            fts.set_match_string(&replace_nul_with_space(query)),
             "set full-text query",
         )?;
         let mut request = native(
@@ -681,15 +681,6 @@ fn top_k(limit: usize) -> EngineResult<i32> {
     }
     i32::try_from(limit)
         .map_err(|_| EngineError::invalid_argument("storage query limit is too large"))
-}
-
-// C strings cannot contain NUL; indexed projections preserve token boundaries.
-fn index_text(text: &str) -> Cow<'_, str> {
-    if text.contains('\0') {
-        Cow::Owned(text.replace('\0', " "))
-    } else {
-        Cow::Borrowed(text)
-    }
 }
 
 fn reject_foreign_ids(

@@ -864,11 +864,9 @@ fn empty_selection_lists_compile_to_false_without_native_in_syntax() {
 }
 
 #[test]
-fn query_limits_and_nul_text_preserve_native_boundaries() {
+fn query_limits_preserve_native_boundaries() {
     assert!(top_k(MAX_TOP_K).is_ok());
     assert!(top_k(MAX_TOP_K + 1).is_err());
-    assert_eq!(index_text("before\0after"), "before after");
-    assert!(matches!(index_text("plain"), Cow::Borrowed(_)));
 }
 
 #[test]
