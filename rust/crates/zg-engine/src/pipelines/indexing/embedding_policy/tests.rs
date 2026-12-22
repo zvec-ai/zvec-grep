@@ -144,11 +144,12 @@ async fn formats_share_index_detection_and_do_not_count_ambiguous_files_twice() 
     write(root, "drawing.odg", "drawing");
     write(root, "binary.unknown", [0, 1, 2, 3]);
     write(root, "empty.md", "");
-    write(root, "oversized.rs", vec![b' '; 1024 * 1024 + 1]);
+    write(root, "at_limit.go", vec![b' '; 2 * 1024 * 1024]);
+    write(root, "oversized.rs", vec![b' '; 2 * 1024 * 1024 + 1]);
     let analysis = analyze(root, &ScanRules::default(), None)
         .await
         .expect("analysis");
-    assert_eq!(analysis.code.files, 2);
+    assert_eq!(analysis.code.files, 3);
     assert_eq!(analysis.text.files, 2);
     assert_eq!(analysis.other_files, 2);
 }

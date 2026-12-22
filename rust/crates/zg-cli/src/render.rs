@@ -1111,7 +1111,7 @@ Indexing rules:
   Default size limits:
   KIND   MAX SIZE
   -----  --------
-  Code   1 MiB
+  Code   2 MiB
   Text   256 MiB
   Data   16 MiB
   Image  10 MiB

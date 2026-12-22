@@ -56,7 +56,7 @@ use super::{
 
 const MAX_SKIPPED_FILE_SAMPLES: usize = 20;
 // All default file-size limits are at least this large.
-const MIN_DEFAULT_FILE_SIZE_BYTES: u64 = 1024 * 1024;
+const MIN_DEFAULT_FILE_SIZE_BYTES: u64 = 2 * 1024 * 1024;
 const EMBEDDING_TRANSIENT_MAX_RETRIES: usize = 3;
 const EMBEDDING_RATE_LIMIT_MAX_RETRIES: usize = 6;
 const EMBEDDING_TRANSIENT_RETRY_BASE_DELAY: Duration = Duration::from_millis(500);
@@ -5743,6 +5743,32 @@ mod tests {
                 1
             );
         }
+    }
+
+    #[tokio::test]
+    async fn default_code_limit_includes_two_mib_and_reports_larger_files() {
+        let directory = tempdir().expect("temporary directory");
+        let workspace = workspace(directory.path());
+        let limit = 2 * 1024 * 1024;
+        let files = [
+            ("checker.go", limit),
+            ("larger.go", limit + 1),
+            ("notes.md", limit + 1),
+        ]
+        .into_iter()
+        .map(|(path, size)| DiscoveredFile {
+            root: workspace.source_root().to_path_buf(),
+            ..scanned_bytes(path, size).discovered
+        })
+        .collect();
+        let (scanned, skipped) = classify_files(&workspace, files, &[], &TaskControl::default())
+            .await
+            .expect("classify files");
+        assert_eq!(scanned.len(), 2);
+        assert_eq!(skipped.len(), 1);
+        assert_eq!(skipped[0].path, workspace.source_root().join("larger.go"));
+        assert_eq!(skipped[0].reason, SkippedFileReason::TooLarge);
+        assert_eq!(skipped[0].limit_bytes, Some(limit));
     }
 
     #[tokio::test]
