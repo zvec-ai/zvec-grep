@@ -8,7 +8,7 @@ use std::{
 
 use super::pipeline::{
     check_cancelled, compare_symbols, definition_rank, describe_symbol, dotted_symbol,
-    matches_scope, split_symbol,
+    matches_relative_cpp, matches_scope, split_symbol,
 };
 use super::rust_modules::{file_module, is_crate_root, source_modules};
 use crate::{
@@ -36,9 +36,9 @@ pub(super) async fn search(
     root: &Path,
     options: &DefinitionOptions,
 ) -> EngineResult<DefinitionResult> {
-    let symbol = options.symbol.trim();
-    let literal = split_symbol(symbol);
-    let dotted = dotted_symbol(symbol, &literal.0);
+    let symbol = options.symbol.trim().to_owned();
+    let literal = split_symbol(&symbol);
+    let dotted = dotted_symbol(&symbol, &literal.0);
     // A literal dotted name also contains its final component.
     let name = &dotted.as_ref().unwrap_or(&literal).0;
     let request = candidate_request(name, options);
@@ -88,12 +88,15 @@ pub(super) async fn search(
                 };
                 let out = if scan.is_match(file.relative_path(), &code, &literal)? {
                     &mut matches
-                } else if let Some(query) = &dotted
-                    && scan.is_match(file.relative_path(), &code, query)?
-                {
-                    &mut fallback
                 } else {
-                    continue;
+                    let alternative = match &dotted {
+                        Some(query) => scan.is_match(file.relative_path(), &code, query)?,
+                        None => matches_relative_cpp(&code, &symbol),
+                    };
+                    if !alternative {
+                        continue;
+                    }
+                    &mut fallback
                 };
                 if let Some(symbol) =
                     describe_symbol(&code, file.relative_path(), &entity.source_range)

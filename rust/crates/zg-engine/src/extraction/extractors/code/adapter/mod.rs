@@ -51,6 +51,7 @@ const CPP: LanguageAdapter = LanguageAdapter {
 const GO: LanguageAdapter = LanguageAdapter {
     kind: Language::Go,
     entity_types: &[
+        "const_spec",
         "function_declaration",
         "method_elem",
         "method_spec",
@@ -231,6 +232,18 @@ impl LanguageAdapter {
         node: Node<'tree>,
         source: &[u8],
     ) -> Vec<Node<'tree>> {
+        if self.kind == Language::Go && node.kind() == "const_spec" {
+            let names: Vec<_> = node
+                .children_by_field_name("name", &mut node.walk())
+                .filter(|name| name.kind() == "identifier")
+                .collect();
+            if names.len() != 1 || text(names[0], source) == "_" {
+                return names
+                    .into_iter()
+                    .filter(|name| text(*name, source) != "_")
+                    .collect();
+            }
+        }
         if matches!(self.kind, Language::JavaScript | Language::TypeScript)
             && node.kind() == "variable_declarator"
         {
@@ -273,6 +286,7 @@ impl LanguageAdapter {
             Language::C | Language::Cpp => nested_type_specifier(node)
                 .and_then(|specifier| extract_c_family_name(specifier, source))
                 .or_else(|| extract_c_family_name(node, source)),
+            Language::Go if node.kind() == "identifier" => Some(text(node, source).to_owned()),
             Language::Go => field_text(node, "name", source),
             Language::CSharp => csharp::extract_name(node, source),
             Language::Java
@@ -368,6 +382,9 @@ impl LanguageAdapter {
 
     pub(super) fn extract_signature(self, node: Node<'_>, source: &[u8]) -> Option<String> {
         match self.kind {
+            Language::Go if node.kind() == "identifier" => {
+                extract_generic_signature(node.parent()?, source)
+            }
             Language::JavaScript | Language::TypeScript => {
                 extract_javascript_signature(node, source)
             }
@@ -399,7 +416,10 @@ impl LanguageAdapter {
                     | "lexical_declaration"
                     | "variable_declaration"
             ),
-            Language::Go => parent.kind() == "type_declaration",
+            Language::Go => matches!(
+                parent.kind(),
+                "type_declaration" | "const_declaration" | "const_spec"
+            ),
             _ => false,
         }) {
             if let Some(outer) = extract_preceding_doc(parent, source) {
@@ -422,6 +442,10 @@ impl LanguageAdapter {
 
     fn should_index_entity(self, node: Node<'_>) -> bool {
         match self.kind {
+            Language::Go if node.kind() == "const_spec" => node
+                .parent()
+                .and_then(|decl| decl.parent())
+                .is_some_and(|parent| parent.kind() == "source_file"),
             // Only function-shaped declarations (`void f(int);`, in-class
             // member declarations, function-pointer variables) become
             // entities; plain variable declarations stay unindexed. A member
@@ -1073,6 +1097,7 @@ fn classify_c_family(node: Node<'_>) -> Option<SymbolType> {
 
 fn classify_go(node: Node<'_>) -> Option<SymbolType> {
     match node.kind() {
+        "const_spec" | "identifier" => Some(SymbolType::Value),
         "type_alias" => Some(SymbolType::Alias),
         "type_spec" => match node.child_by_field_name("type").map(|item| item.kind()) {
             Some("interface_type") => Some(SymbolType::Interface),

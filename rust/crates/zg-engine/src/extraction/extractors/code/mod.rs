@@ -7,7 +7,7 @@ pub(crate) use outline::code_outline;
 
 use tree_sitter::{Language, Node, Parser};
 
-use std::collections::HashMap;
+use std::{borrow::Cow, collections::HashMap};
 
 use crate::{
     EngineError,
@@ -114,13 +114,10 @@ fn extract_code(
         return Ok(fallback_output(source, max_chars, overlap_chars));
     };
 
-    let mut parser = Parser::new();
-    if parser.set_language(&language).is_err() {
-        return Ok(fallback_output(source, max_chars, overlap_chars));
-    }
-    let Some(tree) = parser.parse(source.text, None) else {
+    let Some((tree, input)) = parse_code(source.text, &language, code_format) else {
         return Ok(fallback_output(source, max_chars, overlap_chars));
     };
+    let bytes = input.as_ref();
     // The scan and the walk that follow recurse once per level of this tree,
     // and a generated file can nest deeper than the stack the pass runs on. The
     // depth is read without recursion, before either pass starts, so a tree
@@ -129,7 +126,6 @@ fn extract_code(
     if tree_depth(&tree) > MAX_TREE_DEPTH {
         return Ok(fallback_output(source, max_chars, overlap_chars));
     }
-    let bytes = source.text.as_bytes();
     let mut entities = Vec::new();
     // The walk buffers containment edges and name references; the post-walk
     // partition splits them into in-file resolved edges and pending refs.
@@ -188,6 +184,51 @@ fn extract_code(
         code_format,
         (max_chars, overlap_chars),
     ))
+}
+
+fn parse_code<'a>(
+    source: &'a str,
+    language: &Language,
+    format: FileFormat,
+) -> Option<(tree_sitter::Tree, Cow<'a, [u8]>)> {
+    let mut parser = Parser::new();
+    parser.set_language(language).ok()?;
+    let tree = parser.parse(source, None)?;
+    if format == FileFormat::Cpp
+        && tree.root_node().is_error()
+        && let Some(input) = cpp_shared_body_input(source)
+        && let Some(recovered) = parser.parse(&input, None)
+        && !recovered.root_node().has_error()
+    {
+        return Some((recovered, Cow::Owned(input)));
+    }
+    Some((tree, Cow::Borrowed(source.as_bytes())))
+}
+
+// Two alternative signatures sharing one body can flatten the entire class
+// into an ERROR node. Parse the first as a declaration and the second with
+// the body. Keep all byte and line offsets into the original source.
+fn cpp_shared_body_input(source: &str) -> Option<Vec<u8>> {
+    let mut input = None;
+    let signature = |s: &str| s.contains('(') && s.contains(')') && !s.contains([';', '{', '}']);
+    for offsets in line_byte_offsets(source).windows(6) {
+        let line = |i: usize| source[offsets[i]..offsets[i + 1]].trim();
+        if line(2) != "#else"
+            || line(4) != "#endif"
+            || !line(0).starts_with("#if")
+            || !source[offsets[5]..].trim_start().starts_with('{')
+            || !signature(line(1))
+            || !signature(line(3))
+        {
+            continue;
+        }
+        let bytes = input.get_or_insert_with(|| source.as_bytes().to_vec());
+        for i in [0, 2, 4] {
+            bytes[offsets[i]..offsets[i + 1] - 1].fill(b' ');
+        }
+        bytes[offsets[2] - 1..=offsets[2]].copy_from_slice(b";\n");
+    }
+    input
 }
 
 /// Deepest nesting one parsed tree holds, read with a cursor rather than a

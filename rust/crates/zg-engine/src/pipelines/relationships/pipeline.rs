@@ -131,6 +131,7 @@ fn definition_groups(
     limit: usize,
 ) -> EngineResult<Vec<(FileRecord, Vec<EntityId>)>> {
     let mut groups = BTreeMap::new();
+    let mut relative = BTreeMap::new();
     visit_symbols(
         view,
         name,
@@ -138,6 +139,11 @@ fn definition_groups(
         Some(filter),
         Some(options),
         |id, file, code| {
+            let groups = if matches_relative_cpp(code, &options.symbol) {
+                &mut relative
+            } else {
+                &mut groups
+            };
             let key = (definition_rank(code), file.relative_path().clone());
             let (_, ids) = groups
                 .entry(key)
@@ -151,6 +157,9 @@ fn definition_groups(
             ControlFlow::Continue(())
         },
     )?;
+    if groups.is_empty() {
+        groups = relative;
+    }
     Ok(groups.into_values().collect())
 }
 
@@ -545,8 +554,10 @@ fn visit_symbols(
                 if metadata.symbol_name.as_deref() != Some(name) {
                     return None;
                 }
-                let module =
-                    scope.filter(|scope| !matches_scope(&metadata, scope, definition.is_some()));
+                let module = scope.filter(|scope| {
+                    !matches_scope(&metadata, scope, definition.is_some())
+                        && !definition.is_some_and(|q| matches_relative_cpp(&metadata, &q.symbol))
+                });
                 (module.is_none() || metadata.language == Some(Language::Rust))
                     .then_some((id, (file_id, metadata, module)))
             })
@@ -576,6 +587,23 @@ fn visit_symbols(
         }
     }
     Ok(())
+}
+
+// Only fall back from Type::method to a namespace-qualified C++ function.
+// Absolute queries and explicit namespace paths must match in full.
+pub(super) fn matches_relative_cpp(code: &CodeMetadata, symbol: &str) -> bool {
+    let Some((owner, name)) = symbol.trim().split_once("::") else {
+        return false;
+    };
+    code.language == Some(Language::Cpp)
+        && code.symbol_type == Some(SymbolType::Function)
+        && !owner.is_empty()
+        && code.symbol_name.as_deref() == Some(name)
+        && code
+            .scope
+            .as_deref()
+            .and_then(|s| s.rsplit_once("::"))
+            .is_some_and(|(_, last)| last == owner)
 }
 
 pub(super) fn matches_scope(code: &CodeMetadata, scope: &str, include_package: bool) -> bool {
