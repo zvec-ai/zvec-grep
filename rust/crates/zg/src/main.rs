@@ -155,7 +155,7 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
     match &plan {
         CliPlan::Rg(args) => {
             warn();
-            return Ok(ZvecGrep::run_rg(args));
+            return Ok(ZvecGrep::run_pattern_cli(args));
         }
         CliPlan::Help(topic) => {
             warn();

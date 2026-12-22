@@ -4,7 +4,7 @@ use std::{ffi::OsString, process::ExitCode};
 
 use crate::{api::pattern::parse_modified_time, pipelines::direct_search::PdfSources};
 
-pub(crate) fn run_rg(args: &[OsString]) -> ExitCode {
+pub(crate) fn run_cli(args: &[OsString]) -> ExitCode {
     ripgrep::run_cli(args, |mut plan| {
         let root = std::env::current_dir()?;
         if plan.revision().is_some() {

@@ -224,7 +224,7 @@ fn native_pdf_reports_match_pages_and_warns_about_stale_text() {
             "manual.pdf".into(),
         ];
         assert_eq!(
-            crate::ZvecGrep::run_rg(&args),
+            crate::ZvecGrep::run_pattern_cli(&args),
             std::process::ExitCode::SUCCESS
         );
         return;

@@ -29,7 +29,7 @@ use ripgrep::{
 };
 use tokio::sync::Semaphore;
 
-pub(crate) use self::cli::run_rg;
+pub(crate) use self::cli::run_cli;
 use self::diagnostics::diagnostics;
 use self::matches::{Hits, trim_line_terminator};
 use self::types::{DeferredSources, PatternMatch, PatternSearchReply, PatternSearchRequest};

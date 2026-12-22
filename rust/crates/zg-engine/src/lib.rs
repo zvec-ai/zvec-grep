@@ -68,8 +68,8 @@ impl ZvecGrep {
     /// Run the process-level rg interface once, before starting a logger or runtime.
     /// Use [`Self::context`] with `rg` enabled for structured results.
     #[must_use]
-    pub fn run_rg(args: &[std::ffi::OsString]) -> std::process::ExitCode {
-        pattern::run_rg(args)
+    pub fn run_pattern_cli(args: &[std::ffi::OsString]) -> std::process::ExitCode {
+        pattern::run_cli(args)
     }
 
     /// Enumerates current files without reading source contents or opening an index.
