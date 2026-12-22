@@ -17,7 +17,7 @@ use uuid::Uuid;
 use zg_engine::{
     EngineError, ErrorReport,
     api::index::{IndexOptions, IndexResult, options::ScanRulesUpdate},
-    api::info::InfoOptions,
+    api::info::{DropResult, InfoOptions},
 };
 
 const MAX_PERSISTED_ERROR_CHARS: usize = 512;
@@ -29,8 +29,8 @@ const MAX_RETAINED_FINISHED_JOBS: usize = 256;
 pub(crate) trait IndexExecutor: Send + Sync {
     async fn index(&self, options: IndexOptions) -> Result<IndexResult, EngineError>;
 
-    async fn drop_index(&self, _options: InfoOptions) -> Result<bool, EngineError> {
-        Ok(false)
+    async fn drop_index(&self, _options: InfoOptions) -> Result<DropResult, EngineError> {
+        Ok(false.into())
     }
 }
 
@@ -153,6 +153,7 @@ struct ScheduledJob {
     options: Mutex<Option<IndexOptions>>,
     cancellation: CancellationToken,
     explicit_fts: bool,
+    storage_directory: Option<PathBuf>,
     shared: AtomicBool,
     result: Mutex<Option<IndexResult>>,
     finished: AtomicBool,
@@ -213,7 +214,12 @@ impl IndexJobScheduler {
             // rebuild flag, after every preceding request has finished.
             if !tail.cancellation.is_cancelled()
                 && !tail.explicit_fts
-                && options.fts.is_empty()
+                && !has_fts_update(&options)
+                && tail.storage_directory
+                    == options
+                        .expected_index_dir
+                        .clone()
+                        .or_else(|| options.index_dir.clone())
                 && (!needs_followup || snapshot.state == JobState::Queued)
             {
                 // Once another caller relies on a job, request cancellation must not stop it.
@@ -306,6 +312,17 @@ impl IndexJobScheduler {
             .latest_by_root
             .get(canonical_root)
             .map(|job| lock(&job.snapshot).clone())
+    }
+
+    /// Background MCP callers retrieve notices when polling the completed job.
+    pub(crate) fn warnings(&self, id: Uuid) -> Vec<String> {
+        let job = lock(&self.inner.state).jobs.get(&id).cloned();
+        job.and_then(|job| {
+            lock(&job.result)
+                .as_ref()
+                .map(|result| result.warnings.clone())
+        })
+        .unwrap_or_default()
     }
 
     pub(crate) fn has_active_root(&self, canonical_root: &PathBuf) -> bool {
@@ -450,7 +467,11 @@ fn create_job(
             progress: None,
             error: None,
         }),
-        explicit_fts: !options.fts.is_empty(),
+        explicit_fts: has_fts_update(&options),
+        storage_directory: options
+            .expected_index_dir
+            .clone()
+            .or_else(|| options.index_dir.clone()),
         options: Mutex::new(Some(options)),
         cancellation: CancellationToken::new(),
         shared: AtomicBool::new(reason == JobReason::Watch),
@@ -609,6 +630,10 @@ fn finish_job(inner: &Arc<SchedulerInner>, job: &Arc<ScheduledJob>) {
     if let Some(followup) = followup {
         spawn_job(Arc::clone(inner), followup);
     }
+}
+
+fn has_fts_update(options: &IndexOptions) -> bool {
+    options.fts.is_some() || options.auto_code_filter.is_some()
 }
 
 fn has_selection_update(options: &IndexOptions) -> bool {
@@ -1162,7 +1187,7 @@ mod tests {
         api::{
             context::options::FileFormat,
             index::{
-                IndexOptions, IndexResult,
+                FtsConfig, IndexOptions, IndexResult,
                 options::{ScanRulesUpdate, WorkspaceChange},
             },
         },
@@ -1877,7 +1902,7 @@ mod tests {
     async fn create_fts_index(
         engine: &zg_engine::ZvecGrep,
         root: &std::path::Path,
-        fts: zg_engine::api::index::FtsConfigUpdate,
+        fts: Option<zg_engine::api::index::FtsConfigUpdate>,
     ) {
         use zg_engine::api::index::options::{Device, EmbeddingModelSpec};
 
@@ -1899,6 +1924,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn auto_code_filter_opt_out_is_not_coalesced_with_default_jobs() {
+        let executor = Arc::new(RecordingExecutor {
+            calls: Mutex::new(Vec::new()),
+            started: Notify::new(),
+            releases: tokio::sync::Semaphore::new(0),
+        });
+        let scheduler = IndexJobScheduler::new(executor.clone(), SchedulerConfig::default());
+        let root = std::env::temp_dir().join("fts-auto-code");
+        let submit = |auto_code_filter| {
+            scheduler
+                .submit(
+                    root.clone(),
+                    IndexOptions {
+                        auto_code_filter,
+                        ..Default::default()
+                    },
+                    JobReason::Manual,
+                )
+                .expect("submit")
+                .job
+                .id
+        };
+        let first = submit(None);
+        executor.started.notified().await;
+        let second = submit(Some(false));
+        let third = submit(None);
+        assert_ne!(first, second);
+        assert_ne!(second, third);
+        executor.releases.add_permits(3);
+        scheduler.wait(third).await.expect("completed");
+        scheduler.shutdown().await;
+        let calls = executor.calls.lock().expect("calls");
+        assert_eq!(
+            calls
+                .iter()
+                .map(|options| options.auto_code_filter)
+                .collect::<Vec<_>>(),
+            [None, Some(false), None]
+        );
+    }
+
+    #[tokio::test]
     async fn queued_fts_changes_require_their_own_rebuild_in_both_orders() {
         use zg_engine::api::index::FtsConfigUpdate;
 
@@ -1907,16 +1974,14 @@ mod tests {
         for rebuild_first in [true, false] {
             let workspace = tempfile::tempdir().expect("workspace");
             let root = workspace.path().canonicalize().expect("root");
-            let standard = FtsConfigUpdate {
-                tokenizer: Some("standard".into()),
-                filters: Some(vec!["lowercase".into()]),
-                extra_params: Some(serde_json::Map::new()),
-            };
-            let jieba = FtsConfigUpdate {
-                tokenizer: Some("jieba".into()),
-                filters: Some(Vec::new()),
-                extra_params: Some(serde_json::Map::new()),
-            };
+            let standard: Option<FtsConfigUpdate> = serde_json::from_value(serde_json::json!({
+                "tokenizer": "standard", "filters": ["lowercase"], "extraParams": {}
+            }))
+            .expect("standard analysis");
+            let jieba: Option<FtsConfigUpdate> = serde_json::from_value(serde_json::json!({
+                "tokenizer": "jieba", "filters": [], "extraParams": {}
+            }))
+            .expect("Jieba analysis");
             create_fts_index(&executor, &root, standard.clone()).await;
             let submit = |fts, rebuild| {
                 scheduler
@@ -1941,13 +2006,10 @@ mod tests {
                 .await
                 .expect("hold queued jobs");
             let (rebuild, change) = if rebuild_first {
-                (
-                    submit(FtsConfigUpdate::default(), true),
-                    submit(jieba.clone(), false),
-                )
+                (submit(None, true), submit(jieba.clone(), false))
             } else {
                 let change = submit(jieba.clone(), false);
-                (submit(FtsConfigUpdate::default(), true), change)
+                (submit(None, true), change)
             };
             // A same-analysis request after both jobs checks the index left by them.
             let unchanged = submit(standard, false);
@@ -1961,7 +2023,10 @@ mod tests {
                 .error
                 .expect("configuration conflict");
             assert_eq!(error.report.code, EngineError::INVALID_ARGUMENT);
-            assert!(error.report.message.contains("different FTS configuration"));
+            assert_eq!(
+                error.report.message,
+                r#"FTS tokenizer would change from "standard" to "jieba""#
+            );
             for id in [rebuild, unchanged] {
                 assert_eq!(
                     scheduler.wait(id).await.expect("job").job.state,
@@ -2351,6 +2416,7 @@ mod tests {
     #[test]
     fn merged_refresh_preserves_target_scoped_once_consent() {
         let target = zg_engine::authorization::IndexAuthorization {
+            index_dir: None,
             root: std::env::temp_dir(),
             workspace_roots: vec![std::env::temp_dir()],
             model: "qwen/text-embedding-v4".into(),
@@ -2762,10 +2828,8 @@ mod tests {
                 root.clone(),
                 IndexOptions {
                     signal,
-                    fts: zg_engine::api::index::FtsConfigUpdate {
-                        tokenizer: Some(tokenizer.into()),
-                        ..Default::default()
-                    },
+                    fts: serde_json::from_value(serde_json::json!({"tokenizer": tokenizer}))
+                        .expect("FTS update"),
                     ..Default::default()
                 },
                 JobReason::Manual,
@@ -2811,7 +2875,11 @@ mod tests {
         assert_eq!(
             calls
                 .iter()
-                .filter_map(|options| options.fts.tokenizer.as_deref())
+                .filter_map(|options| options.fts.as_ref())
+                .map(|update| update
+                    .apply(&FtsConfig::default())
+                    .expect("analysis")
+                    .tokenizer)
                 .collect::<Vec<_>>(),
             ["standard", "whitespace", "ngram"]
         );
@@ -2892,6 +2960,7 @@ mod tests {
                 .expect("scheduler should attach progress")
                 .report(zg_engine::api::index::progress::IndexProgress {
                     phase: zg_engine::api::index::progress::IndexProgressPhase::Indexing,
+                    setup_warning: None,
                     files_total: Some(10),
                     files_indexed: Some(4),
                     files_failed: Some(1),
@@ -2926,6 +2995,7 @@ mod tests {
             let reporter = options.on_progress.expect("reporter");
             reporter.report(IndexProgress {
                 phase: IndexProgressPhase::Indexing,
+                setup_warning: None,
                 files_total: Some(1),
                 files_indexed: Some(0),
                 files_failed: Some(0),
@@ -2939,6 +3009,7 @@ mod tests {
             });
             reporter.report(IndexProgress {
                 phase: IndexProgressPhase::Indexing,
+                setup_warning: None,
                 files_total: Some(1),
                 files_indexed: Some(0),
                 files_failed: Some(0),

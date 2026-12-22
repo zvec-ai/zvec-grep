@@ -175,7 +175,7 @@ async fn assert_current_index(engine: &ZvecGrep, root: &Path) -> TestResult<Valu
 }
 
 #[tokio::test]
-async fn current_version_without_graph_setting_supports_search_refresh_and_watch() -> TestResult {
+async fn current_version_supports_search_refresh_and_watch() -> TestResult {
     let temporary = tempdir()?;
     let root = temporary.path();
     let server = EmbeddingServer::start()?;
@@ -183,15 +183,9 @@ async fn current_version_without_graph_setting_supports_search_refresh_and_watch
     fs::write(root.join("note.txt"), "Orchard documentation.")?;
     let engine = ZvecGrep::new();
     engine.index(options.clone()).await?;
-    let mut manifest = assert_current_index(&engine, root).await?;
+    let manifest = assert_current_index(&engine, root).await?;
     let generation = manifest["storageGeneration"].clone();
-    // The graph setting remains optional within the current index version.
-    manifest["index"]["descriptor"]
-        .as_object_mut()
-        .expect("descriptor")
-        .remove("graphIndexing");
-    let original = serde_json::to_vec(&manifest)?;
-    fs::write(root.join(".zvec-grep/manifest.json"), &original)?;
+    let original = fs::read(root.join(".zvec-grep/manifest.json"))?;
 
     let query = |word: &str| ContextOptions {
         root: Some(root.to_path_buf()),
@@ -219,7 +213,7 @@ async fn current_version_without_graph_setting_supports_search_refresh_and_watch
     assert!(!engine.context(query("vineyard")).await?.items.is_empty());
     let manifest = assert_current_index(&engine, root).await?;
     assert_eq!(manifest["storageGeneration"], generation);
-    assert_eq!(manifest["index"]["descriptor"]["graphIndexing"], false);
+    assert_eq!(manifest["index"]["descriptor"]["graph"], false);
     assert!(!root.join(".zvec-grep/index/graph").exists());
     engine.close();
     Ok(())

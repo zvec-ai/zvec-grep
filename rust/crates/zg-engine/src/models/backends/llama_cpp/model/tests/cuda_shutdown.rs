@@ -87,13 +87,10 @@ fn exercise_child(scenario: &str) {
     let model = runtime.block_on(async {
         let model = LlamaCppEmbeddingModel::new(
             entry("local/embeddinggemma-300m"),
-            ModelConfig {
-                cache_dir: Some(PathBuf::from(
-                    env::var_os("ZVEC_GREP_TEST_MODEL_CACHE").expect("pinned Gemma cache"),
-                )),
-                device: Some(Device::Cuda),
-                ..ModelConfig::default()
-            },
+            Some(PathBuf::from(
+                env::var_os("ZVEC_GREP_TEST_MODEL_CACHE").expect("pinned Gemma cache"),
+            )),
+            Some(Device::Cuda),
             ModelComputeRuntime::shared(),
             test_resources(concurrency),
         );

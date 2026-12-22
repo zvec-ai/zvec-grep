@@ -3,7 +3,7 @@ use crate::domain::{
     ByteRange, Content, FileIndexStatus, FileSnapshot, MarkdownMetadata, Range, SymbolType,
     TextRange,
 };
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 fn file(id: u32, path: impl Into<PathBuf>) -> FileRecord {
     FileRecord::new(
@@ -46,7 +46,7 @@ fn model() -> EmbeddingModelInfo {
 fn metadata_store(path: &Path) -> Fragments {
     super::super::zvec::initialize().expect("initialize zvec");
     Fragments::open(
-        path,
+        IndexLayout::new(path),
         &[model()],
         &FtsConfig::default(),
         false,
@@ -60,8 +60,9 @@ fn fts_language_presets_work_with_the_native_analyzer_and_stem_english_by_defaul
     super::super::zvec::initialize().expect("initialize zvec");
     for preset in crate::config::fts_languages::builtins().into_values() {
         let root = tempfile::tempdir().expect("storage");
+        let layout = IndexLayout::new(root.path());
         let store = Fragments::open(
-            root.path(),
+            layout,
             &[model()],
             &preset.config,
             false,
@@ -74,14 +75,9 @@ fn fts_language_presets_work_with_the_native_analyzer_and_stem_english_by_defaul
         write_fixture(&store, &file, &entities, &entries);
         store.flush().expect("flush");
         drop(store);
-        let reopened = Fragments::open(
-            root.path(),
-            &[model()],
-            &preset.config,
-            true,
-            VectorEngine::Hnsw,
-        )
-        .unwrap_or_else(|error| panic!("reopen {}: {error}", preset.name));
+        let reopened =
+            Fragments::open(layout, &[model()], &preset.config, true, VectorEngine::Hnsw)
+                .unwrap_or_else(|error| panic!("reopen {}: {error}", preset.name));
         let query = if preset.name == "en" {
             "runs"
         } else {
@@ -128,12 +124,13 @@ fn configured_fts_analysis_controls_real_queries_and_survives_reopening() {
     ];
     for (tokenizer, filters, parameters, texts, queries) in cases {
         let root = tempfile::tempdir().expect("storage");
+        let layout = IndexLayout::new(root.path());
         let config = FtsConfig {
             tokenizer: tokenizer.into(),
             filters: filters.into_iter().map(str::to_owned).collect(),
             extra_params: parameters.as_object().expect("parameters").clone(),
         };
-        let store = Fragments::open(root.path(), &[model()], &config, false, VectorEngine::Hnsw)
+        let store = Fragments::open(layout, &[model()], &config, false, VectorEngine::Hnsw)
             .expect("custom analyzer");
         for (index, text) in texts.into_iter().enumerate() {
             let (file, entities, mut entries) =
@@ -144,8 +141,8 @@ fn configured_fts_analysis_controls_real_queries_and_survives_reopening() {
         }
         store.flush().expect("flush");
         drop(store);
-        let reopened = Fragments::open(root.path(), &[model()], &config, true, VectorEngine::Hnsw)
-            .expect("reopen");
+        let reopened =
+            Fragments::open(layout, &[model()], &config, true, VectorEngine::Hnsw).expect("reopen");
         for (query, expected) in queries {
             assert_eq!(
                 reopened
@@ -209,6 +206,7 @@ fn metadata_fragments(
             arity: None,
             is_exported: false,
             is_declaration: false,
+            is_conditional: false,
             package: None,
             has_internal_linkage: false,
             declares_type: false,
@@ -617,7 +615,7 @@ fn assert_filter_file_ids(store: &Fragments, path: &StoragePathFilter, expected:
 
 fn reopen_filter_store(path: &Path) -> Fragments {
     Fragments::open(
-        path,
+        IndexLayout::new(path),
         &[model()],
         &FtsConfig::default(),
         true,
@@ -763,7 +761,7 @@ fn fragment_ownership_is_checked_across_model_collections() {
         other = serde_json::from_value(metadata).expect("valid model metadata");
     }
     let store = Fragments::open(
-        home.path(),
+        IndexLayout::new(home.path()),
         &[model(), other],
         &FtsConfig::default(),
         false,
@@ -808,14 +806,9 @@ fn fp16_indexes_remain_searchable_after_reopen() {
 fn verify_fp16_index(engine: VectorEngine, index_type: IndexType) {
     super::super::zvec::initialize().expect("initialize zvec");
     let home = tempfile::tempdir().expect("storage");
-    let store = Fragments::open(
-        home.path(),
-        &[model()],
-        &FtsConfig::default(),
-        false,
-        engine,
-    )
-    .expect("create fragments");
+    let layout = IndexLayout::new(home.path());
+    let store = Fragments::open(layout, &[model()], &FtsConfig::default(), false, engine)
+        .expect("create fragments");
     let (source, entities, entries) = metadata_fragments(1, "diskann");
     let mut entries = entries;
     entries[1].vector = vec![0.1, -0.2, 1.25];
@@ -856,7 +849,7 @@ fn verify_fp16_index(engine: VectorEngine, index_type: IndexType) {
     };
     assert!((stats.indexes[0].completeness - expected).abs() < f32::EPSILON);
     drop(store);
-    let store = Fragments::open(home.path(), &[model()], &FtsConfig::default(), true, engine)
+    let store = Fragments::open(layout, &[model()], &FtsConfig::default(), true, engine)
         .expect("reopen read-only");
 
     let hits = store
@@ -925,15 +918,11 @@ fn diskann_promotes_full_segments_and_preserves_the_flat_tail()
 
     super::super::zvec::initialize()?;
     let root = tempfile::tempdir()?;
-    let open = |read_only| {
-        Fragments::open(
-            root.path(),
-            &[model()],
-            &FtsConfig::default(),
-            read_only,
-            VectorEngine::Diskann,
-        )
-    };
+    let layout = IndexLayout::new(root.path());
+    let embedding = model();
+    let models = std::slice::from_ref(&embedding);
+    let fts = FtsConfig::default();
+    let open = |read_only| Fragments::open(layout, models, &fts, read_only, VectorEngine::Diskann);
     let store = open(false)?;
     append_segment_fixture(&store, 0..100_000)?;
     store.optimize()?;
@@ -954,7 +943,7 @@ fn diskann_promotes_full_segments_and_preserves_the_flat_tail()
     check(&store, CAPACITY - 1, 2 * CAPACITY - 2)?;
     append_segment_fixture(&store, 2 * CAPACITY - 1..2 * CAPACITY + 1)?;
     // Native segments use numeric directory names. The writable tail has its own.
-    let collection_path = root.path().join(fragment_collection_name(&model()));
+    let collection_path = layout.fragments_dir(&embedding);
     let segment_count = || -> std::io::Result<usize> {
         let mut count = 0;
         for entry in std::fs::read_dir(&collection_path)? {
@@ -1042,11 +1031,9 @@ fn empty_selection_lists_compile_to_false_without_native_in_syntax() {
 }
 
 #[test]
-fn query_limits_and_nul_text_preserve_native_boundaries() {
+fn query_limits_preserve_native_boundaries() {
     assert!(top_k(MAX_TOP_K).is_ok());
     assert!(top_k(MAX_TOP_K + 1).is_err());
-    assert_eq!(index_text("before\0after"), "before after");
-    assert!(matches!(index_text("plain"), Cow::Borrowed(_)));
 }
 
 #[test]
@@ -1069,7 +1056,7 @@ fn exact_symbol_lookup_collects_all_models_and_deduplicates_large_fragment_sets(
     )
     .expect("second model");
     let store = Fragments::open(
-        root.path(),
+        IndexLayout::new(root.path()),
         &[first.clone(), second.clone()],
         &FtsConfig::default(),
         false,

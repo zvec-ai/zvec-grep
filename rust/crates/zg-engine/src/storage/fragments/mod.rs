@@ -3,7 +3,6 @@
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
-    path::Path,
 };
 
 use zvec_rust::{
@@ -27,10 +26,10 @@ use crate::{
     EngineError, EngineResult,
     domain::{
         CodeMetadata, DirectoryId, Entity, EntityFragment, EntityId, EntityMetadata, FileId,
-        FileRecord, FragmentId, FtsConfig, IndexField, SourcePath,
+        FileRecord, FragmentId, FtsConfig, IndexField, IndexLayout, SourcePath,
         model::{EmbeddingMetric, EmbeddingModelInfo},
     },
-    utils::sha256_hex_parts,
+    utils::{replace_nul_with_space, sha256_hex_parts},
 };
 
 const MAX_TOP_K: usize = 100_000;
@@ -43,7 +42,7 @@ pub(super) struct Fragments {
 
 impl Fragments {
     pub(super) fn open(
-        root: &Path,
+        layout: IndexLayout<'_>,
         embeddings: &[EmbeddingModelInfo],
         fts: &FtsConfig,
         read_only: bool,
@@ -56,9 +55,8 @@ impl Fragments {
             VectorEngine::Diskann => IndexType::Diskann,
         };
         for embedding in embeddings {
-            let name = fragment_collection_name(embedding);
             let collection = open_collection(
-                &root.join(&name),
+                &layout.fragments_dir(embedding),
                 &fragments_schema(embedding, fts, vector_engine)?,
                 read_only,
             )?;
@@ -126,7 +124,7 @@ impl Fragments {
             })?;
             let mut doc = fragment_doc(owner, fragment, file, directories, fields)?;
             native(
-                doc.add_string("text", &index_text(&entry.fts_text)),
+                doc.add_string("text", &replace_nul_with_space(&entry.fts_text)),
                 "encode searchable text",
             )?;
             native(
@@ -245,7 +243,7 @@ impl Fragments {
         }
         let mut fts = native(Fts::new(), "create full-text request")?;
         native(
-            fts.set_match_string(&index_text(query)),
+            fts.set_match_string(&replace_nul_with_space(query)),
             "set full-text query",
         )?;
         let mut request = native(
@@ -355,22 +353,6 @@ impl Fragments {
 
 fn primary_key(namespace: &str, value: &str) -> String {
     sha256_hex_parts([namespace.as_bytes(), b"\0", value.as_bytes()])
-}
-
-pub(super) fn fragment_collection_name(embedding: &EmbeddingModelInfo) -> String {
-    format!(
-        "fragments_{:.4}",
-        primary_key(
-            "space",
-            &format!(
-                "{}\0{}\0{}\0{:?}",
-                embedding.model().provider(),
-                embedding.model().name(),
-                embedding.dimension(),
-                embedding.metric()
-            )
-        )
-    )
 }
 
 fn identity_schema(name: &str) -> EngineResult<CollectionSchema> {
@@ -731,15 +713,6 @@ fn top_k(limit: usize) -> EngineResult<i32> {
     }
     i32::try_from(limit)
         .map_err(|_| EngineError::invalid_argument("storage query limit is too large"))
-}
-
-// C strings cannot contain NUL; indexed projections preserve token boundaries.
-fn index_text(text: &str) -> Cow<'_, str> {
-    if text.contains('\0') {
-        Cow::Owned(text.replace('\0', " "))
-    } else {
-        Cow::Borrowed(text)
-    }
 }
 
 fn reject_foreign_ids(

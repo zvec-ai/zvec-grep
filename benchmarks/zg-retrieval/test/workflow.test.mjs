@@ -127,7 +127,6 @@ test("Retrieval-only retains its reusable and manual candidate/embedding inputs"
     "beir",
     "duretrieval",
     "quarry",
-    "aacr",
     "pdf",
     "results",
   ]);
@@ -263,14 +262,7 @@ test("local embedding is the default and remote Qwen credentials stay scoped to 
   assert.match(jobs.authorize, /if: inputs\.embedding == 'remote'/);
   assert.match(jobs.authorize, /secrets\.QWEN_EMBEDDING_API_KEY/);
   assert.match(jobs.authorize, /vars\.QWEN_EMBEDDING_ENDPOINT/);
-  for (const suite of [
-    "sweqa",
-    "beir",
-    "duretrieval",
-    "quarry",
-    "aacr",
-    "pdf",
-  ]) {
+  for (const suite of ["sweqa", "beir", "duretrieval", "quarry", "pdf"]) {
     assert.match(
       jobs[suite],
       /RETRIEVAL_EMBEDDING: \$\{\{ inputs\.embedding \}\}/,
@@ -296,7 +288,7 @@ test("local embedding is the default and remote Qwen credentials stay scoped to 
   assert.doesNotMatch(jobs["quality-contract"], /RETRIEVAL_EMBEDDING/);
 });
 
-test("the six suites run in independent jobs using one candidate package", async () => {
+test("the five suites run in independent jobs using one candidate package", async () => {
   const protocol = JSON.parse(
     await readFile(
       new URL("benchmarks/zg-retrieval/configs/protocol.json", repository),
@@ -317,7 +309,7 @@ test("the six suites run in independent jobs using one candidate package", async
     new Set(lock.repositories.map((repo) => repo.repository)).size,
     11,
   );
-  assert.equal(Object.keys(jobs).length, 10);
+  assert.equal(Object.keys(jobs).length, 9);
   assert.doesNotMatch(workflow, /strategy:|fromJSON\(/);
   const runner = steps(jobs.sweqa).find((entry) =>
     entry.includes("node benchmarks/zg-retrieval/run.mjs"),
@@ -327,14 +319,7 @@ test("the six suites run in independent jobs using one candidate package", async
     runner,
     /--(?:modes|preview)\b|RETRIEVAL_MODES|inputs\.(?!gold_stages\b)/,
   );
-  for (const suite of [
-    "sweqa",
-    "beir",
-    "duretrieval",
-    "quarry",
-    "aacr",
-    "pdf",
-  ]) {
+  for (const suite of ["sweqa", "beir", "duretrieval", "quarry", "pdf"]) {
     assert.match(jobs[suite], /inputs\.gold_stages && '--gold-stages'/);
     assert.match(jobs[suite], /gold-stages\.json/);
   }
@@ -344,7 +329,7 @@ test("the six suites run in independent jobs using one candidate package", async
   assert.match(jobs.sweqa, /ci-report\.mjs/);
   assert.match(jobs.sweqa, /name:.*-zg-report/);
   assert.match(jobs.sweqa, /\$GITHUB_STEP_SUMMARY/);
-  for (const suite of ["beir", "duretrieval", "quarry", "aacr"]) {
+  for (const suite of ["beir", "duretrieval", "quarry"]) {
     assert.match(jobs[suite], /needs: \[authorize, package-candidate\]/);
     assert.match(jobs[suite], new RegExp(`--suite ${suite}`));
     assert.match(jobs[suite], new RegExp(`name:.*-${suite}-report`));
@@ -634,7 +619,7 @@ test("PDF failure artifacts retain evidence while excluding installed packages, 
   assert.match(publisher, /missing results are not zero scores/);
 });
 
-test("the six-suite comparison reaches the existing trusted PR publisher without executing candidate evidence", () => {
+test("the five-suite comparison reaches the existing trusted PR publisher without executing candidate evidence", () => {
   assert.match(publisherWorkflow, /workflows: \[Retrieval-only PR\]/);
   assert.match(publisherWorkflow, /^permissions: \{\}$/m);
   const job = block(publisherWorkflow, "comment", 2);
@@ -672,7 +657,6 @@ test("the selected workflow ref is frozen once for every downstream job", () => 
     "beir",
     "duretrieval",
     "quarry",
-    "aacr",
     "pdf",
     "results",
   ])
@@ -729,14 +713,7 @@ test("the selected source is built from rust/ and exact-commit package caching b
     job,
     /node-version[^\n]*\$\{\{|NODE_VERSION|node.*cache.*key/i,
   );
-  for (const suite of [
-    "sweqa",
-    "beir",
-    "duretrieval",
-    "quarry",
-    "aacr",
-    "pdf",
-  ]) {
+  for (const suite of ["sweqa", "beir", "duretrieval", "quarry", "pdf"]) {
     assert.match(jobs[suite], /Verify the candidate package identity/);
     assert.match(
       jobs[suite],
@@ -746,7 +723,7 @@ test("the selected source is built from rust/ and exact-commit package caching b
 });
 
 test("every independently rerunnable job checks benchmark access before doing work", () => {
-  assert.equal(Object.keys(jobs).length, 10);
+  assert.equal(Object.keys(jobs).length, 9);
   assert.ok(jobs.results && jobs.sweqa && jobs.authorize);
   for (const [name, job] of Object.entries(jobs)) {
     const entries = steps(job);
@@ -795,7 +772,6 @@ test("one final page combines all suite reports after successful or failed jobs"
       "beir",
       "duretrieval",
       "quarry",
-      "aacr",
       "pdf",
     ],
   );
@@ -803,14 +779,13 @@ test("one final page combines all suite reports after successful or failed jobs"
   const downloads = finalSteps.filter((entry) =>
     entry.includes("uses: actions/download-artifact@"),
   );
-  assert.equal(downloads.length, 6);
+  assert.equal(downloads.length, 5);
   assert.match(downloads[0], /name:.*-zg-report/);
   assert.match(downloads[0], /continue-on-error: true/);
   assert.match(downloads[1], /name:.*-beir-report/);
   assert.match(downloads[2], /name:.*-duretrieval-report/);
   assert.match(downloads[3], /name:.*-quarry-report/);
-  assert.match(downloads[4], /name:.*-aacr-report/);
-  assert.match(downloads[5], /name:.*-pdf-report/);
+  assert.match(downloads[4], /name:.*-pdf-report/);
   for (const download of downloads) {
     assert.match(download, /continue-on-error: true/);
     assert.match(
@@ -826,7 +801,7 @@ test("one final page combines all suite reports after successful or failed jobs"
   assert.match(builder, /RETRIEVAL_JOB_RESULTS: \$\{\{ toJSON\(needs\) \}\}/);
   assert.deepEqual(
     [...builder.matchAll(/^\s+--([\w-]+)/gm)].map((match) => match[1]),
-    ["zg", "beir", "duretrieval", "quarry", "aacr", "pdf", "output"],
+    ["zg", "beir", "duretrieval", "quarry", "pdf", "output"],
   );
   assert.doesNotMatch(builder, /comparison|baseline|preview|modes/);
   const overviewArtifact = finalSteps.find(
@@ -843,16 +818,16 @@ test("one final page combines all suite reports after successful or failed jobs"
       .filter((entry) => entry.includes("$GITHUB_STEP_SUMMARY"))
       .map((entry) => ({ name, entry })),
   );
-  assert.equal(publishers.length, 7);
+  assert.equal(publishers.length, 6);
   assert.deepEqual(
     publishers.map((entry) => entry.name),
-    ["sweqa", "beir", "duretrieval", "quarry", "aacr", "pdf", "results"],
+    ["sweqa", "beir", "duretrieval", "quarry", "pdf", "results"],
   );
   for (const publisher of publishers)
     assert.match(publisher.entry, /if:.*always\(\)/);
   assert.match(publishers[0].entry, /summary\.md/);
-  assert.match(publishers[6].entry, /summary\.md/);
-  assert.match(publishers[6].entry, /missing results are not zero scores/);
+  assert.match(publishers[5].entry, /summary\.md/);
+  assert.match(publishers[5].entry, /missing results are not zero scores/);
 });
 
 const scriptStart = action.indexOf("        script: |\n");

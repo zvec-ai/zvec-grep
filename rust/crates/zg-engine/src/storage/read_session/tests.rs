@@ -32,7 +32,7 @@ impl Fixture {
     fn new() -> Self {
         let directory = tempfile::tempdir().expect("workspace");
         let root = directory.path().canonicalize().expect("canonical root");
-        let layout = WorkspaceLayout::new(root.join(".zvec-grep")).expect("layout");
+        let layout = WorkspaceLayout::new(&root).expect("layout");
         let storage_home = layout.index_dir().to_path_buf();
         fs::create_dir_all(&storage_home).expect("generation");
         let fixture = Self {
@@ -63,13 +63,14 @@ impl Fixture {
             Some(uuid::Uuid::new_v4().to_string()),
             1,
             1,
+            None,
             IndexState::Enabled(Box::new(
                 IndexDescriptor::new(
-                    schema(),
-                    std::collections::BTreeMap::new(),
-                    std::collections::BTreeMap::new(),
-                    false,
                     crate::domain::FtsConfig::default(),
+                    std::collections::BTreeMap::new(),
+                    std::collections::BTreeMap::new(),
+                    schema(),
+                    false,
                 )
                 .expect("index descriptor"),
             )),
@@ -584,6 +585,7 @@ async fn indexed_queries_reuse_storage_but_resolve_the_current_manifest() {
             },
             manifest.created_epoch_ms(),
             manifest.updated_epoch_ms(),
+            manifest.model_cache_dir().map(ToOwned::to_owned),
             index,
         )
         .expect("workspace")
@@ -597,6 +599,7 @@ async fn indexed_queries_reuse_storage_but_resolve_the_current_manifest() {
         None,
         manifest.created_epoch_ms(),
         manifest.updated_epoch_ms(),
+        manifest.model_cache_dir().map(ToOwned::to_owned),
         manifest.index().clone(),
     )
     .expect("workspace");

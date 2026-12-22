@@ -38,7 +38,7 @@ fn fts_languages_builtin_presets_expand_without_creating_a_file() {
         assert_eq!(config.extra_params["stemmer_lang"], language);
         assert!(presets[name].source.is_none());
     }
-    let update = resolve_at(&path, " ZH ", &FtsConfigUpdate::default()).expect("normalized name");
+    let update = resolve_at(&path, " ZH ", None).expect("normalized name");
     assert_eq!(
         update
             .apply(&presets["ru"].config)
@@ -63,17 +63,19 @@ fn fts_languages_user_definitions_replace_append_and_reload() {
     );
     assert_eq!(presets["ru-docs"].config, presets["en"].config);
     assert!(presets["ru"].source.is_none());
-    let saved = resolve_at(&path, "ru-docs", &FtsConfigUpdate::default()).expect("expand");
+    let saved = resolve_at(&path, "ru-docs", None).expect("expand");
     let replacement = json!({"tokenizer": "standard", "filters": ["lowercase"], "extraParams": {}});
     write(&path, &json!({"ru-docs": replacement}));
-    let next = resolve_at(&path, "ru-docs", &FtsConfigUpdate::default()).expect("reload");
-    assert_eq!(saved.tokenizer.as_deref(), Some("whitespace"));
-    assert_eq!(next.tokenizer.as_deref(), Some("standard"));
+    let next = resolve_at(&path, "ru-docs", None).expect("reload");
+    assert_eq!(
+        serde_json::to_value(saved).expect("saved update")["tokenizer"],
+        "whitespace"
+    );
     assert_eq!(
         serde_json::to_value(&next).expect("concrete update"),
         replacement
     );
-    let error = resolve_at(&path, "unknown", &FtsConfigUpdate::default())
+    let error = resolve_at(&path, "unknown", None)
         .expect_err("unknown name")
         .to_string();
     assert!(error.contains("unknown FTS language"), "{error}");
@@ -97,27 +99,26 @@ fn fts_languages_explicit_fields_replace_preset_fields_including_empty_values() 
         json!({"tokenizer": "jieba", "filters": ["lowercase"], "extraParams": {}}),
     ] {
         let update: FtsConfigUpdate = serde_json::from_value(overrides.clone()).expect("overrides");
-        let resolved = resolve_at(&path, "ru", &update).expect("explicit fields");
+        let resolved = resolve_at(&path, "ru", Some(&update)).expect("explicit fields");
         let encoded = serde_json::to_value(&resolved).expect("JSON");
         for (key, value) in overrides.as_object().expect("fields") {
             assert_eq!(&encoded[key], value, "{key}");
         }
         assert!(encoded.get("lang").is_none());
     }
-    let override_filters = FtsConfigUpdate {
-        filters: Some(vec![]),
-        ..FtsConfigUpdate::default()
-    };
-    let resolved = resolve_at(&path, "ru", &override_filters).expect("preserve native options");
+    let override_filters = FtsConfigUpdate::new(None, Some(vec![]), None).expect("clear filters");
+    let resolved =
+        resolve_at(&path, "ru", Some(&override_filters)).expect("preserve native options");
     assert_eq!(
-        resolved.extra_params.expect("parameters")["stemmer_lang"],
+        serde_json::to_value(resolved).expect("update")["extraParams"]["stemmer_lang"],
         "russian"
     );
-    let omitted = FtsConfigUpdate {
-        tokenizer: Some("whitespace".into()),
-        ..FtsConfigUpdate::default()
-    };
-    assert_eq!(resolve(None, omitted.clone()).expect("no preset"), omitted);
+    let fields = resolve(None, Some("whitespace".into()), None, None).expect("no preset");
+    assert_eq!(
+        serde_json::to_value(fields).expect("update"),
+        json!({"tokenizer": "whitespace"})
+    );
+    assert_eq!(resolve(None, None, None, None).expect("no flags"), None);
 }
 
 #[test]
@@ -136,7 +137,7 @@ fn fts_languages_invalid_files_do_not_fall_back_to_builtins() {
         r#"{"version":1,"languages":{"en":{"tokenizer":"standard","filters":[],"extraParams":{}},"en":{"tokenizer":"jieba","filters":[],"extraParams":{}}}}"#,
     ] {
         fs::write(&path, content).expect("invalid file");
-        let error = resolve_at(&path, "en", &FtsConfigUpdate::default())
+        let error = resolve_at(&path, "en", None)
             .expect_err("invalid mappings")
             .to_string();
         assert!(error.contains("fts-languages.json"), "{error}");

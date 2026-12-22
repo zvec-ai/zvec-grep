@@ -57,9 +57,9 @@ of unsuccessful samples occurs in a measured run.
 ## Execution and timing
 
 `build.py` uses `cargo test --locked --release -p zg-engine --lib --no-run` and
-selects the executable from that invocation's Cargo JSON output. Both versions
-call the existing ignored test
-`extraction::pdf::tests::pdf_native_layout_smoke`, which invokes
+selects the executable from that invocation's Cargo JSON output. It records
+the full name of the ignored `pdf_native_layout_smoke` test in `build.json`
+so each revision runs its own driver with `--exact`. The test invokes
 `PdfExtractionService` directly and writes complete Markdown before indexing.
 No production extraction rules or public API are changed.
 

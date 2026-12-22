@@ -301,7 +301,7 @@ mod tests {
 
     fn save_scan(root: &Path, scan: ScanRules) {
         let root = fs::canonicalize(root).expect("canonical root");
-        let layout = WorkspaceLayout::new(root.join(".zvec-grep")).expect("layout");
+        let layout = WorkspaceLayout::new(&root).expect("layout");
         let manifest = Workspace::new(
             &root,
             layout,
@@ -310,6 +310,7 @@ mod tests {
             None,
             0,
             0,
+            None,
             IndexState::Uninitialized,
         )
         .expect("manifest");

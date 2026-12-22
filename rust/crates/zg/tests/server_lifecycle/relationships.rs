@@ -144,7 +144,7 @@ fn assert_glob_filters(
     for (id, path, matched) in [(50, "calls.rs", true), (51, "missing.py", false)] {
         let mcp = bridge.request(&json!({
             "jsonrpc": "2.0", "id": id, "method": "tools/call",
-            "params": {"name": "zvec_grep_callers", "arguments": {"root": workspace, "symbol": "target", "globs": path}}
+            "params": {"name": "zvec_grep_callers", "arguments": {"root": workspace, "symbol": "target", "globs": [{"pattern":path}]}}
         }))?;
         for mode in ["direct", "server"] {
             let output = Command::new(binary)

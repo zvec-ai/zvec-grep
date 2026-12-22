@@ -9,7 +9,7 @@ use super::{
     decode_metadata, nonempty,
 };
 use crate::domain::{FileEdge, GraphEdgeKind};
-use rusqlite::{Row, params_from_iter};
+use rusqlite::{OptionalExtension, Row, params_from_iter};
 use serde_json::Value;
 
 impl SqliteGraphStorage {
@@ -194,6 +194,35 @@ impl SqliteGraphStorage {
             }
         }
         Ok((resolved, pending))
+    }
+
+    /// Direct parent entity containing `entity_id` via a `contains` edge, if any.
+    ///
+    /// # Errors
+    /// Propagates SQLite errors.
+    pub(crate) fn containing_entity(&self, entity_id: &str) -> Result<Option<String>> {
+        nonempty(entity_id)?;
+        let mut statement = self.connection.prepare_cached(
+            "SELECT source FROM edges
+             WHERE target = ?1 AND kind = 'contains' AND status = 'resolved'
+             LIMIT 1",
+        )?;
+        Ok(statement
+            .query_row([entity_id], |row| row.get::<_, String>(0))
+            .optional()?)
+    }
+
+    /// Reads one resolver-owned state value persisted across sweeps.
+    ///
+    /// # Errors
+    /// Propagates SQLite errors.
+    pub(crate) fn resolver_state(&self, key: &str) -> Result<Option<String>> {
+        let mut statement = self
+            .connection
+            .prepare_cached("SELECT value FROM zg_resolver_state WHERE key = ?1")?;
+        Ok(statement
+            .query_row([key], |row| row.get::<_, String>(0))
+            .optional()?)
     }
 }
 

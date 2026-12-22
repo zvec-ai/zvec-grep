@@ -3,6 +3,11 @@ use serde::{Deserialize, Serialize};
 use crate::domain::ContentKind;
 use crate::{EngineError, EngineResult};
 
+/// This struct exposes information and limits that pipelines can use to adjust
+/// their work, such as the maximum batch size.
+///
+/// Limits that only determine whether an input is accepted are checked by the
+/// backend and are not exposed in model info.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ModelInfo {

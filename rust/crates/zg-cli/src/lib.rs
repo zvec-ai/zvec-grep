@@ -21,14 +21,15 @@ mod terminal;
 mod theme;
 pub use diagnostics::{diagnostic_color_for_args, exit_parse_error, format_error_report};
 pub use management::{
-    write_authorization_revoke_result, write_authorization_revoke_with_options,
-    write_authorization_status, write_config_result, write_index_drop_result,
-    write_index_drop_with_options, write_index_result, write_index_with_options,
+    drop_cleanup_notice, write_authorization_revoke_result,
+    write_authorization_revoke_with_options, write_authorization_status, write_config_result,
+    write_index_drop_result, write_index_drop_with_options, write_index_result,
+    write_index_with_options,
 };
 pub use messages::{MessageKind, write_error_message, write_error_report, write_message};
 pub use paths::output_path;
 pub use progress::IndexProgressDisplay;
-pub use render::rg_warnings;
+pub use render::{rg_path_heading, rg_warnings};
 pub use setup::{
     IndexCancellation, ModelSelection, SetupAuthorizationDecision, prompt_setup_authorization,
     prompt_setup_credential,
@@ -215,7 +216,7 @@ pub struct FtsArgs {
     pub lang: Option<String>,
     #[arg(long = "fts-tokenizer", value_name = "NAME")]
     pub tokenizer: Option<String>,
-    /// Ordered comma-separated filters; an empty string disables all filters.
+    /// Ordered comma-separated filters; an empty string clears the base list.
     #[arg(long = "fts-filter", value_name = "FILTERS")]
     pub filters: Option<String>,
     /// JSON object replacing all extra analysis parameters; {} clears them.
@@ -237,10 +238,11 @@ impl FtsArgs {
     /// Returns preset loading or analysis validation errors.
     pub fn into_update(
         self,
-    ) -> Result<zg_engine::api::index::FtsConfigUpdate, zg_engine::EngineError> {
-        let update = zg_engine::api::index::FtsConfigUpdate {
-            tokenizer: self.tokenizer,
-            filters: self.filters.map(|filters| {
+    ) -> Result<Option<zg_engine::api::index::FtsConfigUpdate>, zg_engine::EngineError> {
+        zg_engine::config::fts_languages::resolve(
+            self.lang.as_deref(),
+            self.tokenizer,
+            self.filters.map(|filters| {
                 if filters.is_empty() {
                     Vec::new()
                 } else {
@@ -250,9 +252,8 @@ impl FtsArgs {
                         .collect()
                 }
             }),
-            extra_params: self.extra_params,
-        };
-        zg_engine::config::fts_languages::resolve(self.lang.as_deref(), update)
+            self.extra_params,
+        )
     }
 }
 
@@ -602,6 +603,8 @@ pub struct QueryArgs {
     pub force_direct: bool,
     #[arg(long)]
     pub rg: bool,
+    #[arg(long = "rev", value_name = "REV", requires = "rg", value_parser = parse_revision)]
+    pub revision: Option<String>,
     #[arg(long)]
     pub debug: bool,
     #[arg(long)]
@@ -652,6 +655,18 @@ pub struct QueryArgs {
 }
 
 impl QueryArgs {
+    fn parse_rg_query(&mut self) -> Result<ParsedRgArgs, CliError> {
+        if self.literal_value_count > 0 {
+            self.values
+                .insert(self.values.len() - self.literal_value_count, "--".into());
+        }
+        let parsed = managed_rg::parse_rg_args(&self.values, true)?;
+        if parsed.files && self.revision.is_some() {
+            return Err(CliError::FilesWithRevision);
+        }
+        Ok(parsed)
+    }
+
     fn positional_query_parts(&self) -> impl Iterator<Item = &str> {
         self.values
             .iter()
@@ -703,10 +718,16 @@ pub use zg_engine::api::relationships::Direction;
 pub struct IndexArgs {
     #[command(flatten)]
     pub fts: FtsArgs,
+    /// Keep the requested filters unchanged even in code-dominant workspaces.
+    #[arg(long)]
+    pub no_auto_code_filter: bool,
     /// Persist graph indexing; changing an existing index requires --rebuild.
     #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
     pub graph: Option<bool>,
     pub root: Option<PathBuf>,
+    /// Save the full workspace storage directory; later commands only need root.
+    #[arg(long, value_name = "DIR")]
+    pub index_dir: Option<PathBuf>,
     #[arg(long)]
     pub mode: Option<ClientMode>,
     #[arg(long)]
@@ -897,6 +918,8 @@ pub enum ServerPlan {
 
 #[derive(Debug, Error)]
 pub enum CliError {
+    #[error("--rev cannot be combined with --rg --files")]
+    FilesWithRevision,
     #[error(
         "--limit cannot be combined with --rg --files; use glob or type filters to narrow the file list"
     )]
@@ -1201,6 +1224,7 @@ fn management_option_with_value(text: &str) -> bool {
     matches!(
         text,
         "--embedding"
+            | "--index-dir"
             | "--fts-lang"
             | "--fts-tokenizer"
             | "--fts-filter"
@@ -1418,6 +1442,7 @@ fn query_option_with_value(value: &str) -> bool {
     matches!(
         value,
         "--mode"
+            | "--rev"
             | "--preview"
             | "--color"
             | "--limit"
@@ -1449,6 +1474,7 @@ fn query_option_with_value(value: &str) -> bool {
 
 fn query_attached_option(value: &str) -> bool {
     value.starts_with("--mode=")
+        || value.starts_with("--rev=")
         || value.starts_with("--preview=")
         || value.starts_with("--color=")
         || value.starts_with("--limit=")
@@ -1620,11 +1646,7 @@ fn query_plan(mut args: QueryArgs, current_dir: PathBuf) -> Result<CliPlan, CliE
     let mut files = false;
     let mut null = false;
     let mut request = if args.rg {
-        if args.literal_value_count > 0 {
-            args.values
-                .insert(args.values.len() - args.literal_value_count, "--".into());
-        }
-        let parsed = managed_rg::parse_rg_args(&args.values, true)?;
+        let parsed = args.parse_rg_query()?;
         files = parsed.files;
         null = parsed.null;
         parsed.request
@@ -1677,6 +1699,7 @@ fn query_plan(mut args: QueryArgs, current_dir: PathBuf) -> Result<CliPlan, CliE
         .map(|path| resolve_from(&current_dir, Some(&path)));
     request.limit = args.limit;
     if request.rg {
+        request.revision = args.revision;
         request.rg_options.modified_after_epoch_ms = args.modified_after;
         request.rg_options.modified_before_epoch_ms = args.modified_before;
     }
@@ -1741,6 +1764,13 @@ fn is_path_query(query: &str) -> bool {
             }))
 }
 
+fn parse_revision(value: &str) -> Result<String, String> {
+    if value.trim().is_empty() || value.starts_with('-') {
+        return Err("expected a Git revision".into());
+    }
+    Ok(value.to_owned())
+}
+
 fn index_plan(mut args: IndexArgs, current_dir: &Path) -> Result<CliPlan, CliError> {
     args.model_cache = args
         .model_cache
@@ -1755,7 +1785,9 @@ fn index_plan(mut args: IndexArgs, current_dir: &Path) -> Result<CliPlan, CliErr
     };
     if args.drop {
         if args.rebuild
+            || args.index_dir.is_some()
             || args.graph.is_some()
+            || args.no_auto_code_filter
             || args.reset_paths
             || args.embedding.is_some()
             || !args.fts.is_empty()
@@ -1808,9 +1840,14 @@ fn index_plan(mut args: IndexArgs, current_dir: &Path) -> Result<CliPlan, CliErr
         home,
         operation: IndexOperation::Build(Box::new(IndexOptions {
             root: Some(root),
+            index_dir: args
+                .index_dir
+                .as_deref()
+                .map(|path| resolve_from(current_dir, Some(path))),
             rebuild: args.rebuild,
             graph_indexing: args.graph,
             fts: args.fts.into_update()?,
+            auto_code_filter: args.no_auto_code_filter.then_some(false),
             reset_paths: args.reset_paths,
             scan,
             embedding,
@@ -1993,6 +2030,61 @@ mod tests {
             .expect("parse")
             .into_plan(std::env::temp_dir())
             .expect("plan")
+    }
+
+    #[test]
+    fn rg_revision_preserves_patterns_paths_and_local_execution() {
+        for mode in ["direct", "server", "auto"] {
+            let CliPlan::Query {
+                mode: actual_mode,
+                request,
+                path_lookup,
+                ..
+            } = plan(&[
+                "zg", "--mode", mode, "--rg", "--rev", "HEAD~1", "-F", "-i", "foo.rs", "src",
+            ])
+            else {
+                panic!("rg query")
+            };
+            assert_eq!(actual_mode, super::ClientMode::Direct);
+            assert!(!path_lookup);
+            assert!(
+                request.rg && request.rg_options.fixed_strings && request.rg_options.ignore_case
+            );
+            assert_eq!(request.revision.as_deref(), Some("HEAD~1"));
+            assert_eq!(request.query.as_deref(), Some("foo.rs"));
+            assert_eq!(request.rg_paths, [PathBuf::from("src")]);
+        }
+        let CliPlan::Query { request, .. } = plan(&["zg", "--rg", "-e", "--rev", "--rev=main"])
+        else {
+            panic!("rg query")
+        };
+        assert_eq!(request.revision.as_deref(), Some("main"));
+        assert_eq!(request.queries, ["--rev"]);
+        let CliPlan::Query { request, .. } = plan(&["zg", "--rg", "--", "--rev"]) else {
+            panic!("ordinary rg query")
+        };
+        assert!(request.revision.is_none());
+        assert_eq!(request.query.as_deref(), Some("--rev"));
+    }
+
+    #[test]
+    fn reject_missing_or_conflicting_rg_revision_arguments() {
+        for args in [
+            vec!["zg", "--rev", "HEAD", "needle"],
+            vec!["zg", "--index", "--rev", "HEAD"],
+            vec!["zg", "--rg", "--rev=", "needle"],
+            vec!["zg", "--rg", "needle", "--rev"],
+            vec!["zg", "--rg", "--rev=--help", "needle"],
+            vec!["zg", "--rg", "--rev", "HEAD", "--rev", "main", "needle"],
+        ] {
+            assert!(Cli::try_parse_from(&args).is_err(), "{args:?}");
+        }
+        let cli = Cli::try_parse_from(["zg", "--rg", "--files", "--rev", "HEAD"]).expect("parse");
+        assert!(matches!(
+            cli.into_plan(std::env::temp_dir()),
+            Err(CliError::FilesWithRevision)
+        ));
     }
 
     #[test]
@@ -3432,6 +3524,7 @@ mod tests {
                 "--fts-tokenizer",
                 "native-tokenizer",
                 "--index",
+                "--no-auto-code-filter",
                 "--mode",
                 mode,
                 "--fts-filter",
@@ -3449,16 +3542,20 @@ mod tests {
             else {
                 panic!("index");
             };
-            assert_eq!(request.fts.tokenizer.as_deref(), Some("native-tokenizer"));
-            assert_eq!(request.fts.filters, Some(vec![]));
-            assert_eq!(request.fts.extra_params, Some(serde_json::Map::new()));
+            assert_eq!(
+                serde_json::to_value(&request.fts).expect("FTS update"),
+                serde_json::json!({"tokenizer":"native-tokenizer","filters":[],"extraParams":{}})
+            );
+            assert_eq!(request.auto_code_filter, Some(false));
         }
-        let cli = Cli::try_parse_from(["zg", "--index", "--drop", "--fts-filter", ""])
-            .expect("drop syntax");
-        assert!(
-            cli.into_plan(std::env::current_dir().expect("working directory"))
-                .is_err()
-        );
+        for flags in [vec!["--fts-filter", ""], vec!["--no-auto-code-filter"]] {
+            let cli = Cli::try_parse_from([vec!["zg", "--index", "--drop"], flags].concat())
+                .expect("drop syntax");
+            assert!(
+                cli.into_plan(std::env::current_dir().expect("working directory"))
+                    .is_err()
+            );
+        }
         for query in [vec!["query"], vec!["--rg", "query"]] {
             for (option, value) in [
                 ("--fts-lang", "ru"),

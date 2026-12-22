@@ -22,6 +22,7 @@ fn entity(file_id: u32, metadata: bool) -> Entity {
                 arity: None,
                 is_exported: false,
                 is_declaration: false,
+                is_conditional: false,
                 package: None,
                 has_internal_linkage: false,
                 declares_type: false,
@@ -43,7 +44,7 @@ fn entity(file_id: u32, metadata: bool) -> Entity {
 fn table_preserves_entities_metadata_and_ownership_across_reopen() {
     super::super::zvec::initialize().expect("native runtime");
     let root = tempfile::tempdir().expect("storage");
-    let table = Entities::open(root.path(), false).expect("entities");
+    let table = Entities::open(IndexLayout::new(root.path()), false).expect("entities");
     let entities = [entity(1, true), entity(2, false)];
     let ids = entities
         .iter()
@@ -74,7 +75,7 @@ fn table_preserves_entities_metadata_and_ownership_across_reopen() {
     table.flush().expect("persist entities");
     drop(table);
 
-    let table = Entities::open(root.path(), false).expect("reopen entities");
+    let table = Entities::open(IndexLayout::new(root.path()), false).expect("reopen entities");
     let loaded = table.fetch(&ids).expect("load canonical entities");
     assert_eq!(loaded.len(), 2);
     for entity in &entities {
@@ -98,8 +99,9 @@ fn small_writes_reuse_the_entity_tail_across_reopen_until_it_fills()
     super::super::zvec::initialize().expect("native runtime");
     let root = tempfile::tempdir().expect("temporary workspace");
     // Native segment 0 is the initial writing segment. Sealing it opens segment 1.
-    let next_segment = root.path().join("entities").join("1");
-    let table = Entities::open(root.path(), false).expect("entities");
+    let layout = IndexLayout::new(root.path());
+    let next_segment = layout.entities_dir().join("1");
+    let table = Entities::open(layout, false).expect("entities");
     let last_before = entity(9_999, false);
     for start in (1..10_000).step_by(256) {
         let rows = (start..(start + 256).min(10_000))
@@ -111,19 +113,19 @@ fn small_writes_reuse_the_entity_tail_across_reopen_until_it_fills()
     assert!(!next_segment.exists());
     drop(table);
 
-    let reader = Entities::open(root.path(), true)?;
+    let reader = Entities::open(layout, true)?;
     assert_eq!(
         reader.fetch(std::slice::from_ref(last_before.id()))?.len(),
         1
     );
     drop(reader);
-    let table = Entities::open(root.path(), false)?;
+    let table = Entities::open(layout, false)?;
     let boundary = entity(10_000, false);
     table.write(&Entities::prepare(std::slice::from_ref(&boundary))?)?;
     table.optimize()?;
     assert!(next_segment.is_dir());
     drop(table);
-    let reader = Entities::open(root.path(), true)?;
+    let reader = Entities::open(layout, true)?;
     assert_eq!(
         reader
             .fetch(&[last_before.id().clone(), boundary.id().clone()])?
@@ -138,18 +140,19 @@ fn a_small_entity_tail_can_still_compact_heavy_deletions() -> Result<(), Box<dyn
 {
     super::super::zvec::initialize().expect("native runtime");
     let root = tempfile::tempdir()?;
-    let table = Entities::open(root.path(), false)?;
+    let layout = IndexLayout::new(root.path());
+    let table = Entities::open(layout, false)?;
     let rows = (1..=10).map(|id| entity(id, false)).collect::<Vec<_>>();
     table.write(&Entities::prepare(&rows)?)?;
     table.optimize()?;
-    assert!(!root.path().join("entities/1").exists());
+    assert!(!layout.entities_dir().join("1").exists());
     for row in &rows[..4] {
         table.delete_file(row.file_id())?;
     }
     table.optimize()?;
-    assert!(root.path().join("entities/1").is_dir());
+    assert!(layout.entities_dir().join("1").is_dir());
     drop(table);
-    let reader = Entities::open(root.path(), true)?;
+    let reader = Entities::open(layout, true)?;
     let ids = rows.iter().map(|row| row.id().clone()).collect::<Vec<_>>();
     let retained = reader.fetch(&ids)?;
     assert_eq!(retained.len(), 6);
@@ -210,7 +213,7 @@ fn indexed_entity(id: &str, file_id: u32) -> Doc {
 fn file_ids_are_complete_isolated_and_preserved_across_reopen() {
     super::super::zvec::initialize().expect("native runtime");
     let root = tempfile::tempdir().expect("storage");
-    let table = Entities::open(root.path(), false).expect("entities");
+    let table = Entities::open(IndexLayout::new(root.path()), false).expect("entities");
     let ids: Vec<_> = (0..2301)
         .map(|ordinal| format!("00000001{ordinal:024x}"))
         .collect();
@@ -238,7 +241,7 @@ fn file_ids_are_complete_isolated_and_preserved_across_reopen() {
     table.flush().expect("persist entities");
     drop(table);
 
-    let table = Entities::open(root.path(), false).expect("reopen entities");
+    let table = Entities::open(IndexLayout::new(root.path()), false).expect("reopen entities");
     assert_eq!(
         table
             .list_ids_for_file(FileId::new(1))
@@ -264,7 +267,7 @@ fn file_ids_are_complete_isolated_and_preserved_across_reopen() {
 fn full_file_id_batch_handles_escaped_range_bounds() {
     super::super::zvec::initialize().expect("native runtime");
     let root = tempfile::tempdir().expect("storage");
-    let table = Entities::open(root.path(), false).expect("entities");
+    let table = Entities::open(IndexLayout::new(root.path()), false).expect("entities");
     let ids: Vec<_> = (0..1024)
         .map(|ordinal| format!("quoted'\\id-{ordinal:04}"))
         .collect();
@@ -287,7 +290,7 @@ fn full_file_id_batch_handles_escaped_range_bounds() {
 fn file_id_listing_rejects_inconsistent_indexed_identity() {
     super::super::zvec::initialize().expect("native runtime");
     let root = tempfile::tempdir().expect("storage");
-    let table = Entities::open(root.path(), false).expect("entities");
+    let table = Entities::open(IndexLayout::new(root.path()), false).expect("entities");
     let mut doc = indexed_entity("entity", 1);
     doc.add_string("entity_id", "different")
         .expect("corrupt indexed identity");

@@ -12,7 +12,7 @@ resource use. Setup, frozen inputs and scoring details live with each suite.
 
 | Benchmark           | Scope                                                                                                                       | Local instructions                                                                                                    |
 | ------------------- | --------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
-| Retrieval-only      | SWE-QA20, BEIR, DuRetrieval, Quarry, AACR traces (six semantic diagnostics; one lookup control) and ViDoRe v3 HR (318 English queries); hybrid, fts and vector | [SWE-QA20 runner](zg-retrieval/README.md#run-swe-qa20-locally), [expansion runners](zg-retrieval/expansion/README.md), [complete PDF HR](zg-retrieval/pdf/hr/README.md) |
+| Retrieval-only      | SWE-QA20, BEIR, DuRetrieval, Quarry and ViDoRe v3 HR (318 English queries); hybrid, fts and vector | [SWE-QA20 runner](zg-retrieval/README.md#run-swe-qa20-locally), [expansion runners](zg-retrieval/expansion/README.md), [complete PDF HR](zg-retrieval/pdf/hr/README.md) |
 | SWE-QA e2e          | 20 software-engineering questions; baseline vs zvec-grep agent profiles                                                     | [Setup and smoke runs](swe-qa-bench/README.md#local-setup)                                                            |
 | BrowseComp-Plus e2e | 100 questions over a fixed document corpus                                                                                  | [Setup and execution](browse-comp-plus/README.md)                                                                     |
 
@@ -50,12 +50,12 @@ Recall@10/100, MRR@10, nDCG@10 and full-run reciprocal rank. `retrieval-base-*` 
 the completed automatic run through a separate `workflow_run` job. It creates
 one English result comment per PR and updates it on later runs and reruns,
 including for fork contributions. It links both commits and the source run,
-shows all eighteen suite/mode rows with base / head / delta, separates diagnostic
+shows all fifteen suite/mode rows with base / head / delta, separates diagnostic
 scores from formal scores, and marks missing or invalid results as incomplete. Cancelled runs and results for outdated base/head
 commits are skipped. Manual comparison dispatches do not post this automatic
 comment; `@zg-bench` retains its own per-request comment.
 
-A PR that adds or renames a suite shows **Failed / incomplete** in the automatic
+A PR that adds, removes or renames a suite shows **Failed / incomplete** in the automatic
 comment until it merges: the publisher validates the metric table with
 default-branch code. The run and its `retrieval-comparison` artifact are
 unaffected; `@zg-bench` posts the comparison as a separate comment.

@@ -1,21 +1,21 @@
 use std::{env, path::PathBuf, sync::Arc};
 
 use async_trait::async_trait;
-use tokenizers::{Tokenizer, TruncationDirection, TruncationParams};
+use model2vec_rs::model::StaticTokenizer;
 use tokio::{fs, sync::Mutex};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
     domain::{
         Content,
-        model::{EmbeddingModelInfo, EmbeddingResult, ModelConfig, ModelInfo, ModelProgress},
+        model::{EmbeddingModelInfo, EmbeddingResult, ModelProgress},
     },
     models::{
         artifacts::{
             ArtifactHttpClient, ArtifactSource, LocalModelBackend, ModelDownloadProgressReporter,
             ResolveArtifacts, default_model_cache, resolve_model_artifacts,
         },
-        catalog::BekkoConfig,
+        catalog::{BekkoConfig, EmbeddingCatalogEntry},
         runtime::ModelComputeRuntime,
         spi::{
             EmbeddingModel, EmbeddingOptions, EmbeddingPrepareOptions, ModelError, input_text,
@@ -39,37 +39,20 @@ pub(crate) struct BekkoEmbeddingModel {
 }
 
 struct Loaded {
-    tokenizer: Tokenizer,
+    tokenizer: StaticTokenizer,
     table: Table,
 }
 
 impl BekkoEmbeddingModel {
     pub(crate) fn new(
         entry: BekkoConfig,
-        options: ModelConfig,
+        cache_dir: Option<PathBuf>,
         compute: ModelComputeRuntime,
     ) -> Self {
         Self {
             entry,
-            info: EmbeddingModelInfo::new(
-                ModelInfo::new(
-                    entry.provider.to_owned(),
-                    entry.model.to_owned(),
-                    [
-                        crate::domain::ContentKind::Text,
-                        crate::domain::ContentKind::Code,
-                    ],
-                    entry.max_batch_size,
-                )
-                .expect("valid Bekko model metadata"),
-                entry.dimension,
-                entry.metric,
-                Some(entry.max_input_tokens),
-                None,
-            )
-            .expect("valid Bekko embedding metadata"),
-            cache: options
-                .cache_dir
+            info: EmbeddingCatalogEntry::Bekko(entry).embedding_info(),
+            cache: cache_dir
                 .or_else(|| env::var_os("ZVEC_GREP_MODEL_CACHE").map(PathBuf::from))
                 .unwrap_or_else(|| default_model_cache(LocalModelBackend::Bekko)),
             compute,
@@ -164,24 +147,10 @@ impl BekkoEmbeddingModel {
                     entry.dimension,
                     signal.as_ref(),
                 )?;
-                let mut tokenizer = Tokenizer::from_bytes(tokenizer).map_err(|e| {
+                drop(bytes);
+                let tokenizer = StaticTokenizer::from_bytes(tokenizer).map_err(|e| {
                     ModelError::storage_failure("Invalid Bekko tokenizer").with_cause(e)
                 })?;
-                tokenizer.with_padding(None);
-                // A single pass retains one extra token for the truncation flag.
-                // No special tokens or prefixes; valid UNK IDs remain in the input.
-                tokenizer
-                    .with_truncation(Some(TruncationParams {
-                        max_length: entry.max_input_tokens.checked_add(1).ok_or_else(|| {
-                            ModelError::invalid_argument("Invalid Bekko token limit")
-                        })?,
-                        direction: TruncationDirection::Right,
-                        ..TruncationParams::default()
-                    }))
-                    .map_err(|e| {
-                        ModelError::storage_failure("Invalid Bekko tokenizer truncation")
-                            .with_cause(e)
-                    })?;
                 check_cancelled(signal.as_ref())?;
                 Ok::<_, ModelError>(Loaded { tokenizer, table })
             })

@@ -41,7 +41,24 @@ pub(crate) fn try_acquire_file_lock(
     mode: LockMode,
     operation: &str,
 ) -> Result<LockGuard, EngineError> {
-    let file = open_lock_file(lock_path, operation)?;
+    try_acquire_file_lock_inner(lock_path, mode, operation, true)
+}
+
+pub(crate) fn try_acquire_existing_file_lock(
+    lock_path: &Path,
+    mode: LockMode,
+    operation: &str,
+) -> Result<LockGuard, EngineError> {
+    try_acquire_file_lock_inner(lock_path, mode, operation, false)
+}
+
+fn try_acquire_file_lock_inner(
+    lock_path: &Path,
+    mode: LockMode,
+    operation: &str,
+    create_parent: bool,
+) -> Result<LockGuard, EngineError> {
+    let file = open_lock_file_with_parent(lock_path, operation, create_parent)?;
     let result = match mode {
         LockMode::Shared => file.try_lock_shared(),
         LockMode::Exclusive => file.try_lock(),
@@ -135,6 +152,16 @@ impl<'a> LockWait<'a> {
                 self.wait_for_retry(storage_dir, operation).await?;
             }
         }
+        self.acquire_write(layout, operation).await
+    }
+
+    pub(crate) async fn acquire_write(
+        &self,
+        layout: &WorkspaceLayout,
+        operation: &str,
+    ) -> Result<LockGuard, EngineError> {
+        self.check_cancelled()?;
+        let storage_dir = layout.storage_dir();
         check_workspace_parent(storage_dir, operation)?;
         // Writers share an intent lock while queued and while writing. Readers
         // need it exclusively only during admission, so active readers can drain
@@ -181,25 +208,29 @@ pub(crate) fn try_acquire_workspace_read(
     operation: &str,
 ) -> Result<Option<LockGuard>, EngineError> {
     check_workspace_parent(layout.storage_dir(), operation)?;
-    let intent = open_lock_file(layout.write_intent_lock_path(), operation)?;
-    if !try_lock_handle(&intent, LockMode::Exclusive)? {
-        return Ok(None);
-    }
-    let file = open_lock_file(layout.workspace_lock_path(), operation)?;
-    if !try_lock_handle(&file, LockMode::Shared)? {
-        return Ok(None);
-    }
-    if index::needs_recovery(layout)? {
+    loop {
+        let intent = open_lock_file(layout.write_intent_lock_path(), operation)?;
+        if !try_lock_handle(&intent, LockMode::Exclusive)? {
+            return Ok(None);
+        }
+        let file = open_lock_file(layout.workspace_lock_path(), operation)?;
+        if !try_lock_handle(&file, LockMode::Shared)? {
+            return Ok(None);
+        }
+        super::location::ensure_current(source_root, layout)?;
+        if !index::needs_recovery(layout)? {
+            return Ok(Some(LockGuard {
+                _read_cache: None,
+                _file: file,
+                _intent: None,
+            }));
+        }
         drop(file);
         drop(intent);
-        try_recover_publication(source_root, layout, operation)?;
-        return Ok(None);
+        if !try_recover_publication(source_root, layout, operation)? {
+            return Ok(None);
+        }
     }
-    Ok(Some(LockGuard {
-        _read_cache: None,
-        _file: file,
-        _intent: None,
-    }))
 }
 
 /// Probe without creating paths that may have been removed with the workspace.
@@ -224,22 +255,24 @@ fn try_recover_publication(
     source_root: &Path,
     layout: &WorkspaceLayout,
     operation: &str,
-) -> Result<(), EngineError> {
+) -> Result<bool, EngineError> {
     let intent = open_lock_file(layout.write_intent_lock_path(), operation)?;
     if !try_lock_handle(&intent, LockMode::Shared)? {
-        return Ok(());
+        return Ok(false);
     }
     let file = open_lock_file(layout.workspace_lock_path(), operation)?;
     if !try_lock_handle(&file, LockMode::Exclusive)? {
-        return Ok(());
+        return Ok(false);
     }
     crate::storage::read_session::release_for_write(layout.storage_dir());
     let residency = open_lock_file(layout.read_cache_lock_path(), operation)?;
     if !try_lock_handle(&residency, LockMode::Exclusive)? {
-        return Ok(());
+        return Ok(false);
     }
+    super::location::ensure_current(source_root, layout)?;
     crate::workspace::manifest::read_workspace_manifest(source_root, layout)?;
-    index::recover_build(layout)
+    index::recover_build(layout)?;
+    Ok(true)
 }
 
 fn try_lock_handle(file: &File, mode: LockMode) -> Result<bool, EngineError> {
@@ -254,19 +287,29 @@ fn try_lock_handle(file: &File, mode: LockMode) -> Result<bool, EngineError> {
 }
 
 fn open_lock_file(lock_path: &Path, operation: &str) -> Result<File, EngineError> {
+    open_lock_file_with_parent(lock_path, operation, true)
+}
+
+fn open_lock_file_with_parent(
+    lock_path: &Path,
+    operation: &str,
+    create_parent: bool,
+) -> Result<File, EngineError> {
     for path in [Some(lock_path), lock_path.parent()].into_iter().flatten() {
         reject_symlink(path)?;
     }
-    let parent = lock_path.parent().unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent).map_err(|error| {
-        EngineError::from_io(
-            format!(
-                "create lock directory {} operation={operation}",
-                parent.display()
-            ),
-            &error,
-        )
-    })?;
+    if create_parent {
+        let parent = lock_path.parent().unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent).map_err(|error| {
+            EngineError::from_io(
+                format!(
+                    "create lock directory {} operation={operation}",
+                    parent.display()
+                ),
+                &error,
+            )
+        })?;
+    }
     let mut options = OpenOptions::new();
     options.read(true).write(true).create(true).truncate(false);
     #[cfg(unix)]
@@ -365,7 +408,7 @@ mod tests {
     async fn workspace_lock_lifecycle() {
         let directory = tempdir().expect("workspace");
         let source_root = directory.path();
-        let layout = WorkspaceLayout::new(source_root.join(".zvec-grep")).expect("layout");
+        let layout = WorkspaceLayout::new(source_root).expect("layout");
         let path = layout.workspace_lock_path();
         let first = try_acquire_workspace_read(source_root, &layout, "first query")
             .expect("probe")
@@ -488,7 +531,7 @@ mod tests {
         let file = directory.path().join("file");
         for root in [&missing, &file] {
             fs::create_dir(root).expect("initial source directory");
-            let layout = WorkspaceLayout::new(root.join(".zvec-grep")).expect("layout");
+            let layout = WorkspaceLayout::new(root).expect("layout");
             fs::remove_dir(root).expect("remove source directory after constructing layout");
             if root == &file {
                 fs::write(root, b"not a directory").expect("replace source directory with a file");
@@ -506,7 +549,7 @@ mod tests {
         #[cfg(unix)]
         {
             let external = tempdir().expect("external locks");
-            let layout = WorkspaceLayout::new(directory.path().join(".zvec-grep")).expect("layout");
+            let layout = WorkspaceLayout::new(directory.path()).expect("layout");
             fs::create_dir(layout.storage_dir()).expect("workspace storage directory");
             fs::write(external.path().join("home"), b"lock").expect("external lock");
             std::os::unix::fs::symlink(external.path(), layout.locks_dir())
@@ -533,7 +576,7 @@ mod tests {
     async fn interrupted_writer_releases_locks() {
         let directory = tempdir().expect("workspace");
         let source_root = directory.path();
-        let layout = WorkspaceLayout::new(source_root.join(".zvec-grep")).expect("layout");
+        let layout = WorkspaceLayout::new(source_root).expect("layout");
         let _reader = try_acquire_workspace_read(source_root, &layout, "query")
             .expect("probe")
             .expect("reader");
@@ -600,7 +643,7 @@ mod tests {
     async fn blocked_reads_and_cache_drain() {
         let directory = tempdir().expect("workspace");
         let source_root = directory.path();
-        let layout = WorkspaceLayout::new(source_root.join(".zvec-grep")).expect("layout");
+        let layout = WorkspaceLayout::new(source_root).expect("layout");
         let writer = LockWait::new(None, None)
             .expect("budget")
             .acquire(source_root, &layout, LockMode::Exclusive, "index")

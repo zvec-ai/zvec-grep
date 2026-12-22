@@ -4,6 +4,8 @@ mod http_models;
 mod mcp_parity;
 #[path = "server_lifecycle/relationships.rs"]
 mod relationships;
+#[path = "server_lifecycle/storage_concurrency.rs"]
+mod storage_concurrency;
 #[path = "server_lifecycle/workspaces.rs"]
 mod workspaces;
 
@@ -907,7 +909,7 @@ fn full_toolset_exposes_lifecycle_tools_and_runs_managed_rg() -> Result<(), Box<
             "name": "zvec_grep_search",
             "arguments": {
                 "root": workspace.path(),
-                "fts": "resident",
+                "fts": ["resident"],
                 "autoUpdate": false
             }
         }
@@ -933,7 +935,7 @@ fn full_toolset_exposes_lifecycle_tools_and_runs_managed_rg() -> Result<(), Box<
     let wait_search = json!({
         "jsonrpc": "2.0", "id": 8, "method": "tools/call",
         "params": { "name": "zvec_grep_search", "arguments": {
-            "root": workspace.path(), "fts": "freshnessbarrier",
+            "root": workspace.path(), "fts": ["freshnessbarrier"],
             "autoUpdate": false, "freshness": "wait_for_fresh"
         } }
     });
@@ -963,7 +965,7 @@ fn full_toolset_exposes_lifecycle_tools_and_runs_managed_rg() -> Result<(), Box<
     let background_search = json!({
         "jsonrpc": "2.0", "id": 9, "method": "tools/call",
         "params": { "name": "zvec_grep_search", "arguments": {
-            "root": workspace.path(), "fts": "freshnessbarrier"
+            "root": workspace.path(), "fts": ["freshnessbarrier"]
         } }
     });
     let response = post_json(port, Some(&session), &background_search.to_string())?;
@@ -1201,7 +1203,7 @@ fn search_uses_workspace_runtime(toolset: &str) -> Result<(), Box<dyn Error>> {
             &json!({
                 "jsonrpc": "2.0", "id": 2, "method": "tools/call",
                 "params": { "name": "zvec_grep_search", "arguments": {
-                    "root": root, "fts": query, "freshness": freshness,
+                    "root": root, "fts": [query], "freshness": freshness,
                     "autoUpdate": auto_update
                 } }
             })
@@ -1492,7 +1494,7 @@ fn direct_writes_retire_daemon_read_sessions() -> Result<(), Box<dyn Error>> {
             &json!({
                 "jsonrpc": "2.0", "id": 2, "method": "tools/call",
                 "params": { "name": "zvec_grep_search", "arguments": {
-                    "root": workspace.path(), "fts": query, "autoUpdate": false
+                    "root": workspace.path(), "fts": [query], "autoUpdate": false
                 } }
             })
             .to_string(),
@@ -1640,7 +1642,7 @@ fn indexed_fragment_coordinates_survive_direct_server_and_mcp() -> Result<(), Bo
         let reply = bridge.request(&json!({
             "jsonrpc": "2.0", "id": 2, "method": "tools/call",
             "params": { "name": "zvec_grep_search", "arguments": {
-                "root": workspace.path(), "fts": "linenumberprobe", "autoUpdate": false, "preview": preview
+                "root": workspace.path(), "fts": ["linenumberprobe"], "autoUpdate": false, "preview": preview
             } }
         }))?;
         assert_eq!(reply["result"]["isError"], false, "{reply}");
@@ -1750,7 +1752,12 @@ fn stdio_remote_consent(protocol: &str) -> Result<(), Box<dyn Error>> {
     assert_eq!(grants[0]["root"], json!(workspace.path().canonicalize()?));
     assert_eq!(grants[0]["username"], "consent-user");
     assert!(!home.path().join("authorization.key").exists());
-    assert!(!home.path().join(".zvec-grep").exists());
+    // Configuration lock lives under ~/.zvec-grep/locks; authorization and credentials must remain workspace-scoped.
+    for entry in std::fs::read_dir(home.path().join(".zvec-grep"))? {
+        let entry = entry?;
+        assert_eq!(entry.file_name(), "locks", "unexpected global state");
+        assert!(entry.file_type()?.is_dir());
+    }
     let (queried, prompts) = bridge.request_with_consent(&search(6), "cancel")?;
     assert_eq!(prompts, 0, "valid workspace grants must skip elicitation");
     assert_eq!(queried["result"]["isError"], false, "{queried}");

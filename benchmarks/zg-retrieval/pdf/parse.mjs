@@ -147,10 +147,10 @@ export function parseDetail(
     } else if (/^ {2}(?:Outline|Source|Trace):/.test(line)) {
       assert.ok(item);
       item.inBoxes = false;
-    } else if (/^ {2}Status:/.test(line)) {
-      assert.equal(line, "  Status: fresh", "stale result");
+    } else if (/^ {2}Status(?=:|\s|$)/.test(line)) {
       assert.ok(item);
-      item.fresh = true;
+      // The CLI omits this field when workspace checks are disabled.
+      assert.equal(line, "  Status: fresh", "invalid or stale PDF status");
     } else if (item?.inBoxes && line.startsWith("    ") && line.trim()) {
       assert.fail("unrecognized box record");
     }
@@ -166,7 +166,7 @@ export function parseDetail(
   items.sort((a, b) => a.rank - b.rank);
   for (const [index, hit] of items.entries()) {
     assert.equal(hit.rank, index + 1, "missing or duplicate native ranks");
-    assert.ok(hit.pages.length && hit.fresh, "missing PDF metadata");
+    assert.ok(hit.pages.length, "missing PDF pages");
     assert.ok(
       (hit.matched_pages ?? []).every((page) => hit.pages.includes(page)),
       "matched page outside entity range",
@@ -186,7 +186,6 @@ export function parseDetail(
       );
     }
     delete hit.inBoxes;
-    delete hit.fresh;
     delete hit.pointPages;
   }
   return items;

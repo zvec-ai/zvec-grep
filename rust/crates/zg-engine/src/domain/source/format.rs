@@ -33,6 +33,12 @@ pub enum FileCategory {
 }
 
 impl FileCategory {
+    pub(crate) fn matches_any(self, formats: &[FileFormat]) -> bool {
+        formats
+            .iter()
+            .any(|format| format.categories().contains(&self))
+    }
+
     #[must_use]
     pub fn parse(name: &str) -> Option<Self> {
         match name.trim().to_ascii_lowercase().as_str() {

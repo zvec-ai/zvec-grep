@@ -1,4 +1,7 @@
-use crate::domain::model::EmbeddingMetric;
+use crate::domain::{
+    ContentKind,
+    model::{EmbeddingMetric, EmbeddingModelInfo, ModelInfo},
+};
 use crate::models::artifacts::ArtifactDownloadConfig;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -11,6 +14,64 @@ pub(crate) enum EmbeddingCatalogEntry {
 }
 
 impl EmbeddingCatalogEntry {
+    /// Describe the model's inputs and vector space without initializing its backend.
+    pub(crate) fn embedding_info(self) -> EmbeddingModelInfo {
+        let (provider, name, batch_size, dimension, metric, token_limit, image_limit) = match self {
+            Self::LlamaCpp(entry) => (
+                entry.provider,
+                entry.model,
+                entry.max_batch_size,
+                entry.dimension,
+                entry.metric,
+                entry.context_size,
+                None,
+            ),
+            Self::Qwen(entry) => (
+                entry.provider,
+                entry.model,
+                entry.max_batch_size,
+                entry.dimension,
+                entry.metric,
+                entry.max_input_tokens,
+                entry.max_image_bytes,
+            ),
+            Self::Transformers(entry) => (
+                entry.provider,
+                entry.model,
+                entry.max_batch_size,
+                entry.dimension,
+                entry.metric,
+                entry.max_input_tokens,
+                None,
+            ),
+            Self::Model2Vec(entry) => (
+                entry.provider,
+                entry.model,
+                entry.max_batch_size,
+                entry.dimension,
+                entry.metric,
+                entry.max_input_tokens,
+                None,
+            ),
+            Self::Bekko(entry) => (
+                entry.provider,
+                entry.model,
+                entry.max_batch_size,
+                entry.dimension,
+                entry.metric,
+                entry.max_input_tokens,
+                None,
+            ),
+        };
+        let mut kinds = vec![ContentKind::Text, ContentKind::Code];
+        if matches!(self, Self::Qwen(entry) if entry.kind == "multimodal") {
+            kinds.push(ContentKind::Image);
+        }
+        let model = ModelInfo::new(provider, name, kinds, batch_size).expect("valid catalog model");
+        EmbeddingModelInfo::new(model, dimension, metric, Some(token_limit), image_limit)
+            .expect("valid catalog embedding metadata")
+    }
+
     #[cfg(test)]
     pub(crate) const fn backend(self) -> &'static str {
         match self {

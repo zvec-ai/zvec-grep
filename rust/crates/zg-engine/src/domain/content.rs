@@ -13,6 +13,8 @@ pub enum ContentKind {
 }
 
 impl ContentKind {
+    pub(crate) const ALL: [Self; 3] = [Self::Text, Self::Code, Self::Image];
+
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {

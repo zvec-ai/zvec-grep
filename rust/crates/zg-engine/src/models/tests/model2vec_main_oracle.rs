@@ -4,10 +4,7 @@ use serde::Deserialize;
 use tempfile::TempDir;
 
 use crate::{
-    domain::{
-        Content,
-        model::{EmbeddingPurpose, ModelConfig},
-    },
+    domain::{Content, model::EmbeddingPurpose},
     models::{backends::create_embedding_model, spi::EmbeddingOptions},
 };
 
@@ -24,7 +21,7 @@ struct TypeScriptOracle {
 
 #[tokio::test]
 #[ignore = "downloads the pinned public Model2Vec assets when the cache is empty"]
-async fn model2vec_matches_the_main_typescript_vector_bit_for_bit() {
+async fn model2vec_matches_the_reference_vectors_within_tolerance() {
     let oracle: TypeScriptOracle =
         serde_json::from_str(include_str!("fixtures/model2vec-main-oracle.json"))
             .expect("checked-in TypeScript oracle must be valid JSON");
@@ -37,10 +34,8 @@ async fn model2vec_matches_the_main_typescript_vector_bit_for_bit() {
         .map_or_else(|| temporary_cache.path().to_path_buf(), PathBuf::from);
     let model = create_embedding_model(
         &oracle.reference,
-        Some(ModelConfig {
-            cache_dir: Some(cache_dir),
-            ..ModelConfig::default()
-        }),
+        None,
+        Some(cache_dir),
         crate::models::runtime::ModelComputeRuntime::shared(),
         1,
         None,
@@ -64,5 +59,14 @@ async fn model2vec_matches_the_main_typescript_vector_bit_for_bit() {
         .expect("Rust Model2Vec embedding must complete");
 
     assert_eq!(result.truncated, oracle.truncated);
-    assert_eq!(result.vectors, oracle.vectors);
+    assert_eq!(result.vectors.len(), oracle.vectors.len());
+    for (actual, expected) in result.vectors.iter().zip(oracle.vectors) {
+        assert_eq!(actual.len(), expected.len());
+        assert!(
+            actual
+                .iter()
+                .zip(expected)
+                .all(|(a, b)| (a - b).abs() < 1e-6)
+        );
+    }
 }

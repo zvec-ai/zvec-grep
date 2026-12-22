@@ -39,10 +39,16 @@ pub fn list() -> EngineResult<Vec<LanguagePreset>> {
 /// Returns an error for unknown presets, invalid files, or invalid overrides.
 pub fn resolve(
     language: Option<&str>,
-    overrides: FtsConfigUpdate,
-) -> EngineResult<FtsConfigUpdate> {
+    tokenizer: Option<String>,
+    filters: Option<Vec<String>>,
+    extra_params: Option<Map<String, Value>>,
+) -> EngineResult<Option<FtsConfigUpdate>> {
+    let overrides = match (tokenizer, filters, extra_params) {
+        (None, None, None) => None,
+        (tokenizer, filters, params) => Some(FtsConfigUpdate::new(tokenizer, filters, params)?),
+    };
     match language {
-        Some(name) => resolve_at(&mapping_path()?, name, &overrides),
+        Some(name) => resolve_at(&mapping_path()?, name, overrides.as_ref()).map(Some),
         None => Ok(overrides),
     }
 }
@@ -54,11 +60,11 @@ fn mapping_path() -> EngineResult<PathBuf> {
 fn resolve_at(
     path: &Path,
     name: &str,
-    overrides: &FtsConfigUpdate,
+    overrides: Option<&FtsConfigUpdate>,
 ) -> EngineResult<FtsConfigUpdate> {
-    let presets = load_at(path)?;
+    let mut presets = load_at(path)?;
     let name = name.trim().to_ascii_lowercase();
-    let preset = presets.get(&name).ok_or_else(|| {
+    let preset = presets.remove(&name).ok_or_else(|| {
         EngineError::invalid_argument(format!(
             "unknown FTS language {name:?}; available: {}",
             presets
@@ -68,12 +74,15 @@ fn resolve_at(
                 .join(", ")
         ))
     })?;
-    let config = overrides.apply(&preset.config)?;
-    Ok(FtsConfigUpdate {
-        tokenizer: Some(config.tokenizer),
-        filters: Some(config.filters),
-        extra_params: Some(config.extra_params),
-    })
+    let config = match overrides {
+        Some(update) => update.apply(&preset.config)?,
+        None => preset.config,
+    };
+    FtsConfigUpdate::new(
+        Some(config.tokenizer),
+        Some(config.filters),
+        Some(config.extra_params),
+    )
 }
 
 pub(crate) fn builtins() -> BTreeMap<String, LanguagePreset> {

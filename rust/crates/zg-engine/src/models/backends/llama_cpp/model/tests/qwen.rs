@@ -73,11 +73,8 @@ async fn load_qwen_fixture(device: Device) -> Arc<LoadedLlamaModel> {
         .expect("ZVEC_GREP_TEST_MODEL_CACHE must point at the model cache");
     let model = LlamaCppEmbeddingModel::new(
         entry("local/qwen3-embedding-0.6b"),
-        ModelConfig {
-            cache_dir: Some(cache),
-            device: Some(device),
-            ..ModelConfig::default()
-        },
+        Some(cache),
+        Some(device),
         ModelComputeRuntime::shared(),
         test_resources(8),
     );

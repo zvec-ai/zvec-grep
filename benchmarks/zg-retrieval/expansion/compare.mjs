@@ -4,7 +4,6 @@ import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { loadSuite } from "../core/lib.mjs";
-import { REMOTE_EMBEDDING_MODEL } from "../core/embedding.mjs";
 import { validateIndexCounts } from "../core/index-counts.mjs";
 import { validateIndexSettings } from "../core/index-settings.mjs";
 import { buildTraceData } from "../reports/trace-data.mjs";
@@ -33,13 +32,9 @@ import {
   qaPercentCell,
 } from "../reports/zg.mjs";
 
+export const COMPARISON_SCHEMA = 4;
 const MODES = ["hybrid", "fts", "vector"];
 const identity = (repository, commit) => ({ repository, commit });
-const SUITE_TITLES = [
-  ["sweqa", "SWE-QA20"],
-  ...PILOT_NAMES.map((name) => [name, PILOT_SUITES[name].report.comparison]),
-  ["pdf", "ViDoRe v3 HR · PDF"],
-];
 
 export const QA_DIAGNOSTICS = {
   file: {
@@ -59,38 +54,17 @@ function diagnosticFor(row, level) {
     : null;
 }
 
-export function validateQ09Scores({ file_recall_at_10, entity_recall_at_10 }) {
-  const score = (n) => Number.isFinite(n) && n >= 0 && n <= 1;
-  assert.ok(score(file_recall_at_10), "Invalid Q09 File Recall@10");
-  assert.ok(
-    entity_recall_at_10 === null || score(entity_recall_at_10),
-    "Invalid Q09 Entity Recall@10",
-  );
-  return { file_recall_at_10, entity_recall_at_10 };
-}
-
-function q09Scores(row) {
-  const control = row.lookup_control;
-  assert.deepEqual(control?.task_ids, ["Q09"], "Missing Q09 lookup control");
-  assert.equal(
-    row.completed,
-    PILOT_SUITES.aacr.taskCount,
-    "Incomplete AACR run",
-  );
-  assert.equal(
-    row.qa_retrieval.planned_tasks,
-    row.completed - control.task_ids.length,
-    "Invalid AACR semantic query count",
-  );
-  return validateQ09Scores({
-    file_recall_at_10: control.metrics.file_recall_at_10,
-    entity_recall_at_10: control.qa_retrieval.diagnostic.entity.recall_at_10,
-  });
-}
-
 function checkIdentity(value) {
   assert.match(value.repository ?? "", /^[\w.-]+\/[\w.-]+$/);
   assert.match(value.commit ?? "", /^[a-f0-9]{40}$/);
+}
+
+function assertKnownPilots(report, side) {
+  for (const name of Object.keys(report.pilots ?? {}))
+    assert.ok(
+      PILOT_NAMES.includes(name),
+      `${side}: unknown pilot ${name}, use the original harness commit`,
+    );
 }
 
 // Inputs to this function have already been rebuilt from validated suite rows.
@@ -99,6 +73,7 @@ export function compareCombinedResults(baseline, candidate, metadata) {
     checkIdentity(metadata[side]);
     const report = side === "baseline" ? baseline : candidate;
     assert.equal(report.status, "success", `${side}: incomplete results`);
+    assertKnownPilots(report, side);
     assert.equal(
       report.candidate.commit,
       metadata[side].commit,
@@ -141,22 +116,6 @@ export function compareCombinedResults(baseline, candidate, metadata) {
       after.model,
       `${name}: different embedding models`,
     );
-    if (name === "aacr") {
-      assert.notEqual(
-        before.model,
-        REMOTE_EMBEDDING_MODEL,
-        "AACR version comparison requires verified local model artifacts",
-      );
-      assert.ok(
-        before.report.source_audits && after.report.source_audits,
-        "Missing AACR source audits for version comparison",
-      );
-      assert.deepEqual(
-        after.report.source_audits,
-        before.report.source_audits,
-        "AACR source or local model identity differs between versions",
-      );
-    }
     const counts = (suite) => {
       const value = (name === "sweqa" ? suite : suite.report).index_counts;
       return value === undefined ? null : validateIndexCounts(value);
@@ -219,12 +178,6 @@ export function compareCombinedResults(baseline, candidate, metadata) {
         metrics[metric] = { baseline: a, candidate: b, delta: b - a };
       }
       const row = { suite: name, mode, model: before.model, metrics };
-      if (name === "aacr")
-        row.lookup_control = {
-          task_id: "Q09",
-          baseline: q09Scores(oldRow),
-          candidate: q09Scores(newRow),
-        };
       if (name === "sweqa" || hasPilotQa) {
         for (const level of name === "sweqa"
           ? ["file", "entity"]
@@ -238,7 +191,6 @@ export function compareCombinedResults(baseline, candidate, metadata) {
       rows.push(row);
     }
   }
-  const aacr = baseline.pilots.aacr.report.summary[0];
   const hasPdf =
     baseline.schema_version >= 2 ||
     candidate.schema_version >= 2 ||
@@ -291,15 +243,11 @@ export function compareCombinedResults(baseline, candidate, metadata) {
     }
   }
   return {
-    schema_version: hasPdf ? 3 : 2,
+    schema_version: hasPdf ? COMPARISON_SCHEMA : 1,
     kind: "retrieval-version-comparison",
     status: "success",
     preview: "full",
     ...metadata,
-    aacr_scope: {
-      run_queries: aacr.completed,
-      semantic_queries: aacr.qa_retrieval.planned_tasks,
-    },
     ...(hasQa ? { qa_scoring: { ...QA_SCORING } } : {}),
     ...(Object.keys(pilotQaGold).length
       ? {
@@ -320,6 +268,7 @@ export async function compareRuns(baseline, candidate, metadata) {
   const rebuild = async (bundle, side) => {
     const expected = metadata[side];
     assert.equal(bundle.summary.status, "success", `${side}: run incomplete`);
+    assertKnownPilots(bundle.summary, side);
     assert.equal(
       bundle.summary.candidate.commit,
       expected.commit,
@@ -396,7 +345,10 @@ function indexCountComparison(pair) {
   return `Indexed corpus: **${cell("entities")} Entities · ${cell("fragments")} Fragments**.`;
 }
 
-export function markdownVersionComparison(result, { traceUrl } = {}) {
+export function markdownVersionComparison(
+  result,
+  { traceUrl, legacyPilots = [] } = {},
+) {
   const server = result.server_url ?? "https://github.com";
   const version = (side) => {
     const value = result[side];
@@ -434,7 +386,22 @@ export function markdownVersionComparison(result, { traceUrl } = {}) {
       mrr_at_10: "file_mrr_at_10",
       ndcg_at_10: "ndcg_at_10",
     };
-    for (const [suite, title] of SUITE_TITLES) {
+    const titles = [
+      ["sweqa", "SWE-QA20"],
+      ...PILOT_NAMES.map((name) => [
+        name,
+        PILOT_SUITES[name].report.comparison,
+      ]),
+      ...legacyPilots,
+      ["pdf", "ViDoRe v3 HR · PDF"],
+    ];
+    const knownSuites = new Set(titles.map(([name]) => name));
+    for (const { suite } of result.rows)
+      assert.ok(
+        knownSuites.has(suite),
+        `unknown suite ${suite}, use the original harness commit`,
+      );
+    for (const [suite, title, notes] of titles) {
       if (!result.rows.some((row) => row.suite === suite)) continue;
       if (suite === "pdf") {
         const { name, corpus } = getPdfProfile(result.pdf_identity.profile);
@@ -472,12 +439,6 @@ export function markdownVersionComparison(result, { traceUrl } = {}) {
         "",
         `### ${title}`,
         "",
-        ...(suite === "aacr" && result.aacr_scope
-          ? [
-              `${result.aacr_scope.run_queries} queries run per mode. The semantic means cover ${result.aacr_scope.semantic_queries} queries. Q09 is scored separately.`,
-              "",
-            ]
-          : []),
         indexCountComparison(result.index_counts?.[suite]),
         "",
         indexSettingsComparisonMarkdown(
@@ -514,27 +475,7 @@ export function markdownVersionComparison(result, { traceUrl } = {}) {
           lines.push(`| ${mode} | ${label} | ${scores.join(" | ")} |`);
         }
       }
-      if (suite === "aacr" && result.aacr_scope) {
-        lines.push(
-          "",
-          "#### Q09 exact-lookup control",
-          "",
-          "| Mode | Baseline File Recall@10 | Candidate File Recall@10 | Baseline Entity Recall@10 | Candidate Entity Recall@10 |",
-          "| --- | ---: | ---: | ---: | ---: |",
-        );
-        for (const {
-          mode,
-          lookup_control: { baseline, candidate },
-        } of result.rows.filter((row) => row.suite === "aacr")) {
-          const scores = [
-            baseline.file_recall_at_10,
-            candidate.file_recall_at_10,
-            baseline.entity_recall_at_10,
-            candidate.entity_recall_at_10,
-          ];
-          lines.push(`| ${mode} | ${scores.map(scoreCell).join(" | ")} |`);
-        }
-      }
+      if (notes) lines.push("", notes);
     }
     lines.push(
       "",
@@ -648,7 +589,7 @@ export async function main(args = process.argv.slice(2)) {
     baseline = undefined;
     candidate = undefined;
     result = {
-      schema_version: 3,
+      schema_version: COMPARISON_SCHEMA,
       kind: "retrieval-version-comparison",
       status: "failed",
       ...metadata,

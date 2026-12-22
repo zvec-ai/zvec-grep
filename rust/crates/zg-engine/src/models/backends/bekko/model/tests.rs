@@ -29,7 +29,7 @@ impl Fixture {
             serde_json::to_vec(&serde_json::json!({
             "version":"1.0", "truncation":{"direction":"Right","max_length":1,"strategy":"LongestFirst","stride":0},
             "padding":null, "added_tokens":[], "normalizer":{"type":"BertNormalizer","clean_text":true,"handle_chinese_chars":false,"strip_accents":false,"lowercase":false},
-            "pre_tokenizer":{"type":"Whitespace"},
+            "pre_tokenizer":{"type":"BertPreTokenizer"},
             "post_processor":{"type":"BertProcessing","sep":["negative",2],"cls":["negative",2]},
             "decoder":null,
             "model":{"type":"WordPiece","unk_token":"[UNK]","continuing_subword_prefix":"##",
@@ -74,10 +74,7 @@ impl Fixture {
     fn model(&self) -> BekkoEmbeddingModel {
         BekkoEmbeddingModel::new(
             self.entry,
-            ModelConfig {
-                cache_dir: Some(self.root.path().to_path_buf()),
-                ..ModelConfig::default()
-            },
+            Some(self.root.path().to_path_buf()),
             ModelComputeRuntime::shared(),
         )
     }
@@ -111,8 +108,7 @@ fn bekko_catalog_preserves_pinned_assets_and_public_limits() {
             revision: "cf6eaf4c1e7483e73cf331cd42593e6a698fb3f5",
         })
     );
-    let model =
-        BekkoEmbeddingModel::new(entry, ModelConfig::default(), ModelComputeRuntime::shared());
+    let model = BekkoEmbeddingModel::new(entry, None, ModelComputeRuntime::shared());
     assert_eq!(model.concurrency_defaults().initial, 1);
 }
 
@@ -131,7 +127,12 @@ async fn cached_artifacts_prepare_once_without_ort_and_keep_token_semantics() {
         model.ensure_loaded(None, None),
         model.ensure_loaded(None, None)
     );
-    assert!(Arc::ptr_eq(&one.expect("prepared"), &two.expect("reused")));
+    let loaded = one.expect("prepared");
+    assert!(Arc::ptr_eq(&loaded, &two.expect("reused")));
+    assert_eq!(
+        loaded.tokenizer.backend(),
+        model2vec_rs::model::TokenizerBackend::WordPiece
+    );
     std::fs::remove_dir_all(fixture.root.path().join("fixture"))
         .expect("remove source after loading");
     for purpose in [

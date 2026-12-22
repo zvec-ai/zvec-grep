@@ -27,21 +27,21 @@ use tokio_util::sync::CancellationToken;
 use zg_llama_native::BACKENDS_DIR;
 
 use crate::domain::model::{
-    Device, EmbeddingModelInfo, EmbeddingPurpose, EmbeddingResult, ModelConfig, ModelInfo,
-    ModelProgress,
+    Device, EmbeddingModelInfo, EmbeddingPurpose, EmbeddingResult, ModelProgress,
 };
 use crate::models::{
     artifacts::{
         ArtifactHttpClient, ArtifactSource, LocalModelBackend, ModelDownloadProgressReporter,
         ResolveArtifacts, default_model_cache, resolve_model_artifacts,
     },
-    catalog::LlamaCppConfig,
+    catalog::{EmbeddingCatalogEntry, LlamaCppConfig},
     runtime::ModelComputeRuntime,
     spi::{
         EmbeddingConcurrencyDefaults, EmbeddingModel, EmbeddingOptions, EmbeddingPrepareOptions,
         ModelError, input_text, validate_inputs, validate_result,
     },
 };
+use crate::utils::replace_nul_with_space;
 
 mod policy;
 use crate::models::runtime::llama_config::LlamaResources;
@@ -170,35 +170,19 @@ struct LlamaWorkerLease {
 impl LlamaCppEmbeddingModel {
     pub(crate) fn new(
         entry: LlamaCppConfig,
-        options: ModelConfig,
+        cache_dir: Option<PathBuf>,
+        device: Option<Device>,
         compute_runtime: ModelComputeRuntime,
         resources: Arc<LlamaResources>,
     ) -> Self {
-        let model_cache_dir = options
-            .cache_dir
+        let model_cache_dir = cache_dir
             .or_else(|| env::var_os("ZVEC_GREP_MODEL_CACHE").map(PathBuf::from))
             .unwrap_or_else(|| default_model_cache(LocalModelBackend::LlamaCpp));
         Self {
             entry,
-            info: EmbeddingModelInfo::new(
-                ModelInfo::new(
-                    entry.provider.to_owned(),
-                    entry.model.to_owned(),
-                    [
-                        crate::domain::ContentKind::Text,
-                        crate::domain::ContentKind::Code,
-                    ],
-                    entry.max_batch_size,
-                )
-                .expect("valid model metadata"),
-                entry.dimension,
-                entry.metric,
-                Some(entry.context_size),
-                None,
-            )
-            .expect("valid embedding metadata"),
+            info: EmbeddingCatalogEntry::LlamaCpp(entry).embedding_info(),
             model_cache_dir,
-            device: options.device,
+            device,
             resources,
             compute_runtime,
             client: ArtifactHttpClient::new(),
@@ -361,18 +345,7 @@ impl EmbeddingModel for LlamaCppEmbeddingModel {
     ) -> Result<EmbeddingResult, ModelError> {
         validate_inputs(&self.info, inputs)?;
         check_cancelled(options.signal.as_ref())?;
-        let texts = inputs
-            .iter()
-            .map(|input| {
-                let text = input_text(input)?;
-                if text.contains('\0') {
-                    return Err(ModelError::invalid_argument(
-                        "llama.cpp embedding input must not contain NUL bytes",
-                    ));
-                }
-                Ok(format_text(&text, options.purpose, self.entry.format))
-            })
-            .collect::<Result<Vec<_>, ModelError>>()?;
+        let texts = format_inputs(inputs, options.purpose, self.entry.format)?;
         let model = self
             .ensure_loaded(
                 options.on_progress.clone(),
@@ -822,13 +795,25 @@ fn lock_llama_mutex<T>(mutex: &StdMutex<T>) -> StdMutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+fn format_inputs(
+    inputs: &[Vec<Content>],
+    purpose: EmbeddingPurpose,
+    format: &str,
+) -> Result<Vec<String>, ModelError> {
+    inputs
+        .iter()
+        .map(|input| Ok(format_text(&input_text(input)?, purpose, format)))
+        .collect()
+}
+
 fn format_text(text: &str, purpose: EmbeddingPurpose, format: &str) -> String {
+    let text = replace_nul_with_space(text);
     if format == "qwen3" {
         return match purpose {
             EmbeddingPurpose::Query => {
                 format!("Instruct: Retrieve relevant documents for the given query\nQuery: {text}")
             }
-            EmbeddingPurpose::Document => text.to_owned(),
+            EmbeddingPurpose::Document => text.into_owned(),
         };
     }
     match purpose {

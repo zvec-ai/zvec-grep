@@ -188,6 +188,7 @@ mod tests {
     #[test]
     fn query_prompt_offers_fts_without_granting_remote_consent() {
         let target = IndexAuthorization {
+            index_dir: None,
             root: std::env::temp_dir().join("docs"),
             workspace_roots: vec![std::env::temp_dir().join("docs")],
             model: "qwen/text-embedding-v4".into(),
@@ -223,6 +224,7 @@ mod tests {
     #[test]
     fn index_prompt_discloses_target_and_requires_explicit_consent() {
         let target = IndexAuthorization {
+            index_dir: None,
             root: "/workspace/docs".into(),
             workspace_roots: vec!["/workspace/docs".into()],
             model: "qwen/text-embedding-v4".into(),
@@ -254,6 +256,7 @@ mod tests {
     #[test]
     fn authorization_disclosure_does_not_execute_terminal_controls() {
         let target = IndexAuthorization {
+            index_dir: None,
             root: "/workspace/docs".into(),
             workspace_roots: vec!["/workspace/docs".into()],
             model: "remote/\x1b[2Jmodel".into(),
