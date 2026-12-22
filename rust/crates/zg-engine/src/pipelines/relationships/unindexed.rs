@@ -21,9 +21,9 @@ use crate::{
     },
     domain::{CodeMetadata, EntityMetadata, FileCategory, FileFormat},
     extraction::{ChunkOptions, TextSource, extract, rust_file_modules},
-    lexical::{
-        LexicalSearchService,
-        types::{LexicalMatch, LexicalOptions, LexicalSearchRequest},
+    pattern::{
+        PatternSearchService,
+        types::{PatternMatch, PatternSearchRequest, ScanOptions},
     },
     utils::decode_text,
 };
@@ -32,7 +32,7 @@ const MAX_FILES: usize = 128;
 const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 
 pub(super) async fn search(
-    lexical: &LexicalSearchService,
+    pattern: &PatternSearchService,
     root: &Path,
     options: &DefinitionOptions,
 ) -> EngineResult<DefinitionResult> {
@@ -42,7 +42,7 @@ pub(super) async fn search(
     // A literal dotted name also contains its final component.
     let name = &dotted.as_ref().unwrap_or(&literal).0;
     let request = candidate_request(name, options);
-    let reply = lexical.search(root, &request).await?;
+    let reply = pattern.search(root, &request).await?;
     let mut files = reply.matches;
     let mut scan = SourceScan {
         root: root.to_owned(),
@@ -251,12 +251,11 @@ impl SourceScan {
     }
 }
 
-fn candidate_request(name: &str, options: &DefinitionOptions) -> LexicalSearchRequest {
-    LexicalSearchRequest {
+fn candidate_request(name: &str, options: &DefinitionOptions) -> PatternSearchRequest {
+    PatternSearchRequest {
         signal: options.signal.clone(),
         patterns: vec![name.to_owned()],
-        defer_extracted_sources: true,
-        options: LexicalOptions {
+        options: ScanOptions {
             matching: RgOptions {
                 fixed_strings: true,
                 word_regexp: name.chars().all(|c| c.is_alphanumeric() || c == '_'),
@@ -272,15 +271,15 @@ fn candidate_request(name: &str, options: &DefinitionOptions) -> LexicalSearchRe
                     .collect(),
                 ..RgOptions::default()
             },
-            ..LexicalOptions::default()
+            ..ScanOptions::default()
         },
-        ..LexicalSearchRequest::default()
+        ..PatternSearchRequest::default()
     }
 }
 
 // Common names can match thousands of uses before their definition in path order.
 // Hints change which files get parsed, never which entities qualify as definitions.
-fn prioritize_candidates(files: &mut Vec<LexicalMatch>, (name, scope): &(String, Option<String>)) {
+fn prioritize_candidates(files: &mut Vec<PatternMatch>, (name, scope): &(String, Option<String>)) {
     // Lexical results are ordered by path and position. Keep one hint per file.
     files.dedup_by(|later, first| {
         if later.relative_path() != first.relative_path() {

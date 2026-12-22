@@ -1,7 +1,7 @@
 use std::path::Path;
 
-use ignore::{
-    Match,
+use ripgrep::ignore::{
+    self, Match,
     overrides::{Override, OverrideBuilder},
 };
 

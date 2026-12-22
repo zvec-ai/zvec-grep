@@ -10,6 +10,7 @@ fn run(root: &std::path::Path, arguments: &[&str]) -> Output {
         .env("NO_COLOR", "1")
         .env("ZVEC_GREP_EMBEDDING", "unsupported/model")
         .env_remove("ZVEC_GREP_MODE")
+        .env_remove("RIPGREP_CONFIG_PATH")
         .output()
         .expect("run zg")
 }
@@ -35,7 +36,7 @@ fn command_shaped_queries_warn_once_and_still_search() {
         "help",
         "version",
     ] {
-        let output = run(root.path(), &[word, "--rg", "source.txt"]);
+        let output = run(root.path(), &[word, "--rg", "-Hx", "source.txt"]);
         let stderr = String::from_utf8_lossy(&output.stderr);
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(output.status.success(), "{word}: {stderr}");
@@ -55,8 +56,7 @@ fn command_shaped_queries_warn_once_and_still_search() {
             );
         }
         assert!(!stderr.contains('\u{1b}'), "{stderr}");
-        assert!(stdout.contains("source.txt"), "{stdout}");
-        assert!(stdout.contains(word), "{stdout}");
+        assert_eq!(stdout, format!("source.txt:{word}\n"));
         assert!(!stdout.contains("Warning:"), "{stdout}");
     }
     assert!(!root.path().join(".zvec-grep").exists());
@@ -93,24 +93,67 @@ fn help_flags_select_single_known_topics_without_search_warnings() {
 #[test]
 fn literal_flags_and_command_words_do_not_warn_or_run_actions() {
     let root = tempfile::tempdir().expect("workspace");
-    std::fs::write(
-        root.path().join("source.txt"),
-        "query\n--index\n--human\n--help\n--\n",
-    )
-    .expect("fixture");
-    for word in ["query", "--index", "--human", "--help", "--"] {
-        for pattern_option in ["--", "-e", "-Fe", "--regexp"] {
-            let mut arguments = vec!["--rg", pattern_option, word, "source.txt"];
-            if pattern_option != "--" {
-                arguments.extend(["--limit", "3"]);
-            }
-            let output = run(root.path(), &arguments);
+    let words = [
+        "query", "--index", "--human", "--help", "--mode", "--rg", "--rev", "-m", "--",
+    ];
+    std::fs::write(root.path().join("source.txt"), words.join("\n")).expect("fixture");
+    for word in words {
+        for option in ["--", "-e", "-Fe", "--regexp"] {
+            let output = run(root.path(), &["--rg", "-H", option, word, "source.txt"]);
             let stderr = String::from_utf8_lossy(&output.stderr);
             let stdout = String::from_utf8_lossy(&output.stdout);
             assert!(output.status.success(), "{word}: {stderr}");
             assert!(!stderr.contains("Warning:"), "{stderr}");
             assert!(stdout.contains("source.txt"), "{stdout}");
             assert!(stdout.contains(word), "{stdout}");
+        }
+    }
+    assert!(!root.path().join(".zvec-grep").exists());
+}
+
+#[test]
+fn native_rg_reports_invalid_extensions_and_index_only_options() {
+    let root = tempfile::tempdir().expect("workspace");
+    for args in [
+        vec!["--rev=", "needle"],
+        vec!["needle", "--rev"],
+        vec!["--rev=--help", "needle"],
+        vec!["--rev", "HEAD", "--rev", "main", "needle"],
+        vec!["--mode", "invalid", "needle"],
+        vec!["--limit", "1", "needle"],
+        vec![
+            "--modified-after",
+            "2000",
+            "--modified-before",
+            "1000",
+            "needle",
+        ],
+        vec!["--files", "--hybrid", "query"],
+        vec!["--files", "--refresh", "wait"],
+        vec!["--files", "--check-workspace"],
+        vec!["--files", "--json"],
+        vec!["--files=true"],
+        vec!["needle", "--check-workspace"],
+        vec!["needle", "--no-color"],
+        vec!["needle", "--human"],
+        vec!["needle", "--compact"],
+        vec!["needle", "--nested-git=false"],
+        vec!["needle", "--fts-lang", "ru"],
+        vec!["needle", "--fts-tokenizer", "standard"],
+        vec!["needle", "--fts-filter", ""],
+        vec!["needle", "--fts-extra-params", "{}"],
+        vec!["needle", "--embedding-concurrency", "4"],
+        vec!["needle", "--index-embedding-concurrency=4"],
+    ] {
+        let output = run(root.path(), &[&["--rg"][..], &args].concat());
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {output:?}");
+        assert!(output.stdout.is_empty(), "{args:?}: {output:?}");
+        assert!(!output.stderr.is_empty(), "{args:?}: {output:?}");
+        if matches!(args[0], "--rev" | "--modified-after") {
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains(args[0]),
+                "{output:?}"
+            );
         }
     }
     assert!(!root.path().join(".zvec-grep").exists());

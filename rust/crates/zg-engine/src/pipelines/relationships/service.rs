@@ -10,7 +10,7 @@ use crate::{
         DefinitionOptions, DefinitionResult, Direction, RelationshipOptions, RelationshipResult,
     },
     domain::IndexDescriptor,
-    lexical::LexicalSearchService,
+    pattern::PatternSearchService,
     pipelines::{
         indexing::service::WorkspaceIndexService,
         read_access::{ReadSource, acquire_read_source},
@@ -48,7 +48,7 @@ pub(crate) async fn query(
 
 pub(crate) async fn find_definition(
     indexing: &WorkspaceIndexService,
-    lexical: &LexicalSearchService,
+    pattern: &PatternSearchService,
     options: &DefinitionOptions,
     read_sessions: Option<&ReadSessionCache>,
 ) -> EngineResult<DefinitionResult> {
@@ -68,7 +68,7 @@ pub(crate) async fn find_definition(
         return Ok(result);
     }
     let root = resolve_directory(options.root.as_deref())?;
-    super::unindexed::search(lexical, &root, options).await
+    super::unindexed::search(pattern, &root, options).await
 }
 
 struct SymbolRead<'a> {

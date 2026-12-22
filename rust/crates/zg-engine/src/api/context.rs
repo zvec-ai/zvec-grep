@@ -133,12 +133,13 @@ pub mod options {
                     ));
                 }
                 if self.follow
+                    || self.rg_options.one_file_system
                     || !self.ignore_files.is_empty()
                     || self.rg_options.modified_after_epoch_ms.is_some()
                     || self.rg_options.modified_before_epoch_ms.is_some()
                 {
                     return Err(crate::EngineError::invalid_argument(
-                        "--rev cannot be combined with --follow, --ignore-file, --modified-after or --modified-before",
+                        "--rev cannot be combined with --follow, --one-file-system, --ignore-file, --modified-after or --modified-before",
                     ));
                 }
             }
@@ -297,6 +298,13 @@ pub mod options {
             for mut request in [
                 ContextOptions {
                     follow: true,
+                    ..Default::default()
+                },
+                ContextOptions {
+                    rg_options: RgOptions {
+                        one_file_system: true,
+                        ..Default::default()
+                    },
                     ..Default::default()
                 },
                 ContextOptions {

@@ -116,45 +116,13 @@ fn quote_rebuild_root(root: &Path) -> String {
     }
 }
 
-/// Writes only native file paths, separated by newlines or NUL bytes.
-///
-/// # Errors
-/// Returns the underlying writer error.
-pub fn write_file_paths(
-    mut writer: impl Write,
-    paths: &[std::path::PathBuf],
-    null: bool,
-) -> io::Result<()> {
-    for path in paths {
-        #[cfg(unix)]
-        {
-            use std::os::unix::ffi::OsStrExt;
-            writer.write_all(path.as_os_str().as_bytes())?;
-        }
-        #[cfg(not(unix))]
-        writer.write_all(path.to_string_lossy().as_bytes())?;
-        writer.write_all(if null { b"\0" } else { b"\n" })?;
-    }
-    writer.flush()
-}
-
-/// Writes a context reply in the stable CLI text layout.
-///
-/// # Errors
-///
-/// Returns the underlying writer error.
-pub fn write_context_result(writer: impl Write, result: &ContextResult) -> io::Result<()> {
-    write_rg_context_result(writer, result, false, |value| value)
-}
-
 fn write_rg_context_result(
     mut writer: impl Write,
     result: &ContextResult,
     color: bool,
-    heading: impl Fn(String) -> String,
 ) -> io::Result<()> {
     if result.items.is_empty() {
-        writeln!(writer, "{}", heading("No matches.".into()))?;
+        writeln!(writer, "No matches.")?;
         return Ok(());
     }
     // Git matches already exclude LF. Keep every other byte,
@@ -170,11 +138,7 @@ fn write_rg_context_result(
             if previous_path.is_some() {
                 writeln!(writer)?;
             }
-            writeln!(
-                writer,
-                "{}",
-                heading(rg_path_heading(&item.relative_path, revision))
-            )?;
+            writeln!(writer, "{}", rg_path_heading(&item.relative_path, revision))?;
             previous_path = Some(item.relative_path.as_path());
         }
         if matches!(item.range, ContentRange::Pdf { .. }) {
@@ -410,7 +374,7 @@ pub fn write_context_with_options(
     use zg_engine::api::context::result::ContextSource;
     let theme = StatusTheme::new(options.color, terminal);
     if result.source == ContextSource::Rg {
-        return write_rg_context_result(writer, result, theme.color, |value| value);
+        return write_rg_context_result(writer, result, theme.color);
     }
     context::write(&mut writer, result, options, terminal)
 }
@@ -471,7 +435,7 @@ const MAIN_HELP_BODY: &str = r#"Usage:
 
 Search:
   <query>        Search indexed context (no command prefix)
-  --rg           Run managed ripgrep on working files or a Git revision
+  --rg           Run embedded ripgrep on working files or a Git revision
 
 Relationships:
   --find-definition  Find symbol definitions in the index or source files
@@ -565,7 +529,7 @@ Search routes:
   --fts <query>                     Add an exact/lexical query
   --vector <query>                  Add a semantic/vector query
   --fuse                            Fuse all query groups into one ranked list
-  --rg                              Run exhaustive managed ripgrep
+  --rg                              Run embedded ripgrep locally
 
 Positional arguments are joined with spaces, even if separately quoted:
   zg connection pool timeout                 One query: connection pool timeout
@@ -576,7 +540,7 @@ Positional arguments are joined with spaces, even if separately quoted:
 The warning is written to stderr when multiple nonempty positional arguments
 include one with internal whitespace. Shell quote characters are not available.
 --hybrid, --fts, and --vector remain separate, repeatable queries.
-Managed --rg keeps its pattern and path arguments separate.
+The --rg route keeps its pattern and path arguments separate.
 An ordinary single path-shaped query such as auth.ts first matches current file
 names without reading contents. If no name matches, current source is searched
 literally. A complete miss returns No matches., including with a warm index.
@@ -631,25 +595,19 @@ File filters:
   --symbol-type <type>              alias, class, enum, function, interface, module, value
   --prefer-symbol                   Prefer exact indexed symbols
 
-Managed --rg uses the embedded Rust regex engine (--engine default).
-By default --rg searches current files, including uncommitted changes.
-At a Git repository root, use --rev <rev> to search the regular files tracked
-at a commit, including hidden and ignored files. All modes read local Git objects
-without changing the working tree. Paths, globs and file types narrow the search.
---rev conflicts with --files, --follow, --ignore-file and modification time filters.
+Use zg --rg --help for ripgrep's full flag list, including -P (PCRE2),
+--json, --count and --files. All client modes run ripgrep locally.
+With no path, ripgrep searches piped input or the current directory.
+Use -e for a pattern beginning with a dash and -- before literal paths.
+For file listings, use -0/--null for NUL separators or --sort path for
+sorted output. Recursive discovery skips .git and workspace storage.
+Exit codes are 0 for matches, 1 for no matches and 2 for errors.
 
-Matching: -F, -i/-s/-S, -w/-x, -v, -U, --multiline-dotall, --crlf, -a.
-Bounds: -A/-B/-C, -m/--max-count (per file), -j/--threads (0 = automatic).
-Discovery: -u/-uu/-uuu, --no-ignore-*, --one-file-system, globs and types.
-File listing: --files prints all selected paths without reading their contents;
--0/--null uses NUL separators. No index or daemon is needed in any client mode.
-The list is sorted and has no headings or result limit. Recursive discovery
-skips .git and .zvec-grep; explicit file inputs are still listed.
---limit is rejected with --files.
-Exit status for --files: 0 = files found, 1 = no files, 2 = discovery error.
-Patterns preserve whitespace; -e accepts empty patterns and leading "-".
-Unicode BOM decoding is automatic. PCRE2, compressed search, explicit encoding,
-and options that replace rg's output format are not supported.
+At a Git repository root, use --rev <rev> to search regular files tracked
+at a commit without changing the working tree. Paths, globs and file types
+narrow the search. Use --rev with --files to list paths as REV:path.
+Use --modified-after and --modified-before for working files only.
+Use -m/--max-count to limit matches per file.
 
 Environment:
   ZVEC_GREP_MODE         Default client mode: direct, server, or auto
@@ -919,8 +877,8 @@ The server listens on loopback. Authentication is disabled by default; pass a
 token file or set ZVEC_GREP_SERVER_TOKEN to require Bearer authentication.
 The public MCP endpoint defaults to the agent toolset (indexed search, definitions and callers/callees).
 Use --mcp-toolset full, or ZVEC_GREP_MCP_TOOLSET=full, to expose managed rg and
-the four index and status tools. CLI managed rg, index, and status commands
-continue to use the daemon's internal administration endpoint.
+the four index and status tools. The CLI runs zg --rg locally. Index and
+status commands can use the daemon's internal administration endpoint.
 --check-ready exits non-zero unless the server is ready.
 
 Environment:
@@ -1005,7 +963,7 @@ A single known positional topic with -h or --help selects that topic.
 Other search input with -h or --help shows search help.
 
 Topics:
-  search                             Indexed search and managed ripgrep
+  search                             Indexed search and embedded ripgrep
   index, status, config, auth         Workspace management
   server, install, uninstall          Server and agent integrations
   help, version                      Help and version output
@@ -1266,16 +1224,6 @@ mod output_tests {
         let literal = Path::new(&escaped);
         assert_ne!(rg_path_heading(literal, true), escaped);
         assert_eq!(rg_path_heading(literal, false), escaped);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn file_output_preserves_non_utf8_path_bytes() {
-        use std::os::unix::ffi::OsStringExt;
-        let path = std::path::PathBuf::from(std::ffi::OsString::from_vec(b"file-\xff.ts".to_vec()));
-        let mut output = Vec::new();
-        write_file_paths(&mut output, &[path], true).expect("file output");
-        assert_eq!(output, b"file-\xff.ts\0");
     }
 
     fn indexed_item() -> ContextItem {

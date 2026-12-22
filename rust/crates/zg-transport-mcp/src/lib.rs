@@ -1681,7 +1681,7 @@ fn normalize_globs(input: GlobListInput) -> Result<Vec<GlobRule>, String> {
 }
 
 fn normalize_types(input: Option<Vec<String>>, field: &str) -> Result<Vec<String>, String> {
-    let mut builder = ignore::types::TypesBuilder::new();
+    let mut builder = ripgrep::ignore::types::TypesBuilder::new();
     builder.add_defaults();
     let definitions = builder.definitions();
     let values: Vec<_> = normalize_path_list(input, field)?

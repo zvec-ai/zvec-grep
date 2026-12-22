@@ -12,6 +12,8 @@ repository = "https://github.com/zvec-ai/zvec-grep"
 publish = false
 
 [workspace.dependencies]
+# Use the same ripgrep core for the process CLI and structured searches.
+ripgrep = { git = "https://github.com/zvec-ai/ripgrep.git", rev = "d4036f6bc1a8eb72c86f138aca0d0e781b03b8be", features = ["pcre2"] }
 # Use the exact unmodified upstream revision validated by the PDF PoC.
 liteparse = { git = "https://github.com/run-llama/liteparse.git", rev = "89735b9fe99dfa493008a21706b48e3309792da8", default-features = false }
 liteparse-pdfium = { git = "https://github.com/run-llama/liteparse.git", rev = "89735b9fe99dfa493008a21706b48e3309792da8" }
@@ -27,13 +29,10 @@ clap = { version = "4.5.47", features = ["derive", "env"] }
 crossterm = { version = "0.27", default-features = false, features = ["events", "windows"] }
 futures = "0.3.34"
 gix = { version = "0.91.0", default-features = false, features = ["sha1", "sha256", "parallel"] }
-globset = "0.4.19"
-grep = "0.4.1"
 http = "1.5.0"
 http-body-util = "0.1.5"
 hyper = { version = "1.11.0", features = ["client", "http1"] }
 hyper-util = { version = "0.1.20", features = ["tokio"] }
-ignore = "0.4.33"
 jsonschema = { version = "0.60", default-features = false }
 notify = "8.2.0"
 # Keep the published binding's safety fixes while loading the separately pinned

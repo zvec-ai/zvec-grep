@@ -1,19 +1,23 @@
 use super::*;
 
 fn matcher(pattern: &str, invert: bool, crlf: bool) -> ExtractedMatcher {
-    let mut request = LexicalSearchRequest {
+    let mut request = PatternSearchRequest {
         patterns: vec![pattern.into()],
-        ..LexicalSearchRequest::default()
+        ..PatternSearchRequest::default()
     };
     request.options.matching.stop_on_nonmatch = true;
     request.options.matching.invert_match = invert;
     request.options.matching.crlf = crlf;
-    ExtractedMatcher::new(Path::new("."), &request).expect("matcher")
+    ExtractedMatcher::new(
+        &super::super::compile(Path::new("."), &request, 1).expect("plan"),
+        &request,
+    )
+    .expect("matcher")
 }
 
 #[test]
 fn stop_on_nonmatch_carries_contiguous_matches_across_entities_and_resets_per_file() {
-    let matcher = matcher("^hit", false, false);
+    let mut matcher = matcher("^hit", false, false);
     for _ in 0..2 {
         let mut state = ExtractedFileState::default();
         let mut found = Vec::new();
@@ -34,7 +38,7 @@ fn stop_on_nonmatch_carries_contiguous_matches_across_entities_and_resets_per_fi
             offset += text.len() as u64;
         }
         assert_eq!(
-            found.iter().map(LexicalMatch::content).collect::<Vec<_>>(),
+            found.iter().map(PatternMatch::content).collect::<Vec<_>>(),
             ["hit one", "hit two"],
         );
         assert_eq!(state.count, 2);
@@ -44,7 +48,7 @@ fn stop_on_nonmatch_carries_contiguous_matches_across_entities_and_resets_per_fi
 
 #[test]
 fn stop_on_nonmatch_keeps_the_stop_after_a_gap_inside_an_entity() {
-    let matcher = matcher("hit", false, false);
+    let mut matcher = matcher("hit", false, false);
     let mut state = ExtractedFileState::default();
     let first = matcher
         .search("prefix\nhit\ngap\n", 0, &mut state)
@@ -67,7 +71,7 @@ fn stop_on_nonmatch_handles_crlf_inverted_and_zero_width_matches() {
         ("^", false, ["one\r\n", "two\r\n"], 2),
         ("^$", false, ["prefix\r\n\r\n", "gap\r\n\r\n"], 1),
     ] {
-        let matcher = matcher(pattern, invert, true);
+        let mut matcher = matcher(pattern, invert, true);
         let mut state = ExtractedFileState::default();
         let mut offset = 0;
         let found = entities
@@ -94,14 +98,18 @@ fn overlapping_entities_deduplicate_before_max_count_but_keep_distinct_positions
         ("hit", false, true),
         ("^", false, false),
     ] {
-        let mut request = LexicalSearchRequest {
+        let mut request = PatternSearchRequest {
             patterns: vec![pattern.into()],
-            ..LexicalSearchRequest::default()
+            ..PatternSearchRequest::default()
         };
         request.options.matching.max_count = Some(2);
         request.options.matching.invert_match = invert;
         request.options.matching.multiline = multiline;
-        let matcher = ExtractedMatcher::new(Path::new("."), &request).expect("valid test fixture");
+        let mut matcher = ExtractedMatcher::new(
+            &super::super::compile(Path::new("."), &request, 1).expect("plan"),
+            &request,
+        )
+        .expect("valid test fixture");
         let mut state = ExtractedFileState::default();
         assert_eq!(
             matcher
@@ -122,7 +130,7 @@ fn overlapping_entities_deduplicate_before_max_count_but_keep_distinct_positions
 
 #[test]
 fn overlapping_prefix_does_not_trigger_stop_on_nonmatch() {
-    let matcher = matcher("hit", false, false);
+    let mut matcher = matcher("hit", false, false);
     let mut state = ExtractedFileState::default();
     assert_eq!(
         matcher

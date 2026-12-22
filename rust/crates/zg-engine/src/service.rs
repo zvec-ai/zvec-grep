@@ -99,7 +99,7 @@ impl EngineService {
         self.ensure_open()?;
         relationships::service::find_definition(
             &self.indexing,
-            self.direct_search.lexical(),
+            self.direct_search.pattern(),
             &options,
             self.read_session_cache().as_ref(),
         )
