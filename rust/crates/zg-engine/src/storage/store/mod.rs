@@ -23,6 +23,7 @@ use crate::{
 };
 
 use super::{
+    VectorEngine,
     directories::Directories,
     entities::Entities,
     files::Files,
@@ -89,6 +90,8 @@ pub(crate) struct IndexedSourceEntity {
 #[serde(deny_unknown_fields)]
 struct SchemaRecord {
     path_encoding: PathEncoding,
+    #[serde(default)]
+    vector_engine: VectorEngine,
     embeddings: Vec<EmbeddingModelInfo>,
     fts: crate::domain::FtsConfig,
 }
@@ -100,10 +103,15 @@ enum PathEncoding {
 }
 
 impl SchemaRecord {
-    fn new(embeddings: &[EmbeddingModelInfo], fts: crate::domain::FtsConfig) -> Self {
+    fn new(
+        embeddings: Vec<EmbeddingModelInfo>,
+        fts: crate::domain::FtsConfig,
+        vector_engine: VectorEngine,
+    ) -> Self {
         Self {
             path_encoding: PathEncoding::Components,
-            embeddings: embeddings.to_vec(),
+            embeddings,
+            vector_engine,
             fts,
         }
     }
@@ -516,6 +524,9 @@ impl IndexStore {
 
     pub(crate) fn delete_file(&self, file_id: FileId) -> EngineResult<()> {
         self.write(|state| {
+            if !state.needs_optimize {
+                write_record(&state.optimize_marker, b"")?;
+            }
             state.needs_optimize = true;
             let old_ids = invalidation_entity_ids(state, file_id)?;
             state.files.mark_deleting(file_id)?;
@@ -627,7 +638,13 @@ fn open_tables(
         Files::open(layout, read_only)?,
         Directories::open(layout, read_only)?,
         Entities::open(layout, read_only)?,
-        Fragments::open(layout, &schema.embeddings, &schema.fts, read_only)?,
+        Fragments::open(
+            layout,
+            &schema.embeddings,
+            &schema.fts,
+            read_only,
+            schema.vector_engine,
+        )?,
     ))
 }
 
@@ -700,6 +717,9 @@ fn replace_file(
         .remove(&file.id())
         .is_some_and(|previous| previous.index_status().is_indexed());
     let paths_changed = previous_indexed != file.index_status().is_indexed();
+    if !state.needs_optimize {
+        write_record(&state.optimize_marker, b"")?;
+    }
     state.needs_optimize = true;
     let directories = state.directories.ensure(file.relative_path())?;
     // Encode every projection before removing any of the previous file's data.
@@ -985,7 +1005,13 @@ fn load_schema(
             "workspace storage schema does not exist",
         ));
     };
-    let schema = SchemaRecord::new(&embeddings, fts);
+    let config = crate::config::read()?;
+    let vector_engine = if config["defaults"]["vectorIndex"] == "diskann" {
+        VectorEngine::Diskann
+    } else {
+        VectorEngine::Hnsw
+    };
+    let schema = SchemaRecord::new(embeddings, fts, vector_engine);
     write_record(
         &descriptor,
         &serde_json::to_vec(&schema).map_err(|error| json_error(&error))?,

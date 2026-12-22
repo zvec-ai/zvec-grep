@@ -1,4 +1,4 @@
-//! Search projections: one zvec collection per embedding model, with FTS and FP16 vectors.
+//! Per-model full-text projections and FP16 vectors in zvec.
 
 use std::{
     borrow::Cow,
@@ -6,11 +6,12 @@ use std::{
 };
 
 use zvec_rust::{
-    Collection, CollectionSchema, DataType, Doc, FieldSchema, Fts, IndexParams, MetricType,
-    SearchQuery, f16,
+    Collection, CollectionSchema, DataType, DiskannQueryParams, Doc, FieldSchema, Fts, IndexParams,
+    IndexType, MetricType, SearchQuery, f16,
 };
 
 use super::{
+    VectorEngine,
     path::{file_membership_doc, file_membership_schema},
     types::{
         IndexedFragment, StoragePathFilter, StorageSearchFilter, StorageSearchHit,
@@ -35,6 +36,8 @@ const MAX_TOP_K: usize = 100_000;
 
 pub(super) struct Fragments {
     indexes: BTreeMap<String, Collection>,
+    metrics: BTreeMap<String, EmbeddingMetric>,
+    vector_engine: VectorEngine,
 }
 
 impl Fragments {
@@ -43,27 +46,33 @@ impl Fragments {
         embeddings: &[EmbeddingModelInfo],
         fts: &FtsConfig,
         read_only: bool,
+        vector_engine: VectorEngine,
     ) -> EngineResult<Self> {
         let mut indexes = BTreeMap::new();
+        let mut metrics = BTreeMap::new();
+        let expected_index = match vector_engine {
+            VectorEngine::Hnsw => IndexType::Hnsw,
+            VectorEngine::Diskann => IndexType::Diskann,
+        };
         for embedding in embeddings {
-            let dimension = u32::try_from(embedding.dimension())
-                .ok()
-                .filter(|value| (1..=20_000).contains(value))
-                .ok_or_else(|| {
-                    EngineError::invalid_argument(
-                        "storage embedding dimension must be between 1 and 20,000",
-                    )
-                })?;
-            let metric = match embedding.metric() {
-                EmbeddingMetric::Cosine => MetricType::Cosine,
-                EmbeddingMetric::DotProduct => MetricType::Ip,
-                EmbeddingMetric::Euclidean => MetricType::L2,
-            };
             let collection = open_collection(
                 &layout.fragments_dir(embedding),
-                &fragments_schema(dimension, metric, fts)?,
+                &fragments_schema(embedding, fts, vector_engine)?,
                 read_only,
             )?;
+            let field = native(
+                super::schema_validation::vector_field_info(&collection, c"embedding"),
+                "inspect vector schema",
+            )?;
+            if !field.is_some_and(|field| {
+                field.index_type == expected_index
+                    && field.data_type == DataType::VectorFp16
+                    && usize::try_from(field.dimension).ok() == Some(embedding.dimension())
+                    && field.metric == vector_metric(embedding.metric())
+            }) {
+                return Err(corrupt("incompatible vector storage; rebuild the index"));
+            }
+            metrics.insert(embedding.model().reference(), embedding.metric());
             if indexes
                 .insert(embedding.model().reference(), collection)
                 .is_some()
@@ -71,7 +80,11 @@ impl Fragments {
                 return Err(EngineError::invalid_argument("duplicate embedding model"));
             }
         }
-        Ok(Self { indexes })
+        Ok(Self {
+            indexes,
+            metrics,
+            vector_engine,
+        })
     }
 
     /// Encode the entire replacement before any stored rows are changed.
@@ -198,6 +211,11 @@ impl Fragments {
     }
 
     pub(super) fn needs_optimize(&self) -> EngineResult<bool> {
+        // A searchable Flat tail intentionally keeps DiskANN completeness below
+        // 1. Pending or interrupted writes are tracked by the store's durable marker.
+        if self.vector_engine == VectorEngine::Diskann {
+            return Ok(false);
+        }
         for index in self.indexes.values() {
             let stats = native(index.stats(), "inspect fragment indexes")?;
             if stats.indexes.iter().any(|stat| stat.completeness < 1.0) {
@@ -293,18 +311,31 @@ impl Fragments {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let mut request = native(
-            embedding_query(vector, top_k(limit)?),
-            "create vector query",
-        )?;
+        let top_k = top_k(limit)?;
+        let mut request = native(embedding_query(vector, top_k), "create vector query")?;
+        if self.vector_engine == VectorEngine::Diskann {
+            native(
+                request.set_diskann_params(DiskannQueryParams::new(top_k.max(300))),
+                "configure DiskANN search",
+            )?;
+        }
         configure_query(
             &mut request,
             filter,
             &["document_id", "entity_id", "file_id"],
         )?;
         native(index.query(&request), "search vector index")?
-            .into_iter()
-            .map(|doc| decode_search_hit(&doc, StorageSearchPath::Vector))
+            .iter()
+            .map(|doc| {
+                let mut hit = decode_search_hit(doc, StorageSearchPath::Vector)?;
+                // zvec returns cosine/L2 distances, but inner product similarity.
+                hit.score = match self.metrics[model] {
+                    EmbeddingMetric::Cosine => 1.0 - hit.score,
+                    EmbeddingMetric::DotProduct => hit.score,
+                    EmbeddingMetric::Euclidean => -hit.score,
+                };
+                Ok(hit)
+            })
             .collect()
     }
 
@@ -328,7 +359,7 @@ fn identity_schema(name: &str) -> EngineResult<CollectionSchema> {
     let mut schema = native(CollectionSchema::new(name), "create collection schema")?;
     scalar(&mut schema, "file_id", DataType::Uint32, false, true)?;
     scalar(&mut schema, "entity_id", DataType::String, false, true)?;
-    scalar(&mut schema, "document_id", DataType::String, false, false)?;
+    scalar(&mut schema, "document_id", DataType::String, false, true)?;
     Ok(schema)
 }
 
@@ -346,9 +377,9 @@ fn retrieval_schema(name: &str) -> EngineResult<CollectionSchema> {
 }
 
 fn fragments_schema(
-    dimension: u32,
-    metric: MetricType,
+    embedding: &EmbeddingModelInfo,
     fts: &FtsConfig,
+    vector_engine: VectorEngine,
 ) -> EngineResult<CollectionSchema> {
     let mut schema = retrieval_schema("fragments")?;
     let mut text = native(
@@ -361,19 +392,46 @@ fn fragments_schema(
     )?;
     native(schema.add_field(&text), "add full-text field")?;
 
+    let metric = vector_metric(embedding.metric());
     let mut vector = native(
-        FieldSchema::new("embedding", DataType::VectorFp16, false, dimension),
-        "define vector field",
+        FieldSchema::new(
+            "embedding",
+            DataType::VectorFp16,
+            false,
+            u32::try_from(embedding.dimension())
+                .map_err(|_| EngineError::invalid_argument("embedding dimension exceeds u32"))?,
+        ),
+        "define FP16 vector field",
     )?;
-    native(
-        vector.set_index_params(&native(
-            IndexParams::hnsw(metric, 50, 500),
-            "define vector index",
-        )?),
-        "attach vector index",
-    )?;
+    let params = match vector_engine {
+        VectorEngine::Hnsw => IndexParams::hnsw(metric, 50, 500),
+        VectorEngine::Diskann => {
+            // Use at most 64 PQ bytes per vector, with equal-size chunks at every dimension.
+            let chunks = (1..=embedding.dimension().min(64))
+                .rev()
+                .find(|chunks| embedding.dimension().is_multiple_of(*chunks))
+                .unwrap_or(1);
+            IndexParams::diskann(
+                metric,
+                64,
+                200,
+                i32::try_from(chunks).expect("PQ chunks <= 64"),
+            )
+        }
+    };
+    let params = native(params, "define vector index")?;
+    native(vector.set_index_params(&params), "attach vector index")?;
     native(schema.add_field(&vector), "add vector field")?;
+
     Ok(schema)
+}
+
+fn vector_metric(metric: EmbeddingMetric) -> MetricType {
+    match metric {
+        EmbeddingMetric::Cosine => MetricType::Cosine,
+        EmbeddingMetric::DotProduct => MetricType::Ip,
+        EmbeddingMetric::Euclidean => MetricType::L2,
+    }
 }
 
 fn identity_doc(entity: &Entity, fragment: &EntityFragment) -> EngineResult<Doc> {

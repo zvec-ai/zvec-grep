@@ -6785,6 +6785,7 @@ dependencies = [
  "zg-ort-native",
  "zg-pdfium",
  "zvec-rust",
+ "zvec-rust-build",
 ]
 
 [[package]]

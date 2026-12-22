@@ -39,9 +39,9 @@ cached separately.
   Search, status, and automatic refresh checks use this same recovery path;
   unrelated storage failures remain errors.
 - **Compatibility.** `indexVersion` determines index compatibility.
-  The current format is v3, with PDF source mappings. Incompatible indexes
-  require `zg --index --rebuild`. Supply any custom index settings again.
-  The rebuild applies new-index defaults to omitted options.
+  The current format is v6, with PDF source mappings and a persisted vector engine.
+  Incompatible indexes require `zg --index --rebuild`. Supply any custom index
+  settings again. The rebuild applies new-index defaults to omitted options.
 
 ## Read and write coordination
 

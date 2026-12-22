@@ -1,0 +1,269 @@
+--- a/src/db/collection.cc
++++ b/src/db/collection.cc
+@@ -14,14 +14,17 @@
+ 
+ #include <algorithm>
+ #include <atomic>
++#include <charconv>
+ #include <condition_variable>
+ #include <cstdint>
++#include <cstdlib>
+ #include <filesystem>
+ #include <limits>
+ #include <memory>
+ #include <mutex>
+ #include <shared_mutex>
+ #include <string>
++#include <string_view>
+ #include <unordered_map>
+ #include <unordered_set>
+ #include <variant>
+@@ -175,6 +178,9 @@
+       const SearchQuery &query, bool return_scores) const;
+ 
+   void prepare_schema();
++  Status configure_zg_diskann_segments();
++  Status optimize_impl(const OptimizeOptions &options, bool build_only);
++  bool should_flush_entity_tail() const;
+ 
+   Status close_internal();
+   Status close_locked();
+@@ -248,7 +254,7 @@
+   std::vector<SegmentTask::Ptr> build_compact_task(
+       const CollectionSchema::Ptr &schema,
+       const std::vector<Segment::Ptr> &segments, int concurrency,
+-      const IndexFilter::Ptr filter);
++      const IndexFilter::Ptr filter, bool build_only);
+ 
+   Status execute_compact_task(std::vector<SegmentTask::Ptr> &tasks) const;
+ 
+@@ -315,6 +321,7 @@
+   std::atomic<bool> closed_{false};
+ 
+   CollectionSchema::Ptr schema_;
++  uint64_t diskann_merge_rows_{0};  // zero selects native segment handling
+ 
+   CollectionOptions options_;
+ 
+@@ -394,6 +401,49 @@
+                                const CollectionSchema &schema)
+     : path_(path), schema_(std::make_shared<CollectionSchema>(schema)) {
+   prepare_schema();
++}
++
++// This runtime is shared by zg's Rust and Node bindings. Only their embedding
++// collections opt in; other vector collections keep native maintenance.
++Status CollectionImpl::configure_zg_diskann_segments() {
++  const auto &name = schema_->name();
++  const auto *field = schema_->get_vector_field("embedding");
++  if ((name != "fragments" && name != "zvec_grep_entities") || !field ||
++      field->index_type() != IndexType::DISKANN) {
++    return Status::OK();
++  }
++
++  auto read_rows = [](const char *key, uint64_t *rows) -> Status {
++    const char *value = std::getenv(key);
++    if (!value) return Status::OK();
++    const std::string_view text(value);
++    const char *end = value + text.size();
++    const auto parsed = std::from_chars(value, end, *rows);
++    if (parsed.ec != std::errc{} || parsed.ptr != end ||
++        *rows < MAX_DOC_COUNT_PER_SEGMENT_MIN_THRESHOLD ||
++        *rows > std::numeric_limits<uint32_t>::max()) {
++      return Status::InvalidArgument("Invalid segment row count for ", key);
++    }
++    return Status::OK();
++  };
++
++  // Older zg manifests already store the rollover size in the schema.
++  uint64_t segment_rows = schema_->max_doc_count_per_segment();
++  if (!version_manager_ && segment_rows == MAX_DOC_COUNT_PER_SEGMENT) {
++    segment_rows = 200000;
++  }
++  auto s = read_rows("ZVEC_GREP_DISKANN_SEGMENT_ROWS", &segment_rows);
++  CHECK_RETURN_STATUS(s);
++  auto merge_rows = std::max(segment_rows, MAX_DOC_COUNT_PER_SEGMENT);
++  s = read_rows("ZVEC_GREP_DISKANN_MERGE_ROWS", &merge_rows);
++  CHECK_RETURN_STATUS(s);
++  if (merge_rows < segment_rows) {
++    return Status::InvalidArgument(
++        "ZVEC_GREP_DISKANN_MERGE_ROWS must be at least the segment row count");
++  }
++  schema_->set_max_doc_count_per_segment(segment_rows);
++  diskann_merge_rows_ = merge_rows;
++  return Status::OK();
+ }
+ 
+ void CollectionImpl::prepare_schema() {
+@@ -949,7 +999,36 @@
+   return tasks;
+ }
+ 
++// Called with the schema and write locks held. Count physical tail rows so
++// replacements also contribute and the threshold survives a process restart.
++bool CollectionImpl::should_flush_entity_tail() const {
++  constexpr uint64_t kMinEntityMergeRows = 10000;
++  if (schema_->name() != "entities" || !schema_->vector_fields().empty() ||
++      writing_segment_->doc_count() >= kMinEntityMergeRows ||
++      need_switch_to_new_segment()) {
++    return false;
++  }
++
++  // Preserve native compaction when enough collection rows have been deleted.
++  // The delete bitmap can include historical IDs no longer present in a segment.
++  const auto deleted = delete_store_->count();
++  if (deleted == 0) return true;
++  const auto segments = get_all_segments_unsafe();
++  uint64_t physical = 0;
++  for (const auto &segment : segments) physical += segment->doc_count();
++  if (deleted <= physical * COMPACT_DELETE_RATIO_THRESHOLD) return true;
++  const auto filter = delete_store_->make_filter();
++  uint64_t live = 0;
++  for (const auto &segment : segments) live += segment->doc_count(filter);
++  return live >= physical * (1 - COMPACT_DELETE_RATIO_THRESHOLD);
++}
++
+ Status CollectionImpl::optimize(const OptimizeOptions &options) {
++  return optimize_impl(options, false);
++}
++
++Status CollectionImpl::optimize_impl(const OptimizeOptions &options,
++                                     bool build_only) {
+   CHECK_COLLECTION_READONLY_RETURN_STATUS;
+ 
+   // Serialize against other maintenance operations for the whole optimize.
+@@ -968,11 +1047,14 @@
+     CHECK_DESTROY_RETURN_STATUS(destroyed_, false);
+     CHECK_CLOSED_RETURN_STATUS(closed_, false);
+ 
+-    if (writing_segment_->has_record()) {
++    if ((diskann_merge_rows_ && !need_switch_to_new_segment()) ||
++        should_flush_entity_tail()) {
++      // Publish the tail without sealing it. Future writes reuse this segment.
++      auto s = flush_unsafe();
++      CHECK_RETURN_STATUS(s);
++    } else if (writing_segment_->has_record()) {
+       auto s = switch_to_new_segment_for_writing();
+-      if (!s.ok()) {
+-        return s;
+-      }
++      CHECK_RETURN_STATUS(s);
+     }
+ 
+     persist_segments =
+@@ -987,7 +1069,8 @@
+   auto delete_store_clone = delete_store_->clone();
+   auto tasks =
+       build_compact_task(schema_, persist_segments, options.concurrency_,
+-                         delete_store_clone->make_filter());
++                         delete_store_clone->make_filter(), build_only);
++  if (diskann_merge_rows_ && tasks.empty()) return Status::OK();
+   auto s = execute_compact_task(tasks);
+   CHECK_RETURN_STATUS(s);
+ 
+@@ -1126,9 +1209,20 @@
+ std::vector<SegmentTask::Ptr> CollectionImpl::build_compact_task(
+     const CollectionSchema::Ptr &schema,
+     const std::vector<Segment::Ptr> &segments, int concurrency,
+-    const IndexFilter::Ptr filter) {
++    const IndexFilter::Ptr filter, bool build_only) {
+   std::vector<SegmentTask::Ptr> tasks;
+   if (segments.empty()) return tasks;
++
++  if (build_only) {
++    // Write rollover builds graphs without compacting unrelated sealed segments.
++    for (const auto &seg : segments) {
++      if (!seg->all_vector_index_ready() && seg->doc_count(filter) > 0) {
++        tasks.push_back(SegmentTask::CreateCreateVectorIndexTask(
++            CreateVectorIndexTask{seg, "", nullptr, concurrency}));
++      }
++    }
++    return tasks;
++  }
+ 
+   size_t current_physical_doc_count = 0;
+   size_t current_live_doc_count = 0;
+@@ -1140,7 +1234,9 @@
+       current_live_doc_count <
+       current_physical_doc_count * (1 - COMPACT_DELETE_RATIO_THRESHOLD);
+ 
+-  auto max_doc_count_per_segment = schema->max_doc_count_per_segment();
++  const auto max_doc_count_per_segment =
++      diskann_merge_rows_ ? diskann_merge_rows_
++                          : schema->max_doc_count_per_segment();
+ 
+   std::vector<Segment::Ptr> current_group;
+   current_physical_doc_count = 0;
+@@ -1198,6 +1294,9 @@
+   if (current_group.size() > 0) {
+     SegmentTask::Ptr task;
+     if (current_group.size() == 1 && !purge_deleted_docs) {
++      if (diskann_merge_rows_ && current_group[0]->all_vector_index_ready()) {
++        return tasks;
++      }
+       task = SegmentTask::CreateCreateVectorIndexTask(
+           CreateVectorIndexTask{current_group[0], "", nullptr, concurrency});
+     } else {
+@@ -1596,7 +1695,7 @@
+   }
+ 
+   // TODO: The granularity of the write_lock is too coarse.
+-  std::lock_guard write_lock(write_mtx_);
++  std::unique_lock write_lock(write_mtx_);
+ 
+   WriteResults results;
+   // validate write batch size
+@@ -1606,8 +1705,10 @@
+         kMaxWriteBatchSize));
+   }
+ 
++  bool rolled_over = false;
+   for (auto &&doc : docs) {
+     if (need_switch_to_new_segment()) {
++      rolled_over = true;
+       auto s = switch_to_new_segment_for_writing();
+       CHECK_RETURN_STATUS_EXPECTED(s);
+     }
+@@ -1631,6 +1732,14 @@
+     results.push_back(s);
+   }
+ 
++  if (diskann_merge_rows_ && (rolled_over || need_switch_to_new_segment())) {
++    // Also build when the last row of the batch exactly fills the segment.
++    // optimize takes maintenance -> schema -> write locks in that order.
++    write_lock.unlock();
++    lock.unlock();
++    auto s = optimize_impl(OptimizeOptions{}, true);
++    CHECK_RETURN_STATUS_EXPECTED(s);
++  }
+   return results;
+ }
+ 
+@@ -1705,6 +1814,9 @@
+   }
+ 
+   Version version = version_manager_->get_current_version();
++  if (diskann_merge_rows_) {
++    version.set_schema(*schema_);  // also persist the capacity of older zg indexes
++  }
+   auto writing_segment_meta = writing_segment_->meta();
+   writing_segment_->remove_writing_forward_block();
+   s = version.add_persisted_segment_meta(writing_segment_meta);
+@@ -2294,6 +2406,8 @@
+   version_manager_ = version_manager.value();
+   const auto v = version_manager_->get_current_version();
+   schema_ = std::make_shared<CollectionSchema>(v.schema());
++  s = configure_zg_diskann_segments();
++  CHECK_RETURN_STATUS(s);
+   options_.enable_mmap_ = v.enable_mmap();
+   s = recover_idmap_and_delete_store();
+   CHECK_RETURN_STATUS(s);
+@@ -2475,6 +2589,8 @@
+ 
+   // check schema
+   auto s = schema_->validate();
++  CHECK_RETURN_STATUS(s);
++  s = configure_zg_diskann_segments();
+   CHECK_RETURN_STATUS(s);
+ 
+   if (!ailego::FileHelper::MakePath(path_.c_str())) {

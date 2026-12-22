@@ -804,6 +804,7 @@ async fn catalog_name_predicates_filter_both_native_search_routes() -> TestResul
         .map(|entry| entry.map(|entry| entry.path()))
         .collect::<Result<Vec<_>, _>>()?
         .into_iter()
+        .filter(|path| path.is_dir())
         .filter(|path| {
             path.file_name()
                 .expect("collection name")

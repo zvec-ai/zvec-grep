@@ -50,6 +50,7 @@ fn metadata_store(path: &Path) -> Fragments {
         &[model()],
         &FtsConfig::default(),
         false,
+        VectorEngine::Hnsw,
     )
     .expect("fragment storage")
 }
@@ -60,16 +61,23 @@ fn fts_language_presets_work_with_the_native_analyzer_and_stem_english_by_defaul
     for preset in crate::config::fts_languages::builtins().into_values() {
         let root = tempfile::tempdir().expect("storage");
         let layout = IndexLayout::new(root.path());
-        let store = Fragments::open(layout, &[model()], &preset.config, false)
-            .unwrap_or_else(|error| panic!("{}: {error}", preset.name));
+        let store = Fragments::open(
+            layout,
+            &[model()],
+            &preset.config,
+            false,
+            VectorEngine::Hnsw,
+        )
+        .unwrap_or_else(|error| panic!("{}: {error}", preset.name));
         let (file, entities, mut entries) = metadata_fragments(1, "fixture");
         entries.truncate(1);
         entries[0].fts_text = "running".into();
         write_fixture(&store, &file, &entities, &entries);
         store.flush().expect("flush");
         drop(store);
-        let reopened = Fragments::open(layout, &[model()], &preset.config, true)
-            .unwrap_or_else(|error| panic!("reopen {}: {error}", preset.name));
+        let reopened =
+            Fragments::open(layout, &[model()], &preset.config, true, VectorEngine::Hnsw)
+                .unwrap_or_else(|error| panic!("reopen {}: {error}", preset.name));
         let query = if preset.name == "en" {
             "runs"
         } else {
@@ -122,7 +130,8 @@ fn configured_fts_analysis_controls_real_queries_and_survives_reopening() {
             filters: filters.into_iter().map(str::to_owned).collect(),
             extra_params: parameters.as_object().expect("parameters").clone(),
         };
-        let store = Fragments::open(layout, &[model()], &config, false).expect("custom analyzer");
+        let store = Fragments::open(layout, &[model()], &config, false, VectorEngine::Hnsw)
+            .expect("custom analyzer");
         for (index, text) in texts.into_iter().enumerate() {
             let (file, entities, mut entries) =
                 metadata_fragments(u32::try_from(index + 1).expect("file id"), "fixture");
@@ -132,7 +141,8 @@ fn configured_fts_analysis_controls_real_queries_and_survives_reopening() {
         }
         store.flush().expect("flush");
         drop(store);
-        let reopened = Fragments::open(layout, &[model()], &config, true).expect("reopen");
+        let reopened =
+            Fragments::open(layout, &[model()], &config, true, VectorEngine::Hnsw).expect("reopen");
         for (query, expected) in queries {
             assert_eq!(
                 reopened
@@ -609,6 +619,7 @@ fn reopen_filter_store(path: &Path) -> Fragments {
         &[model()],
         &FtsConfig::default(),
         true,
+        VectorEngine::Hnsw,
     )
     .expect("reopen fragments")
 }
@@ -754,6 +765,7 @@ fn fragment_ownership_is_checked_across_model_collections() {
         &[model(), other],
         &FtsConfig::default(),
         false,
+        VectorEngine::Hnsw,
     )
     .expect("two models");
     let (source, entities, entries) = metadata_fragments(u32::MAX, "owner");
@@ -782,10 +794,22 @@ fn fragment_ownership_is_checked_across_model_collections() {
 }
 
 #[test]
-fn embeddings_round_trip_as_fp16_and_remain_searchable() {
+fn fp16_indexes_remain_searchable_after_reopen() {
+    for (engine, index_type) in [
+        (VectorEngine::Hnsw, IndexType::Hnsw),
+        (VectorEngine::Diskann, IndexType::Diskann),
+    ] {
+        verify_fp16_index(engine, index_type);
+    }
+}
+
+fn verify_fp16_index(engine: VectorEngine, index_type: IndexType) {
+    super::super::zvec::initialize().expect("initialize zvec");
     let home = tempfile::tempdir().expect("storage");
-    let store = metadata_store(home.path());
-    let (source, entities, entries) = metadata_fragments(1, "fp16");
+    let layout = IndexLayout::new(home.path());
+    let store = Fragments::open(layout, &[model()], &FtsConfig::default(), false, engine)
+        .expect("create fragments");
+    let (source, entities, entries) = metadata_fragments(1, "diskann");
     let mut entries = entries;
     entries[1].vector = vec![0.1, -0.2, 1.25];
     write_fixture(&store, &source, &entities, &entries);
@@ -810,6 +834,23 @@ fn embeddings_round_trip_as_fp16_and_remain_searchable() {
         decoded[0].to_f32().to_bits(),
         entries[1].vector[0].to_bits()
     );
+    let field = super::super::schema_validation::vector_field_info(collection, c"embedding")
+        .expect("inspect schema")
+        .expect("embedding field");
+    assert_eq!(field.index_type, index_type);
+    assert_eq!(field.data_type, DataType::VectorFp16);
+    assert_eq!(field.dimension, 3);
+    store.optimize().expect("finalize writes");
+    let stats = collection.stats().expect("fragment stats");
+    let expected = if engine == VectorEngine::Diskann {
+        0.0
+    } else {
+        1.0
+    };
+    assert!((stats.indexes[0].completeness - expected).abs() < f32::EPSILON);
+    drop(store);
+    let store = Fragments::open(layout, &[model()], &FtsConfig::default(), true, engine)
+        .expect("reopen read-only");
 
     let hits = store
         .search_vector("fixture/fixture", &entries[1].vector, 1, None)
@@ -817,6 +858,149 @@ fn embeddings_round_trip_as_fp16_and_remain_searchable() {
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].document_id, entries[1].fragment_id.as_str());
     assert_eq!(hits[0].path, StorageSearchPath::Vector);
+}
+
+fn append_segment_fixture(
+    store: &Fragments,
+    rows: std::ops::Range<u32>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    for start in (rows.start..rows.end).step_by(1024) {
+        let mut docs = Vec::new();
+        for id in start..rows.end.min(start + 1024) {
+            let key = format!("v{id}");
+            let mut doc = Doc::new()?;
+            doc.set_pk(&key);
+            doc.add_string("document_id", &key)?;
+            doc.add_string("entity_id", &key)?;
+            doc.add_u32("file_id", 1)?;
+            doc.add_array_u32("ancestor_directory_ids", &[1])?;
+            doc.add_string("file_name", "test.rs")?;
+            doc.add_string("text", "fruit")?;
+            let seed = id.wrapping_mul(2_654_435_761).to_le_bytes();
+            let vector = match id {
+                0 => [-1.0, 0.0, 0.0],
+                400_000 => [0.0, -1.0, 0.0],
+                _ => {
+                    let mut direction =
+                        [f32::from(seed[0]), f32::from(seed[1]), f32::from(seed[2])];
+                    direction[usize::from(id >= 200_000)] += 512.0;
+                    direction
+                }
+            };
+            doc.add_vector_f16("embedding", &encode_embedding(&vector))?;
+            docs.push(doc);
+        }
+        store.write(&BTreeMap::from([("fixture/fixture".to_owned(), docs)]))?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "builds two production-size DiskANN segments"]
+fn diskann_promotes_full_segments_and_preserves_the_flat_tail()
+-> Result<(), Box<dyn std::error::Error>> {
+    const MODEL: &str = "fixture/fixture";
+    const CAPACITY: u32 = 200_000;
+    fn check(
+        store: &Fragments,
+        indexed: u32,
+        total: u32,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let stats = store.collection(MODEL)?.stats()?;
+        assert_eq!(stats.doc_count, u64::from(total));
+        assert!(
+            (f64::from(stats.indexes[0].completeness) * f64::from(total) - f64::from(indexed))
+                .abs()
+                < 0.1
+        );
+        Ok(())
+    }
+
+    super::super::zvec::initialize()?;
+    let root = tempfile::tempdir()?;
+    let layout = IndexLayout::new(root.path());
+    let embedding = model();
+    let models = std::slice::from_ref(&embedding);
+    let fts = FtsConfig::default();
+    let open = |read_only| Fragments::open(layout, models, &fts, read_only, VectorEngine::Diskann);
+    let store = open(false)?;
+    append_segment_fixture(&store, 0..100_000)?;
+    store.optimize()?;
+    check(&store, 0, 100_000)?;
+    drop(store);
+
+    let store = open(false)?;
+    append_segment_fixture(&store, 100_000..CAPACITY - 1)?;
+    store.optimize()?;
+    check(&store, 0, CAPACITY - 1)?;
+    store
+        .collection(MODEL)?
+        .delete_by_filter("document_id = 'v1'")?;
+    append_segment_fixture(&store, CAPACITY - 1..CAPACITY)?;
+    check(&store, CAPACITY - 1, CAPACITY - 1)?;
+    append_segment_fixture(&store, CAPACITY..2 * CAPACITY - 1)?;
+    store.optimize()?;
+    check(&store, CAPACITY - 1, 2 * CAPACITY - 2)?;
+    append_segment_fixture(&store, 2 * CAPACITY - 1..2 * CAPACITY + 1)?;
+    // Native segments use numeric directory names. The writable tail has its own.
+    let collection_path = layout.fragments_dir(&embedding);
+    let segment_count = || -> std::io::Result<usize> {
+        let mut count = 0;
+        for entry in std::fs::read_dir(&collection_path)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir()
+                && entry.file_name().to_string_lossy().parse::<u32>().is_ok()
+            {
+                count += 1;
+            }
+        }
+        Ok(count)
+    };
+    check(&store, 2 * CAPACITY - 1, 2 * CAPACITY)?;
+    assert_eq!(segment_count()?, 3, "two full graphs and the Flat tail");
+    store.optimize()?;
+    assert_eq!(segment_count()?, 2, "one compacted graph and the Flat tail");
+    drop(store);
+
+    let store = open(true)?;
+    check(&store, 2 * CAPACITY - 1, 2 * CAPACITY)?;
+    // Both clusters in the compacted graph and the distinct Flat tail remain searchable.
+    for (vector, ids) in [
+        ([1.0, 0.1, 0.1], 0..CAPACITY),
+        ([0.1, 1.0, 0.1], CAPACITY..2 * CAPACITY),
+    ] {
+        let hits = store.search_vector(MODEL, &vector, 1, None)?;
+        assert!(hits[0].score > 0.99);
+        let id = hits[0]
+            .document_id
+            .strip_prefix('v')
+            .expect("fixture key")
+            .parse::<u32>()?;
+        assert!(ids.contains(&id));
+    }
+    let tail = store.search_vector(MODEL, &[0.0, -1.0, 0.0], 1, None)?;
+    assert_eq!(tail[0].document_id, "v400000");
+    drop(store);
+
+    let store = open(false)?;
+    append_segment_fixture(&store, 0..1)?; // replace a built row with a new Flat version
+    store
+        .collection(MODEL)?
+        .delete_by_filter("document_id = 'v400000'")?;
+    store.optimize()?;
+    drop(store);
+    let store = open(true)?;
+    check(&store, 2 * CAPACITY - 2, 2 * CAPACITY - 1)?;
+    let updated = store.search_vector(MODEL, &[-1.0, 0.0, 0.0], 1, None)?;
+    assert_eq!(updated[0].document_id, "v0");
+    let deleted = store.search_vector(
+        MODEL,
+        &[0.0, -1.0, 0.0],
+        10,
+        Some("document_id IN ('v1', 'v400000')"),
+    )?;
+    assert!(deleted.is_empty());
+    Ok(())
 }
 
 #[test]
@@ -876,6 +1060,7 @@ fn exact_symbol_lookup_collects_all_models_and_deduplicates_large_fragment_sets(
         &[first.clone(), second.clone()],
         &FtsConfig::default(),
         false,
+        VectorEngine::Hnsw,
     )
     .expect("model tables");
     let mut entities = Vec::new();
@@ -933,4 +1118,62 @@ fn exact_symbol_lookup_collects_all_models_and_deduplicates_large_fragment_sets(
             .expect("case-sensitive lookup")
             .is_empty()
     );
+}
+
+#[test]
+fn native_diskann_single_vector_reopens_with_pq_and_all_metrics() {
+    super::super::zvec::initialize().expect("initialize zvec");
+    for (metric, expected_score) in [
+        (MetricType::Cosine, 0.0),
+        (MetricType::Ip, 2.0),
+        (MetricType::L2, 1.0),
+    ] {
+        let directory = tempfile::tempdir().expect("collection directory");
+        let path = directory.path().join("vectors");
+        let schema = CollectionSchema::builder("vectors")
+            .add_vector_field(
+                "embedding",
+                DataType::VectorFp16,
+                2,
+                IndexParams::diskann(metric, 32, 100, 2).expect("DiskANN params"),
+            )
+            .build()
+            .expect("schema");
+        let collection = Collection::create_and_open(path.to_str().expect("path"), &schema, None)
+            .expect("create");
+        let mut doc = Doc::new().expect("document");
+        doc.set_pk("only");
+        doc.add_vector_f16("embedding", &encode_embedding(&[2.0, 0.0]))
+            .expect("FP16");
+        let result = collection.insert(&[&doc]).expect("insert");
+        assert_eq!(result.error_count, 0);
+        collection.optimize().expect("build DiskANN and PQ");
+        drop(collection);
+        let mut options = zvec_rust::CollectionOptions::new().expect("options");
+        options.set_read_only(true).expect("read only");
+        let collection =
+            Collection::open(path.to_str().expect("path"), Some(&options)).expect("reopen");
+        let field = super::super::schema_validation::vector_field_info(&collection, c"embedding")
+            .expect("schema")
+            .expect("field");
+        assert_eq!(field.data_type, DataType::VectorFp16);
+        assert_eq!(field.index_type, IndexType::Diskann);
+        assert_eq!(field.dimension, 2);
+        assert_eq!(field.metric, metric);
+        assert!(
+            super::super::schema_validation::vector_field_info(&collection, c"missing")
+                .expect("absent field")
+                .is_none()
+        );
+        let mut query = embedding_query(&[1.0, 0.0], 10).expect("query");
+        query
+            .set_diskann_params(DiskannQueryParams::new(300))
+            .expect("query params");
+        let hits = collection
+            .query(&query)
+            .expect("query reopened single-node index");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].get_pk(), Some("only"));
+        assert!((hits[0].get_score() - expected_score).abs() < 0.001);
+    }
 }
