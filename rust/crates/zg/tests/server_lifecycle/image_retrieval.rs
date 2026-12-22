@@ -65,6 +65,21 @@ fn isolate(command: &mut Command, root: &Path, home: &Path) {
         .env("ZVEC_GREP_API_KEY", "fixture");
 }
 
+fn grant_args<'a>(model: &'a str, endpoint: &'a str) -> [&'a str; 10] {
+    [
+        "--auth",
+        "grant",
+        "--capability",
+        "embedding",
+        "--scope",
+        "workspace",
+        "--embedding",
+        model,
+        "--endpoint",
+        endpoint,
+    ]
+}
+
 #[test]
 fn shared_vision_model_across_cli_daemon_and_mcp() -> Result<(), Box<dyn Error>> {
     let _permit = server_test_permit();
@@ -82,22 +97,7 @@ fn shared_vision_model_across_cli_daemon_and_mcp() -> Result<(), Box<dyn Error>>
         configure(&mut command);
         command.args(args).output()
     };
-    let grant = |model: &str| -> std::io::Result<()> {
-        assert_command_success(&run(&[
-            "--auth",
-            "grant",
-            "--capability",
-            "embedding",
-            "--scope",
-            "workspace",
-            "--embedding",
-            model,
-            "--endpoint",
-            &endpoint,
-        ])?);
-        Ok(())
-    };
-    grant(MODEL)?;
+    assert_command_success(&run(&grant_args(MODEL, &endpoint))?);
     let index = [
         "--index",
         "--mode",
@@ -110,7 +110,7 @@ fn shared_vision_model_across_cli_daemon_and_mcp() -> Result<(), Box<dyn Error>>
     let denied = run(&index)?;
     assert!(!denied.status.success());
     assert_eq!(backend.requests.load(Ordering::SeqCst), 0);
-    grant(IMAGE)?;
+    assert_command_success(&run(&grant_args(IMAGE, &endpoint))?);
     assert_command_success(&run(&index)?);
     for kind in ["image", "text"] {
         assert!(root.join(".zvec-grep/index").join(kind).is_dir());
@@ -150,6 +150,114 @@ fn shared_vision_model_across_cli_daemon_and_mcp() -> Result<(), Box<dyn Error>>
         assert_eq!(backend.requests.load(Ordering::SeqCst), before);
     }
     check_mcp_inputs(guard.listen.parse::<SocketAddr>()?.port(), root)?;
+    assert_command_success(&guard.stop()?);
+    Ok(())
+}
+
+#[test]
+fn waited_refresh_repairs_image_watcher_after_direct_rebuild() -> Result<(), Box<dyn Error>> {
+    check_image_watch_repair("wait")
+}
+
+#[test]
+fn background_refresh_repairs_image_watcher_after_direct_rebuild() -> Result<(), Box<dyn Error>> {
+    check_image_watch_repair("background")
+}
+
+fn check_image_watch_repair(refresh: &str) -> Result<(), Box<dyn Error>> {
+    let _permit = server_test_permit();
+    let binary = PathBuf::from(env!("CARGO_BIN_EXE_zg"));
+    let home = TempDir::new()?;
+    let workspace = TempDir::new()?;
+    let root = workspace.path();
+    let backend = embeddings()?;
+    let endpoint = format!("http://{}/vision", backend.address);
+    let configure = |command: &mut Command| isolate(command, root, home.path());
+    let run = |args: &[&str]| -> std::io::Result<Output> {
+        let mut command = Command::new(&binary);
+        configure(&mut command);
+        let output = command.args(args).output()?;
+        assert_command_success(&output);
+        Ok(output)
+    };
+    run(&grant_args(IMAGE, &endpoint))?;
+    run(&[
+        "--index",
+        "--mode",
+        "direct",
+        "--embedding",
+        MODEL,
+        "--embedding",
+        "image=off",
+        "--endpoint",
+        &endpoint,
+    ])?;
+    let (mut guard, _) = start_server(&binary, &home, "full", None, configure)?;
+    let check = |refresh: &str| {
+        run(&[
+            "--mode",
+            "server",
+            "--refresh",
+            refresh,
+            "--check-workspace",
+            "--fts",
+            "needle",
+        ])
+    };
+    let wait_until_fresh = || -> std::io::Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let output = check("off")?;
+            if output.stderr == b"status: fresh\n" {
+                return Ok(());
+            }
+            assert!(Instant::now() < deadline, "{output:?}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let rebuild_and_refresh = |setting: &str| -> std::io::Result<()> {
+        run(&[
+            "--index",
+            "--mode",
+            "direct",
+            "--rebuild",
+            "--embedding",
+            setting,
+        ])?;
+        assert_eq!(check("off")?.stderr, b"status: possibly_stale\n");
+        let output = check(refresh)?;
+        if refresh == "wait" {
+            assert_eq!(output.stderr, b"status: fresh\n");
+        } else {
+            assert_eq!(output.stderr, b"status: possibly_stale\n");
+            wait_until_fresh()?;
+        }
+        Ok(())
+    };
+    assert_eq!(check("wait")?.stderr, b"status: fresh\n");
+    rebuild_and_refresh("image=default")?;
+
+    // Only the replacement watcher can submit this image before the next query.
+    let before = backend.requests.load(Ordering::SeqCst);
+    std::fs::write(root.join("later.png"), PNG)?;
+    backend.wait_for_request_after(before, "later.png", home.path());
+    // A separate reader waits for the watcher's write lock without requesting a refresh.
+    let result = run(&[
+        "--mode",
+        "direct",
+        "--refresh",
+        "off",
+        "--vector",
+        "tiny picture",
+        "--kind",
+        "image",
+    ])?;
+    assert!(
+        String::from_utf8_lossy(&result.stdout).contains("later.png"),
+        "{result:?}"
+    );
+    wait_until_fresh()?;
+    rebuild_and_refresh("image=off")?;
     assert_command_success(&guard.stop()?);
     Ok(())
 }
