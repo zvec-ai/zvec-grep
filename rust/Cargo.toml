@@ -62,8 +62,9 @@ tree-sitter-go = "0.25.0"
 tree-sitter-java = "0.23.5"
 tree-sitter-php = "0.25.1"
 tree-sitter-javascript = "0.25.0"
-# This grammar accepts a final class member on the same line as the closing brace.
-tree-sitter-kotlin-ng = { package = "sloplint-grammar-kotlin-ng", version = "0.2.0" }
+# Pin the C11-compatible scanner with same-line closing brace support until
+# tree-sitter-grammars/tree-sitter-kotlin#11 ships in a release.
+tree-sitter-kotlin-ng = { git = "https://github.com/tree-sitter-grammars/tree-sitter-kotlin.git", rev = "dbefdc7727b0fa8981749d519e725f7033f2d4c9" }
 tree-sitter-python = "0.25.0"
 tree-sitter-rust = "0.24.2"
 tree-sitter-typescript = "0.23.2"
