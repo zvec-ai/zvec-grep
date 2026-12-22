@@ -26,9 +26,9 @@ use zg_engine::{
 };
 
 static DAEMON_LOGGING: AtomicBool = AtomicBool::new(false);
-static OUTPUT_OPTIONS: OnceLock<zg_cli::OutputOptions> = OnceLock::new();
+static OUTPUT_OPTIONS: OnceLock<zg_app::OutputOptions> = OnceLock::new();
 
-fn output_options() -> zg_cli::OutputOptions {
+fn output_options() -> zg_app::OutputOptions {
     OUTPUT_OPTIONS.get().copied().unwrap_or_default()
 }
 
@@ -68,7 +68,7 @@ fn report_warning(message: &str) {
     );
 }
 
-fn animated_progress(options: zg_cli::OutputOptions) -> bool {
+fn animated_progress(options: zg_app::OutputOptions) -> bool {
     zg_cli::stderr_supports_ansi() && !options.debug && std::env::var_os("RUST_LOG").is_none()
 }
 
@@ -491,7 +491,7 @@ async fn execute_install_plan(args: &zg_cli::InstallArgs) -> Result<(), Box<dyn 
                 zg_cli::MessageKind::Info,
                 "Server stopped",
                 &["Run: zg --server on"],
-                zg_cli::ColorMode::Auto,
+                zg_app::ColorMode::Auto,
                 true,
             )?;
         }
@@ -507,7 +507,7 @@ async fn execute_install_plan(args: &zg_cli::InstallArgs) -> Result<(), Box<dyn 
             zg_cli::MessageKind::Success,
             "Integration installed",
             &details,
-            zg_cli::ColorMode::Auto,
+            zg_app::ColorMode::Auto,
             true,
         )?;
         return Ok(());
@@ -582,7 +582,7 @@ async fn execute_relationships(
     mode: ClientMode,
     home: Option<&Path>,
     request: RelationshipOptions,
-    color: zg_cli::ColorMode,
+    color: zg_app::ColorMode,
 ) -> Result<(), Box<dyn Error>> {
     let result = if use_server(mode, home).await? {
         let home = zg_daemon::resolve_home(home.map(Path::to_owned))?;
@@ -607,7 +607,7 @@ async fn execute_relationships(
         engine.close();
         result?
     };
-    zg_cli::write_relationships(
+    zg_app::write_relationships(
         zg_cli::stdout(),
         &result,
         direction,
@@ -623,7 +623,7 @@ async fn execute_request(
     mut request: ContextOptions,
     path_lookup: bool,
     prompt_for_missing_index: bool,
-    output: zg_cli::OutputOptions,
+    output: zg_app::OutputOptions,
 ) -> Result<(), Box<dyn Error>> {
     if path_lookup {
         // Current-file lookup is local in every client mode, before index or model admission.
@@ -641,7 +641,7 @@ async fn execute_request(
             })
             .await;
         engine.close();
-        zg_cli::write_path_lookup_with_terminals(
+        zg_app::write_path_lookup(
             zg_cli::stdout(),
             io::stderr().lock(),
             &result?,
@@ -695,7 +695,7 @@ async fn execute_context(
     request: ContextOptions,
     server: bool,
     home: Option<&Path>,
-    output: zg_cli::OutputOptions,
+    output: zg_app::OutputOptions,
 ) -> Result<(), Box<dyn Error>> {
     if server {
         let home = zg_daemon::resolve_home(home.map(Path::to_owned))?;
@@ -704,13 +704,13 @@ async fn execute_context(
             return Err(protocol_mismatch("context"));
         };
         let result = &reply.result;
-        zg_cli::write_context_with_options(
+        zg_app::write_context_with_options(
             zg_cli::stdout(),
             result,
             output,
             zg_cli::stdout_supports_ansi(),
         )?;
-        if output.workspace_status == zg_cli::WorkspaceStatus::Check {
+        if output.workspace_status == zg_app::WorkspaceStatus::Check {
             // The daemon reports watcher and hit evidence. Cached scan counts may predate this read.
             writeln!(
                 io::stderr().lock(),
@@ -735,7 +735,7 @@ async fn ensure_query_index(
     server: bool,
     home: Option<&Path>,
     prompt_for_missing_index: bool,
-    output: zg_cli::OutputOptions,
+    output: zg_app::OutputOptions,
 ) -> Result<bool, Box<dyn Error>> {
     use zg_engine::api::info::{InfoOptions, result::WorkspaceIndexPolicy};
 
@@ -767,7 +767,7 @@ async fn ensure_query_index(
     if !prompt_for_missing_index {
         return Err(EngineError::not_found(format!(
             "No index found in {}. Run `zg --index --embedding <model>` to build it, then retry the query. Run `zg --help models` to list supported models.",
-            zg_cli::output_path(&info.root).display()
+            zg_app::output_path(&info.root).display()
         )).into());
     }
     let engine = ZvecGrep::new();
@@ -785,7 +785,7 @@ async fn ensure_query_index(
         zg_cli::MessageKind::Info,
         "Building index",
         &[
-            &zg_cli::output_path(&info.root).display().to_string(),
+            &zg_app::output_path(&info.root).display().to_string(),
             index_request
                 .embedding
                 .as_ref()
@@ -859,7 +859,7 @@ async fn select_query_index(
     root: &Path,
     setup: &zg_engine::api::index::setup::IndexSetup,
     server_home: Option<&Path>,
-    color: zg_cli::ColorMode,
+    color: zg_app::ColorMode,
 ) -> Result<zg_engine::api::index::IndexOptions, Box<dyn Error>> {
     use zg_engine::api::index::{IndexOptions, options::EmbeddingModelSpec};
     let mut selection = zg_cli::ModelSelection::new(setup);
@@ -1007,7 +1007,7 @@ async fn authorize_query_with_io(
                 .into());
             }
             QueryAuthorizationDecision::FtsOnly => {
-                zg_cli::use_fts_only(request);
+                zg_app::use_fts_only(request);
                 return Ok(());
             }
             QueryAuthorizationDecision::Once | QueryAuthorizationDecision::Workspace => {
@@ -1077,23 +1077,23 @@ async fn grant_authorization(
 
 async fn execute_direct_context(
     mut request: ContextOptions,
-    output: zg_cli::OutputOptions,
+    output: zg_app::OutputOptions,
 ) -> Result<(), Box<dyn Error>> {
     let engine = ZvecGrep::new();
     // A short-lived direct process cannot retain a background refresh job.
     zg_cli::finalize_refresh(&mut request, false);
-    request.inspect_index_status = output.workspace_status == zg_cli::WorkspaceStatus::Check;
+    request.inspect_index_status = output.workspace_status == zg_app::WorkspaceStatus::Check;
     let result = engine.context(request).await?;
     engine.close();
     let mut stdout = io::BufWriter::new(zg_cli::stdout());
-    zg_cli::write_context_with_options(
+    zg_app::write_context_with_options(
         &mut stdout,
         &result,
         output,
         zg_cli::stdout_supports_ansi(),
     )?;
     stdout.flush()?;
-    zg_cli::write_context_status_with_options(
+    zg_app::write_context_status_with_options(
         io::stderr().lock(),
         &result,
         output,
@@ -1124,7 +1124,7 @@ async fn execute_index(
     mode: ClientMode,
     home: Option<&Path>,
     operation: IndexOperation,
-    output: zg_cli::OutputOptions,
+    output: zg_app::OutputOptions,
 ) -> Result<ExitCode, Box<dyn Error>> {
     let root = match &operation {
         IndexOperation::Build(request) => request.root.clone(),
@@ -1316,7 +1316,7 @@ async fn execute_status(
     home: Option<&Path>,
     request: zg_engine::api::info::InfoOptions,
     check_ready: bool,
-    output: zg_cli::OutputOptions,
+    output: zg_app::OutputOptions,
 ) -> Result<(), Box<dyn Error>> {
     let result = read_workspace_info(use_server(mode, home).await?, home, request).await?;
     zg_cli::write_info_with_options(
@@ -1518,8 +1518,8 @@ fn write_server_status(status: &DaemonStatus) -> io::Result<()> {
 
 fn init_tracing(debug: bool) {
     let options = output_options();
-    let color = options.color == zg_cli::ColorMode::Always
-        || (options.color == zg_cli::ColorMode::Auto
+    let color = options.color == zg_app::ColorMode::Always
+        || (options.color == zg_app::ColorMode::Auto
             && zg_cli::stderr_supports_ansi()
             && std::env::var_os("NO_COLOR").is_none());
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {

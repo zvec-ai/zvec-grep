@@ -6709,32 +6709,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "zg"
-version = "0.3.1"
-dependencies = [
- "cc",
- "clap",
- "llama-cpp-sys-2",
- "rustix",
- "serde",
- "serde_json",
- "sha2 0.11.0",
- "tempfile",
- "tokio",
- "toml",
- "tracing",
- "tracing-subscriber",
- "zg-cli",
- "zg-daemon",
- "zg-daemon-protocol",
- "zg-engine",
- "zg-testkit",
- "zvec-rust",
- "zvec-rust-build",
-]
-
-[[package]]
-name = "zg-cli"
+name = "zg-app"
 version = "0.3.1"
 dependencies = [
  "clap",
@@ -6745,13 +6720,40 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror",
+ "unicode-width",
+ "zg-engine",
+]
+
+[[package]]
+name = "zg-cli"
+version = "0.3.1"
+dependencies = [
+ "cc",
+ "clap",
+ "crossterm",
+ "llama-cpp-sys-2",
+ "ripgrep",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "tempfile",
+ "thiserror",
+ "tokio",
  "tokio-util",
  "toml",
+ "tracing",
+ "tracing-subscriber",
  "unicode-width",
  "uuid",
  "winapi-util",
+ "zg-app",
+ "zg-daemon",
+ "zg-daemon-protocol",
  "zg-engine",
  "zg-testkit",
+ "zvec-rust",
+ "zvec-rust-build",
 ]
 
 [[package]]
@@ -6939,7 +6941,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "uuid",
- "zg-cli",
+ "zg-app",
  "zg-engine",
  "zg-testkit",
 ]

@@ -1,4 +1,4 @@
-use zg_cli::{ColorMode, OutputOptions, PreviewMode, write_context_with_options};
+use zg_app::{ColorMode, OutputOptions, PreviewMode, write_context_with_options};
 use zg_engine::api::context::{ContextResult, result::ContentRange};
 
 fn grouped_result() -> ContextResult {

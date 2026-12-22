@@ -96,7 +96,7 @@ async fn search_args(
     args: &[&str],
 ) -> Result<zg_engine::api::context::ContextResult, Box<dyn Error>> {
     let args = args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
-    let mut request = zg_cli::parse_managed_rg_args(&args)?;
+    let mut request = zg_app::parse_managed_rg_args(&args)?;
     request.root = Some(root.to_path_buf());
     // Exercise the same serialized options used across the daemon boundary.
     let request = serde_json::from_value(serde_json::to_value(request)?)?;
@@ -138,12 +138,12 @@ async fn managed_rg_match_ranges_survive_context_and_wire_roundtrip() -> Result<
     };
     assert_eq!(&source[start_byte_offset..end_byte_offset], "needle");
     let mut output = Vec::new();
-    zg_cli::write_context_with_options(
+    zg_app::write_context_with_options(
         &mut output,
         &decoded,
-        zg_cli::OutputOptions {
-            color: zg_cli::ColorMode::Always,
-            ..zg_cli::OutputOptions::default()
+        zg_app::OutputOptions {
+            color: zg_app::ColorMode::Always,
+            ..zg_app::OutputOptions::default()
         },
         false,
     )?;
@@ -186,12 +186,12 @@ async fn managed_rg_match_ranges_handle_multiline_and_inverted_matches()
         args.push("sample.txt");
         let reply = search_args(root.path(), &args).await?;
         let mut output = Vec::new();
-        zg_cli::write_context_with_options(
+        zg_app::write_context_with_options(
             &mut output,
             &reply,
-            zg_cli::OutputOptions {
-                color: zg_cli::ColorMode::Always,
-                ..zg_cli::OutputOptions::default()
+            zg_app::OutputOptions {
+                color: zg_app::ColorMode::Always,
+                ..zg_app::OutputOptions::default()
             },
             false,
         )?;

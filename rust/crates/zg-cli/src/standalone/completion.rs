@@ -3,9 +3,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use zg_app::ColorMode;
 use zg_cli::{
-    ColorMode, IntegrationLaunch, IntegrationUpgradeEntryKind as Kind, IntegrationUpgradeReport,
-    MessageKind, StandaloneArgs,
+    IntegrationLaunch, IntegrationUpgradeEntryKind as Kind, IntegrationUpgradeReport, MessageKind,
+    StandaloneArgs,
 };
 use zg_daemon::ExternalDaemon;
 

@@ -23,25 +23,11 @@ use zg_engine::api::{
 
 use crate::{OutputOptions, theme::StatusTheme};
 
-/// Writes current-file lookup output and fallback or incomplete-coverage warnings.
-///
-/// # Errors
-/// Returns the underlying output or diagnostic writer error.
-pub fn write_path_lookup_result(
-    writer: impl Write,
-    diagnostics: impl Write,
-    result: &PathLookupResult,
-    options: OutputOptions,
-    terminal: bool,
-) -> io::Result<()> {
-    write_path_lookup_with_terminals(writer, diagnostics, result, options, terminal, terminal)
-}
-
 /// Writes lookup output with independent stdout and diagnostic terminal policies.
 ///
 /// # Errors
 /// Returns the underlying output or diagnostic writer error.
-pub fn write_path_lookup_with_terminals(
+pub fn write_path_lookup(
     mut writer: impl Write,
     mut diagnostics: impl Write,
     result: &PathLookupResult,
@@ -506,7 +492,7 @@ mod tests {
 
     fn render(result: &PathLookupResult, detail: bool) -> (String, String) {
         let (mut output, mut diagnostics) = (Vec::new(), Vec::new());
-        write_path_lookup_result(
+        write_path_lookup(
             &mut output,
             &mut diagnostics,
             result,
@@ -520,6 +506,7 @@ mod tests {
                 workspace_status: crate::WorkspaceStatus::Hidden,
                 ..OutputOptions::default()
             },
+            false,
             false,
         )
         .expect("render lookup");
@@ -535,7 +522,7 @@ mod tests {
         let expected = render(&result, false).0;
         let mut output = Vec::new();
         let mut diagnostics = Vec::new();
-        write_path_lookup_result(
+        write_path_lookup(
             &mut output,
             &mut diagnostics,
             &result,
@@ -543,6 +530,7 @@ mod tests {
                 color: ColorMode::Never,
                 ..OutputOptions::default()
             },
+            true,
             true,
         )
         .expect("terminal lookup");
@@ -563,7 +551,7 @@ mod tests {
         for stdout_terminal in [false, true] {
             for diagnostics_terminal in [false, true] {
                 let (mut output, mut diagnostics) = (Vec::new(), Vec::new());
-                write_path_lookup_with_terminals(
+                write_path_lookup(
                     &mut output,
                     &mut diagnostics,
                     &result,

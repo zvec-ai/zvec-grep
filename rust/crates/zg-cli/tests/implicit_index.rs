@@ -1165,7 +1165,7 @@ fn incompatible_parent_index_recovery_targets_the_discovered_workspace() {
         let sentinel_path = index_home.join("original-index-data");
         fs::write(&sentinel_path, b"original").expect("existing index data");
         let resolved = fs::canonicalize(&workspace).expect("canonical index root");
-        let displayed = zg_cli::output_path(&resolved).display().to_string();
+        let displayed = zg_app::output_path(&resolved).display().to_string();
         if mode == "server" {
             fixture.start_server();
         }

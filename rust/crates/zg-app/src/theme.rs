@@ -1,4 +1,4 @@
-//! Shared presentation for the human-readable management commands.
+//! Formatting shared by search results and terminal commands.
 
 use std::{
     fmt::Display,
@@ -10,11 +10,12 @@ use crate::{ColorMode, output_path};
 use unicode_width::UnicodeWidthChar;
 
 #[derive(Clone, Copy)]
-pub(crate) struct StatusTheme {
+pub struct StatusTheme {
     pub color: bool,
 }
 
 impl StatusTheme {
+    #[must_use]
     pub fn new(mode: ColorMode, terminal: bool) -> Self {
         Self {
             color: mode == ColorMode::Always
@@ -33,40 +34,51 @@ impl StatusTheme {
         }
     }
 
+    #[must_use]
     pub fn label(self, value: &str) -> String {
         self.paint(value, "2")
     }
+    #[must_use]
     pub fn path(self, value: &str) -> String {
         self.paint(value, "36")
     }
+    #[must_use]
     pub fn selected_tab(self, value: &str) -> String {
         self.paint(value, "1;36")
     }
+    #[must_use]
     pub fn metadata_label(self, value: &str) -> String {
         self.paint(value, "35")
     }
+    #[must_use]
     pub fn success(self, value: &str) -> String {
         self.paint(value, "32")
     }
+    #[must_use]
     pub fn index_accent(self, value: &str) -> String {
         // Match the Node CLI's indexing marker, independently of terminal palettes.
         self.paint(value, "38;2;74;222;128")
     }
+    #[must_use]
     pub fn warning(self, value: &str) -> String {
         self.paint(value, "33")
     }
+    #[must_use]
     pub fn danger(self, value: &str) -> String {
         self.paint(value, "31")
     }
+    #[must_use]
     pub fn accent(value: &str) -> String {
         value.to_owned()
     }
+    #[must_use]
     pub fn muted(self, value: &str) -> String {
         self.paint(value, "2")
     }
 }
 
-pub(crate) fn clean(value: &str) -> String {
+#[must_use]
+pub fn clean(value: &str) -> String {
     value
         .chars()
         .map(|value| if value.is_control() { ' ' } else { value })
@@ -75,7 +87,8 @@ pub(crate) fn clean(value: &str) -> String {
 
 /// Bounds a plain (not ANSI-styled) line before applying colors. Counting each
 /// character conservatively also avoids splitting a wide CJK character.
-pub(crate) fn truncate(value: &str, columns: usize) -> String {
+#[must_use]
+pub fn truncate(value: &str, columns: usize) -> String {
     let mut used = 0;
     value
         .chars()
@@ -87,11 +100,13 @@ pub(crate) fn truncate(value: &str, columns: usize) -> String {
         .collect()
 }
 
-pub(crate) fn unicode_supported() -> bool {
+#[must_use]
+pub fn unicode_supported() -> bool {
     !cfg!(windows) && !matches!(std::env::var("TERM").as_deref(), Ok("linux" | "dumb"))
 }
 
-pub(crate) fn columns() -> usize {
+#[must_use]
+pub fn columns() -> usize {
     crossterm::terminal::size()
         .ok()
         .map(|(columns, _)| usize::from(columns))
@@ -100,7 +115,10 @@ pub(crate) fn columns() -> usize {
         .saturating_sub(1)
 }
 
-pub(crate) fn write_status_field(
+/// Writes a field with subsequent values aligned under its first value.
+/// # Errors
+/// Returns the underlying writer error.
+pub fn write_status_field(
     writer: &mut impl Write,
     theme: StatusTheme,
     label: &str,
@@ -116,7 +134,8 @@ pub(crate) fn write_status_field(
     Ok(())
 }
 
-pub(crate) fn display_path(path: &Path) -> String {
+#[must_use]
+pub fn display_path(path: &Path) -> String {
     display_path_with_home(path, std::env::home_dir().as_deref())
 }
 
@@ -141,7 +160,8 @@ fn relative_to_home(path: &Path, home: &Path) -> Option<PathBuf> {
     path.strip_prefix(home).ok().map(Path::to_path_buf)
 }
 
-pub(crate) fn storage_path(path: &Path, root: &Path) -> String {
+#[must_use]
+pub fn storage_path(path: &Path, root: &Path) -> String {
     if let Ok(relative) = output_path(path).strip_prefix(output_path(root))
         && !relative.as_os_str().is_empty()
         && !relative
@@ -153,7 +173,8 @@ pub(crate) fn storage_path(path: &Path, root: &Path) -> String {
     display_path(path)
 }
 
-pub(crate) fn format_count(value: impl Display) -> String {
+#[must_use]
+pub fn format_count(value: impl Display) -> String {
     let digits = value.to_string();
     let mut result = String::new();
     for (index, digit) in digits.chars().enumerate() {

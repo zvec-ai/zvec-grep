@@ -53,7 +53,7 @@ fi
 # The pinned sys crate fingerprints native options and invalidates its own
 # CMake state. Do not discard unrelated Rust output or the verified SDK cache.
 mkdir -p "${target_dir}"
-cargo build --locked --release --package zg --features cuda \
+cargo build --locked --release --package zg-cli --features cuda \
   --message-format=json-render-diagnostics > "${target_dir}/cuda-build.json"
 
 profile_dir="${target_dir}/release"

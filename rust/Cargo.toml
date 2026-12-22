@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/*", "crates/zg-engine/macros"]
-default-members = ["crates/zg"]
+default-members = ["crates/zg-cli"]
 
 [workspace.package]
 version = "0.3.1"

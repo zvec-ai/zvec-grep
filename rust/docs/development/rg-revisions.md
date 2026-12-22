@@ -45,5 +45,5 @@ and `-m` to limit matches per file.
 From the Rust workspace, run the cross-process tests in a temporary repository.
 
 ```sh
-cargo test --locked -p zg --test rg_revision
+cargo test --locked -p zg-cli --test rg_revision
 ```

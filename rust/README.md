@@ -18,7 +18,7 @@ Run development commands from the workspace directory:
 
 ```sh
 cd rust
-cargo run -p zg -- --rg needle .
+cargo run -p zg-cli -- --rg needle .
 ```
 
 Use the pinned Rust toolchain, platform build prerequisites, Python 3 and curl.

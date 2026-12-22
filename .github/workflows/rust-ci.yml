@@ -128,7 +128,7 @@ jobs:
       - name: Check packages independently
         shell: bash
         run: |
-          for package in zg-engine zg-daemon-protocol zg-cli zg-host-native zg-ort-native zg-testkit zg-transport-mcp zg-daemon zg; do
+          for package in zg-engine zg-daemon-protocol zg-app zg-host-native zg-ort-native zg-testkit zg-transport-mcp zg-daemon zg-cli; do
             cargo check --locked --package "${package}" --all-targets
           done
       - name: Run Clippy
@@ -291,7 +291,7 @@ jobs:
                 --cargo-cli-archive target/cargo-cli.tgz
               # Only after testing/snapshotting raw Cargo output may the test
               # harness prepare runtime directories for non-zg executables.
-              cargo test --locked --workspace --all-targets --features zg/cuda --no-run \
+              cargo test --locked --workspace --all-targets --features zg-cli/cuda --no-run \
                 --message-format=json > target/ci-tests.json
               python3 scripts/cuda/runtime.py --cargo-messages target/ci-tests.json --destination target/debug
               python3 scripts/prepare-onnxruntime.py --target x86_64-unknown-linux-gnu --cuda \
@@ -299,7 +299,7 @@ jobs:
               native_dirs="$(find /work/rust/target/debug -name "*.so*" -printf "%h\n" | sort -u | paste -sd :)"
               export LD_LIBRARY_PATH="${native_dirs}:${LD_LIBRARY_PATH:-}"
               export ORT_DYLIB_PATH=/work/rust/target/debug/libonnxruntime.so.1
-              cargo nextest run --locked --workspace --all-targets --features zg/cuda --no-fail-fast
+              cargo nextest run --locked --workspace --all-targets --features zg-cli/cuda --no-fail-fast
               ./target/debug/zg --rg "zvec-grep Rust workspace" README.md
             '
       - name: Build and exercise the original Windows Cargo CLI without library overrides
@@ -327,7 +327,7 @@ jobs:
           # identifies the active model tests and plugins for no-build GPU checks.
           command = ["cargo", "test", "--locked", "--workspace", "--all-targets", "--no-run", "--message-format=json"]
           if os.environ["CUDA_VERIFY"] == "true":
-              command += ["--features", "zg/cuda"]
+              command += ["--features", "zg-cli/cuda"]
           # Direct file output also avoids PowerShell 5's UTF-16 redirection.
           with pathlib.Path("target/ci-tests.json").open("w", encoding="utf-8") as output:
               subprocess.run(command, stdout=output, check=True)
@@ -378,7 +378,7 @@ jobs:
           import os, subprocess
           command = ["cargo", "nextest", "run", "--locked", "--workspace", "--all-targets", "--no-fail-fast"]
           if os.environ["CUDA_VERIFY"] == "true":
-              command += ["--features", "zg/cuda"]
+              command += ["--features", "zg-cli/cuda"]
           subprocess.run(command, check=True)
       - name: Smoke test the compiled CLI
         if: ${{ !matrix.cuda || runner.os != 'Linux' }}

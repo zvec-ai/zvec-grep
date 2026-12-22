@@ -87,7 +87,7 @@ fn mcp_workspaces_are_ephemeral_and_ignore_legacy_registries() -> Result<(), Box
             assert!(workspace.get("id").is_none(), "{info}");
             assert_eq!(
                 workspace["root"],
-                json!(zg_cli::output_path(&root.canonicalize()?)),
+                json!(zg_app::output_path(&root.canonicalize()?)),
                 "{info}"
             );
         }
@@ -174,7 +174,7 @@ fn external_storage_survives_restart_and_direct_relocation() -> Result<(), Box<d
         )?;
         assert_eq!(
             info["persistent"]["workspace_index"]["root"],
-            json!(zg_cli::output_path(&source.path().canonicalize()?))
+            json!(zg_app::output_path(&source.path().canonicalize()?))
         );
         call_tool(
             &mut bridge,
