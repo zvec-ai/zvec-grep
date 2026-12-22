@@ -105,7 +105,7 @@ fn claude_receives_compact_instructions_on_http_and_stdio() -> Result<(), Box<dy
         if name == "claude-code" {
             assert!(instructions.encode_utf16().count() <= 2_048);
             assert!(instructions.contains("Use zvec_grep_find_definition"));
-            assert!(instructions.contains("Use zvec_grep_rg for literals"));
+            assert!(instructions.contains("Use zvec_grep_rg for other exact-only lookups"));
             assert!(instructions.contains("Require explicit user authorization"));
             claude_instructions = Some(instructions.to_owned());
         } else {
