@@ -4906,7 +4906,10 @@ mod tests {
         let lease = crate::pipelines::indexed_search::service::acquire_search_model(
             &models,
             &manifest,
-            &crate::api::context::ContextOptions::default(),
+            &crate::api::context::ContextOptions {
+                model_cache: manifest.model_cache_dir().map(Path::to_path_buf),
+                ..Default::default()
+            },
         )
         .expect("search model");
         assert_eq!(

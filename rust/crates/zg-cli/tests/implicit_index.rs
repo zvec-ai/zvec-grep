@@ -1013,6 +1013,15 @@ async fn check_scan_rule_repair(refresh: &str) {
     let embedding = GatedEmbedding::start().await;
     let hidden = fixture.root.path().join(".hidden");
     fs::create_dir(&hidden).expect("existing hidden directory");
+    // The watcher only sends later changes to a locally configured endpoint.
+    fixture.success(&[
+        "--config",
+        "model",
+        "set",
+        "qwen/text-embedding-v4",
+        "--endpoint",
+        &embedding.endpoint,
+    ]);
     fixture.success(&[
         "--auth",
         "grant",
@@ -1027,8 +1036,6 @@ async fn check_scan_rule_repair(refresh: &str) {
         "direct",
         "--embedding",
         "qwen/text-embedding-v4",
-        "--endpoint",
-        &embedding.endpoint,
         "--api-key",
         "local-test-key",
     ]);
@@ -1062,7 +1069,7 @@ async fn check_scan_rule_repair(refresh: &str) {
             {
                 break;
             }
-            assert!(Instant::now() < deadline, "{result:?}");
+            assert!(Instant::now() < deadline, "waiting for {name}: {result:?}");
             std::thread::sleep(Duration::from_millis(50));
         }
     };
