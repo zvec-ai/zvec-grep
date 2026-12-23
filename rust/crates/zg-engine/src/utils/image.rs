@@ -1,6 +1,9 @@
 //! Bounded still image decoding shared by input validation and local inference.
 use crate::{EngineError, EngineResult, domain::FileFormat};
-use image::{ImageDecoder, ImageFormat, ImageReader};
+use image::{
+    ImageDecoder,
+    codecs::{jpeg::JpegDecoder, png::PngDecoder, webp::WebPDecoder},
+};
 use std::io::Cursor;
 
 pub(crate) const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
@@ -11,28 +14,27 @@ pub(crate) fn decode_image(data: &[u8], format: FileFormat) -> EngineResult<imag
     limits.max_image_width = Some(16_384);
     limits.max_image_height = Some(16_384);
     limits.max_alloc = Some(256 * 1024 * 1024);
-    let image_format = match format {
+    // The generic ImageReader also links decoders enabled by other dependencies.
+    let input = Cursor::new(data);
+    let mut decoder: Box<dyn ImageDecoder + '_> = match format {
         FileFormat::Png => {
-            let decoder =
-                image::codecs::png::PngDecoder::with_limits(Cursor::new(data), limits.clone())
-                    .map_err(image_error)?;
+            let decoder = PngDecoder::with_limits(input, limits.clone()).map_err(image_error)?;
             if decoder.is_apng().map_err(image_error)? {
                 return Err(EngineError::unsupported(
                     "animated PNG images are not supported",
                 ));
             }
-            ImageFormat::Png
+            Box::new(decoder)
         }
-        FileFormat::Jpeg => ImageFormat::Jpeg,
+        FileFormat::Jpeg => Box::new(JpegDecoder::new(input).map_err(image_error)?),
         FileFormat::Webp => {
-            let decoder =
-                image::codecs::webp::WebPDecoder::new(Cursor::new(data)).map_err(image_error)?;
+            let decoder = WebPDecoder::new(input).map_err(image_error)?;
             if decoder.has_animation() {
                 return Err(EngineError::unsupported(
                     "animated WebP images are not supported",
                 ));
             }
-            ImageFormat::WebP
+            Box::new(decoder)
         }
         _ => {
             return Err(EngineError::unsupported(
@@ -40,9 +42,7 @@ pub(crate) fn decode_image(data: &[u8], format: FileFormat) -> EngineResult<imag
             ));
         }
     };
-    let mut reader = ImageReader::with_format(Cursor::new(data), image_format);
-    reader.limits(limits);
-    let decoder = reader.into_decoder().map_err(image_error)?;
+    decoder.set_limits(limits).map_err(image_error)?;
     let (width, height) = decoder.dimensions();
     if u64::from(width) * u64::from(height) > MAX_IMAGE_PIXELS {
         return Err(EngineError::invalid_argument(

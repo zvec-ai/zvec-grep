@@ -114,6 +114,17 @@ mod tests {
     }
 
     #[test]
+    fn rejects_a_wide_jpeg_even_when_it_is_below_the_pixel_limit() {
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(16_385, 1)
+            .write_to(&mut bytes, image::ImageFormat::Jpeg)
+            .expect("encode wide JPEG");
+        let error = super::prepare_image(bytes.into_inner(), FileFormat::Jpeg)
+            .expect_err("JPEG exceeds the width limit");
+        assert_eq!(error.code(), crate::EngineError::INVALID_ARGUMENT);
+    }
+
+    #[test]
     fn rejects_corrupt_mismatched_and_oversized_images() {
         let png = encoded(image::ImageFormat::Png);
         assert!(super::prepare_image(png.clone(), FileFormat::Jpeg).is_err());
