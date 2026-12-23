@@ -72,8 +72,9 @@ pub(super) fn install(
     files.install(plan, options.force, &body, |server| {
         let same_endpoint = server.get("url").and_then(Value::as_str) == endpoint;
         if !same_endpoint {
-            // Environment values belong to the original server, even for remote connections.
+            // Environment values and tool approvals belong to the original server.
             server.shift_remove("env");
+            server.shift_remove("autoApprove");
         }
         if !same_endpoint || endpoint.is_none() {
             server.shift_remove("headers");

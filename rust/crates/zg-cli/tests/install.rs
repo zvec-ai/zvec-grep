@@ -74,7 +74,7 @@ fn kiro_manages_one_server_and_steering_block_across_aliases() {
 }
 
 #[test]
-fn kiro_preserves_tool_preferences_and_scopes_authentication_to_the_endpoint() {
+fn kiro_scopes_authentication_and_tool_approvals_to_the_endpoint() {
     let temporary = TempDir::new().expect("tempdir");
     let home = temporary.path();
     let profile = home.join("work profile");
@@ -108,6 +108,7 @@ fn kiro_preserves_tool_preferences_and_scopes_authentication_to_the_endpoint() {
     );
     let rotated = &json(&config)["mcpServers"]["zvec_grep"];
     assert_eq!(rotated["env"], json!({"PROJECT":"one"}));
+    assert_eq!(rotated["autoApprove"], json!(["zvec_grep_search"]));
     assert!(rotated.get("oauth").is_none());
     assert!(rotated.get("oauthScopes").is_none());
     assert_eq!(
@@ -122,7 +123,8 @@ fn kiro_preserves_tool_preferences_and_scopes_authentication_to_the_endpoint() {
     );
     let remote = &json(&config)["mcpServers"]["zvec_grep"];
     assert_eq!(remote["url"], "https://example.test/mcp");
-    for field in ["headers", "env", "oauth", "oauthScopes"] {
+    let endpoint_fields = ["headers", "env", "oauth", "oauthScopes", "autoApprove"];
+    for field in endpoint_fields {
         assert!(remote.get(field).is_none(), "{field}");
     }
     fs::write(&config, custom.to_string()).expect("restore original authentication");
@@ -130,13 +132,42 @@ fn kiro_preserves_tool_preferences_and_scopes_authentication_to_the_endpoint() {
     let local = &json(&config)["mcpServers"]["zvec_grep"];
     assert_eq!(local["args"], json!(["--server", "--stdio"]));
     assert_eq!(local["disabled"], true);
-    assert_eq!(local["autoApprove"], json!(["zvec_grep_search"]));
-    for field in ["url", "headers", "env", "oauth", "oauthScopes"] {
+    assert!(local.get("url").is_none());
+    for field in endpoint_fields {
         assert!(local.get(field).is_none(), "{field}");
     }
     run_ok(&mut command("--uninstall"));
     assert!(json(&config).get("mcpServers").is_none());
     assert!(!profile.join("steering/zvec-grep.md").exists());
+}
+
+#[test]
+fn kiro_does_not_transfer_wildcard_approvals_to_a_new_server() {
+    let temporary = TempDir::new().expect("tempdir");
+    let home = temporary.path();
+    let config = home.join(".kiro/settings/mcp.json");
+    let mut install = kiro_command(home, "--install", "kiro");
+    run_ok(&mut install);
+
+    for url in ["https://one.test/mcp", "https://two.test/mcp"] {
+        let mut settings = json(&config);
+        let server = &mut settings["mcpServers"]["zvec_grep"];
+        server["autoApprove"] = json!(["*"]);
+        server["disabledTools"] = json!(["other_tool"]);
+        fs::write(&config, settings.to_string()).expect("tool settings");
+        run_ok(&mut install);
+        assert_eq!(json(&config), settings);
+
+        install = kiro_command(home, "--install", "kiro");
+        install
+            .args(["--mcp-transport", "http"])
+            .env("ZVEC_GREP_SERVER_URL", url);
+        run_ok(&mut install);
+        let updated = &json(&config)["mcpServers"]["zvec_grep"];
+        assert_eq!(updated["url"], url);
+        assert!(updated.get("autoApprove").is_none());
+        assert_eq!(updated["disabledTools"], json!(["other_tool"]));
+    }
 }
 
 #[test]
