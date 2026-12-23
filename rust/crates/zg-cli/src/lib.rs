@@ -1,35 +1,30 @@
-//! Command-line parsing, validation, request construction, and terminal rendering.
+//! Command routing, argument validation, and interactive terminal workflows.
 
 mod authorization;
 mod diagnostics;
 mod embedding;
-mod highlight;
+mod help;
 mod install;
 mod jsonc;
-mod managed_rg;
 mod management;
 mod messages;
-mod path_lookup;
-mod paths;
-pub mod preview;
 mod progress;
-mod render;
 mod setup;
 mod status;
 mod stdio;
 mod terminal;
-mod theme;
-pub use diagnostics::{diagnostic_color_for_args, exit_parse_error, format_error_report};
+pub use diagnostics::{
+    diagnostic_color_for_args, exit_parse_error, format_error_report,
+    write_index_incompatible_error, write_warning,
+};
+pub use help::{HelpTopicError, help_text, print_help};
 pub use management::{
-    drop_cleanup_notice, write_authorization_revoke_result,
-    write_authorization_revoke_with_options, write_authorization_status, write_config_result,
-    write_index_drop_result, write_index_drop_with_options, write_index_result,
-    write_index_with_options,
+    write_authorization_revoke_result, write_authorization_revoke_with_options,
+    write_authorization_status, write_config_result, write_index_drop_result,
+    write_index_drop_with_options, write_index_result, write_index_with_options,
 };
 pub use messages::{MessageKind, write_error_message, write_error_report, write_message};
-pub use paths::output_path;
 pub use progress::IndexProgressDisplay;
-pub use render::{rg_path_heading, rg_warnings};
 pub use setup::{
     IndexCancellation, ModelSelection, SetupAuthorizationDecision, prompt_setup_authorization,
     prompt_setup_credential,
@@ -42,12 +37,13 @@ use std::{
     ffi::{OsStr, OsString},
     io::IsTerminal,
     path::{Path, PathBuf},
-    str::FromStr,
 };
 
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use thiserror::Error;
-pub use zg_engine::api::pattern::parse_modified_time;
+use zg_app::{
+    ColorMode, OutputOptions, PreviewMode, WorkspaceStatus, output_path, parse_byte_size, theme,
+};
 use zg_engine::api::{
     context::{
         ContextOptions,
@@ -55,17 +51,19 @@ use zg_engine::api::{
             ContextRoute, ContextRouteMode, FileCategory, FileFormat, QueryFilter, SymbolType,
         },
     },
+    definitions::{DefinitionOptions, DefinitionPreview},
     index::{
         IndexOptions,
         options::{Device, EmbeddingModelSpec, GlobRule, ScanRulesUpdate},
     },
     info::InfoOptions,
+    pattern::parse_modified_time,
     relationships::RelationshipOptions,
 };
 
 pub use authorization::{
     AuthorizationDecision, QueryAuthorizationDecision, prompt_index_authorization,
-    prompt_query_authorization, use_fts_only,
+    prompt_query_authorization,
 };
 
 pub use install::{
@@ -74,14 +72,6 @@ pub use install::{
     execute_install, execute_uninstall, execute_upgrade_installed, resolve_server_listen,
     resolve_server_url, upgrade_installed, write_integration_upgrade_entry,
     write_integration_upgrade_summary,
-};
-pub use managed_rg::{
-    ManagedRgArgumentError, ParsedRgArgs, files_options, parse_managed_rg_args, parse_rg_args,
-};
-pub use path_lookup::{write_path_lookup_result, write_path_lookup_with_terminals};
-pub use render::{
-    HelpTopicError, help_text, print_help, write_context_status, write_context_status_with_options,
-    write_context_with_options, write_index_incompatible_error, write_relationships, write_warning,
 };
 
 #[derive(Debug, Parser)]
@@ -104,6 +94,13 @@ pub enum CommandLine {
     /// Forward the original arguments to embedded ripgrep before clap runs.
     #[command(skip)]
     Rg(Vec<OsString>),
+    /// Look up definitions in the index or directly in source files.
+    FindDefinition {
+        #[command(flatten)]
+        args: RelationshipArgs,
+        #[arg(long, value_parser = parse_definition_preview, default_value = "short")]
+        preview: DefinitionPreview,
+    },
     /// Show persisted incoming call sites for a symbol.
     Callers(RelationshipArgs),
     /// Show persisted outgoing call sites for a symbol.
@@ -357,23 +354,6 @@ pub enum McpToolset {
     #[default]
     Agent,
     Full,
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
-pub enum ColorMode {
-    #[default]
-    Auto,
-    Always,
-    Never,
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
-pub enum PreviewMode {
-    None,
-    #[default]
-    Short,
-    Full,
-    Detail,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
@@ -788,6 +768,12 @@ pub struct ServerStatusArgs {
 #[derive(Debug)]
 pub enum CliPlan {
     Rg(Vec<OsString>),
+    FindDefinition {
+        color: ColorMode,
+        mode: ClientMode,
+        home: Option<PathBuf>,
+        request: DefinitionOptions,
+    },
     Relationships {
         direction: Direction,
         color: ColorMode,
@@ -825,26 +811,6 @@ pub enum CliPlan {
     Uninstall(UninstallArgs),
     Help(Option<String>),
     Version,
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-pub struct OutputOptions {
-    pub debug: bool,
-    pub trace: bool,
-    pub preview: PreviewMode,
-    pub color: ColorMode,
-    pub workspace_status: WorkspaceStatus,
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum WorkspaceStatus {
-    /// Show the existing diagnostics and hit labels for shared renderers.
-    #[default]
-    Automatic,
-    /// Omit workspace freshness diagnostics and indexed hit status from CLI queries.
-    Hidden,
-    /// Report the workspace status even when the index is fresh.
-    Check,
 }
 
 #[derive(Debug)]
@@ -915,7 +881,11 @@ impl Cli {
             Some(CommandLine::Index(args)) => (args.debug, args.color),
             Some(CommandLine::Status(args)) => (args.debug, args.color),
             Some(CommandLine::Auth(args)) => (false, args.color),
-            Some(CommandLine::Callers(args) | CommandLine::Callees(args)) => (false, args.color),
+            Some(
+                CommandLine::Callers(args)
+                | CommandLine::Callees(args)
+                | CommandLine::FindDefinition { args, .. },
+            ) => (false, args.color),
             _ => (false, None),
         };
         OutputOptions {
@@ -985,7 +955,11 @@ impl Cli {
                 args.literal_value_count = literal_value_count;
             }
             (
-                Some(CommandLine::Callers(args) | CommandLine::Callees(args)),
+                Some(
+                    CommandLine::Callers(args)
+                    | CommandLine::Callees(args)
+                    | CommandLine::FindDefinition { args, .. },
+                ),
                 Some((_, submatches)),
             ) => {
                 args.glob_rules = ordered_glob_rules(submatches);
@@ -1022,6 +996,23 @@ impl Cli {
             return Ok(CliPlan::Help(None));
         };
         match command {
+            CommandLine::FindDefinition { args, preview } => {
+                let request = DefinitionOptions {
+                    root: Some(resolve_from(&current_dir, args.root.as_deref())),
+                    symbol: args.symbol,
+                    globs: args.glob_rules,
+                    limit: args.limit,
+                    preview,
+                    ..DefinitionOptions::default()
+                };
+                request.validate()?;
+                Ok(CliPlan::FindDefinition {
+                    color: args.color.unwrap_or_default(),
+                    mode: args.mode,
+                    home: args.home,
+                    request,
+                })
+            }
             CommandLine::Callers(args) => relationship_plan(args, &current_dir, Direction::In),
             CommandLine::Callees(args) => relationship_plan(args, &current_dir, Direction::Out),
             CommandLine::Rg(args) => Ok(CliPlan::Rg(args)),
@@ -1066,6 +1057,7 @@ impl Cli {
 fn action_for_flag(value: &OsStr) -> Option<&'static str> {
     match value.to_str()? {
         "--index" => Some("index"),
+        "--find-definition" => Some("find-definition"),
         "--callers" => Some("callers"),
         "--callees" => Some("callees"),
         "--status" => Some("status"),
@@ -1231,7 +1223,7 @@ fn prefix_option_with_value(arg: &str, has_rg: bool) -> bool {
         || if has_rg {
             ripgrep::takes_separate_value(arg)
         } else {
-            managed_rg::takes_separate_value(arg)
+            zg_app::managed_rg_takes_separate_value(arg)
         }
 }
 
@@ -1352,7 +1344,7 @@ fn normalize_query_argument_order(arguments: Vec<OsString>) -> (Vec<OsString>, u
             }
         } else {
             values.push(argument.clone());
-            if managed_rg::takes_separate_value(&text)
+            if zg_app::managed_rg_takes_separate_value(&text)
                 && let Some(value) = arguments.get(index + 1)
             {
                 values.push(value.clone());
@@ -1520,6 +1512,15 @@ fn validate_query(args: &QueryArgs, mode: ClientMode) -> Result<(), CliError> {
         }
     }
     Ok(())
+}
+
+fn parse_definition_preview(value: &str) -> Result<DefinitionPreview, &'static str> {
+    match value {
+        "none" => Ok(DefinitionPreview::None),
+        "short" => Ok(DefinitionPreview::Short),
+        "full" => Ok(DefinitionPreview::Full),
+        _ => Err("expected none, short or full"),
+    }
 }
 
 fn relationship_plan(
@@ -1834,33 +1835,6 @@ fn parse_non_negative_usize(value: &str) -> Result<usize, String> {
     value
         .parse::<usize>()
         .map_err(|_| "requires a non-negative integer".to_owned())
-}
-
-/// Parses the TS CLI's integer byte sizes and binary K/M/G/T suffixes.
-///
-/// # Errors
-///
-/// Returns an error for malformed or overflowing values.
-pub fn parse_byte_size(value: &str) -> Result<u64, String> {
-    let normalized = value.trim();
-    let split = normalized
-        .char_indices()
-        .find(|(_, character)| !character.is_ascii_digit())
-        .map_or(normalized.len(), |(index, _)| index);
-    let (amount, suffix) = normalized.split_at(split);
-    let amount = u64::from_str(amount)
-        .map_err(|_| "requires bytes or an integer K/M/G/T size".to_owned())?;
-    let multiplier = match suffix.to_ascii_uppercase().as_str() {
-        "" => 1,
-        "K" => 1024,
-        "M" => 1024_u64.pow(2),
-        "G" => 1024_u64.pow(3),
-        "T" => 1024_u64.pow(4),
-        _ => return Err("requires bytes or an integer K/M/G/T size".to_owned()),
-    };
-    amount
-        .checked_mul(multiplier)
-        .ok_or_else(|| "size is too large".to_owned())
 }
 
 #[cfg(test)]
@@ -3780,7 +3754,7 @@ mod tests {
             "needle",
         ];
         assert_forwarded(&[&["zg", "--rg"][..], &args].concat());
-        let request = super::parse_managed_rg_args(&args.map(String::from)).expect("managed rg");
+        let request = zg_app::parse_managed_rg_args(&args.map(String::from)).expect("managed rg");
         assert!(request.rg);
         assert_eq!(request.queries, ["inline"]);
         assert_eq!(request.rg_options.before_context, 4);

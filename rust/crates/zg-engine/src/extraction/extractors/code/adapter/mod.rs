@@ -5,6 +5,7 @@ use tree_sitter::Node;
 use crate::domain::{FileFormat, Language, SymbolType};
 
 mod csharp;
+pub(super) mod kotlin;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct LanguageAdapter {
@@ -210,6 +211,7 @@ pub(super) fn resolve_adapter(format: FileFormat) -> Option<&'static LanguageAda
         FileFormat::Go => Some(&GO),
         FileFormat::Java => Some(&JAVA),
         FileFormat::JavaScript => Some(&JAVASCRIPT),
+        FileFormat::Kotlin => Some(&kotlin::ADAPTER),
         FileFormat::Php => Some(&PHP),
         FileFormat::Python => Some(&PYTHON),
         FileFormat::Ruby => Some(&RUBY),
@@ -288,6 +290,7 @@ impl LanguageAdapter {
                     .and_then(|declarator| field_text(declarator, "name", source))
             }
             Language::Java => name_field(node, source),
+            Language::Kotlin => kotlin::name(node, source),
             Language::JavaScript | Language::TypeScript => {
                 extract_javascript_typescript_name(node, source)
             }
@@ -365,6 +368,7 @@ impl LanguageAdapter {
             Language::C | Language::Cpp => classify_c_family(node),
             Language::Go => classify_go(node),
             Language::CSharp => csharp::classify(node),
+            Language::Kotlin => kotlin::classify(node),
             Language::Java if node.kind() == "field_declaration" => Some(SymbolType::Value),
             Language::JavaScript | Language::TypeScript => classify_javascript_typescript(node),
             Language::Php => classify_php(node),
@@ -397,6 +401,7 @@ impl LanguageAdapter {
                 Some(extract_signature_prefix(node, source, last.end_byte()))
             }
             Language::CSharp => csharp::extract_signature(node, source),
+            Language::Kotlin => kotlin::signature(node, source),
             _ => extract_generic_signature(node, source),
         }
     }
@@ -446,6 +451,7 @@ impl LanguageAdapter {
 
     fn should_index_entity(self, node: Node<'_>) -> bool {
         match self.kind {
+            Language::Kotlin => kotlin::should_index(node),
             // Only function-shaped declarations (`void f(int);`, in-class
             // member declarations, function-pointer variables) become
             // entities; plain variable declarations stay unindexed. A member
@@ -501,6 +507,9 @@ impl LanguageAdapter {
     /// `self`/`cls`, Go's separate receiver field). C# types with primary
     /// constructors carry their declared parameter count on the type.
     pub(super) fn extract_arity(self, node: Node<'_>, source: &[u8]) -> Option<usize> {
+        if self.kind == Language::Kotlin {
+            return kotlin::arity(node);
+        }
         if self.kind == Language::CSharp
             && matches!(
                 node.kind(),
@@ -583,6 +592,7 @@ impl LanguageAdapter {
                 .into_iter()
                 .any(|child| child.kind() == "visibility_modifier"),
             Language::Python => !nested,
+            Language::Kotlin => kotlin::is_exported(node),
             _ => false,
         }
     }
@@ -630,6 +640,9 @@ impl LanguageAdapter {
 
     fn should_enter_scope(self, node: Node<'_>) -> bool {
         match self.kind {
+            // Member properties can contain anonymous objects or local functions.
+            // Local variables stay in their function's scope.
+            Language::Kotlin => kotlin::should_index(node),
             // A member that declares a nested type opens that type's body as a
             // scope; any other member declaration is a value of the enclosing
             // class, not a scope of its own.
@@ -675,6 +688,8 @@ pub(super) fn declares_type(node: Node<'_>) -> bool {
             | "class_declaration"
             | "class_definition"
             | "class_specifier"
+            | "companion_object"
+            | "object_declaration"
             | "enum_declaration"
             | "enum_item"
             | "enum_specifier"

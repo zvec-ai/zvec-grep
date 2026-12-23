@@ -79,7 +79,10 @@ pub struct CodeMetadata {
     /// It remains searchable and participates in shadowing, but is not a proven call target.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_conditional: bool,
-    /// The `package` a Java source declares, empty for the default package.
+    /// A Rust module or its inline parent can redirect the conventional file path.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_rust_path_override: bool,
+    /// The `package` a Java or Kotlin source declares, empty for the default package.
     /// `None` for languages without the declaration and for indexes written
     /// before the field existed. Import binding needs it because a Java
     /// symbol's name carries no package, so the name alone cannot tell
@@ -208,6 +211,7 @@ pub enum Language {
     Go,
     Java,
     JavaScript,
+    Kotlin,
     Php,
     Python,
     Ruby,
@@ -225,6 +229,7 @@ impl Language {
             Self::Go => "go",
             Self::Java => "java",
             Self::JavaScript => "javascript",
+            Self::Kotlin => "kotlin",
             Self::Php => "php",
             Self::Python => "python",
             Self::Ruby => "ruby",

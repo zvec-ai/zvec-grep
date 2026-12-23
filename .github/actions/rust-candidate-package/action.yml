@@ -10,6 +10,10 @@ inputs:
   cache_namespace:
     description: Benchmark-specific cache prefix.
     required: true
+  save_cargo_cache:
+    description: Save the shared release Cargo dependency cache (main-branch warmup only).
+    required: false
+    default: "false"
 outputs:
   commit:
     description: Immutable candidate source commit.
@@ -41,18 +45,34 @@ runs:
       with:
         path: ${{ runner.temp }}/rust-package-cache
         key: ${{ inputs.cache_namespace }}-package-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.source.outputs.commit }}
-    # No Cargo build cache: callers run on pull_request events, so saved entries
-    # stay in PR-scoped caches that other PRs never restore while each one
-    # still costs about 400 MB of the repository cache quota.
     - name: Install the candidate's pinned Rust toolchain
       if: steps.rust-package-cache.outputs.cache-hit != 'true'
       shell: bash
       working-directory: candidate/rust
       run: rustup show active-toolchain
+    # Restore main's compiled release dependencies read-only on PRs; never save
+    # PR-scoped Cargo caches that other PRs cannot reuse.
+    - name: Restore Rust release dependency cache
+      if: steps.rust-package-cache.outputs.cache-hit != 'true'
+      uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+      env:
+        CARGO_INCREMENTAL: "0"
+        CARGO_TERM_COLOR: always
+      with:
+        prefix-key: retrieval-rust-cargo-v1
+        shared-key: retrieval-release
+        workspaces: candidate/rust -> target/cpu
+        cache-directories: |
+          ~/.cache/pdfium-rs/
+          candidate/rust/target/cpu/ort-prebuilt/
+        save-if: ${{ inputs.save_cargo_cache == 'true' }}
     - name: Build and pack the selected Rust candidate
       if: steps.rust-package-cache.outputs.cache-hit != 'true'
       shell: bash
       working-directory: candidate/rust
+      env:
+        CARGO_INCREMENTAL: "0"
+        CARGO_TERM_COLOR: always
       run: |
         npm ci
         npm run pack:local

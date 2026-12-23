@@ -14,7 +14,7 @@ use crate::{
     utils::{decode_text, line_byte_offsets},
 };
 
-use crate::pattern::types::PatternMatch;
+use crate::pipelines::pattern_search::types::PatternMatch;
 
 pub(crate) struct StructureEnrichmentResult {
     pub items: Vec<EnrichedPatternMatch>,
@@ -301,7 +301,7 @@ mod tests {
     use tempfile::tempdir;
 
     use crate::domain::{CodeMetadata, EntityMetadata, MarkdownMetadata, Range, TextRange};
-    use crate::pattern::types::PatternMatch;
+    use crate::pipelines::pattern_search::types::PatternMatch;
 
     use super::{
         EnrichedPatternMatch, StructureEnrichmentSource, enrich_pattern_matches_with_structure,

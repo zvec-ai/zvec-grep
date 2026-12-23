@@ -11,7 +11,7 @@ on [zvec.org](https://zvec.org/en/docs/zvec-grep/).
 After entering the workspace directory:
 
 ```sh
-cargo run -p zg -- --rg needle .
+cargo run -p zg-cli -- --rg needle .
 ```
 
 See [native builds](docs/development/building.md) for prerequisites, native
@@ -39,7 +39,8 @@ resolve destinations and inspect, grant or revoke consent before starting an
 engine operation. These functions use workspace metadata and authorization files;
 they do not require a `ZvecGrep` instance, acquire model runtimes, open index
 storage or send remote requests. Keep their implementation helpers private and
-return typed data for new callers; terminal rendering belongs in `zg-cli`.
+return typed data for new callers. Keep terminal interaction in `zg-cli` and
+result formatting shared by the CLI and MCP in `zg-app`.
 The existing string-returning helpers remain for compatibility. This exception
 does not extend to indexing, search or other engine operations, which continue
 to use typed `ZvecGrep` methods backed by private services.

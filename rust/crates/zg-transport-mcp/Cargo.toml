@@ -9,7 +9,7 @@ publish.workspace = true
 
 [dependencies]
 async-trait.workspace = true
-chrono.workspace = true
+chrono = { workspace = true, features = ["clock"] }
 http.workspace = true
 ripgrep.workspace = true
 rmcp = { workspace = true, features = ["elicitation"] }
@@ -20,7 +20,7 @@ sha2.workspace = true
 tokio = { workspace = true, features = ["macros", "sync"] }
 tokio-util.workspace = true
 uuid.workspace = true
-zg-cli = { path = "../zg-cli" }
+zg-app = { path = "../zg-app" }
 zg-engine = { path = "../zg-engine" }
 
 [dev-dependencies]

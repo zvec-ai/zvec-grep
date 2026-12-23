@@ -6,13 +6,13 @@ use crate::{
         MatchedBy,
     },
     domain::{Content, Entity, FileRecord, WorkspaceLayout},
-    pattern::{
-        extracted::{ExtractedFileState, ExtractedMatcher},
-        types::{PatternMatch, PatternSearchRequest},
-    },
     pipelines::{
         freshness::file_freshness_status,
         indexed_search::writer::WriterContexts,
+        pattern_search::{
+            extracted::{ExtractedFileState, ExtractedMatcher},
+            types::{PatternMatch, PatternSearchRequest},
+        },
         read_access::{ReadSource, acquire_read_source},
     },
     storage::{IndexStore, read_session::ReadSessionLease},

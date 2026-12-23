@@ -31,8 +31,8 @@ checksums, review decisions, and reasons for relevance. Entity declarations and
 definition text come from the pinned source archive, not the tested parser.
 The target IDs identify annotations, not ZG index entities.
 
-Entity scoring checks whether retrieved `content` contains each Gold target's
-full range in the pinned source file. A result may cover several targets; each
+Entity scoring checks whether a result covers every line of a Gold target
+in the pinned source file. A result may cover several targets; each
 target counts once at its first native rank. Preview length does not affect
 matching. See the [matching rules](../../docs/benchmark-gold-authoring-and-matching.md).
 
