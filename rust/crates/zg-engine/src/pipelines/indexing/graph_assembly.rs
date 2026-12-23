@@ -2,7 +2,7 @@
 //!
 //! The extraction layer partitions the walk output in entity-ordinal space
 //! (see `extraction::extractors::code::graph::partition`); this module maps those ordinals onto
-//! the `EntityId`s the pipeline mints during fragment binding and assembles
+//! the `EntityId`s the pipeline mints during entity binding and assembles
 //! the final [`FileGraphResult`] for the graph persistence layer.
 //!
 //! Nodes are built from the bound entities themselves: the pipeline owns the
@@ -39,16 +39,10 @@ pub(super) fn assemble_file_graph(
     entities: &BoundEntities,
 ) -> FileGraphResult {
     let file_scope = file_node_id(file_id);
-    let entity_nodes = graph
-        .head_fragment_indices
-        .iter()
-        .enumerate()
-        .filter_map(|(ordinal, _head)| {
-            entities
-                .get(ordinal)
-                .map(|entity| entity_node(entity, language))
-        })
-        .collect::<Vec<_>>();
+    let entity_nodes = (0..graph.entity_count)
+        .filter_map(|ordinal| entities.get(ordinal))
+        .map(|entity| entity_node(entity, language))
+        .collect();
     FileGraphResult {
         nodes: entity_nodes,
         edges: file_edges(graph, entities, &file_scope),
@@ -364,7 +358,7 @@ mod tests {
             code_entity("e2", "Base", Some("ns")),
         ];
         let mut graph = PartitionedGraph {
-            head_fragment_indices: vec![0, 1],
+            entity_count: 2,
             ..PartitionedGraph::default()
         };
         graph.resolved.push(ResolvedNameEdge {

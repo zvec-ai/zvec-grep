@@ -2440,7 +2440,7 @@ fn keeps_unowned_callbacks_searchable_without_local_symbols() {
                 assert_source_backed(&source, entity);
             }
             if let Some(graph) = output.graph {
-                assert_eq!(graph.head_fragment_indices.len(), names.len());
+                assert_eq!(graph.entity_count, names.len());
             }
         }
     }
@@ -3084,12 +3084,8 @@ fn partitions_in_file_references_after_the_walk() {
     let extracted = extract_for_indexing(source, ChunkOptions::default()).expect("extracts");
     let graph = extracted.graph.expect("code walk produces a graph");
 
-    // Entities in walk order: Widget = 0, constructor = 1, main = 2. Head
-    // fragment indices strictly increase because every entity appends at
-    // least one fragment.
-    let heads = &graph.head_fragment_indices;
-    assert_eq!(heads.len(), 3);
-    assert!(heads.windows(2).all(|pair| pair[0] < pair[1]));
+    // Entities in walk order: Widget = 0, constructor = 1, main = 2.
+    assert_eq!(graph.entity_count, 3);
 
     // The constructor's containment under the class passes through.
     assert_eq!(graph.contains.len(), 1);

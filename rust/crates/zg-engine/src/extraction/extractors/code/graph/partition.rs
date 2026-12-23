@@ -10,7 +10,7 @@
 //!   (module paths, external symbols, genuinely missing definitions).
 //!
 //! Output stays in entity-ordinal space: the pipeline-side assembly maps each
-//! ordinal onto its head fragment index and then onto the minted `EntityId`.
+//! ordinal to its bound `EntityId`.
 //! Mirrors the TypeScript partition step over the walk context.
 
 use std::collections::{HashMap, HashSet};
@@ -73,11 +73,8 @@ pub(crate) struct PartitionedGraph {
     pub resolved: Vec<ResolvedNameEdge>,
     /// Name references deferred to the cross-file resolver.
     pub pending: Vec<PendingNameRef>,
-    /// Head fragment index per entity ordinal: the extraction appends each
-    /// entity's fragments contiguously in walk order, so the head index maps
-    /// an ordinal onto the entity's representative fragment — whose index the
-    /// pipeline turns into the minted `EntityId`.
-    pub head_fragment_indices: Vec<usize>,
+    /// Walked entities precede any anonymous retrieval chunks in the extraction output.
+    pub entity_count: usize,
     /// C/C++ preprocessor directives in source order; empty for every other
     /// language. Partition does not read them — they describe the file, not a
     /// reference — but the pipeline persists them beside the graph so the
@@ -169,11 +166,9 @@ type RefSite = (GraphEdgeKind, usize, Option<String>, String, Option<usize>);
 /// name alone: the receiver's type is unknown at walk time, and any same-file
 /// `receiver.method` pair would be coincidental, so they stay pending.
 /// Imports never resolve in-file: their target is another file by definition.
-pub(crate) fn partition_walk(
-    context: WalkContext,
-    head_fragment_indices: Vec<usize>,
-) -> PartitionedGraph {
+pub(crate) fn partition_walk(context: WalkContext) -> PartitionedGraph {
     let WalkContext {
+        entity_counter,
         conditional_entities,
         resolved_edges,
         name_edges,
@@ -190,7 +185,7 @@ pub(crate) fn partition_walk(
         contains: resolved_edges,
         resolved: Vec::new(),
         pending: Vec::new(),
-        head_fragment_indices,
+        entity_count: entity_counter,
         directives: preprocessor,
     };
     // Containment is the only record of which entity sits inside which, so it
@@ -635,7 +630,7 @@ mod tests {
         let mut context = context_with_entities(2);
         context.register_symbol(Some("helper"), 1);
         context.add_call_edge(0, "helper", None, None, Some(0), 5, 2);
-        let graph = partition_walk(context, vec![0, 1]);
+        let graph = partition_walk(context);
         assert_eq!(
             graph.resolved,
             vec![ResolvedNameEdge {
@@ -661,7 +656,7 @@ mod tests {
         let mut context = context_with_entities(2);
         context.register_symbol(Some("later"), 1);
         context.add_call_edge(0, "later", None, None, None, 2, 0);
-        let graph = partition_walk(context, vec![0, 1]);
+        let graph = partition_walk(context);
         assert_eq!(graph.resolved.len(), 1);
         assert_eq!(graph.resolved[0].target_index, 1);
     }
@@ -673,7 +668,7 @@ mod tests {
         context.register_symbol(Some("helper"), 1);
         context.register_symbol(Some("helper"), 2);
         context.add_call_edge(0, "helper", None, None, None, 4, 0);
-        let graph = partition_walk(context, vec![0, 1, 2]);
+        let graph = partition_walk(context);
         assert!(graph.resolved.is_empty());
         assert_eq!(graph.pending.len(), 1);
         assert_eq!(graph.pending[0].ref_name, "helper");
@@ -684,7 +679,7 @@ mod tests {
         let mut context = context_with_entities(2);
         context.register_symbol(Some("bark"), 1);
         context.add_call_edge(0, "bark", Some("dog"), None, None, 6, 4);
-        let graph = partition_walk(context, vec![0, 1]);
+        let graph = partition_walk(context);
         assert!(graph.resolved.is_empty());
         assert_eq!(graph.pending.len(), 1);
         assert_eq!(graph.pending[0].receiver_name.as_deref(), Some("dog"));
@@ -695,7 +690,7 @@ mod tests {
         let mut context = context_with_entities(1);
         context.add_import_edge("./utils.js", None, 1, 0);
         context.add_call_edge(0, "nowhere", None, None, None, 3, 8);
-        let graph = partition_walk(context, vec![0]);
+        let graph = partition_walk(context);
         assert!(graph.resolved.is_empty());
         assert_eq!(graph.pending.len(), 2);
         assert_eq!(graph.pending[0].owner_index, FILE_SCOPE_INDEX);
@@ -711,7 +706,7 @@ mod tests {
         let inner = context.next_entity_index();
         context.add_contains_edge(inner, 8, 2);
         context.pop_scope();
-        let graph = partition_walk(context, vec![0, 1]);
+        let graph = partition_walk(context);
         assert_eq!(
             graph.contains,
             vec![WalkEdge {
@@ -721,7 +716,7 @@ mod tests {
                 column: 2
             }]
         );
-        assert_eq!(graph.head_fragment_indices, vec![0, 1]);
+        assert_eq!(graph.entity_count, 2);
     }
 
     #[test]
@@ -742,7 +737,7 @@ mod tests {
         context.pop_scope();
         context.add_call_edge(caller, "run", None, None, Some(0), 4, 2);
 
-        let graph = partition_walk(context, vec![0, 1, 2]);
+        let graph = partition_walk(context);
         assert!(
             graph.resolved.is_empty(),
             "a container member must not bind from file scope"
@@ -784,7 +779,7 @@ mod tests {
         context.add_call_edge(export_record, "save", None, None, Some(1), 8, 43);
         context.add_call_edge(flush, "save", None, None, Some(1), 16, 39);
 
-        let graph = partition_walk(context, (0..7).collect());
+        let graph = partition_walk(context);
         let calls: Vec<(usize, usize)> = graph
             .resolved
             .iter()
@@ -832,7 +827,7 @@ mod tests {
 
         context.add_call_edge(flush, "save", None, None, Some(0), 3, 20);
 
-        let graph = partition_walk(context, (0..4).collect());
+        let graph = partition_walk(context);
         assert!(
             graph.resolved.is_empty(),
             "an outer module's function must not answer a bare call in an inner module"
@@ -864,7 +859,7 @@ mod tests {
 
         context.add_call_edge(flush, "save", None, None, Some(0), 3, 20);
 
-        let graph = partition_walk(context, (0..2).collect());
+        let graph = partition_walk(context);
         assert_eq!(
             graph
                 .resolved
@@ -885,7 +880,7 @@ mod tests {
         context.add_call_edge(0, "run", Some("x"), None, Some(0), 5, 2);
         context.add_call_edge(0, "run", Some("x"), None, Some(1), 5, 8);
 
-        let graph = partition_walk(context, vec![0, 1]);
+        let graph = partition_walk(context);
         assert!(graph.resolved.is_empty());
         assert_eq!(graph.pending.len(), 2);
         assert_eq!(graph.pending[0].arity, Some(0));

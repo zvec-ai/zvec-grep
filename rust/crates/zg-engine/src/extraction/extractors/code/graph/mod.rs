@@ -13,14 +13,8 @@
 //!    (calls/imports/extends/implements) are buffered in `name_edges` because
 //!    their targets are unknown during the walk.
 //!
-//! Unlike the TypeScript original, which mints string entity IDs during the
-//! walk, this context works in *entity-index space*: the indexing pipeline
-//! mints `EntityId`s from `sha256(fileId \0 headFragmentIndex)` and the
-//! extraction layer never sees the file ID. Indices here are per-file entity
-//! ordinals allocated in walk order; `extract_code` appends fragments in the
-//! same order, so each ordinal maps onto its entity's head fragment index
-//! during the append loop, and the pipeline-side assembly resolves that index
-//! into the minted `EntityId`.
+//! References use per-file entity ordinals allocated in walk order. The
+//! pipeline binds those ordinals to entity IDs after extraction.
 //!
 //! Walker integration: `walk_code_node` threads a `WalkContext` through its
 //! recursion, so every indexed code file buffers its containment edges and

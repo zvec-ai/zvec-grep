@@ -3038,7 +3038,7 @@ mod tests {
     }
 
     #[test]
-    fn entities_without_indexable_content_leave_their_ordinal_behind() {
+    fn graph_ordinals_skip_empty_entities_and_exclude_trailing_retrieval_chunks() {
         let file_id = FileId::new(42);
         let blank = ExtractedEntity {
             source_range: Range::Full,
@@ -3054,14 +3054,18 @@ mod tests {
             fragments: vec![Range::Full],
             source_map: None,
         };
-        let bound = bind_entities(file_id, vec![blank, kept]).expect("blank entity is not fatal");
-        assert_eq!(bound.entities.len(), 1);
+        let gap = ExtractedEntity {
+            content: Content::Code("register(callback);".into()),
+            ..kept.clone()
+        };
+        let bound = bind_entities(file_id, vec![blank, kept, gap]).expect("bind entities");
+        assert_eq!(bound.entities.len(), 2);
         assert!(bound.get(0).is_none());
         let kept_id = bound.get(1).expect("kept entity").id().as_str().to_owned();
         // The graph addresses entities by extraction ordinal, so the surviving
         // entity must still answer for ordinal 1 after ordinal 0 left.
         let graph = crate::extraction::PartitionedGraph {
-            head_fragment_indices: vec![0, 1],
+            entity_count: 2,
             ..crate::extraction::PartitionedGraph::default()
         };
         let assembled = graph_assembly::assemble_file_graph(

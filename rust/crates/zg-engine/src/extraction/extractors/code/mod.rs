@@ -230,11 +230,7 @@ fn assemble_output(
     (max_chars, overlap_chars): (usize, usize),
 ) -> ExtractionOutput {
     let mut output = Vec::new();
-    let mut entity_heads = Vec::with_capacity(entities.len());
     for entity in entities {
-        // Fragments are appended contiguously in walk order, so the output
-        // length before each append is that entity's head fragment index.
-        entity_heads.push(output.len());
         append_entity(source, entity, max_chars, overlap_chars, &mut output);
     }
     // Anonymous retrieval chunks follow the symbols, preserving graph ordinals.
@@ -255,7 +251,7 @@ fn assemble_output(
         // state. The graph is therefore kept when the scan recorded one.
         let partitioned = graph_context
             .is_collecting()
-            .then(|| partition_walk(graph_context, entity_heads))
+            .then(|| partition_walk(graph_context))
             .filter(|graph| !graph.directives.is_empty());
         return ExtractionOutput {
             fragments: extract_plain_code_entities(source, max_chars, overlap_chars),
@@ -267,7 +263,7 @@ fn assemble_output(
     // produces no graph at all, so assembly skips it.
     let partitioned = graph_context
         .is_collecting()
-        .then(|| partition_walk(graph_context, entity_heads));
+        .then(|| partition_walk(graph_context));
     ExtractionOutput {
         fragments: output,
         graph: partitioned,
