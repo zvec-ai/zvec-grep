@@ -65,7 +65,7 @@ pub(crate) async fn search(
         )
         .await?;
         if decision == Decision::FtsOnly {
-            zg_cli::use_fts_only(options);
+            zg_app::use_fts_only(options);
             return Ok(());
         }
         decisions.push(decision);
@@ -147,11 +147,11 @@ async fn ask(
         target.endpoint,
         target.endpoint_host,
         target.model,
-        zg_cli::output_path(&target.root).display(),
+        zg_app::output_path(&target.root).display(),
         target
             .workspace_roots
             .iter()
-            .map(|root| zg_cli::output_path(root).display().to_string())
+            .map(|root| zg_app::output_path(root).display().to_string())
             .collect::<Vec<_>>()
             .join(", "),
     );
@@ -191,22 +191,22 @@ fn format_unsupported_elicitation_message(
         if let Some(index_dir) = target.index_dir.as_deref() {
             return format!(
                 "Remote embedding requires consent. This MCP client does not support form elicitation; run `zg --index \"{}\" --index-dir \"{}\" --embedding {} --endpoint \"{}\"` (preserving any scan/index options) interactively in a terminal or pass `--allow-remote` for the initial external build.",
-                zg_cli::output_path(&target.root).display(),
-                zg_cli::output_path(index_dir).display(),
+                zg_app::output_path(&target.root).display(),
+                zg_app::output_path(index_dir).display(),
                 target.model,
                 target.endpoint,
             );
         }
         return format!(
             "Remote embedding requires consent. This MCP client does not support form elicitation; run `zg --index \"{}\" --embedding {} --endpoint \"{}\"` (preserving any scan/index options) interactively in a terminal or pass `--allow-remote` for the initial nested build.",
-            zg_cli::output_path(&target.root).display(),
+            zg_app::output_path(&target.root).display(),
             target.model,
             target.endpoint,
         );
     }
     format!(
         "Remote embedding requires consent. This MCP client does not support form elicitation; run `zg --auth grant \"{}\" --capability embedding --scope workspace --embedding {} --endpoint \"{}\"` in a terminal.",
-        zg_cli::output_path(&target.root).display(),
+        zg_app::output_path(&target.root).display(),
         target.model,
         target.endpoint,
     )

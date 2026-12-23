@@ -130,7 +130,7 @@ jobs:
       - name: Check packages independently
         shell: bash
         run: |
-          for package in zg-engine zg-daemon-protocol zg-cli zg-host-native zg-ort-native zg-testkit zg-transport-mcp zg-daemon zg; do
+          for package in zg-engine zg-daemon-protocol zg-app zg-host-native zg-ort-native zg-testkit zg-transport-mcp zg-daemon zg-cli; do
             cargo check --locked --package "${package}" --all-targets
           done
       - name: Run Clippy
@@ -145,6 +145,54 @@ jobs:
         run: python3 scripts/test-prepare-pdfium.py
       - name: Test npm packaging
         run: node --test scripts/npm-*.test.mjs scripts/standalone-*.test.mjs npm/meta/install.test.cjs
+
+  lite:
+    name: rust lite (${{ matrix.os }})
+    needs: source
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.source.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.source.outputs.sha }}
+          persist-credentials: false
+      - name: Check the standalone dependency tree
+        shell: bash
+        run: |
+          cargo tree --locked --color never -p zg-lite --features cli -e normal,build --prefix none > dependencies.txt
+          if grep -E '^(zg-[^ ]+|zvec-rust|llama-cpp-2|ort|liteparse|tree-sitter|tokio) ' dependencies.txt |
+              grep -Ev '^zg-(lite|pattern) '; then
+            echo "::error::Full-only dependency found in zg-lite"
+            exit 1
+          fi
+      - name: Lint the Lite library and CLI
+        run: cargo clippy --locked -p zg-pattern -p zg-lite --features zg-lite/cli --all-targets --target-dir target/lite-tests -- -D warnings
+      - name: Test the Lite library and CLI
+        run: cargo test --locked -p zg-pattern -p zg-lite --features zg-lite/cli --target-dir target/lite-tests
+      - name: Build and run the standalone executable outside Cargo
+        shell: bash
+        run: |
+          cargo build --locked -p zg-lite --features cli --profile lite
+          binary=zg
+          if [[ "$RUNNER_OS" == Windows ]]; then binary=zg.exe; fi
+          cp "target/lite/$binary" "$RUNNER_TEMP/$binary"
+          cd "$RUNNER_TEMP"
+          wc -c "$binary"
+          printf 'zg-lite\n' | "./$binary" --rg --no-config -qP '(?<=zg-)lite' -
+          case "$RUNNER_OS" in
+            macOS) libraries=$(otool -L "$binary") ;;
+            Linux) libraries=$(ldd "$binary") ;;
+            Windows) libraries='' ;;
+          esac
+          if [[ "$libraries" == *libpcre2* ]]; then
+            echo "::error::zg-lite must link PCRE2 statically"
+            exit 1
+          fi
 
   test:
     name: rust test (${{ matrix.os }}${{ matrix.cuda && ', CUDA build on CPU' || '' }})
@@ -324,7 +372,7 @@ jobs:
                 --cargo-cli-archive target/cargo-cli.tgz
               # Only after testing/snapshotting raw Cargo output may the test
               # harness prepare runtime directories for non-zg executables.
-              cargo test --locked --workspace --all-targets --features zg/cuda --no-run \
+              cargo test --locked --workspace --all-targets --features zg-cli/cuda --no-run \
                 --message-format=json > target/ci-tests.json
               python3 scripts/cuda/runtime.py --cargo-messages target/ci-tests.json --destination target/debug
               python3 scripts/prepare-onnxruntime.py --target x86_64-unknown-linux-gnu --cuda \
@@ -332,7 +380,7 @@ jobs:
               native_dirs="$(find /work/rust/target/debug -name "*.so*" -printf "%h\n" | sort -u | paste -sd :)"
               export LD_LIBRARY_PATH="${native_dirs}:${LD_LIBRARY_PATH:-}"
               export ORT_DYLIB_PATH=/work/rust/target/debug/libonnxruntime.so.1
-              cargo nextest run --locked --workspace --all-targets --features zg/cuda --no-fail-fast
+              cargo nextest run --locked --workspace --all-targets --features zg-cli/cuda --no-fail-fast
               ./target/debug/zg --rg "zvec-grep Rust workspace" README.md
             '
       - name: Build and exercise the original Windows Cargo CLI without library overrides
@@ -359,7 +407,7 @@ jobs:
           if os.environ["CUDA_VERIFY"] == "true":
               # CUDA packaging consumes raw Cargo compiler-artifact messages.
               command = ["cargo", "test", "--locked", "--workspace", "--all-targets",
-                         "--no-run", "--message-format=json", "--features", "zg/cuda"]
+                         "--no-run", "--message-format=json", "--features", "zg-cli/cuda"]
               with pathlib.Path("target/ci-tests.json").open("w", encoding="utf-8") as output:
                   subprocess.run(command, stdout=output, check=True)
           else:
@@ -420,7 +468,7 @@ jobs:
           import os, pathlib, subprocess, sys
           if os.environ["CUDA_VERIFY"] == "true":
               command = ["cargo", "nextest", "run", "--locked", "--workspace", "--all-targets",
-                         "--features", "zg/cuda", "--no-fail-fast"]
+                         "--features", "zg-cli/cuda", "--no-fail-fast"]
           else:
               command = [
                   "cargo", "nextest", "run",

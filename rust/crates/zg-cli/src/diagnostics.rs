@@ -1,10 +1,16 @@
-use std::{ffi::OsString, fmt::Write as _};
+use std::{
+    ffi::OsString,
+    fmt::Write as _,
+    io::{self, Write},
+    path::Path,
+};
 
 use clap::{
     ColorChoice, CommandFactory,
     builder::StyledStr,
     error::{ContextKind, ContextValue, ErrorFormatter, ErrorKind},
 };
+use zg_app::output_path;
 
 /// Recovers the requested color policy when argument parsing has failed.
 #[must_use]
@@ -129,9 +135,138 @@ pub fn format_error_report(report: &zg_engine::ErrorReport) -> String {
     output
 }
 
+/// Writes a warning with a trailing blank line, highlighting its label and commands.
+/// # Errors
+/// Returns the underlying writer error.
+pub fn write_warning(
+    mut writer: impl Write,
+    warning: &str,
+    color: crate::ColorMode,
+    terminal: bool,
+) -> io::Result<()> {
+    let theme = crate::theme::StatusTheme::new(color, terminal);
+    let message = if let Some(message) = warning.strip_prefix("Warning:") {
+        write!(writer, "{}", theme.warning("Warning:"))?;
+        message
+    } else {
+        warning
+    };
+    for (index, part) in message.split('`').enumerate() {
+        if index % 2 == 1 {
+            write!(writer, "{}", theme.path(&format!("`{part}`")))?;
+        } else {
+            write!(writer, "{part}")?;
+        }
+    }
+    writeln!(writer, "\n")
+}
+
+/// Presents an incompatible index without exposing internal diagnostics by default.
+/// # Errors
+/// Returns the underlying writer error.
+pub fn write_index_incompatible_error(
+    mut writer: impl Write,
+    report: &zg_engine::ErrorReport,
+    index_dir: Option<&Path>,
+    options: crate::OutputOptions,
+    terminal: bool,
+) -> io::Result<()> {
+    let theme = crate::theme::StatusTheme::new(options.color, terminal);
+    writeln!(
+        writer,
+        "{}",
+        theme.danger(&format!("Error: {}", report.message))
+    )?;
+    let index_dir_flag = index_dir.map_or_else(String::new, |dir| {
+        format!(" --index-dir {}", quote_rebuild_root(dir))
+    });
+    let command = if let Some(root) = report.workspace_root.as_deref() {
+        let shell = if cfg!(windows) { " (PowerShell)" } else { "" };
+        writeln!(
+            writer,
+            "\nRebuild the index for {} to continue{shell}:",
+            theme.path(&crate::theme::display_path(root))
+        )?;
+        format!(
+            "zg --index --rebuild{index_dir_flag} {}",
+            quote_rebuild_root(root)
+        )
+    } else {
+        writeln!(
+            writer,
+            "\nRun the rebuild command with the workspace directory to continue:"
+        )?;
+        format!("zg --index --rebuild{index_dir_flag} <workspace-directory>")
+    };
+    writeln!(writer, "  {}", theme.path(&command))?;
+    if options.debug {
+        writeln!(
+            writer,
+            "\nDiagnostics:\n{}",
+            crate::format_error_report(report)
+        )?;
+    }
+    Ok(())
+}
+
+fn quote_rebuild_root(root: &Path) -> String {
+    // Keep the actual absolute path: quoting a display-only `~` would prevent expansion.
+    let path = output_path(root).display().to_string();
+    if cfg!(windows) {
+        format!("'{}'", path.replace('\'', "''"))
+    } else if !path.is_empty()
+        && path
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"/_-.".contains(&byte))
+    {
+        path
+    } else {
+        format!("'{}'", path.replace('\'', "'\\''"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::OutputOptions;
+
+    #[test]
+    fn incompatible_index_without_a_root_requires_an_explicit_directory() {
+        let report = zg_engine::EngineError::index_incompatible("missing root").report();
+        let mut output = Vec::new();
+        write_index_incompatible_error(&mut output, &report, None, OutputOptions::default(), false)
+            .expect("render recovery guidance");
+        let output = String::from_utf8(output).expect("UTF-8 output");
+        assert!(output.contains("zg --index --rebuild <workspace-directory>"));
+        assert!(
+            !output
+                .lines()
+                .any(|line| line.trim() == "zg --index --rebuild")
+        );
+
+        let with_root = zg_engine::EngineError::index_incompatible("old version")
+            .with_workspace_root(Path::new("/work/app"))
+            .report();
+        let mut external_output = Vec::new();
+        write_index_incompatible_error(
+            &mut external_output,
+            &with_root,
+            Some(Path::new("/cache/app-index")),
+            OutputOptions::default(),
+            false,
+        )
+        .expect("render external recovery guidance");
+        let external_output = String::from_utf8(external_output).expect("UTF-8 output");
+        let expected_command = format!(
+            "zg --index --rebuild --index-dir {} {}",
+            quote_rebuild_root(Path::new("/cache/app-index")),
+            quote_rebuild_root(Path::new("/work/app")),
+        );
+        assert!(
+            external_output.contains(&expected_command),
+            "{external_output}"
+        );
+    }
 
     #[test]
     fn parse_diagnostic_preserves_styles_payload_usage_and_exit_status() {
