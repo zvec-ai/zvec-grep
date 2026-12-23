@@ -1,34 +1,30 @@
-//! Command-line parsing, validation, request construction, and terminal rendering.
+//! Command routing, argument validation, and interactive terminal workflows.
 
 mod authorization;
 mod diagnostics;
 mod embedding;
-mod highlight;
+mod help;
 mod install;
 mod jsonc;
-mod managed_rg;
 mod management;
 mod messages;
-mod path_lookup;
-mod paths;
-pub mod preview;
 mod progress;
-mod render;
 mod setup;
 mod status;
 mod stdio;
 mod terminal;
-mod theme;
-pub use diagnostics::{diagnostic_color_for_args, exit_parse_error, format_error_report};
+pub use diagnostics::{
+    diagnostic_color_for_args, exit_parse_error, format_error_report,
+    write_index_incompatible_error, write_warning,
+};
+pub use help::{HelpTopicError, help_text, print_help};
 pub use management::{
     write_authorization_revoke_result, write_authorization_revoke_with_options,
     write_authorization_status, write_config_result, write_index_drop_result,
     write_index_drop_with_options, write_index_result, write_index_with_options,
 };
 pub use messages::{MessageKind, write_error_message, write_error_report, write_message};
-pub use paths::output_path;
 pub use progress::IndexProgressDisplay;
-pub use render::rg_warnings;
 pub use setup::{
     IndexCancellation, ModelSelection, SetupAuthorizationDecision, prompt_setup_authorization,
     prompt_setup_credential,
@@ -41,32 +37,32 @@ use std::{
     ffi::{OsStr, OsString},
     io::IsTerminal,
     path::{Path, PathBuf},
-    str::FromStr,
 };
 
-use chrono::{DateTime, Local, NaiveDate, TimeZone};
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use thiserror::Error;
+use zg_app::{
+    ColorMode, OutputOptions, PreviewMode, WorkspaceStatus, output_path, parse_byte_size, theme,
+};
 use zg_engine::api::{
     context::{
         ContextOptions,
         options::{
-            ContextRoute, ContextRouteMode, FileCategory, FileFormat, QueryFilter, RgGlob,
-            SymbolType,
+            ContextRoute, ContextRouteMode, FileCategory, FileFormat, QueryFilter, SymbolType,
         },
     },
-    files::FilesOptions,
     index::{
         IndexOptions,
         options::{Device, EmbeddingModelSpec, GlobRule, ScanRulesUpdate},
     },
     info::InfoOptions,
+    pattern::parse_modified_time,
     relationships::RelationshipOptions,
 };
 
 pub use authorization::{
     AuthorizationDecision, QueryAuthorizationDecision, prompt_index_authorization,
-    prompt_query_authorization, use_fts_only,
+    prompt_query_authorization,
 };
 
 pub use install::{
@@ -75,15 +71,6 @@ pub use install::{
     execute_install, execute_uninstall, execute_upgrade_installed, resolve_server_listen,
     resolve_server_url, upgrade_installed, write_integration_upgrade_entry,
     write_integration_upgrade_summary,
-};
-pub use managed_rg::{
-    ManagedRgArgumentError, ParsedRgArgs, files_options, parse_managed_rg_args, parse_rg_args,
-};
-pub use path_lookup::{write_path_lookup_result, write_path_lookup_with_terminals};
-pub use render::{
-    HelpTopicError, help_text, print_help, write_context_result, write_context_status,
-    write_context_status_with_options, write_context_with_options, write_file_paths,
-    write_index_incompatible_error, write_relationships, write_warning,
 };
 
 #[derive(Debug, Parser)]
@@ -101,8 +88,11 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum CommandLine {
-    /// Search indexed context or run managed ripgrep.
+    /// Search indexed context.
     Query(QueryArgs),
+    /// Forward the original arguments to embedded ripgrep before clap runs.
+    #[command(skip)]
+    Rg(Vec<OsString>),
     /// Show persisted incoming call sites for a symbol.
     Callers(RelationshipArgs),
     /// Show persisted outgoing call sites for a symbol.
@@ -359,23 +349,6 @@ pub enum McpToolset {
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
-pub enum ColorMode {
-    #[default]
-    Auto,
-    Always,
-    Never,
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
-pub enum PreviewMode {
-    None,
-    #[default]
-    Short,
-    Full,
-    Detail,
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
 pub enum RefreshMode {
     Background,
     Wait,
@@ -487,10 +460,10 @@ impl ScanArgs {
 pub struct QueryFileArgs {
     #[command(flatten)]
     pub scan: ScanArgs,
-    /// Include formats inferred from file names; rg mode uses its native type definitions.
+    /// Include formats inferred from indexed file names.
     #[arg(short = 't', long = "type", value_name = "FORMAT")]
     pub file_types: Vec<String>,
-    /// Exclude formats inferred from file names; rg mode uses its native type definitions.
+    /// Exclude formats inferred from indexed file names.
     #[arg(short = 'T', long = "type-not", value_name = "FORMAT")]
     pub excluded_file_types: Vec<String>,
     /// Include categories inferred from indexed file names.
@@ -507,49 +480,14 @@ impl QueryFileArgs {
         if scan.nested_git.is_some() {
             return Err(CliError::NestedGitRequiresIndex);
         }
-        if request.rg {
-            if !self.categories.is_empty() || !self.excluded_categories.is_empty() {
-                return Err(CliError::RgWithIndexedOptions);
-            }
-            // Keep the CLI's mixed -g/--iglob order before native parser rules.
-            let mut rules = scan
-                .glob_rules
-                .iter()
-                .map(|rule| RgGlob {
-                    pattern: rule.pattern.clone(),
-                    case_insensitive: rule.case_insensitive,
-                })
-                .collect::<Vec<_>>();
-            rules.append(&mut request.rg_options.glob_rules);
-            request.rg_options.glob_rules = rules;
-            request.file_types.extend(self.file_types.iter().cloned());
-            request
-                .excluded_file_types
-                .extend(self.excluded_file_types.iter().cloned());
-            if let Some(value) = scan.hidden {
-                request.hidden = value;
-            }
-            if let Some(value) = scan.no_ignore {
-                request.no_ignore = value;
-            }
-            if let Some(value) = scan.follow_symlinks {
-                request.follow = value;
-            }
-            request
-                .ignore_files
-                .extend(scan.ignore_files.iter().cloned());
-            request.max_depth = scan.max_depth.or(request.max_depth);
-            request.max_file_size_bytes = scan.max_file_size_bytes.or(request.max_file_size_bytes);
-        } else {
-            if scan.has_scan_options() {
-                return Err(CliError::IndexedScanOptions);
-            }
-            request.filter.globs.clone_from(&scan.glob_rules);
-            request.filter.included_formats = parse_formats(&self.file_types)?;
-            request.filter.excluded_formats = parse_formats(&self.excluded_file_types)?;
-            request.filter.categories = parse_categories(&self.categories)?;
-            request.filter.excluded_categories = parse_categories(&self.excluded_categories)?;
+        if scan.has_scan_options() {
+            return Err(CliError::IndexedScanOptions);
         }
+        request.filter.globs.clone_from(&scan.glob_rules);
+        request.filter.included_formats = parse_formats(&self.file_types)?;
+        request.filter.excluded_formats = parse_formats(&self.excluded_file_types)?;
+        request.filter.categories = parse_categories(&self.categories)?;
+        request.filter.excluded_categories = parse_categories(&self.excluded_categories)?;
         Ok(())
     }
 }
@@ -600,8 +538,6 @@ pub struct QueryArgs {
     pub mode: Option<ClientMode>,
     #[arg(long = "force-direct")]
     pub force_direct: bool,
-    #[arg(long)]
-    pub rg: bool,
     #[arg(long)]
     pub debug: bool,
     #[arg(long)]
@@ -710,6 +646,9 @@ pub struct IndexArgs {
     #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
     pub graph: Option<bool>,
     pub root: Option<PathBuf>,
+    /// Save the full workspace storage directory; later commands only need root.
+    #[arg(long, value_name = "DIR")]
+    pub index_dir: Option<PathBuf>,
     #[arg(long)]
     pub mode: Option<ClientMode>,
     #[arg(long)]
@@ -820,10 +759,7 @@ pub struct ServerStatusArgs {
 
 #[derive(Debug)]
 pub enum CliPlan {
-    Files {
-        request: Box<FilesOptions>,
-        null: bool,
-    },
+    Rg(Vec<OsString>),
     Relationships {
         direction: Direction,
         color: ColorMode,
@@ -863,26 +799,6 @@ pub enum CliPlan {
     Version,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
-pub struct OutputOptions {
-    pub debug: bool,
-    pub trace: bool,
-    pub preview: PreviewMode,
-    pub color: ColorMode,
-    pub workspace_status: WorkspaceStatus,
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum WorkspaceStatus {
-    /// Show the existing diagnostics and hit labels for shared renderers.
-    #[default]
-    Automatic,
-    /// Omit workspace freshness diagnostics and indexed hit status from CLI queries.
-    Hidden,
-    /// Report the workspace status even when the index is fresh.
-    Check,
-}
-
 #[derive(Debug)]
 pub enum IndexOperation {
     Build(Box<IndexOptions>),
@@ -901,19 +817,9 @@ pub enum ServerPlan {
 #[derive(Debug, Error)]
 pub enum CliError {
     #[error(
-        "--limit cannot be combined with --rg --files; use glob or type filters to narrow the file list"
-    )]
-    FilesWithLimit,
-    #[error(
         "zg requires text or --hybrid/--fts/--vector routes; use zg --help search for examples"
     )]
     MissingQuery,
-    #[error("--rg cannot be combined with --hybrid, --fts, --vector, or --fuse")]
-    RgWithIndexedRoutes,
-    #[error("--rg cannot be combined with indexed preview, trace, refresh, or symbol options")]
-    RgWithIndexedOptions,
-    #[error("--check-workspace applies only to indexed queries and cannot be combined with --rg")]
-    WorkspaceCheckWithRg,
     #[error(
         "filesystem scanning options apply to --index or --rg; use --index to change saved scanning settings"
     )]
@@ -948,8 +854,6 @@ pub enum CliError {
     InvalidModeEnvironment,
     #[error("--mcp-token-env requires --mcp-transport http")]
     InstallTokenRequiresHttp,
-    #[error(transparent)]
-    ManagedRg(#[from] ManagedRgArgumentError),
     #[error(transparent)]
     Config(#[from] zg_engine::EngineError),
 }
@@ -994,8 +898,10 @@ impl Cli {
         I: IntoIterator<Item = T>,
         T: Into<OsString> + Clone,
     {
-        let arguments = arguments.into_iter().map(Into::into).collect::<Vec<_>>();
-        let arguments = normalize_command(arguments)?;
+        parse_command(arguments.into_iter().map(Into::into).collect())
+    }
+
+    fn parse_normalized(arguments: Vec<OsString>) -> Result<Self, clap::Error> {
         let (arguments, literal_value_count) = normalize_query_argument_order(arguments);
         let command = arguments
             .get(1)
@@ -1048,9 +954,6 @@ impl Cli {
         let Some(CommandLine::Query(args)) = &self.command else {
             return None;
         };
-        if args.rg {
-            return None;
-        }
         let parts = args.positional_query_parts().collect::<Vec<_>>();
         if parts.len() < 2 || !parts.iter().any(|part| part.contains(char::is_whitespace)) {
             return None;
@@ -1073,6 +976,7 @@ impl Cli {
         match command {
             CommandLine::Callers(args) => relationship_plan(args, &current_dir, Direction::In),
             CommandLine::Callees(args) => relationship_plan(args, &current_dir, Direction::Out),
+            CommandLine::Rg(args) => Ok(CliPlan::Rg(args)),
             CommandLine::Query(args) => query_plan(args, current_dir),
             CommandLine::Index(args) => index_plan(args, &current_dir),
             CommandLine::Status(args) => Ok(CliPlan::Status {
@@ -1146,7 +1050,10 @@ pub fn compatibility_warning_for_args(arguments: &[OsString]) -> Option<String> 
     let parsed =
         Cli::try_parse_from(std::iter::once(OsString::from("zg")).chain(arguments.iter().cloned()));
     if let Ok(cli) = &parsed
-        && !matches!(&cli.command, Some(CommandLine::Query(_)))
+        && !matches!(
+            &cli.command,
+            Some(CommandLine::Query(_) | CommandLine::Rg(_))
+        )
     {
         return None;
     }
@@ -1156,13 +1063,12 @@ pub fn compatibility_warning_for_args(arguments: &[OsString]) -> Option<String> 
             let Some(CommandLine::Query(args)) = cli.command else {
                 return None;
             };
-            validate_query(&args, resolve_query_mode(&args).ok()?).ok()?;
-            // Managed-rg positional arguments include paths, not additional search words.
-            (!args.rg).then(|| {
+            validate_query(&args, resolve_client_mode(args.mode).ok()?).ok()?;
+            Some(
                 args.positional_query_parts()
                     .map(str::to_owned)
-                    .collect::<Vec<_>>()
-            })
+                    .collect::<Vec<_>>(),
+            )
         })
         .unwrap_or_else(|| vec![first.to_owned()]);
     let text = parts.join(" ");
@@ -1204,6 +1110,7 @@ fn management_option_with_value(text: &str) -> bool {
     matches!(
         text,
         "--embedding"
+            | "--index-dir"
             | "--fts-lang"
             | "--fts-tokenizer"
             | "--fts-filter"
@@ -1226,9 +1133,9 @@ fn management_option_with_value(text: &str) -> bool {
     )
 }
 
-fn normalize_command(mut arguments: Vec<OsString>) -> Result<Vec<OsString>, clap::Error> {
+fn parse_command(mut arguments: Vec<OsString>) -> Result<Cli, clap::Error> {
     let Some(first) = arguments.get(1).cloned() else {
-        return Ok(arguments);
+        return Cli::parse_normalized(arguments);
     };
     match first.to_str() {
         Some("-h" | "--help") => {
@@ -1239,7 +1146,7 @@ fn normalize_command(mut arguments: Vec<OsString>) -> Result<Vec<OsString>, clap
                 ));
             }
             arguments[1] = "help".into();
-            return Ok(arguments);
+            return Cli::parse_normalized(arguments);
         }
         Some(value) if value.starts_with("--help=") => {
             let topic = &value[7..];
@@ -1251,7 +1158,7 @@ fn normalize_command(mut arguments: Vec<OsString>) -> Result<Vec<OsString>, clap
             }
             arguments[1] = "help".into();
             arguments.push(topic.into());
-            return Ok(arguments);
+            return Cli::parse_normalized(arguments);
         }
         Some("-v" | "--version") => {
             if arguments.len() != 2 {
@@ -1261,10 +1168,27 @@ fn normalize_command(mut arguments: Vec<OsString>) -> Result<Vec<OsString>, clap
                 ));
             }
             arguments[1] = "version".into();
-            return Ok(arguments);
+            return Cli::parse_normalized(arguments);
         }
         _ => {}
     }
+    route_arguments(arguments)
+}
+
+// Only consult the native flag table when looking for a possible --rg route.
+// Indexed queries retain the managed dialect's option and literal handling.
+fn prefix_option_with_value(arg: &str, has_rg: bool) -> bool {
+    query_option_with_value(arg)
+        || management_option_with_value(arg)
+        || if has_rg {
+            ripgrep::takes_separate_value(arg)
+        } else {
+            zg_app::managed_rg_takes_separate_value(arg)
+        }
+}
+
+fn route_arguments(mut arguments: Vec<OsString>) -> Result<Cli, clap::Error> {
+    let has_rg = arguments[1..].iter().any(|arg| arg == "--rg");
     let mut action = None;
     let mut help_requested = false;
     let mut positional_indices = Vec::new();
@@ -1274,6 +1198,15 @@ fn normalize_command(mut arguments: Vec<OsString>) -> Result<Vec<OsString>, clap
         if argument == OsStr::new("--") {
             positional_indices.extend(index + 1..arguments.len());
             break;
+        }
+        // The prefix follows zg's option-anywhere grammar. Everything after
+        // --rg belongs to ripgrep, including literal flags, paths and --.
+        if argument == "--rg" && action.is_none() && !help_requested {
+            arguments.remove(index);
+            arguments.remove(0);
+            return Ok(Cli {
+                command: Some(CommandLine::Rg(arguments)),
+            });
         }
         if let Some(command) = action_for_flag(argument)
             && action.replace((index, command)).is_some()
@@ -1295,14 +1228,7 @@ fn normalize_command(mut arguments: Vec<OsString>) -> Result<Vec<OsString>, clap
         if !text.starts_with('-') || text == "-" {
             positional_indices.push(index);
         }
-        index += if query_option_with_value(&text)
-            || managed_rg::takes_separate_value(&text)
-            || management_option_with_value(&text)
-        {
-            2
-        } else {
-            1
-        };
+        index += 1 + usize::from(prefix_option_with_value(&text, has_rg));
     }
     validate_index_concurrency_scope(index_concurrency_requested, action)?;
     if help_requested {
@@ -1324,7 +1250,7 @@ fn normalize_command(mut arguments: Vec<OsString>) -> Result<Vec<OsString>, clap
         };
         arguments.insert(1, command.into());
     }
-    Ok(arguments)
+    Cli::parse_normalized(arguments)
 }
 
 fn positional_help_topic<'a>(
@@ -1378,7 +1304,7 @@ fn normalize_query_argument_order(arguments: Vec<OsString>) -> (Vec<OsString>, u
             }
         } else {
             values.push(argument.clone());
-            if managed_rg::takes_separate_value(&text)
+            if zg_app::managed_rg_takes_separate_value(&text)
                 && let Some(value) = arguments.get(index + 1)
             {
                 values.push(value.clone());
@@ -1402,7 +1328,6 @@ fn query_option_without_value(value: &str) -> bool {
     matches!(
         value,
         "--force-direct"
-            | "--rg"
             | "--debug"
             | "--trace"
             | "--fuse"
@@ -1513,14 +1438,6 @@ fn resolve_client_mode(explicit: Option<ClientMode>) -> Result<ClientMode, CliEr
     }
 }
 
-fn resolve_query_mode(args: &QueryArgs) -> Result<ClientMode, CliError> {
-    if args.rg {
-        Ok(ClientMode::Direct)
-    } else {
-        resolve_client_mode(args.mode)
-    }
-}
-
 fn context_refresh_policy(
     mode: ClientMode,
     refresh: Option<RefreshMode>,
@@ -1539,53 +1456,19 @@ fn context_refresh_policy(
 }
 
 fn validate_query(args: &QueryArgs, mode: ClientMode) -> Result<(), CliError> {
-    if args.check_workspace && args.rg {
-        return Err(CliError::WorkspaceCheckWithRg);
-    }
     if args.force_direct && mode != ClientMode::Direct {
         return Err(CliError::ForceDirectMode);
     }
-    if args.rg
-        && (!args.hybrid_queries.is_empty()
-            || !args.fts.is_empty()
-            || !args.vector.is_empty()
-            || args.fuse)
-    {
-        return Err(CliError::RgWithIndexedRoutes);
-    }
-    if args.rg
-        && (args.preview.is_some()
-            || args.trace
-            || args.refresh.is_some()
-            || args.prefer_symbol
-            || !args.symbol_types.is_empty())
-    {
-        return Err(CliError::RgWithIndexedOptions);
-    }
     let values = &args.values[..args.values.len() - args.literal_value_count];
-    let mut index = 0;
-    while let Some(value) = values.get(index) {
-        if value == "--human" {
-            return Err(CliError::RemovedHuman);
-        }
-        if value == "--compact" {
-            return Err(CliError::RemovedCompact);
-        }
-        index += if args.rg && managed_rg::takes_separate_value(value) {
-            2
-        } else {
-            1
-        };
-    }
-    if !args.rg {
-        if values.iter().any(|value| value == "--json") {
-            return Err(CliError::RemovedJson);
-        }
-        if let Some(option) = values
-            .iter()
-            .find(|value| value.starts_with('-') && *value != "-")
-        {
-            return Err(CliError::UnknownQueryOption(option.clone()));
+    for value in values {
+        match value.as_str() {
+            "--human" => return Err(CliError::RemovedHuman),
+            "--compact" => return Err(CliError::RemovedCompact),
+            "--json" => return Err(CliError::RemovedJson),
+            _ if value.starts_with('-') && value != "-" => {
+                return Err(CliError::UnknownQueryOption(value.clone()));
+            }
+            _ => {}
         }
     }
     Ok(())
@@ -1614,63 +1497,50 @@ fn relationship_plan(
     })
 }
 
-fn query_plan(mut args: QueryArgs, current_dir: PathBuf) -> Result<CliPlan, CliError> {
-    let mode = resolve_query_mode(&args)?;
+fn query_plan(args: QueryArgs, current_dir: PathBuf) -> Result<CliPlan, CliError> {
+    let mode = resolve_client_mode(args.mode)?;
     validate_query(&args, mode)?;
     let path_lookup = uses_path_lookup(&args);
     let home = args.home.clone();
     let output = args.output_options();
-    let mut files = false;
-    let mut null = false;
-    let mut request = if args.rg {
-        if args.literal_value_count > 0 {
-            args.values
-                .insert(args.values.len() - args.literal_value_count, "--".into());
-        }
-        let parsed = managed_rg::parse_rg_args(&args.values, true)?;
-        files = parsed.files;
-        null = parsed.null;
-        parsed.request
-    } else {
-        let positional_query = args.positional_query_parts().collect::<Vec<_>>().join(" ");
-        let queries = std::iter::once(positional_query)
-            .chain(args.hybrid_queries)
-            .map(|query| query.trim().to_owned())
-            .filter(|query| !query.is_empty())
-            .collect::<Vec<_>>();
-        let routes = args
-            .fts
-            .into_iter()
-            .map(|query| ContextRoute {
-                mode: ContextRouteMode::Fts,
-                query,
-            })
-            .chain(args.vector.into_iter().map(|query| ContextRoute {
-                mode: ContextRouteMode::Vector,
-                query,
-            }))
-            .collect::<Vec<_>>();
-        if queries.is_empty() && routes.is_empty() {
-            return Err(CliError::MissingQuery);
-        }
-        ContextOptions {
-            queries,
-            routes,
-            fuse: args.fuse,
-            limit: args.limit,
-            refresh: Some(context_refresh_policy(mode, args.refresh)),
-            auto_update: !matches!(args.refresh, Some(RefreshMode::Off))
-                && (mode != ClientMode::Direct || matches!(args.refresh, Some(RefreshMode::Wait))),
-            trace: args.trace,
-            prefer_symbol: args.prefer_symbol,
-            filter: QueryFilter {
-                symbol_types: args.symbol_types.into_iter().map(Into::into).collect(),
-                modified_after_epoch_ms: args.modified_after,
-                modified_before_epoch_ms: args.modified_before,
-                ..QueryFilter::default()
-            },
-            ..ContextOptions::default()
-        }
+    let positional_query = args.positional_query_parts().collect::<Vec<_>>().join(" ");
+    let queries = std::iter::once(positional_query)
+        .chain(args.hybrid_queries)
+        .map(|query| query.trim().to_owned())
+        .filter(|query| !query.is_empty())
+        .collect::<Vec<_>>();
+    let routes = args
+        .fts
+        .into_iter()
+        .map(|query| ContextRoute {
+            mode: ContextRouteMode::Fts,
+            query,
+        })
+        .chain(args.vector.into_iter().map(|query| ContextRoute {
+            mode: ContextRouteMode::Vector,
+            query,
+        }))
+        .collect::<Vec<_>>();
+    if queries.is_empty() && routes.is_empty() {
+        return Err(CliError::MissingQuery);
+    }
+    let mut request = ContextOptions {
+        queries,
+        routes,
+        fuse: args.fuse,
+        limit: args.limit,
+        refresh: Some(context_refresh_policy(mode, args.refresh)),
+        auto_update: !matches!(args.refresh, Some(RefreshMode::Off))
+            && (mode != ClientMode::Direct || matches!(args.refresh, Some(RefreshMode::Wait))),
+        trace: args.trace,
+        prefer_symbol: args.prefer_symbol,
+        filter: QueryFilter {
+            symbol_types: args.symbol_types.into_iter().map(Into::into).collect(),
+            modified_after_epoch_ms: args.modified_after,
+            modified_before_epoch_ms: args.modified_before,
+            ..QueryFilter::default()
+        },
+        ..ContextOptions::default()
     };
     request.allow_remote = args.allow_remote;
     request.api_key = args.api_key;
@@ -1678,11 +1548,6 @@ fn query_plan(mut args: QueryArgs, current_dir: PathBuf) -> Result<CliPlan, CliE
     request.model_cache = args
         .model_cache
         .map(|path| resolve_from(&current_dir, Some(&path)));
-    request.limit = args.limit;
-    if request.rg {
-        request.rg_options.modified_after_epoch_ms = args.modified_after;
-        request.rg_options.modified_before_epoch_ms = args.modified_before;
-    }
     if args
         .modified_after
         .zip(args.modified_before)
@@ -1692,20 +1557,6 @@ fn query_plan(mut args: QueryArgs, current_dir: PathBuf) -> Result<CliPlan, CliE
     }
     request.root = Some(current_dir);
     args.files.apply_context(&mut request)?;
-    request.ignore_files = request
-        .ignore_files
-        .into_iter()
-        .map(|path| resolve_from(request.root.as_deref().expect("query root"), Some(&path)))
-        .collect();
-    if files {
-        if args.limit.is_some() {
-            return Err(CliError::FilesWithLimit);
-        }
-        return Ok(CliPlan::Files {
-            request: Box::new(managed_rg::files_options(request)),
-            null,
-        });
-    }
     Ok(CliPlan::Query {
         mode,
         home,
@@ -1717,8 +1568,7 @@ fn query_plan(mut args: QueryArgs, current_dir: PathBuf) -> Result<CliPlan, CliE
 }
 
 fn uses_path_lookup(args: &QueryArgs) -> bool {
-    !args.rg
-        && args.hybrid_queries.is_empty()
+    args.hybrid_queries.is_empty()
         && args.fts.is_empty()
         && args.vector.is_empty()
         && !args.fuse
@@ -1758,6 +1608,7 @@ fn index_plan(mut args: IndexArgs, current_dir: &Path) -> Result<CliPlan, CliErr
     };
     if args.drop {
         if args.rebuild
+            || args.index_dir.is_some()
             || args.graph.is_some()
             || args.no_auto_code_filter
             || args.reset_paths
@@ -1812,6 +1663,10 @@ fn index_plan(mut args: IndexArgs, current_dir: &Path) -> Result<CliPlan, CliErr
         home,
         operation: IndexOperation::Build(Box::new(IndexOptions {
             root: Some(root),
+            index_dir: args
+                .index_dir
+                .as_deref()
+                .map(|path| resolve_from(current_dir, Some(path))),
             rebuild: args.rebuild,
             graph_indexing: args.graph,
             fts: args.fts.into_update()?,
@@ -1933,63 +1788,11 @@ fn parse_non_negative_usize(value: &str) -> Result<usize, String> {
         .map_err(|_| "requires a non-negative integer".to_owned())
 }
 
-/// Parses the TS CLI's integer byte sizes and binary K/M/G/T suffixes.
-///
-/// # Errors
-///
-/// Returns an error for malformed or overflowing values.
-pub fn parse_byte_size(value: &str) -> Result<u64, String> {
-    let normalized = value.trim();
-    let split = normalized
-        .char_indices()
-        .find(|(_, character)| !character.is_ascii_digit())
-        .map_or(normalized.len(), |(index, _)| index);
-    let (amount, suffix) = normalized.split_at(split);
-    let amount = u64::from_str(amount)
-        .map_err(|_| "requires bytes or an integer K/M/G/T size".to_owned())?;
-    let multiplier = match suffix.to_ascii_uppercase().as_str() {
-        "" => 1,
-        "K" => 1024,
-        "M" => 1024_u64.pow(2),
-        "G" => 1024_u64.pow(3),
-        "T" => 1024_u64.pow(4),
-        _ => return Err("requires bytes or an integer K/M/G/T size".to_owned()),
-    };
-    amount
-        .checked_mul(multiplier)
-        .ok_or_else(|| "size is too large".to_owned())
-}
-
-/// Parses epoch milliseconds, local `YYYY-MM-DD`, or RFC 3339 timestamps.
-///
-/// # Errors
-///
-/// Returns an error when the value is not a supported time representation.
-pub fn parse_modified_time(value: &str) -> Result<u64, String> {
-    if value.chars().all(|character| character.is_ascii_digit()) {
-        return value
-            .parse()
-            .map_err(|_| "requires epoch milliseconds or a parseable date".to_owned());
-    }
-    if let Ok(date) = NaiveDate::parse_from_str(value, "%Y-%m-%d") {
-        let local = date
-            .and_hms_opt(0, 0, 0)
-            .and_then(|time| Local.from_local_datetime(&time).single())
-            .ok_or_else(|| "requires epoch milliseconds or a parseable date".to_owned())?;
-        return u64::try_from(local.timestamp_millis())
-            .map_err(|_| "requires epoch milliseconds or a parseable date".to_owned());
-    }
-    let parsed = DateTime::parse_from_rfc3339(value)
-        .map_err(|_| "requires epoch milliseconds or a parseable date".to_owned())?;
-    u64::try_from(parsed.timestamp_millis())
-        .map_err(|_| "requires epoch milliseconds or a parseable date".to_owned())
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
         Cli, CliError, CliPlan, CommandLine, ConfigAction, ConfigArgs, FileFormat, FtsAction,
-        IndexOperation, QueryFilter, parse_byte_size, parse_modified_time,
+        IndexOperation, parse_byte_size, parse_modified_time,
     };
     use std::{ffi::OsString, path::PathBuf};
 
@@ -2000,79 +1803,94 @@ mod tests {
             .expect("plan")
     }
 
+    fn assert_forwarded(arguments: &[&str]) {
+        let CliPlan::Rg(actual) = plan(arguments) else {
+            panic!("expected a native rg command for {arguments:?}")
+        };
+        let mut expected: Vec<OsString> = arguments[1..].iter().map(OsString::from).collect();
+        expected.remove(
+            expected
+                .iter()
+                .position(|arg| arg == "--rg")
+                .expect("rg flag"),
+        );
+        assert_eq!(actual, expected, "{arguments:?}");
+    }
+
     #[test]
-    fn managed_files_plan_uses_all_positionals_as_inputs_and_preserves_filters() {
-        for arguments in [
+    fn rg_preserves_modes_patterns_paths_and_discovery_options() {
+        for mode in ["direct", "server", "auto"] {
+            assert_forwarded(&[
+                "zg", "--mode", mode, "--rg", "--rev", "HEAD~1", "-F", "-i", "foo.rs", "src",
+            ]);
+        }
+        for args in [
+            vec!["zg", "--rg", "-e", "--rev", "--rev=main"],
+            vec!["zg", "--rg", "--", "--rev"],
+            vec!["zg", "--rg", "auth.ts"],
             vec!["zg", "--rg", "--files"],
             vec!["zg", "--files", "--rg"],
             vec!["zg", "--rg", "--files", "--null"],
-        ] {
-            let CliPlan::Files { request, null } = plan(&arguments) else {
-                panic!("file discovery plan")
-            };
-            assert!(request.paths.is_empty());
-            assert_eq!(null, arguments.contains(&"--null"));
-        }
-        let CliPlan::Files { request, null } = plan(&[
-            "zg",
-            "--iglob",
-            "*.TS",
-            "--rg",
-            "--files",
-            "src",
-            "docs",
-            "-g",
-            "!*.test.ts",
-            "-t",
-            "ts",
-            "--hidden",
-            "-0",
-            "--max-depth",
-            "2",
-        ]) else {
-            panic!("file discovery plan")
-        };
-        assert!(null);
-        assert_eq!(request.paths, [PathBuf::from("src"), PathBuf::from("docs")]);
-        assert_eq!(request.file_types, ["ts"]);
-        assert!(request.hidden);
-        assert_eq!(request.max_depth, Some(2));
-        assert_eq!(request.globs.len(), 2);
-        assert_eq!(request.globs[0].pattern, "*.TS");
-        assert!(request.globs[0].case_insensitive);
-        assert_eq!(request.globs[1].pattern, "!*.test.ts");
-        assert!(!request.globs[1].case_insensitive);
-    }
-
-    #[test]
-    fn managed_files_rejects_search_limits_and_requires_explicit_rg_mode() {
-        for arguments in [
-            vec!["zg", "--files"],
-            vec!["zg", "--rg", "--files", "--limit", "1"],
             vec!["zg", "--rg", "--null", "needle"],
-            vec!["zg", "--rg", "--files", "--hybrid", "query"],
-            vec!["zg", "--rg", "--files", "--refresh", "wait"],
-            vec!["zg", "--rg", "--files", "--check-workspace"],
-            vec!["zg", "--rg", "--files", "--json"],
-            vec!["zg", "--rg", "--files=true"],
+            vec!["zg", "--rg", "-e", "server", "--help"],
+            vec![
+                "zg",
+                "--iglob",
+                "*.TS",
+                "--rg",
+                "--files",
+                "src",
+                "docs",
+                "-g",
+                "!*.test.ts",
+                "-t",
+                "ts",
+                "--hidden",
+                "-0",
+                "--max-depth",
+                "2",
+            ],
         ] {
-            assert!(
-                Cli::try_parse_from(arguments.clone())
-                    .expect("query syntax")
-                    .into_plan(std::env::temp_dir())
-                    .is_err(),
-                "{arguments:?}"
-            );
+            assert_forwarded(&args);
         }
     }
 
     #[test]
-    fn workspace_checks_reject_rg_queries() {
-        let error = Cli::try_parse_from(["zg", "--check-workspace", "--rg", "needle"])
-            .expect("query syntax")
-            .into_plan(std::env::temp_dir())
-            .expect_err("unsupported workspace check");
-        assert!(matches!(error, CliError::WorkspaceCheckWithRg));
+    fn rg_prefix_preserves_native_option_values() {
+        assert_forwarded(&["zg", "-r", "--help", "--rg", "needle"]);
+        assert_forwarded(&["zg", "-Fr", "--index", "--rg", "needle"]);
+        assert_forwarded(&["zg", "-Fre", "--rg", "needle"]);
+        let CliPlan::Rg(args) = plan(&["zg", "-e", "--rg", "--replace", "--help", "--rg"]) else {
+            panic!("second --rg selects the native route");
+        };
+        assert_eq!(
+            args,
+            ["-e", "--rg", "--replace", "--help"].map(OsString::from)
+        );
+    }
+
+    #[test]
+    fn rg_is_only_a_route_when_used_as_a_flag() {
+        for args in [
+            vec!["zg", "--", "--rg"],
+            vec!["zg", "--fts", "--rg", "query"],
+            vec!["zg", "--index", "--rg"],
+            vec!["zg", "-e", "--rg", "src"],
+            vec!["zg", "--glob", "--rg", "src"],
+        ] {
+            if let Ok(cli) = Cli::try_parse_from(&args) {
+                assert!(!matches!(cli.command, Some(CommandLine::Rg(_))), "{args:?}");
+            }
+        }
+        for args in [
+            vec!["zg", "--rev", "HEAD", "needle"],
+            vec!["zg", "--index", "--rev", "HEAD"],
+            vec!["zg", "--files"],
+        ] {
+            if let Ok(cli) = Cli::try_parse_from(&args) {
+                assert!(cli.into_plan(std::env::temp_dir()).is_err(), "{args:?}");
+            }
+        }
     }
 
     #[test]
@@ -2107,7 +1925,6 @@ mod tests {
             vec!["zg", "auth.ts", "--refresh", "wait"],
             vec!["zg", "auth.ts", "--mode", "direct", "--check-workspace"],
             vec!["zg", "auth.ts", "--symbol-type", "function"],
-            vec!["zg", "--rg", "auth.ts"],
         ] {
             let CliPlan::Query { path_lookup, .. } = plan(&args) else {
                 panic!("query plan");
@@ -2196,11 +2013,7 @@ mod tests {
             request.queries,
             ["query --index --status --help --human --json -v"]
         );
-        let CliPlan::Query { request, .. } = plan(&["zg", "--rg", "--", "--index"]) else {
-            panic!("literal rg")
-        };
-        assert!(request.rg);
-        assert_eq!(request.query.as_deref(), Some("--index"));
+        assert_forwarded(&["zg", "--rg", "--", "--index"]);
     }
 
     #[test]
@@ -2221,7 +2034,6 @@ mod tests {
             vec!["zg", "--no-color", "needle"],
             vec!["zg", "needle", "--no-color"],
             vec!["zg", "needle", "--no-color=true"],
-            vec!["zg", "--rg", "needle", "--no-color"],
             vec!["zg", "--index", "--no-color"],
             vec!["zg", "--status", "--no-color"],
             vec!["zg", "--auth", "status", "--no-color"],
@@ -2234,20 +2046,12 @@ mod tests {
             );
             assert!(error.to_string().contains("--no-color"), "{error}");
         }
-        for arguments in [
-            vec!["zg", "--", "--no-color"],
-            vec!["zg", "--rg", "--", "--no-color"],
-            vec!["zg", "--rg", "-e", "--no-color"],
-        ] {
-            let CliPlan::Query { request, .. } = plan(&arguments) else {
-                panic!("literal color alias query");
-            };
-            if let Some(query) = &request.query {
-                assert_eq!(query, "--no-color", "{arguments:?}");
-            } else {
-                assert_eq!(request.queries, ["--no-color"], "{arguments:?}");
-            }
-        }
+        let CliPlan::Query { request, .. } = plan(&["zg", "--", "--no-color"]) else {
+            panic!("literal color alias query");
+        };
+        assert_eq!(request.queries, ["--no-color"]);
+        assert_forwarded(&["zg", "--rg", "--", "--no-color"]);
+        assert_forwarded(&["zg", "--rg", "-e", "--no-color"]);
     }
 
     #[test]
@@ -2300,14 +2104,7 @@ mod tests {
                 "--compact",
                 "--no-color",
             ] {
-                let CliPlan::Query {
-                    request, output, ..
-                } = plan(&["zg", "--rg", option, pattern])
-                else {
-                    panic!("regexp values must remain search input")
-                };
-                assert_eq!(request.queries, [pattern]);
-                assert_eq!(output.preview, super::PreviewMode::Short);
+                assert_forwarded(&["zg", "--rg", option, pattern]);
             }
         }
     }
@@ -2316,27 +2113,11 @@ mod tests {
     fn rg_separator_pattern_does_not_hide_following_options_or_literal_paths() {
         for option in ["-e", "-Fe", "--regexp"] {
             for literal_path in [false, true] {
-                let mut arguments = vec!["zg", "--rg", option, "--", "--limit", "3"];
+                let mut arguments = vec!["zg", "--rg", option, "--", "-m", "3"];
                 if literal_path {
                     arguments.extend(["--", "--human"]);
                 }
-                let CliPlan::Query {
-                    request, output, ..
-                } = plan(&arguments)
-                else {
-                    panic!("separator pattern must remain search input")
-                };
-                assert_eq!(request.queries, ["--"]);
-                assert_eq!(request.limit, Some(3));
-                assert_eq!(output.preview, super::PreviewMode::Short);
-                assert_eq!(
-                    request.rg_paths,
-                    if literal_path {
-                        vec![PathBuf::from("--human")]
-                    } else {
-                        vec![]
-                    }
-                );
+                assert_forwarded(&arguments);
             }
         }
     }
@@ -2529,25 +2310,18 @@ mod tests {
             };
             assert_eq!(output.preview, preview);
         }
-        for arguments in [["zg", "needle", "--compact"], ["zg", "--rg", "--compact"]] {
-            assert!(matches!(
-                Cli::try_parse_from(arguments)
-                    .expect("parse")
-                    .into_plan(std::env::temp_dir()),
-                Err(super::CliError::RemovedCompact)
-            ));
-        }
-        for arguments in [
-            vec!["zg", "needle", "--human"],
-            vec!["zg", "--rg", "--human", "needle"],
-        ] {
-            assert!(matches!(
-                Cli::try_parse_from(arguments)
-                    .expect("parse")
-                    .into_plan(std::env::temp_dir()),
-                Err(super::CliError::RemovedHuman)
-            ));
-        }
+        assert!(matches!(
+            Cli::try_parse_from(["zg", "needle", "--compact"])
+                .expect("parse")
+                .into_plan(std::env::temp_dir()),
+            Err(super::CliError::RemovedCompact)
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["zg", "needle", "--human"])
+                .expect("parse")
+                .into_plan(std::env::temp_dir()),
+            Err(super::CliError::RemovedHuman)
+        ));
     }
 
     #[test]
@@ -2620,7 +2394,6 @@ mod tests {
             vec!["zg", "query", "--help"],
             vec!["zg", "--mode", "server", "--help"],
             vec!["zg", "--mode=server", "--help"],
-            vec!["zg", "--rg", "-e", "server", "--help"],
             vec!["zg", "--glob", "server", "--help"],
             vec!["zg", "server", "--help", "--", "timeout"],
             vec!["zg", "server", "timeout", "-h"],
@@ -3191,36 +2964,23 @@ mod tests {
 
     #[test]
     fn modification_bounds_belong_to_the_selected_query_mode() {
-        for rg in [false, true] {
-            let mut args = vec![
-                "zg",
-                "--modified-after",
-                "1000",
-                "--modified-before",
-                "2000",
-            ];
-            if rg {
-                args.push("--rg");
-            }
-            args.push("needle");
-            let CliPlan::Query { request, .. } = Cli::try_parse_from(args)
-                .expect("query syntax")
-                .into_plan(PathBuf::from("/workspace"))
-                .expect("query plan")
-            else {
-                panic!("query");
-            };
-            if rg {
-                assert_eq!(request.filter, QueryFilter::default());
-                assert_eq!(request.rg_options.modified_after_epoch_ms, Some(1000));
-                assert_eq!(request.rg_options.modified_before_epoch_ms, Some(2000));
-            } else {
-                assert_eq!(request.filter.modified_after_epoch_ms, Some(1000));
-                assert_eq!(request.filter.modified_before_epoch_ms, Some(2000));
-                assert_eq!(request.rg_options.modified_after_epoch_ms, None);
-                assert_eq!(request.rg_options.modified_before_epoch_ms, None);
-            }
-        }
+        let mut args = vec![
+            "zg",
+            "--modified-after",
+            "1000",
+            "--modified-before",
+            "2000",
+            "needle",
+        ];
+        let CliPlan::Query { request, .. } = plan(&args) else {
+            panic!("query");
+        };
+        assert_eq!(request.filter.modified_after_epoch_ms, Some(1000));
+        assert_eq!(request.filter.modified_before_epoch_ms, Some(2000));
+        assert_eq!(request.rg_options.modified_after_epoch_ms, None);
+        assert_eq!(request.rg_options.modified_before_epoch_ms, None);
+        args.insert(5, "--rg");
+        assert_forwarded(&args);
     }
 
     #[test]
@@ -3246,7 +3006,7 @@ mod tests {
         }
         for args in [
             vec!["zg", "needle", "--nested-git"],
-            vec!["zg", "--rg", "needle", "--nested-git=false"],
+            vec!["zg", "needle", "--nested-git=false"],
         ] {
             assert!(matches!(
                 Cli::try_parse_from(args)
@@ -3469,20 +3229,17 @@ mod tests {
                     .is_err()
             );
         }
-        for query in [vec!["query"], vec!["--rg", "query"]] {
-            for (option, value) in [
-                ("--fts-lang", "ru"),
-                ("--fts-tokenizer", "standard"),
-                ("--fts-filter", ""),
-                ("--fts-extra-params", "{}"),
-            ] {
-                let error =
-                    Cli::try_parse_from([vec!["zg"], query.clone(), vec![option, value]].concat())
-                        .expect("query arguments")
-                        .into_plan(std::env::current_dir().expect("working directory"))
-                        .expect_err("index options cannot change query analysis");
-                assert!(error.to_string().contains(option), "{error}");
-            }
+        for (option, value) in [
+            ("--fts-lang", "ru"),
+            ("--fts-tokenizer", "standard"),
+            ("--fts-filter", ""),
+            ("--fts-extra-params", "{}"),
+        ] {
+            let error = Cli::try_parse_from(["zg", "query", option, value])
+                .expect("query arguments")
+                .into_plan(std::env::current_dir().expect("working directory"))
+                .expect_err("index options cannot change query analysis");
+            assert!(error.to_string().contains(option), "{error}");
         }
     }
 
@@ -3527,7 +3284,6 @@ mod tests {
             vec!["--query"],
             vec!["--vector", "needle"],
             vec!["--refresh", "wait", "needle"],
-            vec!["--rg", "needle"],
             vec!["--status"],
             vec!["--server", "on"],
             vec!["--config", "model", "set"],
@@ -3591,24 +3347,15 @@ mod tests {
                 assert_eq!(error.kind(), clap::error::ErrorKind::UnknownArgument);
             }
         }
-        for command in [vec!["query"], vec!["--rg", "query"]] {
-            for option in [
-                "--index-embedding-concurrency",
-                "--index-embedding-concurrency=4",
-            ] {
-                let args = [vec!["zg"], command.clone(), vec![option]].concat();
-                let error = Cli::try_parse_from(args)
-                    .expect("query arguments")
-                    .into_plan(PathBuf::from("/workspace"))
-                    .expect_err("unknown query option");
-                let message = error.to_string();
-                assert!(message.contains(option), "{message}");
-                assert!(
-                    message.starts_with("unknown option:")
-                        || message.starts_with("unsupported --rg option:"),
-                    "{message}"
-                );
-            }
+        for option in [
+            "--index-embedding-concurrency",
+            "--index-embedding-concurrency=4",
+        ] {
+            let error = Cli::try_parse_from(["zg", "query", option])
+                .expect("query arguments")
+                .into_plan(PathBuf::from("/workspace"))
+                .expect_err("unknown query option");
+            assert_eq!(error.to_string(), format!("unknown option: {option}"));
         }
     }
 
@@ -3616,7 +3363,7 @@ mod tests {
     fn embedding_concurrency_spelling_is_allowed_as_literal_search_text() {
         for option in ["--embedding-concurrency", "--index-embedding-concurrency"] {
             assert!(Cli::try_parse_from(["zg", "--", option]).is_ok());
-            assert!(Cli::try_parse_from(["zg", "--rg", "-e", option]).is_ok());
+            assert_forwarded(&["zg", "--rg", "-e", option]);
         }
     }
 
@@ -3944,9 +3691,7 @@ mod tests {
 
     #[test]
     fn parses_managed_rg_short_groups() {
-        let cli = Cli::try_parse_from([
-            "zg",
-            "--rg",
+        let args = [
             "-nHFiwSsuvxUL",
             "-einline",
             "-g*.js",
@@ -3958,13 +3703,9 @@ mod tests {
             "3",
             "-C4",
             "needle",
-        ])
-        .expect("CLI should collect rg args");
-        let CliPlan::Query { request, .. } =
-            cli.into_plan(PathBuf::from("/workspace")).expect("rg plan")
-        else {
-            panic!("query")
-        };
+        ];
+        assert_forwarded(&[&["zg", "--rg"][..], &args].concat());
+        let request = zg_app::parse_managed_rg_args(&args.map(String::from)).expect("managed rg");
         assert!(request.rg);
         assert_eq!(request.queries, ["inline"]);
         assert_eq!(request.rg_options.before_context, 4);

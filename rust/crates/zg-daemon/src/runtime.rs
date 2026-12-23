@@ -400,7 +400,10 @@ fn has_loopback_host(headers: &HeaderMap) -> bool {
         .get(HOST)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse::<Authority>().ok())
-        .is_some_and(|authority| matches!(authority.host(), "localhost" | "127.0.0.1" | "::1"))
+        .is_some_and(|authority| {
+            let host = authority.host();
+            host.eq_ignore_ascii_case("localhost") || matches!(host, "127.0.0.1" | "[::1]" | "::1")
+        })
 }
 
 fn valid_shutdown_origin(headers: &HeaderMap, listen_port: u16) -> bool {
@@ -462,9 +465,10 @@ fn parse_loopback_origin(value: &str) -> Option<LoopbackOrigin> {
     } else {
         return None;
     };
-    let has_explicit_port = authority_text
-        .rfind(':')
-        .is_some_and(|colon| !authority_text[colon..].starts_with("::"));
+    let has_explicit_port = authority_text.rsplit_once(']').map_or_else(
+        || authority_text.contains(':'),
+        |(_, rest)| rest.starts_with(':'),
+    );
     let port = match authority.port() {
         Some(port) => port.as_str().parse::<u16>().ok()?,
         None if has_explicit_port => return None,
@@ -535,6 +539,8 @@ mod tests {
             ("127.0.0.1:7999", Vec::new(), 7999),
             ("127.0.0.1:7999", vec!["http://127.0.0.1:7999"], 7999),
             ("[::1]:7999", vec!["http://[::1]:7999"], 7999),
+            ("[::1]", Vec::new(), 80),
+            ("[::1]", vec!["http://[::1]"], 80),
             ("LOCALHOST:7999", vec!["HTTP://LOCALHOST:7999"], 7999),
             ("localhost:80", Vec::new(), 80),
             ("localhost:80", vec!["http://localhost:80"], 80),
@@ -572,6 +578,8 @@ mod tests {
             ("localhost:bogus", None, 80),
             ("localhost:99999", None, 80),
             ("127.0.0.1:bogus", None, 80),
+            ("[::1]:bogus", None, 80),
+            ("[::1]:", None, 80),
             // Invalid explicit port in Origin must be rejected.
             ("localhost:80", Some("http://localhost:bogus"), 80),
         ] {
@@ -594,6 +602,22 @@ mod tests {
             &["http://localhost:7999", "http://localhost:7999"],
         );
         assert!(!valid_shutdown_origin(&duplicate_origin, 7999));
+    }
+
+    #[test]
+    fn admin_host_check_accepts_ipv6_and_case_insensitive_loopback() {
+        for host in [
+            "127.0.0.1:7999",
+            "localhost:7999",
+            "LOCALHOST:7999",
+            "[::1]:7999",
+            "[::1]",
+        ] {
+            assert!(has_loopback_host(&headers(host, &[])), "host={host}");
+        }
+        for host in ["example.com:7999", "[2001:db8::1]:7999", "192.0.2.1:7999"] {
+            assert!(!has_loopback_host(&headers(host, &[])), "host={host}");
+        }
     }
 
     fn headers(host: &str, origins: &[&str]) -> HeaderMap {

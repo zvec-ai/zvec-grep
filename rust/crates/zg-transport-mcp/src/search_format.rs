@@ -2,7 +2,7 @@
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use zg_cli::{
+use zg_app::{
     ColorMode, OutputOptions, PreviewMode, write_context_status, write_context_with_options,
 };
 use zg_engine::api::context::ContextResult;

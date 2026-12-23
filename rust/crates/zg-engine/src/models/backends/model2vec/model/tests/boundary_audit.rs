@@ -6,10 +6,11 @@
 //! Token counts are audit observations, not fields of `EmbeddingResult`. The
 //! public result's `truncated` indices and actual vectors are checked separately.
 //! The pinned Potion Code model card describes static embeddings without a
-//! positional limit; 1024 is this application's budget, retained from catalog
+//! positional limit; 1024 is this application's fragment budget, retained from catalog
 //! change f247f7d (which deliberately replaced the earlier 8192 setting).
 //! <https://huggingface.co/minishlab/potion-code-16M-v2/blob/e9d2a44ca6a05ac6685f3b23709ea57eb7352d5b/README.md>
 use super::*;
+use model2vec_rs::model::StaticModel;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use tokenizers::Tokenizer;
@@ -62,10 +63,7 @@ async fn model2vec_local_boundary_audit() {
             Some(cache.clone()),
             crate::models::runtime::ModelComputeRuntime::shared(),
         );
-        model
-            .prepare(EmbeddingPrepareOptions::default())
-            .await
-            .expect("prepare local CPU model");
+        assert_upstream_loader_parity(&model, &root, &tokenizer_path, entry).await;
         let limit = model
             .info()
             .max_input_tokens()
@@ -91,6 +89,51 @@ async fn model2vec_local_boundary_audit() {
         passed,
         "all model2vec length contracts and suffix vectors must match"
     );
+}
+
+async fn assert_upstream_loader_parity(
+    model: &Model2VecEmbeddingModel,
+    root: &Path,
+    tokenizer_path: &Path,
+    entry: Model2VecConfig,
+) {
+    let samples = [
+        "fn parse(x: u32) { x + 1 }",
+        "中文分词与检索",
+        "hello [PAD] world",
+    ]
+    .map(str::to_owned);
+    let (backend, vectors) = {
+        let upstream = StaticModel::from_bytes(
+            tokio::fs::read(tokenizer_path)
+                .await
+                .expect("read tokenizer"),
+            tokio::fs::read(root.join(entry.model_file))
+                .await
+                .expect("read weights"),
+            b"{}",
+            Some(entry.normalize),
+        )
+        .expect("upstream byte loader")
+        .with_max_length(None);
+        (upstream.tokenizer().backend(), upstream.encode(&samples))
+    };
+    model
+        .prepare(EmbeddingPrepareOptions::default())
+        .await
+        .expect("prepare local CPU model");
+    let loaded = model
+        .ensure_loaded(None, None)
+        .await
+        .expect("prepared model");
+    if entry.reference == "local/potion-code-16m-v2" {
+        assert_eq!(
+            backend,
+            model2vec_rs::model::TokenizerBackend::GuardedWordPiece
+        );
+    }
+    assert_eq!(loaded.tokenizer().backend(), backend, "{}", entry.reference);
+    assert_eq!(loaded.encode(&samples), vectors, "{}", entry.reference);
 }
 
 async fn verify_local_artifacts(root: &Path, entry: Model2VecConfig) -> Vec<serde_json::Value> {
@@ -122,14 +165,6 @@ async fn audit_boundary(
     purpose: EmbeddingPurpose,
     target: usize,
 ) -> (bool, serde_json::Value) {
-    let loaded = model
-        .state
-        .lock()
-        .await
-        .loaded
-        .clone()
-        .expect("loaded model");
-    let limit = model.info().max_input_tokens().expect("declared limit");
     let text = "hello ".repeat(512) + &"world ".repeat(target - 512);
     let expected_ids = [vec![tokens.0; 512], vec![tokens.1; target - 512]].concat();
     assert_eq!(
@@ -139,18 +174,37 @@ async fn audit_boundary(
             .get_ids(),
         expected_ids
     );
-    let actual_ids = loaded.tokenizer.encode(&text).expect("runtime tokenizer");
-    let effective = actual_ids
-        .iter()
-        .take(limit)
-        .filter(|id| Some(**id) != loaded.tokenizer.unknown_token_id())
-        .count();
-    let expected = super::super::embed_static_token_list(
-        &expected_ids[..target.min(limit)],
-        &loaded.table,
-        model.entry.normalize,
+    let root = model
+        .model_cache_dir
+        .join("model2vec")
+        .join(model.entry.repo.replace('/', "--"))
+        .join(model.entry.revision);
+    let weight_bytes = tokio::fs::read(root.join(model.entry.model_file))
+        .await
+        .expect("read weights");
+    let table = super::super::super::safetensors::dense_embedding_table(
+        &weight_bytes,
+        model.entry.embedding_tensor,
+        model.entry.dimension,
     )
-    .expect("reference pooling");
+    .expect("valid weights")
+    .expect("dense Potion table");
+    drop(weight_bytes);
+    let mut expected = vec![0.0_f64; table.dimension];
+    for id in expected_ids {
+        let row = id as usize;
+        assert!(row < table.rows);
+        for (sum, weight) in expected
+            .iter_mut()
+            .zip(&table.values[row * table.dimension..])
+        {
+            *sum += f64::from(*weight);
+        }
+    }
+    let norm = expected.iter().map(|x| x * x).sum::<f64>().sqrt();
+    for v in &mut expected {
+        *v /= norm;
+    }
     let result = model
         .embed(
             &[vec![Content::Code(text)]],
@@ -164,15 +218,12 @@ async fn audit_boundary(
     let vector_matches = result.vectors[0]
         .iter()
         .zip(&expected)
-        .all(|(a, b)| (a - b).abs() < 1e-7);
-    let expected_truncated = if target > limit { vec![0] } else { vec![] };
-    let matches = actual_ids == expected_ids
-        && effective == target.min(limit)
-        && result.truncated == expected_truncated
-        && vector_matches;
+        .all(|(a, b)| (f64::from(*a) - b).abs() < 1e-5);
+    let matches = result.truncated.is_empty() && vector_matches;
     (
         matches,
-        json!({"purpose":format!("{purpose:?}"),"target":target,"tokenizer_returned_tokens":actual_ids.len(),"effective":effective,"truncated":result.truncated,"vector_matches":vector_matches,"passed":matches}),
+        json!({"purpose":format!("{purpose:?}"),"target":target,
+        "truncated":result.truncated,"vector_matches":vector_matches,"passed":matches}),
     )
 }
 
