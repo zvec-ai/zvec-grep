@@ -1,5 +1,5 @@
+use model2vec_rs::model::StaticTokenizer;
 use rayon::prelude::*;
-use tokenizers::Tokenizer;
 use tokio_util::sync::CancellationToken;
 
 use crate::{domain::model::EmbeddingResult, models::spi::ModelError};
@@ -8,16 +8,17 @@ use super::table::{Table, check_cancelled};
 
 pub(super) fn embed_texts(
     texts: &[String],
-    tokenizer: &Tokenizer,
+    tokenizer: &StaticTokenizer,
     table: &Table,
     limit: usize,
     signal: Option<&CancellationToken>,
 ) -> Result<EmbeddingResult, ModelError> {
     collect_batch(texts, signal, |text| {
-        let encoding = tokenizer
-            .encode(text, false)
+        // No special tokens or prefixes; valid UNK IDs remain in the input.
+        // A single pass supplies both the pooling prefix and the truncation flag.
+        let ids = tokenizer
+            .tokenize_raw(text)
             .map_err(|e| ModelError::invalid_argument("Bekko tokenization failed").with_cause(e))?;
-        let ids = encoding.get_ids();
         let vector = table.embed(&ids[..ids.len().min(limit)], signal)?;
         Ok((vector, ids.len() > limit))
     })

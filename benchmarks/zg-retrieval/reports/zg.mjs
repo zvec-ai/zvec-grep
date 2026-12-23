@@ -171,6 +171,6 @@ export function markdownReport(report) {
         (reason) => `- ${reason.replaceAll("\n", " ")}`,
       ),
     );
-  lines.push(...goldStagesMarkdown(report.gold_stages));
+  lines.push(...goldStagesMarkdown(report.gold_stages, report.qa_scoring));
   return lines.join("\n") + "\n";
 }

@@ -1,6 +1,9 @@
 //! Storage read primitives, optionally grouped under one store lock.
 
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+};
 
 use super::{IndexStore, StoreState, graph_error};
 use crate::{
@@ -119,6 +122,16 @@ impl ReadView<'_> {
             after_read();
         }
         Ok(files)
+    }
+
+    /// Query the exact native path index without allocating a new file identity.
+    pub(crate) fn file_id_for_path(&self, relative: &Path) -> EngineResult<Option<FileId>> {
+        Ok(self
+            .state
+            .files
+            .lookup_paths(&HashSet::from([relative.to_owned()]))?
+            .first()
+            .map(|(id, _)| *id))
     }
 
     pub(crate) fn fetch_files(&self, ids: &[FileId]) -> EngineResult<HashMap<FileId, FileRecord>> {

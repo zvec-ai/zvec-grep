@@ -16,7 +16,9 @@ $ErrorActionPreference = 'Stop'
 if ($env:OS -ne 'Windows_NT') { throw 'Use install.sh on Unix platforms.' }
 if ($NoModifyPath -and $ModifyPath) { throw 'Choose either -NoModifyPath or -ModifyPath.' }
 if (-not $InstallDir) { $InstallDir = Join-Path $env:LOCALAPPDATA 'zvec-grep\standalone' }
-$InstallDir = [IO.Path]::GetFullPath($InstallDir)
+$provider = $drive = $null
+$InstallDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($InstallDir, [ref]$provider, [ref]$drive)
+if ($provider.Name -ne 'FileSystem') { throw 'InstallDir must be a filesystem path.' }
 $state = @{}
 if ($ActivateVersion -and ($Version -or $Uninstall)) { throw '-ActivateVersion cannot be combined with -Version or -Uninstall.' }
 $statePath = Join-Path $InstallDir 'install-state.tsv'

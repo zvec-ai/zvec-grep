@@ -17,14 +17,12 @@ import {
   goldStagesMarkdown,
   writeGoldStages,
 } from "../reports/gold-stages.mjs";
-import { corpusManifest } from "../core/corpus.mjs";
 import { scoreFileRetrieval } from "../metrics/files.mjs";
 import { scoreNdcg } from "../metrics/ndcg.mjs";
 import {
   rankedLocations,
   summarizeRepeatedQuality,
 } from "../metrics/repetitions.mjs";
-import { aacrModelArtifactManifest, prepareAacrRepository } from "./aacr.mjs";
 import { summarizeQaRetrieval } from "../metrics/entities.mjs";
 import { QA_ENTITY_METRICS, qaPercentCell } from "../reports/zg.mjs";
 import {
@@ -48,9 +46,9 @@ import { snapshotIndex } from "../engines/zg/snapshot.mjs";
 import {
   PILOT_FILE_RECALL_METRICS,
   PILOT_PREVIEW,
-  PILOT_QA_SCORING,
   PILOT_PROTOCOL,
   PILOT_SUITES_BY_ID,
+  pilotUsesBytes,
 } from "./config.mjs";
 import {
   loadPilot,
@@ -107,23 +105,9 @@ export function summarizePilotRows(
   return modes.map((mode) => {
     const selected = rows.filter((row) => row.mode === mode);
     const valid = selected.filter((row) => row.status === "success");
-    const qualityRows = selected.filter(
-      (row) => row.evaluation_role !== "lookup_control",
-    );
-    const qualityValid = valid.filter(
-      (row) => row.evaluation_role !== "lookup_control",
-    );
-    const controls = selected.filter(
-      (row) => row.evaluation_role === "lookup_control",
-    );
     const average = (select) =>
       valid.length
         ? valid.reduce((sum, row) => sum + select(row), 0) / valid.length
-        : null;
-    const qualityAverage = (select) =>
-      qualityValid.length
-        ? qualityValid.reduce((sum, row) => sum + select(row), 0) /
-          qualityValid.length
         : null;
     const latencies = selected.flatMap(measuredCallLatencies);
     const hasQa = selected.some((row) => row.qa_quality_mean);
@@ -132,40 +116,23 @@ export function summarizePilotRows(
       completed: valid.length,
       planned,
       metrics: {
-        file_hit_at_1: qualityAverage((row) => row.quality_mean.file.hit_at_1),
-        file_hit_at_5: qualityAverage((row) => row.quality_mean.file.hit_at_5),
-        file_hit_at_10: qualityAverage(
-          (row) => row.quality_mean.file.hit_at_10,
-        ),
-        file_mrr_at_10: qualityAverage((row) => row.quality_mean.file.rr_at_10),
-        ndcg_at_10: qualityAverage((row) => row.quality_mean.ndcg_at_10),
+        file_hit_at_1: average((row) => row.quality_mean.file.hit_at_1),
+        file_hit_at_5: average((row) => row.quality_mean.file.hit_at_5),
+        file_hit_at_10: average((row) => row.quality_mean.file.hit_at_10),
+        file_mrr_at_10: average((row) => row.quality_mean.file.rr_at_10),
+        ndcg_at_10: average((row) => row.quality_mean.ndcg_at_10),
         ...(hasQa
           ? Object.fromEntries(
               PILOT_FILE_RECALL_METRICS.map((metric) => [
                 metric,
-                qualityAverage(
+                average(
                   (row) => row.quality_mean.file[metric.slice("file_".length)],
                 ),
               ]),
             )
           : {}),
       },
-      ...(hasQa ? { qa_retrieval: summarizeQaRetrieval(qualityRows) } : {}),
-      ...(controls.length
-        ? {
-            lookup_control: {
-              task_ids: controls.map(({ task_id }) => task_id),
-              ...summarizePilotRows(
-                controls.map((row) => ({
-                  ...row,
-                  evaluation_role: "semantic",
-                })),
-                [mode],
-                controls.length,
-              )[0],
-            },
-          }
-        : {}),
+      ...(hasQa ? { qa_retrieval: summarizeQaRetrieval(selected) } : {}),
       ranking_repeatable_cases: valid.filter(
         (row) => row.quality_mean.ranking_repeatable,
       ).length,
@@ -217,9 +184,6 @@ function fillMissingRows(pilot, report) {
       if (!row) {
         row = {
           task_id: task.id,
-          ...(task.evaluation_role
-            ? { evaluation_role: task.evaluation_role }
-            : {}),
           mode,
           query: task.query,
           targets,
@@ -259,7 +223,7 @@ export function markdownPilotReport(report) {
   const lines = [
     `## ${report.label} · ${report.status === "success" ? "✅ Complete" : "❌ Incomplete"}`,
     "",
-    `${planned} ${report.suite === "aacr7" ? "queries (six semantic diagnostics, one exact-lookup control)" : "original queries"} · model \`${report.model}\` · Rust MCP full preview · five calls/query`,
+    `${planned} original queries · model \`${report.model}\` · Rust MCP full preview · five calls/query`,
     "",
     indexCountsMarkdown(report.index_counts),
     "",
@@ -309,24 +273,6 @@ export function markdownPilotReport(report) {
       );
     }
   }
-  if (report.summary.some((row) => row.lookup_control)) {
-    lines.push(
-      "",
-      "### Exact-lookup control (excluded from semantic means)",
-      "",
-      "| Mode | Query | File Recall@10 | Entity Recall@10 |",
-      "| --- | --- | ---: | ---: |",
-    );
-    for (const row of report.summary) {
-      const control = row.lookup_control;
-      if (!control) continue;
-      const percent = (value) =>
-        Number.isFinite(value) ? `${(value * 100).toFixed(2)}%` : "N/A";
-      lines.push(
-        `| zg-${row.mode} | ${control.task_ids.join(", ")} | ${percent(control.metrics.file_recall_at_10)} | ${percent(control.qa_retrieval?.diagnostic.entity.recall_at_10)} |`,
-      );
-    }
-  }
   if (report.breakdown?.length) {
     lines.push(
       "",
@@ -371,7 +317,7 @@ export function markdownPilotReport(report) {
         callLatencies.length
       : null;
     lines.push(
-      `| ${tableCell(row.task_id)} | zg-${row.mode} | ${row.status === "success" ? (row.evaluation_role === "lookup_control" ? "✅ Scored control" : "✅ Scored") : `❌ ${tableCell(row.reason ?? row.calls.find((call) => call.error)?.error ?? "failed")}`} | ${row.quality_mean ? (row.quality_mean.ranking_repeatable ? "Yes" : "No") : "—"} | ${row.quality_mean ? `${row.quality_mean.hit_at_10_calls}/5` : "—"} | ${formatNumber(row.quality_mean?.file.hit_at_1)} | ${formatNumber(row.quality_mean?.file.hit_at_5)} | ${formatNumber(row.quality_mean?.file.hit_at_10)} | ${formatNumber(row.quality_mean?.file.rr_at_10)} | ${formatNumber(row.quality_mean?.ndcg_at_10)} | ${formatNumber(row.output_bytes == null ? null : row.output_bytes / 1024, 2)} | ${formatNumber(latencyMean, 2)} | ${formatNumber(latency, 2)} |`,
+      `| ${tableCell(row.task_id)} | zg-${row.mode} | ${row.status === "success" ? "✅ Scored" : `❌ ${tableCell(row.reason ?? row.calls.find((call) => call.error)?.error ?? "failed")}`} | ${row.quality_mean ? (row.quality_mean.ranking_repeatable ? "Yes" : "No") : "—"} | ${row.quality_mean ? `${row.quality_mean.hit_at_10_calls}/5` : "—"} | ${formatNumber(row.quality_mean?.file.hit_at_1)} | ${formatNumber(row.quality_mean?.file.hit_at_5)} | ${formatNumber(row.quality_mean?.file.hit_at_10)} | ${formatNumber(row.quality_mean?.file.rr_at_10)} | ${formatNumber(row.quality_mean?.ndcg_at_10)} | ${formatNumber(row.output_bytes == null ? null : row.output_bytes / 1024, 2)} | ${formatNumber(latencyMean, 2)} | ${formatNumber(latency, 2)} |`,
     );
   }
   lines.push("", "</details>");
@@ -382,7 +328,7 @@ export function markdownPilotReport(report) {
         `- \`${String(failure.task_id).replaceAll("`", "")}\`: ${String(failure.reason).replaceAll(/\r?\n/g, " ")}`,
       );
   }
-  lines.push(...goldStagesMarkdown(report.gold_stages));
+  lines.push(...goldStagesMarkdown(report.gold_stages, report.qa_scoring));
   return `${lines.join("\n")}\n`;
 }
 
@@ -409,11 +355,9 @@ async function runGroup(pilot, group, candidate, options, report, mcp) {
   const evidence = join(options.output, "evidence", group.id);
   await mkdir(evidence, { recursive: true });
   const root = resolve(group.root);
-  const sourceBefore = group.captureSourceInventory
-    ? await corpusManifest(root)
-    : null;
   const goldSources = await verifyPilotGoldSources(pilot.gold, group);
-  if (options.goldStages) {
+  const useBytes = pilotUsesBytes(pilot.name);
+  if (options.goldStages && useBytes) {
     const offsets = indexedSourceOffsets(goldSources);
     if (Object.keys(offsets).length)
       report.gold_stage_source_offsets[group.id] = offsets;
@@ -468,6 +412,7 @@ async function runGroup(pilot, group, candidate, options, report, mcp) {
     );
     await run(candidate.cli, ["--server", "off"], { cwd: root, env });
     const ftsArgs = await benchmarkFtsArguments(candidate.cli, {
+      ftsLang: pilot.config.ftsLang,
       cwd: root,
       env,
     });
@@ -487,12 +432,10 @@ async function runGroup(pilot, group, candidate, options, report, mcp) {
           ...(!embedding.remote ? ["--device", "cpu"] : []),
           ...embedding.indexArguments,
           ...ftsArgs,
-          ...(group.indexArguments ?? [
-            "--max-filesize",
-            "1000000",
-            "--iglob",
-            group.indexGlob,
-          ]),
+          "--max-filesize",
+          "1000000",
+          "--iglob",
+          group.indexGlob,
           "--debug",
         ],
         {
@@ -538,14 +481,6 @@ async function runGroup(pilot, group, candidate, options, report, mcp) {
         group.expectedIndexedFiles,
         `${pilot.name} corpus was not fully indexed`,
       );
-    const modelBefore =
-      sourceBefore && !embedding.remote
-        ? await aacrModelArtifactManifest(options.modelCache)
-        : null;
-    if (sourceBefore)
-      await writeJson(join(evidence, "source-before.json"), sourceBefore);
-    if (modelBefore)
-      await writeJson(join(evidence, "model-before.json"), modelBefore);
     const transport = new mcp.StdioClientTransport({
       command: command[0],
       args: command.slice(1),
@@ -571,9 +506,6 @@ async function runGroup(pilot, group, candidate, options, report, mcp) {
       for (const task of group.tasks) {
         const row = {
           task_id: task.id,
-          ...(task.evaluation_role
-            ? { evaluation_role: task.evaluation_role }
-            : {}),
           mode,
           query: task.query,
           targets: task.targets,
@@ -599,13 +531,15 @@ async function runGroup(pilot, group, candidate, options, report, mcp) {
             const parsed = parseVisibleResponse(response);
             validateSearchRoute(parsed.items, mode);
             parsedItems = rankedLocations(parsed.items);
-            for (const [index, item] of parsedItems.entries()) {
-              const file = goldSources.get(item.path);
-              if (!file) continue;
-              const location = locateFullEntity(parsed.items[index], file);
-              if (location) item.source_bytes = location;
-              else
-                item.range_unverified_reason = "full_entity_range_unverified";
+            if (useBytes) {
+              for (const [index, item] of parsedItems.entries()) {
+                const file = goldSources.get(item.path);
+                if (!file) continue;
+                const location = locateFullEntity(parsed.items[index], file);
+                if (location) item.source_bytes = location;
+                else
+                  item.range_unverified_reason = "full_entity_range_unverified";
+              }
             }
             if (repetition === REPETITIONS) {
               row.file = scoreFileRetrieval(parsed.items, task.targets);
@@ -665,6 +599,7 @@ async function runGroup(pilot, group, candidate, options, report, mcp) {
           row.qa_quality_mean = summarizePilotEntity(
             row.calls,
             pilot.gold.tasks[task.id],
+            pilot.name,
           );
         }
       }
@@ -685,36 +620,6 @@ async function runGroup(pilot, group, candidate, options, report, mcp) {
       before.index_settings,
       "index settings changed during retrieval",
     );
-    if (sourceBefore) {
-      const sourceAfter = await corpusManifest(root);
-      await writeJson(join(evidence, "source-after.json"), sourceAfter);
-      const modelAfter = modelBefore
-        ? await aacrModelArtifactManifest(options.modelCache)
-        : null;
-      if (modelAfter)
-        await writeJson(join(evidence, "model-after.json"), modelAfter);
-      assert.equal(
-        sourceAfter.sha256,
-        sourceBefore.sha256,
-        "AACR source changed during retrieval",
-      );
-      assert.equal(
-        modelAfter?.sha256,
-        modelBefore?.sha256,
-        "AACR embedding artifacts changed during retrieval",
-      );
-      assert.equal(
-        (await run("git", ["-C", root, "rev-parse", "HEAD"])).stdout.trim(),
-        group.sourceCommit,
-        "AACR commit changed during retrieval",
-      );
-      report.source_audits[group.id] = {
-        commit: group.sourceCommit,
-        source_sha256: sourceAfter.sha256,
-        model_sha256: modelAfter?.sha256 ?? null,
-        verified: true,
-      };
-    }
     const counts = {
       id: group.id,
       entities: after.entities,
@@ -783,7 +688,7 @@ export async function main(args = process.argv.slice(2)) {
     preview: PILOT_PREVIEW,
     quality_aggregation: "mean_of_five",
     qa_gold: pilot.gold.identity,
-    qa_scoring: PILOT_QA_SCORING,
+    qa_scoring: pilot.config.qaScoring,
     suite: pilot.lock.suite,
     label: pilot.config.report.title,
     model: pilot.model,
@@ -797,7 +702,6 @@ export async function main(args = process.argv.slice(2)) {
     rows: [],
     failures: [],
     index_seconds: {},
-    ...(pilot.name === "aacr" ? { source_audits: {} } : {}),
     ...(options.goldStages ? { gold_stage_source_offsets: {} } : {}),
     index_counts: summarizeIndexCounts(
       pilotCorpusIds(pilot).map((id) => ({
@@ -863,21 +767,6 @@ export async function main(args = process.argv.slice(2)) {
             report.failures.push({ task_id: task.id, reason: error.message });
           console.error(`${group.id}: ${error.message}`);
         }
-    } else if (pilot.name === "aacr") {
-      for (const repo of pilot.lock.repositories) {
-        try {
-          const group = await prepareAacrRepository(pilot, repo, output);
-          await runGroup(pilot, group, candidate, options, report, mcp);
-        } catch (error) {
-          for (const task of pilot.lock.tasks.filter(
-            (task) =>
-              task.repository === repo.repository &&
-              task.revision === repo.commit,
-          ))
-            report.failures.push({ task_id: task.id, reason: error.message });
-          console.error(`${repo.repository}: ${error.message}`);
-        }
-      }
     } else {
       await verifyQuarrySource(pilot, output);
       for (const task of pilot.lock.tasks) {
@@ -916,13 +805,17 @@ export async function main(args = process.argv.slice(2)) {
             mode: row.mode,
             repetition,
             qualification: "diagnostic",
-            useBytes: true,
+            useBytes: pilotUsesBytes(pilot.name),
             sourceOffsets: report.gold_stage_source_offsets[row.corpus_id],
           }),
         );
       }
     }
-    report.gold_stages = await writeGoldStages(output, calls);
+    report.gold_stages = await writeGoldStages(
+      output,
+      calls,
+      report.qa_scoring,
+    );
   }
   await writeReport(output, report, pilot);
   console.log(`Report: ${join(output, "report.md")}`);

@@ -847,7 +847,7 @@ fn search_plan_to_storage_filter(
 
 fn matches_file_filters(
     filter: &QueryFilter,
-    types: &ignore::types::Types,
+    types: &ripgrep::ignore::types::Types,
     format: Option<&StoragePathFilter>,
     relative: &Path,
     modified: Option<u64>,
@@ -2397,11 +2397,12 @@ mod tests {
                         compile_path_filter(&filter.globs, || storage.has_non_unicode_file_names())
                             .expect("planner")
                             .expect("pushdown");
-                    let mut overrides = ignore::overrides::OverrideBuilder::new(root.path());
+                    let mut overrides =
+                        ripgrep::ignore::overrides::OverrideBuilder::new(root.path());
                     for pattern in &patterns {
                         overrides.add(pattern).expect("override");
                     }
-                    let mut walker = ignore::WalkBuilder::new(root.path());
+                    let mut walker = ripgrep::ignore::WalkBuilder::new(root.path());
                     walker
                         .standard_filters(false)
                         .overrides(overrides.build().expect("overrides"));

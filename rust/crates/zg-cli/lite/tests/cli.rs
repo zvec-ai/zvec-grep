@@ -1,0 +1,209 @@
+#![cfg(feature = "cli")]
+
+use std::{
+    error::Error,
+    fs,
+    process::{Command, Output},
+};
+
+use tempfile::TempDir;
+
+const ZG: &str = env!("CARGO_BIN_EXE_zg");
+
+struct Fixture {
+    root: TempDir,
+    home: TempDir,
+}
+
+impl Fixture {
+    fn new() -> std::io::Result<Self> {
+        Ok(Self {
+            root: TempDir::new()?,
+            home: TempDir::new()?,
+        })
+    }
+
+    fn run(&self, program: &str, args: &[&str], status: i32) -> Output {
+        self.run_in(self.root.path(), program, args, status)
+    }
+
+    fn run_in(&self, root: &std::path::Path, program: &str, args: &[&str], status: i32) -> Output {
+        let mut command = Command::new(program);
+        if program == ZG {
+            command.env("PATH", self.home.path());
+        }
+        command
+            .current_dir(root)
+            .env("HOME", self.home.path())
+            .env("USERPROFILE", self.home.path())
+            .env("XDG_CONFIG_HOME", self.home.path())
+            .env("ZVEC_GREP_HOME", self.home.path().join("runtime"))
+            .env("ZVEC_GREP_MODE", "server")
+            .env("ZVEC_GREP_EMBEDDING", "missing/no-model")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("NO_COLOR", "1");
+        for key in [
+            "GIT_CONFIG_GLOBAL",
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_COMMON_DIR",
+            "GIT_INDEX_FILE",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            "RIPGREP_CONFIG_PATH",
+        ] {
+            command.env_remove(key);
+        }
+        let output = command.args(args).output().expect("run test command");
+        assert_eq!(
+            output.status.code(),
+            Some(status),
+            "{program} {args:?}: {output:?}"
+        );
+        output
+    }
+}
+
+#[test]
+fn only_a_route_flag_selects_rg() -> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new()?;
+    fs::write(fixture.root.path().join("--rg"), "--rg\n")?;
+    for args in [
+        &["needle"][..],
+        &["--index"],
+        &["-e", "--rg"],
+        &["--", "--rg"],
+    ] {
+        fixture.run(ZG, args, 2);
+    }
+    let output = fixture.run(ZG, &["-n", "-e", "--rg", "--rg", "--", "--rg"], 0);
+    assert_eq!(output.stdout, b"1:--rg\n");
+    fixture.run(ZG, &["--rg", "absent", "--", "--rg"], 1);
+    assert!(!fixture.root.path().join(".zvec-grep").exists());
+    assert!(!fixture.home.path().join("runtime").exists());
+    Ok(())
+}
+
+#[test]
+fn directory_search_without_a_home_still_excludes_internal_files() -> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new()?;
+    let root = fixture.root.path();
+    for name in [".git", ".zvec-grep"] {
+        fs::create_dir(root.join(name))?;
+        fs::write(root.join(name).join("private"), "needle")?;
+    }
+    fs::write(root.join("visible"), "needle")?;
+    let output = Command::new(ZG)
+        .current_dir(root)
+        .env_remove("HOME")
+        .env_remove("USERPROFILE")
+        .args(["--rg", "--no-config", "-uu", "-l", "needle"])
+        .output()?;
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"visible\n");
+    assert!(output.stderr.is_empty());
+
+    let config = fixture.home.path().join(".zvec-grep");
+    fs::create_dir(&config)?;
+    fs::write(config.join("config.json"), "{")?;
+    let invalid = fixture.run(ZG, &["--rg", "--no-config", "needle", "."], 2);
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("Invalid global config JSON"));
+    Ok(())
+}
+
+#[test]
+fn top_level_help_and_version_tolerate_a_closed_pipe() -> std::io::Result<()> {
+    for flag in ["--help", "--version"] {
+        let (reader, writer) = std::io::pipe()?;
+        drop(reader);
+        let output = Command::new(ZG).arg(flag).stdout(writer).output()?;
+        assert!(output.status.success(), "{output:?}");
+        assert!(output.stderr.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn raw_pdf_search_uses_pcre2_without_opening_an_index() -> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new()?;
+    let root = fixture.root.path();
+    fs::create_dir(root.join(".zvec-grep"))?;
+    fs::write(root.join(".zvec-grep/manifest.json"), "not an index")?;
+    fs::write(root.join("raw.pdf"), b"%PDF-1.7\n\0raw needle\n")?;
+    let output = fixture.run(ZG, &["--rg", "-aP", "(?<=raw )needle", "raw.pdf"], 0);
+    assert_eq!(output.stdout, b"\0raw needle\n");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    Ok(())
+}
+
+#[test]
+fn hidden_files_do_not_expose_workspace_storage() -> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new()?;
+    let root = fixture.root.path().canonicalize()?;
+    fs::write(root.join(".visible"), "needle")?;
+    for name in [".git", ".zvec-grep", "store"] {
+        fs::create_dir(root.join(name))?;
+        fs::write(root.join(name).join("private"), "needle")?;
+    }
+    let config = fixture.home.path().join(".zvec-grep");
+    fs::create_dir(&config)?;
+    fs::write(
+        config.join("config.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "version": 1,
+            "workspaceStorage": {root.to_str().expect("UTF-8 root"): root.join("store")}
+        }))?,
+    )?;
+    let output = fixture.run(ZG, &["--rg", "--hidden", "--files"], 0);
+    assert_eq!(output.stdout, b".visible\n");
+    let named = fixture.run(ZG, &["--rg", "needle", "store/private"], 0);
+    assert_eq!(named.stdout, b"needle\n");
+    Ok(())
+}
+
+#[test]
+fn revision_reads_committed_bytes_without_checkout() -> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new()?;
+    let dir = fixture.root.path().join("src");
+    fs::create_dir(&dir)?;
+    let file = dir.join("file.txt");
+    fixture.run("git", &["init", "-q"], 0);
+    fs::write(&file, "needle saved\n")?;
+    fs::write(fixture.root.path().join("outside.txt"), "needle outside\n")?;
+    fixture.run("git", &["add", "."], 0);
+    fixture.run(
+        "git",
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-qm",
+            "base",
+        ],
+        0,
+    );
+    fs::write(&file, "needle changed\n")?;
+    let output = fixture.run_in(&dir, ZG, &["--rg", "--rev", "HEAD", "needle"], 0);
+    assert_eq!(output.stdout, b"HEAD:file.txt:needle saved\n");
+    let new_dir = dir.join("new");
+    fs::create_dir(&new_dir)?;
+    fs::write(new_dir.join("file.txt"), "needle untracked")?;
+    fixture.run_in(&new_dir, ZG, &["--rg", "--rev", "HEAD", "needle"], 1);
+    let mut query = zg_lite::PatternQuery::new("needle");
+    query.options.revision = Some("HEAD".into());
+    let hits = zg_lite::pattern_search(&dir, query)?;
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].path, std::path::Path::new("file.txt"));
+    assert_eq!(hits[0].content, b"needle saved");
+    for revision in [None, Some("HEAD".into())] {
+        let mut query = zg_lite::PatternQuery::new("needle");
+        query.options.paths.push("file.txt".into());
+        query.options.walk.max_filesize = Some(1);
+        query.options.revision = revision;
+        assert!(zg_lite::pattern_search(&dir, query)?.is_empty());
+    }
+    assert_eq!(fs::read(file)?, b"needle changed\n");
+    Ok(())
+}
