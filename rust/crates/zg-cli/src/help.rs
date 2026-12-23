@@ -214,8 +214,8 @@ For file listings, use -0/--null for NUL separators or --sort path for
 sorted output. Recursive discovery skips .git and workspace storage.
 Exit codes are 0 for matches, 1 for no matches and 2 for errors.
 
-At a Git repository root, use --rev <rev> to search regular files tracked
-at a commit without changing the working tree. Paths, globs and file types
+In a Git worktree, use --rev <rev> to search files tracked at a local commit.
+Searches start at the current directory. Use paths, globs and file types to
 narrow the search. Use --rev with --files to list paths as REV:path.
 Use --modified-after and --modified-before for working files only.
 Use -m/--max-count to limit matches per file.

@@ -9,54 +9,18 @@ use crate::{
 };
 use serde_json::{Value, json};
 use std::{
-    collections::HashSet,
     fs,
     path::{Path, PathBuf},
 };
 
-/// Snapshot storage exclusions once per scan, including aliases under its source root.
-#[derive(Debug)]
-pub(crate) struct StorageExclusions(HashSet<PathBuf>);
+pub(crate) use zg_pattern::selection::StorageExclusions;
 
-impl StorageExclusions {
-    pub(crate) fn new(root: &Path) -> EngineResult<Self> {
-        let canonical_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-        let mut paths = HashSet::new();
-        let default = root.join(".zvec-grep");
-        paths.insert(default.canonicalize().unwrap_or_else(|_| default.clone()));
-        paths.insert(default);
-        if let Some(entries) = crate::config::read()?["workspaceStorage"].as_object() {
-            for value in entries.values().filter_map(Value::as_str) {
-                let storage = PathBuf::from(value);
-                if let Ok(relative) = storage.strip_prefix(&canonical_root) {
-                    paths.insert(root.join(relative));
-                }
-                paths.insert(storage);
-            }
-        }
-        Ok(Self(paths))
-    }
-
-    pub(crate) fn insert(&mut self, root: &Path, storage: &Path) {
-        self.0.insert(storage.to_path_buf());
-        let canonical_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-        if let Ok(relative) = storage.strip_prefix(canonical_root) {
-            self.0.insert(root.join(relative));
-        }
-        if let Ok(canonical) = storage.canonicalize() {
-            self.0.insert(canonical);
-        }
-    }
-
-    pub(crate) fn contains(&self, path: &Path, follow: bool) -> bool {
-        path.ancestors().any(|ancestor| self.0.contains(ancestor))
-            || (follow
-                && path.canonicalize().is_ok_and(|canonical| {
-                    canonical
-                        .ancestors()
-                        .any(|ancestor| self.0.contains(ancestor))
-                }))
-    }
+pub(crate) fn storage_exclusions(root: &Path) -> EngineResult<StorageExclusions> {
+    let config = crate::config::read()?;
+    Ok(StorageExclusions::new(
+        root,
+        config["workspaceStorage"].as_object(),
+    ))
 }
 
 /// Returns the currently configured storage directory without creating it.

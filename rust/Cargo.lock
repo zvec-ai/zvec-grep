@@ -9,6 +9,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
+name = "adler32furious"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5a7de6b57eacbfc41e2b56113b8ddc1e884ec7f65c10f8613d90923444f195bc"
+
+[[package]]
 name = "aead"
 version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1566,6 +1572,7 @@ dependencies = [
  "gix-glob",
  "gix-hash",
  "gix-hashtable",
+ "gix-index",
  "gix-lock",
  "gix-macros",
  "gix-note",
@@ -1621,6 +1628,15 @@ dependencies = [
  "gix-trace",
  "smallvec",
  "unicode-bom",
+]
+
+[[package]]
+name = "gix-bitmap"
+version = "0.6.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9543567ee22142c81fdf75b2811160bec749a5b9f48665e4763f88b1789b8612"
+dependencies = [
+ "gix-error",
 ]
 
 [[package]]
@@ -1829,6 +1845,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "gix-index"
+version = "0.59.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0dd26a69f9f1dc3d41140472d1494cde938a34a5ace620c2945df99a4317b628"
+dependencies = [
+ "bitflags 2.13.1",
+ "bstr",
+ "filetime",
+ "fnv",
+ "gix-bitmap",
+ "gix-error",
+ "gix-fs",
+ "gix-hash",
+ "gix-lock",
+ "gix-object",
+ "gix-parallel",
+ "gix-trace",
+ "gix-traverse",
+ "gix-utils",
+ "gix-validate",
+ "hashbrown 0.17.1",
+ "itoa",
+ "libc",
+ "memmap2",
+ "rustix",
+ "smallvec",
+]
+
+[[package]]
 name = "gix-lock"
 version = "27.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2034,13 +2079,16 @@ version = "0.53.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "95fc3aab116a365eda6ceca976933f6883bed16ea6c578c367b7699dbb8a63b3"
 dependencies = [
+ "bitflags 2.13.1",
  "bstr",
  "gix-commitgraph",
  "gix-date",
  "gix-error",
  "gix-hash",
+ "gix-hashtable",
  "gix-object",
  "gix-revwalk",
+ "gix-trace",
  "nonempty",
 ]
 
@@ -2203,6 +2251,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "81a49a8b263d2a140f1c178ff93375b8d4cc7b1d3252cd87ce1ca88bce62b9b9"
 dependencies = [
  "gix-error",
+ "sirocco",
  "zlib-rs",
 ]
 
@@ -4933,6 +4982,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "33f4fe9184a62d842c9ef383018f3306d8ba224fd9d836f56d7288308847c256"
 
 [[package]]
+name = "sirocco"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "10d7c47e1d59501b383fc09e6d00a26d72ceca841cf5c25458762f7006acb39f"
+dependencies = [
+ "adler32furious",
+ "crc32fast",
+]
+
+[[package]]
 name = "slab"
 version = "0.4.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6803,12 +6862,10 @@ dependencies = [
  "async-trait",
  "base64 0.23.1",
  "chacha20poly1305",
- "chrono",
  "dunce",
  "encoding_rs",
  "futures-util",
  "getrandom 0.4.3",
- "gix",
  "half",
  "hex",
  "http",
@@ -6858,6 +6915,7 @@ dependencies = [
  "zg-host-native",
  "zg-llama-native",
  "zg-ort-native",
+ "zg-pattern",
  "zg-pdfium",
  "zvec-rust",
 ]
@@ -6886,6 +6944,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "zg-lite"
+version = "0.3.1"
+dependencies = [
+ "serde_json",
+ "tempfile",
+ "zg-pattern",
+]
+
+[[package]]
 name = "zg-llama-native"
 version = "0.3.1"
 dependencies = [
@@ -6900,6 +6967,21 @@ version = "0.3.1"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "zg-pattern"
+version = "0.3.1"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "gix",
+ "jiff 1.1.1",
+ "rayon",
+ "ripgrep",
+ "serde_json",
+ "tempfile",
+ "thiserror",
 ]
 
 [[package]]

@@ -173,7 +173,7 @@ fn multiline_context_prints_only_requested_line_endings() -> Result<(), Box<dyn 
 }
 
 #[test]
-fn full_commit_id_needs_no_git_executable_and_ignores_replacements() -> Result<(), Box<dyn Error>> {
+fn resolve_local_revisions_without_git_and_ignore_replacements() -> Result<(), Box<dyn Error>> {
     let repo = Repo::new();
     let root = repo.root.path();
     fs::create_dir(root.join("src"))?;
@@ -181,20 +181,29 @@ fn full_commit_id_needs_no_git_executable_and_ignores_replacements() -> Result<(
     fs::write(root.join("outside.txt"), "needle outside\n")?;
     repo.commit("original");
     let sha = String::from_utf8(repo.git(&["rev-parse", "HEAD"]).stdout)?;
+    repo.git(&["tag", "-a", "saved", "-m", "annotated tag"]);
+    repo.git(&["branch", "original"]);
     fs::rename(root.join("src/old.txt"), root.join("src/new.txt"))?;
     repo.commit("rename");
     repo.git(&["replace", sha.trim(), "HEAD"]);
 
-    for path in ["src/old.txt", "src/"] {
+    for (rev, path) in [
+        (sha.trim(), "src/old.txt"),
+        (&sha[..10], "src/"),
+        ("HEAD^", "src/"),
+        ("HEAD~1", "src/"),
+        ("original", "src/"),
+        ("saved", "src/"),
+    ] {
         let output = repo
             .zg("direct")
             .env("PATH", repo.user.path())
-            .args(["--rev", sha.trim(), "-F", "-e", "needle", "--", path])
+            .args(["--rev", rev, "-F", "-e", "needle", "--", path])
             .output()?;
         assert!(output.status.success(), "{output:?}");
         assert_eq!(
             output.stdout,
-            format!("{}:src/old.txt:needle original\n", sha.trim()).as_bytes()
+            format!("{rev}:src/old.txt:needle original\n").as_bytes()
         );
     }
     Ok(())
@@ -368,6 +377,7 @@ fn absent_paths_never_hide_matches_or_search_the_checkout() -> Result<(), Box<dy
     for (selector, expected) in [("needle", "HEAD:file:needle\n"), ("--files", "HEAD:file\n")] {
         for (paths, status, stdout) in [
             (&["file", "missing"][..], 0, expected),
+            (&[".", "file/"], 0, expected),
             (&["missing", "modules/sub/child", "file/"], 1, ""),
             (&["links", "modules", "links/link", "modules/sub"], 1, ""),
         ] {
@@ -554,7 +564,13 @@ fn invalid_revisions_and_escaping_paths_never_search_the_worktree() -> Result<()
     fs::write(repo.root.path().join("file"), "needle")?;
     repo.commit("base");
     fs::write(repo.root.path().join("empty"), "")?;
-    for (rev, path) in [("missing", "."), ("HEAD:file", "."), ("HEAD", "../file")] {
+    for (rev, path) in [
+        ("missing", "."),
+        ("HEAD:file", "."),
+        ("HEAD^!", "."),
+        ("HEAD..HEAD", "."),
+        ("HEAD", "../file"),
+    ] {
         for pattern in [&["needle"][..], &["-f", "empty"], &["-m0", "needle"]] {
             let args = [pattern, &[path]].concat();
             assert!(repo.search_status("direct", rev, &args, 2).is_empty());
@@ -595,6 +611,29 @@ async fn structured_empty_patterns_still_validate_the_revision() -> Result<(), B
     assert!(result.items.is_empty());
     let rg = result.diagnostics.rg.expect("rg diagnostics");
     assert!(rg.missing_paths.is_empty() && rg.searched_paths.is_empty());
+    Ok(())
+}
+
+#[test]
+fn parallel_duplicates_keep_path_order_and_per_path_size_limits() -> Result<(), Box<dyn Error>> {
+    let repo = Repo::new();
+    let mut expected = String::new();
+    for i in 0..20 {
+        let name = format!("{i:02}.txt");
+        let line = format!("needle {}", i % 2);
+        fs::write(repo.root.path().join(&name), &line)?;
+        writeln!(expected, "HEAD:{name}:{line}")?;
+    }
+    repo.commit("same blobs across many paths");
+    assert_eq!(repo.search("direct", "HEAD", &["-j4", "needle"]), expected);
+    assert_eq!(
+        repo.search(
+            "direct",
+            "HEAD",
+            &["-j4", "--max-filesize", "1", "needle", ".", "12.txt"]
+        ),
+        "HEAD:12.txt:needle 0\n"
+    );
     Ok(())
 }
 

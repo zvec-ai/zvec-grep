@@ -8,6 +8,7 @@ contains the legacy TypeScript implementation.
 
 - [User documentation](https://zvec.org/en/docs/zvec-grep/): installation and everyday use.
 - [Full-text analysis](crates/zg-engine/README.md#full-text-analysis): workspace defaults and language presets.
+- [Build Lite](docs/development/building.md#build-lite) for a single-file `zg --rg` executable.
 - [Standalone installation](standalone/README.md): native bundles without Node/npm.
 - [npm installation](npm/meta/README.md): native packages distributed through npm.
 - [Agent integration](https://zvec.org/en/docs/zvec-grep/agents/): client configuration.

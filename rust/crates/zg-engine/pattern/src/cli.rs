@@ -1,10 +1,19 @@
 //! Process entry point. rg owns parsing, traversal, worker scheduling, output
 //! and exit status. Only workspace policy and additional inputs live here.
-use std::{ffi::OsString, process::ExitCode};
+use std::{ffi::OsString, path::Path, process::ExitCode};
 
-use crate::{api::pattern::parse_modified_time, pipelines::direct_search::PdfSources};
+use crate::{
+    modified::{in_modified_range, parse_modified_time},
+    selection::{StorageExclusions, workspace_filter},
+};
 
-pub(crate) fn run_cli(args: &[OsString]) -> ExitCode {
+/// Run native rg once, before installing a process logger. Only a worktree
+/// search needs storage exclusions or host-provided document sources.
+pub fn run_pattern_cli(
+    args: &[OsString],
+    storage: impl FnOnce(&Path) -> anyhow::Result<StorageExclusions>,
+    configure: impl FnOnce(&mut ripgrep::Plan),
+) -> ExitCode {
     ripgrep::run_cli(args, |mut plan| {
         let root = std::env::current_dir()?;
         if plan.revision().is_some() {
@@ -26,25 +35,15 @@ pub(crate) fn run_cli(args: &[OsString]) -> ExitCode {
         );
         let paths = plan.selection().paths;
         if after.is_some() || before.is_some() || paths.len() != 1 || paths[0].is_dir() {
-            let include = super::workspace_filter(&root, paths)?;
+            let include = workspace_filter(&root, paths, storage(&root)?);
             plan.filter_entry(move |entry| {
                 include(entry)
                     && (entry.is_stdin()
                         || entry.file_type().is_some_and(|kind| kind.is_dir())
-                        || super::in_modified_range(entry.path(), after, before))
+                        || in_modified_range(entry.path(), after, before))
             });
         }
-        let pdfs = PdfSources::default();
-        plan.set_source(move |path| {
-            if path
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
-            {
-                pdfs.read(path)
-            } else {
-                Ok(None)
-            }
-        });
+        configure(&mut plan);
         plan.print_worktree()
     })
 }

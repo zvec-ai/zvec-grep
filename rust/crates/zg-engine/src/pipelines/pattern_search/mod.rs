@@ -1,6 +1,5 @@
-//! Pattern matching over working files, Git trees and extracted text.
+//! Structured pattern queries, extracted sources and engine diagnostics.
 
-mod cli;
 mod diagnostics;
 pub(crate) mod extracted;
 pub(crate) mod files;
@@ -9,14 +8,13 @@ mod revision;
 pub(crate) mod types;
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     io::{self, BufRead, Read},
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
-    time::UNIX_EPOCH,
 };
 
 use crate::{
@@ -25,18 +23,20 @@ use crate::{
 };
 use ripgrep::{
     BoundaryMode, CaseMode, Plan, SearchConfig, SearchOptions, SearchWorker, WalkConfig, grep,
-    ignore::{self, WalkBuilder, WalkState},
+    ignore::{self, WalkBuilder},
 };
 use tokio::sync::Semaphore;
 
-pub(crate) use self::cli::run_cli;
 use self::diagnostics::diagnostics;
 use self::matches::{Hits, trim_line_terminator};
 use self::types::{DeferredSources, PatternMatch, PatternSearchReply, PatternSearchRequest};
 #[cfg(test)]
 use crate::domain::TextRange;
+use zg_pattern::{
+    modified::in_modified_range,
+    selection::{HARD_IGNORED_DIRECTORIES, resolve_match_path},
+};
 
-const HARD_IGNORED_DIRECTORIES: [&str; 2] = [".git", ".zvec-grep"];
 const DEFAULT_MAX_SEARCH_THREADS: usize = 12;
 
 #[derive(Clone, Debug)]
@@ -231,15 +231,13 @@ fn search_sync(
     selected_files: Option<&[PathBuf]>,
 ) -> EngineResult<PatternSearchReply> {
     let truncated = Arc::new(AtomicBool::new(false));
-    let mut state = (worker(&plan, request, &truncated)?, Vec::new());
     let files = Mutex::new(Vec::new());
-    let collected = Mutex::new(Ok(Vec::new()));
-    plan.visit(selected_files, &mut state, |(worker, hits), entry| {
-        let result = (|| {
+    let mut matches = zg_pattern::collect_files(
+        &plan,
+        selected_files,
+        worker(&plan, request, &truncated)?,
+        |worker, entry, hits| {
             check_cancelled(request)?;
-            let entry = entry.map_err(|error| {
-                EngineError::storage_failure(format!("failed to traverse workspace: {error}"))
-            })?;
             if entry.file_type().is_some_and(|kind| kind.is_file())
                 && request.options.max_file_size_bytes != Some(0)
                 && matches_modified_time(entry.path(), request)
@@ -247,28 +245,10 @@ fn search_sync(
             {
                 search_file(root, entry.path(), worker, request, hits)?;
             }
-            Ok::<_, EngineError>(())
-        })();
-        if result.is_ok() && hits.is_empty() {
-            return WalkState::Continue;
-        }
-        let mut all = collected
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Ok(items) = &mut *all else {
-            return WalkState::Quit;
-        };
-        if let Err(error) = result {
-            *all = Err(error);
-            return WalkState::Quit;
-        }
-        items.append(hits);
-        WalkState::Continue
-    })
-    .map_err(|error| EngineError::storage_failure(format!("{error:#}")))?;
-    let mut matches: Vec<PatternMatch> = collected
-        .into_inner()
-        .map_err(|_| EngineError::internal("pattern result collector was poisoned"))??;
+            Ok(())
+        },
+        EngineError::storage_failure,
+    )?;
     check_cancelled(request)?;
     matches.sort_by(|left, right| {
         left.relative_path().cmp(right.relative_path()).then(
@@ -406,51 +386,14 @@ fn worker(
         .map_err(|error| EngineError::invalid_argument(error.to_string()))
 }
 
-/// The walker bypasses its filter for explicit roots. Resolve aliases once
-/// per directory argument and prune their children. Explicit files still win.
 fn workspace_filter(
     root: &Path,
     inputs: &[PathBuf],
-) -> Result<impl Fn(&ignore::DirEntry) -> bool + Send + Sync + 'static, EngineError> {
-    let storage = crate::workspace::location::StorageExclusions::new(root)?;
-    let internal = move |path: &Path| is_hard_ignored_path(path) || storage.contains(path, false);
-    let mut blocked = HashSet::new();
-    let root = root.to_path_buf();
-    let roots = inputs
-        .iter()
-        .map(|path| root.join(path))
-        .chain(inputs.is_empty().then(|| root.clone()));
-    for input in roots {
-        if internal(&input)
-            || (input.is_dir() && input.canonicalize().is_ok_and(|real| internal(&real)))
-        {
-            blocked.insert(input);
-        }
-    }
-    Ok(move |entry: &ignore::DirEntry| {
-        if entry.depth() == 0 || entry.is_stdin() {
-            return true;
-        }
-        let path = entry.path();
-        if entry.depth() == 1
-            && !blocked.is_empty()
-            && path
-                .parent()
-                .is_some_and(|parent| blocked.contains(&root.join(parent)))
-        {
-            return false;
-        }
-        // The parent already passed the filter. No allocation or metadata
-        // lookup is needed for an ordinary file.
-        if !entry.path_is_symlink() && entry.file_type().is_some_and(|kind| kind.is_file()) {
-            return !HARD_IGNORED_DIRECTORIES
-                .iter()
-                .any(|name| entry.file_name() == *name);
-        }
-        let full = root.join(path);
-        !(internal(&full)
-            || (entry.path_is_symlink() && full.canonicalize().is_ok_and(|real| internal(&real))))
-    })
+) -> EngineResult<impl Fn(&ignore::DirEntry) -> bool + Send + Sync + 'static> {
+    let storage = crate::workspace::location::storage_exclusions(root)?;
+    Ok(zg_pattern::selection::workspace_filter(
+        root, inputs, storage,
+    ))
 }
 
 fn glob_rules(request: &PatternSearchRequest) -> impl Iterator<Item = (&str, bool)> {
@@ -595,63 +538,6 @@ fn resolve_path(root: &Path, path: &Path) -> PathBuf {
     }
 }
 
-/// Resolves a search path whose descendants are matched against globs and ignore files.
-///
-/// The `ignore` crate strips the workspace root from candidates as a byte
-/// prefix, so `<root>/./src/a.rs` would be matched as `./src/a.rs` and miss
-/// `src/**`. Absolute paths are kept as given, as ripgrep keeps them. A
-/// trailing `/` or `/.` is kept, so a file named as a directory still fails
-/// to walk.
-fn resolve_match_path(root: &Path, path: &Path) -> PathBuf {
-    if path.is_absolute() {
-        return path.to_path_buf();
-    }
-    // Only the relative input is normalized: the root must keep its exact
-    // spelling (for example a `//` prefix) to match the override root.
-    let relative: PathBuf = path
-        .components()
-        .filter(|component| !matches!(component, Component::CurDir))
-        .collect();
-    // `.`, `./` and `./.` name the root itself, which needs no trailing marker.
-    if relative.as_os_str().is_empty() {
-        return root.to_path_buf();
-    }
-    let mut resolved = root.join(relative);
-    if !path
-        .components()
-        .any(|component| matches!(component, Component::Normal(_)))
-    {
-        return resolved;
-    }
-    let bytes = path.as_os_str().as_encoded_bytes();
-    let separator_at = |index: usize| {
-        bytes
-            .get(index)
-            .is_some_and(|&byte| std::path::is_separator(byte.into()))
-    };
-    let last = bytes.len() - 1;
-    let marker = if separator_at(last) {
-        std::path::MAIN_SEPARATOR_STR
-    } else if bytes[last] == b'.' && last > 0 && separator_at(last - 1) {
-        if cfg!(windows) { "\\." } else { "/." }
-    } else {
-        ""
-    };
-    resolved.as_mut_os_string().push(marker);
-    resolved
-}
-
-fn is_hard_ignored_path(path: &Path) -> bool {
-    path.components().any(|component| {
-        let Component::Normal(name) = component else {
-            return false;
-        };
-        HARD_IGNORED_DIRECTORIES
-            .iter()
-            .any(|directory| name == *directory)
-    })
-}
-
 fn empty_reply(
     root: &Path,
     request: &PatternSearchRequest,
@@ -670,15 +556,6 @@ fn matches_modified_time(path: &Path, request: &PatternSearchRequest) -> bool {
     let after = matching.modified_after_epoch_ms;
     let before = matching.modified_before_epoch_ms;
     in_modified_range(path, after, before)
-}
-
-fn in_modified_range(path: &Path, after: Option<u64>, before: Option<u64>) -> bool {
-    if after.is_none() && before.is_none() {
-        return true;
-    }
-    modified_epoch_ms(path).is_some_and(|time| {
-        after.is_none_or(|min| time >= min) && before.is_none_or(|max| time <= max)
-    })
 }
 
 struct ContextSource {
@@ -802,16 +679,6 @@ fn expand_context_with(
             start_byte_offset..content_range.end_byte_offset(),
         );
     }
-}
-
-fn modified_epoch_ms(path: &Path) -> Option<u64> {
-    std::fs::metadata(path)
-        .ok()?
-        .modified()
-        .ok()?
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|duration| u64::try_from(duration.as_millis()).ok())
 }
 
 #[cfg(test)]

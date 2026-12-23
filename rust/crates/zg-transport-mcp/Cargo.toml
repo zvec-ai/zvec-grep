@@ -9,7 +9,7 @@ publish.workspace = true
 
 [dependencies]
 async-trait.workspace = true
-chrono.workspace = true
+chrono = { workspace = true, features = ["clock"] }
 http.workspace = true
 ripgrep.workspace = true
 rmcp = { workspace = true, features = ["elicitation"] }

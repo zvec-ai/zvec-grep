@@ -144,6 +144,51 @@ jobs:
       - name: Test npm packaging
         run: node --test scripts/npm-*.test.mjs scripts/standalone-*.test.mjs npm/meta/install.test.cjs
 
+  lite:
+    name: rust lite (${{ matrix.os }})
+    needs: source
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.source.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.source.outputs.sha }}
+          persist-credentials: false
+      - name: Check the standalone dependency tree
+        shell: bash
+        run: |
+          cargo tree --locked -p zg-lite --features cli -e normal,build --prefix none > dependencies.txt
+          if grep -E '^(zg-(engine|app|cli|daemon|pdfium)|zvec-rust|llama-cpp-2|ort|liteparse|tree-sitter|tokio) ' dependencies.txt; then
+            echo "::error::Full-only dependency found in zg-lite"
+            exit 1
+          fi
+      - name: Test the Lite library and CLI
+        run: cargo test --locked -p zg-pattern -p zg-lite --features zg-lite/cli
+      - name: Build and run the standalone executable outside Cargo
+        shell: bash
+        run: |
+          cargo build --locked -p zg-lite --features cli --profile lite
+          binary=zg
+          if [[ "$RUNNER_OS" == Windows ]]; then binary=zg.exe; fi
+          cp "target/lite/$binary" "$RUNNER_TEMP/$binary"
+          cd "$RUNNER_TEMP"
+          wc -c "$binary"
+          printf 'zg-lite\n' | "./$binary" --rg --no-config -qP '(?<=zg-)lite' -
+          case "$RUNNER_OS" in
+            macOS) libraries=$(otool -L "$binary") ;;
+            Linux) libraries=$(ldd "$binary") ;;
+            Windows) libraries='' ;;
+          esac
+          if [[ "$libraries" == *libpcre2* ]]; then
+            echo "::error::zg-lite must link PCRE2 statically"
+            exit 1
+          fi
+
   test:
     name: rust test (${{ matrix.os }}${{ matrix.cuda && ', CUDA build on CPU' || '' }})
     needs: source

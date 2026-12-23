@@ -94,6 +94,33 @@ For development checks, continue with [contributing](../../CONTRIBUTING.md#verif
 For distributable bundles, follow [packaging and releasing](releasing.md).
 Cargo output is a development layout and can depend on local SDK cache paths.
 
+## Build Lite
+
+Lite builds the `zg_lite` Rust library and a single `zg` executable for
+`zg --rg`. Use the pinned Rust toolchain, a C compiler and a linker. Run from
+`rust/` so Cargo uses the workspace's static PCRE2 setting.
+
+```sh
+cargo build --locked -p zg-lite --features cli --profile lite
+./target/lite/zg --rg -F "zvec-grep Rust workspace" README.md
+```
+
+On Windows, run `.\target\lite\zg.exe`. On a matching host, Lite runs
+standalone. [Git revision searches](rg-revisions.md) need Git on PATH only
+to resolve named references in repositories using reftable.
+
+Lite does not start a daemon or load an index. It searches PDF bytes directly,
+even when a Full index contains extracted text.
+
+Both CLI packages name their binary `zg`. Build them separately and use the
+Lite profile to keep Full's executable intact. The Lite package enables its
+binary only with `--features cli`. For library-only use, omit the feature.
+Run its CLI tests in a separate target directory:
+
+```sh
+cargo test --locked -p zg-lite -p zg-pattern --features zg-lite/cli --target-dir target/lite-tests
+```
+
 ## Optional: build with CUDA
 
 CUDA builds are supported on Linux x86_64 and Windows x64. The pinned prebuilt
