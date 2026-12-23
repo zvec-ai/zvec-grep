@@ -91,7 +91,7 @@ impl ScanPolicy {
         let control_paths = control_paths(root, options.use_default_ignores(), &ignore_files);
         let policy = Self {
             root: root.to_path_buf(),
-            storage: crate::workspace::location::StorageExclusions::new(root)?,
+            storage: crate::workspace::location::storage_exclusions(root)?,
             options: options.clone(),
             ignore_files,
             matcher,

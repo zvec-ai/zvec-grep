@@ -113,7 +113,7 @@ pub(crate) async fn search(
     }
     let decision = ask(&targets, options.can_use_fts_only(), context).await?;
     if decision == Decision::FtsOnly {
-        zg_cli::use_fts_only(options);
+        zg_app::use_fts_only(options);
         return Ok(());
     }
     if query_targets(options, &context.ct).await? != targets {
@@ -166,11 +166,11 @@ fn disclosure(required: &QueryAuthorization) -> String {
         target.endpoint,
         target.endpoint_host,
         target.model,
-        zg_cli::output_path(&target.root).display(),
+        zg_app::output_path(&target.root).display(),
         target
             .workspace_roots
             .iter()
-            .map(|root| zg_cli::output_path(root).display().to_string())
+            .map(|root| zg_app::output_path(root).display().to_string())
             .collect::<Vec<_>>()
             .join(", "),
     )
@@ -258,11 +258,11 @@ fn format_unsupported_elicitation_message(
             .index_dir
             .as_deref()
             .map_or_else(String::new, |path| {
-                format!(" --index-dir \"{}\"", zg_cli::output_path(path).display())
+                format!(" --index-dir \"{}\"", zg_app::output_path(path).display())
             });
         return format!(
             "This MCP client cannot request consent. Run `zg --index \"{}\"{storage}` in a terminal with the same model and endpoint settings, preserving any scan/index options. Use `--allow-remote` for one build.",
-            zg_cli::output_path(&target.root).display(),
+            zg_app::output_path(&target.root).display(),
         );
     }
     let fallback = if allow_fts {
@@ -272,7 +272,7 @@ fn format_unsupported_elicitation_message(
     };
     format!(
         "This MCP client cannot request consent. {WORKSPACE_SCOPE} To approve, run `zg --auth grant \"{}\" --capability embedding --scope workspace` in a terminal.{fallback}",
-        zg_cli::output_path(&target.root).display(),
+        zg_app::output_path(&target.root).display(),
     )
 }
 

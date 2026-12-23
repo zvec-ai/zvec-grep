@@ -130,7 +130,7 @@ async fn selected_files(options: &PathsOptions) -> EngineResult<PathsResult> {
     let policy = Arc::new(ScanPolicy::for_current_source(&root, &scan)?);
     let matcher = GlobMatcher::new(&root, &options.filter.globs)?;
     let format = compile_format_filter(&options.filter);
-    let files = crate::pattern::files::list_with_policy(
+    let files = super::pattern_search::files::list_with_policy(
         FilesOptions {
             root: Some(root.clone()),
             // Workspace policy owns ignore and hidden selection for automatic lookup.

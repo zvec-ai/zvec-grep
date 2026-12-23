@@ -91,7 +91,13 @@ resources for the command's lifetime. Mode differences are recorded in
 
 - `zg-engine`: typed engine API and private retrieval, indexing, extraction,
   model, storage, and workspace services.
-- `zg-cli` and `zg`: argument parsing, terminal rendering, and binary lifecycle.
+- `zg-cli` builds `zg` and `zg-launcher`. It handles command-line arguments,
+  terminal interaction, and the process lifecycle.
+- `zg-lite` builds a standalone `zg --rg` executable and a Rust library.
+- `zg-pattern` runs embedded ripgrep over files and Git revisions for both CLIs.
+  The full engine supplies indexed PDF text and collects structured results.
+- `zg-app` provides managed rg argument parsing, result and path formatting,
+  and the FTS-only fallback shared by `zg-cli` and `zg-transport-mcp`.
 - `zg-host-native`: native scanner and watcher implementations used by the engine.
 - `zg-llama-native`: native llama/ggml backend loading boundary.
 - `zg-pdfium`: shared PDFium loading for native PDF parsing and page rendering.

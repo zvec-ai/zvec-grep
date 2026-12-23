@@ -24,12 +24,10 @@ anyhow = "1"
 async-trait.workspace = true
 base64 = "0.23.1"
 chacha20poly1305 = { version = "0.10.1", features = ["std"] }
-chrono.workspace = true
 encoding_rs = "0.8.35"
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp"] }
 futures-util = "0.3.34"
 getrandom = "0.4.3"
-gix.workspace = true
 half = "2.7.1"
 hex = "0.4.3"
 http.workspace = true
@@ -79,6 +77,7 @@ tree-sitter-typescript.workspace = true
 uuid.workspace = true
 zg-engine-macros = { path = "macros" }
 zg-host-native = { path = "../zg-host-native" }
+zg-pattern = { path = "pattern" }
 zg-pdfium = { path = "../zg-pdfium" }
 zg-llama-native = { path = "../zg-llama-native" }
 zg-ort-native = { path = "../zg-ort-native", optional = true }

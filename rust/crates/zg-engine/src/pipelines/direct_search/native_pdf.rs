@@ -29,6 +29,21 @@ use crate::{
     },
 };
 
+/// Register indexed text lazily. A non-PDF path never incurs a workspace lookup.
+pub(crate) fn register_pdf_source(plan: &mut ripgrep::Plan) {
+    let pdfs = PdfSources::default();
+    plan.set_source(move |path| {
+        if path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
+        {
+            pdfs.read(path)
+        } else {
+            Ok(None)
+        }
+    });
+}
+
 /// One cache per invocation. Resolve each directory separately so a nested
 /// workspace takes precedence even when its parent index is already open.
 #[derive(Default)]

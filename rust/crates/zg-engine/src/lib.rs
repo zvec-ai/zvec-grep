@@ -12,7 +12,6 @@ mod error;
 mod extraction;
 mod file_selection;
 mod models;
-mod pattern;
 mod pipelines;
 mod service;
 mod storage;
@@ -70,12 +69,16 @@ impl ZvecGrep {
     /// Use [`Self::context`] with `rg` enabled for structured results.
     #[must_use]
     pub fn run_pattern_cli(args: &[std::ffi::OsString]) -> std::process::ExitCode {
-        pattern::run_cli(args)
+        zg_pattern::run_pattern_cli(
+            args,
+            |root| Ok(workspace::location::storage_exclusions(root)?),
+            pipelines::direct_search::register_pdf_source,
+        )
     }
 
     /// Enumerates current files without reading source contents or opening an index.
     pub async fn files(&self, options: FilesOptions) -> EngineResult<FilesResult> {
-        pattern::files::list(options)
+        pipelines::pattern_search::files::list(options)
             .await
             .map_err(|error| error.report_here())
     }
