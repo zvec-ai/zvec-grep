@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
-import { writeJson } from "../core/io.mjs";
+import { isDeepStrictEqual } from "node:util";
+import { objectHash, writeJson } from "../core/io.mjs";
 import { GOLD_STAGES, summarizeGoldStages } from "../metrics/gold-stages.mjs";
 
 const REPORT_ROWS = GOLD_STAGES.filter(({ label }) => label).map(
@@ -77,8 +78,17 @@ export function validateGoldStageSummary(summary) {
   };
 }
 
-export async function writeGoldStages(directory, calls) {
-  const summary = summarizeGoldStages(calls);
+export function goldStageSummary(calls, scoring) {
+  return {
+    ...summarizeGoldStages(calls),
+    qa_scoring: scoring,
+    // Different per-task traces can produce the same aggregate counts.
+    calls_sha256: objectHash(calls),
+  };
+}
+
+export async function writeGoldStages(directory, calls, scoring) {
+  const summary = goldStageSummary(calls, scoring);
   await writeJson(join(directory, "gold-stages.json"), { summary, calls });
   return summary;
 }
@@ -99,8 +109,15 @@ export function goldStageCaptureWarning(summary) {
   return `⚠️ Stage capture incomplete: **${observed_calls}/${calls}** verified, **${invalid_calls}** invalid, **${unobserved}** unobserved. Unverified stage coverage is unknown. Retrieval quality results are reported separately.`;
 }
 
-export function goldStagesMarkdown(summary) {
+export function goldStagesMarkdown(summary, scoring) {
   if (!summary) return [];
+  if (!scoring || !isDeepStrictEqual(summary.qa_scoring, scoring))
+    return [
+      "",
+      "### Gold coverage by retrieval stage",
+      "",
+      "N/A — missing or mismatched stage scoring rules.",
+    ];
   validateGoldStageSummary(summary);
   const captureWarning = goldStageCaptureWarning(summary);
   const lines = [

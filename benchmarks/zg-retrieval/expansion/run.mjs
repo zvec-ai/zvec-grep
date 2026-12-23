@@ -328,7 +328,7 @@ export function markdownPilotReport(report) {
         `- \`${String(failure.task_id).replaceAll("`", "")}\`: ${String(failure.reason).replaceAll(/\r?\n/g, " ")}`,
       );
   }
-  lines.push(...goldStagesMarkdown(report.gold_stages));
+  lines.push(...goldStagesMarkdown(report.gold_stages, report.qa_scoring));
   return `${lines.join("\n")}\n`;
 }
 
@@ -810,7 +810,11 @@ export async function main(args = process.argv.slice(2)) {
         );
       }
     }
-    report.gold_stages = await writeGoldStages(output, calls);
+    report.gold_stages = await writeGoldStages(
+      output,
+      calls,
+      report.qa_scoring,
+    );
   }
   await writeReport(output, report, pilot);
   console.log(`Report: ${join(output, "report.md")}`);
