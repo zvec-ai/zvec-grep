@@ -20,13 +20,15 @@ use crate::{
             ContextItemKind, ContextItemStatus, ContextSource, EmptyReason, MatchedBy, TimingEntry,
         },
     },
-    pattern::{
+    pipelines::pattern_search::{
         PatternSearchService,
         types::{DeferredSources, PatternSearchReply, PatternSearchRequest, ScanOptions},
     },
 };
 
-pub(crate) use self::native_pdf::PdfSources;
+#[cfg(test)]
+use self::native_pdf::PdfSources;
+pub(crate) use self::native_pdf::register_pdf_source;
 use self::structure::{
     EnrichedPatternMatch, StructureEnrichmentResult, enrich_pattern_matches_with_structure,
     pattern_matches_without_structure,

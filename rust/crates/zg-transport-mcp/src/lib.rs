@@ -35,7 +35,7 @@ use rmcp::{
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use zg_cli::{ParsedRgArgs, files_options, output_path, parse_rg_args};
+use zg_app::{ParsedRgArgs, files_options, output_path, parse_rg_args};
 use zg_engine::{
     EngineError, ErrorReport, ErrorSite, ZvecGrep,
     api::{
@@ -494,7 +494,7 @@ impl ZvecGrepMcpServer {
             Err(error) => return Ok(error_result(&error)),
         };
         let mut bytes = Vec::new();
-        zg_cli::write_definitions(&mut bytes, &matches, zg_cli::ColorMode::Never, false)
+        zg_app::write_definitions(&mut bytes, &matches, zg_app::ColorMode::Never, false)
             .expect("writing definitions to a byte buffer cannot fail");
         Ok(CallToolResult::success(vec![ContentBlock::text(
             String::from_utf8(bytes).expect("definition output is UTF-8"),
@@ -2340,11 +2340,11 @@ fn relationship_result_to_tool_result(
     direction: Direction,
 ) -> CallToolResult {
     let mut bytes = Vec::new();
-    zg_cli::write_relationships(
+    zg_app::write_relationships(
         &mut bytes,
         result,
         direction,
-        zg_cli::ColorMode::Never,
+        zg_app::ColorMode::Never,
         false,
     )
     .expect("writing relationships to a byte buffer cannot fail");
@@ -2418,7 +2418,7 @@ fn index_operation_to_result(reply: &IndexOperationResult, debug: bool) -> CallT
 }
 
 fn drop_result_to_index_result(root: &Path, result: &DropResult) -> CallToolResult {
-    let notice = zg_cli::drop_cleanup_notice(root, result);
+    let notice = zg_app::drop_cleanup_notice(root, result);
     structured_result(IndexOutput {
         root: output_path(root).display().to_string(),
         job_id: "drop".to_owned(),
@@ -2435,7 +2435,7 @@ fn drop_result_to_index_result(root: &Path, result: &DropResult) -> CallToolResu
 }
 
 fn drop_result_to_result(root: &Path, result: &DropResult) -> CallToolResult {
-    let notice = zg_cli::drop_cleanup_notice(root, result);
+    let notice = zg_app::drop_cleanup_notice(root, result);
     structured_result(IndexDropOutput {
         root: output_path(root).display().to_string(),
         removed: result.removed,

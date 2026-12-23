@@ -26,7 +26,7 @@ use crate::{
     extraction::{
         ChunkOptions, TextSource, extract, rust_file_modules, supports_symbol_extraction,
     },
-    pattern::{
+    pipelines::pattern_search::{
         PatternSearchService,
         types::{PatternMatch, PatternSearchRequest, ScanOptions},
     },

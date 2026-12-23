@@ -3,9 +3,9 @@ use super::{indexed, preview, unindexed};
 use crate::{
     EngineResult,
     api::definitions::{DefinitionOptions, DefinitionResult},
-    pattern::PatternSearchService,
     pipelines::{
         indexing::service::WorkspaceIndexService,
+        pattern_search::PatternSearchService,
         symbols::storage::{SymbolRead, read_index},
     },
     storage::read_session::ReadSessionCache,

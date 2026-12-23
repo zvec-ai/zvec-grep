@@ -1,5 +1,6 @@
 [package]
 name = "zg-cli"
+default-run = "zg"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -7,28 +8,58 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[[bin]]
+name = "zg"
+path = "src/main.rs"
+
+[features]
+default = []
+cuda = ["zg-engine/cuda", "dep:llama-cpp-sys-2"]
+
 [dependencies]
+# Direct dependency exposes DEP_LLAMA_RUNTIME_* (SDK) and DEP_LLAMA_BACKENDS_DIR
+# (source) to zg's build script; the engine owns runtime behavior/native features.
+llama-cpp-sys-2 = { workspace = true, optional = true }
 clap.workspace = true
 crossterm = { workspace = true, features = ["bracketed-paste"] }
 ripgrep.workspace = true
+serde = { workspace = true, features = ["derive"] }
 # Configuration objects can contain first-match rules whose order must survive edits.
 serde_json = { workspace = true, features = ["preserve_order"] }
-serde = { workspace = true, features = ["derive"] }
-toml.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
-uuid.workspace = true
-unicode-width.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "signal", "process"] }
 tokio-util.workspace = true
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+unicode-width.workspace = true
+uuid.workspace = true
+zg-app = { path = "../zg-app" }
+zg-daemon = { path = "../zg-daemon" }
+zg-daemon-protocol = { path = "../zg-daemon-protocol" }
 zg-engine = { path = "../zg-engine" }
+zvec-rust.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-dunce = "1.0.5"
+tempfile.workspace = true
 winapi-util = "0.1.11"
+
+[build-dependencies]
+cc = "1.4.4"
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+zvec-rust-build.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
 unicode-width = { workspace = true, features = ["cjk"] }
 zg-testkit = { path = "../zg-testkit" }
+
+[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dev-dependencies]
+rustix = { version = "1.1", features = ["fs", "pty", "termios"] }
 
 [lints]
 workspace = true

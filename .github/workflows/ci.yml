@@ -125,6 +125,16 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+      - name: Exclude CI directories from Windows Defender
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $paths = @($env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, $env:LOCALAPPDATA, $env:APPDATA) | Where-Object { $_ }
+          try {
+            Add-MpPreference -ExclusionPath $paths
+          } catch {
+            Write-Host "Skipping Windows Defender exclusion: $_"
+          }
       - uses: actions/setup-node@v6
         with:
           node-version: ${{ matrix.node }}
@@ -154,13 +164,23 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+      - name: Exclude CI directories from Windows Defender
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $paths = @($env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, $env:LOCALAPPDATA, $env:APPDATA) | Where-Object { $_ }
+          try {
+            Add-MpPreference -ExclusionPath $paths
+          } catch {
+            Write-Host "Skipping Windows Defender exclusion: $_"
+          }
       - uses: actions/setup-node@v6
         with:
           node-version: ${{ matrix.node }}
           cache: npm
       - run: npm ci
       - run: npm run test:integration
-      - run: npm run test:e2e
+      - run: npm run test:run:e2e
 
   package-consumer:
     name: package-consumer (${{ matrix.os }})
@@ -176,6 +196,16 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+      - name: Exclude CI directories from Windows Defender
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $paths = @($env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, $env:LOCALAPPDATA, $env:APPDATA) | Where-Object { $_ }
+          try {
+            Add-MpPreference -ExclusionPath $paths
+          } catch {
+            Write-Host "Skipping Windows Defender exclusion: $_"
+          }
       - uses: actions/setup-node@v6
         with:
           node-version: 24
@@ -211,17 +241,27 @@ jobs:
           name: package-candidate
           path: ${{ runner.temp }}/package
       - name: Restore the real model cache
-        uses: actions/cache@v5
+        id: model-cache
+        uses: actions/cache/restore@v5
         with:
           path: ${{ runner.temp }}/zvec-grep-model-cache
           key: >-
-            local-model-v2-${{ runner.os }}-${{ runner.arch }}-${{ matrix.model }}-${{ hashFiles('src/engine/models/catalog.ts', 'package-lock.json') }}
+            local-model-v3-${{ runner.os }}-${{ runner.arch }}-${{ matrix.model }}-${{ hashFiles('src/engine/models/catalog.ts') }}
+          restore-keys: |
+            local-model-v3-${{ runner.os }}-${{ runner.arch }}-${{ matrix.model }}-
+            local-model-v2-${{ runner.os }}-${{ runner.arch }}-${{ matrix.model }}-
       - name: Run the packed package with real local embeddings
         env:
           ZVEC_GREP_PACKAGE_TARBALL: ${{ runner.temp }}/package
           ZVEC_GREP_MODEL_CACHE: ${{ runner.temp }}/zvec-grep-model-cache
           ZVEC_GREP_SMOKE_MODEL: ${{ matrix.model }}
         run: npm run test:smoke:local-model
+      - name: Save the real model cache
+        if: ${{ github.event_name != 'pull_request' && steps.model-cache.outputs.cache-hit != 'true' && steps.model-cache.outputs.cache-primary-key != '' }}
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ runner.temp }}/zvec-grep-model-cache
+          key: ${{ steps.model-cache.outputs.cache-primary-key }}
 
   isolated-install:
     name: isolated-install
