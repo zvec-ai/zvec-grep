@@ -76,6 +76,7 @@ impl Drop for CreatedDirs {
         // Never recurse or remove directories another process replaced or populated.
         while let Some((path, original)) = self.0.pop() {
             if Handle::from_path(&path).is_ok_and(|current| current == original) {
+                drop(original);
                 let _ = fs::remove_dir(path);
             }
         }

@@ -38,7 +38,9 @@ pub(super) fn copy_exclusive(staged: &Path, target: &Path) -> io::Result<()> {
         if io::copy(&mut source, &mut output)? != metadata.len() {
             return Err(io::Error::other("Staged file changed during copy"));
         }
-        output.set_permissions(metadata.permissions())?;
+        if output.metadata()?.permissions() != metadata.permissions() {
+            output.set_permissions(metadata.permissions())?;
+        }
         output.sync_all()
     };
     copy().map_err(|err| {
