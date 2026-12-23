@@ -492,6 +492,134 @@ fn whole_query_keeps_extracted_method_with_call_parentheses() {
 }
 
 #[test]
+fn whole_query_keeps_extracted_method_in_php_namespace() {
+    use crate::extraction::{ChunkOptions, TextSource, extract_for_indexing};
+
+    let php_source = "<?php\nnamespace App {\nclass Cache {\n    public static function lookup() { return 1; }\n}\n}\n";
+    let extracted = extract_for_indexing(
+        TextSource {
+            relative_path: std::path::Path::new("src/service.php"),
+            formats: &[crate::domain::FileFormat::Php],
+            text: php_source,
+        },
+        ChunkOptions::default(),
+    )
+    .expect("PHP extraction");
+    let mut extracted_hits = Vec::new();
+    for entity in extracted.fragments {
+        let Some(EntityMetadata::Code(ref code)) = entity.metadata else {
+            continue;
+        };
+        if !matches!(
+            code.symbol_type,
+            Some(SymbolType::Class | SymbolType::Function)
+        ) {
+            continue;
+        }
+        let Some(name) = &code.symbol_name else {
+            continue;
+        };
+        let mut candidate = hit(
+            name,
+            1,
+            "src/service.php",
+            1.0,
+            extracted_hits.len() + 1,
+            None,
+        );
+        candidate.entity = Entity::new(
+            candidate.entity.id().clone(),
+            candidate.file.id(),
+            entity.source_range,
+            entity.content,
+            entity.metadata,
+            candidate.entity.fragments().to_vec(),
+        )
+        .expect("extracted PHP symbol");
+        extracted_hits.push(candidate);
+    }
+    assert_eq!(
+        extracted_hits.len(),
+        2,
+        "Cache and lookup must be extracted"
+    );
+    for (query, expected) in [
+        (r"App\Cache::lookup()", "lookup"),
+        (r"\App\Cache::lookup()", "lookup"),
+        (r"`App\Cache::lookup()`", "lookup"),
+        (r"App\Cache::lookup", "lookup"),
+        (r"Other\Cache::lookup()", "Cache"),
+    ] {
+        let out = run(query, extracted_hits.clone(), &QueryFilter::default(), 2);
+        assert_eq!(out.len(), 1, "{query}");
+        assert_eq!(out[0].entity.id().as_str(), expected, "{query}");
+    }
+
+    // With a competing file hit, selecting the directly named PHP method must
+    // decay its enclosing class instead of protecting it from file decay.
+    let mut method = extracted_hits
+        .iter()
+        .find(|h| h.entity.id().as_str() == "lookup")
+        .expect("lookup")
+        .clone();
+    method.score = 1.0;
+    method.rank = 1;
+    let mut class = extracted_hits
+        .iter()
+        .find(|h| h.entity.id().as_str() == "Cache")
+        .expect("Cache")
+        .clone();
+    class.score = 0.90;
+    class.rank = 2;
+    let client = with_range(
+        hit(
+            "invoke",
+            2,
+            "src/client.php",
+            0.85,
+            3,
+            Some(code(SymbolType::Function, "invoke", None)),
+        ),
+        0,
+        80,
+    );
+    for query_text in [r"App\Cache::lookup()", r"\App\Cache::lookup()"] {
+        let out = run(
+            query_text,
+            vec![method.clone(), class.clone(), client.clone()],
+            &QueryFilter::default(),
+            2,
+        );
+        let ids: Vec<_> = out.iter().map(|h| h.entity.id().as_str()).collect();
+        assert_eq!(ids, ["lookup", "invoke"], "{query_text}");
+
+        let routes = [ResolvedSearchRoute {
+            id: "fts".into(),
+            mode: ContextRouteMode::Fts,
+            query: query_text.into(),
+        }];
+        let (query, mut scored) = score_code(
+            vec![method.clone(), class.clone(), client.clone()],
+            &routes,
+            &QueryFilter::default(),
+            1.0,
+            Policy::CURRENT,
+        );
+        for item in &mut scored {
+            item.reset_selection();
+        }
+        let mut counts = HashMap::new();
+        let first = take_best(&mut scored, &mut counts, false, &query).expect("first pick");
+        assert_eq!(first.hit.entity.id().as_str(), "lookup", "{query_text}");
+        let parent = scored
+            .iter()
+            .find(|item| item.hit.entity.id().as_str() == "Cache")
+            .expect("Cache remaining");
+        assert_eq!(parent.file_divisor, 1.2, "{query_text}");
+    }
+}
+
+#[test]
 fn a_broader_query_keeps_the_enclosing_source_only_if_it_earned_a_slot() {
     let hits = vec![
         symbol_at("from_index", 1, SymbolType::Function, 10, 20),
@@ -1868,23 +1996,55 @@ fn piecewise_file_decay_softens_first_two_and_steepens_beyond_two() {
 
 #[test]
 fn enclosing_parent_is_protected_from_child_file_decay() {
-    let hits = vec![
-        scored_symbol_at("child_fn", 1, SymbolType::Function, 10, 30, 1.0),
-        hit("peer", 2, "other.py", 0.88, 2, None),
-        scored_symbol_at("ParentClass", 3, SymbolType::Class, 0, 100, 0.90),
-    ];
-    let out = run("behavior", hits, &QueryFilter::default(), 2);
+    let make_hits = || {
+        vec![
+            scored_symbol_at("child_fn", 1, SymbolType::Function, 10, 30, 1.0),
+            hit("peer", 2, "other.py", 0.88, 2, None),
+            scored_symbol_at("ParentClass", 3, SymbolType::Class, 0, 100, 0.90),
+        ]
+    };
+    let out = run("behavior", make_hits(), &QueryFilter::default(), 2);
     assert_eq!(out[0].entity.id().as_str(), "ParentClass");
 
     // When the query directly names the child method, the parent is not exempted.
-    let direct_hits = vec![
-        scored_symbol_at("child_fn", 1, SymbolType::Function, 10, 30, 1.0),
-        hit("peer", 2, "other.py", 0.88, 2, None),
-        scored_symbol_at("ParentClass", 3, SymbolType::Class, 0, 100, 0.90),
-    ];
-    let direct_out = run("child_fn", direct_hits, &QueryFilter::default(), 2);
+    let direct_out = run("child_fn", make_hits(), &QueryFilter::default(), 2);
     assert_eq!(direct_out[0].entity.id().as_str(), "child_fn");
     assert_eq!(direct_out[1].entity.id().as_str(), "peer");
+
+    // Also assert the pre-deduplication state immediately after selecting `child_fn`,
+    // since deduplication + backfill alone can mask a broken `!selected_direct` guard.
+    for (query_text, expected_divisor, expected_score) in
+        [("behavior", 1.0, 0.90), ("child_fn", 1.2, 0.90 / 1.2)]
+    {
+        let routes = [ResolvedSearchRoute {
+            id: "fts".into(),
+            mode: ContextRouteMode::Fts,
+            query: query_text.into(),
+        }];
+        let (query, mut scored) = score_code(
+            make_hits(),
+            &routes,
+            &QueryFilter::default(),
+            1.0,
+            Policy::CURRENT,
+        );
+        for item in &mut scored {
+            item.reset_selection();
+        }
+        let mut counts = HashMap::new();
+        let first = take_best(&mut scored, &mut counts, false, &query).expect("first pick");
+        assert_eq!(first.hit.entity.id().as_str(), "child_fn");
+        let parent = scored
+            .iter()
+            .find(|item| item.hit.entity.id().as_str() == "ParentClass")
+            .expect("ParentClass remaining");
+        assert_eq!(parent.file_divisor, expected_divisor, "{query_text}");
+        assert!(
+            (parent.hit.score - expected_score).abs() < 1e-12,
+            "{query_text}: got {}",
+            parent.hit.score
+        );
+    }
 }
 
 #[test]
@@ -1996,4 +2156,38 @@ fn exempt_value_selection_still_records_conflict_for_anchored_function() {
         .expect("size_method trace");
     assert_eq!(size_trace.file_count_at_selection, 2);
     assert_eq!(size_trace.diversity_factor, 1.0 / diversity_divisor(2));
+}
+
+#[test]
+fn backfill_recomputes_decay_when_intermediate_pick_reorders_file() {
+    use SymbolType::{Class, Function, Value};
+
+    let mut hits = Vec::new();
+    for (id, rank, kind, start, end) in [
+        ("C1", 1, Function, 10, 20),
+        ("C2", 2, Function, 30, 40),
+        ("V", 8, Value, 110, 120),
+        ("P", 16, Class, 0, 100),
+        ("S", 34, Function, 130, 140),
+        ("Y", 40, Function, 150, 160),
+        ("X", 65, Function, 0, 10),
+    ] {
+        let score = 61.0 / (60.0 + rank as f64);
+        let mut h = if id == "X" {
+            with_range(
+                hit(id, 2, "other.py", score, rank, Some(code(kind, id, None))),
+                start,
+                end,
+            )
+        } else {
+            scored_symbol_at(id, rank, kind, start, end, score)
+        };
+        h.matched_by = MatchedBy::FtsAndVector;
+        hits.push(h);
+    }
+    let out = run("behavior", hits, &QueryFilter::default(), 4);
+    let ids: Vec<_> = out.iter().map(|h| h.entity.id().as_str()).collect();
+    // P covers C1 and C2; once backfilled V moves ahead of S, the fourth slot
+    // must go to X (0.488) ahead of Y (0.61 / 1.3 = 0.4692).
+    assert_eq!(ids, ["P", "V", "S", "X"]);
 }

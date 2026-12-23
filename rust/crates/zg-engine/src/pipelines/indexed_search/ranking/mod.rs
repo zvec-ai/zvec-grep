@@ -524,6 +524,22 @@ fn order_selected(
     std::iter::from_fn(|| take_best(&mut items, counts, single_file, query)).collect()
 }
 
+fn replay_pool(
+    selected: &[Scored],
+    pool: &mut [Scored],
+    counts: &mut HashMap<FileId, u32>,
+    single_file: bool,
+    query: &QueryFeatures,
+) {
+    counts.clear();
+    for item in pool.iter_mut() {
+        item.reset_selection();
+    }
+    for item in selected {
+        record_selection(item, pool, counts, single_file, query);
+    }
+}
+
 fn select(
     mut scored: Vec<Scored>,
     query: &QueryFeatures,
@@ -548,27 +564,46 @@ fn select(
         // Reorder surviving representatives before replaying selection state onto
         // backfill candidates, since per-step exemptions are order-dependent.
         selected = order_selected(selected, &mut selected_per_file, single_file, query);
-        selected_per_file.clear();
         scored.retain(|other| !selected.iter().any(|item| nested_symbols(item, other)));
-        for item in &mut scored {
-            item.reset_selection();
-        }
-        for item in &selected {
-            record_selection(
-                item,
-                &mut scored,
-                &mut selected_per_file,
-                single_file,
-                query,
-            );
-        }
+        replay_pool(
+            &selected,
+            &mut scored,
+            &mut selected_per_file,
+            single_file,
+            query,
+        );
         while selected.len() < code_ranks.len() {
             let Some(item) = take_best(&mut scored, &mut selected_per_file, single_file, query)
             else {
                 break;
             };
             scored.retain(|other| !nested_symbols(&item, other));
+            let inserted_file = item.hit.file.id();
+            let had_same_file = selected.iter().any(|s| s.hit.file.id() == inserted_file);
             selected.push(item);
+            // If a backfilled hit moves ahead of an earlier hit in the same file,
+            // recompute remaining candidate divisors before picking the next slot.
+            if had_same_file && selected.len() < code_ranks.len() && !scored.is_empty() {
+                let prev_file_order: Vec<_> = selected
+                    .iter()
+                    .filter(|s| s.hit.file.id() == inserted_file)
+                    .map(|s| s.hit.entity.id().clone())
+                    .collect();
+                selected = order_selected(selected, &mut selected_per_file, single_file, query);
+                let next_file_order = selected
+                    .iter()
+                    .filter(|s| s.hit.file.id() == inserted_file)
+                    .map(|s| s.hit.entity.id());
+                if !prev_file_order.iter().eq(next_file_order) {
+                    replay_pool(
+                        &selected,
+                        &mut scored,
+                        &mut selected_per_file,
+                        single_file,
+                        query,
+                    );
+                }
+            }
         }
 
         // The removed symbols influenced the original per-file penalties.

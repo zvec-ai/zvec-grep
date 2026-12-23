@@ -439,7 +439,7 @@ impl QueryFeatures {
                     if !is_call && word.contains('.') && !word.contains("::") {
                         self.paths.push(word.to_owned());
                     }
-                    let qualified = word.trim_start_matches('\\').replace(['.', '\\'], "::");
+                    let qualified = normalize_qualified_name(word);
                     // An explicit call identifies its owner regardless of method capitalization.
                     // An uncalled qualified type (Outer.Inner) retains its full scope.
                     if let Some((owner, member)) = qualified.rsplit_once("::")
@@ -668,13 +668,26 @@ fn rust_scope_without_arguments(scope: &str) -> String {
     owner
 }
 
+fn normalize_qualified_name(name: &str) -> String {
+    name.trim_start_matches('\\').replace(['.', '\\'], "::")
+}
+
 fn normalize_literal(query: &str) -> String {
     let query = query.trim();
-    query
+    let literal = query
         .strip_prefix('`')
         .and_then(|quoted| quoted.strip_suffix('`'))
-        .unwrap_or(query)
-        .replace('.', "::")
+        .unwrap_or(query);
+    let bare = literal.strip_suffix("()").unwrap_or(literal);
+    if php_method(bare) {
+        let normalized = normalize_qualified_name(bare);
+        return if literal.ends_with("()") {
+            format!("{normalized}()")
+        } else {
+            normalized
+        };
+    }
+    literal.replace('.', "::")
 }
 
 fn identifiers(query: &str) -> Vec<String> {
