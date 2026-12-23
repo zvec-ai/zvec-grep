@@ -1,0 +1,27 @@
+[package]
+name = "zg-lite"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+# Keep the workspace's default `zg` binary unambiguous.
+[[bin]]
+name = "zg"
+path = "src/main.rs"
+required-features = ["cli"]
+
+[features]
+cli = []
+
+[dependencies]
+zg-pattern = { path = "../../zg-engine/pattern" }
+
+[dev-dependencies]
+serde_json.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

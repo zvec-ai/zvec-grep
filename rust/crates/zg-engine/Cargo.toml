@@ -21,19 +21,16 @@ cuda = [
 vulkan = ["llama-cpp-2/vulkan", "ort/webgpu"]
 
 [dependencies]
+anyhow = "1"
 async-trait.workspace = true
 base64 = "0.23.1"
 chacha20poly1305 = { version = "0.10.1", features = ["std"] }
 encoding_rs = "0.8.35"
 futures-util = "0.3.34"
 getrandom = "0.4.3"
-gix.workspace = true
-globset.workspace = true
-grep.workspace = true
 half = "2.7.1"
 hex = "0.4.3"
 http.workspace = true
-ignore.workspace = true
 httpdate = "1.0.3"
 hyper.workspace = true
 hyper-util = { workspace = true, features = ["client-legacy", "client-proxy"] }
@@ -46,6 +43,7 @@ liteparse.workspace = true
 reqwest = { version = "0.13.4", default-features = false, features = ["rustls", "stream"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
 rayon = "1.11.0"
+ripgrep.workspace = true
 roxmltree = "0.20.0"
 safetensors = "0.5.3"
 serde.workspace = true
@@ -79,6 +77,7 @@ tree-sitter-typescript.workspace = true
 uuid.workspace = true
 zg-engine-macros = { path = "macros" }
 zg-host-native = { path = "../zg-host-native" }
+zg-pattern = { path = "pattern" }
 zg-pdfium = { path = "../zg-pdfium" }
 zg-llama-native = { path = "../zg-llama-native", optional = true }
 zg-ort-native = { path = "../zg-ort-native", optional = true }

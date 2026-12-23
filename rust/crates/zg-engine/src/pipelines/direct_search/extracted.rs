@@ -5,14 +5,14 @@ use crate::{
         ContentRange, ContextContentRole, ContextItem, ContextItemKind, ContextItemStatus,
         MatchedBy,
     },
-    domain::{Content, Entity, WorkspaceLayout},
-    lexical::{
-        extracted::{ExtractedFileState, ExtractedMatcher},
-        types::{LexicalMatch, LexicalSearchRequest},
-    },
+    domain::{Content, Entity, FileRecord, WorkspaceLayout},
     pipelines::{
         freshness::file_freshness_status,
         indexed_search::writer::WriterContexts,
+        pattern_search::{
+            extracted::{ExtractedFileState, ExtractedMatcher},
+            types::{PatternMatch, PatternSearchRequest},
+        },
         read_access::{ReadSource, acquire_read_source},
     },
     storage::{IndexStore, read_session::ReadSessionLease},
@@ -21,7 +21,7 @@ use crate::{
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
-    sync::atomic::Ordering,
+    sync::{Arc, atomic::Ordering},
 };
 
 #[derive(Default)]
@@ -39,13 +39,13 @@ pub(super) struct SearchResult {
 pub(super) struct EntityMatches {
     pub relative_path: PathBuf,
     pub source_start: u64,
-    pub hits: Vec<LexicalMatch>,
+    pub hits: Vec<PatternMatch>,
     path: PathBuf,
     status: ContextItemStatus,
     entity: Entity,
 }
 
-fn index_warning(path: &Path, error: EngineError) -> EngineResult<String> {
+pub(super) fn index_warning(path: &Path, error: EngineError) -> EngineResult<String> {
     match error.code() {
         EngineError::STORAGE_FAILURE
         | EngineError::INDEX_INCOMPATIBLE
@@ -66,7 +66,8 @@ fn index_warning(path: &Path, error: EngineError) -> EngineResult<String> {
 
 pub(super) async fn search(
     paths: Vec<PathBuf>,
-    request: &LexicalSearchRequest,
+    plan: &Arc<ripgrep::Plan>,
+    request: &PatternSearchRequest,
     timeout_ms: Option<u64>,
     writers: &WriterContexts,
 ) -> EngineResult<SearchResult> {
@@ -95,7 +96,16 @@ pub(super) async fn search(
     }
     let wait = LockWait::new(request.signal.as_ref(), timeout_ms)?;
     for (root, (layout, paths)) in workspaces {
-        let mut found = match search_workspace(&root, layout, &paths, request, &wait, writers).await
+        let mut found = match search_workspace(
+            &root,
+            layout,
+            &paths,
+            Arc::clone(plan),
+            request,
+            &wait,
+            writers,
+        )
+        .await
         {
             Ok(found) => found,
             Err(error) => {
@@ -118,7 +128,8 @@ async fn search_workspace(
     root: &Path,
     layout: WorkspaceLayout,
     paths: &[PathBuf],
-    request: &LexicalSearchRequest,
+    plan: Arc<ripgrep::Plan>,
+    request: &PatternSearchRequest,
     wait: &LockWait<'_>,
     writers: &WriterContexts,
 ) -> EngineResult<SearchResult> {
@@ -134,7 +145,7 @@ async fn search_workspace(
     .await?;
     let (root, paths, request) = (root.to_path_buf(), paths.to_vec(), request.clone());
     tokio::task::spawn_blocking(move || {
-        let run = |storage: &IndexStore| search_store(storage, &root, &paths, &request);
+        let run = |storage: &IndexStore| search_store(storage, &root, &paths, &plan, &request);
         let _lock = match source {
             ReadSource::Writer { lease, .. } => return run(&lease.session.storage),
             ReadSource::Read(lock) => lock,
@@ -158,45 +169,51 @@ async fn search_workspace(
     .map_err(|e| EngineError::internal(format!("Extracted search worker failed: {e}")))?
 }
 
+/// Read the file status and canonical entities from the same published snapshot.
+pub(super) fn indexed_entities(
+    storage: &IndexStore,
+    root: &Path,
+    path: &Path,
+) -> EngineResult<Option<(FileRecord, Vec<Entity>)>> {
+    let Ok(relative) = path.strip_prefix(root) else {
+        return Ok(None);
+    };
+    let Some((file, mut entities)) = storage.read_snapshot(|view| {
+        let Some(id) = view.file_id_for_path(relative)? else {
+            return Ok(None);
+        };
+        let Some(file) = view
+            .fetch_files(&[id])?
+            .remove(&id)
+            .filter(|file| file.index_status().is_indexed())
+        else {
+            return Ok(None);
+        };
+        Ok(Some((file, view.entities_for_file(id)?)))
+    })?
+    else {
+        return Ok(None);
+    };
+    entities.sort_by_key(|entity| entity.source_byte_offsets().map(|(start, _)| start));
+    Ok(Some((file, entities)))
+}
+
 fn search_store(
     storage: &IndexStore,
     root: &Path,
     paths: &[PathBuf],
-    request: &LexicalSearchRequest,
+    plan: &ripgrep::Plan,
+    request: &PatternSearchRequest,
 ) -> EngineResult<SearchResult> {
-    let files = storage
-        .list_files()?
-        .into_iter()
-        .map(|file| (root.join(file.relative_path()), file))
-        .collect::<BTreeMap<_, _>>();
     let search_root = request.root.as_deref().unwrap_or(root);
-    let matcher = ExtractedMatcher::new(search_root, request)?;
+    let mut matcher = ExtractedMatcher::new(plan, request)?;
     let mut result = SearchResult::default();
     for path in paths {
-        let Some(file) = files
-            .get(path)
-            .filter(|file| file.index_status().is_indexed())
-        else {
-            result.unavailable.push(path.clone());
-            continue;
-        };
-        let snapshot = storage.read_snapshot(|view| {
-            let Some(file) = view
-                .fetch_files(&[file.id()])?
-                .remove(&file.id())
-                .filter(|file| file.index_status().is_indexed())
-            else {
-                return Ok(None);
-            };
-            let entities = view.entities_for_file(file.id())?;
-            Ok(Some((file, entities)))
-        })?;
-        let Some((file, mut entities)) = snapshot else {
+        let Some((file, entities)) = indexed_entities(storage, root, path)? else {
             result.unavailable.push(path.clone());
             continue;
         };
         let status = file_freshness_status(root, &file);
-        entities.sort_by_key(|entity| entity.source_byte_offsets().map(|(start, _)| start));
         let mut state = ExtractedFileState::default();
         for entity in entities {
             if let Content::Text(text) | Content::Code(text) = entity.content() {
@@ -227,7 +244,7 @@ fn search_store(
 
 pub(super) fn context_items(
     matches: Vec<EntityMatches>,
-    request: &LexicalSearchRequest,
+    request: &PatternSearchRequest,
 ) -> EngineResult<Vec<ContextItem>> {
     matches
         .into_iter()
@@ -236,7 +253,7 @@ pub(super) fn context_items(
 }
 
 fn context_item(
-    request: &LexicalSearchRequest,
+    request: &PatternSearchRequest,
     matches: EntityMatches,
 ) -> EngineResult<ContextItem> {
     let EntityMatches {

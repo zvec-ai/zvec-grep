@@ -187,7 +187,9 @@ jobs:
         uses: actions/cache@v5
         with:
           path: ${{ runner.temp }}/model-cache
-          key: retrieval-sweqa-potion-code-16m-v2-v1-${{ runner.os }}-${{ runner.arch }}
+          key: retrieval-potion-code-16m-v2-v1-${{ runner.os }}-${{ runner.arch }}
+          restore-keys: |
+            retrieval-sweqa-potion-code-16m-v2-v1-${{ runner.os }}-${{ runner.arch }}
       - name: Run all SWE-QA20 repositories through the Rust MCP server
         env:
           ZVEC_GREP_API_KEY: ${{ secrets.QWEN_EMBEDDING_API_KEY }}
@@ -424,7 +426,9 @@ jobs:
         uses: actions/cache@v5
         with:
           path: ${{ runner.temp }}/quarry-model-cache
-          key: retrieval-quarry-potion-code-16m-v2-v1-${{ runner.os }}-${{ runner.arch }}
+          key: retrieval-potion-code-16m-v2-v1-${{ runner.os }}-${{ runner.arch }}
+          restore-keys: |
+            retrieval-quarry-potion-code-16m-v2-v1-${{ runner.os }}-${{ runner.arch }}
       - name: Run Quarry retrieval suite
         env:
           ZVEC_GREP_API_KEY: ${{ secrets.QWEN_EMBEDDING_API_KEY }}
