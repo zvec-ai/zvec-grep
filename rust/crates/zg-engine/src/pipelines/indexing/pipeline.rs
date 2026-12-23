@@ -37,7 +37,7 @@ use crate::{
         model::{EmbeddingModelInfo, EmbeddingPurpose, EmbeddingResult},
     },
     extraction::{
-        ExtractedEntity, ExtractionOperation, ExtractionRequest, ExtractionService,
+        ExtractedEntity, ExtractionOperation, ExtractionRequest, ExtractionService, Preparation,
         normalized_code_path, vector_content_for_fragment_with_path,
     },
     file_selection::ScanPolicy,
@@ -300,8 +300,7 @@ pub(super) async fn workspace_index_status_from_files(
         resolve_status_modifications(scanner, &control, &mut diff).await?;
     }
 
-    // A skipped path owes nothing: it was read, holds no text, and only its
-    // bytes changing brings it back.
+    // A skipped file needs no further work until its contents change.
     let pending_files = stored_files
         .iter()
         .filter(|file| file.index_status().needs_indexing())
@@ -517,8 +516,7 @@ async fn run_index_pass(
 
     let mut stats =
         index_candidates(context, operation, &control, &mut diff, progress_base).await?;
-    // Preparation-time skips join the samples the scan already collected:
-    // both describe paths that hold no indexable text.
+    // Preparation-time skips join the samples the scan already collected.
     skipped.append(&mut stats.skipped);
     skipped.truncate(MAX_SKIPPED_FILE_SAMPLES);
     for (reason, count) in &stats.skipped_counts {
@@ -1061,14 +1059,12 @@ fn commit_file(
     Ok(format!("indexed {}", file.file.relative_path().display()))
 }
 
-/// What preparing one candidate produced: the extraction to store, or the
-/// notice that its bytes are binary content, which no source index can carry.
 enum CandidateExtraction {
     Extracted {
         extracted: crate::extraction::ExtractionOutput,
         chunk_options: crate::extraction::ChunkOptions,
     },
-    Skipped,
+    Skipped(SkippedFileReason),
 }
 
 async fn extract_candidate(
@@ -1079,7 +1075,7 @@ async fn extract_candidate(
     formats: &[FileFormat],
     bytes: Vec<u8>,
 ) -> Result<CandidateExtraction, EngineError> {
-    let Some(source) = extraction
+    let source = match extraction
         .prepare(ExtractionRequest {
             path,
             formats,
@@ -1091,8 +1087,9 @@ async fn extract_candidate(
                 .map(model_progress::for_extraction),
         })
         .await?
-    else {
-        return Ok(CandidateExtraction::Skipped);
+    {
+        Preparation::Ready(source) => source,
+        Preparation::Skipped(reason) => return Ok(CandidateExtraction::Skipped(reason)),
     };
     // The model is read after preparation, so a path with no text leaves the
     // index even when no embedding model is ready yet.
@@ -1160,8 +1157,8 @@ async fn prepare_candidate(
             extracted,
             chunk_options,
         } => (extracted, chunk_options),
-        CandidateExtraction::Skipped => {
-            return Ok(skipped_candidate(file));
+        CandidateExtraction::Skipped(reason) => {
+            return Ok(PreparedCandidate::Skipped { file, reason });
         }
     };
     let bound = bind_indexed_entities(&file, extracted.fragments)?;
@@ -1486,15 +1483,6 @@ fn record_file_failed(stats: &mut IndexWriteStats, file: &FileRecord, reason: &s
     stats.failed_reasons.push(reason.to_owned());
 }
 
-/// A path whose bytes are binary content leaves the index instead of failing
-/// the workspace. Malformed text stays a failure, so it reaches `record_file_failed`.
-fn skipped_candidate(file: FileRecord) -> PreparedCandidate {
-    PreparedCandidate::Skipped {
-        file,
-        reason: SkippedFileReason::Binary,
-    }
-}
-
 /// Keeps a skipped path in the index as a record with no content, so the next
 /// status scan and diff see a file they already decided about.
 fn record_file_skipped(storage: &dyn IndexStorage, file: &FileRecord) -> Result<(), EngineError> {
@@ -1506,8 +1494,7 @@ fn record_file_skipped(storage: &dyn IndexStorage, file: &FileRecord) -> Result<
     })
 }
 
-/// Counts a path whose bytes carry no indexable text. Skipped paths never
-/// count as failures, so they leave the workspace ready.
+/// Skipped paths never count as failures, so they leave the workspace ready.
 fn note_skipped(
     stats: &mut IndexWriteStats,
     workspace: &Workspace,
@@ -2389,6 +2376,8 @@ const fn skip_reason_key(reason: SkippedFileReason) -> &'static str {
         SkippedFileReason::TooLarge => "too_large",
         SkippedFileReason::Unsupported => "unsupported",
         SkippedFileReason::Binary => "binary",
+        SkippedFileReason::PdfPasswordRequired => "pdf_password_required",
+        SkippedFileReason::PdfUnsupportedSecurityHandler => "pdf_unsupported_security_handler",
     }
 }
 
@@ -2616,8 +2605,7 @@ fn build_index_result(
 /// Folds the skip diagnostics of every pass into the final result. A retry
 /// pass reads the bytes a failed path holds *now*, so a file that turned
 /// binary after the first read is only reported there; dropping its pass would
-/// clear the failure without naming the skip. Each pass reports paths the other
-/// cannot: a skipped path keeps no stored record, so it is never retried.
+/// clear the failure without naming the skip. Skips are never retried.
 fn merge_skip_diagnostics(
     passes: &[IndexPassResult],
 ) -> (Vec<SkippedFile>, std::collections::BTreeMap<String, usize>) {

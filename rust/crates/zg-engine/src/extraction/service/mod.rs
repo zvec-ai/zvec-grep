@@ -3,10 +3,13 @@
 //! are available.
 use super::{
     ChunkOptions, ExtractionOutput, TextSource,
-    extractors::pdf::{PdfExtractionPort, PdfExtractionService, PdfMarkdownSource},
+    extractors::pdf::{
+        PdfExtractionError, PdfExtractionPort, PdfExtractionService, PdfMarkdownSource,
+    },
 };
 use crate::{
     EngineError, ErrorReport,
+    api::index::result::SkippedFileReason,
     domain::{FileCategory, FileFormat, ImageContent, SourcePath, model::ModelProgress},
     models::{LayoutModelConfig, ModelRuntimeManager},
     utils::{DecodeFailure, decode_index_text},
@@ -62,13 +65,16 @@ pub(crate) struct ExtractionOperation<'a> {
     warnings: Vec<String>,
 }
 
+pub(crate) enum Preparation {
+    Ready(PreparedSource),
+    Skipped(SkippedFileReason),
+}
+
 impl ExtractionOperation<'_> {
-    /// Prepares a source for extraction. Returns `Ok(None)` for binary content
-    /// at a text-typed path or for an empty image of a supported format.
     pub(crate) async fn prepare(
         &mut self,
         request: ExtractionRequest<'_>,
-    ) -> Result<Option<PreparedSource>, EngineError> {
+    ) -> Result<Preparation, EngineError> {
         let ExtractionRequest {
             path,
             formats,
@@ -91,10 +97,7 @@ impl ExtractionOperation<'_> {
         match kind {
             SourceKind::Text => prepare_text(path, formats, bytes),
             SourceKind::Image(format) => prepare_image(format, bytes),
-            SourceKind::Pdf => self
-                .prepare_pdf(path, bytes, signal, on_progress)
-                .await
-                .map(Some),
+            SourceKind::Pdf => self.prepare_pdf(path, bytes, signal, on_progress).await,
         }
     }
 
@@ -108,7 +111,7 @@ impl ExtractionOperation<'_> {
         bytes: Vec<u8>,
         signal: CancellationToken,
         on_progress: Option<Arc<dyn Fn(ModelProgress) + Send + Sync>>,
-    ) -> Result<PreparedSource, EngineError> {
+    ) -> Result<Preparation, EngineError> {
         let mut pdf = match self
             .service
             .pdf
@@ -116,10 +119,25 @@ impl ExtractionOperation<'_> {
             .await
         {
             Ok(pdf) => pdf,
-            Err(error) => {
-                let disables_pdf = error.disables_pdf();
-                let error = error.into_engine_error();
-                if disables_pdf {
+            Err(PdfExtractionError::PasswordRequired) => {
+                self.record_warning(format!(
+                    "{}: skipped PDF: password required",
+                    path.display()
+                ));
+                return Ok(Preparation::Skipped(SkippedFileReason::PdfPasswordRequired));
+            }
+            Err(PdfExtractionError::UnsupportedSecurityHandler) => {
+                self.record_warning(format!(
+                    "{}: skipped PDF: unsupported security handler",
+                    path.display()
+                ));
+                return Ok(Preparation::Skipped(
+                    SkippedFileReason::PdfUnsupportedSecurityHandler,
+                ));
+            }
+            Err(PdfExtractionError::Document(error)) => return Err(error),
+            Err(PdfExtractionError::Runtime(error)) => {
+                if error.code() != EngineError::CANCELLED {
                     self.failed.insert(SourceKind::Pdf, error.report());
                 }
                 return Err(error);
@@ -134,7 +152,7 @@ impl ExtractionOperation<'_> {
                 path.display()
             ));
         }
-        Ok(PreparedSource::Pdf(pdf))
+        Ok(Preparation::Ready(PreparedSource::Pdf(pdf)))
     }
 
     fn record_warning(&mut self, warning: String) {
@@ -201,10 +219,10 @@ fn prepare_text(
     path: &SourcePath,
     formats: &[FileFormat],
     bytes: Vec<u8>,
-) -> Result<Option<PreparedSource>, EngineError> {
+) -> Result<Preparation, EngineError> {
     match decode_index_text(formats, bytes) {
-        Ok(text) => Ok(Some(PreparedSource::Text(text))),
-        Err(DecodeFailure::Binary) => Ok(None),
+        Ok(text) => Ok(Preparation::Ready(PreparedSource::Text(text))),
+        Err(DecodeFailure::Binary) => Ok(Preparation::Skipped(SkippedFileReason::Binary)),
         Err(DecodeFailure::MalformedBom) => Err(EngineError::invalid_argument(format!(
             "cannot extract text from {}: malformed BOM-marked text",
             path.display()
@@ -212,16 +230,13 @@ fn prepare_text(
     }
 }
 
-fn prepare_image(
-    format: FileFormat,
-    bytes: Vec<u8>,
-) -> Result<Option<PreparedSource>, EngineError> {
+fn prepare_image(format: FileFormat, bytes: Vec<u8>) -> Result<Preparation, EngineError> {
     if bytes.is_empty() {
-        return Ok(None);
+        return Ok(Preparation::Skipped(SkippedFileReason::Binary));
     }
     ImageContent::new(bytes, format)
         .map(PreparedSource::Image)
-        .map(Some)
+        .map(Preparation::Ready)
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]

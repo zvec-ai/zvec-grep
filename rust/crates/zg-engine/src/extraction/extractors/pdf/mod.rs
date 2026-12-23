@@ -19,9 +19,7 @@ mod enhancement;
 mod filter;
 mod render;
 mod service;
-#[cfg(test)]
-pub(crate) use service::PdfExtractionError;
-pub(crate) use service::{PdfExtractionPort, PdfExtractionService};
+pub(crate) use service::{PdfExtractionError, PdfExtractionPort, PdfExtractionService};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct PdfMarkdownSource {

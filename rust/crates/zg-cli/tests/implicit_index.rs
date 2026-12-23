@@ -336,6 +336,95 @@ fn status_check_ready_keeps_direct_and_server_exit_semantics() {
     check(Some("needs update"), false);
 }
 
+// A single blank page. Only the trailer varies, keeping the xref offsets fixed.
+fn protected_pdf(handler: &str) -> String {
+    format!(
+        "%PDF-1.4\n\
+         1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n\
+         2 0 obj\n<< /Type /Pages /Count 1 /Kids [3 0 R] >>\nendobj\n\
+         3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >>\nendobj\n\
+         xref\n0 4\n0000000000 65535 f \n0000000009 00000 n \n\
+         0000000058 00000 n \n0000000115 00000 n \n\
+         trailer\n<< /Size 4 /Root 1 0 R /ID [<00><00>] /Encrypt << {handler} >> >>\n\
+         startxref\n186\n%%EOF\n"
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn encrypted_pdfs_are_skipped_without_blocking_readiness() {
+    let embedding = GatedEmbedding::start().await;
+    for mode in ["direct", "server"] {
+        let mut fixture = Fixture::new();
+        let root = fixture.root.path();
+        fs::write(root.join("good.txt"), "searchable orchard").expect("text fixture");
+        fs::write(
+            root.join("password.pdf"),
+            protected_pdf(
+                "/Filter /Standard /V 1 /R 2 /P -4 \
+                 /U (00000000000000000000000000000000) /O (00000000000000000000000000000000)",
+            ),
+        )
+        .expect("password fixture");
+        fs::write(root.join("key.pdf"), protected_pdf("/Filter /Unsupported"))
+            .expect("security handler fixture");
+        if mode == "server" {
+            fixture.start_server();
+        }
+        let index = || {
+            let output = fixture.success(&[
+                "--index",
+                "--mode",
+                mode,
+                "--debug",
+                "--embedding",
+                "qwen/text-embedding-v4",
+                "--endpoint",
+                &embedding.endpoint,
+                "--allow-remote",
+                "--api-key",
+                "local-test-key",
+            ]);
+            let stderr = String::from_utf8(output.stderr).expect("index output");
+            let diagnostics = stderr
+                .lines()
+                .find_map(|line| line.strip_prefix("Index diagnostics: "))
+                .expect("index diagnostics");
+            let result =
+                serde_json::from_str::<serde_json::Value>(diagnostics).expect("index JSON");
+            (result, stderr)
+        };
+        let (first, stderr) = index();
+        assert_eq!(first["files_failed"], 0, "{mode}: {first}");
+        let skips = first["skipped"].as_array().expect("skip samples");
+        assert_eq!(skips.len(), 2, "{first}");
+        for (path, reason, message) in [
+            ("password.pdf", "pdf_password_required", "password required"),
+            (
+                "key.pdf",
+                "pdf_unsupported_security_handler",
+                "unsupported security handler",
+            ),
+        ] {
+            assert!(
+                stderr.contains(&format!("Warning: {path}: skipped PDF: {message}")),
+                "{mode}: {stderr}"
+            );
+            assert_eq!(first["skipped_counts"][reason], 1, "{first}");
+            assert!(skips.iter().any(|file| {
+                file["path"].as_str().is_some_and(|p| p.ends_with(path)) && file["reason"] == reason
+            }));
+        }
+        let status = fixture.status_after_index(mode);
+        assert_ready_coverage(&String::from_utf8_lossy(&status.stdout));
+        let hit = fixture.success(&["--mode", mode, "--fts", "orchard", "--refresh", "off"]);
+        assert!(String::from_utf8_lossy(&hit.stdout).contains("good.txt"));
+        let (again, stderr) = index();
+        assert_eq!(again["files_unchanged"], 3, "{again}");
+        assert_eq!(again["skipped"], json!([]), "{again}");
+        assert!(!stderr.contains("skipped PDF"), "{mode}: {stderr}");
+    }
+}
+
 fn with_closed_stdout(mut command: Command) -> Output {
     let (reader, writer) = std::io::pipe().expect("stdout pipe");
     drop(reader);

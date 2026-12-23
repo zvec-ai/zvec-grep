@@ -14,6 +14,7 @@ use std::{
 };
 use tokio::sync::mpsc::Sender;
 use tokio_util::sync::CancellationToken;
+use zg_pdfium::PdfiumError;
 
 pub(super) struct RenderedPage {
     pub page: Page,
@@ -41,7 +42,11 @@ pub(super) fn produce(
     check(signal)?;
     let document = library
         .load_document_from_bytes(bytes, None)
-        .map_err(document_error)?;
+        .map_err(|error| match error {
+            PdfiumError::PasswordRequired => PdfExtractionError::PasswordRequired,
+            PdfiumError::UnsupportedSecurity => PdfExtractionError::UnsupportedSecurityHandler,
+            other => document_error(other),
+        })?;
     let outline = stages::outline(&document);
     let extracted = stages::extract(&document, &parser.extract_request(None, usize::MAX))
         .map_err(document_error)?;
