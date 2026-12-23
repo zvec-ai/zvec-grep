@@ -452,6 +452,7 @@ test("pilot Entity scoring distinguishes chunks on the same UTF-8 source line", 
         status: "success",
       })),
       gold,
+      "beir",
     );
   const withBytes = (item) => ({
     ...item,
@@ -479,7 +480,7 @@ test("pilot Entity scoring distinguishes chunks on the same UTF-8 source line", 
   const split = score([withBytes(hit(1, "al")), withBytes(hit(2, "pha"))]);
   assert.equal(split.entity.recall_at_5, 0);
   assert.equal(
-    summarizePilotEntity([], { ...gold, targets: [] }).reason,
+    summarizePilotEntity([], { ...gold, targets: [] }, "beir").reason,
     "no_verified_entity_evidence",
   );
 });
