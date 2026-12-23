@@ -5,7 +5,7 @@ mod support;
 
 use std::{
     cmp::{Ordering, Reverse},
-    collections::{HashMap, HashSet},
+    collections::HashMap,
 };
 
 use super::{
@@ -24,10 +24,6 @@ use query::QueryFeatures;
 
 const FILE_DECAY: f64 = 0.20;
 const FALLBACK_CONTENT_SCAN_BYTES: usize = 4096;
-const SEED_REF_SCAN_BYTES: usize = 6144;
-const SEED_REF_COUNT: usize = 5;
-const MAX_SYMBOL_DEF_POOL_FREQ: usize = 4;
-const MAX_REF_TARGET_BYTES: u64 = 24 * 1024;
 
 #[derive(Clone, Copy)]
 pub(super) struct GroupSelection {
@@ -45,7 +41,6 @@ struct Policy {
     support_weight: f64,
     enclosing_support_weight: f64,
     lexical_weight: f64,
-    ref_bridge_weight: f64,
     value_prior: f64,
     bonus_cap: f64,
     anchored_functions: bool,
@@ -61,7 +56,6 @@ impl Policy {
         support_weight: 0.15,
         enclosing_support_weight: 0.15,
         lexical_weight: 0.28,
-        ref_bridge_weight: 0.25,
         value_prior: 0.85,
         bonus_cap: 1.35,
         anchored_functions: true,
@@ -77,7 +71,6 @@ impl Policy {
         support_weight: 0.0,
         enclosing_support_weight: 0.0,
         lexical_weight: 0.0,
-        ref_bridge_weight: 0.0,
         value_prior: 1.0,
         bonus_cap: 0.50,
         anchored_functions: false,
@@ -320,179 +313,7 @@ fn score_code(
     if policy.enclosing_support_weight > 0.0 {
         support::apply_enclosing_child_support(&mut scored, policy.enclosing_support_weight);
     }
-    if policy.ref_bridge_weight > 0.0 {
-        apply_seed_reference_boost(&mut scored, policy.ref_bridge_weight);
-    }
     (query, scored)
-}
-
-/// Propagate 1-hop symbol/module citation evidence from top-ranked seed candidates
-/// to recalled candidates in the same pool whose distinctive symbol name or file
-/// stem is explicitly referenced by those seeds.
-fn apply_seed_reference_boost(scored: &mut [Scored], weight: f64) {
-    if scored.len() < 3 {
-        return;
-    }
-    let seed_token_sets = extract_seed_identifier_sets(scored);
-    if seed_token_sets.is_empty() {
-        return;
-    }
-    let (symbol_def_freq, stem_file_freq) = pool_symbol_and_stem_frequencies(scored);
-
-    let mut boosts = vec![(0.0_f64, 0.0_f64); scored.len()];
-    for (idx, item) in scored.iter().enumerate() {
-        let role_factor = item.roles.factor(item.overrides);
-        if role_factor < 0.9 {
-            continue;
-        }
-        // Do not boost huge God classes via incidental base-class references.
-        if support::interval(&item.hit.entity.source_range())
-            .is_some_and(|(start, end)| end - start > MAX_REF_TARGET_BYTES)
-        {
-            continue;
-        }
-        let raw_sym_name = match item.hit.entity.metadata() {
-            Some(EntityMetadata::Code(code)) if code.symbol_type != Some(SymbolType::Value) => code
-                .symbol_name
-                .as_deref()
-                .filter(|name| is_distinctive_identifier(name)),
-            _ => None,
-        };
-        let globally_distinctive_sym = raw_sym_name.filter(|name| {
-            symbol_def_freq.get(name).copied().unwrap_or(usize::MAX) <= MAX_SYMBOL_DEF_POOL_FREQ
-        });
-        let file_stem = item
-            .hit
-            .file
-            .relative_path()
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .filter(|stem| {
-                stem.len() >= 5
-                    && (stem.contains('_') || stem.chars().any(char::is_uppercase))
-                    && stem_file_freq
-                        .get(*stem)
-                        .is_some_and(|files| files.len() <= 2)
-            });
-        if raw_sym_name.is_none() && file_stem.is_none() {
-            continue;
-        }
-        let mut signal = 0.0_f64;
-        let mut cap_score = 0.0_f64;
-        for &(seed_idx, seed_w, ref idents) in &seed_token_sets {
-            if seed_idx == idx {
-                continue;
-            }
-            let same_file = scored[seed_idx].hit.file.id() == item.hit.file.id();
-            if same_file
-                && support::overlaps(
-                    &scored[seed_idx].hit.entity.source_range(),
-                    &item.hit.entity.source_range(),
-                )
-            {
-                continue;
-            }
-            // Same-file symbol citations are lexically scoped and unambiguous even when
-            // multiple files in the repo define the same symbol name (e.g. ConsensusState).
-            let matched_signal = if (same_file && raw_sym_name.is_some_and(|n| idents.contains(n)))
-                || globally_distinctive_sym.is_some_and(|n| idents.contains(n))
-            {
-                seed_w
-            } else if file_stem.is_some_and(|stem| idents.contains(stem)) {
-                0.65 * seed_w
-            } else {
-                0.0
-            };
-            if matched_signal > signal {
-                signal = matched_signal;
-                cap_score = 0.95 * scored[seed_idx].static_score;
-            }
-        }
-        if signal > 0.0 {
-            boosts[idx] = (weight * signal * role_factor, cap_score);
-        }
-    }
-    for (item, (bonus, cap_score)) in scored.iter_mut().zip(boosts) {
-        if bonus > 0.0 {
-            let next = (item.static_score + bonus).min(cap_score.max(item.static_score));
-            item.static_score = next;
-        }
-    }
-}
-
-fn pool_symbol_and_stem_frequencies(
-    scored: &[Scored],
-) -> (HashMap<&str, usize>, HashMap<String, HashSet<FileId>>) {
-    let mut symbol_def_freq = HashMap::<&str, usize>::new();
-    let mut stem_file_freq = HashMap::<String, HashSet<FileId>>::new();
-    for item in scored {
-        if let Some(EntityMetadata::Code(code)) = item.hit.entity.metadata()
-            && let Some(name) = code.symbol_name.as_deref()
-        {
-            *symbol_def_freq.entry(name).or_default() += 1;
-        }
-        if let Some(stem) = item
-            .hit
-            .file
-            .relative_path()
-            .file_stem()
-            .and_then(|s| s.to_str())
-        {
-            stem_file_freq
-                .entry(stem.to_owned())
-                .or_default()
-                .insert(item.hit.file.id());
-        }
-    }
-    (symbol_def_freq, stem_file_freq)
-}
-
-fn extract_seed_identifier_sets(scored: &[Scored]) -> Vec<(usize, f64, HashSet<&str>)> {
-    let mut order = (0..scored.len()).collect::<Vec<_>>();
-    order.sort_by(|&a, &b| {
-        compare(
-            &scored[a],
-            &scored[b],
-            scored[a].static_score,
-            scored[b].static_score,
-        )
-    });
-
-    // Pick up to SEED_REF_COUNT diverse, non-penalized seeds (at most 1 per file).
-    let mut seeds = Vec::<usize>::with_capacity(SEED_REF_COUNT);
-    let mut seed_files = HashSet::<FileId>::with_capacity(SEED_REF_COUNT);
-    for idx in order {
-        if scored[idx].roles.factor(scored[idx].overrides) < 0.9 {
-            continue;
-        }
-        if !seed_files.insert(scored[idx].hit.file.id()) {
-            continue;
-        }
-        seeds.push(idx);
-        if seeds.len() == SEED_REF_COUNT {
-            break;
-        }
-    }
-
-    let mut seed_token_sets = Vec::with_capacity(seeds.len());
-    for (rank, &seed_idx) in seeds.iter().enumerate() {
-        let mut idents = HashSet::<&str>::new();
-        let hit = &scored[seed_idx].hit;
-        if let Some(EntityMetadata::Code(code)) = hit.entity.metadata() {
-            for field in [code.signature.as_deref(), code.documentation.as_deref()]
-                .into_iter()
-                .flatten()
-            {
-                collect_exact_identifiers(field, &mut idents);
-            }
-        }
-        if let Some(slice) = bounded_best_evidence_slice(hit, SEED_REF_SCAN_BYTES) {
-            collect_exact_identifiers(slice, &mut idents);
-        }
-        let seed_w = 1.0 / (1.0 + 0.35 * f64::from(u32::try_from(rank).unwrap_or(u32::MAX)));
-        seed_token_sets.push((seed_idx, seed_w, idents));
-    }
-    seed_token_sets
 }
 
 fn bounded_best_evidence_slice(hit: &SearchHit, max_bytes: usize) -> Option<&str> {
@@ -507,30 +328,6 @@ fn bounded_best_evidence_slice(hit: &SearchHit, max_bytes: usize) -> Option<&str
         text
     };
     Some(truncate_utf8_prefix(raw, max_bytes))
-}
-
-fn is_distinctive_identifier(name: &str) -> bool {
-    let chars = name.chars().count();
-    if chars < 4 {
-        return chars >= 3 && name.chars().all(|c| c.is_ascii_uppercase());
-    }
-    let has_code_shape = name.contains('_')
-        || name.chars().skip(1).any(char::is_uppercase)
-        || (name.starts_with(char::is_uppercase) && chars >= 5);
-    has_code_shape || chars >= 7
-}
-
-fn collect_exact_identifiers<'a>(text: &'a str, out: &mut HashSet<&'a str>) {
-    for token in text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
-        if token.len() >= 3
-            && token
-                .as_bytes()
-                .first()
-                .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
-        {
-            out.insert(token);
-        }
-    }
 }
 
 fn compute_lexical_bonuses(hits: &[SearchHit], query: &QueryFeatures, weight: f64) -> Vec<f64> {

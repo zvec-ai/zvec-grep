@@ -99,11 +99,8 @@ support each other (up to 0.15 each). Support must have name, path, or lexical
 evidence, distinct scoped names, and non-overlapping source ranges. Values and
 unknown ranges cannot supply support. Compact containers (`<= 16 KiB`) whose
 multiple distinct matched child functions carry query evidence can receive bounded
-enclosing-child support (up to 0.15).
-A 1-hop in-pool seed reference boost (up to 0.25, capped at `0.95` of the citing
-seed's static score) also promotes compact (`<= 24 KiB`) non-Value definitions whose
-distinctive symbol name or file stem is cited by the top five diverse non-penalized
-seed hits. Support and reference terms are extra terms after the static bonus cap.
+enclosing-child support (up to 0.15). Support terms are extra terms after the static
+bonus cap.
 
 For code hits, `score` is the rule selection score. In mixed results, use
 `rank` for order because code and non-code scores use different scales.
