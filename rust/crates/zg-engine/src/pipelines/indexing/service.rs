@@ -1004,38 +1004,6 @@ fn saved_model_cache(
         })
 }
 
-/// Shared options apply to the active collections, regardless of which model is the default.
-fn validate_destinations(
-    options: &IndexOptions,
-    text: Option<&str>,
-    image: Option<&str>,
-) -> Result<(), EngineError> {
-    // An unresolved automatic text choice is always local.
-    let remote = |model: &str| !model.starts_with("local/");
-    if options.device.is_some() && text.is_some_and(remote) && image.is_none_or(remote) {
-        return Err(EngineError::invalid_argument(
-            "device requires a local model",
-        ));
-    }
-    if options.endpoint.is_some() && !text.is_some_and(remote) && !image.is_some_and(remote) {
-        return Err(EngineError::invalid_argument(
-            "endpoint requires a remote model",
-        ));
-    }
-    if text.is_some_and(remote)
-        && image.is_some_and(remote)
-        && text != image
-        && (options.endpoint.is_some()
-            || options.api_key.is_some()
-            || options.runtime_api_key.is_some())
-    {
-        return Err(EngineError::invalid_argument(
-            "Configure credentials and endpoints per model when indexing with two remote models.",
-        ));
-    }
-    Ok(())
-}
-
 fn index_descriptor(
     config: &serde_json::Value,
     existing: Option<&Workspace>,
@@ -1054,6 +1022,20 @@ fn index_descriptor(
         ));
     }
     let text = collections.text.as_deref().expect("selected text model");
+    // Validate runtime options once the active models are known. The earlier
+    // consent preview only needs to identify unambiguous remote destinations.
+    let image = collections.image.as_deref();
+    let local = |model: &str| model.starts_with("local/");
+    if options.device.is_some() && !local(text) && !image.is_some_and(local) {
+        return Err(EngineError::invalid_argument(
+            "device requires a local model",
+        ));
+    }
+    if options.endpoint.is_some() && local(text) && image.is_none_or(local) {
+        return Err(EngineError::invalid_argument(
+            "endpoint requires a remote model",
+        ));
+    }
     let default = options
         .embedding
         .as_ref()
@@ -1062,7 +1044,7 @@ fn index_descriptor(
         .as_str();
     let mut configs = BTreeMap::new();
     let mut describe = |reference: &str| -> Result<EmbeddingModelInfo, EngineError> {
-        let active = reference == text || collections.image.as_deref() == Some(reference);
+        let active = reference == text || image == Some(reference);
         let (info, settings) = describe_model(config, existing, options, reference, active)?;
         configs.insert(reference.to_owned(), settings);
         Ok(info)
@@ -1470,7 +1452,18 @@ pub(super) fn resolve_collections(
             .filter(|reference| image_catalog_info(reference).is_some())
             .map(str::to_owned)
     };
-    validate_destinations(options, text.as_deref(), image.as_deref())?;
+    if let (Some(text), Some(image)) = (&text, &image)
+        && text != image
+        && !text.starts_with("local/")
+        && !image.starts_with("local/")
+        && (options.endpoint.is_some()
+            || options.api_key.is_some()
+            || options.runtime_api_key.is_some())
+    {
+        return Err(EngineError::invalid_argument(
+            "Configure credentials and endpoints per model when indexing with two remote models.",
+        ));
+    }
     Ok(EffectiveModels {
         text,
         image,
@@ -3080,9 +3073,14 @@ mod tests {
         options.embedding.as_mut().expect("default").reference = LOCAL.into();
         options.device = Some(Device::Cpu);
         options.endpoint = Some("https://text.example.test/v1/embeddings".into());
+        let error = service
+            .index(&models, options.clone())
+            .await
+            .expect_err("no remote model");
         assert!(
-            super::effective_models(None, &options).is_err(),
-            "no remote model"
+            error
+                .to_string()
+                .contains("endpoint requires a remote model")
         );
         // The default is remote but inactive. Only the text route may receive credentials.
         let unused = "qwen/qwen3-vl-embedding";
