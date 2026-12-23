@@ -189,10 +189,7 @@ pub fn upgrade_installed(
     for (target, files) in groups {
         if let Err(error) = upgrade_file(&files, &target, dry_run, launcher, &mut report) {
             report.summary.failed += 1;
-            report.entry(
-                IntegrationUpgradeEntryKind::Failed,
-                format!("{}: {error}", files[0].path.display()),
-            );
+            report.entry(IntegrationUpgradeEntryKind::Failed, error.to_string());
         }
     }
     Ok(report)
@@ -391,20 +388,24 @@ fn upgrade_file(
     let mut changes = Vec::new();
     let mut visited = std::collections::HashSet::new();
     for file in files {
-        if resolve_target(&file.path)? != target {
-            return Err(InstallError::Message(
+        let for_file = |error: InstallError| {
+            InstallError::Message(format!("{}: {error}", file.path.display()))
+        };
+        if resolve_target(&file.path).map_err(for_file)? != target {
+            return Err(for_file(InstallError::Message(
                 "Configuration target changed; retry.".to_owned(),
-            ));
+            )));
         }
         let current = plan.read(&file.path, Kind::Config)?;
         if !visited.insert(file.container) {
             continue;
         }
         let (next, count) = if matches!(file.format, Format::Toml) {
-            upgrade_toml(&current, &file.path, launcher, report)?
+            upgrade_toml(&current, &file.path, launcher, report)
         } else {
-            upgrade_json(&current, file, launcher, report)?
-        };
+            upgrade_json(&current, file, launcher, report)
+        }
+        .map_err(for_file)?;
         if next != current {
             plan.write(&file.path, Kind::Config, next)?;
             changes.push((&file.path, count));
@@ -414,7 +415,9 @@ fn upgrade_file(
         return Ok(());
     }
     if !dry_run {
-        let backup = plan.backup(target)?;
+        let backup = plan.backup(target).map_err(|error| {
+            InstallError::Message(format!("Could not back up {}: {error}", target.display()))
+        })?;
         report.entry(
             IntegrationUpgradeEntryKind::Backup,
             backup.display().to_string(),

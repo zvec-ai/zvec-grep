@@ -387,6 +387,28 @@ fn codex_http_install_rejects_invalid_global_config_before_writing() {
 }
 
 #[test]
+fn context_warning_is_only_shown_after_guidance_is_installed() {
+    let temporary = TempDir::new().expect("tempdir");
+    let home = temporary.path();
+    let settings = home.join("settings.json");
+    let original = r#"{"context":{"fileName":"custom.md"}}"#;
+    fs::write(&settings, original).expect("settings");
+    fs::write(home.join("QWEN.md"), [0xff]).expect("invalid guidance");
+    let mut command = zg();
+    command
+        .args(["--install", "--target", "qwen", "--yes"])
+        .env("QWEN_HOME", home);
+    let failed = command.output().expect("run");
+    assert!(!failed.status.success());
+    assert!(!String::from_utf8_lossy(&failed.stderr).contains("context.fileName"));
+    assert_eq!(fs::read_to_string(settings).expect("settings"), original);
+    fs::write(home.join("QWEN.md"), "user notes").expect("guidance");
+    let installed = command.output().expect("run");
+    assert!(installed.status.success());
+    assert!(String::from_utf8_lossy(&installed.stderr).contains("context.fileName"));
+}
+
+#[test]
 fn qwen_jsonc_install_is_comment_preserving_and_idempotent() {
     let temporary = TempDir::new().expect("tempdir");
     let home = temporary.path().join(".qwen");

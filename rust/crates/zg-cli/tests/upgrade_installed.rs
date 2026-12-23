@@ -672,6 +672,26 @@ fn shared_configuration_file_migrates_each_container_once() {
 
 #[cfg(unix)]
 #[test]
+fn shared_configuration_failure_names_the_alias_with_the_invalid_container() {
+    use std::os::unix::fs::symlink;
+
+    let fixture = Fixture::new();
+    let target = fixture.write(".cursor/mcp.json", r#"{"mcpServers":{},"servers":[]}"#);
+    let alias = fixture.path("vscode/User/mcp.json");
+    fs::create_dir_all(alias.parent().expect("parent")).expect("mkdir");
+    symlink(&target, &alias).expect("alias");
+    let output = fixture.run(false);
+    assert!(!output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains(&format!("{}: Expected servers", alias.display())),
+        "{stdout}"
+    );
+    assert!(backups(&target).is_empty());
+}
+
+#[cfg(unix)]
+#[test]
 fn shared_configuration_symlinks_preview_and_migrate_all_containers() {
     use std::os::unix::fs::symlink;
 

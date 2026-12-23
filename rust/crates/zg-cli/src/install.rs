@@ -240,6 +240,9 @@ pub fn execute_install(args: &InstallArgs) -> Result<InstallOutcome, InstallErro
     }
     plan.commit()?;
     for (agent, result) in agents.iter().zip(results) {
+        if let Some(warning) = result.warning {
+            install_warning(&warning);
+        }
         write_installed(
             &mut crate::stdout(),
             agent.label(),
@@ -782,6 +785,7 @@ fn qoder_ide_windows_candidates(
 
 #[derive(Default)]
 struct AgentInstallResult {
+    warning: Option<String>,
     config_path: Option<PathBuf>,
     config_note: Option<String>,
 }
@@ -796,11 +800,12 @@ fn install_agent(
         Agent::Codex => install_codex(plan, options),
         Agent::OpenCode => return install_opencode(plan, options),
         Agent::Cursor => install_cursor(plan, options),
-        Agent::Qwen => install_qwen(plan, options),
-        Agent::Qoder => install_qoder(plan, options),
+        Agent::Qwen => return install_qwen(plan, options),
+        Agent::Qoder => return install_qoder(plan, options),
         Agent::Copilot => {
             install_copilot(plan, options)?;
             return Ok(AgentInstallResult {
+                warning: None,
                 config_path: Some(copilot_config_path()),
                 config_note: None,
             });
@@ -985,6 +990,7 @@ fn install_pi(
         &guidance_block("mcp__zvec_grep__", false, pi_host_notes()),
     )?;
     Ok(AgentInstallResult {
+        warning: None,
         config_path: Some(config),
         config_note: Some(format!(
             "Guidance: {}. Use built-in MCP and /reload or a new session. Remote Embedding may require manual `zg --auth grant` authorization.",
@@ -1125,6 +1131,7 @@ fn install_grok_into(
         &guidance_block("zvec_grep__", false, grok_host_notes()),
     )?;
     Ok(AgentInstallResult {
+        warning: None,
         config_path: Some(config.to_path_buf()),
         config_note: note,
     })
@@ -1304,6 +1311,7 @@ fn install_opencode(
         &guidance_block("zvec_grep_", false, ""),
     )?;
     Ok(AgentInstallResult {
+        warning: None,
         config_path: Some(path),
         config_note: config.note,
     })
@@ -1366,7 +1374,10 @@ fn uninstall_cursor(plan: &mut FileUpdatePlan) -> Result<(), InstallError> {
     remove_jsonc_server(plan, &path, "Cursor", is_managed_json_server)
 }
 
-fn install_qwen(plan: &mut FileUpdatePlan, options: &AgentOptions) -> Result<(), InstallError> {
+fn install_qwen(
+    plan: &mut FileUpdatePlan,
+    options: &AgentOptions,
+) -> Result<AgentInstallResult, InstallError> {
     let home = resolve_qwen_home()?;
     let path = home.join("settings.json");
     let server = qwen_server(options)?;
@@ -1378,14 +1389,16 @@ fn install_qwen(plan: &mut FileUpdatePlan, options: &AgentOptions) -> Result<(),
         "Qwen Code",
         is_managed_qwen,
     )?;
-    if let Some(warning) = context_warning(plan, &path, "QWEN.md")? {
-        install_warning(&warning);
-    }
+    let warning = context_warning(plan, &path, "QWEN.md")?;
     write_guidance(
         plan,
         &home.join("QWEN.md"),
         &guidance_block("mcp__zvec_grep__", false, ""),
-    )
+    )?;
+    Ok(AgentInstallResult {
+        warning,
+        ..AgentInstallResult::default()
+    })
 }
 
 fn uninstall_qwen(plan: &mut FileUpdatePlan) -> Result<(), InstallError> {
@@ -1399,7 +1412,10 @@ fn uninstall_qwen(plan: &mut FileUpdatePlan) -> Result<(), InstallError> {
     remove_marked_guidance(plan, &home.join("QWEN.md"), Kind::Guidance)
 }
 
-fn install_qoder(plan: &mut FileUpdatePlan, options: &AgentOptions) -> Result<(), InstallError> {
+fn install_qoder(
+    plan: &mut FileUpdatePlan,
+    options: &AgentOptions,
+) -> Result<AgentInstallResult, InstallError> {
     let home = env_path_non_empty("QODER_CONFIG_DIR").unwrap_or_else(|| home_dir().join(".qoder"));
     let settings = home.join("settings.json");
     let ide = qoder_ide_path();
@@ -1412,14 +1428,16 @@ fn install_qoder(plan: &mut FileUpdatePlan, options: &AgentOptions) -> Result<()
         "Qoder IDE",
         is_managed_qoder_ide,
     )?;
-    if let Some(warning) = context_warning(plan, &settings, "AGENTS.md")? {
-        install_warning(&warning);
-    }
+    let warning = context_warning(plan, &settings, "AGENTS.md")?;
     write_guidance(
         plan,
         &home.join("AGENTS.md"),
         &guidance_block("mcp__zvec_grep__", true, ""),
-    )
+    )?;
+    Ok(AgentInstallResult {
+        warning,
+        ..AgentInstallResult::default()
+    })
 }
 
 fn uninstall_qoder(plan: &mut FileUpdatePlan) -> Result<(), InstallError> {
@@ -1596,6 +1614,7 @@ fn install_vscode(
         )
     });
     Ok(AgentInstallResult {
+        warning: None,
         config_path: paths.first().cloned(),
         config_note: note,
     })

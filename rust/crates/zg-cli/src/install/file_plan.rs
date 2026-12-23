@@ -12,6 +12,9 @@ use uuid::Uuid;
 
 use super::{InstallError, install_warning, resolve_atomic_target};
 
+#[cfg(unix)]
+mod portable;
+
 #[derive(Default)]
 pub(super) struct FileUpdatePlan {
     files: Vec<PlannedFile>,
@@ -43,11 +46,47 @@ enum Change {
     Remove,
 }
 
-type StagedFile<'a> = (&'a PlannedFile, Option<TempPath>);
+enum StagedChange {
+    Write(TempPath),
+    Remove,
+}
+
+#[derive(Default)]
+struct CreatedDirs(Vec<(PathBuf, Handle)>);
+
+impl CreatedDirs {
+    fn ensure(&mut self, path: &Path) -> io::Result<()> {
+        if path.is_dir() {
+            return Ok(());
+        }
+        if let Some(parent) = path.parent() {
+            self.ensure(parent)?;
+        }
+        match fs::create_dir(path) {
+            Ok(()) => self.0.push((path.to_owned(), Handle::from_path(path)?)),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists && path.is_dir() => {}
+            Err(err) => return Err(err),
+        }
+        Ok(())
+    }
+}
+
+impl Drop for CreatedDirs {
+    fn drop(&mut self) {
+        // Never recurse or remove directories another process replaced or populated.
+        while let Some((path, original)) = self.0.pop() {
+            if Handle::from_path(&path).is_ok_and(|current| current == original) {
+                let _ = fs::remove_dir(path);
+            }
+        }
+    }
+}
 
 struct PreparedPlan<'a> {
-    pending: Vec<StagedFile<'a>>,
+    pending: Vec<(&'a PlannedFile, StagedChange)>,
     dependencies: Vec<&'a PlannedFile>,
+    // Drop staged files before attempting to remove empty directories.
+    _directories: CreatedDirs,
 }
 
 impl FileUpdatePlan {
@@ -161,6 +200,8 @@ impl FileUpdatePlan {
 
     pub(super) fn backup(&mut self, target: &Path) -> Result<PathBuf, InstallError> {
         let file = self.entry(target, Kind::Config)?;
+        #[cfg(windows)]
+        file.check_writable()?;
         let original = file
             .original
             .as_ref()
@@ -172,7 +213,7 @@ impl FileUpdatePlan {
         ));
         let backup = file.stage(&original.text)?;
         file.validate()?;
-        backup.persist_noclobber(&path).map_err(|err| err.error)?;
+        persist_new(backup, &path)?;
         sync_parent(&path)?;
         Ok(path)
     }
@@ -182,46 +223,47 @@ impl FileUpdatePlan {
     }
 
     fn prepare(&self) -> Result<PreparedPlan<'_>, InstallError> {
+        let required = self
+            .files
+            .iter()
+            .any(|file| !file.optional() && file.changed());
+        let mut files: Vec<_> = self.files.iter().collect();
+        files.sort_by_key(|file| file.kind != Kind::Config);
+        let validate = || {
+            if required {
+                for file in files.iter().filter(|file| !file.optional()) {
+                    file.validate()?;
+                }
+            }
+            Ok::<_, InstallError>(())
+        };
+        validate()?;
+        let mut directories = CreatedDirs::default();
         let mut pending = Vec::new();
         let mut dependencies = Vec::new();
-        for file in &self.files {
-            let staged = match &file.change {
-                Some(Change::Write(text))
-                    if file.original.as_ref().is_none_or(|s| s.text != *text) =>
-                {
-                    match file.stage(text) {
-                        Ok(staged) => Some(staged),
-                        Err(error) if file.optional() => {
-                            file.warn(&error);
-                            continue;
-                        }
-                        Err(error) => {
-                            return Err(InstallError::Message(format!(
-                                "Cannot stage {}: {error}",
-                                file.target.display()
-                            )));
-                        }
-                    }
+        for &file in &files {
+            if !file.changed() {
+                if !file.optional() {
+                    dependencies.push(file);
                 }
-                Some(Change::Remove) if file.original.is_some() => None,
-                _ => {
-                    if !file.optional() {
-                        dependencies.push(file);
-                    }
-                    continue;
+                continue;
+            }
+            match file.stage_change(&mut directories) {
+                Ok(staged) => pending.push((file, staged)),
+                Err(error) if file.optional() => file.warn(&error),
+                Err(error) => {
+                    return Err(InstallError::Message(format!(
+                        "Cannot stage {}: {error}",
+                        file.target.display()
+                    )));
                 }
-            };
-            pending.push((file, staged));
-        }
-        if !pending.is_empty() {
-            for file in self.files.iter().filter(|file| !file.optional()) {
-                file.validate()?;
             }
         }
-        pending.sort_by_key(|(file, _)| file.kind != Kind::Config);
+        validate()?;
         Ok(PreparedPlan {
             pending,
             dependencies,
+            _directories: directories,
         })
     }
 }
@@ -231,10 +273,17 @@ impl PreparedPlan<'_> {
         let mut published = Vec::new();
         for (file, staged) in self.pending {
             // A second consumer may appear without changing the shared server itself.
-            let result = self
-                .dependencies
-                .iter()
-                .try_for_each(|dep| dep.validate())
+            let dependencies = self.dependencies.iter().try_for_each(|dep| dep.validate());
+            if file.optional()
+                && let Err(error) = &dependencies
+            {
+                install_warning(&format!(
+                    "Skipping optional cleanup of {} because a dependency changed: {error}",
+                    file.paths[0].display()
+                ));
+                continue;
+            }
+            let result = dependencies
                 .and_then(|()| file.validate())
                 .and_then(|()| file.publish(staged));
             let path = file.target.display();
@@ -287,7 +336,10 @@ impl PlannedFile {
 
     fn validate(&self) -> Result<(), InstallError> {
         for path in &self.paths {
-            if resolve_target(path)? != self.target {
+            if resolve_target(path).map_err(|err| {
+                InstallError::Message(format!("Cannot recheck {}: {err}", path.display()))
+            })? != self.target
+            {
                 return Err(InstallError::Message(format!(
                     "Target changed: {}",
                     path.display()
@@ -311,24 +363,52 @@ impl PlannedFile {
         Ok(())
     }
 
+    fn changed(&self) -> bool {
+        match &self.change {
+            Some(Change::Write(text)) => self.original.as_ref().is_none_or(|s| s.text != *text),
+            Some(Change::Remove) => self.original.is_some(),
+            None => false,
+        }
+    }
+
+    #[cfg(windows)]
+    fn check_writable(&self) -> Result<(), InstallError> {
+        if self
+            .original
+            .as_ref()
+            .is_some_and(|s| s.permissions.readonly())
+        {
+            return Err(InstallError::Message(format!(
+                "Read-only file: {}",
+                self.target.display()
+            )));
+        }
+        Ok(())
+    }
+
+    fn stage_change(&self, directories: &mut CreatedDirs) -> Result<StagedChange, InstallError> {
+        #[cfg(windows)]
+        self.check_writable()?;
+        match self.change.as_ref().expect("pending change") {
+            Change::Write(text) => {
+                directories.ensure(self.target.parent().expect("absolute file path"))?;
+                self.stage(text).map(StagedChange::Write)
+            }
+            Change::Remove => Ok(StagedChange::Remove),
+        }
+    }
+
     fn stage(&self, text: &str) -> Result<TempPath, InstallError> {
         let parent = self.target.parent().expect("absolute file path");
-        fs::create_dir_all(parent)?;
         let mut builder = tempfile::Builder::new();
         builder.prefix(".zg-update-");
         #[cfg(windows)]
         let mut file = builder.make_in(parent, |path| File::create_new(path))?;
+        // Keep new user configuration and guidance private (0600 before umask).
         #[cfg(not(windows))]
         let mut file = builder.tempfile_in(parent)?;
         file.write_all(text.as_bytes())?;
         if let Some(original) = &self.original {
-            #[cfg(windows)]
-            if original.permissions.readonly() {
-                return Err(InstallError::Message(format!(
-                    "Read-only file: {}",
-                    self.target.display()
-                )));
-            }
             file.as_file()
                 .set_permissions(original.permissions.clone())?;
         }
@@ -336,23 +416,33 @@ impl PlannedFile {
         Ok(file.into_temp_path())
     }
 
-    fn publish(&self, staged: Option<TempPath>) -> Result<(), InstallError> {
-        match (&self.original, staged) {
-            (None, Some(new)) => new
-                .persist_noclobber(&self.target)
-                .map_err(|err| err.error)?,
-            (Some(original), Some(new)) => {
-                let saved = replace(&self.target, new)?;
-                original.finish(&self.target, &saved, false)?;
+    fn publish(&self, mut staged: StagedChange) -> Result<(), InstallError> {
+        if let Some(original) = &self.original {
+            let displaced = match &mut staged {
+                StagedChange::Write(new) => replace(&self.target, new),
+                StagedChange::Remove => {
+                    let saved = self
+                        .target
+                        .with_file_name(format!(".zg-removed-{}", Uuid::new_v4()));
+                    move_exclusive(&self.target, &saved).map(|()| saved)
+                }
+            };
+            match displaced {
+                Ok(saved) => {
+                    original.finish(
+                        &self.target,
+                        &saved,
+                        matches!(staged, StagedChange::Remove),
+                    )?;
+                }
+                #[cfg(unix)]
+                Err(error) if portable::unsupported(&error) => {
+                    portable::publish(self, original, staged)?;
+                }
+                Err(error) => return Err(error.into()),
             }
-            (Some(original), None) => {
-                let saved = self
-                    .target
-                    .with_file_name(format!(".zg-removed-{}", Uuid::new_v4()));
-                move_exclusive(&self.target, &saved)?;
-                original.finish(&self.target, &saved, true)?;
-            }
-            (None, None) => return Ok(()),
+        } else if let StagedChange::Write(new) = staged {
+            persist_new(new, &self.target)?;
         }
         sync_parent(&self.target).map_err(|error| {
             InstallError::Message(format!(
@@ -378,6 +468,12 @@ impl Snapshot {
         }
         let mut text = String::new();
         file.read_to_string(&mut text)?;
+        if metadata.len() != text.len() as u64 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "File size changed while reading",
+            ));
+        }
         Ok(Some(Self {
             handle: Handle::from_file(file)?,
             permissions: metadata.permissions(),
@@ -395,11 +491,23 @@ impl Snapshot {
     fn finish(&self, target: &Path, saved: &Path, deleting: bool) -> Result<(), InstallError> {
         let verified = Self::read(saved).is_ok_and(|old| old.is_some_and(|old| self.matches(&old)));
         if !verified {
-            if deleting && move_exclusive(saved, target).is_ok() {
-                sync_parent(target)?;
-                return Err(InstallError::Message(
-                    "File changed during removal and was restored".to_owned(),
-                ));
+            if deleting {
+                match restore(saved, target) {
+                    Ok(()) => {
+                        sync_parent(target)?;
+                        return Err(InstallError::Message(
+                            "File changed during removal and was restored".to_owned(),
+                        ));
+                    }
+                    Err(error) => {
+                        let _ = sync_parent(target);
+                        return Err(InstallError::Message(format!(
+                            "Could not restore {} after a concurrent edit ({error}). The displaced file remains at {}",
+                            target.display(),
+                            saved.display()
+                        )));
+                    }
+                }
             }
             let sync_error = sync_parent(target)
                 .err()
@@ -426,6 +534,9 @@ pub(super) fn resolve_target(path: &Path) -> Result<PathBuf, InstallError> {
         match fs::canonicalize(parent) {
             Ok(mut resolved) => {
                 if parent != target {
+                    if !fs::metadata(&resolved)?.is_dir() {
+                        return Err(io::Error::from(io::ErrorKind::NotADirectory).into());
+                    }
                     resolved.push(target.strip_prefix(parent).expect("ancestor"));
                 }
                 return Ok(resolved);
@@ -447,18 +558,59 @@ fn open_regular(path: &Path) -> io::Result<File> {
 
 #[cfg(windows)]
 fn open_regular(path: &Path) -> io::Result<File> {
-    use std::os::windows::fs::OpenOptionsExt;
-    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
-    File::options()
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+    };
+    let file = File::options()
         .read(true)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 || !metadata.is_file() {
+        return Ok(file);
+    }
+    // Let storage providers supply file data, but reject a redirected second open.
+    let original = Handle::from_file(file)?;
+    let reopened = Handle::from_file(File::open(path)?)?;
+    if original != reopened {
+        return Err(io::Error::other("Reparse point changed the file identity"));
+    }
+    reopened.as_file().try_clone()
+}
+
+fn persist_new(staged: TempPath, target: &Path) -> io::Result<()> {
+    match staged.persist_noclobber(target) {
+        Ok(()) => Ok(()),
+        #[cfg(unix)]
+        Err(err) if portable::cannot_link(&err.error) => match fs::hard_link(&err.path, target) {
+            // Some providers reject no-replace rename before tempfile tries a link.
+            Ok(()) => Ok(()),
+            Err(error) if portable::cannot_link(&error) => {
+                portable::copy_exclusive(&err.path, target)
+            }
+            Err(error) => Err(error),
+        },
+        Err(err) => Err(err.error),
+    }
+}
+
+fn restore(saved: &Path, target: &Path) -> io::Result<()> {
+    match move_exclusive(saved, target) {
+        #[cfg(unix)]
+        Err(err) if portable::unsupported(&err) => {
+            // Only unlink our private recovery path after linking into a vacant slot.
+            fs::hard_link(saved, target)?;
+            fs::remove_file(saved)
+        }
+        result => result,
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn replace(target: &Path, mut staged: TempPath) -> io::Result<PathBuf> {
+fn replace(target: &Path, staged: &mut TempPath) -> io::Result<PathBuf> {
     use rustix::fs::{CWD, RenameFlags, renameat_with};
-    renameat_with(CWD, &*staged, CWD, target, RenameFlags::EXCHANGE)?;
+    renameat_with(CWD, &**staged, CWD, target, RenameFlags::EXCHANGE)?;
     staged.disable_cleanup(true);
     Ok(staged.to_path_buf())
 }
@@ -477,7 +629,7 @@ fn wide(path: &Path) -> Vec<u16> {
 
 #[cfg(windows)]
 #[allow(unsafe_code, reason = "Windows file replacement with a recovery copy")]
-fn replace(target: &Path, mut staged: TempPath) -> io::Result<PathBuf> {
+fn replace(target: &Path, staged: &mut TempPath) -> io::Result<PathBuf> {
     use windows_sys::Win32::{
         Foundation::ERROR_UNABLE_TO_MOVE_REPLACEMENT_2, Storage::FileSystem::ReplaceFileW,
     };
@@ -486,7 +638,7 @@ fn replace(target: &Path, mut staged: TempPath) -> io::Result<PathBuf> {
     let ok = unsafe {
         ReplaceFileW(
             wide(target).as_ptr(),
-            wide(&staged).as_ptr(),
+            wide(staged).as_ptr(),
             wide(&saved).as_ptr(),
             0,
             std::ptr::null(),
@@ -526,7 +678,7 @@ fn move_exclusive(from: &Path, to: &Path) -> io::Result<()> {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-fn replace(_: &Path, _: TempPath) -> io::Result<PathBuf> {
+fn replace(_: &Path, _: &mut TempPath) -> io::Result<PathBuf> {
     Err(io::ErrorKind::Unsupported.into())
 }
 
@@ -537,7 +689,11 @@ fn move_exclusive(_: &Path, _: &Path) -> io::Result<()> {
 
 fn sync_parent(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
-    File::open(path.parent().expect("absolute file path"))?.sync_all()?;
+    if let Err(error) = File::open(path.parent().expect("absolute file path"))?.sync_all()
+        && !portable::unsupported(&error)
+    {
+        return Err(error);
+    }
     #[cfg(not(unix))]
     let _ = path;
     Ok(())
@@ -563,6 +719,74 @@ mod tests {
         assert!(error.to_string().contains("notes"));
         assert_eq!(fs::read_to_string(config).expect("config"), "old");
         assert_eq!(fs::read_dir(dir.path()).expect("files").count(), 2);
+    }
+
+    #[test]
+    fn failed_publication_only_cleans_empty_directories_created_by_the_plan() {
+        let dir = tempfile::tempdir().expect("directory");
+        let parent = dir.path().join("new");
+        let notes = parent.join("nested/notes");
+        let server = dir.path().join("server");
+        let mut plan = FileUpdatePlan::default();
+        plan.write(&server, Kind::Config, "new".into())
+            .expect("server");
+        plan.write(&notes, Kind::Guidance, "managed".into())
+            .expect("notes");
+        let pending = plan.prepare().expect("stage");
+        fs::write(parent.join("user"), "editor save").expect("save");
+        fs::write(&server, "occupied").expect("conflict");
+        pending.publish().expect_err("conflict");
+        assert!(!parent.join("nested").exists());
+        assert_eq!(
+            fs::read_to_string(parent.join("user")).expect("user file"),
+            "editor save"
+        );
+    }
+
+    #[test]
+    fn optional_only_cleanup_skips_a_changed_dependency_consistently() {
+        for before_staging in [true, false] {
+            let dir = tempfile::tempdir().expect("directory");
+            let server = dir.path().join("config");
+            let notes = dir.path().join("notes");
+            fs::write(&notes, "managed").expect("notes");
+            let mut plan = FileUpdatePlan::default();
+            plan.read(&server, Kind::Config).expect("missing server");
+            plan.write(&notes, Kind::OptionalGuidance, String::new())
+                .expect("cleanup");
+            if before_staging {
+                fs::write(&server, "new server").expect("reinstall");
+            }
+            let pending = plan.prepare().expect("optional only");
+            if !before_staging {
+                fs::write(&server, "new server").expect("reinstall");
+            }
+            pending.publish().expect("optional cleanup");
+            assert_eq!(fs::read_to_string(notes).expect("guidance"), "managed");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn read_only_remove_stops_before_any_publication() {
+        let dir = tempfile::tempdir().expect("directory");
+        let notes = dir.path().join("notes");
+        let config = dir.path().join("server");
+        fs::write(&notes, "managed").expect("notes");
+        let permissions = fs::metadata(&notes).expect("metadata").permissions();
+        let mut locked = permissions.clone();
+        locked.set_readonly(true);
+        fs::set_permissions(&notes, locked).expect("lock");
+        let mut plan = FileUpdatePlan::default();
+        plan.write(&config, Kind::Config, "updated".into())
+            .expect("config");
+        plan.delete_guidance(&notes).expect("remove");
+        let error = plan.commit().expect_err("read-only file");
+        fs::set_permissions(&notes, permissions).expect("restore");
+        assert!(error.to_string().contains("Read-only"));
+        assert!(!config.exists());
+        assert_eq!(fs::read_to_string(&notes).expect("unchanged"), "managed");
+        assert_eq!(fs::read_dir(dir.path()).expect("files").count(), 1);
     }
 
     #[test]
@@ -682,7 +906,9 @@ mod tests {
             let staged = file.stage("managed").expect("stage");
             file.validate().expect("validate");
             fs::write(&path, "user save").expect("editor save");
-            let error = file.publish(Some(staged)).expect_err("concurrent edit");
+            let error = file
+                .publish(StagedChange::Write(staged))
+                .expect_err("concurrent edit");
             if exists {
                 let saved = fs::read_dir(file.target.parent().expect("parent"))
                     .expect("directory")
@@ -719,7 +945,7 @@ mod tests {
                 assert_eq!(fs::read_to_string(saved).expect("saved"), "first save");
                 assert_eq!(fs::read_to_string(path).expect("notes"), "second save");
             } else {
-                assert!(file.publish(None).is_err());
+                assert!(file.publish(StagedChange::Remove).is_err());
                 assert_eq!(fs::read_to_string(path).expect("restored"), "first save");
             }
         }

@@ -34,6 +34,7 @@ pub(super) fn install(
     plan_guidance(plan, &home_dir().join(".gemini/AGENTS.md"), Some(&block))?;
     install_server(plan, &path, options)?;
     Ok(AgentInstallResult {
+        warning: None,
         config_path: Some(path),
         config_note: None,
     })
