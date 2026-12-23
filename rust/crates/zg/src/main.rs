@@ -13,7 +13,6 @@ use std::{
 use std::{os::unix::process::CommandExt, process::Command};
 
 use tokio::runtime::Builder;
-use tracing::debug;
 use tracing_subscriber::EnvFilter;
 use zg_cli::{
     Cli, CliPlan, ClientMode, Direction, IndexOperation, InstallOutcome, McpInstallTransport,
@@ -154,6 +153,10 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
         args.launcher = standalone::installed_launcher()?;
     }
     match &plan {
+        CliPlan::Rg(args) => {
+            warn();
+            return Ok(ZvecGrep::run_pattern_cli(args));
+        }
         CliPlan::Help(topic) => {
             warn();
             zg_cli::print_help(topic.as_deref())?;
@@ -177,8 +180,6 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
         }
         _ => {}
     }
-    let lexical_only = matches!(&plan, CliPlan::Files { .. })
-        || matches!(&plan, CliPlan::Query { request, .. } if request.rg);
     #[cfg(target_os = "macos")]
     if may_initialize_metal(&plan) {
         install_darwin_metal_residency_mitigation()?;
@@ -188,6 +189,10 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
     if let Some(warning) = positional_warning {
         report_warning(&warning);
     }
+    run_with_tracing(plan)
+}
+
+fn run_with_tracing(plan: CliPlan) -> Result<ExitCode, Box<dyn Error>> {
     let (error_presentation, explicit_index_dir) = match &plan {
         CliPlan::Index {
             output,
@@ -207,7 +212,7 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
         );
     }
 
-    let result = execute_plan_with_runtime(plan, lexical_only);
+    let result = execute_plan_with_runtime(plan);
     if let Err(error) = &result
         && let Some(output) = error_presentation
         && let Some(report) = engine_error_report(error.as_ref())
@@ -225,16 +230,8 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
     result
 }
 
-fn execute_plan_with_runtime(
-    plan: CliPlan,
-    lexical_only: bool,
-) -> Result<ExitCode, Box<dyn Error>> {
-    // The grep walker owns its search threads; a Tokio worker pool would duplicate them.
-    let runtime = if lexical_only {
-        Builder::new_current_thread().enable_all().build()?
-    } else {
-        Builder::new_multi_thread().enable_all().build()?
-    };
+fn execute_plan_with_runtime(plan: CliPlan) -> Result<ExitCode, Box<dyn Error>> {
+    let runtime = Builder::new_multi_thread().enable_all().build()?;
     let stdio_bridge = matches!(&plan, CliPlan::Server(ServerPlan::Stdio(_)));
     let result = runtime.block_on(Box::pin(execute_plan(plan)));
     if stdio_bridge {
@@ -257,7 +254,7 @@ fn may_initialize_metal(plan: &CliPlan) -> bool {
             prompt_for_missing_index,
             ..
         } => {
-            if *mode == ClientMode::Server || *path_lookup || request.rg {
+            if *mode == ClientMode::Server || *path_lookup {
                 return false;
             }
             // Positional and hybrid queries both include a vector route. Background
@@ -283,7 +280,7 @@ fn may_initialize_metal(plan: &CliPlan) -> bool {
         CliPlan::Server(
             ServerPlan::Stdio(_) | ServerPlan::On(_) | ServerPlan::Off(_) | ServerPlan::Status(_),
         )
-        | CliPlan::Files { .. }
+        | CliPlan::Rg(_)
         | CliPlan::Relationships { .. }
         | CliPlan::Status { .. }
         | CliPlan::Auth(_)
@@ -317,7 +314,6 @@ fn install_darwin_metal_residency_mitigation() -> io::Result<()> {
 
 async fn execute_plan(plan: CliPlan) -> Result<ExitCode, Box<dyn Error>> {
     match plan {
-        CliPlan::Files { request, null } => return Ok(execute_files(*request, null).await),
         CliPlan::Relationships {
             direction,
             color,
@@ -391,7 +387,7 @@ async fn execute_plan(plan: CliPlan) -> Result<ExitCode, Box<dyn Error>> {
         CliPlan::Server(plan) => execute_server_plan(plan).await,
         CliPlan::Install(args) => execute_install_plan(&args).await,
         CliPlan::Uninstall(args) => zg_cli::execute_uninstall(&args).map_err(Into::into),
-        CliPlan::Standalone(_) | CliPlan::Help(_) | CliPlan::Version => Ok(()),
+        CliPlan::Rg(_) | CliPlan::Standalone(_) | CliPlan::Help(_) | CliPlan::Version => Ok(()),
     }?;
     Ok(ExitCode::SUCCESS)
 }
@@ -459,40 +455,6 @@ fn execute_config(args: zg_cli::ConfigArgs) -> Result<(), Box<dyn Error>> {
         zg_cli::stdout_supports_ansi(),
     )?;
     Ok(())
-}
-
-async fn execute_files(options: zg_engine::api::files::FilesOptions, null: bool) -> ExitCode {
-    let engine = ZvecGrep::new();
-    let result = engine.files(options).await;
-    engine.close();
-    let result = match result {
-        Ok(result) => result,
-        Err(error) => {
-            report_error(&error);
-            return ExitCode::from(2);
-        }
-    };
-    for error in &result.errors {
-        let _ = zg_cli::write_error_message(
-            io::stderr().lock(),
-            error,
-            output_options(),
-            zg_cli::stderr_supports_ansi(),
-        );
-    }
-    if let Err(error) = zg_cli::write_file_paths(io::stdout().lock(), &result.paths, null)
-        && error.kind() != io::ErrorKind::BrokenPipe
-    {
-        report_error(&error);
-        return ExitCode::from(2);
-    }
-    if !result.errors.is_empty() {
-        ExitCode::from(2)
-    } else if result.paths.is_empty() {
-        ExitCode::FAILURE
-    } else {
-        ExitCode::SUCCESS
-    }
 }
 
 async fn execute_install_plan(args: &zg_cli::InstallArgs) -> Result<(), Box<dyn Error>> {
@@ -688,12 +650,6 @@ async fn execute_request(
             zg_cli::stderr_supports_ansi(),
         )?;
         return Ok(());
-    }
-    if request.rg {
-        if mode == ClientMode::Server {
-            debug!("managed --rg remains local in server mode");
-        }
-        return execute_direct_context(request, output).await;
     }
     let server = use_server(mode, home).await?;
     zg_cli::finalize_refresh(&mut request, server);
@@ -1123,9 +1079,9 @@ async fn execute_direct_context(
     mut request: ContextOptions,
     output: zg_cli::OutputOptions,
 ) -> Result<(), Box<dyn Error>> {
+    let engine = ZvecGrep::new();
     // A short-lived direct process cannot retain a background refresh job.
     zg_cli::finalize_refresh(&mut request, false);
-    let engine = ZvecGrep::new();
     request.inspect_index_status = output.workspace_status == zg_cli::WorkspaceStatus::Check;
     let result = engine.context(request).await?;
     engine.close();
