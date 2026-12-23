@@ -1683,11 +1683,32 @@ mod tests {
         );
         let workspace = routed_workspace(dir.path(), &model, Some(&model));
         let index = workspace.index().descriptor().expect("index");
-        assert!(query_targets(index, &options, QueryInput::Lexical).is_err());
-        let fts = query_targets(index, &ContextOptions::default(), QueryInput::Lexical)
-            .expect("text search");
-        assert_eq!(fts.len(), 1);
-        assert_eq!(fts[0].kind, CollectionKind::Text);
+        assert!(!options.can_use_fts_only());
+        for target_kinds in [
+            vec![CollectionKind::Image],
+            vec![CollectionKind::Text, CollectionKind::Image],
+        ] {
+            let request = ContextOptions {
+                target_kinds,
+                ..Default::default()
+            };
+            let error = query_targets(index, &request, QueryInput::Lexical)
+                .expect_err("explicit image target requires vectors");
+            assert_eq!(error.code(), crate::EngineError::UNSUPPORTED);
+            assert!(error.message().contains("vector query"));
+            let targets = query_targets(index, &request, QueryInput::TextVector)
+                .expect("text vector can search both collections");
+            assert_eq!(targets.len(), request.target_kinds.len());
+        }
+        for target_kinds in [vec![], vec![CollectionKind::Text]] {
+            let request = ContextOptions {
+                target_kinds,
+                ..Default::default()
+            };
+            let fts = query_targets(index, &request, QueryInput::Lexical).expect("text search");
+            assert_eq!(fts.len(), 1);
+            assert_eq!(fts[0].kind, CollectionKind::Text);
+        }
     }
 
     #[tokio::test]

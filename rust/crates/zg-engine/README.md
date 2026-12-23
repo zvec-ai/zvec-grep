@@ -167,9 +167,10 @@ format from the file contents. Indexing skips animations and images over
 10 MiB, 40 megapixels or 16,384 pixels per side. Explicit image queries
 reject these inputs. Corrupt images still count as indexing failures.
 
-Image hits report the source path, format and byte count. Search checks the
-source size and modification time without loading the original image. A
-timestamp change alone can mark a hit as possibly stale.
+The CLI lists each image hit on one line with its rank and path. Use
+`--preview detail` or `--preview full` to see the format and byte count.
+Search checks the source size and modification time without loading the
+original image. A timestamp change alone can mark a hit as possibly stale.
 
 Use `zg "red bicycle" --kind image` to search by description or
 `zg --input bike.jpg` to search by example. Without `--kind`, vector queries
@@ -178,6 +179,8 @@ queries, and a remote multimodal text model can receive reference images.
 Use `--kind` to select the local collection and `--refresh off` to avoid
 remote indexing during search. A shared model produces one ranking. Different
 models have separate rankings and limits. Full-text search uses only `text`.
+A full-text-only query rejects `--kind image` even when combined with
+`--kind text`.
 
 Local models may require an initial download. Remote models require authorization.
 

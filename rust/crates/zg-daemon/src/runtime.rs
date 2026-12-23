@@ -314,13 +314,14 @@ async fn execute_command(
                 .map(DaemonReply::IndexSetup),
         ),
         DaemonCommand::QueryAuthorization(mut request) => {
-            crate::workspace_runtime::normalize_query_refresh(&mut request);
-            authorization_preflight(&state.shutdown, move |signal| {
-                request.signal = Some(signal);
-                zg_engine::authorization::query_authorizations(&request)
-                    .map(DaemonReply::QueryAuthorization)
-            })
-            .await
+            request.signal = Some(state.shutdown.child_token());
+            engine_execution(
+                state
+                    .runtimes
+                    .query_authorizations(request)
+                    .await
+                    .map(DaemonReply::QueryAuthorization),
+            )
         }
         DaemonCommand::IndexAuthorization(mut request) => {
             authorization_preflight(&state.shutdown, move |signal| {

@@ -386,7 +386,7 @@ fn render_hit(
 }
 
 #[test]
-fn terminal_image_paths_are_clickable_and_pipes_keep_file_ranges() {
+fn image_paths_are_plain_in_pipes_and_clickable_in_terminals() {
     let filename = "photos/狗 #50%.JPG";
     let result = image_result(filename);
     let root = if cfg!(windows) {
@@ -413,11 +413,71 @@ fn terminal_image_paths_are_clickable_and_pipes_keep_file_ranges() {
         for color in [ColorMode::Never, ColorMode::Always] {
             let pipe = render_hit(&result, preview, color, false);
             assert!(!pipe.contains("\x1b]8;"), "{pipe:?}");
-            if preview != PreviewMode::Detail {
-                assert!(pipe.contains(&format!("{filename}:file")), "{pipe:?}");
-            }
+            assert!(
+                pipe.contains(filename) && !pipe.contains(".JPG:file"),
+                "{pipe:?}"
+            );
+            assert_eq!(
+                pipe.contains("[image:jpeg bytes=19023]"),
+                matches!(preview, PreviewMode::Full | PreviewMode::Detail),
+                "{preview:?} {pipe:?}"
+            );
         }
     }
+}
+
+#[test]
+fn consecutive_images_use_one_line_each_and_leave_text_previews_intact() {
+    let mut result = image_result("photos/bicycle.jpg");
+    let mut second = image_result("photos/second photo.jpg").items.remove(0);
+    second.rank = 2;
+    result.items.push(second);
+    let expected = "#1 photos/bicycle.jpg\n#2 photos/second photo.jpg\n";
+    for terminal in [true, false] {
+        for preview in [PreviewMode::None, PreviewMode::Short] {
+            assert_eq!(
+                render_hit(&result, preview, ColorMode::Never, terminal),
+                expected
+            );
+        }
+    }
+    let mut text = grouped_result().items.remove(0);
+    text.rank = 3;
+    result.items.push(text);
+    let mixed = render_hit(&result, PreviewMode::Short, ColorMode::Never, false);
+    assert!(
+        mixed.starts_with(&format!("{expected}\n#3 src/sample.ts:")),
+        "{mixed}"
+    );
+    assert!(
+        mixed.contains("checkpoint workspace primary-source"),
+        "{mixed}"
+    );
+}
+
+#[test]
+fn image_path_only_preview_preserves_status_and_trace() {
+    use zg_engine::api::context::result::ContextItemStatus;
+
+    let mut result = image_result("photos/bicycle.jpg");
+    result.items[0].status = ContextItemStatus::PossiblyStale;
+    result.items[0].score = Some(0.75);
+    let mut bytes = Vec::new();
+    write_context_with_options(
+        &mut bytes,
+        &result,
+        OutputOptions {
+            trace: true,
+            color: ColorMode::Never,
+            ..OutputOptions::default()
+        },
+        false,
+    )
+    .expect("trace");
+    assert_eq!(
+        String::from_utf8(bytes).expect("UTF-8"),
+        "#1 photos/bicycle.jpg\nstatus: possibly_stale\nscore: 0.7500\n"
+    );
 }
 
 #[test]
@@ -427,6 +487,8 @@ fn image_paths_cannot_end_the_terminal_hyperlink_early() {
     assert!(tty.contains("/photos/bad%1B%07%0A.jpg"), "{tty:?}");
     assert!(tty.contains("photos/bad   .jpg"), "{tty:?}");
     assert_eq!(tty.matches("\x1b]8;;").count(), 2);
+    let pipe = render_hit(&result, PreviewMode::Short, ColorMode::Never, false);
+    assert_eq!(pipe, "#1 photos/bad   .jpg\n");
     result.items[0].absolute_path = "not-absolute.jpg".into();
     let fallback = render_hit(&result, PreviewMode::Short, ColorMode::Always, true);
     assert!(!fallback.contains("\x1b]8;"), "{fallback:?}");

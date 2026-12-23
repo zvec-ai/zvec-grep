@@ -65,15 +65,17 @@ pub(crate) async fn context(
             "no workspace manifest was found",
         ));
     };
-    if !refresh_completed && (!options.target_kinds.is_empty() || options.query_image.is_some()) {
-        validate_existing_targets(&source_root, &layout, options, request.input())?;
-    }
     if !refresh_completed
         && options.waits_for_refresh()
         && indexing
             .workspace_needs_refresh(&source_root, &layout, &wait, options.signal.clone())
             .await?
     {
+        // The freshness check waits for previous writers. Only a refresh needs
+        // this extra check, since query_plan validates the actual read snapshot.
+        if !options.target_kinds.is_empty() || options.query_image.is_some() {
+            validate_existing_targets(&source_root, &layout, options, request.input())?;
+        }
         indexing
             .index(models, refresh_options(options, source_root.clone()))
             .await?;
@@ -231,7 +233,7 @@ pub(crate) fn query_targets(
         }
         let model = table.embedding.model();
         if table.kind == CollectionKind::Image && !input.uses_vectors() {
-            if !options.can_use_fts_only() {
+            if explicit {
                 return Err(EngineError::unsupported(
                     "Image search requires a vector query.",
                 ));

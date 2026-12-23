@@ -252,6 +252,44 @@ pub fn query_authorization(
     Ok(query_authorizations(options)?.into_iter().next())
 }
 
+/// Resolve consent against the index a waiting query will use. The scan can
+/// read changed files, so keep it off the async executor.
+///
+/// # Errors
+/// Returns admission, invalid request, workspace or consent errors.
+pub async fn preflight_query(
+    mut options: crate::api::context::ContextOptions,
+) -> Result<Vec<QueryAuthorization>, EngineError> {
+    if options.rg {
+        return Ok(Vec::new());
+    }
+    if options.waits_for_refresh() {
+        let root = resolve_directory(options.root.as_deref())?;
+        if let Some((_, layout)) = find_nearest_workspace(&root)? {
+            crate::workspace::lock::LockWait::new(
+                options.signal.as_ref(),
+                options.lock_timeout_ms,
+            )?
+            .wait_for_writers(&layout)
+            .await?;
+        }
+    }
+    let signal = options
+        .signal
+        .as_ref()
+        .map(tokio_util::sync::CancellationToken::child_token)
+        .unwrap_or_default();
+    let _guard = signal.clone().drop_guard();
+    options.signal = Some(signal.clone());
+    tokio::select! {
+        biased;
+        () = signal.cancelled() => Err(EngineError::cancelled("Query authorization was cancelled")),
+        result = tokio::task::spawn_blocking(move || query_authorizations(&options)) => {
+            result.map_err(|error| EngineError::internal(format!("Authorization worker failed: {error}")))?
+        }
+    }
+}
+
 /// Resolve the query and optional refresh destination before sending data.
 /// # Errors
 /// Returns invalid request, workspace or consent errors.

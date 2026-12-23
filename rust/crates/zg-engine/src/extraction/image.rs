@@ -53,11 +53,13 @@ fn check_image_file(metadata: std::io::Result<std::fs::Metadata>) -> EngineResul
     Ok(metadata.len())
 }
 
-pub(crate) fn read_image(path: &Path) -> EngineResult<ImageContent> {
+pub(crate) fn open_image(path: &Path) -> EngineResult<File> {
     image_file_size(path)?;
-    let file =
-        File::open(path).map_err(|error| EngineError::from_io("open query image", &error))?;
-    validate_image(read_image_bytes(file)?, None).map_err(Into::into)
+    File::open(path).map_err(|error| EngineError::from_io("open query image", &error))
+}
+
+pub(crate) fn read_image(path: &Path) -> EngineResult<ImageContent> {
+    validate_image(read_image_bytes(open_image(path)?)?, None).map_err(Into::into)
 }
 
 pub(crate) fn read_image_bytes(file: File) -> EngineResult<Vec<u8>> {
@@ -163,6 +165,35 @@ mod tests {
         let image = super::read_image(&path).expect("read regular image");
         assert_eq!(image.format(), FileFormat::Jpeg);
         assert_eq!(image.data(), bytes);
+    }
+
+    #[tokio::test]
+    async fn consent_keeps_the_user_selected_image_even_outside_the_workspace() {
+        use crate::api::context::{ContextOptions, options::QueryImage};
+
+        let root = tempfile::tempdir().expect("workspace");
+        let inputs = tempfile::tempdir().expect("image fixture");
+        let path = inputs.path().join("sample.png");
+        let data = encoded(image::ImageFormat::Png);
+        std::fs::write(&path, &data).expect("write image");
+        let mut request = ContextOptions {
+            root: Some(root.path().to_owned()),
+            query_image: Some(QueryImage::Path { path: path.clone() }),
+            ..ContextOptions::default()
+        };
+        request.snapshot_query_image().await.expect("snapshot");
+        std::fs::remove_file(path).expect("remove while waiting");
+        request
+            .snapshot_query_image()
+            .await
+            .expect("reuse snapshot");
+        assert_eq!(
+            request.query_image,
+            Some(QueryImage::Bytes {
+                format: FileFormat::Png,
+                data
+            })
+        );
     }
 
     #[test]

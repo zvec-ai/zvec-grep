@@ -1477,6 +1477,69 @@ async fn concurrent_waiters_receive_progress_before_shared_refresh_finishes() {
 }
 
 #[tokio::test]
+async fn waiting_image_search_and_consent_use_the_rebuilt_collections() {
+    use zg_engine::api::context::options::CollectionKind;
+
+    let workspace = tempdir().expect("workspace");
+    let root = workspace.path().canonicalize().expect("root");
+    let engine = empty_search_engine(&root).await;
+    let (started, mut jobs) = mpsc::unbounded_channel();
+    let executor = Arc::new(GatedExecutor {
+        started,
+        release: tokio::sync::Semaphore::new(0),
+    });
+    let (manager, _sender) = fixture(executor.clone());
+    let rebuild = IndexOptions {
+        root: Some(root.clone()),
+        rebuild: true,
+        embedding: Some(EmbeddingModelSpec {
+            reference: "local/embeddinggemma-2".into(),
+            revision: None,
+            cache_dir: None,
+            endpoint: None,
+            device: Device::Cpu,
+        }),
+        ..IndexOptions::default()
+    };
+    manager
+        .submit_index(rebuild.clone(), false)
+        .await
+        .expect("submit rebuild");
+    jobs.recv().await.expect("rebuild running");
+    let request = ContextOptions {
+        root: Some(root),
+        query: Some("orchard".into()),
+        target_kinds: vec![CollectionKind::Image],
+        refresh: Some(RefreshPolicy::Wait),
+        ..ContextOptions::default()
+    };
+
+    // The scheduler knows about the rebuild before it takes the workspace lock.
+    let busy = manager
+        .query_authorizations(ContextOptions {
+            lock_timeout_ms: Some(0),
+            ..request.clone()
+        })
+        .await
+        .expect_err("consent waits for the scheduled job");
+    assert_eq!(busy.code(), EngineError::RESOURCE_BUSY);
+    let mut search = std::pin::pin!(manager.search(&engine, request.clone()));
+    let mut consent = std::pin::pin!(manager.query_authorizations(request));
+    assert!(futures::poll!(&mut search).is_pending());
+    assert!(futures::poll!(&mut consent).is_pending());
+
+    engine
+        .index(rebuild)
+        .await
+        .expect("publish empty multimodal index");
+    executor.release.add_permits(8);
+    assert!(consent.await.expect("local consent").is_empty());
+    assert!(search.await.expect("valid image target").items.is_empty());
+    manager.shutdown_all().await.expect("shutdown");
+    engine.close();
+}
+
+#[tokio::test]
 async fn public_wait_reuses_reconciliation_without_engine_rescan() {
     use zg_engine::api::{
         context::options::{ContextRoute, ContextRouteMode, RefreshPolicy},

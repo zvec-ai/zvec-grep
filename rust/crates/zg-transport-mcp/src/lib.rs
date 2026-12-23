@@ -252,6 +252,13 @@ pub trait IndexOperationProvider: Send + Sync {
         engine.info(options).await
     }
 
+    async fn query_authorizations(
+        &self,
+        request: ContextOptions,
+    ) -> Result<Vec<zg_engine::authorization::QueryAuthorization>, EngineError> {
+        zg_engine::authorization::preflight_query(request).await
+    }
+
     async fn search(
         &self,
         engine: &ZvecGrep,
@@ -525,7 +532,9 @@ impl ZvecGrepMcpServer {
         {
             return Ok(reply.into());
         }
-        if let Err(error) = consent::search(&mut request, &context).await {
+        if let Err(error) =
+            consent::search(&mut request, &context, self.index_operations.as_ref()).await
+        {
             return Ok(error_result(&error).into());
         }
         let original = request.clone();
@@ -867,11 +876,7 @@ impl ServerHandler for ZvecGrepMcpServer {
             if !setup::is_setup_state(&request) {
                 match self
                     .consent_state
-                    .prepare(
-                        &request,
-                        &mut context,
-                        self.index_operations.supports_background_indexing(),
-                    )
+                    .prepare(&request, &mut context, self.index_operations.as_ref())
                     .await
                 {
                     Ok(Some(result)) => return Ok(result),

@@ -201,7 +201,7 @@ pub(crate) fn normalize_context_request(
     })
 }
 
-pub(super) async fn prepare_search(
+pub(crate) async fn prepare_search(
     options: &ContextOptions,
     prepared: Option<NormalizedContextRequest>,
 ) -> Result<NormalizedContextRequest, EngineError> {

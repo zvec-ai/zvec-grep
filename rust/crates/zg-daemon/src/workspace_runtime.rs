@@ -916,6 +916,22 @@ impl WorkspaceRuntimeManager {
             .and_then(|(_, runtime)| RuntimeActivity::begin(runtime, true)))
     }
 
+    async fn wait_for_search_jobs(&self, request: &ContextOptions) -> Result<(), EngineError> {
+        let requested_root = canonical_root(request.root.as_deref())
+            .map_err(WorkspaceRuntimeError::into_engine_error)?;
+        let root = lock(&self.inner.runtimes)
+            .keys()
+            .filter(|root| requested_root.starts_with(root))
+            .max_by_key(|root| root.components().count())
+            .cloned()
+            .unwrap_or(requested_root);
+        self.inner
+            .scheduler
+            .wait_for_root_idle_with_progress(&root, request.on_progress.clone())
+            .await;
+        Ok(())
+    }
+
     pub(crate) async fn search_with_watcher(
         &self,
         engine: &ZvecGrep,
@@ -975,20 +991,9 @@ impl WorkspaceRuntimeManager {
         }
         let prepared = request.prepare_for_refresh().await?;
         let request = prepared.options();
-        let requested_root = canonical_root(request.root.as_deref())
-            .map_err(WorkspaceRuntimeError::into_engine_error)?;
-        let root = lock(&self.inner.runtimes)
-            .keys()
-            .filter(|root| requested_root.starts_with(root))
-            .max_by_key(|root| root.components().count())
-            .cloned()
-            .unwrap_or(requested_root);
         let refresh_activity = wait_for_search_refresh(request, async {
             let info = wait_for_search_admission(request, async {
-                self.inner
-                    .scheduler
-                    .wait_for_root_idle_with_progress(&root, request.on_progress.clone())
-                    .await;
+                self.wait_for_search_jobs(request).await?;
                 // Metadata admission also waits on writers outside this daemon.
                 engine
                     .info(InfoOptions {
@@ -1006,6 +1011,7 @@ impl WorkspaceRuntimeManager {
                 // Preserve the engine's missing-index error without silently creating one.
                 return Ok(None);
             }
+            prepared.validate_refresh_targets(&info)?;
             let activity = self.runtime(info.root.clone(), &options)?;
             let mut options = options;
             options.root = Some(info.root);
@@ -1226,6 +1232,25 @@ impl IndexOperationProvider for WorkspaceRuntimeManager {
     fn supports_background_indexing(&self) -> bool {
         true
     }
+
+    async fn query_authorizations(
+        &self,
+        mut request: ContextOptions,
+    ) -> Result<Vec<zg_engine::authorization::QueryAuthorization>, EngineError> {
+        if !request.rg && normalize_query_refresh(&mut request) == RefreshPolicy::Wait {
+            let start = tokio::time::Instant::now();
+            wait_for_search_refresh(
+                &request,
+                wait_for_search_admission(&request, self.wait_for_search_jobs(&request)),
+            )
+            .await?;
+            // The scheduler and writers in other processes share one admission budget.
+            let remaining = search_admission_timeout(&request).saturating_sub(start.elapsed());
+            request.lock_timeout_ms = Some(remaining.as_millis().try_into().unwrap_or(u64::MAX));
+        }
+        zg_engine::authorization::preflight_query(request).await
+    }
+
     async fn submit_index(
         &self,
         options: IndexOptions,
@@ -1408,13 +1433,16 @@ async fn wait_for_search_refresh<T>(
     }
 }
 
+fn search_admission_timeout(request: &ContextOptions) -> std::time::Duration {
+    std::time::Duration::from_millis(request.lock_timeout_ms.unwrap_or(30_000))
+}
+
 async fn wait_for_search_admission<T>(
     request: &ContextOptions,
     work: impl std::future::Future<Output = Result<T, EngineError>>,
 ) -> Result<T, EngineError> {
-    let timeout = std::time::Duration::from_millis(request.lock_timeout_ms.unwrap_or(30_000));
     let deadline = tokio::time::Instant::now()
-        .checked_add(timeout)
+        .checked_add(search_admission_timeout(request))
         .ok_or_else(|| EngineError::invalid_argument("workspace lock timeout is too large"))?;
     tokio::time::timeout_at(deadline, work)
         .await

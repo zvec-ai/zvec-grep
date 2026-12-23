@@ -187,7 +187,9 @@ Result options:
 
 Preview modes: none keeps one source line; short uses compact bounded source;
 full shows each complete indexed entity; detail adds metadata, outlines, and file grouping.
-Full previews do not expand beyond the matched entity. TTY affects only color.
+Full previews do not expand beyond the matched entity.
+Image hits show one ranked path per line by default. Supported terminals make
+the path clickable. Use --preview detail for image format and byte count.
 Multi-query results start each nonempty group with its original query and position.
 Plain output uses -- query i/n: text --; colored output adds a dim separator rule.
 Auto colors terminal output and leaves pipes plain; NO_COLOR disables auto color.

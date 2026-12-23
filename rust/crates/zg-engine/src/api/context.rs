@@ -5,7 +5,7 @@ mod projection;
 pub use options::ContextOptions;
 pub use result::ContextResult;
 
-/// A validated query retained while a resident coordinator refreshes its index.
+/// A normalized query retained while a resident coordinator refreshes its index.
 /// The original options and normalized input stay together until execution.
 pub struct PreparedContext {
     pub(crate) options: ContextOptions,
@@ -16,6 +16,26 @@ impl PreparedContext {
     #[must_use]
     pub fn options(&self) -> &ContextOptions {
         &self.options
+    }
+
+    /// Check the published collections after earlier writers finish and before
+    /// scheduling a refresh that might send workspace contents.
+    ///
+    /// # Errors
+    /// Returns an error for an unavailable collection or incompatible input.
+    pub fn validate_refresh_targets(
+        &self,
+        info: &crate::api::info::InfoResult,
+    ) -> crate::EngineResult<()> {
+        if !self.options.target_kinds.is_empty() || self.options.query_image.is_some() {
+            crate::pipelines::indexed_search::service::validate_existing_targets(
+                &info.root,
+                &crate::domain::WorkspaceLayout::at(info.home.clone())?,
+                &self.options,
+                self.request.input(),
+            )?;
+        }
+        Ok(())
     }
 }
 
@@ -62,6 +82,12 @@ pub mod options {
     impl QueryImage {
         /// Maximum size of an encoded image supplied to a search.
         pub const MAX_BYTES: u64 = crate::extraction::image::MAX_IMAGE_BYTES;
+
+        fn snapshot(file: std::fs::File) -> crate::EngineResult<Self> {
+            let data = crate::extraction::image::read_image_bytes(file)?;
+            let format = crate::extraction::image::detected_format(&data)?;
+            Ok(Self::Bytes { format, data })
+        }
     }
 
     // Resolve in-workspace symlinks first, then don't follow any replacements
@@ -229,13 +255,32 @@ pub mod options {
     }
 
     impl ContextOptions {
+        /// Pin a user-selected file before waiting for interactive consent.
+        /// MCP must use `snapshot_workspace_query_image` to enforce its root.
+        ///
+        /// # Errors
+        /// Returns an error for unreadable files, unsupported formats or excessive size.
+        pub async fn snapshot_query_image(&mut self) -> crate::EngineResult<()> {
+            use crate::extraction::image;
+
+            if let Some(QueryImage::Path { path }) = &self.query_image {
+                let path = path.clone();
+                let snapshot = image::run_image_task(self.signal.clone(), move || {
+                    QueryImage::snapshot(image::open_image(&path)?)
+                })
+                .await?;
+                self.query_image = Some(snapshot);
+            }
+            Ok(())
+        }
+
         /// Pin a workspace-scoped image before authorization. Explicit byte inputs
         /// and queries without images require no filesystem access.
         ///
         /// # Errors
         /// Returns an error for files outside the root or invalid image inputs.
         pub fn snapshot_workspace_query_image(&mut self) -> crate::EngineResult<()> {
-            use crate::{EngineError, extraction::image, utils::resolve_directory};
+            use crate::{EngineError, utils::resolve_directory};
 
             let Some(QueryImage::Path { path }) = &self.query_image else {
                 return Ok(());
@@ -249,10 +294,8 @@ pub mod options {
             })?;
             let file = open_workspace_image(&root, relative)
                 .map_err(|error| EngineError::from_io("open query image", &error))?;
-            let data = image::read_image_bytes(file)?;
-            let format = image::detected_format(&data)?;
+            self.query_image = Some(QueryImage::snapshot(file)?);
             self.root = Some(root);
-            self.query_image = Some(QueryImage::Bytes { format, data });
             Ok(())
         }
 
@@ -301,35 +344,14 @@ pub mod options {
                 .unwrap_or(&self.authorized_remote)
         }
 
-        /// Validate a query and snapshot its input before scheduling indexing.
-        /// A missing index is left to the caller's normal setup flow.
+        /// Pin the input before waiting. A running rebuild can change which
+        /// collections and models are available, so check targets after admission.
         ///
         /// # Errors
-        /// Returns an error for invalid options, unreadable manifests or unavailable collections.
+        /// Returns an error for invalid query options or an unreadable image.
         pub async fn prepare_for_refresh(self) -> crate::EngineResult<super::PreparedContext> {
-            if self.query_image.is_some() {
-                return crate::extraction::image::run_image_task(self.signal.clone(), move || {
-                    self.prepare_snapshot()
-                })
-                .await;
-            }
-            tokio::task::spawn_blocking(move || self.prepare_snapshot())
-                .await
-                .map_err(|error| {
-                    crate::EngineError::internal(format!("Query validation failed: {error}"))
-                })?
-        }
-
-        fn prepare_snapshot(self) -> crate::EngineResult<super::PreparedContext> {
-            use crate::pipelines::indexed_search::{context, service};
-
-            let request = context::normalize_context_request(&self)?;
-            if !self.target_kinds.is_empty() || self.query_image.is_some() {
-                let root = crate::utils::resolve_directory(self.root.as_deref())?;
-                if let Some((root, layout)) = crate::workspace::find_nearest_workspace(&root)? {
-                    service::validate_existing_targets(&root, &layout, &self, request.input())?;
-                }
-            }
+            let request =
+                crate::pipelines::indexed_search::context::prepare_search(&self, None).await?;
             Ok(super::PreparedContext {
                 options: self,
                 request,

@@ -21,7 +21,7 @@ impl ContinuationState {
         &self,
         request: &rmcp::model::CallToolRequestParams,
         context: &mut RequestContext<RoleServer>,
-        supports_background_indexing: bool,
+        provider: &dyn crate::IndexOperationProvider,
     ) -> Result<Option<rmcp::model::CallToolResponse>, rmcp::ErrorData> {
         use rmcp::model::ProtocolVersion;
         let invalid = || rmcp::ErrorData::invalid_params("Invalid or expired requestState", None);
@@ -49,10 +49,10 @@ impl ContinuationState {
                     serde_json::from_value(arguments.clone()).map_err(parse_error)?;
                 let file_query = matches!(input.query_image, Some(crate::QueryImage::Path { .. }));
                 let options = input
-                    .into_provider_request(supports_background_indexing)
+                    .into_provider_request(provider.supports_background_indexing())
                     .await
                     .map_err(mapping_error)?;
-                let targets = match super::query_targets(&options, &context.ct).await {
+                let targets = match super::query_targets(&options, &context.ct, provider).await {
                     Ok(targets) => targets,
                     Err(error) => return Ok(Some(crate::error_result(&error).into())),
                 };
@@ -332,7 +332,10 @@ mod tests {
                     .into_parts();
                 context.extensions.insert(parts);
             }
-            if let Some(required) = self.0.prepare(&request, &mut context, true).await? {
+            let provider = crate::DirectIndexOperationProvider {
+                engine: Arc::new(zg_engine::ZvecGrep::new()),
+            };
+            if let Some(required) = self.0.prepare(&request, &mut context, &provider).await? {
                 return Ok(required);
             }
             let input: crate::IndexInput = serde_json::from_value(serde_json::Value::Object(

@@ -1016,6 +1016,7 @@ async fn authorize_query_with_io(
     mut output: impl io::Write,
 ) -> Result<(), Box<dyn Error>> {
     use zg_cli::QueryAuthorizationDecision;
+    request.snapshot_query_image().await?;
     let server_home = if server {
         Some(zg_daemon::resolve_home(home.map(Path::to_owned))?)
     } else {
@@ -1070,7 +1071,7 @@ async fn query_authorization_targets(
         };
         Ok(targets)
     } else {
-        Ok(zg_engine::authorization::query_authorizations(request)?)
+        Ok(zg_engine::authorization::preflight_query(request.clone()).await?)
     }
 }
 

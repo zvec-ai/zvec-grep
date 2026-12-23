@@ -61,13 +61,11 @@ pub(crate) async fn index_targets(
 async fn query_targets(
     options: &ContextOptions,
     signal: &CancellationToken,
-) -> Result<Vec<authorization::QueryAuthorization>, EngineError> {
+    provider: &dyn crate::IndexOperationProvider,
+) -> Result<Vec<QueryAuthorization>, EngineError> {
     let mut options = options.clone();
-    preflight(signal, move |child| {
-        options.signal = Some(child);
-        authorization::query_authorizations(&options)
-    })
-    .await
+    options.signal = Some(signal.clone());
+    provider.query_authorizations(options).await
 }
 
 fn index_disclosure(target: IndexAuthorization) -> QueryAuthorization {
@@ -106,8 +104,9 @@ pub(crate) async fn index(
 pub(crate) async fn search(
     options: &mut ContextOptions,
     context: &RequestContext<RoleServer>,
+    provider: &dyn crate::IndexOperationProvider,
 ) -> Result<(), EngineError> {
-    let targets = query_targets(options, &context.ct).await?;
+    let targets = query_targets(options, &context.ct, provider).await?;
     if targets.is_empty() {
         return Ok(());
     }
@@ -116,7 +115,7 @@ pub(crate) async fn search(
         zg_app::use_fts_only(options);
         return Ok(());
     }
-    if query_targets(options, &context.ct).await? != targets {
+    if query_targets(options, &context.ct, provider).await? != targets {
         return Err(EngineError::permission_denied(
             "Workspace authorization scope changed while awaiting consent; retry to review all destinations",
         ));

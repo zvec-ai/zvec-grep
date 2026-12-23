@@ -16,6 +16,7 @@ use zg_engine::api::context::{
     },
 };
 
+use super::ContextTarget;
 use crate::{
     OutputOptions, PreviewMode,
     highlight::QueryHighlighter,
@@ -28,13 +29,14 @@ pub(super) fn write(
     writer: &mut impl Write,
     result: &ContextResult,
     options: OutputOptions,
-    terminal: bool,
+    target: ContextTarget,
 ) -> io::Result<()> {
+    let terminal = target.terminal();
     let theme = StatusTheme::new(options.color, terminal);
-    let heading_theme = terminal.then_some(theme);
     if options.preview == PreviewMode::Detail {
-        return write_detail(writer, result, options, theme, heading_theme);
+        return write_detail(writer, result, options, theme, target);
     }
+    let heading_theme = terminal.then_some(theme);
     if result.group_results.is_empty() {
         if result.items.is_empty()
             && result.diagnostics.empty_reason == Some(EmptyReason::NoSearchableFiles)
@@ -51,7 +53,7 @@ pub(super) fn write(
             &result.items,
             groups,
             heading_theme,
-            |writer, items| write_items(writer, items, &result.query, options, theme, terminal),
+            |writer, items| write_items(writer, items, &result.query, options, theme, target),
         );
     }
     let groups = result
@@ -85,7 +87,7 @@ pub(super) fn write(
             &group.items,
             &group.result_groups,
             heading_theme,
-            |writer, items| write_items(writer, items, &group.query, options, theme, terminal),
+            |writer, items| write_items(writer, items, &group.query, options, theme, target),
         )?;
     }
     Ok(())
@@ -175,20 +177,26 @@ fn query_divider(
     )
 }
 
+impl ContextTarget {
+    pub(super) fn image_path(self, item: &ContextItem) -> bool {
+        matches!(self, Self::Cli { .. })
+            && matches!(item.range, ContentRange::File)
+            && FileCategory::Image.matches_path(&item.relative_path)
+    }
+}
+
 pub(super) fn item_location(
     item: &ContextItem,
     preview: PreviewMode,
     theme: StatusTheme,
-    terminal: bool,
+    target: ContextTarget,
 ) -> String {
     let path = output_path(&item.relative_path).display();
-    if terminal
-        && matches!(item.range, ContentRange::File)
-        && FileCategory::Image.matches_path(&item.relative_path)
-    {
+    if target.image_path(item) {
         // Keep the visible filename usable even when the terminal ignores OSC 8.
         let label = crate::theme::clean(&path.to_string());
-        if theme.color
+        if target.terminal()
+            && theme.color
             && let Ok(url) = url::Url::from_file_path(output_path(&item.absolute_path))
         {
             return format!("\x1b]8;;{url}\x1b\\{label}\x1b]8;;\x1b\\");
@@ -218,19 +226,22 @@ fn write_items(
     query: &str,
     options: OutputOptions,
     theme: StatusTheme,
-    terminal: bool,
+    target: ContextTarget,
 ) -> io::Result<()> {
     if matches!(options.preview, PreviewMode::Short | PreviewMode::Full) {
-        return super::compact::write_items(writer, items, query, options, theme, terminal);
+        return super::compact::write_items(writer, items, query, options, theme, target);
     }
     if items.is_empty() {
         return writeln!(writer, "No matches.");
     }
     let highlighter = QueryHighlighter::new(query, theme.color);
+    let mut previous_path_only = false;
     for (position, item) in sorted(items.iter()).into_iter().enumerate() {
-        if position > 0 {
+        let path_only = target.image_path(item);
+        if position > 0 && !(path_only && previous_path_only) {
             writeln!(writer)?;
         }
+        previous_path_only = path_only;
         let score = if options.trace {
             item.score.map_or(String::new(), |value| {
                 format!(" {}{}", theme.metadata_label("score="), score(value))
@@ -238,9 +249,12 @@ fn write_items(
         } else {
             String::new()
         };
-        let location = item_location(item, options.preview, theme, terminal);
+        let location = item_location(item, options.preview, theme, target);
         writeln!(writer, "#{}{score} {location}", item.rank)?;
-        write_item_preview(writer, item, options, &highlighter, theme)?;
+        write_item_status(writer, item, options, theme)?;
+        if !path_only {
+            write_item_preview(writer, item, options, &highlighter, theme)?;
+        }
         if options.trace
             && let Some(trace) = trace(item)
         {
@@ -250,11 +264,10 @@ fn write_items(
     Ok(())
 }
 
-pub(super) fn write_item_preview(
+pub(super) fn write_item_status(
     writer: &mut impl Write,
     item: &ContextItem,
     options: OutputOptions,
-    highlighter: &QueryHighlighter,
     theme: StatusTheme,
 ) -> io::Result<()> {
     if options.workspace_status != crate::WorkspaceStatus::Hidden
@@ -262,6 +275,16 @@ pub(super) fn write_item_preview(
     {
         writeln!(writer, "{} possibly_stale", theme.metadata_label("status:"))?;
     }
+    Ok(())
+}
+
+fn write_item_preview(
+    writer: &mut impl Write,
+    item: &ContextItem,
+    options: OutputOptions,
+    highlighter: &QueryHighlighter,
+    theme: StatusTheme,
+) -> io::Result<()> {
     let outline = outline_lines(item, options.preview);
     let source = source_lines(item, options.preview, highlighter);
     if let ContentRange::Pdf { pages, .. } = &item.range {
@@ -342,9 +365,9 @@ fn write_detail(
     result: &ContextResult,
     options: OutputOptions,
     theme: StatusTheme,
-    heading_theme: Option<StatusTheme>,
+    target: ContextTarget,
 ) -> io::Result<()> {
-    let terminal = heading_theme.is_some();
+    let heading_theme = target.terminal().then_some(theme);
     let grouped = !result.group_results.is_empty();
     let items: Vec<_> = if grouped {
         result
@@ -416,7 +439,7 @@ fn write_detail(
                 &group.result_groups,
                 heading_theme,
                 |writer, items| {
-                    write_detail_items(writer, items, options, theme, &highlighter, terminal)
+                    write_detail_items(writer, items, options, theme, &highlighter, target)
                 },
             )?;
         }
@@ -431,9 +454,7 @@ fn write_detail(
             &result.items,
             groups,
             heading_theme,
-            |writer, items| {
-                write_detail_items(writer, items, options, theme, &highlighter, terminal)
-            },
+            |writer, items| write_detail_items(writer, items, options, theme, &highlighter, target),
         )?;
     }
     Ok(())
@@ -445,7 +466,7 @@ fn write_detail_items(
     options: OutputOptions,
     theme: StatusTheme,
     highlighter: &QueryHighlighter,
-    terminal: bool,
+    target: ContextTarget,
 ) -> io::Result<()> {
     let mut files: Vec<Vec<&ContextItem>> = Vec::new();
     for item in items {
@@ -470,7 +491,7 @@ fn write_detail_items(
             writer,
             theme,
             "File",
-            &theme.path(&item_location(group[0], options.preview, theme, terminal)),
+            &theme.path(&item_location(group[0], options.preview, theme, target)),
         )?;
         for item in sorted(group) {
             let score = item.score.map_or(String::new(), |value| {

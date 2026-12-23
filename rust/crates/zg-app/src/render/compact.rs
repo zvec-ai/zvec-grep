@@ -2,9 +2,7 @@
 
 use std::io::{self, Write};
 
-use zg_engine::api::context::result::{
-    ContentRange, ContextItem, ContextItemStatus, EntityMetadata,
-};
+use zg_engine::api::context::result::{ContentRange, ContextItem, EntityMetadata};
 
 use crate::{
     OutputOptions, PreviewMode, highlight::QueryHighlighter, preview::short_source_line,
@@ -17,24 +15,30 @@ pub(super) fn write_items(
     query: &str,
     options: OutputOptions,
     theme: StatusTheme,
-    terminal: bool,
+    target: super::ContextTarget,
 ) -> io::Result<()> {
     if items.is_empty() {
         return writeln!(writer, "No matches.");
     }
     let highlighter = QueryHighlighter::new(query, theme.color);
+    let mut previous_path_only = false;
     for (index, item) in items.iter().enumerate() {
-        if index > 0 {
+        let path_only = options.preview == PreviewMode::Short && target.image_path(item);
+        if index > 0 && !(path_only && previous_path_only) {
             writeln!(writer)?;
         }
-        let location = super::context::item_location(item, options.preview, theme, terminal);
+        previous_path_only = path_only;
+        let location = super::context::item_location(item, options.preview, theme, target);
         let header = format!("#{} {location}", item.rank);
         if theme.color {
             writeln!(writer, "\x1b[1;36m{header}\x1b[0m")?;
         } else {
             writeln!(writer, "{header}")?;
         }
-        write_item_preview(writer, item, options, &highlighter, theme)?;
+        super::context::write_item_status(writer, item, options, theme)?;
+        if !path_only {
+            write_item_preview(writer, item, options, &highlighter, theme)?;
+        }
         if options.trace {
             if let Some(score) = item.score {
                 writeln!(writer, "{} {score:.4}", theme.metadata_label("score:"))?;
@@ -59,11 +63,6 @@ pub(super) fn write_item_preview(
     highlighter: &QueryHighlighter,
     theme: StatusTheme,
 ) -> io::Result<()> {
-    if options.workspace_status != crate::WorkspaceStatus::Hidden
-        && item.status == ContextItemStatus::PossiblyStale
-    {
-        writeln!(writer, "{} possibly_stale", theme.metadata_label("status:"))?;
-    }
     if let ContentRange::Pdf { pages, .. } = &item.range {
         writeln!(
             writer,

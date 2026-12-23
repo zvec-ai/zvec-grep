@@ -128,19 +128,27 @@ fn shared_vision_model_across_cli_daemon_and_mcp() -> Result<(), Box<dyn Error>>
             query(&["--vector", "tiny picture"])?,
             query(&["--input", "tiny.png"])?,
         ] {
-            assert!(
-                result.contains("tiny.png") && result.contains("image:png"),
-                "{result}"
-            );
-            assert!(!result.contains("report.txt"), "{result}");
+            assert_eq!(result, "#1 tiny.png\n", "{mode}");
         }
         let text = query(&["--input", "tiny.png", "--kind", "text"])?;
         assert!(text.contains("report.txt"), "{text}");
         let picture = query(&["tiny picture", "--kind", "image"])?;
-        assert!(picture.contains("tiny.png"), "{picture}");
+        assert_eq!(picture, "#1 tiny.png\n", "{mode}");
+        let detail = query(&["--input", "tiny.png", "--preview", "detail"])?;
+        assert!(
+            detail.contains(&format!("[image:png bytes={}]", PNG.len())),
+            "{detail}"
+        );
         let before = backend.requests.load(Ordering::SeqCst);
-        let invalid = run(&["--mode", mode, "--fts", "tiny", "--kind", "image"])?;
-        assert!(!invalid.status.success());
+        for kinds in [
+            &["--kind", "image"][..],
+            &["--kind", "text", "--kind", "image"],
+        ] {
+            let mut args = vec!["--mode", mode, "--fts", "tiny"];
+            args.extend_from_slice(kinds);
+            let invalid = run(&args)?;
+            assert!(!invalid.status.success(), "{args:?}");
+        }
         assert_eq!(backend.requests.load(Ordering::SeqCst), before);
     }
     check_mcp_inputs(guard.listen.parse::<SocketAddr>()?.port(), root)?;
@@ -329,7 +337,7 @@ fn check_mcp_inputs(port: u16, root: &Path) -> Result<(), Box<dyn Error>> {
             .as_str()
             .expect("text");
         assert!(
-            text.contains("tiny.png") && text.contains("image:png"),
+            text.contains("tiny.png:file") && text.contains("image:png"),
             "{result}"
         );
         assert!(!text.contains(ENCODED));

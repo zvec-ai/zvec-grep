@@ -99,7 +99,8 @@ fn search_help_describes_preview_modes_and_stable_defaults() {
     assert!(help.contains("zg --rg --help"));
     assert!(help.contains("--sort path"));
     assert!(help.contains("default: short"));
-    assert!(help.contains("TTY affects only color"));
+    assert!(help.contains("Image hits show one ranked path per line by default"));
+    assert!(help.contains("--preview detail for image format and byte count"));
     assert!(!help.contains("--human"));
     assert!(!help.contains("zg query"));
 }
