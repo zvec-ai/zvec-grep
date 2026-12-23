@@ -1129,6 +1129,108 @@ fn vscode_command(action: &str, root: &Path) -> Command {
 }
 
 #[test]
+fn later_invalid_guidance_prevents_all_install_writes() {
+    let temporary = TempDir::new().expect("tempdir");
+    let root = temporary.path();
+    let copilot = root.join("copilot");
+    fs::create_dir(&copilot).expect("mkdir");
+    let guidance = copilot.join("copilot-instructions.md");
+    fs::write(&guidance, [0xff]).expect("invalid text");
+    let output = zg()
+        .args(["--install", "--target", "codex,copilot", "--yes"])
+        .env("HOME", root)
+        .env("USERPROFILE", root)
+        .env("CODEX_HOME", root.join("codex"))
+        .env("COPILOT_HOME", &copilot)
+        .output()
+        .expect("run");
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("copilot-instructions.md"));
+    assert_eq!(fs::read(guidance).expect("unchanged"), [0xff]);
+    assert!(!copilot.join("mcp-config.json").exists());
+    assert!(!root.join("codex/config.toml").exists());
+    assert!(!root.join("codex/AGENTS.md").exists());
+}
+
+#[test]
+fn invalid_shared_config_preserves_guidance_and_profiles_on_uninstall() {
+    for (command, instructions) in [
+        (
+            copilot_command as fn(&str, &Path) -> Command,
+            "copilot-instructions.md",
+        ),
+        (vscode_command, "instructions/zvec-grep.instructions.md"),
+    ] {
+        let temporary = TempDir::new().expect("tempdir");
+        let root = temporary.path();
+        run_ok(&mut command("--install", root));
+        let guidance = root.join("copilot").join(instructions);
+        let original = fs::read(&guidance).expect("guidance");
+        let profile = root.join("profile/mcp.json");
+        let installed = fs::read(&profile).ok();
+        let shared = root.join("copilot/mcp-config.json");
+        fs::write(&shared, "{broken").expect("invalid config");
+        let output = command("--uninstall", root).output().expect("run");
+        assert!(!output.status.success());
+        assert_eq!(fs::read(&guidance).expect("guidance"), original);
+        assert_eq!(fs::read(&profile).ok(), installed);
+        assert_eq!(fs::read_to_string(shared).expect("config"), "{broken");
+    }
+}
+
+#[test]
+fn uninstall_leaves_unmarked_dedicated_files_untouched() {
+    let temporary = TempDir::new().expect("tempdir");
+    let root = temporary.path();
+    let rules = root.join("grok/rules/zvec-grep.md");
+    let instructions = root.join("copilot/instructions/zvec-grep.instructions.md");
+    let originals = [
+        (&rules, " \t\r\n"),
+        (&instructions, "---\napplyTo: '**'\n---\n"),
+    ];
+    for (path, text) in originals {
+        fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        fs::write(path, text).expect("custom file");
+    }
+    run_ok(
+        zg().args(["--uninstall", "--target", "grok,vscode", "--yes"])
+            .env("HOME", root)
+            .env("USERPROFILE", root)
+            .env("GROK_HOME", root.join("grok"))
+            .env("VSCODE_USER_DIR", root.join("profile"))
+            .env("COPILOT_HOME", root.join("copilot")),
+    );
+    for (path, text) in originals {
+        assert_eq!(fs::read_to_string(path).expect("custom file"), text);
+    }
+}
+
+#[test]
+fn combined_uninstall_removes_the_shared_entry_once() {
+    let temporary = TempDir::new().expect("tempdir");
+    let root = temporary.path();
+    for action in ["--install", "--uninstall"] {
+        run_ok(
+            zg().args([action, "--target", "copilot,vscode", "--yes"])
+                .env("HOME", root)
+                .env("USERPROFILE", root)
+                .env("VSCODE_USER_DIR", root.join("profile"))
+                .env("COPILOT_HOME", root.join("copilot")),
+        );
+        let config = json(&root.join("copilot/mcp-config.json"));
+        assert_eq!(
+            config["mcpServers"].get("zvec_grep").is_some(),
+            action == "--install"
+        );
+    }
+    assert!(
+        !root
+            .join("copilot/instructions/zvec-grep.instructions.md")
+            .exists()
+    );
+}
+
+#[test]
 fn copilot_installs_and_removes_managed_configuration() {
     let temporary = TempDir::new().expect("tempdir");
     let root = temporary.path();

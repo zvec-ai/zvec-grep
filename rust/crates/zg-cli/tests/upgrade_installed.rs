@@ -647,7 +647,8 @@ fn shared_configuration_file_migrates_each_container_once() {
         "mcpServers":{"zvec_grep":server},
         "servers":{"zvec_grep":server}
     });
-    let path = fixture.write("shared/mcp.json", &expected.to_string());
+    let original = expected.to_string();
+    let path = fixture.write("shared/mcp.json", &original);
     let mut command = fixture.command();
     command
         .args(["--install", "--upgrade-installed"])
@@ -661,13 +662,12 @@ fn shared_configuration_file_migrates_each_container_once() {
     }
     assert_eq!(read_json(&path), expected);
     let updated = fs::read_to_string(&path).expect("updated");
-    let mut saved = backups(&path);
-    saved.sort();
+    let saved = backups(&path);
+    assert_eq!(saved.len(), 1);
+    assert_eq!(fs::read_to_string(&saved[0]).expect("backup"), original);
     assert!(success(&command.output().expect("repeat")).contains("Upgraded: 0, compatible: 2"));
     assert_eq!(fs::read_to_string(&path).expect("unchanged"), updated);
-    let mut repeated_backups = backups(&path);
-    repeated_backups.sort();
-    assert_eq!(repeated_backups, saved);
+    assert_eq!(backups(&path), saved);
 }
 
 #[cfg(unix)]

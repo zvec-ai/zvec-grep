@@ -23,6 +23,7 @@ llama-cpp-sys-2 = { workspace = true, optional = true }
 clap.workspace = true
 crossterm = { workspace = true, features = ["bracketed-paste"] }
 ripgrep.workspace = true
+same-file.workspace = true
 serde = { workspace = true, features = ["derive"] }
 # Configuration objects can contain first-match rules whose order must survive edits.
 serde_json = { workspace = true, features = ["preserve_order"] }
@@ -44,6 +45,10 @@ zvec-rust.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 winapi-util = "0.1.11"
+windows-sys = { version = "0.61.2", features = ["Win32_Storage_FileSystem"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1", features = ["fs"] }
 
 [build-dependencies]
 cc = "1.4.4"
