@@ -123,9 +123,11 @@ jobs:
         with:
           path: rust/target/ort-prebuilt/
           key: rust-ort-1.21-${{ inputs.target }}-${{ hashFiles('rust/scripts/onnxruntime-distributions.json') }}
-      - name: Match the pinned macOS SDK deployment targets
+      - name: Configure the macOS release build
         if: runner.os == 'macOS'
-        run: echo "MACOSX_DEPLOYMENT_TARGET=${{ inputs.target == 'darwin-arm64' && '14.5' || '14.0' }}" >> "$GITHUB_ENV"
+        run: |
+          echo "MACOSX_DEPLOYMENT_TARGET=${{ inputs.target == 'darwin-arm64' && '14.5' || '14.0' }}" >> "$GITHUB_ENV"
+          echo "PCRE2_SYS_STATIC=1" >> "$GITHUB_ENV"
       - name: Build the manylinux 2.28 Rust builder without a CUDA compiler
         if: runner.os == 'Linux'
         working-directory: ${{ github.workspace }}
@@ -158,7 +160,7 @@ jobs:
               if [[ "$RELEASE_TARGET" == linux-x64-gnu ]]; then
                 bash scripts/cuda/build.sh --primary-only
               else
-                cargo build --locked --release --package zg
+                cargo build --locked --release --package zg-cli
               fi
               python3 scripts/prepare-onnxruntime.py --target "$ORT_TARGET" \
                 --cache-dir /work-target/ort-prebuilt --destination /work-target/ort-cpu
@@ -247,6 +249,16 @@ jobs:
               codesign --verify "$binary"
             fi
           done
+      - name: Verify static PCRE2 on macOS
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          libraries=$(otool -L target/release/zg)
+          if [[ "$libraries" == *libpcre2-8* ]]; then
+            echo "::error::zg depends on an external PCRE2 library"
+            exit 1
+          fi
+          target/release/zg --rg --no-config -qP '(?<=z)g' - <<< 'zg'
       - name: Package the native target
         run: npm run release:platform -- --no-build --target ${{ inputs.target }} ${{ (inputs.target == 'linux-x64-gnu' || inputs.target == 'win32-x64-msvc') && '--bundle-dir target/release/zg-cuda-staging' || '' }}
       - name: Audit the Linux ARM64 package against glibc 2.28

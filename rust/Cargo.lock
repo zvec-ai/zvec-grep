@@ -9,6 +9,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
+name = "adler32furious"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5a7de6b57eacbfc41e2b56113b8ddc1e884ec7f65c10f8613d90923444f195bc"
+
+[[package]]
 name = "aead"
 version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1566,6 +1572,7 @@ dependencies = [
  "gix-glob",
  "gix-hash",
  "gix-hashtable",
+ "gix-index",
  "gix-lock",
  "gix-macros",
  "gix-note",
@@ -1621,6 +1628,15 @@ dependencies = [
  "gix-trace",
  "smallvec",
  "unicode-bom",
+]
+
+[[package]]
+name = "gix-bitmap"
+version = "0.6.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9543567ee22142c81fdf75b2811160bec749a5b9f48665e4763f88b1789b8612"
+dependencies = [
+ "gix-error",
 ]
 
 [[package]]
@@ -1829,6 +1845,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "gix-index"
+version = "0.59.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0dd26a69f9f1dc3d41140472d1494cde938a34a5ace620c2945df99a4317b628"
+dependencies = [
+ "bitflags 2.13.1",
+ "bstr",
+ "filetime",
+ "fnv",
+ "gix-bitmap",
+ "gix-error",
+ "gix-fs",
+ "gix-hash",
+ "gix-lock",
+ "gix-object",
+ "gix-parallel",
+ "gix-trace",
+ "gix-traverse",
+ "gix-utils",
+ "gix-validate",
+ "hashbrown 0.17.1",
+ "itoa",
+ "libc",
+ "memmap2",
+ "rustix",
+ "smallvec",
+]
+
+[[package]]
 name = "gix-lock"
 version = "27.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2034,13 +2079,16 @@ version = "0.53.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "95fc3aab116a365eda6ceca976933f6883bed16ea6c578c367b7699dbb8a63b3"
 dependencies = [
+ "bitflags 2.13.1",
  "bstr",
  "gix-commitgraph",
  "gix-date",
  "gix-error",
  "gix-hash",
+ "gix-hashtable",
  "gix-object",
  "gix-revwalk",
+ "gix-trace",
  "nonempty",
 ]
 
@@ -2203,6 +2251,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "81a49a8b263d2a140f1c178ff93375b8d4cc7b1d3252cd87ce1ca88bce62b9b9"
 dependencies = [
  "gix-error",
+ "sirocco",
  "zlib-rs",
 ]
 
@@ -2214,9 +2263,8 @@ checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
 
 [[package]]
 name = "globset"
-version = "0.4.20"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "07c34a9410465b45bd9787443bc7370f37735bad04b0f0cd57ff1a3186c98988"
+version = "0.4.22"
+source = "git+https://github.com/zvec-ai/ripgrep.git?rev=d4036f6bc1a8eb72c86f138aca0d0e781b03b8be#d4036f6bc1a8eb72c86f138aca0d0e781b03b8be"
 dependencies = [
  "aho-corasick",
  "bstr",
@@ -2227,12 +2275,12 @@ dependencies = [
 
 [[package]]
 name = "grep"
-version = "0.4.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "309217bc53e2c691c314389c7fa91f9cd1a998cda19e25544ea47d94103880c3"
+version = "0.4.2"
+source = "git+https://github.com/zvec-ai/ripgrep.git?rev=d4036f6bc1a8eb72c86f138aca0d0e781b03b8be#d4036f6bc1a8eb72c86f138aca0d0e781b03b8be"
 dependencies = [
  "grep-cli",
  "grep-matcher",
+ "grep-pcre2",
  "grep-printer",
  "grep-regex",
  "grep-searcher",
@@ -2240,9 +2288,8 @@ dependencies = [
 
 [[package]]
 name = "grep-cli"
-version = "0.1.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cf32d263c5d5cc2a23ce587097f5ddafdb188492ba2e6fb638eaccdc22453631"
+version = "0.1.13"
+source = "git+https://github.com/zvec-ai/ripgrep.git?rev=d4036f6bc1a8eb72c86f138aca0d0e781b03b8be#d4036f6bc1a8eb72c86f138aca0d0e781b03b8be"
 dependencies = [
  "bstr",
  "globset",
@@ -2254,18 +2301,26 @@ dependencies = [
 
 [[package]]
 name = "grep-matcher"
-version = "0.1.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f9417543f4870fc8f1c8e1af870afae2431007626d9e703fce6471c468d33847"
+version = "0.1.10"
+source = "git+https://github.com/zvec-ai/ripgrep.git?rev=d4036f6bc1a8eb72c86f138aca0d0e781b03b8be#d4036f6bc1a8eb72c86f138aca0d0e781b03b8be"
 dependencies = [
  "memchr",
 ]
 
 [[package]]
+name = "grep-pcre2"
+version = "0.1.11"
+source = "git+https://github.com/zvec-ai/ripgrep.git?rev=d4036f6bc1a8eb72c86f138aca0d0e781b03b8be#d4036f6bc1a8eb72c86f138aca0d0e781b03b8be"
+dependencies = [
+ "grep-matcher",
+ "log",
+ "pcre2",
+]
+
+[[package]]
 name = "grep-printer"
-version = "0.3.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fd76035e87871f51c1ee5b793e32122b3ccf9c692662d9622ef1686ff5321acb"
+version = "0.3.2"
+source = "git+https://github.com/zvec-ai/ripgrep.git?rev=d4036f6bc1a8eb72c86f138aca0d0e781b03b8be#d4036f6bc1a8eb72c86f138aca0d0e781b03b8be"
 dependencies = [
  "bstr",
  "grep-matcher",
@@ -2278,9 +2333,8 @@ dependencies = [
 
 [[package]]
 name = "grep-regex"
-version = "0.1.14"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0ce0c256c3ad82bcc07b812c15a45ec1d398122e8e15124f96695234db7112ef"
+version = "0.1.15"
+source = "git+https://github.com/zvec-ai/ripgrep.git?rev=d4036f6bc1a8eb72c86f138aca0d0e781b03b8be#d4036f6bc1a8eb72c86f138aca0d0e781b03b8be"
 dependencies = [
  "bstr",
  "grep-matcher",
@@ -2291,9 +2345,8 @@ dependencies = [
 
 [[package]]
 name = "grep-searcher"
-version = "0.1.17"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "72348823a0eafc4bc2e9051064f28b5b42cc100b571b3a35d67918d711efcbc6"
+version = "0.1.18"
+source = "git+https://github.com/zvec-ai/ripgrep.git?rev=d4036f6bc1a8eb72c86f138aca0d0e781b03b8be#d4036f6bc1a8eb72c86f138aca0d0e781b03b8be"
 dependencies = [
  "bstr",
  "encoding_rs",
@@ -2616,9 +2669,8 @@ dependencies = [
 
 [[package]]
 name = "ignore"
-version = "0.4.33"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "00b69833ed729dc5aa7d19541d96d6cf8e9137194207a04916d658e43168402f"
+version = "0.4.35"
+source = "git+https://github.com/zvec-ai/ripgrep.git?rev=d4036f6bc1a8eb72c86f138aca0d0e781b03b8be#d4036f6bc1a8eb72c86f138aca0d0e781b03b8be"
 dependencies = [
  "crossbeam-deque",
  "globset",
@@ -3026,6 +3078,12 @@ name = "lebe"
 version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7a79a3332a6609480d7d0c9eab957bca6b455b91bb84e66d19f5ff66294b85b8"
+
+[[package]]
+name = "lexopt"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "803ec87c9cfb29b9d2633f20cba1f488db3fd53f2158b1024cbefb47ba05d413"
 
 [[package]]
 name = "libc"
@@ -3798,6 +3856,28 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2ee67f1008b1ba2321834326597b8e186293b049a023cdef258527550b9935b4"
 
 [[package]]
+name = "pcre2"
+version = "0.2.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9e970b0fcce0c7ee6ef662744ff711f21ccd6f11b7cf03cd187a80e89797fc67"
+dependencies = [
+ "libc",
+ "log",
+ "pcre2-sys",
+]
+
+[[package]]
+name = "pcre2-sys"
+version = "0.2.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "18b9073c1a2549bd409bf4a32c94d903bb1a09bf845bc306ae148897fa0760a4"
+dependencies = [
+ "cc",
+ "libc",
+ "pkg-config",
+]
+
+[[package]]
 name = "percent-encoding"
 version = "2.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4356,6 +4436,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "ripgrep"
+version = "16.0.0"
+source = "git+https://github.com/zvec-ai/ripgrep.git?rev=d4036f6bc1a8eb72c86f138aca0d0e781b03b8be#d4036f6bc1a8eb72c86f138aca0d0e781b03b8be"
+dependencies = [
+ "anyhow",
+ "bstr",
+ "grep",
+ "ignore",
+ "lexopt",
+ "log",
+ "serde_json",
+ "termcolor",
+ "textwrap",
+ "tikv-jemallocator",
+]
+
+[[package]]
 name = "rmcp"
 version = "3.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4885,6 +4982,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "33f4fe9184a62d842c9ef383018f3306d8ba224fd9d836f56d7288308847c256"
 
 [[package]]
+name = "sirocco"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "10d7c47e1d59501b383fc09e6d00a26d72ceca841cf5c25458762f7006acb39f"
+dependencies = [
+ "adler32furious",
+ "crc32fast",
+]
+
+[[package]]
 name = "slab"
 version = "0.4.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5117,6 +5224,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "textwrap"
+version = "0.16.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6ecfad6c3abc80a577f2b91c1e412ee57e7a060d430b553c1b0c940974ebcd49"
+
+[[package]]
 name = "thiserror"
 version = "2.0.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5157,6 +5270,26 @@ dependencies = [
  "quick-error",
  "weezl",
  "zune-jpeg 0.5.15",
+]
+
+[[package]]
+name = "tikv-jemalloc-sys"
+version = "0.7.1+5.3.1-0-g81034ce1f1373e37dc865038e1bc8eeecf559ce8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1a2825c78386b4ae0314074867860ba9577875de945f05992c38815cbec327f0"
+dependencies = [
+ "cc",
+ "libc",
+]
+
+[[package]]
+name = "tikv-jemallocator"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "249f09e49ab1609436f34c776e84231bead18d6a955f119f939bdc1d847561bd"
+dependencies = [
+ "libc",
+ "tikv-jemalloc-sys",
 ]
 
 [[package]]
@@ -6644,50 +6777,51 @@ dependencies = [
 ]
 
 [[package]]
-name = "zg"
+name = "zg-app"
 version = "0.3.1"
 dependencies = [
- "cc",
  "clap",
- "llama-cpp-sys-2",
- "rustix",
+ "crossterm",
+ "dunce",
+ "ripgrep",
  "serde",
  "serde_json",
- "sha2 0.11.0",
  "tempfile",
- "tokio",
- "toml",
- "tracing",
- "tracing-subscriber",
- "zg-cli",
- "zg-daemon",
- "zg-daemon-protocol",
+ "thiserror",
+ "unicode-width",
  "zg-engine",
- "zg-testkit",
- "zvec-rust",
- "zvec-rust-build",
 ]
 
 [[package]]
 name = "zg-cli"
 version = "0.3.1"
 dependencies = [
- "chrono",
+ "cc",
  "clap",
  "crossterm",
- "dunce",
- "grep",
+ "llama-cpp-sys-2",
+ "ripgrep",
+ "rustix",
  "serde",
  "serde_json",
+ "sha2 0.11.0",
  "tempfile",
  "thiserror",
+ "tokio",
  "tokio-util",
  "toml",
+ "tracing",
+ "tracing-subscriber",
  "unicode-width",
  "uuid",
  "winapi-util",
+ "zg-app",
+ "zg-daemon",
+ "zg-daemon-protocol",
  "zg-engine",
  "zg-testkit",
+ "zvec-rust",
+ "zvec-rust-build",
 ]
 
 [[package]]
@@ -6733,6 +6867,7 @@ dependencies = [
 name = "zg-engine"
 version = "0.3.1"
 dependencies = [
+ "anyhow",
  "async-trait",
  "base64 0.23.1",
  "chacha20poly1305",
@@ -6740,16 +6875,12 @@ dependencies = [
  "encoding_rs",
  "futures-util",
  "getrandom 0.4.3",
- "gix",
- "globset",
- "grep",
  "half",
  "hex",
  "http",
  "httpdate",
  "hyper",
  "hyper-util",
- "ignore",
  "jsonc-parser",
  "liteparse",
  "llama-cpp-2",
@@ -6757,6 +6888,7 @@ dependencies = [
  "ort",
  "rayon",
  "reqwest",
+ "ripgrep",
  "roxmltree",
  "rusqlite",
  "rustix",
@@ -6793,6 +6925,7 @@ dependencies = [
  "zg-host-native",
  "zg-llama-native",
  "zg-ort-native",
+ "zg-pattern",
  "zg-pdfium",
  "zvec-rust",
 ]
@@ -6821,6 +6954,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "zg-lite"
+version = "0.3.1"
+dependencies = [
+ "serde_json",
+ "tempfile",
+ "zg-pattern",
+]
+
+[[package]]
 name = "zg-llama-native"
 version = "0.3.1"
 dependencies = [
@@ -6835,6 +6977,21 @@ version = "0.3.1"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "zg-pattern"
+version = "0.3.1"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "gix",
+ "jiff 1.1.1",
+ "rayon",
+ "ripgrep",
+ "serde_json",
+ "tempfile",
+ "thiserror",
 ]
 
 [[package]]
@@ -6865,8 +7022,8 @@ dependencies = [
  "async-trait",
  "chrono",
  "http",
- "ignore",
  "jsonschema",
+ "ripgrep",
  "rmcp",
  "schemars",
  "serde",
@@ -6876,7 +7033,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "uuid",
- "zg-cli",
+ "zg-app",
  "zg-engine",
  "zg-testkit",
 ]

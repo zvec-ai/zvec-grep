@@ -14,15 +14,22 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use zg_pattern::selection::{self, ConfigError};
+
+impl From<ConfigError> for EngineError {
+    fn from(error: ConfigError) -> Self {
+        match error {
+            ConfigError::Io(error) => Self::internal(error.to_string()),
+            ConfigError::Invalid(message) => Self::invalid_argument(message),
+        }
+    }
+}
+
 /// Returns the per-user configuration path, independently of the daemon home.
 /// # Errors
 /// Returns an error when the user home cannot be resolved.
 pub fn global_config_path() -> Result<PathBuf, EngineError> {
-    #[cfg(windows)]
-    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
-    #[cfg(not(windows))]
-    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
-    home.map(|home| PathBuf::from(home).join(".zvec-grep/config.json"))
+    selection::global_config_path()
         .ok_or_else(|| EngineError::invalid_argument("Cannot determine user home directory"))
 }
 
@@ -124,30 +131,12 @@ fn listen_from_config(config: &Value) -> Result<String, EngineError> {
     }
 }
 
-fn read_at(path: &Path) -> Result<Value, EngineError> {
-    let bytes = match fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(json!({"version": 1}));
-        }
-        Err(error) => return Err(EngineError::internal(error.to_string())),
-    };
-    let value: Value = serde_json::from_slice(&bytes)
-        .map_err(|_| EngineError::invalid_argument("Invalid global config JSON"))?;
-    parse_global_config(&value)
+pub(crate) fn read_at(path: &Path) -> Result<Value, EngineError> {
+    parse_global_config(&selection::read_config(path)?)
 }
 
 fn parse_global_config(value: &Value) -> Result<Value, EngineError> {
-    let Some(fields) = value.as_object() else {
-        return Err(EngineError::invalid_argument(
-            "Unsupported global config version",
-        ));
-    };
-    if fields.get("version").and_then(Value::as_f64) != Some(1.0) {
-        return Err(EngineError::invalid_argument(
-            "Unsupported global config version",
-        ));
-    }
+    let fields = selection::config_fields(value)?;
     check_known_fields(
         fields,
         &[
@@ -175,7 +164,6 @@ fn parse_global_config(value: &Value) -> Result<Value, EngineError> {
         ("client", parse_client),
         ("server", parse_server),
         ("log", parse_log),
-        ("workspaceStorage", parse_workspace_storage),
     ] {
         if let Some(section) = fields.get(name) {
             let section = section.as_object().ok_or_else(|| invalid_field(name))?;
@@ -184,20 +172,13 @@ fn parse_global_config(value: &Value) -> Result<Value, EngineError> {
             }
         }
     }
-    Ok(Value::Object(parsed))
-}
-
-fn parse_workspace_storage(fields: &Map<String, Value>) -> Result<Option<Value>, EngineError> {
-    for (root, storage) in fields {
-        if !Path::new(root).is_absolute()
-            || !storage
-                .as_str()
-                .is_some_and(|value| Path::new(value).is_absolute())
-        {
-            return Err(invalid_field("workspaceStorage"));
-        }
+    if let Some(storage) = selection::workspace_storage(fields)? {
+        parsed.insert(
+            "workspaceStorage".to_owned(),
+            Value::Object(storage.clone()),
+        );
     }
-    Ok(non_empty_object(fields.clone()))
+    Ok(Value::Object(parsed))
 }
 
 /// Hold the existing configuration lock through index publication and optional registration.
