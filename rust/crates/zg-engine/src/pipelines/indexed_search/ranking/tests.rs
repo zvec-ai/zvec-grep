@@ -491,6 +491,141 @@ fn whole_query_keeps_extracted_method_with_call_parentheses() {
     );
 }
 
+fn extracted_php_namespace_hits() -> Vec<SearchHit> {
+    use crate::extraction::{ChunkOptions, TextSource, extract_for_indexing};
+
+    let php_source = "<?php\nnamespace App {\nclass Cache {\n    public static function lookup() { return 1; }\n}\n}\n";
+    let extracted = extract_for_indexing(
+        TextSource {
+            relative_path: std::path::Path::new("src/service.php"),
+            formats: &[crate::domain::FileFormat::Php],
+            text: php_source,
+        },
+        ChunkOptions::default(),
+    )
+    .expect("PHP extraction");
+    let mut extracted_hits = Vec::new();
+    for entity in extracted.fragments {
+        let Some(EntityMetadata::Code(ref code)) = entity.metadata else {
+            continue;
+        };
+        if !matches!(
+            code.symbol_type,
+            Some(SymbolType::Class | SymbolType::Function)
+        ) {
+            continue;
+        }
+        let Some(name) = &code.symbol_name else {
+            continue;
+        };
+        let mut candidate = hit(
+            name,
+            1,
+            "src/service.php",
+            1.0,
+            extracted_hits.len() + 1,
+            None,
+        );
+        candidate.entity = Entity::new(
+            candidate.entity.id().clone(),
+            candidate.file.id(),
+            entity.source_range,
+            entity.content,
+            entity.metadata,
+            candidate.entity.fragments().to_vec(),
+        )
+        .expect("extracted PHP symbol");
+        extracted_hits.push(candidate);
+    }
+    assert_eq!(
+        extracted_hits.len(),
+        2,
+        "Cache and lookup must be extracted"
+    );
+    extracted_hits
+}
+
+#[test]
+fn whole_query_keeps_extracted_method_in_php_namespace() {
+    let extracted_hits = extracted_php_namespace_hits();
+    for (query, expected) in [
+        (r"App\Cache::lookup()", "lookup"),
+        (r"\App\Cache::lookup()", "lookup"),
+        (r"`App\Cache::lookup()`", "lookup"),
+        (r"App\Cache::lookup", "lookup"),
+        (r"Other\Cache::lookup()", "Cache"),
+    ] {
+        let out = run(query, extracted_hits.clone(), &QueryFilter::default(), 2);
+        assert_eq!(out.len(), 1, "{query}");
+        assert_eq!(out[0].entity.id().as_str(), expected, "{query}");
+    }
+}
+
+#[test]
+fn direct_php_namespace_query_decays_enclosing_class() {
+    let extracted_hits = extracted_php_namespace_hits();
+    let mut method = extracted_hits
+        .iter()
+        .find(|h| h.entity.id().as_str() == "lookup")
+        .expect("lookup")
+        .clone();
+    method.score = 1.0;
+    method.rank = 1;
+    let mut class = extracted_hits
+        .iter()
+        .find(|h| h.entity.id().as_str() == "Cache")
+        .expect("Cache")
+        .clone();
+    class.score = 0.90;
+    class.rank = 2;
+    let client = with_range(
+        hit(
+            "invoke",
+            2,
+            "src/client.php",
+            0.85,
+            3,
+            Some(code(SymbolType::Function, "invoke", None)),
+        ),
+        0,
+        80,
+    );
+    for query_text in [r"App\Cache::lookup()", r"\App\Cache::lookup()"] {
+        let out = run(
+            query_text,
+            vec![method.clone(), class.clone(), client.clone()],
+            &QueryFilter::default(),
+            2,
+        );
+        let ids: Vec<_> = out.iter().map(|h| h.entity.id().as_str()).collect();
+        assert_eq!(ids, ["lookup", "invoke"], "{query_text}");
+
+        let routes = [ResolvedSearchRoute {
+            id: "fts".into(),
+            mode: ContextRouteMode::Fts,
+            query: query_text.into(),
+        }];
+        let (query, mut scored) = score_code(
+            vec![method.clone(), class.clone(), client.clone()],
+            &routes,
+            &QueryFilter::default(),
+            1.0,
+            Policy::CURRENT,
+        );
+        for item in &mut scored {
+            item.reset_selection();
+        }
+        let mut counts = HashMap::new();
+        let first = take_best(&mut scored, &mut counts, false, &query).expect("first pick");
+        assert_eq!(first.hit.entity.id().as_str(), "lookup", "{query_text}");
+        let parent = scored
+            .iter()
+            .find(|item| item.hit.entity.id().as_str() == "Cache")
+            .expect("Cache remaining");
+        assert_eq!(parent.file_divisor, 1.2, "{query_text}");
+    }
+}
+
 #[test]
 fn a_broader_query_keeps_the_enclosing_source_only_if_it_earned_a_slot() {
     let hits = vec![
@@ -1481,6 +1616,136 @@ fn java_method_waivers_respect_the_declared_package() {
 }
 
 #[test]
+fn hybrid_agreement_softens_file_decay_only_for_independent_functions() {
+    let function = SymbolType::Function;
+    let lead = scored_symbol_at("first", 1, function, 0, 10, 1.0);
+    let mut sibling = scored_symbol_at("second", 2, function, 10, 20, 0.9);
+    let other = hit("other", 2, "other.py", 0.8, 3, None);
+    let filter = QueryFilter::default();
+    let candidates = |hit| vec![lead.clone(), hit, other.clone()];
+    for route in [MatchedBy::Fts, MatchedBy::Vector] {
+        sibling.matched_by = route;
+        let out = run("behavior", candidates(sibling.clone()), &filter, 2);
+        assert_eq!(out[1].entity.id().as_str(), "other");
+    }
+    sibling.matched_by = MatchedBy::FtsAndVector;
+    let out = run("behavior", candidates(sibling.clone()), &filter, 2);
+    assert_eq!(out[1].entity.id().as_str(), "second");
+    let ranking = out[1]
+        .trace
+        .as_ref()
+        .and_then(|trace| trace.ranking.as_ref())
+        .expect("ranking");
+    assert_eq!(ranking.file_count_at_selection, 1);
+    assert_eq!(ranking.diversity_factor, 1.0 / 1.1);
+    assert_eq!(out[1].score, 0.9 * ranking.diversity_factor);
+
+    let mut value = scored_symbol_at("field", 2, SymbolType::Value, 10, 20, 0.9);
+    value.matched_by = MatchedBy::FtsAndVector;
+    let out = run("behavior", candidates(value), &filter, 2);
+    assert_eq!(out[1].entity.id().as_str(), "other");
+    let out = run("inspect example.py", candidates(sibling), &filter, 2);
+    assert_eq!(out[1].entity.id().as_str(), "second");
+    assert_eq!(
+        out[1]
+            .trace
+            .as_ref()
+            .and_then(|t| t.ranking.as_ref())
+            .expect("ranking")
+            .diversity_factor,
+        1.0
+    );
+}
+
+#[test]
+fn disjoint_hybrid_classes_keep_their_discount_after_nested_backfill() {
+    let mut sibling = scored_symbol_at("Sibling", 3, SymbolType::Class, 100, 200, 0.94);
+    sibling.matched_by = MatchedBy::FtsAndVector;
+    let mut method = scored_symbol_at("execute", 1, SymbolType::Function, 10, 20, 1.0);
+    method.matched_by = MatchedBy::FtsAndVector;
+    let out = run(
+        "behavior",
+        vec![
+            method,
+            scored_symbol_at("Parent", 2, SymbolType::Class, 0, 100, 0.96),
+            sibling,
+            hit("other", 2, "other.py", 0.40, 4, None),
+        ],
+        &QueryFilter::default(),
+        3,
+    );
+    let ids: Vec<_> = out.iter().map(|hit| hit.entity.id().as_str()).collect();
+    assert_eq!(ids, ["Parent", "Sibling", "other"]);
+    assert_eq!(out[0].score, 1.0);
+    assert_eq!(out[1].score, 0.94 * (1.0 / 1.1));
+}
+
+#[test]
+fn hybrid_conflicts_keep_full_decay_after_another_disjoint_selection() {
+    let function = SymbolType::Function;
+    let mut second = scored_symbol_at("second", 2, function, 20, 30, 0.99);
+    second.matched_by = MatchedBy::FtsAndVector;
+    let mut duplicate = with_range(
+        hit(
+            "duplicate",
+            1,
+            "example.py",
+            0.95,
+            3,
+            Some(code(function, "first", None)),
+        ),
+        30,
+        40,
+    );
+    let mut overlap = scored_symbol_at("overlap", 4, function, 5, 15, 0.94);
+    duplicate.matched_by = MatchedBy::FtsAndVector;
+    overlap.matched_by = MatchedBy::FtsAndVector;
+    let out = run(
+        "behavior",
+        vec![
+            scored_symbol_at("first", 1, function, 0, 10, 1.0),
+            second,
+            duplicate,
+            overlap,
+            hit("other", 2, "other.py", 0.7, 5, None),
+        ],
+        &QueryFilter::default(),
+        5,
+    );
+    let ids: Vec<_> = out.iter().map(|hit| hit.entity.id().as_str()).collect();
+    assert_eq!(ids, ["first", "second", "other", "duplicate", "overlap"]);
+    assert_eq!(out[3].score, 0.95 * (1.0 / diversity_divisor(2)));
+    assert_eq!(out[4].score, 0.94 * (1.0 / diversity_divisor(3)));
+}
+
+#[test]
+fn value_selection_preserves_the_previous_hybrid_divisor() {
+    let mut target = scored_symbol_at("target", 3, SymbolType::Function, 20, 30, 0.85);
+    target.matched_by = MatchedBy::FtsAndVector;
+    let out = run(
+        "behavior",
+        vec![
+            scored_symbol_at("lead", 1, SymbolType::Function, 0, 10, 1.0),
+            scored_symbol_at("field", 2, SymbolType::Value, 10, 20, 0.98),
+            target,
+            hit("peer", 2, "other.py", 0.75, 4, None),
+        ],
+        &QueryFilter::default(),
+        3,
+    );
+    assert_eq!(out[1].entity.id().as_str(), "field");
+    assert_eq!(out[2].entity.id().as_str(), "target");
+    let trace = out[2]
+        .trace
+        .as_ref()
+        .and_then(|t| t.ranking.as_ref())
+        .expect("target trace");
+    assert_eq!(trace.file_count_at_selection, 2);
+    assert_eq!(trace.diversity_factor, 1.0 / 1.1);
+    assert_eq!(out[2].score, 0.85 * trace.diversity_factor);
+}
+
+#[test]
 fn only_independent_anchored_functions_keep_their_scores() {
     let scoped = |kind, name| Some(code(kind, name, Some("net::Router")));
     let function = SymbolType::Function;
@@ -1549,12 +1814,22 @@ fn only_independent_anchored_functions_keep_their_scores() {
         (trace(1).file_count_at_selection, trace(1).diversity_factor),
         (1, 1.0)
     );
-    for (index, _) in out.iter().enumerate().skip(3) {
+    let field_index = ids.iter().position(|&id| id == "field");
+    for (index, hit) in out.iter().enumerate().skip(3) {
         let r = trace(index);
         assert!(r.file_count_at_selection >= 2);
+        // Selecting `field` (Value) earlier in the pass does not add an extra
+        // decay step to a following non-Value function, which still loses its waiver.
+        let expected_decay_count = if hit.entity.id().as_str() == "unknown-range"
+            && field_index.is_some_and(|p| p < index)
+        {
+            r.file_count_at_selection - 1
+        } else {
+            r.file_count_at_selection
+        };
         assert_eq!(
             r.diversity_factor,
-            1.0 / diversity_divisor(r.file_count_at_selection)
+            1.0 / diversity_divisor(expected_decay_count)
         );
     }
 }
@@ -1876,11 +2151,206 @@ fn piecewise_file_decay_softens_first_two_and_steepens_beyond_two() {
 
 #[test]
 fn enclosing_parent_is_protected_from_child_file_decay() {
-    let hits = vec![
-        scored_symbol_at("child_fn", 1, SymbolType::Function, 10, 30, 1.0),
-        hit("peer", 2, "other.py", 0.88, 2, None),
-        scored_symbol_at("ParentClass", 3, SymbolType::Class, 0, 100, 0.90),
-    ];
-    let out = run("behavior", hits, &QueryFilter::default(), 2);
+    let make_hits = || {
+        vec![
+            scored_symbol_at("child_fn", 1, SymbolType::Function, 10, 30, 1.0),
+            hit("peer", 2, "other.py", 0.88, 2, None),
+            scored_symbol_at("ParentClass", 3, SymbolType::Class, 0, 100, 0.90),
+        ]
+    };
+    let out = run("behavior", make_hits(), &QueryFilter::default(), 2);
     assert_eq!(out[0].entity.id().as_str(), "ParentClass");
+
+    // When the query directly names the child method, the parent is not exempted.
+    let direct_out = run("child_fn", make_hits(), &QueryFilter::default(), 2);
+    assert_eq!(direct_out[0].entity.id().as_str(), "child_fn");
+    assert_eq!(direct_out[1].entity.id().as_str(), "peer");
+
+    // Also assert the pre-deduplication state immediately after selecting `child_fn`,
+    // since deduplication + backfill alone can mask a broken `!selected_direct` guard.
+    for (query_text, expected_divisor, expected_score) in
+        [("behavior", 1.0, 0.90), ("child_fn", 1.2, 0.90 / 1.2)]
+    {
+        let routes = [ResolvedSearchRoute {
+            id: "fts".into(),
+            mode: ContextRouteMode::Fts,
+            query: query_text.into(),
+        }];
+        let (query, mut scored) = score_code(
+            make_hits(),
+            &routes,
+            &QueryFilter::default(),
+            1.0,
+            Policy::CURRENT,
+        );
+        for item in &mut scored {
+            item.reset_selection();
+        }
+        let mut counts = HashMap::new();
+        let first = take_best(&mut scored, &mut counts, false, &query).expect("first pick");
+        assert_eq!(first.hit.entity.id().as_str(), "child_fn");
+        let parent = scored
+            .iter()
+            .find(|item| item.hit.entity.id().as_str() == "ParentClass")
+            .expect("ParentClass remaining");
+        assert_eq!(parent.file_divisor, expected_divisor, "{query_text}");
+        assert!(
+            (parent.hit.score - expected_score).abs() < 1e-12,
+            "{query_text}: got {}",
+            parent.hit.score
+        );
+    }
+}
+
+#[test]
+fn selected_value_does_not_decay_non_value_definitions_in_same_file() {
+    let hits = vec![
+        scored_symbol_at("DEFAULT_TIMEOUT", 1, SymbolType::Value, 0, 20, 1.0),
+        hit("peer", 2, "other.py", 0.85, 2, None),
+        scored_symbol_at("apply_timeout", 3, SymbolType::Function, 30, 90, 0.90),
+    ];
+    let out = run("timeout handling", hits, &QueryFilter::default(), 3);
+    let ids: Vec<_> = out.iter().map(|h| h.entity.id().as_str()).collect();
+    assert_eq!(ids, ["DEFAULT_TIMEOUT", "apply_timeout", "peer"]);
+    let fn_trace = out[1]
+        .trace
+        .as_ref()
+        .and_then(|t| t.ranking.as_ref())
+        .expect("function trace");
+    assert_eq!(fn_trace.file_count_at_selection, 1);
+    assert_eq!(fn_trace.diversity_factor, 1.0);
+}
+
+#[test]
+fn backfill_reorders_survivors_before_scoring_candidates() {
+    let mut hybrid_fn = scored_symbol_at("hybrid_fn", 4, SymbolType::Function, 300, 320, 0.84);
+    hybrid_fn.matched_by = MatchedBy::FtsAndVector;
+    let out = run(
+        "behavior",
+        vec![
+            scored_symbol_at("child", 1, SymbolType::Function, 10, 20, 1.0),
+            scored_symbol_at("val", 2, SymbolType::Value, 200, 210, 0.96),
+            scored_symbol_at("Parent", 3, SymbolType::Class, 0, 100, 0.78),
+            hybrid_fn,
+            hit("other", 2, "other.py", 0.73, 5, None),
+        ],
+        &QueryFilter::default(),
+        3,
+    );
+    let ids: Vec<_> = out.iter().map(|h| h.entity.id().as_str()).collect();
+    assert_eq!(ids, ["Parent", "val", "hybrid_fn"]);
+    let trace = out[2]
+        .trace
+        .as_ref()
+        .and_then(|t| t.ranking.as_ref())
+        .expect("hybrid_fn trace");
+    assert_eq!(trace.file_count_at_selection, 2);
+    assert_eq!(trace.diversity_factor, 1.0 / 1.1);
+    assert_eq!(out[2].score, 0.84 * trace.diversity_factor);
+}
+
+#[test]
+fn exempt_value_selection_still_records_conflict_for_anchored_function() {
+    let scoped = |kind, name| Some(code(kind, name, Some("Bag")));
+    let out = run(
+        "methods of Bag",
+        vec![
+            with_range(
+                hit(
+                    "size_field",
+                    1,
+                    "Bag.java",
+                    1.0,
+                    1,
+                    scoped(SymbolType::Value, "size"),
+                ),
+                10,
+                20,
+            ),
+            with_range(
+                hit(
+                    "add",
+                    1,
+                    "Bag.java",
+                    0.80,
+                    2,
+                    scoped(SymbolType::Function, "add"),
+                ),
+                60,
+                80,
+            ),
+            with_range(
+                hit(
+                    "size_method",
+                    1,
+                    "Bag.java",
+                    0.75,
+                    3,
+                    scoped(SymbolType::Function, "size"),
+                ),
+                30,
+                50,
+            ),
+            hit("other", 2, "Other.java", 0.90, 4, None),
+        ],
+        &QueryFilter::default(),
+        4,
+    );
+    let ids: Vec<_> = out.iter().map(|h| h.entity.id().as_str()).collect();
+    assert_eq!(ids, ["size_field", "add", "other", "size_method"]);
+    let add_trace = out[1]
+        .trace
+        .as_ref()
+        .and_then(|t| t.ranking.as_ref())
+        .expect("add trace");
+    assert_eq!(add_trace.diversity_factor, 1.0);
+    let size_trace = out[3]
+        .trace
+        .as_ref()
+        .and_then(|t| t.ranking.as_ref())
+        .expect("size_method trace");
+    assert_eq!(size_trace.file_count_at_selection, 2);
+    assert_eq!(size_trace.diversity_factor, 1.0 / diversity_divisor(2));
+}
+
+#[test]
+fn backfill_recomputes_decay_when_intermediate_pick_reorders_file() {
+    use SymbolType::{Class, Function, Value};
+
+    let mut hits = Vec::new();
+    for (id, rank, kind, start, end) in [
+        ("C1", 1_u32, Function, 10, 20),
+        ("C2", 2_u32, Function, 30, 40),
+        ("V", 8_u32, Value, 110, 120),
+        ("P", 16_u32, Class, 0, 100),
+        ("S", 34_u32, Function, 130, 140),
+        ("Y", 40_u32, Function, 150, 160),
+        ("X", 65_u32, Function, 0, 10),
+    ] {
+        let score = 61.0 / (60.0 + f64::from(rank));
+        let rank_idx = usize::try_from(rank).expect("rank fits usize");
+        let mut h = if id == "X" {
+            with_range(
+                hit(
+                    id,
+                    2,
+                    "other.py",
+                    score,
+                    rank_idx,
+                    Some(code(kind, id, None)),
+                ),
+                start,
+                end,
+            )
+        } else {
+            scored_symbol_at(id, rank_idx, kind, start, end, score)
+        };
+        h.matched_by = MatchedBy::FtsAndVector;
+        hits.push(h);
+    }
+    let out = run("behavior", hits, &QueryFilter::default(), 4);
+    let ids: Vec<_> = out.iter().map(|h| h.entity.id().as_str()).collect();
+    // P covers C1 and C2; once backfilled V moves ahead of S, the fourth slot
+    // must go to X (0.488) ahead of Y (0.61 / 1.3 = 0.4692).
+    assert_eq!(ids, ["P", "V", "S", "X"]);
 }

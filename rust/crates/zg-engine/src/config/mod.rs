@@ -14,15 +14,22 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use zg_pattern::selection::{self, ConfigError};
+
+impl From<ConfigError> for EngineError {
+    fn from(error: ConfigError) -> Self {
+        match error {
+            ConfigError::Io(error) => Self::internal(error.to_string()),
+            ConfigError::Invalid(message) => Self::invalid_argument(message),
+        }
+    }
+}
+
 /// Returns the per-user configuration path, independently of the daemon home.
 /// # Errors
 /// Returns an error when the user home cannot be resolved.
 pub fn global_config_path() -> Result<PathBuf, EngineError> {
-    #[cfg(windows)]
-    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
-    #[cfg(not(windows))]
-    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
-    home.map(|home| PathBuf::from(home).join(".zvec-grep/config.json"))
+    selection::global_config_path()
         .ok_or_else(|| EngineError::invalid_argument("Cannot determine user home directory"))
 }
 
@@ -124,30 +131,12 @@ fn listen_from_config(config: &Value) -> Result<String, EngineError> {
     }
 }
 
-fn read_at(path: &Path) -> Result<Value, EngineError> {
-    let bytes = match fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(json!({"version": 1}));
-        }
-        Err(error) => return Err(EngineError::internal(error.to_string())),
-    };
-    let value: Value = serde_json::from_slice(&bytes)
-        .map_err(|_| EngineError::invalid_argument("Invalid global config JSON"))?;
-    parse_global_config(&value)
+pub(crate) fn read_at(path: &Path) -> Result<Value, EngineError> {
+    parse_global_config(&selection::read_config(path)?)
 }
 
 fn parse_global_config(value: &Value) -> Result<Value, EngineError> {
-    let Some(fields) = value.as_object() else {
-        return Err(EngineError::invalid_argument(
-            "Unsupported global config version",
-        ));
-    };
-    if fields.get("version").and_then(Value::as_f64) != Some(1.0) {
-        return Err(EngineError::invalid_argument(
-            "Unsupported global config version",
-        ));
-    }
+    let fields = selection::config_fields(value)?;
     check_known_fields(
         fields,
         &[
@@ -158,6 +147,7 @@ fn parse_global_config(value: &Value) -> Result<Value, EngineError> {
             "client",
             "server",
             "log",
+            "workspaceStorage",
         ],
         "config",
     )?;
@@ -182,7 +172,43 @@ fn parse_global_config(value: &Value) -> Result<Value, EngineError> {
             }
         }
     }
+    if let Some(storage) = selection::workspace_storage(fields)? {
+        parsed.insert(
+            "workspaceStorage".to_owned(),
+            Value::Object(storage.clone()),
+        );
+    }
     Ok(Value::Object(parsed))
+}
+
+/// Hold the existing configuration lock through index publication and optional registration.
+pub(crate) async fn with_workspace_storage<T>(
+    wait: &crate::workspace::lock::LockWait<'_>,
+    update: impl FnOnce(&mut Value) -> Result<T, EngineError>,
+    publish: impl FnOnce() -> Result<(), EngineError>,
+) -> Result<T, EngineError> {
+    let path = global_config_path()?;
+    let lock = loop {
+        wait.check_cancelled()?;
+        match lock_config_file(&path) {
+            Err(error) if error.code() == EngineError::RESOURCE_BUSY => {
+                wait.wait_for_retry(&path, "workspace.publish").await?;
+            }
+            result => break result?,
+        }
+    };
+    let mut config = read_at(&path)?;
+    let previous = config.clone();
+    let result = update(&mut config)?;
+    // Default storage participates in arbitration without creating a configuration entry.
+    if config != previous {
+        write_config_file(&path, &parse_global_config(&config)?)?;
+    }
+    // Registration precedes publication so interruption always leaves a discoverable target.
+    // Retain it on publication failure: the next writer can recover or rebuild that target.
+    publish()?;
+    drop(lock);
+    Ok(result)
 }
 
 fn parse_defaults(fields: &Map<String, Value>) -> Result<Option<Value>, EngineError> {
@@ -652,6 +678,30 @@ fn update_config_file<T: serde::Serialize>(
     path: &Path,
     update: impl FnOnce() -> Result<T, EngineError>,
 ) -> Result<(), EngineError> {
+    let _lock = lock_config_file_with_retry(path)?;
+    // Each file is read, updated, and atomically replaced under the configuration lock.
+    write_config_file(path, &update()?)
+}
+
+fn lock_config_file_with_retry(
+    path: &Path,
+) -> Result<crate::workspace::lock::LockGuard, EngineError> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        match lock_config_file(path) {
+            Err(error) if error.code() == EngineError::RESOURCE_BUSY => {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err(error);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5).min(remaining));
+            }
+            result => return result,
+        }
+    }
+}
+
+fn lock_config_file(path: &Path) -> Result<crate::workspace::lock::LockGuard, EngineError> {
     let parent = path
         .parent()
         .ok_or_else(|| EngineError::invalid_argument("Invalid config path"))?;
@@ -678,16 +728,20 @@ fn update_config_file<T: serde::Serialize>(
             &error,
         ));
     }
-    let _lock = crate::workspace::lock::try_acquire_file_lock(
+    crate::workspace::lock::try_acquire_file_lock(
         &parent.join("locks/config"),
         crate::workspace::lock::LockMode::Exclusive,
         "global-config.update",
-    )?;
-    // Each file is read, updated, and atomically replaced under the configuration lock.
-    let value = update()?;
-    let bytes = serde_json::to_vec_pretty(&value)
+    )
+}
+
+fn write_config_file(path: &Path, value: &impl serde::Serialize) -> Result<(), EngineError> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let bytes = serde_json::to_vec_pretty(value)
         .map_err(|error| EngineError::internal(error.to_string()))?;
-    atomic_write(path, &bytes)?;
+    if fs::read(path).ok().as_deref() != Some(bytes.as_slice()) {
+        atomic_write(path, &bytes)?;
+    }
     // Retry this sync even when a previous attempt left the directory in place.
     if parent.file_name().is_some() {
         sync_directory(parent.parent().unwrap_or(parent))?;

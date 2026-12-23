@@ -85,6 +85,7 @@ function scoreSentences(id, sentences) {
       items,
     })),
     gold.tasks[id],
+    pilot.name,
   ).entity;
 }
 

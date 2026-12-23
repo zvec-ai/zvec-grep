@@ -680,7 +680,11 @@ export async function aggregate(directory, { expectedTasks } = {}) {
         }
       }
     }
-    report.gold_stages = await writeGoldStages(directory, calls);
+    report.gold_stages = await writeGoldStages(
+      directory,
+      calls,
+      report.qa_scoring,
+    );
   }
   await writeFile(
     join(directory, "scores.jsonl"),

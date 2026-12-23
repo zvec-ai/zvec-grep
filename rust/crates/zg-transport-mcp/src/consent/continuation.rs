@@ -198,9 +198,9 @@ fn prompt(
     // Keep canonical authorization targets intact; simplify only the prompt's copy.
     let mut display_targets = targets.to_vec();
     for required in &mut display_targets {
-        required.target.root = zg_cli::output_path(&required.target.root).to_path_buf();
+        required.target.root = zg_app::output_path(&required.target.root).to_path_buf();
         for root in &mut required.target.workspace_roots {
-            *root = zg_cli::output_path(root).to_path_buf();
+            *root = zg_app::output_path(root).to_path_buf();
         }
     }
     let requests = serde_json::from_value(json!({"remote_embedding_authorization": {
@@ -255,6 +255,7 @@ mod tests {
             for allow_fts in [false, true] {
                 let targets = vec![authorization::QueryAuthorization {
                     target: authorization::IndexAuthorization {
+                        index_dir: None,
                         root: input.clone().into(),
                         workspace_roots: vec![source.into(), input.clone().into()],
                         model: "remote/test-model".into(),
@@ -449,7 +450,7 @@ mod tests {
             let CallToolResponse::InputRequired(required) = client.call_tool_once(request.clone()).await.expect("valid consent test fixture") else { panic!("consent required"); };
             let disclosed = disclosed_targets(&required);
             let canonical_root = root.path().canonicalize().expect("canonical workspace root");
-            let display_root = zg_cli::output_path(&canonical_root);
+            let display_root = zg_app::output_path(&canonical_root);
             assert_eq!(disclosed[0]["target"]["root"], serde_json::json!(display_root));
             assert_eq!(disclosed[0]["target"]["workspace_roots"], serde_json::json!([display_root]));
             assert_eq!(disclosed[0]["target"]["endpoint_host"], "embedding.example.test");

@@ -14,19 +14,19 @@ use crate::{
     utils::{decode_text, line_byte_offsets},
 };
 
-use crate::lexical::types::LexicalMatch;
+use crate::pipelines::pattern_search::types::PatternMatch;
 
 pub(crate) struct StructureEnrichmentResult {
-    pub items: Vec<EnrichedLexicalMatch>,
+    pub items: Vec<EnrichedPatternMatch>,
     pub diagnostics: StructureEnrichmentDiagnostics,
 }
 
-pub(crate) struct EnrichedLexicalMatch {
-    pub matched: LexicalMatch,
-    pub container: Option<LexicalContainer>,
+pub(crate) struct EnrichedPatternMatch {
+    pub matched: PatternMatch,
+    pub container: Option<PatternContainer>,
 }
 
-pub(crate) struct LexicalContainer {
+pub(crate) struct PatternContainer {
     pub range: Range,
     pub entity_range: Range,
     pub metadata: Option<EntityMetadata>,
@@ -43,13 +43,13 @@ struct StructuralSource {
     metadata: HashMap<usize, EntityMetadata>,
 }
 
-pub(crate) fn enrich_lexical_matches_with_structure(
+pub(crate) fn enrich_pattern_matches_with_structure(
     root: &Path,
-    items: Vec<LexicalMatch>,
+    items: Vec<PatternMatch>,
     max_file_size_bytes: Option<u64>,
     file_limit: usize,
 ) -> StructureEnrichmentResult {
-    let matched_files = unique_lexical_file_paths(&items);
+    let matched_files = unique_pattern_file_paths(&items);
     let mut sources_by_file = HashMap::new();
     let mut parsed_files = 0;
     for path in matched_files.iter().take(file_limit) {
@@ -63,7 +63,7 @@ pub(crate) fn enrich_lexical_matches_with_structure(
     let mut enriched_items = 0;
     let mut enriched_files = HashSet::new();
     let mut enriched = Vec::with_capacity(items.len());
-    for item in unique_lexical_matches(items) {
+    for item in unique_pattern_matches(items) {
         let container = if let Some(source) = sources_by_file
             .get(item.absolute_path())
             .and_then(Option::as_ref)
@@ -73,7 +73,7 @@ pub(crate) fn enrich_lexical_matches_with_structure(
             ) {
             enriched_items += 1;
             enriched_files.insert(item.absolute_path().to_path_buf());
-            Some(LexicalContainer {
+            Some(PatternContainer {
                 range: container.range.clone(),
                 entity_range: container.entity_range.clone(),
                 metadata: source.metadata.get(&container.entity_index).cloned(),
@@ -81,7 +81,7 @@ pub(crate) fn enrich_lexical_matches_with_structure(
         } else {
             None
         };
-        enriched.push(EnrichedLexicalMatch {
+        enriched.push(EnrichedPatternMatch {
             matched: item,
             container,
         });
@@ -103,16 +103,16 @@ pub(crate) fn enrich_lexical_matches_with_structure(
     }
 }
 
-pub(super) fn lexical_matches_without_structure(
-    items: Vec<LexicalMatch>,
-) -> impl Iterator<Item = EnrichedLexicalMatch> {
-    unique_lexical_matches(items).map(|matched| EnrichedLexicalMatch {
+pub(super) fn pattern_matches_without_structure(
+    items: Vec<PatternMatch>,
+) -> impl Iterator<Item = EnrichedPatternMatch> {
+    unique_pattern_matches(items).map(|matched| EnrichedPatternMatch {
         matched,
         container: None,
     })
 }
 
-fn unique_lexical_matches(mut items: Vec<LexicalMatch>) -> impl Iterator<Item = LexicalMatch> {
+fn unique_pattern_matches(mut items: Vec<PatternMatch>) -> impl Iterator<Item = PatternMatch> {
     // Keep first-hit order and every coordinate field while storing each path only once.
     let mut seen: HashMap<PathBuf, HashSet<TextRange>> = HashMap::new();
     items.retain(|item| {
@@ -133,7 +133,7 @@ fn unique_lexical_matches(mut items: Vec<LexicalMatch>) -> impl Iterator<Item = 
     })
 }
 
-fn unique_lexical_file_paths(items: &[LexicalMatch]) -> Vec<PathBuf> {
+fn unique_pattern_file_paths(items: &[PatternMatch]) -> Vec<PathBuf> {
     let mut seen = HashSet::new();
     items
         .iter()
@@ -147,7 +147,7 @@ fn parse_structural_source(
     absolute_path: &Path,
     explicit_max_size: Option<u64>,
 ) -> Option<StructuralSource> {
-    // Direct lexical searches may target a single file or files outside the requested root.
+    // Direct pattern searches may target a single file or files outside the requested root.
     // Use the filename as the relative path when the requested root is not a parent.
     let relative_path = match absolute_path.strip_prefix(root) {
         Ok(relative) if !relative.as_os_str().is_empty() => relative,
@@ -301,10 +301,10 @@ mod tests {
     use tempfile::tempdir;
 
     use crate::domain::{CodeMetadata, EntityMetadata, MarkdownMetadata, Range, TextRange};
-    use crate::lexical::types::LexicalMatch;
+    use crate::pipelines::pattern_search::types::PatternMatch;
 
     use super::{
-        EnrichedLexicalMatch, StructureEnrichmentSource, enrich_lexical_matches_with_structure,
+        EnrichedPatternMatch, StructureEnrichmentSource, enrich_pattern_matches_with_structure,
     };
 
     const STRUCTURE_FILE_LIMIT: usize = 100;
@@ -315,8 +315,8 @@ mod tests {
         for relative in ["first.txt", "second.txt"] {
             fs::write(directory.path().join(relative), "preamble!\nneedle!\n").expect("fixture");
         }
-        let first = lexical_item(directory.path(), "first.txt", 2, "needle!");
-        let second = lexical_item(directory.path(), "second.txt", 2, "needle!");
+        let first = pattern_item(directory.path(), "first.txt", 2, "needle!");
+        let second = pattern_item(directory.path(), "second.txt", 2, "needle!");
         let mut other_coordinates = first.clone();
         other_coordinates.range =
             TextRange::from_coordinates(10, 17, 3, 3, 0, 7).expect("different coordinates");
@@ -330,7 +330,7 @@ mod tests {
             other_coordinates.clone(),
             shorter.clone(),
         ];
-        let actual = super::unique_lexical_matches(vec![
+        let actual = super::unique_pattern_matches(vec![
             first,
             second.clone(),
             other_coordinates,
@@ -362,13 +362,13 @@ mod tests {
             fs::write(directory.path().join(relative), content).expect("fixture file");
         }
 
-        let result = enrich_lexical_matches_with_structure(
+        let result = enrich_pattern_matches_with_structure(
             directory.path(),
             vec![
-                lexical_item(directory.path(), "unsupported.rb", 1, "puts \"hello\""),
-                lexical_item(directory.path(), "plain.ts", 1, "// no declarations"),
-                lexical_item(directory.path(), "plain.md", 1, "markdown without headings"),
-                lexical_item(directory.path(), "structured.ts", 2, "  return \"hello\";"),
+                pattern_item(directory.path(), "unsupported.rb", 1, "puts \"hello\""),
+                pattern_item(directory.path(), "plain.ts", 1, "// no declarations"),
+                pattern_item(directory.path(), "plain.md", 1, "markdown without headings"),
+                pattern_item(directory.path(), "structured.ts", 2, "  return \"hello\";"),
             ],
             None,
             STRUCTURE_FILE_LIMIT,
@@ -403,9 +403,9 @@ mod tests {
             directory.path().join("structured.ts"),
             directory.path().join("elsewhere"),
         ] {
-            let result = enrich_lexical_matches_with_structure(
+            let result = enrich_pattern_matches_with_structure(
                 &root,
-                vec![lexical_item(
+                vec![pattern_item(
                     directory.path(),
                     "structured.ts",
                     2,
@@ -436,9 +436,9 @@ mod tests {
         let items = [(first.path(), "First"), (second.path(), "Second")].map(|(root, heading)| {
             fs::write(root.join("section.md"), format!("# {heading}\n\nneedle\n"))
                 .expect("markdown fixture");
-            lexical_item(root, "section.md", 3, "needle")
+            pattern_item(root, "section.md", 3, "needle")
         });
-        let result = enrich_lexical_matches_with_structure(
+        let result = enrich_pattern_matches_with_structure(
             first.path(),
             items.into(),
             None,
@@ -467,13 +467,13 @@ mod tests {
         let directory = tempdir().expect("workspace");
         let text = "# Section\n\nneedle\n";
         fs::write(directory.path().join("template.md"), text).expect("template");
-        let template = lexical_item(directory.path(), "template.md", 3, "needle");
+        let template = pattern_item(directory.path(), "template.md", 3, "needle");
         let paths = [b"section-\xff.md".as_slice(), b"section-\xfe.md".as_slice()]
             .map(|bytes| Path::new(std::ffi::OsStr::from_bytes(bytes)));
         let items = paths
             .iter()
             .map(|path| {
-                LexicalMatch::new(
+                PatternMatch::new(
                     directory.path().join(path),
                     path.to_path_buf(),
                     template.range,
@@ -486,7 +486,7 @@ mod tests {
             items[0].absolute_path().to_string_lossy(),
             items[1].absolute_path().to_string_lossy()
         );
-        let result = enrich_lexical_matches_with_structure(
+        let result = enrich_pattern_matches_with_structure(
             directory.path(),
             items,
             None,
@@ -510,9 +510,9 @@ mod tests {
             format!("{line}\r\n").repeat(200)
         );
         fs::write(directory.path().join("section.md"), &text).expect("markdown fixture");
-        let result = enrich_lexical_matches_with_structure(
+        let result = enrich_pattern_matches_with_structure(
             directory.path(),
-            vec![lexical_item(directory.path(), "section.md", 150, line)],
+            vec![pattern_item(directory.path(), "section.md", 150, line)],
             None,
             STRUCTURE_FILE_LIMIT,
         );
@@ -541,9 +541,9 @@ mod tests {
         let directory = tempdir().expect("temporary directory");
         let path = directory.path().join("section.md");
         fs::write(&path, "# Large section\n\nneedle\n").expect("markdown fixture");
-        let items = vec![lexical_item(directory.path(), "section.md", 3, "needle")];
+        let items = vec![pattern_item(directory.path(), "section.md", 3, "needle")];
 
-        let enriched = enrich_lexical_matches_with_structure(
+        let enriched = enrich_pattern_matches_with_structure(
             directory.path(),
             items.clone(),
             None,
@@ -558,7 +558,7 @@ mod tests {
             Some(EntityMetadata::Markdown(MarkdownMetadata { heading, .. })) if heading.as_deref() == Some("Large section")
         ));
 
-        let skipped = enrich_lexical_matches_with_structure(
+        let skipped = enrich_pattern_matches_with_structure(
             directory.path(),
             items,
             Some(8),
@@ -574,14 +574,14 @@ mod tests {
         let text = "const prefix = \"😀\"; function alpha() { return \"one\"; } function beta() { return \"two\"; }\n";
         fs::write(directory.path().join("same-line.ts"), text).expect("code fixture");
         let items = ["one", "two"].map(|needle| {
-            let mut item = lexical_item(directory.path(), "same-line.ts", 1, text.trim_end());
+            let mut item = pattern_item(directory.path(), "same-line.ts", 1, text.trim_end());
             let start = text.find(needle).expect("matched text");
             let end = start + needle.len();
             item.range =
                 TextRange::from_coordinates(start, end, 1, 1, start, end).expect("matched range");
             item
         });
-        let result = enrich_lexical_matches_with_structure(
+        let result = enrich_pattern_matches_with_structure(
             directory.path(),
             items.into(),
             None,
@@ -601,14 +601,14 @@ mod tests {
         let directory = tempdir().expect("temporary directory");
         let text = "function alpha() { return \"one\"; } function beta() { return \"two\"; }\n";
         fs::write(directory.path().join("context.ts"), text).expect("code fixture");
-        let mut item = lexical_item(directory.path(), "context.ts", 1, text.trim_end());
+        let mut item = pattern_item(directory.path(), "context.ts", 1, text.trim_end());
         let start = text.find("two").expect("matched text");
         let excerpt = TextRange::from_coordinates(start, start + 3, 1, 1, start, start + 3)
             .expect("matched range");
         item.excerpt_range = Some(excerpt);
         let visible_range = item.range;
 
-        let result = enrich_lexical_matches_with_structure(
+        let result = enrich_pattern_matches_with_structure(
             directory.path(),
             vec![item.clone(), item],
             None,
@@ -642,7 +642,7 @@ mod tests {
         assert_eq!(result.diagnostics.enriched_items, 1);
     }
 
-    fn lexical_item(root: &Path, relative: &str, line: usize, content: &str) -> LexicalMatch {
+    fn pattern_item(root: &Path, relative: &str, line: usize, content: &str) -> PatternMatch {
         let text = fs::read_to_string(root.join(relative)).expect("fixture source");
         let start = text
             .split_inclusive('\n')
@@ -652,7 +652,7 @@ mod tests {
         let range =
             TextRange::from_coordinates(start, start + content.len(), line, line, 0, content.len())
                 .expect("fixture range");
-        LexicalMatch::new(
+        PatternMatch::new(
             root.join(relative),
             relative.into(),
             range,
@@ -662,12 +662,12 @@ mod tests {
     }
 
     fn item_by_relative_path<'item>(
-        items: &'item [EnrichedLexicalMatch],
+        items: &'item [EnrichedPatternMatch],
         path: &str,
-    ) -> &'item EnrichedLexicalMatch {
+    ) -> &'item EnrichedPatternMatch {
         items
             .iter()
             .find(|item| item.matched.relative_path() == Path::new(path))
-            .expect("lexical item")
+            .expect("pattern item")
     }
 }

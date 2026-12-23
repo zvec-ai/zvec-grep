@@ -39,6 +39,11 @@ use crate::{
 #[derive(Clone)]
 pub(crate) struct SetupCall(pub(crate) CallToolRequestParams);
 
+fn has_published_manifest(root: &Path) -> bool {
+    zg_engine::workspace_location::resolve(root)
+        .is_ok_and(|storage| storage.join("manifest.json").is_file())
+}
+
 pub(crate) fn is_setup_state(request: &CallToolRequestParams) -> bool {
     request
         .request_state
@@ -127,7 +132,7 @@ impl SetupState {
             requested
                 .ancestors()
                 .find(|root| {
-                    !root.join(".zvec-grep/manifest.json").is_file()
+                    !has_published_manifest(root)
                         && provider.runtime_snapshot(root).is_some_and(|snapshot| {
                             matches!(
                                 snapshot.job_state,
@@ -140,7 +145,7 @@ impl SetupState {
         if requested
             .ancestors()
             .take_while(|path| *path != root)
-            .any(|path| path.join(".zvec-grep/manifest.json").is_file())
+            .any(has_published_manifest)
         {
             return None;
         }
@@ -158,7 +163,7 @@ impl SetupState {
                 Some(IndexOperationState::Queued | IndexOperationState::Running)
             ) {
                 return Some(structured_result(json!({
-                    "status": "indexing", "root": zg_cli::output_path(&root), "job_id": job_id,
+                    "status": "indexing", "root": zg_app::output_path(&root), "job_id": job_id,
                     "state": if snapshot.job_state == Some(IndexOperationState::Queued) { "queued" } else { "running" },
                     "progress": snapshot.progress,
                     "message": "The initial index is still building. No search was performed. Retry the original search after indexing completes."
@@ -167,7 +172,7 @@ impl SetupState {
             if let Some(error) = snapshot.error {
                 builds.remove(&root);
                 return Some(structured_result(
-                    json!({"status": "indexing_failed", "root": zg_cli::output_path(&root),
+                    json!({"status": "indexing_failed", "root": zg_app::output_path(&root),
                     "job_id": job_id, "error": error.report,
                     "message": "The index build failed. Retry the search to review model setup again."}),
                 ));
@@ -201,7 +206,7 @@ impl SetupState {
             }
             if !provider.supports_background_indexing() || !form_supported(context) {
                 return Err(EngineError::not_found(format!(
-                    "No index found in {}. This MCP connection cannot request interactive background indexing. Run `zg --index --embedding <model>` in the workspace, then retry the search. No index was created.", zg_cli::output_path(&info.root).display()
+                    "No index found in {}. This MCP connection cannot request interactive background indexing. Run `zg --index --embedding <model>` in the workspace, then retry the search. No index was created.", zg_app::output_path(&info.root).display()
                 )));
             }
             let setup = engine.index_setup(IndexSetupOptions {
@@ -458,7 +463,7 @@ impl SetupState {
         builds.insert(result.root.clone(), result.job_id.clone());
         Ok(structured_result(json!({
             "status": if result.state == IndexOperationState::Succeeded { "ready" } else { "indexing" },
-            "root": zg_cli::output_path(&result.root), "job_id": result.job_id, "reused": result.reused,
+            "root": zg_app::output_path(&result.root), "job_id": result.job_id, "reused": result.reused,
             "message": "Index creation was authorized and submitted. No search was performed. Retry the original search after indexing completes."
         })).into())
     }
@@ -554,7 +559,7 @@ fn form(phase: &Phase, version: Option<&ProtocolVersion>) -> (String, Value) {
                 });
             let message = format!(
                 "No index found in {}. Select an embedding model to create a persistent index in the background.",
-                zg_cli::output_path(root).display()
+                zg_app::output_path(root).display()
             );
             let mut model =
                 choice_property("Embedding model", &choices, default.as_deref(), version);
@@ -594,7 +599,7 @@ fn form(phase: &Phase, version: Option<&ProtocolVersion>) -> (String, Value) {
         Phase::Authorization { target, .. } => (
             format!(
                 "Allow remote embedding? Workspace: {}. Model: {}. Destination: {}. Sends selected workspace files. API charges may apply. Allow once covers this background build only; a later query requires its own authorization. Workspace approval also authorizes later matching queries and refreshes. No workspace content has been sent. Cancel to exit.",
-                zg_cli::output_path(&target.root).display(),
+                zg_app::output_path(&target.root).display(),
                 target.model,
                 target.endpoint
             ),

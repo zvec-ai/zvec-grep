@@ -1,6 +1,6 @@
 # ViDoRe v3 HR retrieval suite
 
-This is the sixth suite in the shared [Retrieval-only benchmark](../../README.md).
+This is the fifth suite in the shared [Retrieval-only benchmark](../../README.md).
 It runs in the same manual, PR and pinned base/head workflows and appears in
 combined results and `retrieval-trace.html`. It uses the packaged native ZG
 product's public direct CLI detail output, with unchanged questions and a fresh
@@ -194,8 +194,8 @@ node benchmarks/zg-retrieval/pdf/ci-run.mjs \
 verifies the frozen inputs again, installs the package into an isolated consumer,
 records package and lock identities, and builds a fresh native index. PDF and
 model downloads may be cached; indexes and output directories are not reused.
-The PDF index preserves the candidate's default FTS settings and records them;
-the five code/text suites separately use `--fts-lang zh`.
+The PDF index preserves the candidate's default FTS settings and records them,
+matching the code and English text suites; only DuRetrieval passes `--fts-lang zh`.
 
 `--profile small` is the default and makes **50 × 3 × 1 = 150 calls** per
 candidate. Use `--profile full` and a new output directory for all
@@ -215,7 +215,7 @@ Latency includes direct CLI/process/model startup and excludes indexing;
 fixed mode order and shared caches make it unsuitable as a controlled speed test.
 
 Read `$pdf_work/pdf/report.md` or `report.json` for the standalone result. To
-build the shared six-suite report, supply reports from the other five complete
+build the shared five-suite report, supply reports from the other four complete
 suites for the same candidate:
 
 ```sh
@@ -227,13 +227,12 @@ node benchmarks/zg-retrieval/ci-report.mjs \
   --beir /absolute/path/to/beir/report.json \
   --duretrieval /absolute/path/to/duretrieval/report.json \
   --quarry /absolute/path/to/quarry/report.json \
-  --aacr /absolute/path/to/aacr/report.json \
   --pdf "$pdf_work/pdf/report.json" \
   --output "$pdf_work/combined"
 ```
 
 Missing or invalid suite reports stay unavailable and fail the combined command;
-a PDF-only run does not establish a complete six-suite result. Paired CI uses the
+a PDF-only run does not establish a complete five-suite result. Paired CI uses the
 same frozen harness and input identities for base and head, with separate fresh
 indexes and matching models and scoring protocols. The environment variables
 above identify the candidate and harness to the combined reporter; CI supplies
@@ -249,7 +248,7 @@ Suite protocol `vidore-v3-hr-retrieval-only-v3` adds the explicit frozen profile
 identity. It keeps one call per query/mode, the same full corpus, embedding
 choice, limits and scoring rules. Historical v2 used all 318 queries once;
 v1 used all 318 five times. Preserve their artifacts and compare base/head only
-under the same protocol and profile. The five code/text suites retain five calls.
+under the same protocol and profile. The four code/text suites retain five calls.
 
 The page protocol remains `pdf-matched-pages-v2` and the scorer remains
 `pdf-page-pytrec-eval-v1`. Explicit Matched page
