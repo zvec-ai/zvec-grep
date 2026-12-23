@@ -46,6 +46,9 @@ use zg_engine::{
                 QueryFilter, QueryImage, RefreshPolicy, SymbolType,
             },
         },
+        definitions::{
+            DefinitionOptions, DefinitionPreview, DefinitionResult, MAX_DEFINITION_LIMIT,
+        },
         index::{
             IndexOptions,
             options::{
@@ -61,14 +64,21 @@ use zg_engine::{
             Direction, MAX_RELATIONSHIP_EDGES, MAX_RELATIONSHIP_SYMBOL_CHARS, MAX_SYMBOL_MATCHES,
             RelationshipOptions, RelationshipResult,
         },
+        symbols::MAX_SYMBOL_CHARS,
     },
 };
 
 pub const AGENT_TOOL_NAME: &str = "zvec_grep_search";
-pub const AGENT_TOOL_NAMES: [&str; 3] = ["zvec_grep_callees", "zvec_grep_callers", AGENT_TOOL_NAME];
-pub const FULL_TOOL_NAMES: [&str; 8] = [
+pub const AGENT_TOOL_NAMES: [&str; 4] = [
     "zvec_grep_callees",
     "zvec_grep_callers",
+    "zvec_grep_find_definition",
+    AGENT_TOOL_NAME,
+];
+pub const FULL_TOOL_NAMES: [&str; 9] = [
+    "zvec_grep_callees",
+    "zvec_grep_callers",
+    "zvec_grep_find_definition",
     "zvec_grep_index",
     "zvec_grep_index_drop",
     "zvec_grep_index_status",
@@ -87,7 +97,8 @@ macro_rules! workspace_evidence_rules {
 
 macro_rules! search_routing_rules {
     ($exact:literal, $focused:literal) => { concat!(
-        "- Use ", $exact, " first only when exact lookup alone is sufficient, such as locating one definition, literal, filename, configuration key, error message, regex match, or exhaustive occurrence list.\n",
+        "- Use zvec_grep_find_definition to locate a known symbol's definition or inspect its signature.\n",
+        "- Use ", $exact, " first only when exact lookup alone is sufficient, such as locating a literal, filename, configuration key, error message, regex match, or exhaustive occurrence list.\n",
         "- Use zvec_grep_search first when wording or location is unknown, or when the answer requires architecture, lifecycle, call relationships, dependencies, data or control flow, design rationale, comparison, or synthesis across files or components.\n",
         "- When user-provided or verified exact symbols are present but the answer spans multiple files, components, stages, implementations, or relationships, treat the task as mixed: call zvec_grep_search with the semantic intent and those anchors, then use ", $focused, " for focused verification.\n",
         "- For a semantic or mixed workspace task, start discovery with focused zvec_grep_search before broad file discovery.\n",
@@ -106,7 +117,7 @@ pub const AGENT_INSTRUCTIONS: &str = concat!(
     "Use zvec-grep with these workspace retrieval rules:\n",
     workspace_evidence_rules!(),
     search_routing_rules!("native Grep or rg", "Read, Grep, or rg"),
-    "- For workspaces indexed with graph support, use zvec_grep_callers or zvec_grep_callees for known symbols. Empty results do not prove absence. Enable graph indexing only with user authorization: zg --index --graph (add --rebuild for an existing index).\n",
+    "- For workspaces indexed with graph support, use zvec_grep_callers or zvec_grep_callees for resolved calls to or from a known symbol. Empty results do not prove absence. Enable graph indexing only with user authorization: zg --index --graph (add --rebuild for an existing index).\n",
     "- Every workspace operation requires an absolute root path visible to the daemon.\n",
     "- Respect declined or cancelled index setup; do not repeat it without a renewed user request.\n",
     "- Use returned search evidence without a status preflight.\n",
@@ -118,7 +129,7 @@ pub const FULL_INSTRUCTIONS: &str = concat!(
     "Use zvec-grep with these workspace retrieval and lifecycle rules:\n",
     workspace_evidence_rules!(),
     search_routing_rules!("zvec_grep_rg", "Read or zvec_grep_rg"),
-    "- For workspaces indexed with graph support, use zvec_grep_callers or zvec_grep_callees for known symbols. Empty results do not prove absence. Enable graph indexing only with user authorization: zg --index --graph (add --rebuild for an existing index).\n",
+    "- For workspaces indexed with graph support, use zvec_grep_callers or zvec_grep_callees for resolved calls to or from a known symbol. Empty results do not prove absence. Enable graph indexing only with user authorization: zg --index --graph (add --rebuild for an existing index).\n",
     "- Every workspace operation requires an absolute root path visible to the daemon.\n",
     "- Respect declined or cancelled index setup; do not repeat it without a renewed user request.\n",
     "- Use the zvec_grep_* tools directly for workspace search, status, indexing, deletion, and exhaustive lexical search.\n",
@@ -135,14 +146,15 @@ macro_rules! compact_workspace_rules {
     ($exact:literal, $focused:literal) => {
         concat!(
             "Use zvec-grep for workspace evidence.\n",
-            "- Search local code, docs, config, or data when the request or prior context calls for local evidence, including questions about how this project works. Use external sources for unrelated questions.\n",
-            "- Use ", $exact, " for exact-only lookups. Use zvec_grep_search for unknown wording or locations and for architecture, relationships, or cross-file synthesis. For mixed tasks search the intent with known anchors, then verify with ", $focused, ".\n",
-            "- For questions about whether related local material exists without an exact anchor, try one focused semantic search. If irrelevant, report insufficient indexed evidence. For exact-only tasks, fall back to ", $exact, " if the index is missing or search fails.\n",
-            "- Use sufficient snippets as evidence. Open cited ranges for missing details, stop when evidence suffices, and avoid delegating solely to locate material.\n",
+            "- Search local code, docs, config or data for project questions or when context calls for it. Use external sources for unrelated questions.\n",
+            "- Use zvec_grep_find_definition to locate a known symbol's definition or inspect its signature.\n",
+            "- Use ", $exact, " for other exact-only lookups. Use zvec_grep_search for unknown wording or locations and for architecture, relationships, or cross-file synthesis. For mixed tasks search the intent with known anchors, then verify with ", $focused, ".\n",
+            "- To check for local material without an exact anchor, try one semantic search. If irrelevant, report insufficient indexed evidence. For exact tasks, use ", $exact, " if the index is missing or search fails.\n",
+            "- Use snippets as evidence. Open cited ranges for missing details. Stop when evidence suffices. Avoid delegating lookup alone.\n",
             "- Pass an absolute root visible to the daemon. Read freshness and background_refresh without a status preflight. Use sufficient served_from_current_index results immediately.\n",
-            "- Use zvec_grep_callers or zvec_grep_callees for known symbols in graph-enabled indexes. Empty results are inconclusive. Enable with zg --index --graph (add --rebuild for an existing index).\n",
+            "- Use zvec_grep_callers or zvec_grep_callees for resolved calls in graph-enabled indexes. Empty results are inconclusive. Enable with zg --index --graph (add --rebuild for an existing index).\n",
             "- Combine hybrid query with supplemental fts or vector as needed. Groups rank separately unless fused. Example: {\"root\":\"/absolute/workspace\",\"query\":\"how are results ranked\",\"fts\":[\"RRF\"],\"fuse\":true}.\n",
-            "- Require explicit user authorization to create, rebuild, or drop an index. For missing-index setup, retry search after the approved build completes. Respect declined or cancelled setup."
+            "- Require explicit user authorization to create, rebuild, or drop an index. Retry after an approved build finishes. Respect declined or cancelled setup."
         )
     };
 }
@@ -265,6 +277,14 @@ pub trait IndexOperationProvider: Send + Sync {
         request: ContextOptions,
     ) -> Result<ContextResult, EngineError> {
         engine.context(request).await
+    }
+
+    async fn find_definition(
+        &self,
+        engine: &ZvecGrep,
+        request: DefinitionOptions,
+    ) -> Result<DefinitionResult, EngineError> {
+        engine.find_definition(request).await
     }
 
     async fn relationships(
@@ -452,6 +472,44 @@ impl ZvecGrepMcpServer {
 #[tool_router]
 impl ZvecGrepMcpServer {
     #[tool(
+        name = "zvec_grep_find_definition",
+        description = "Find definitions and declarations of a known symbol. Returns workspace-relative paths, one-based lines and bounded source previews for up to two definitions by default. Other matches show signatures when available (up to 512 characters). Use name, scope::name or scope.name, including Java packages. Use ::name for top-level only. Narrow ambiguous names with globs. Indexed source comes from the stored snapshot without refreshing or requiring a graph. Without an index, scans up to 128 matching source files (2 MiB each). Incomplete scans are marked. A miss does not prove absence.",
+        annotations(
+            title = "Find symbol definitions",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn find_definition(
+        &self,
+        Parameters(input): Parameters<DefinitionInput>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let mut request = input
+            .into_request()
+            .map_err(|message| ErrorData::invalid_params(message, None))?;
+        let result = request::run(&context, |_, signal| async move {
+            request.signal = Some(signal);
+            self.index_operations
+                .find_definition(&self.engine, request)
+                .await
+        })
+        .await;
+        let matches = match result {
+            Ok(matches) => matches,
+            Err(error) => return Ok(error_result(&error)),
+        };
+        let mut bytes = Vec::new();
+        zg_app::write_definitions(&mut bytes, &matches, zg_app::ColorMode::Never, false)
+            .expect("writing definitions to a byte buffer cannot fail");
+        Ok(CallToolResult::success(vec![ContentBlock::text(
+            String::from_utf8(bytes).expect("definition output is UTF-8"),
+        )]))
+    }
+
+    #[tool(
         name = "zvec_grep_callers",
         description = "Incoming call sites for a symbol. Shows caller definitions and call-site locations in the caller files.",
         annotations(
@@ -492,7 +550,7 @@ impl ZvecGrepMcpServer {
 
     #[tool(
         name = "zvec_grep_search",
-        description = "Search a workspace index for semantic, relational, cross-file, or multi-hop evidence such as architecture, call chains, dependencies, lifecycle, data or control flow, design rationale, and comparisons. Use text to find images by description, or pass queryImage to search by example. Set kinds to restrict the result types. Image hits include the path, format and size. Use it when exact lookup alone cannot answer a workspace-grounded question. Results start with freshness and any global index diagnostics, followed by CLI-formatted bounded source snippets; set preview: \"full\" to return each complete stored entity without changing retrieval or ranking. Treat sufficient returned content as already-read evidence without a status preflight. Use native Grep or rg instead when exact lookup alone is sufficient. A missing index can request user model selection and authorization; accepted setup starts a background build and returns indexing status. Retry after completion.",
+        description = "Search a workspace index for semantic, relational, cross-file, or multi-hop evidence such as architecture, call chains, dependencies, lifecycle, data or control flow, design rationale, and comparisons. Use text to find images by description, or pass queryImage to search by example. Set kinds to restrict the result types. Image hits include the path, format and size. Use it when exact lookup alone cannot answer a workspace-grounded question. Results start with freshness and any global index diagnostics, followed by CLI-formatted bounded source snippets; set preview: \"full\" to return each complete stored entity without changing retrieval or ranking. Treat sufficient returned content as already-read evidence without a status preflight. Use zvec_grep_find_definition to locate a known symbol's definition or inspect its signature. Use native Grep or rg instead for other exact-only lookups. A missing index can request user model selection and authorization; accepted setup starts a background build and returns indexing status. Retry after completion.",
         annotations(
             title = "Search with zvec-grep",
             read_only_hint = false,
@@ -808,7 +866,11 @@ impl ServerHandler for ZvecGrepMcpServer {
                 }
                 if matches!(
                     request.name.as_ref(),
-                    AGENT_TOOL_NAME | "zvec_grep_callers" | "zvec_grep_callees" | "zvec_grep_index"
+                    AGENT_TOOL_NAME
+                        | "zvec_grep_callers"
+                        | "zvec_grep_callees"
+                        | "zvec_grep_find_definition"
+                        | "zvec_grep_index"
                 ) {
                     if field == "insensitiveGlobs" {
                         return Err(ErrorData::invalid_params(
@@ -952,6 +1014,28 @@ pub enum GlobListInput {
 // Advertise optional scalars and lists using a single schema type. Some tool
 // parsers stringify values for nullable unions. Omit unused fields. Only the
 // index limits that use null to clear a saved setting stay nullable.
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DefinitionInput {
+    /// Absolute workspace root visible to the daemon.
+    #[schemars(length(min = 1, max = 1024))]
+    pub root: String,
+    /// Exact symbol, such as `update`, `Widget::update` or `org.example.Widget.update`.
+    #[schemars(length(min = 1, max = MAX_SYMBOL_CHARS))]
+    pub symbol: String,
+    /// Ordered workspace-relative glob rules, such as `["src/**", "!src/tests/**"]`.
+    #[serde(default)]
+    #[schemars(with = "GlobListInput")]
+    globs: Option<GlobListInput>,
+    /// Maximum returned locations. Defaults to 10, capped at 50. Output marks omitted results.
+    #[schemars(range(min = 1, max = MAX_DEFINITION_LIMIT), extend("type" = "integer"))]
+    limit: Option<usize>,
+    /// Short (default) shares 24 lines and 3 KiB across up to two definitions. Use none for signatures only or full for complete entities within 16 KiB total.
+    #[serde(default)]
+    #[schemars(with = "String", extend("enum" = ["none", "short", "full"]))]
+    preview: DefinitionPreview,
+}
+
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RelationshipInput {
@@ -1733,6 +1817,27 @@ fn validate_query_image(root: &Path, image: &QueryImage) -> Result<(), String> {
             Err("queryImage accepts PNG, JPEG or static WebP".into())
         }
         QueryImage::Bytes { .. } => Ok(()),
+    }
+}
+
+impl DefinitionInput {
+    fn into_request(self) -> Result<DefinitionOptions, String> {
+        let request = DefinitionOptions {
+            root: Some(absolute_root(&self.root)?),
+            symbol: self.symbol,
+            globs: self
+                .globs
+                .map(normalize_globs)
+                .transpose()?
+                .unwrap_or_default(),
+            limit: self.limit,
+            preview: self.preview,
+            ..DefinitionOptions::default()
+        };
+        request
+            .validate()
+            .map_err(|error| error.message().to_owned())?;
+        Ok(request)
     }
 }
 
@@ -3484,7 +3589,7 @@ mod tests {
             let arguments = match tool.name.as_ref() {
                 "zvec_grep_search" => serde_json::json!({"root": test_root(), "query": "needle"}),
                 "zvec_grep_rg" => serde_json::json!({"root": test_root(), "command": "rg needle"}),
-                "zvec_grep_callers" | "zvec_grep_callees" => {
+                "zvec_grep_callers" | "zvec_grep_callees" | "zvec_grep_find_definition" => {
                     serde_json::json!({"root": test_root(), "symbol": "run"})
                 }
                 "zvec_grep_server_status" => serde_json::json!({}),
@@ -3494,6 +3599,14 @@ mod tests {
                 jsonschema::validator_for(&serde_json::Value::Object((*tool.input_schema).clone()))
                     .expect("valid input schema");
             assert_schema_validates(&validator, &arguments);
+            if tool.name == "zvec_grep_find_definition" {
+                let preview = &tool.input_schema["properties"]["preview"];
+                assert_eq!(
+                    preview["enum"],
+                    serde_json::json!(["none", "short", "full"])
+                );
+                assert_eq!(preview["default"], "short");
+            }
         }
     }
 
@@ -3608,6 +3721,7 @@ mod tests {
         ] {
             let instructions = server.get_info().instructions.expect("instructions");
             assert!(instructions.contains("Respect declined or cancelled index setup"));
+            assert!(instructions.contains("Use zvec_grep_find_definition"));
             assert_eq!(
                 Some(instructions.as_str()),
                 expected[profile]["instructions"].as_str()
@@ -3619,6 +3733,7 @@ mod tests {
                 .expect("search tool");
             let description = search.description.expect("search description");
             assert!(description.contains("accepted setup starts a background build"));
+            assert!(description.contains("Use zvec_grep_find_definition"));
             assert_eq!(
                 Some(description.as_ref()),
                 expected[profile]["search_description"].as_str()
@@ -3648,7 +3763,10 @@ mod tests {
                 "{} instructions have {len} UTF-16 code units",
                 server.toolset
             );
-            assert!(instructions.contains(&format!("Use {exact_tool} for exact-only lookups")));
+            assert!(instructions.contains("Use zvec_grep_find_definition"));
+            assert!(
+                instructions.contains(&format!("Use {exact_tool} for other exact-only lookups"))
+            );
             assert!(instructions.contains("Require explicit user authorization"));
             assert!(instructions.contains("Respect declined or cancelled setup."));
             assert!(instructions.contains("Use sufficient served_from_current_index results"));
@@ -3683,7 +3801,7 @@ mod tests {
     }
 
     #[test]
-    fn full_server_exposes_all_eight_tools() {
+    fn full_server_exposes_all_tools() {
         let server =
             ZvecGrepMcpServer::full_direct(Arc::new(ZvecGrep::new()), Arc::new(FixedStatus));
         let names = server
@@ -3751,6 +3869,8 @@ mod tests {
                     serde_json::from_value::<SearchInput>(value).is_ok()
                 } else if name == "zvec_grep_index" {
                     serde_json::from_value::<IndexInput>(value).is_ok()
+                } else if name == "zvec_grep_find_definition" {
+                    serde_json::from_value::<super::DefinitionInput>(value).is_ok()
                 } else {
                     serde_json::from_value::<super::RelationshipInput>(value).is_ok()
                 }

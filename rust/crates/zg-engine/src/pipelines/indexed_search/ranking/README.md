@@ -36,18 +36,27 @@ Test/example/dependency intent and narrowly targeted include globs can waive a
 role penalty. A common dependency penalty is neutralized when all code candidates
 are dependency code. Neither `dist/` nor `.d.ts` alone implies generated code.
 
-Code selection is greedy. After each selected code hit, remaining code hits from
-the same file receive a soft factor of `1 / (1 + 0.5 * selected_count)`. There is
-no hard per-file cap. A named function keeps its static score if the query
-identifies its file, enclosing scope, or qualified method name. A path starting
-with `./` is relative to the workspace root. A bare filename or normalized
-file stem can match in any directory. Each fused route contributes its own
-explicit targets. To keep its static score, the function must also have a
-distinct scoped name and a disjoint source range
-from every previously selected code hit in that file. Unknown ranges cannot
-establish independence. Exempt functions still count toward subsequent file
-decay. A code pool from a single file skips this selection penalty. Context
-group coverage is handled outside this module.
+Code selection is greedy. The default same-file divisor starts at 1, increases
+by 0.20 for each of the first two selections and by 0.45 for each subsequent
+selection. There is no hard per-file cap. Selecting a nested child leaves its
+strictly enclosing definition's score unchanged for that step unless the query
+directly names the child. Selecting a `Value` similarly leaves non-`Value`
+definitions unchanged.
+
+A named function or class recalled by both FTS and vector search uses a divisor
+of `1 + 0.10 * count` while its scoped name is distinct and its source range
+is disjoint from every earlier selection in that file. Unknown ranges cannot
+establish independence. A conflict restores the default divisor for the rest of
+the pass, subject to the per-step exemptions above. Backfill rechecks these
+conditions against the surviving results.
+
+Explicit function matches take precedence. An independent named function keeps
+its static score if the query identifies its file, enclosing scope, or qualified
+method name. A path starting with `./` is relative to the workspace root.
+A bare filename or normalized file stem can match in any directory. Each fused
+route contributes its own explicit targets. All selections count toward
+subsequent file decay. A code pool from a single file skips this selection
+penalty. Context group coverage is handled outside this module.
 
 Go method scopes contain the declared receiver type. For a receiver `Widget`
 in package `demo`, `Widget.Value()` can anchor methods of that type. Matching
@@ -118,3 +127,6 @@ creating a separate ranking implementation.
 Candidate entries in `pools.json` accept optional `language` and `signature`
 fields from the indexed code metadata. Include both when capturing Go methods
 from older indexes so replay can recover a generic receiver from its declaration.
+Set `matched_by` to `fts+vector` for hits recalled by both routes. Older snapshots
+default to `fts`. Compare `all` with `no_hybrid_discount` to isolate the effect
+of the reduced same-file divisor for these hits.

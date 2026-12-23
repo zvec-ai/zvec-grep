@@ -15,14 +15,14 @@ use super::{
 use crate::{
     api::context::{
         options::QueryFilter,
-        result::{ContentRange, SearchRankingTrace},
+        result::{ContentRange, MatchedBy, SearchRankingTrace},
     },
-    domain::{ContentKind, EntityMetadata, FileId, Range, SymbolType},
+    domain::{CodeMetadata, ContentKind, EntityMetadata, FileId, Range, SymbolType},
 };
 use paths::Roles;
 use query::QueryFeatures;
 
-const FILE_DECAY: f64 = 0.50;
+const FILE_DECAY: f64 = 0.20;
 
 #[derive(Clone, Copy)]
 pub(super) struct GroupSelection {
@@ -40,6 +40,7 @@ struct Policy {
     support_weight: f64,
     bonus_cap: f64,
     anchored_functions: bool,
+    hybrid_decay: Option<f64>,
 }
 
 impl Policy {
@@ -51,6 +52,7 @@ impl Policy {
         support_weight: 0.15,
         bonus_cap: 1.25,
         anchored_functions: true,
+        hybrid_decay: Some(0.10),
     };
 
     #[cfg(test)]
@@ -62,7 +64,15 @@ impl Policy {
         support_weight: 0.0,
         bonus_cap: 0.50,
         anchored_functions: false,
+        hybrid_decay: None,
     };
+}
+
+#[derive(Clone, Copy)]
+enum FileDecay {
+    Piecewise,
+    Anchored,
+    Hybrid(f64),
 }
 
 struct Scored {
@@ -71,9 +81,11 @@ struct Scored {
     base: f64,
     static_score: f64,
     nested_score: Option<f64>,
-    anchored_function: bool,
-    /// Number of same-file selections applied to this candidate's score in this pass.
-    decay_count: u32,
+    file_decay: FileDecay,
+    /// A conflict with any earlier selection lasts for the rest of the pass.
+    conflicted: bool,
+    /// The last applied divisor can precede an exempt same-file selection.
+    file_divisor: f64,
     symbol_match: &'static str,
     symbol_bonus: f64,
     definition_bonus: f64,
@@ -90,12 +102,13 @@ impl Scored {
     }
 
     fn reset_selection(&mut self) {
-        self.decay_count = 0;
+        self.conflicted = false;
+        self.file_divisor = 1.0;
         self.hit.score = self.selection_base();
     }
 
     fn into_ranked_hit(mut self, rank: usize, query: &QueryFeatures, policy: Policy) -> SearchHit {
-        let factor = 1.0 / diversity_divisor(self.decay_count);
+        let factor = 1.0 / self.file_divisor;
         self.hit.score = self.selection_base() * factor;
         self.hit.rank = rank;
         if let Some(trace) = self.hit.trace.as_mut() {
@@ -225,22 +238,14 @@ fn score_code(
         .zip(roles)
         .map(|(hit, roles)| {
             let path = hit.file.relative_path().display().to_string();
-            let (symbol_match, symbol_bonus, definition_bonus, anchored_function) =
+            let (symbol_match, symbol_bonus, definition_bonus, file_decay) =
                 match hit.entity.metadata() {
                     Some(EntityMetadata::Code(code)) => {
                         let (kind, symbol, definition) = query.symbol_bonus_with(code, policy);
-                        let anchored = policy.anchored_functions
-                            && code.symbol_type == Some(SymbolType::Function)
-                            && code.symbol_name.as_ref().is_some_and(|s| !s.is_empty())
-                            && support::interval(&hit.entity.source_range()).is_some()
-                            && query.names_function_file_or_scope(
-                                &path,
-                                code.qualified_scope().as_deref(),
-                                code.symbol_name.as_deref(),
-                            );
-                        (kind, symbol, definition, anchored)
+                        let decay = file_decay(&hit, code, &path, &query, policy);
+                        (kind, symbol, definition, decay)
                     }
-                    _ => ("none", 0.0, 0.0, false),
+                    _ => ("none", 0.0, 0.0, FileDecay::Piecewise),
                 };
             let base = hit.score / maximum_rrf;
             let mut path_bonus = policy.path_weight * query.path_affinity(&path);
@@ -257,8 +262,9 @@ fn score_code(
                 base,
                 static_score,
                 nested_score: None,
-                anchored_function,
-                decay_count: 0,
+                file_decay,
+                conflicted: false,
+                file_divisor: 1.0,
                 symbol_match,
                 symbol_bonus,
                 definition_bonus,
@@ -276,6 +282,40 @@ fn score_code(
     (query, scored)
 }
 
+fn file_decay(
+    hit: &SearchHit,
+    code: &CodeMetadata,
+    path: &str,
+    query: &QueryFeatures,
+    policy: Policy,
+) -> FileDecay {
+    if !matches!(
+        code.symbol_type,
+        Some(SymbolType::Function | SymbolType::Class)
+    ) || code.symbol_name.as_ref().is_none_or(String::is_empty)
+        || support::interval(&hit.entity.source_range()).is_none()
+    {
+        return FileDecay::Piecewise;
+    }
+    if code.symbol_type == Some(SymbolType::Function)
+        && policy.anchored_functions
+        && query.names_function_file_or_scope(
+            path,
+            code.qualified_scope().as_deref(),
+            code.symbol_name.as_deref(),
+        )
+    {
+        return FileDecay::Anchored;
+    }
+    // Agreement between both routes is weaker evidence than an explicit anchor.
+    if hit.matched_by == MatchedBy::FtsAndVector
+        && let Some(decay) = policy.hybrid_decay
+    {
+        return FileDecay::Hybrid(decay);
+    }
+    FileDecay::Piecewise
+}
+
 fn compare(a: &Scored, b: &Scored, a_score: f64, b_score: f64) -> Ordering {
     b_score
         .total_cmp(&a_score)
@@ -287,53 +327,89 @@ fn take_best(
     pool: &mut Vec<Scored>,
     counts: &mut HashMap<FileId, u32>,
     single_file: bool,
+    query: &QueryFeatures,
 ) -> Option<Scored> {
     let (best, _) = pool
         .iter()
         .enumerate()
         .min_by(|(_, a), (_, b)| compare(a, b, a.hit.score, b.hit.score))?;
     let mut best = pool.swap_remove(best);
-    best.file_count_at_selection = record_selection(&best, pool, counts, single_file);
+    best.file_count_at_selection = record_selection(&best, pool, counts, single_file, query);
     Some(best)
 }
 
-/// Update only candidates in the newly selected file. A targeted function
-/// keeps its waiver until a selection overlaps it or shares its scoped name.
+/// Update only candidates in the newly selected file. A definition keeps its
+/// discount until a selection overlaps it or shares its scoped name.
 fn record_selection(
     selected: &Scored,
     pool: &mut [Scored],
     counts: &mut HashMap<FileId, u32>,
     single_file: bool,
+    query: &QueryFeatures,
 ) -> u32 {
     let file = selected.hit.file.id();
     let count = counts.entry(file).or_default();
     let previous = *count;
     *count = count.saturating_add(1);
     if !single_file {
+        let selected_code = match selected.hit.entity.metadata() {
+            Some(EntityMetadata::Code(code)) => Some(code),
+            _ => None,
+        };
+        let selected_is_value =
+            selected_code.is_some_and(|code| code.symbol_type == Some(SymbolType::Value));
+        let selected_direct = selected_code.is_some_and(|code| query.directly_names_symbol(code));
         let divisor = diversity_divisor(*count);
         for other in pool.iter_mut().filter(|other| other.hit.file.id() == file) {
-            if other.anchored_function && other.decay_count == 0 {
-                let same_symbol = matches!((other.hit.entity.metadata(), selected.hit.entity.metadata()),
-                    (Some(EntityMetadata::Code(a)), Some(EntityMetadata::Code(b)))
+            // A selected nested child must not decay its own enclosing container before
+            // nested representative deduplication runs (unless directly named).
+            let protect_parent = !selected_direct
+                && support::strictly_encloses(
+                    &other.hit.entity.source_range(),
+                    &selected.hit.entity.source_range(),
+                );
+            // A constant/field selection should not suppress behavioral definitions in the same file.
+            let protect_definition = selected_is_value
+                && matches!(
+                    other.hit.entity.metadata(),
+                    Some(EntityMetadata::Code(code))
+                        if code.symbol_type.is_some_and(|kind| kind != SymbolType::Value)
+                );
+            let exempt = protect_parent || protect_definition;
+            // Record conflicts even on exempt steps so an earlier overlapping or
+            // same-named selection clears both anchored and hybrid discounts for
+            // the rest of the pass, while skipping this step's score update.
+            if !matches!(other.file_decay, FileDecay::Piecewise) && !other.conflicted {
+                let same_symbol = matches!((other.hit.entity.metadata(), selected_code),
+                    (Some(EntityMetadata::Code(a)), Some(b))
                     if a.symbol_name == b.symbol_name && a.declaring_scope() == b.declaring_scope());
-                if !same_symbol
-                    && !support::overlaps(
+                other.conflicted = same_symbol
+                    || support::overlaps(
                         &other.hit.entity.source_range(),
                         &selected.hit.entity.source_range(),
-                    )
-                {
-                    continue;
-                }
+                    );
             }
-            other.decay_count = *count;
-            other.hit.score = other.selection_base() / divisor;
+            if exempt {
+                continue;
+            }
+            other.file_divisor = match other.file_decay {
+                FileDecay::Anchored if !other.conflicted => 1.0,
+                FileDecay::Hybrid(decay) if !other.conflicted => 1.0 + decay * f64::from(*count),
+                _ => divisor,
+            };
+            other.hit.score = other.selection_base() / other.file_divisor;
         }
     }
     previous
 }
 
 fn diversity_divisor(count: u32) -> f64 {
-    1.0 + FILE_DECAY * f64::from(count)
+    let c = f64::from(count);
+    if count <= 2 {
+        1.0 + FILE_DECAY * c
+    } else {
+        1.0 + FILE_DECAY * 2.0 + 0.45 * (c - 2.0)
+    }
 }
 
 fn nested_symbols(left: &Scored, right: &Scored) -> bool {
@@ -437,6 +513,35 @@ fn retain_representatives(
     }
 }
 
+fn order_selected(
+    mut items: Vec<Scored>,
+    counts: &mut HashMap<FileId, u32>,
+    single_file: bool,
+    query: &QueryFeatures,
+) -> Vec<Scored> {
+    for item in &mut items {
+        item.reset_selection();
+    }
+    counts.clear();
+    std::iter::from_fn(|| take_best(&mut items, counts, single_file, query)).collect()
+}
+
+fn replay_pool(
+    selected: &[Scored],
+    pool: &mut [Scored],
+    counts: &mut HashMap<FileId, u32>,
+    single_file: bool,
+    query: &QueryFeatures,
+) {
+    counts.clear();
+    for item in pool.iter_mut() {
+        item.reset_selection();
+    }
+    for item in selected {
+        record_selection(item, pool, counts, single_file, query);
+    }
+}
+
 fn select(
     mut scored: Vec<Scored>,
     query: &QueryFeatures,
@@ -453,37 +558,59 @@ fn select(
     }
     let mut selected: Vec<_> = code_ranks
         .iter()
-        .map_while(|_| take_best(&mut scored, &mut selected_per_file, single_file))
+        .map_while(|_| take_best(&mut scored, &mut selected_per_file, single_file, query))
         .collect();
     let original_len = selected.len();
     retain_representatives(&mut selected, query, code_ranks, policy, selection);
     if selected.len() < original_len {
-        selected_per_file.clear();
+        // Reorder surviving representatives before replaying selection state onto
+        // backfill candidates, since per-step exemptions are order-dependent.
+        selected = order_selected(selected, &mut selected_per_file, single_file, query);
         scored.retain(|other| !selected.iter().any(|item| nested_symbols(item, other)));
-        for item in &mut scored {
-            item.reset_selection();
-        }
-        for item in &selected {
-            record_selection(item, &mut scored, &mut selected_per_file, single_file);
-        }
+        replay_pool(
+            &selected,
+            &mut scored,
+            &mut selected_per_file,
+            single_file,
+            query,
+        );
         while selected.len() < code_ranks.len() {
-            let Some(item) = take_best(&mut scored, &mut selected_per_file, single_file) else {
+            let Some(item) = take_best(&mut scored, &mut selected_per_file, single_file, query)
+            else {
                 break;
             };
             scored.retain(|other| !nested_symbols(&item, other));
+            let inserted_file = item.hit.file.id();
+            let had_same_file = selected.iter().any(|s| s.hit.file.id() == inserted_file);
             selected.push(item);
+            // If a backfilled hit moves ahead of an earlier hit in the same file,
+            // recompute remaining candidate divisors before picking the next slot.
+            if had_same_file && selected.len() < code_ranks.len() && !scored.is_empty() {
+                let prev_file_order: Vec<_> = selected
+                    .iter()
+                    .filter(|s| s.hit.file.id() == inserted_file)
+                    .map(|s| s.hit.entity.id().clone())
+                    .collect();
+                selected = order_selected(selected, &mut selected_per_file, single_file, query);
+                let next_file_order = selected
+                    .iter()
+                    .filter(|s| s.hit.file.id() == inserted_file)
+                    .map(|s| s.hit.entity.id());
+                if !prev_file_order.iter().eq(next_file_order) {
+                    replay_pool(
+                        &selected,
+                        &mut scored,
+                        &mut selected_per_file,
+                        single_file,
+                        query,
+                    );
+                }
+            }
         }
 
         // The removed symbols influenced the original per-file penalties.
         // Rank the surviving and backfilled hits with only their own counts.
-        let mut finalists = selected;
-        for item in &mut finalists {
-            item.reset_selection();
-        }
-        selected_per_file.clear();
-        selected =
-            std::iter::from_fn(|| take_best(&mut finalists, &mut selected_per_file, single_file))
-                .collect();
+        selected = order_selected(selected, &mut selected_per_file, single_file, query);
     }
 
     selected

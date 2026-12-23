@@ -227,7 +227,7 @@ fn concurrent_starts_replace_one_legacy_daemon_and_reuse_the_new_protocol()
             .env_remove("ZVEC_GREP_SERVER_TOKEN_FILE");
     })?;
     let mut legacy = instance_record(home.path())?;
-    legacy["daemonProtocolVersion"] = json!(1);
+    legacy["daemonProtocolVersion"] = json!(3);
     write_record(home.path(), &legacy)?;
     let mut children = Vec::new();
     for _ in 0..4 {
@@ -311,7 +311,12 @@ fn stdio_bootstrap_replaces_a_legacy_daemon_before_mcp_connects() -> Result<(), 
     names.sort_unstable();
     assert_eq!(
         names,
-        ["zvec_grep_callees", "zvec_grep_callers", "zvec_grep_search"]
+        [
+            "zvec_grep_callees",
+            "zvec_grep_callers",
+            "zvec_grep_find_definition",
+            "zvec_grep_search"
+        ]
     );
     let current = instance_record(home.path())?;
     assert_eq!(current["daemonProtocolVersion"], 4);

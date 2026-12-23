@@ -20,6 +20,7 @@ mod workspace;
 
 use api::{
     context::{ContextOptions, ContextResult, PreparedContext},
+    definitions::{DefinitionOptions, DefinitionResult},
     files::{FilesOptions, FilesResult},
     index::{IndexOptions, IndexResult},
     info::{DropResult, InfoOptions, InfoResult},
@@ -142,6 +143,17 @@ impl ZvecGrep {
     ) -> EngineResult<api::index::embedding::EmbeddingSelection> {
         self.service
             .resolve_index_embedding(options)
+            .await
+            .map_err(|error| error.report_here())
+    }
+
+    /// Find exact symbol locations and signatures using the index or an on-demand source scan.
+    pub async fn find_definition(
+        &self,
+        options: DefinitionOptions,
+    ) -> EngineResult<DefinitionResult> {
+        self.service
+            .find_definition(options)
             .await
             .map_err(|error| error.report_here())
     }

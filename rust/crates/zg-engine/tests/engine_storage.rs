@@ -2,6 +2,7 @@ mod support;
 
 use std::{
     collections::BTreeSet,
+    fmt::Write,
     fs,
     path::{Path, PathBuf},
     sync::atomic::Ordering,
@@ -22,6 +23,7 @@ use zg_engine::{
             options::{ContextRoute, ContextRouteMode, QueryFilter, RefreshPolicy, SymbolType},
             result::{ContextItem, ContextItemStatus, EntityMetadata},
         },
+        definitions::{DefinitionOptions, DefinitionPreview, DefinitionSource},
         index::{FtsConfigUpdate, IndexOptions, options::WorkspaceChange},
         info::InfoOptions,
         relationships::RelationshipOptions,
@@ -282,6 +284,380 @@ async fn unowned_callback_content_survives_reopen_for_fts_and_vector_search() ->
             }
             engine.close();
         }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn find_definition_ranks_bodies_and_types_before_truncating() -> TestResult {
+    let temporary = tempdir()?;
+    let root = temporary.path();
+    let server = EmbeddingServer::start()?;
+    fs::write(root.join("a.h"), "int compute(int x);\n")?;
+    fs::write(root.join("z.c"), "int compute(int x) { return x; }\n")?;
+    let mut source = String::from(
+        "impl<T> From<Vec<T>> for Client { fn from(_: Vec<T>) -> Self { Client } }\npub struct Client;\n",
+    );
+    source.push_str(&"impl Client {}\n".repeat(20));
+    fs::write(root.join("client.rs"), source)?;
+    let engine = ZvecGrep::new();
+    let request = |symbol: &str| DefinitionOptions {
+        root: Some(root.into()),
+        symbol: symbol.into(),
+        limit: Some(1),
+        ..DefinitionOptions::default()
+    };
+    for graph in [None, Some(false), Some(true)] {
+        if graph == Some(false) {
+            configure_remote_model(root, server.address)?;
+        }
+        if graph.is_some() {
+            engine
+                .index(IndexOptions {
+                    graph_indexing: graph,
+                    rebuild: true,
+                    ..index_options(root)
+                })
+                .await?;
+        }
+        let function = engine.find_definition(request("compute")).await?;
+        assert!(function.truncated);
+        assert_eq!(function.matches[0].symbol.file_path, Path::new("z.c"));
+        let both = engine
+            .find_definition(DefinitionOptions {
+                limit: Some(2),
+                ..request("compute")
+            })
+            .await?;
+        assert!(!both.truncated);
+        assert!(!both.matches[0].declaration);
+        assert!(both.matches[1].declaration);
+        assert_eq!(both.indexed, graph.is_some());
+        assert_eq!(
+            both.matches[0].source,
+            Some(DefinitionSource::Complete(
+                "int compute(int x) { return x; }".into()
+            ))
+        );
+        assert_eq!(both.matches[1].source, None);
+        let prototype = engine
+            .find_definition(DefinitionOptions {
+                globs: vec!["*.h".into()],
+                ..request("compute")
+            })
+            .await?;
+        assert!(!prototype.truncated);
+        assert!(prototype.matches[0].declaration);
+        let full = engine
+            .find_definition(DefinitionOptions {
+                preview: DefinitionPreview::Full,
+                limit: Some(2),
+                ..request("compute")
+            })
+            .await?;
+        assert_eq!(
+            full.matches[1].source,
+            Some(DefinitionSource::Complete("int compute(int x);".into()))
+        );
+        let client = engine
+            .find_definition(DefinitionOptions {
+                limit: None,
+                ..request("Client")
+            })
+            .await?;
+        assert!(client.truncated);
+        let lines: Vec<_> = client.matches.iter().map(|m| m.symbol.start_line).collect();
+        assert_eq!(lines, [2, 1, 3, 4, 5, 6, 7, 8, 9, 10]);
+        assert!(client.matches[..2].iter().all(|item| item.source.is_some()));
+        assert!(client.matches[2..].iter().all(|item| item.source.is_none()));
+    }
+    fs::write(root.join("z.c"), "int compute(int x) { return 0; }\n")?;
+    let snapshot = engine.find_definition(request("compute")).await?;
+    assert_eq!(
+        snapshot.matches[0].source,
+        Some(DefinitionSource::Complete(
+            "int compute(int x) { return x; }".into()
+        ))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn find_definition_keeps_cpp_scopes_with_and_without_an_index() -> TestResult {
+    let temporary = tempdir()?;
+    let root = temporary.path();
+    let mut header = String::from(
+        "namespace DB {\nclass ColumnConst final {\npublic:\n    int getDataAt(int) const { return 1; }\n",
+    );
+    // A series of alternative signatures with shared bodies makes the C++
+    // grammar lose the enclosing class, including methods before the first #if.
+    for suffix in ["A", "B", "C"] {
+        writeln!(
+            header,
+            "#if !defined(DEBUG)\n    void insert{suffix}(int)\n#else\n    void doInsert{suffix}(int)\n#endif\n    {{ }}"
+        )?;
+    }
+    header.push_str("};\nint other() { return 1; }\n}\n");
+    header.push_str("void A::run() {}\nnamespace DB { void A::run() {} }\n");
+    fs::write(root.join("column.h"), header)?;
+    let engine = ZvecGrep::new();
+    let server = EmbeddingServer::start()?;
+    for indexed in [false, true] {
+        if indexed {
+            configure_remote_model(root, server.address)?;
+            engine.index(index_options(root)).await?;
+        }
+        for (query, name, line) in [
+            ("ColumnConst::getDataAt", "DB::ColumnConst::getDataAt", 4),
+            ("ColumnConst.getDataAt", "DB::ColumnConst::getDataAt", 4),
+            ("DB.ColumnConst.getDataAt", "DB::ColumnConst::getDataAt", 4),
+            ("::ColumnConst.getDataAt", "", 0),
+            ("wrong.ColumnConst.getDataAt", "", 0),
+            ("A.run", "A::run", 26),
+            (
+                "DB::ColumnConst::getDataAt",
+                "DB::ColumnConst::getDataAt",
+                4,
+            ),
+            ("ColumnConst::insertA", "DB::ColumnConst::insertA", 6),
+            ("ColumnConst::doInsertA", "DB::ColumnConst::doInsertA", 8),
+            ("DB::other", "DB::other", 24),
+            ("A::run", "A::run", 26),
+            ("DB::A::run", "DB::A::run", 27),
+            ("Const::getDataAt", "", 0),
+            ("::ColumnConst::getDataAt", "", 0),
+            ("wrong::ColumnConst::getDataAt", "", 0),
+            ("ColumnConst::other", "", 0),
+        ] {
+            let result = engine
+                .find_definition(DefinitionOptions {
+                    root: Some(root.into()),
+                    symbol: query.into(),
+                    ..DefinitionOptions::default()
+                })
+                .await?;
+            assert_eq!(
+                result.matches.len(),
+                usize::from(line != 0),
+                "{query}, indexed={indexed}"
+            );
+            if let Some(hit) = result.matches.first() {
+                assert_eq!(hit.symbol.name, name);
+                assert_eq!(hit.symbol.start_line, line);
+                if matches!(query, "ColumnConst::insertA" | "ColumnConst::doInsertA") {
+                    assert_eq!(hit.symbol.end_line, 10, "{query}, indexed={indexed}");
+                    assert!(!hit.declaration, "{query}, indexed={indexed}");
+                }
+                assert!(!hit.signature.as_deref().unwrap_or_default().contains('#'));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn write_rust_module_fixture(root: &Path) -> std::io::Result<()> {
+    let src = root.join("crates/demo/src");
+    for dir in ["api/store", "inline", "moved", "inner", "elsewhere"] {
+        fs::create_dir_all(src.join(dir))?;
+    }
+    fs::write(
+        src.join("lib.rs"),
+        r#"
+#[cfg_attr(docsrs, doc(cfg(feature = "parsing")))]
+pub mod api;
+#[path = "actual.rs"]
+// A comment does not detach the attribute.
+pub mod redirected;
+#[ /* ownership */ path = "actual.rs"]
+mod commented;
+#[r#path = "actual.rs"]
+mod raw;
+#[cfg_attr(all(), r#path = "actual.rs")]
+mod raw_conditional;
+#[cfg_attr(test, cfg_attr(unix, path = "other.rs"))]
+mod conditional;
+#[path = "elsewhere"]
+mod moved { mod leaf; }
+mod inner {
+    #![allow(dead_code)]
+    // The path applies to the parent, not just its first item.
+    #![path = "elsewhere"]
+    fn unrelated() {}
+    mod leaf;
+}
+mod inline { #![allow(dead_code)] mod leaf; }
+mod orphan {}
+pub fn open() {}
+"#,
+    )?;
+    for file in [
+        "actual.rs",
+        "redirected.rs",
+        "commented.rs",
+        "raw.rs",
+        "raw_conditional.rs",
+        "conditional.rs",
+        "moved/leaf.rs",
+        "inner/leaf.rs",
+        "elsewhere/leaf.rs",
+        "other.rs",
+        "inline/leaf.rs",
+        "orphan.rs",
+        "missing.rs",
+    ] {
+        fs::write(src.join(file), "pub fn build() {}")?;
+    }
+    fs::write(src.join("api.rs"), "pub fn build() {}\nmod store;\n")?;
+    fs::write(
+        src.join("api/store/mod.rs"),
+        "pub struct Client;\nimpl Client { pub fn build() {} }\n",
+    )
+}
+
+#[tokio::test]
+async fn find_definition_resolves_declared_rust_modules_with_and_without_an_index() -> TestResult {
+    let temporary = tempdir()?;
+    let root = temporary.path();
+    write_rust_module_fixture(root)?;
+    let engine = ZvecGrep::new();
+    let server = EmbeddingServer::start()?;
+    for graph in [None, Some(false), Some(true)] {
+        if graph == Some(false) {
+            configure_remote_model(root, server.address)?;
+        }
+        if graph.is_some() {
+            engine
+                .index(IndexOptions {
+                    graph_indexing: graph,
+                    rebuild: true,
+                    ..index_options(root)
+                })
+                .await?;
+        }
+        for (symbol, expected) in [
+            ("api::build", Some("api.rs")),
+            ("crate::api::build", Some("api.rs")),
+            ("crate::open", Some("lib.rs")),
+            ("crate::api::store::Client::build", Some("api/store/mod.rs")),
+            ("inline.leaf.build", Some("inline/leaf.rs")),
+            ("redirected", Some("lib.rs")),
+            ("crate::redirected::build", None),
+            ("crate::commented::build", None),
+            ("crate::raw::build", None),
+            ("crate::raw_conditional::build", None),
+            ("crate::inner::leaf::build", None),
+            ("conditional::build", None),
+            ("moved::leaf::build", None),
+            ("orphan::build", None),
+            ("missing::build", None),
+            ("wrong::api::build", None),
+        ] {
+            let result = engine
+                .find_definition(DefinitionOptions {
+                    root: Some(root.into()),
+                    symbol: symbol.into(),
+                    globs: if symbol == "api::build" {
+                        vec!["**/api.rs".into()]
+                    } else {
+                        Vec::new()
+                    },
+                    ..DefinitionOptions::default()
+                })
+                .await?;
+            let paths: Vec<_> = result
+                .matches
+                .into_iter()
+                .map(|m| m.symbol.file_path)
+                .collect();
+            let wanted: Vec<_> = expected
+                .map(|file| Path::new("crates/demo/src").join(file))
+                .into_iter()
+                .collect();
+            assert_eq!(paths, wanted, "{symbol}, graph={graph:?}");
+            assert!(!result.scan_incomplete);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn find_definition_disambiguates_java_packages() -> TestResult {
+    let temporary = tempdir()?;
+    let root = temporary.path();
+    let server = EmbeddingServer::start()?;
+    for package in ["alpha", "beta"] {
+        fs::create_dir(root.join(package))?;
+        fs::write(
+            root.join(package).join("Handler.java"),
+            format!(
+                "package org.example.{package};\npublic class Handler {{\n    public void parse() {{}}\n}}\n"
+            ),
+        )?;
+    }
+    let engine = ZvecGrep::new();
+    for graph in [None, Some(false), Some(true)] {
+        if graph == Some(false) {
+            configure_remote_model(root, server.address)?;
+        }
+        if graph.is_some() {
+            engine
+                .index(IndexOptions {
+                    graph_indexing: graph,
+                    rebuild: true,
+                    ..index_options(root)
+                })
+                .await?;
+        }
+        for (symbol, expected) in [
+            ("org.example.alpha.Handler", &["alpha/Handler.java"][..]),
+            ("org.example.alpha.Handler.parse", &["alpha/Handler.java"]),
+            ("org::example::beta::Handler::parse", &["beta/Handler.java"]),
+            ("org.example.beta.Handler::parse", &["beta/Handler.java"]),
+            ("org.example.unknown.Handler.parse", &[]),
+            ("org.example.alpha.parse", &[]),
+            (
+                "Handler.parse",
+                &["alpha/Handler.java", "beta/Handler.java"],
+            ),
+            ("::Handler", &["alpha/Handler.java", "beta/Handler.java"]),
+            ("::parse", &[]),
+        ] {
+            let result = engine
+                .find_definition(DefinitionOptions {
+                    root: Some(root.into()),
+                    symbol: symbol.into(),
+                    ..DefinitionOptions::default()
+                })
+                .await?;
+            let paths: Vec<_> = result
+                .matches
+                .iter()
+                .map(|m| m.symbol.file_path.as_path())
+                .collect();
+            assert_eq!(
+                paths,
+                expected.iter().map(Path::new).collect::<Vec<_>>(),
+                "{symbol}"
+            );
+        }
+    }
+    // Relationship roots use lexical scope only, even in the same graph-enabled index.
+    for (symbol, expected) in [("Handler.parse", 2), ("org.example.alpha.Handler.parse", 0)] {
+        let request = RelationshipOptions {
+            root: Some(root.into()),
+            symbol: symbol.into(),
+            ..RelationshipOptions::default()
+        };
+        assert_eq!(
+            engine.callers(request.clone()).await?.matches.len(),
+            expected,
+            "{symbol}"
+        );
+        assert_eq!(
+            engine.callees(request).await?.matches.len(),
+            expected,
+            "{symbol}"
+        );
     }
     Ok(())
 }

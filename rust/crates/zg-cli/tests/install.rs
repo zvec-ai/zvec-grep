@@ -387,6 +387,28 @@ fn codex_http_install_rejects_invalid_global_config_before_writing() {
 }
 
 #[test]
+fn context_warning_is_only_shown_after_guidance_is_installed() {
+    let temporary = TempDir::new().expect("tempdir");
+    let home = temporary.path();
+    let settings = home.join("settings.json");
+    let original = r#"{"context":{"fileName":"custom.md"}}"#;
+    fs::write(&settings, original).expect("settings");
+    fs::write(home.join("QWEN.md"), [0xff]).expect("invalid guidance");
+    let mut command = zg();
+    command
+        .args(["--install", "--target", "qwen", "--yes"])
+        .env("QWEN_HOME", home);
+    let failed = command.output().expect("run");
+    assert!(!failed.status.success());
+    assert!(!String::from_utf8_lossy(&failed.stderr).contains("context.fileName"));
+    assert_eq!(fs::read_to_string(settings).expect("settings"), original);
+    fs::write(home.join("QWEN.md"), "user notes").expect("guidance");
+    let installed = command.output().expect("run");
+    assert!(installed.status.success());
+    assert!(String::from_utf8_lossy(&installed.stderr).contains("context.fileName"));
+}
+
+#[test]
 fn qwen_jsonc_install_is_comment_preserving_and_idempotent() {
     let temporary = TempDir::new().expect("tempdir");
     let home = temporary.path().join(".qwen");
@@ -577,7 +599,11 @@ fn qoder_manages_owned_permissions_and_both_clients() {
             .iter()
             .any(|rule| rule == "mcp__zvec_grep__zvec_grep_search")
     );
-    for tool in ["zvec_grep_callers", "zvec_grep_callees"] {
+    for tool in [
+        "zvec_grep_callers",
+        "zvec_grep_callees",
+        "zvec_grep_find_definition",
+    ] {
         assert!(
             parsed["permissions"]["allow"]
                 .as_array()
@@ -667,7 +693,7 @@ fn qoder_force_drops_unmanaged_always_allow_tools() {
                 }
             },
             "permissions": {
-                "allow": ["mcp__zvec_grep__zvec_grep_search"]
+                "allow": ["mcp__zvec_grep__zvec_grep_search", "mcp__zvec_grep__zvec_grep_find_definition"]
             }
         }))
         .expect("serialize"),
@@ -687,7 +713,20 @@ fn qoder_force_drops_unmanaged_always_allow_tools() {
             "zvec_grep_search",
             "zvec_grep_rg",
             "zvec_grep_callers",
-            "zvec_grep_callees"
+            "zvec_grep_callees",
+            "zvec_grep_find_definition"
+        ])
+    );
+    run_ok(
+        zg().args(["--uninstall", "--target", "qoder", "--yes"])
+            .env("QODER_CONFIG_DIR", &home)
+            .env("QODER_IDE_MCP_PATH", &ide),
+    );
+    assert_eq!(
+        json(&settings)["permissions"]["allow"],
+        serde_json::json!([
+            "mcp__zvec_grep__zvec_grep_search",
+            "mcp__zvec_grep__zvec_grep_find_definition"
         ])
     );
 }
@@ -780,6 +819,7 @@ fn claude_opencode_and_cursor_match_the_typescript_shapes() {
     );
     let guidance =
         fs::read_to_string(temporary.path().join("AGENTS.md")).expect("OpenCode guidance");
+    assert!(guidance.contains("Use `zvec_grep_zvec_grep_find_definition`"));
     assert!(
         guidance.contains("use `zvec_grep_zvec_grep_callers` or `zvec_grep_zvec_grep_callees`")
     );
@@ -1126,6 +1166,154 @@ fn vscode_command(action: &str, root: &Path) -> Command {
         .env("HOME", root)
         .env("USERPROFILE", root);
     command
+}
+
+#[test]
+fn later_invalid_guidance_prevents_all_install_writes() {
+    let temporary = TempDir::new().expect("tempdir");
+    let root = temporary.path();
+    let copilot = root.join("copilot");
+    fs::create_dir(&copilot).expect("mkdir");
+    let guidance = copilot.join("copilot-instructions.md");
+    fs::write(&guidance, [0xff]).expect("invalid text");
+    let output = zg()
+        .args(["--install", "--target", "codex,copilot", "--yes"])
+        .env("HOME", root)
+        .env("USERPROFILE", root)
+        .env("CODEX_HOME", root.join("codex"))
+        .env("COPILOT_HOME", &copilot)
+        .output()
+        .expect("run");
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("copilot-instructions.md"));
+    assert_eq!(fs::read(guidance).expect("unchanged"), [0xff]);
+    assert!(!copilot.join("mcp-config.json").exists());
+    assert!(!root.join("codex/config.toml").exists());
+    assert!(!root.join("codex/AGENTS.md").exists());
+}
+
+#[test]
+fn invalid_shared_config_preserves_guidance_and_profiles_on_uninstall() {
+    for (command, instructions) in [
+        (
+            copilot_command as fn(&str, &Path) -> Command,
+            "copilot-instructions.md",
+        ),
+        (vscode_command, "instructions/zvec-grep.instructions.md"),
+    ] {
+        let temporary = TempDir::new().expect("tempdir");
+        let root = temporary.path();
+        run_ok(&mut command("--install", root));
+        let guidance = root.join("copilot").join(instructions);
+        let original = fs::read(&guidance).expect("guidance");
+        let profile = root.join("profile/mcp.json");
+        let installed = fs::read(&profile).ok();
+        let shared = root.join("copilot/mcp-config.json");
+        fs::write(&shared, "{broken").expect("invalid config");
+        let output = command("--uninstall", root).output().expect("run");
+        assert!(!output.status.success());
+        assert_eq!(fs::read(&guidance).expect("guidance"), original);
+        assert_eq!(fs::read(&profile).ok(), installed);
+        assert_eq!(fs::read_to_string(shared).expect("config"), "{broken");
+    }
+}
+
+#[test]
+fn uninstall_leaves_unmarked_dedicated_files_untouched() {
+    let temporary = TempDir::new().expect("tempdir");
+    let root = temporary.path();
+    let rules = root.join("grok/rules/zvec-grep.md");
+    let instructions = root.join("copilot/instructions/zvec-grep.instructions.md");
+    let originals = [
+        (&rules, " \t\r\n"),
+        (&instructions, "---\napplyTo: '**'\n---\n"),
+    ];
+    for (path, text) in originals {
+        fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        fs::write(path, text).expect("custom file");
+    }
+    run_ok(
+        zg().args(["--uninstall", "--target", "grok,vscode", "--yes"])
+            .env("HOME", root)
+            .env("USERPROFILE", root)
+            .env("GROK_HOME", root.join("grok"))
+            .env("VSCODE_USER_DIR", root.join("profile"))
+            .env("COPILOT_HOME", root.join("copilot")),
+    );
+    for (path, text) in originals {
+        assert_eq!(fs::read_to_string(path).expect("custom file"), text);
+    }
+}
+
+#[test]
+fn unchanged_config_cannot_be_used_as_guidance() {
+    let temporary = TempDir::new().expect("tempdir");
+    let root = temporary.path();
+    let path = root.join("config/AGENTS.md");
+    let mut install = opencode_command("--install", root);
+    install.env("OPENCODE_CONFIG", &path);
+    run_ok(&mut opencode_command("--install", root));
+    let original =
+        fs::read_to_string(root.join("config/opencode/opencode.json")).expect("installed");
+    fs::write(&path, &original).expect("config");
+    let output = install.output().expect("run");
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("share a file"));
+    assert_eq!(fs::read_to_string(path).expect("config"), original);
+}
+
+#[cfg(unix)]
+#[test]
+fn uninstall_refuses_aliased_consumer_guidance() {
+    use std::os::unix::fs::symlink;
+
+    let temporary = TempDir::new().expect("tempdir");
+    let root = temporary.path();
+    run_ok(&mut vscode_command("--install", root));
+    let shared = root.join("copilot/mcp-config.json");
+    let profile = root.join("profile/mcp.json");
+    let guidance = root.join("copilot/instructions/zvec-grep.instructions.md");
+    let alias = root.join("copilot/copilot-instructions.md");
+    symlink(&guidance, &alias).expect("alias");
+    let paths = [shared, profile, guidance];
+    let before = paths.each_ref().map(|p| fs::read(p).expect("installed"));
+    for mut uninstall in [
+        vscode_command("--uninstall", root),
+        copilot_command("--uninstall", root),
+    ] {
+        let output = uninstall.output().expect("run");
+        assert!(!output.status.success());
+        assert!(alias.is_symlink() && alias.exists());
+        assert_eq!(
+            paths.each_ref().map(|p| fs::read(p).expect("unchanged")),
+            before
+        );
+    }
+}
+
+#[test]
+fn combined_uninstall_removes_the_shared_entry_once() {
+    let temporary = TempDir::new().expect("tempdir");
+    let root = temporary.path();
+    for action in ["--install", "--uninstall"] {
+        run_ok(
+            zg().args([action, "--target", "copilot,vscode", "--yes"])
+                .env("HOME", root)
+                .env("USERPROFILE", root)
+                .env("VSCODE_USER_DIR", root.join("profile"))
+                .env("COPILOT_HOME", root.join("copilot")),
+        );
+        let config = json(&root.join("copilot/mcp-config.json"));
+        assert_eq!(
+            config["mcpServers"].get("zvec_grep").is_some(),
+            action == "--install"
+        );
+    }
+    assert!(
+        !root
+            .join("copilot/instructions/zvec-grep.instructions.md")
+            .exists()
+    );
 }
 
 #[test]
