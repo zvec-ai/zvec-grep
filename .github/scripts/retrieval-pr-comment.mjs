@@ -256,6 +256,16 @@ function comparisonSuites({ includesAacr, includesPdf }) {
   ];
 }
 
+// Schema 4 spans two scoring protocols. Identify the historical harness by
+// its pinned suite blob without importing code from the workflow run.
+const V2_SUITE_BLOB = "5d78048992cf88c13b3ac89fda2c16f37a45d5fb";
+const V2_QA_SCORING = { version: 2, entity_match: "contains" };
+const V2_PILOT_QA_SCORING = {
+  ...V2_QA_SCORING,
+  range: "source_bytes",
+  evidence_sets: "any_complete_set",
+};
+
 export function validateComparison(
   report,
   request,
@@ -264,6 +274,8 @@ export function validateComparison(
     includesPdf = false,
     includesAacr = false,
     aacrGoldBlob,
+    scoringVersion = report.qa_scoring?.version ??
+      report.pilot_qa_scoring?.version,
   } = {},
 ) {
   const schemas = includesPdf
@@ -353,6 +365,9 @@ export function validateComparison(
     Array.isArray(report.rows) && report.rows.length === suites.length * 3,
     "Incomplete suite/mode coverage",
   );
+  const qaScoring = scoringVersion === 2 ? V2_QA_SCORING : QA_SCORING;
+  const pilotScoring =
+    scoringVersion === 2 ? V2_PILOT_QA_SCORING : PILOT_QA_SCORING;
   const hasQa =
     Object.hasOwn(report, "qa_scoring") ||
     report.rows.some(
@@ -363,7 +378,7 @@ export function validateComparison(
   if (hasQa)
     assert.deepEqual(
       report.qa_scoring,
-      QA_SCORING,
+      qaScoring,
       "Unsupported QA scoring rules; rescore both versions",
     );
   const goldIdentities = report.pilot_qa_gold ?? {};
@@ -379,7 +394,7 @@ export function validateComparison(
   ) {
     assert.deepEqual(
       report.pilot_qa_scoring,
-      PILOT_QA_SCORING,
+      pilotScoring,
       "Unsupported pilot QA scoring rules",
     );
     assert.ok(
@@ -558,11 +573,11 @@ export function validateComparison(
     schema_version: report.schema_version,
     ...(hasControls ? { aacr_scope: { ...legacy.scope } } : {}),
     ...(report.preview === "full" ? { preview: "full" } : {}),
-    ...(hasQa ? { qa_scoring: { ...QA_SCORING } } : {}),
+    ...(hasQa ? { qa_scoring: { ...qaScoring } } : {}),
     ...(Object.keys(pilotQaGold).length
       ? {
           pilot_qa_gold: pilotQaGold,
-          pilot_qa_scoring: { ...PILOT_QA_SCORING },
+          pilot_qa_scoring: { ...pilotScoring },
         }
       : {}),
     kind: report.kind,
@@ -712,7 +727,23 @@ async function readComparisonVersion(github, repo, run) {
     expected.sort(),
     "Unsupported benchmark suite dependencies",
   );
-  const version = { harnessCommit, includesPdf, includesAacr };
+  const { data: suite } = await github.rest.repos.getContent({
+    ...repo,
+    ref: harnessCommit,
+    path: "benchmarks/zg-retrieval/core/suite.mjs",
+  });
+  assert.equal(suite.type, "file", "Invalid benchmark suite file");
+  assert.match(
+    suite.sha ?? "",
+    /^[a-f0-9]{40}$/,
+    "Missing suite blob identity",
+  );
+  const version = {
+    harnessCommit,
+    includesPdf,
+    includesAacr,
+    scoringVersion: suite.sha === V2_SUITE_BLOB ? 2 : QA_SCORING.version,
+  };
   if (includesAacr) {
     const { data: gold } = await github.rest.repos.getContent({
       ...repo,

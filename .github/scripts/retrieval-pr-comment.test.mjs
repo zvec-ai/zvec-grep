@@ -173,6 +173,62 @@ function fiveSuiteReport(profile = "small") {
   return value;
 }
 
+// Scoring metadata and Quarry Hybrid row from #540, run 50242374815.
+const v2Blob = "5d78048992cf88c13b3ac89fda2c16f37a45d5fb";
+const { quarry, ...v2Metadata } = JSON.parse(
+  await readFile(
+    new URL(
+      "../../benchmarks/zg-retrieval/test/fixtures/qa-scoring-v2.json",
+      import.meta.url,
+    ),
+    "utf8",
+  ),
+);
+
+test("schema 4 publishing follows the pinned scoring protocol", async (t) => {
+  const historical = Object.assign(fiveSuiteReport(), v2Metadata);
+  historical.rows = historical.rows.map((row) =>
+    row.suite === quarry.suite && row.mode === quarry.mode ? quarry : row,
+  );
+  const current = fiveSuiteReport();
+  current.qa_scoring = { ...QA_SCORING };
+  const checked = validateComparison(historical, request, {
+    includesPdf: true,
+  });
+  assert.equal(checked.rows.length, 15);
+  assert.deepEqual(checked.qa_scoring, v2Metadata.qa_scoring);
+  assert.deepEqual(checked.pilot_qa_scoring, v2Metadata.pilot_qa_scoring);
+  for (const [value, blob, expected] of [
+    [historical, v2Blob, /Entity scoring v2 requires full byte coverage/],
+    [current, undefined, /Entity scoring v3 requires full line coverage/],
+    [historical, undefined, /Failed \/ incomplete/],
+    [current, v2Blob, /Failed \/ incomplete/],
+  ]) {
+    const x = await fixture(t);
+    x.workflow = currentWorkflow;
+    x.suiteBlob = blob;
+    await x.write("comparison/summary.json", value);
+    await publish(x);
+    const body = x.messages()[0][1].body;
+    assert.match(body, expected);
+    if (value === historical && blob === v2Blob)
+      assert.doesNotMatch(body, /full line coverage/);
+  }
+  for (const [swe, pilot] of [
+    [historical, current],
+    [current, historical],
+  ])
+    assert.throws(
+      () =>
+        validateComparison(
+          { ...swe, pilot_qa_scoring: pilot.pilot_qa_scoring },
+          request,
+          { includesPdf: true },
+        ),
+      /Unsupported pilot QA scoring/,
+    );
+});
+
 const goldBlobs = {
   7: "75716e913afe174f2600c2ceb02dc87fba185724",
   10: "fbef94b67713d55aa70e78a82022147481f18fdc",
@@ -181,6 +237,7 @@ const goldBlobs = {
 function legacyReport({ pdf = true, queries = 10 } = {}) {
   const value = pdf ? fiveSuiteReport() : structuredClone(report);
   value.schema_version = pdf ? 3 : 2;
+  value.pilot_qa_scoring = structuredClone(v2Metadata.pilot_qa_scoring);
   value.aacr_scope = {
     run_queries: queries,
     semantic_queries: queries === 7 ? 6 : 8,
@@ -257,6 +314,7 @@ for (const [pdf, queries] of [
         ),
       );
       const section = body.split("### AACR traces")[1].split("\n### ")[0];
+      assert.match(section, /Entity scoring v2 requires full byte coverage/);
       for (const mode of ["hybrid", "fts", "vector"]) {
         assert.ok(section.includes(`| ${mode} | File | 50.00% → 60.00%`));
         assert.ok(section.includes(`| ${mode} | Entity | 25.00%`));
@@ -591,6 +649,15 @@ async function fixture(t) {
       },
       repos: {
         async getContent(input) {
+          if (input.path === "benchmarks/zg-retrieval/core/suite.mjs") {
+            assert.equal(input.ref, run.referenced_workflows[0].sha);
+            return {
+              data: {
+                type: "file",
+                sha: x.suiteBlob ?? (x.goldBlob ? v2Blob : "f".repeat(40)),
+              },
+            };
+          }
           if (
             input.path === "benchmarks/zg-retrieval/expansion/gold/aacr.json"
           ) {
