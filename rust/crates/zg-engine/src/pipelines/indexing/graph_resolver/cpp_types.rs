@@ -272,7 +272,14 @@ fn named_type(
         match hits.as_slice() {
             [] => {}
             [hit] => return Ok(Some(Type::Class((*hit).clone()))),
-            _ => return Ok(None),
+            _ => {
+                let visible =
+                    super::unit_hits(store, snapshot, caches, "cpp", context.file, &hits)?;
+                return match visible.as_slice() {
+                    [hit] => Ok(Some(Type::Class((*hit).clone()))),
+                    _ => Ok(None),
+                };
+            }
         }
     }
     if matches!(name, "std::unique_ptr" | "std::shared_ptr") && arguments.len() == 1 {
@@ -343,11 +350,22 @@ fn variable_type(
     name: &str,
     remaining: usize,
 ) -> crate::EngineResult<Option<Type>> {
-    let Some(binding) = binding(store, caches, context, name)? else {
+    if let Some(binding) = binding(store, caches, context, name)? {
+        let mut origin = context.clone();
+        origin.position = (binding.line as usize, binding.column as usize);
+        return materialize(
+            store,
+            snapshot,
+            caches,
+            &origin,
+            &binding.bound_type,
+            remaining,
+        );
+    }
+    let Some((origin, binding)) = enclosing_member_binding(store, snapshot, caches, context, name)?
+    else {
         return Ok(None);
     };
-    let mut origin = context.clone();
-    origin.position = (binding.line as usize, binding.column as usize);
     materialize(
         store,
         snapshot,
@@ -356,6 +374,80 @@ fn variable_type(
         &binding.bound_type,
         remaining,
     )
+}
+
+/// The class entries a call site inside a method reads unqualified names from:
+/// the enclosing classes its scope names, innermost first.
+fn enclosing_class_entries(
+    store: &IndexStore,
+    snapshot: &ResolutionSnapshot,
+    caches: &mut RuleCaches,
+    context: &Context,
+) -> crate::EngineResult<Vec<NameIndexEntry>> {
+    let mut owners = Vec::new();
+    for scope in super::enclosing_scopes(&context.scope) {
+        let Some(hits) = super::spelled_candidates(snapshot, scope, "cpp") else {
+            continue;
+        };
+        let hits: Vec<&NameIndexEntry> = hits
+            .into_iter()
+            .filter(|hit| hit.symbol_type.is_some_and(is_type_scope) && compatible(snapshot, hit))
+            .collect();
+        let owner = match hits.as_slice() {
+            [] => continue,
+            [hit] => (*hit).clone(),
+            _ => match super::unit_hits(store, snapshot, caches, "cpp", context.file, &hits)?
+                .as_slice()
+            {
+                [hit] => (*hit).clone(),
+                _ => continue,
+            },
+        };
+        owners.push(owner);
+    }
+    Ok(owners)
+}
+
+/// The binding an enclosing class or one of its bases states for one member,
+/// with the context that declares the member's type in that class's own scope.
+fn enclosing_member_binding(
+    store: &IndexStore,
+    snapshot: &ResolutionSnapshot,
+    caches: &mut RuleCaches,
+    context: &Context,
+    name: &str,
+) -> crate::EngineResult<Option<(Context, DeclaredBinding)>> {
+    for owner in enclosing_class_entries(store, snapshot, caches, context)? {
+        let root = ClassScope {
+            name: owner.qualified_name.clone(),
+            declared_in: Some(owner.file_id),
+            entity: Some(owner.entity_id.clone()),
+        };
+        let mut scopes = vec![root.clone()];
+        collect_base_scopes(store, snapshot, caches, &root, &mut scopes, "cpp", 8)?;
+        for scope in scopes {
+            let Some(entity) = scope.entity.as_deref() else {
+                continue;
+            };
+            let bindings = declarations(store, caches, entity)?;
+            let Some(binding) = bindings
+                .iter()
+                .rev()
+                .find(|binding| binding.name == name)
+                .cloned()
+            else {
+                continue;
+            };
+            let origin = Context {
+                file: owner.file_id,
+                owner: entity.to_owned(),
+                scope: scope.name,
+                position: (binding.line as usize, binding.column as usize),
+            };
+            return Ok(Some((origin, binding)));
+        }
+    }
+    Ok(None)
 }
 
 fn class_for_member(ty: &Type, arrow: bool) -> Option<&NameIndexEntry> {
@@ -369,24 +461,28 @@ fn class_for_member(ty: &Type, arrow: bool) -> Option<&NameIndexEntry> {
     }
 }
 
+/// The member one class declares, spelled as the unit reads it.
+///
+/// A class read through a header declares its members there while their
+/// bodies are written out-of-line, so the two spellings are one symbol: the
+/// declaration the unit can see decides which member the call names, and the
+/// body of that class and signature stands for it.
 fn member(
     store: &IndexStore,
     snapshot: &ResolutionSnapshot,
+    caches: &mut RuleCaches,
+    context: &Context,
     owner: &NameIndexEntry,
     name: &str,
     arity: Option<usize>,
-    caches: &mut RuleCaches,
 ) -> crate::EngineResult<Option<NameIndexEntry>> {
     let Some(hits) = snapshot.lookup_candidates(name) else {
         return Ok(None);
     };
-    let hits = prefer_definitions(
-        hits.iter()
-            .filter(|hit| {
-                compatible(snapshot, hit) && hit.symbol_type == Some(SymbolType::Function)
-            })
-            .collect::<Vec<_>>(),
-    );
+    let hits: Vec<&NameIndexEntry> = hits
+        .iter()
+        .filter(|hit| compatible(snapshot, hit) && hit.symbol_type == Some(SymbolType::Function))
+        .collect();
     let root = ClassScope {
         name: owner.qualified_name.clone(),
         declared_in: Some(owner.file_id),
@@ -396,19 +492,11 @@ fn member(
     let branched = collect_base_scopes(store, snapshot, caches, &root, &mut scopes, "cpp", 8)?;
     let mut inherited = None;
     for scope in scopes {
-        let declarations = hits
-            .iter()
-            .copied()
-            .filter(|hit| {
-                hit.qualified_name
-                    .rsplit_once("::")
-                    .is_some_and(|(parent, _)| parent == scope.name)
-            })
-            .collect::<Vec<_>>();
-        let hit = match declarations.as_slice() {
+        let members: Vec<&NameIndexEntry> =
+            super::declarations_in(store, snapshot, caches, "cpp", &hits, &scope)?;
+        let hit = match members.as_slice() {
             [] => continue,
-            [hit] => Some(*hit),
-            _ => arity.and_then(|arity| unique_arity_match(declarations.into_iter(), arity)),
+            _ => member_spelling(store, snapshot, caches, context, &members, arity)?,
         };
         if scope.name == owner.qualified_name || !branched {
             return Ok(hit.cloned());
@@ -420,6 +508,92 @@ fn member(
         inherited = Some(hit.clone());
     }
     Ok(inherited)
+}
+
+/// The spelling of one member a class declares, paired with the body that
+/// implements it.
+///
+/// Visibility decides on the spellings before the pairing: the declaration
+/// written in the class body is what the unit reads, while the implementation
+/// it supersedes usually sits in a `.cc` file outside the include closure.
+/// Pairing first would drop the only spelling the unit can see and leave the
+/// call with nothing to bind. The body of the same signature is what the
+/// declaration stands for; two of them are two implementations this rule
+/// cannot tell apart, and the declaration answers for the member.
+fn member_spelling<'a>(
+    store: &IndexStore,
+    snapshot: &ResolutionSnapshot,
+    caches: &mut RuleCaches,
+    context: &Context,
+    members: &[&'a NameIndexEntry],
+    arity: Option<usize>,
+) -> crate::EngineResult<Option<&'a NameIndexEntry>> {
+    let visible = super::unit_hits(store, snapshot, caches, "cpp", context.file, members)?;
+    let seen = if visible.is_empty() {
+        members
+    } else {
+        visible.as_slice()
+    };
+    let paired = super::prefer_definitions(snapshot, seen.to_vec());
+    let spelling = match paired.as_slice() {
+        [hit] => Some(*hit),
+        _ => arity.and_then(|arity| unique_arity_match(paired.iter().copied(), arity)),
+    };
+    let Some(spelling) = spelling else {
+        return Ok(None);
+    };
+    Ok(Some(paired_body(
+        store, snapshot, caches, members, spelling,
+    )?))
+}
+
+/// The body implementing one member spelling, when the class holds exactly one
+/// body of that signature in this translation unit.
+///
+/// The declaration the unit reads may sit in a header shared by two independent
+/// targets that both declare the class, while the only indexed body belongs to
+/// the other target: the body's own unit is what says which declaration it
+/// implements, so a body whose class cannot be placed pairs only when its unit
+/// includes the declaring file. Otherwise the declaration answers the call,
+/// because a namesake's implementation is not this class's member.
+fn paired_body<'a>(
+    store: &IndexStore,
+    snapshot: &ResolutionSnapshot,
+    caches: &mut RuleCaches,
+    members: &[&'a NameIndexEntry],
+    spelling: &'a NameIndexEntry,
+) -> crate::EngineResult<&'a NameIndexEntry> {
+    if !spelling.is_declaration {
+        return Ok(spelling);
+    }
+    let declared = super::member_class_file(snapshot, spelling);
+    let mut bodies = Vec::new();
+    for hit in members {
+        if hit.is_declaration
+            || !super::same_symbol(
+                hit.arity,
+                hit.parameters.as_deref(),
+                spelling.arity,
+                spelling.parameters.as_deref(),
+            )
+        {
+            continue;
+        }
+        let pairs = match (declared, super::member_class_file(snapshot, hit)) {
+            (Some(declared), Some(body_class)) => declared == body_class,
+            (Some(declared), None) => {
+                super::unit_includes(store, snapshot, caches, "cpp", hit.file_id, declared)?
+            }
+            (None, _) => true,
+        };
+        if pairs {
+            bodies.push(*hit);
+        }
+    }
+    Ok(match bodies.as_slice() {
+        [body] => body,
+        _ => spelling,
+    })
 }
 
 fn return_type(
@@ -516,7 +690,7 @@ fn expression_type(
                 let Some(name) = function.child_by_field_name("field") else {
                     return Ok(None);
                 };
-                return match member(store, snapshot, owner, text(name), arity, caches)? {
+                return match member(store, snapshot, caches, context, owner, text(name), arity)? {
                     Some(function) => {
                         return_type(store, snapshot, caches, &function, remaining - 1)
                     }
@@ -552,6 +726,12 @@ fn call_type(
     let Some((name, _)) = template_name(name) else {
         return Ok(None);
     };
+    if !name.contains("::")
+        && let Some(ty) =
+            class_member_call_type(store, snapshot, caches, context, &name, arity, remaining)?
+    {
+        return Ok(Some(ty));
+    }
     let tail = name.rsplit("::").next().unwrap_or(&name);
     let Some(hits) = snapshot.lookup_candidates(tail) else {
         return Ok(None);
@@ -568,6 +748,7 @@ fn call_type(
             format!("{scope}::{name}")
         };
         let hits = prefer_definitions(
+            snapshot,
             hits.iter()
                 .filter(|hit| {
                     hit.qualified_name == qualified
@@ -591,6 +772,41 @@ fn call_type(
     Ok(None)
 }
 
+/// The return type a bare call written inside a method reaches through the
+/// enclosing class or one of its bases (`target()`, `MutableRepeatedField(data)`).
+fn class_member_call_type(
+    store: &IndexStore,
+    snapshot: &ResolutionSnapshot,
+    caches: &mut RuleCaches,
+    context: &Context,
+    name: &str,
+    arity: Option<usize>,
+    remaining: usize,
+) -> crate::EngineResult<Option<Type>> {
+    for owner in enclosing_class_entries(store, snapshot, caches, context)? {
+        if let Some(function) = member(store, snapshot, caches, context, &owner, name, arity)? {
+            return return_type(store, snapshot, caches, &function, remaining - 1);
+        }
+    }
+    Ok(None)
+}
+
+/// The type a receiver names when it is a temporary construction (`C().g()`).
+/// The extractor spells the marker; anything else is a variable binding.
+fn temporary_receiver(receiver: &str) -> Option<&str> {
+    receiver
+        .strip_prefix("construct:(")
+        .and_then(|rest| rest.strip_suffix(')'))
+}
+
+/// The call expression a receiver stands for (`factory().run()`,
+/// `target()->run()`): the resolver evaluates its type in the call's scope.
+fn call_receiver(receiver: &str) -> Option<&str> {
+    receiver
+        .strip_prefix("call:(")
+        .and_then(|rest| rest.strip_suffix(')'))
+}
+
 pub(super) fn resolve_receiver(
     store: &IndexStore,
     snapshot: &ResolutionSnapshot,
@@ -604,12 +820,26 @@ pub(super) fn resolve_receiver(
         return Ok(None);
     };
     let context = Context::reference(snapshot, stored);
-    let active = binding(store, caches, &context, receiver)?;
-    if active.is_none() {
-        return Ok(None);
-    }
-    let Some(ty) = variable_type(store, snapshot, caches, &context, receiver, 16)? else {
-        return Ok(Some(Outcome::Deferred));
+    let ty = if let Some(expression) = call_receiver(receiver) {
+        let expression = format!("decltype({expression})");
+        let Some(ty) = materialize(store, snapshot, caches, &context, &expression, 16)? else {
+            return Ok(Some(Outcome::Deferred));
+        };
+        ty
+    } else if let Some(ty) = temporary_receiver(receiver) {
+        let Some(ty) = materialize(store, snapshot, caches, &context, ty, 16)? else {
+            return Ok(Some(Outcome::Deferred));
+        };
+        ty
+    } else {
+        let active = binding(store, caches, &context, receiver)?;
+        if active.is_none() {
+            return Ok(None);
+        }
+        let Some(ty) = variable_type(store, snapshot, caches, &context, receiver, 16)? else {
+            return Ok(None);
+        };
+        ty
     };
     let arrow = stored
         .reference
@@ -623,10 +853,11 @@ pub(super) fn resolve_receiver(
     let target = member(
         store,
         snapshot,
+        caches,
+        &context,
         owner,
         &stored.name_tail,
         stored.reference.arity,
-        caches,
     )?;
     Ok(Some(target.map_or(Outcome::Deferred, |hit| {
         Outcome::Resolved {
@@ -681,6 +912,7 @@ pub(super) fn resolve_constructor(
         return Ok(Some(Outcome::Deferred));
     };
     let constructors = prefer_definitions(
+        snapshot,
         hits.iter()
             .filter(|hit| {
                 hit.qualified_name == qualified

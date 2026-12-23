@@ -127,7 +127,7 @@ impl SqliteGraphStorage {
             // it stays bound and out of this sweep.
             requeued += tx.execute(
                 "UPDATE edges SET status = 'pending', target = NULL, provenance = NULL, candidates = NULL
-                 WHERE status = 'resolved' AND provenance = 'file_scoped' AND receiver_name IS NOT NULL",
+                 WHERE status = 'resolved' AND provenance = 'file_scoped'",
                 [],
             )?;
         }

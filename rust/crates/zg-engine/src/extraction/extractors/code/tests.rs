@@ -2989,14 +2989,14 @@ fn walk_collects_contains_edges_and_pending_references() {
     assert_eq!(names[2].ref_kind, GraphEdgeKind::Calls);
     assert_eq!(
         (names[2].owner_index, names[2].ref_name.as_str()),
-        (1, "init")
+        (0, "init")
     );
     assert_eq!(names[2].arity, Some(2));
     assert_eq!((names[2].line, names[2].column), (5, 4));
     assert_eq!(names[3].ref_kind, GraphEdgeKind::Calls);
     assert_eq!(
         (names[3].owner_index, names[3].ref_name.as_str()),
-        (1, "init")
+        (0, "init")
     );
     assert_eq!(names[3].arity, Some(1));
     assert_eq!((names[3].line, names[3].column), (6, 4));
@@ -3126,7 +3126,7 @@ fn partitions_in_file_references_after_the_walk() {
     );
     assert_eq!(
         (pending[2].owner_index, pending[2].ref_name.as_str()),
-        (1, "init")
+        (0, "init")
     );
     assert_eq!(
         (pending[3].owner_index, pending[3].ref_name.as_str()),

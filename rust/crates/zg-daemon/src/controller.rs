@@ -723,7 +723,7 @@ pub async fn stop_server_with_token(
     let Some(record) = read_instance_record(home).await? else {
         return Ok(DaemonStatus::default());
     };
-    if record.hostname != hostname() || !process_is_alive(record.pid) {
+    if !record_owner_alive(&record.hostname, record.pid, record.instance_token) {
         remove_record_if_same(home, &record).await?;
         return Ok(DaemonStatus::default());
     }
@@ -824,7 +824,7 @@ pub async fn server_status(home: &Path) -> Result<DaemonStatus, DaemonError> {
 async fn read_running_instance(home: &Path) -> Result<Option<DaemonInstanceRecord>, DaemonError> {
     Ok(read_instance_record(home)
         .await?
-        .filter(|record| record.hostname == hostname() && process_is_alive(record.pid)))
+        .filter(|record| record_owner_alive(&record.hostname, record.pid, record.instance_token)))
 }
 
 async fn read_instance_record(home: &Path) -> Result<Option<DaemonInstanceRecord>, DaemonError> {
