@@ -5,6 +5,7 @@ import { PILOT_QA_SCORING, pilotUsesBytes } from "../expansion/config.mjs";
 import { scoreGoldStages } from "../metrics/gold-stages.mjs";
 import { summarizePilotEntity } from "../expansion/gold.mjs";
 import {
+  entityMatch,
   summarizeDiagnosticRetrieval,
   summarizeQaRetrieval,
   summarizeRepeatedQaRetrieval,
@@ -116,6 +117,69 @@ test("index and ranking stages use the same range units as returned results", ()
     const { coverage } = result.targets.find((t) => t.level === "entity");
     assert.equal(coverage.index, name === "quarry");
     assert.equal(coverage.actual_top10, name === "quarry");
+  }
+});
+
+test("an unranked index candidate needs both line endpoints to cover an Entity", () => {
+  const path = "internal/handshake/client_session_cache.go";
+  const targets = [
+    { id: "Put", path, start_line: 82, end_line: 111 },
+    { id: "Get", path, start_line: 48, end_line: 80 },
+  ];
+  const text = {
+    start: { line: 83, byte_column: 0, byte_offset: 2200 },
+    end: { line: 111, byte_column: 1, byte_offset: 3356 },
+  };
+  const candidate = {
+    range: { text },
+    searchable: true,
+    recall: {},
+    final_rank: null,
+  };
+  const score = () =>
+    scoreGoldStages({
+      capture: {
+        version: 1,
+        limit: 10,
+        index_observed: true,
+        routes: { fts: {} },
+        sizes: { merged: 0, fused: 0, loaded: 0, selected: 0 },
+        watched_paths: [path],
+        files: { [path]: { candidate } },
+      },
+      pair: { file_targets: [{ path, id: path }], entity_targets: targets },
+      items: [],
+      mode: "fts",
+    });
+  const index = (result) =>
+    result.targets
+      .filter((t) => t.level === "entity")
+      .map((t) => t.coverage.index);
+  const valid = score();
+  assert.equal(valid.state, "observed", valid.error);
+  assert.deepEqual(index(valid), [false, false]);
+  delete text.start.line;
+  const incomplete = score();
+  assert.equal(incomplete.state, "invalid");
+  assert.deepEqual(index(incomplete), [null, null]);
+  text.start.line = 1;
+  text.end.line = "111";
+  assert.equal(score().state, "invalid");
+
+  for (const [start_line, end_line] of [
+    [undefined, 111],
+    [1, undefined],
+    [0, 111],
+    [1.5, 111],
+    [2, 1],
+    [1, "111"],
+    [1, Infinity],
+  ]) {
+    const item = { path, range: { kind: "text", start_line, end_line } };
+    assert.deepEqual(entityMatch(item, targets, false), {
+      hits: [],
+      possible: ["Put", "Get"],
+    });
   }
 });
 
