@@ -16,7 +16,8 @@ use crate::{
         SymbolDefinition, SymbolRelationships,
     },
     domain::{
-        Entity, EntityId, EntityMetadata, FileEdge, FileRecord, GraphEdgeKind, Language, Range,
+        CodeMetadata, Entity, EntityId, EntityMetadata, FileEdge, FileRecord, GraphEdgeKind,
+        Language, Range,
     },
     pipelines::indexed_search::path_filter::resolve_glob_filter,
     storage::{
@@ -91,7 +92,7 @@ fn collect_relationships(
     let definitions = storage.read_snapshot(|view| {
         check_cancelled(options.signal.as_ref())?;
         view.ensure_graph()?;
-        let definitions = find_symbols(view, name, scope, filter)?;
+        let definitions = find_symbols(view, name, scope, filter, false)?;
         if definitions.is_empty()
             && name
                 .rsplit_once('.')
@@ -99,7 +100,9 @@ fn collect_relationships(
         {
             name = &dotted.0;
             scope = dotted.1.as_deref();
-            find_symbols(view, name, scope, filter)
+            let short_type =
+                !options.symbol.contains("::") && scope.is_some_and(|s| !s.contains("::"));
+            find_symbols(view, name, scope, filter, short_type)
         } else {
             Ok(definitions)
         }
@@ -341,8 +344,16 @@ pub(super) fn find_symbols(
     name: &str,
     scope: Option<&str>,
     filter: Option<&StorageSearchFilter>,
+    csharp_short_type: bool,
 ) -> EngineResult<Vec<StoredEntity>> {
-    let selected = select_symbols(storage, name, scope, filter, MAX_SYMBOL_MATCHES + 1)?;
+    let selected = select_symbols(
+        storage,
+        name,
+        scope,
+        filter,
+        MAX_SYMBOL_MATCHES + 1,
+        csharp_short_type,
+    )?;
     if selected.len() > MAX_SYMBOL_MATCHES {
         return Err(EngineError::invalid_argument(format!(
             "symbol query matches more than {MAX_SYMBOL_MATCHES} indexed definitions; use a narrower scope::name or glob filter",
@@ -357,7 +368,7 @@ fn suggest_exact_symbols(
     name: &str,
     filter: Option<&StorageSearchFilter>,
 ) -> EngineResult<Vec<StoredEntity>> {
-    let selected = select_symbols(storage, name, None, filter, MAX_SYMBOL_SUGGESTIONS)?;
+    let selected = select_symbols(storage, name, None, filter, MAX_SYMBOL_SUGGESTIONS, false)?;
     load_symbols(storage, selected)
 }
 
@@ -367,6 +378,7 @@ fn select_symbols(
     scope: Option<&str>,
     filter: Option<&StorageSearchFilter>,
     limit: usize,
+    csharp_short_type: bool,
 ) -> EngineResult<Vec<(EntityId, FileRecord)>> {
     if name.is_empty() {
         return Err(EngineError::invalid_argument(
@@ -383,7 +395,7 @@ fn select_symbols(
             .filter_map(|(id, (file_id, metadata))| {
                 (metadata.symbol_name.as_deref() == Some(name)
                     && scope.is_none_or(|scope| {
-                        metadata.scope.as_deref().unwrap_or("").replace('.', "::") == scope
+                        matches_requested_scope(&metadata, scope, csharp_short_type)
                             || metadata.language == Some(Language::Rust)
                     }))
                 .then_some((id, (file_id, metadata)))
@@ -403,7 +415,7 @@ fn select_symbols(
                     .filter(|file| file.index_status().is_indexed())
             {
                 if let Some(scope) = scope
-                    && metadata.scope.as_deref().unwrap_or("").replace('.', "::") != scope
+                    && !matches_requested_scope(&metadata, scope, csharp_short_type)
                     && !modules.matches_scope(storage, file, &metadata, scope)?
                 {
                     continue;
@@ -416,6 +428,17 @@ fn select_symbols(
         }
     }
     Ok(selected)
+}
+
+/// C# commonly spells a method as Type.Method without its namespace. A short
+/// dotted query selects each matching declaring type, still subject to globs
+/// and the usual definition limit. Fully qualified queries stay exact.
+fn matches_requested_scope(metadata: &CodeMetadata, scope: &str, csharp_short_type: bool) -> bool {
+    let owner = metadata.scope.as_deref().unwrap_or("");
+    owner.replace('.', "::") == scope
+        || (csharp_short_type
+            && metadata.language == Some(Language::CSharp)
+            && owner.rsplit("::").next() == Some(scope))
 }
 
 fn load_symbols(

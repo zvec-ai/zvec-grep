@@ -5,6 +5,8 @@
 //! arity disambiguation, constructor lookup, and `Contains`-based scope walks
 //! isolated from the shared language-agnostic resolver.
 
+mod compile_items;
+mod factories;
 mod projects;
 
 use std::collections::hash_map::Entry;
@@ -59,6 +61,7 @@ pub(super) struct CSharpCaches {
     contains_parent: HashMap<String, Option<String>>,
     using_aliases: HashMap<u32, Vec<UsingAlias>>,
     type_identities: HashMap<String, Vec<(String, u32)>>,
+    linked_sources: HashMap<String, compile_items::Includes>,
     project_references: HashMap<String, BTreeSet<String>>,
     namespace_prefixes: Option<HashMap<String, HashSet<u32>>>,
 }
@@ -108,9 +111,18 @@ pub(super) fn sync_project_layout(
             CSharpProject::Single(path) => project_references(path, caches).clone(),
             _ => BTreeSet::new(),
         };
+        let linked = match &project {
+            CSharpProject::Single(path) => caches
+                .csharp
+                .linked_sources
+                .entry(path.clone())
+                .or_insert_with(|| compile_items::read(&root, path))
+                .fingerprint(),
+            _ => (Vec::new(), Vec::new()),
+        };
         layout.insert(
             dir,
-            serde_json::json!({"project": project.fingerprint(), "references": references}),
+            serde_json::json!({"project": project.fingerprint(), "references": references, "linked": linked}),
         );
     }
     super::throw_if_cancelled(signal)?;
@@ -246,6 +258,14 @@ pub(super) fn resolve_constructor(
             .filter(|hit| hit.symbol_type == Some(SymbolType::Class) && hit.arity.is_some()),
     );
     if !constructors.is_empty() {
+        if let [only] = resolved_type.candidates.as_slice()
+            && conditional_overloads(snapshot, stored.reference.arity, &constructors)
+        {
+            return Ok(Some(Outcome::Resolved {
+                resolution: member_resolution(stored, only),
+                rule: Rule::Receiver,
+            }));
+        }
         let constructor = select_callable(stored.reference.arity, None, constructors)
             .filter(|hit| !snapshot.is_conditional(&hit.entity_id));
         return Ok(Some(match constructor {
@@ -268,6 +288,28 @@ pub(super) fn resolve_constructor(
         }));
     }
     Ok(Some(Outcome::Deferred))
+}
+
+// Build-dependent overloads can still identify one unconditional type.
+// Never pick an individual constructor without knowing the build symbols.
+// Count only exact arities here. Optional parameters cannot establish that
+// different conditional declarations are interchangeable.
+fn conditional_overloads(
+    snapshot: &ResolutionSnapshot,
+    arity: Option<usize>,
+    candidates: &[&NameIndexEntry],
+) -> bool {
+    let Some(count) = arity.and_then(|n| u32::try_from(n).ok()) else {
+        return false;
+    };
+    candidates
+        .iter()
+        .filter(|hit| hit.arity == Some(count))
+        .nth(1)
+        .is_some()
+        && candidates
+            .iter()
+            .all(|hit| snapshot.is_conditional(&hit.entity_id))
 }
 
 pub(super) fn resolve_call(
@@ -306,7 +348,11 @@ pub(super) fn resolve_call(
                 super::ReceiverBinding::Known(bound) if head == receiver => {
                     let declaration =
                         receiver_declaration_context(store, snapshot, stored, name, caches)?;
-                    resolve_typed_member(store, snapshot, &declaration, &bound, hits, caches)?
+                    if let Some(factory) = bound.strip_prefix("$factory:") {
+                        factories::resolve(store, snapshot, &declaration, factory, hits, caches)?
+                    } else {
+                        resolve_typed_member(store, snapshot, &declaration, &bound, hits, caches)?
+                    }
                 }
                 super::ReceiverBinding::Absent => {
                     match value_members(store, snapshot, stored, name, caches)?.as_slice() {
@@ -1187,7 +1233,7 @@ fn exists_strictly_inside_scope(
         let mut expected = owner_identity[..scope.split("::").count()].to_vec();
         expected.push(head.clone());
         if scope_declares_head(store, snapshot, stored, &expected, caches)?
-            || scope_has_unmodeled_lookup(store, snapshot, stored, scope, caches)?
+            || scope_has_unmodeled_lookup(store, snapshot, stored, scope, None, caches)?
         {
             return Ok(true);
         }
@@ -1371,7 +1417,8 @@ fn narrow_type_hits<'s>(
         {
             return Ok(Vec::new());
         }
-        if scope_has_unmodeled_lookup(store, snapshot, stored, scope, caches)? {
+        let qualifier = (segments.len() > 1).then(|| segments[0].0.as_str());
+        if scope_has_unmodeled_lookup(store, snapshot, stored, scope, qualifier, caches)? {
             return Ok(Vec::new());
         }
     }
@@ -1464,6 +1511,49 @@ fn types_have_bases(
     Ok(false)
 }
 
+// Framework disposal interfaces cannot introduce inherited class members.
+// A workspace namesake or an alias in this partial declaration can change
+// the meaning, so keep the normal inherited-name barrier in those cases.
+// This exception is for type lookup only. Bare calls and value members keep
+// their existing inherited-name checks. Linked files have no single consuming
+// project, so names declared only in a consumer are outside this lookup.
+fn has_unmodeled_base(
+    store: &IndexStore,
+    snapshot: &ResolutionSnapshot,
+    part: &NameIndexEntry,
+    caches: &mut RuleCaches,
+) -> crate::EngineResult<bool> {
+    let bindings = match caches.declared_bindings.entry(part.entity_id.clone()) {
+        Entry::Occupied(entry) => entry.into_mut(),
+        Entry::Vacant(entry) => entry.insert(store.declared_bindings(&part.entity_id)?),
+    };
+    let Some(binding) = bindings.iter().find(|b| b.name == "$base_types") else {
+        return Ok(false);
+    };
+    let bases = binding.bound_type.clone();
+    for base in bases.split('|') {
+        let simple = base
+            .trim_start_matches("::")
+            .strip_prefix("System.")
+            .unwrap_or(base);
+        if !matches!(simple, "IDisposable" | "IAsyncDisposable")
+            || compatible_candidates(snapshot, simple, "csharp").is_some_and(|hits| {
+                hits.into_iter().any(|candidate| {
+                    is_type_candidate(candidate)
+                        && (!candidate.has_internal_linkage || candidate.file_id == part.file_id)
+                        && project_is_visible(snapshot, part.file_id, candidate.file_id, caches)
+                })
+            })
+            || file_using_aliases(store, part.file_id, caches)?
+                .iter()
+                .any(|a| a.alias == simple || a.alias == "System")
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Imported or inherited names precede outer scopes even when their actual
 /// targets are not modeled. Refuse that fallback after checking own declarations.
 fn scope_has_unmodeled_lookup(
@@ -1471,6 +1561,7 @@ fn scope_has_unmodeled_lookup(
     snapshot: &ResolutionSnapshot,
     stored: &StoredPendingRef,
     scope: &str,
+    qualifier: Option<&str>,
     caches: &mut RuleCaches,
 ) -> crate::EngineResult<bool> {
     let site = (stored.reference.line, stored.reference.column);
@@ -1496,7 +1587,38 @@ fn scope_has_unmodeled_lookup(
             && canonical_path(&entry.qualified_name) == scope
         {
             let owners = same_type_entity_ids(store, snapshot, stored, entry, caches)?;
-            return types_have_bases(store, &owners, caches);
+            for id in &owners {
+                let Some(part) = entry_by_id(snapshot, id) else {
+                    return Ok(true);
+                };
+                if has_unmodeled_base(store, snapshot, part, caches)? {
+                    // A qualified type such as Models.Address can use an outer
+                    // namespace only if the direct base cannot hide Models.
+                    let Some(head) = qualifier else {
+                        return Ok(true);
+                    };
+                    let Some(base) = factories::direct_base(store, snapshot, &owners, caches)?
+                    else {
+                        return Ok(true);
+                    };
+                    let Some(base_type) = entry_by_id(snapshot, &base) else {
+                        return Ok(true);
+                    };
+                    if base_type.is_partial
+                        || has_unmodeled_base(store, snapshot, base_type, caches)?
+                    {
+                        return Ok(true);
+                    }
+                    for candidate in snapshot.lookup_candidates(head).unwrap_or_default() {
+                        if containing_entity(store, &candidate.entity_id, caches)?.as_deref()
+                            == Some(base.as_str())
+                        {
+                            return Ok(true);
+                        }
+                    }
+                }
+            }
+            return Ok(false);
         }
     }
     Ok(false)
@@ -1799,6 +1921,22 @@ fn project_is_visible(
         project_for_file(snapshot, candidate_file, caches),
     ) {
         (CSharpProject::None, CSharpProject::None) => true,
+        // Visibility runs from the project to its linked sources. A shared
+        // file can be compiled by several projects, so do not pick a consumer
+        // for the reverse lookup.
+        (CSharpProject::Single(caller), CSharpProject::None) => {
+            let (Some(from), Some(to)) = (
+                snapshot.file_path(caller_file),
+                snapshot.file_path(candidate_file),
+            ) else {
+                return false;
+            };
+            caches
+                .csharp
+                .linked_sources
+                .get(&caller)
+                .is_some_and(|items| items.matches(from, to))
+        }
         (CSharpProject::Single(caller), CSharpProject::Single(candidate)) => {
             caller == candidate || project_references(&caller, caches).contains(&candidate)
         }

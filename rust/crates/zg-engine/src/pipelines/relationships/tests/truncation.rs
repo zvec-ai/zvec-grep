@@ -251,7 +251,13 @@ async fn file_level_callers_keep_their_paths_without_symbol_metadata() {
     let store = fixture.open_store();
     let target = store
         .read_snapshot(|view| {
-            crate::pipelines::relationships::pipeline::find_symbols(view, "run", Some("red"), None)
+            crate::pipelines::relationships::pipeline::find_symbols(
+                view,
+                "run",
+                Some("red"),
+                None,
+                false,
+            )
         })
         .expect("target")
         .remove(0);
