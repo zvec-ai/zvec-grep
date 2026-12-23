@@ -59,9 +59,11 @@ pub(crate) fn code_outline(
         FileFormat::CSharp
             | FileFormat::Java
             | FileFormat::JavaScript
+            | FileFormat::Kotlin
             | FileFormat::Php
             | FileFormat::TypeScript
     ) && metadata.symbol_type == Some(SymbolType::Function)
+        && metadata.symbol_name.as_deref() != Some("<top-level>")
         && !has_complete_entity(
             tree.root_node(),
             adapter,
@@ -72,11 +74,7 @@ pub(crate) fn code_outline(
     {
         // Stored methods and constructors lack their class body; restore that
         // syntax before finding calls, including calls in constructor arguments.
-        let open_tag = if format == FileFormat::Php {
-            PHP_OPEN_TAG
-        } else {
-            ""
-        };
+        let open_tag = &parse_input[..content_start];
         wrapped_source = format!("{open_tag}class OutlineContainer {{\n{source}\n}}");
         tree = parse_source(&mut parser, &wrapped_source, format, jsx)?;
         bytes = wrapped_source.as_bytes();
@@ -100,7 +98,7 @@ pub(crate) fn code_outline(
                 })?
                 .child_by_field_name("body")?;
             (body, None)
-        } else if format == FileFormat::CSharp {
+        } else if matches!(format, FileFormat::CSharp | FileFormat::Kotlin) {
             let entity =
                 find_entity(root, adapter, bytes, metadata.symbol_name.as_deref()).unwrap_or(root);
             (entity, Some(adapter))
@@ -189,6 +187,7 @@ fn outline_format(path: &Path, language: Option<Language>) -> Option<FileFormat>
             Language::Go => FileFormat::Go,
             Language::Java => FileFormat::Java,
             Language::JavaScript => FileFormat::JavaScript,
+            Language::Kotlin => FileFormat::Kotlin,
             Language::Php => FileFormat::Php,
             Language::Python => FileFormat::Python,
             Language::Rust => FileFormat::Rust,
@@ -277,7 +276,10 @@ fn collect_calls(
         if calls.len() >= MAX_CALLS {
             break;
         }
-        if matches!(
+        let kotlin = skip_nested.is_some_and(|adapter| adapter.language() == Language::Kotlin);
+        let target = if kotlin {
+            super::graph::kotlin::call_target(node)
+        } else if matches!(
             node.kind(),
             "call"
                 | "call_expression"
@@ -290,35 +292,38 @@ fn collect_calls(
                 | "new_expression"
                 | "scoped_call_expression"
         ) {
-            let target = ["function", "name", "constructor", "type"]
+            ["function", "name", "constructor", "type"]
                 .into_iter()
                 .find_map(|field| node.child_by_field_name(field))
-                .or_else(|| node.named_child(0));
-            if let Some(target) = target
-                && !is_unreported_call(node, source)
-                && let Ok(name) = call_target_text(node, target, source)
+                .or_else(|| node.named_child(0))
+        } else {
+            None
+        };
+        if let Some(target) = target
+            && !is_unreported_call(node, source)
+            && let Ok(name) = call_target_text(node, target, source)
+        {
+            let name = one_line(&name);
+            let name = name.strip_prefix("new ").unwrap_or(&name).trim();
+            if name.chars().count() <= MAX_LINE_CHARS
+                && name
+                    .chars()
+                    .any(|character| character.is_alphabetic() || matches!(character, '_' | '$'))
+                && !calls.iter().any(|call| call == name)
             {
-                let name = one_line(&name);
-                let name = name.strip_prefix("new ").unwrap_or(&name).trim();
-                if name.chars().count() <= MAX_LINE_CHARS
-                    && name.chars().any(|character| {
-                        character.is_alphabetic() || matches!(character, '_' | '$')
-                    })
-                    && !calls.iter().any(|call| call == name)
-                {
-                    calls.push(name.to_owned());
-                }
+                calls.push(name.to_owned());
             }
         }
         pending.extend(
             named_children(node)
                 .into_iter()
                 .filter(|child| {
-                    !is_call_scan_barrier(*child)
-                        && !skip_nested.is_some_and(|adapter| {
+                    !(is_call_scan_barrier(*child)
+                        || (kotlin && child.kind() == "annotation")
+                        || skip_nested.is_some_and(|adapter| {
                             *child != root
                                 && (adapter.is_entity(*child) || adapter.is_scope(*child))
-                        })
+                        }))
                 })
                 .rev(),
         );
@@ -809,6 +814,28 @@ mod tests {
             PHP_OPEN_TAG.len(),
             Some("charge"),
         ));
+    }
+
+    #[test]
+    fn kotlin_outlines_keep_direct_members_and_expression_body_calls() {
+        let src = "class Service(val id: Int) { fun run() = client?.save<Int>(id) }";
+        for (kind, name, expected) in [
+            (
+                SymbolType::Class,
+                "Service",
+                "members:\n- value val id: Int\n- function fun run()",
+            ),
+            (SymbolType::Function, "run", "calls: client?.save"),
+        ] {
+            let entity = indexed_entity("service.kt", src, kind, name);
+            let outline = code_outline(
+                Path::new("stored"),
+                &entity.content,
+                entity.metadata.as_ref(),
+            )
+            .expect("Kotlin outline");
+            assert!(outline.ends_with(expected), "{outline}");
+        }
     }
 
     #[test]
