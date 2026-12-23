@@ -212,6 +212,20 @@ fn run_with_tracing(plan: CliPlan) -> Result<ExitCode, Box<dyn Error>> {
         );
     }
 
+    #[cfg(unix)]
+    match &plan {
+        CliPlan::Index { mode, .. }
+        | CliPlan::Query { mode, .. }
+        | CliPlan::Relationships { mode, .. }
+        | CliPlan::Status { mode, .. }
+            if *mode != ClientMode::Server =>
+        {
+            raise_open_file_limit();
+        }
+        CliPlan::Server(ServerPlan::Run(_)) => raise_open_file_limit(),
+        _ => {}
+    }
+
     let result = execute_plan_with_runtime(plan);
     if let Err(error) = &result
         && let Some(output) = error_presentation
@@ -228,6 +242,27 @@ fn run_with_tracing(plan: CliPlan) -> Result<ExitCode, Box<dyn Error>> {
         return Ok(ExitCode::FAILURE);
     }
     result
+}
+
+#[cfg(unix)]
+fn raise_open_file_limit() {
+    use rustix::process::{Resource, getrlimit, setrlimit};
+
+    // RocksDB can hold more than 256 descriptors while optimizing even a small image index.
+    let mut limit = getrlimit(Resource::Nofile);
+    if let Some(target) = higher_file_limit(limit.current, limit.maximum) {
+        limit.current = Some(target);
+        if let Err(error) = setrlimit(Resource::Nofile, limit) {
+            tracing::debug!(%error, target, "could not raise the open file limit");
+        }
+    }
+}
+
+#[cfg(unix)]
+fn higher_file_limit(soft: Option<u64>, hard: Option<u64>) -> Option<u64> {
+    const TARGET: u64 = 4096;
+    let target = hard.unwrap_or(TARGET).min(TARGET);
+    (soft? < target).then_some(target)
 }
 
 fn execute_plan_with_runtime(plan: CliPlan) -> Result<ExitCode, Box<dyn Error>> {
@@ -1560,6 +1595,17 @@ fn init_daemon_tracing(log: zg_daemon::rolling_log::RollingLog, debug: bool) {
         .with_writer(move || log.writer())
         .with_env_filter(filter)
         .try_init();
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn open_file_limit_respects_hard_and_unlimited_limits() {
+    assert_eq!(higher_file_limit(Some(256), None), Some(4096));
+    assert_eq!(higher_file_limit(Some(256), Some(1024)), Some(1024));
+    assert_eq!(higher_file_limit(Some(256), Some(256)), None);
+    assert_eq!(higher_file_limit(Some(4096), None), None);
+    assert_eq!(higher_file_limit(Some(8192), None), None);
+    assert_eq!(higher_file_limit(None, None), None);
 }
 
 #[cfg(all(test, target_os = "macos"))]
