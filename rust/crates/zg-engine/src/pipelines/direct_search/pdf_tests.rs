@@ -182,6 +182,98 @@ fn options(root: &Path, query: &str) -> ContextOptions {
     }
 }
 
+#[test]
+fn native_pdf_source_merges_overlaps_and_uses_the_nearest_index() {
+    let root = fixture_with_offsets(
+        &[
+            &[(1, "中😀 tail")],
+            &[(1, "a中😀")],
+            &[(2, "end")],
+            &[(1, "中")],
+        ],
+        &["manual.pdf"],
+        &[1, 0, 15, 1],
+    );
+    let nested = root.path().join("nested");
+    fs::create_dir(&nested).expect("nested workspace");
+    write_fixture(&nested, &[&[(1, "inner document")]], &["manual.pdf"], &[]);
+
+    let sources = PdfSources::default();
+    for (directory, expected) in [
+        (root.path(), "a中😀 tail\n\nend"),
+        (nested.as_path(), "inner document"),
+    ] {
+        let source = sources
+            .read(&directory.join("manual.pdf"))
+            .expect("read index")
+            .expect("indexed PDF");
+        assert_eq!(source.bytes, expected.as_bytes());
+    }
+    let missing = root.path().join("unindexed.pdf");
+    fs::write(&missing, b"%PDF-1.7\nraw").expect("raw PDF");
+    assert!(sources.read(&missing).expect("raw fallback").is_none());
+}
+
+#[test]
+fn native_pdf_reports_match_pages_and_warns_about_stale_text() {
+    // rg owns process-wide logging and writes directly to stdout and stderr.
+    const MESSAGES: &str = "ZG_TEST_PDF_MESSAGES";
+    if let Some(flag) = std::env::var_os(MESSAGES) {
+        let args = [
+            "--no-config".into(),
+            flag,
+            "needle".into(),
+            "manual.pdf".into(),
+        ];
+        assert_eq!(
+            crate::ZvecGrep::run_pattern_cli(&args),
+            std::process::ExitCode::SUCCESS
+        );
+        return;
+    }
+
+    // The first hit follows an overlapping UTF-8 prefix. The second spans
+    // two pages after a gap in the original Markdown.
+    let root = fixture_with_offsets(
+        &[
+            &[(1, "中😀 ind")],
+            &[(1, "😀 indexed "), (2, "needle\n")],
+            &[(3, "second nee"), (4, "dle\n")],
+        ],
+        &["manual.pdf"],
+        &[0, "中".len(), 100],
+    );
+    let search = |flag: &str| {
+        let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "pipelines::direct_search::pdf_tests::native_pdf_reports_match_pages_and_warns_about_stale_text",
+                "--nocapture",
+            ])
+            .current_dir(root.path())
+            .env(MESSAGES, flag)
+            .output()
+            .expect("native PDF search");
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains("[pages: 2] 中😀 indexed needle\n")
+                && stdout.contains("[pages: 3,4] second needle\n")
+                && !stdout.contains("Warning:"),
+            "{stdout}"
+        );
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    };
+    assert!(!search("--messages").contains("Warning:"));
+    fs::write(root.path().join("manual.pdf"), "%PDF-1.7\nchanged").expect("changed PDF");
+    let warning = search("--messages");
+    assert!(
+        warning.contains("manual.pdf") && warning.contains("possibly stale"),
+        "{warning}"
+    );
+    assert!(!search("--no-messages").contains("Warning:"));
+}
+
 #[tokio::test]
 async fn pdf_rg_uses_the_candidate_workspace_from_an_unindexed_parent() {
     let parent = tempfile::tempdir().expect("parent");

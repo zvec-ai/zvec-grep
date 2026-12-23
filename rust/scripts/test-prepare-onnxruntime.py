@@ -76,6 +76,10 @@ class RuntimeTests(unittest.TestCase):
                             self.assertEqual((directory / name).read_bytes(), content)
                             self.assertFalse((directory / name).is_symlink())
                     mtimes = [p.stat().st_mtime_ns for p in outputs]
+                    self.assertEqual(
+                        (profile / ort.MARKER).stat().st_mtime_ns,
+                        max((profile / name).stat().st_mtime_ns for name in wanted),
+                    )
                     self.stage(target, variant == "cuda", profile)
                     self.assertEqual(mtimes, [p.stat().st_mtime_ns for p in outputs])
                     outputs[0].unlink()
