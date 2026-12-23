@@ -119,11 +119,25 @@ pub(crate) fn write_status_field(
     label: &str,
     values: &[String],
 ) -> io::Result<()> {
+    write_status_field_at(writer, theme, "  ", label, values)
+}
+
+pub(crate) fn write_status_field_at(
+    writer: &mut impl Write,
+    theme: StatusTheme,
+    indent: &str,
+    label: &str,
+    values: &[String],
+) -> io::Result<()> {
     for (index, value) in values.iter().enumerate() {
         if index == 0 {
-            writeln!(writer, "  {}{value}", theme.label(&format!("{label:<12}")))?;
+            writeln!(
+                writer,
+                "{indent}{}{value}",
+                theme.label(&format!("{label:<12}"))
+            )?;
         } else {
-            writeln!(writer, "              {value}")?;
+            writeln!(writer, "{indent}            {value}")?;
         }
     }
     Ok(())

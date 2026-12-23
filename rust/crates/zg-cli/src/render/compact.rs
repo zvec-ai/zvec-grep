@@ -7,8 +7,8 @@ use zg_engine::api::context::result::{
 };
 
 use crate::{
-    OutputOptions, PreviewMode, highlight::QueryHighlighter, output_path,
-    preview::short_source_line, theme::StatusTheme,
+    OutputOptions, PreviewMode, highlight::QueryHighlighter, preview::short_source_line,
+    theme::StatusTheme,
 };
 
 pub(super) fn write_items(
@@ -17,6 +17,7 @@ pub(super) fn write_items(
     query: &str,
     options: OutputOptions,
     theme: StatusTheme,
+    terminal: bool,
 ) -> io::Result<()> {
     if items.is_empty() {
         return writeln!(writer, "No matches.");
@@ -26,17 +27,8 @@ pub(super) fn write_items(
         if index > 0 {
             writeln!(writer)?;
         }
-        let suffix = if matches!(item.range, ContentRange::Pdf { .. }) {
-            String::new()
-        } else {
-            format!(":{}", range_label(&item.range))
-        };
-        let header = format!(
-            "#{} {}{}",
-            item.rank,
-            output_path(&item.relative_path).display(),
-            suffix
-        );
+        let location = super::context::item_location(item, options.preview, theme, terminal);
+        let header = format!("#{} {location}", item.rank);
         if theme.color {
             writeln!(writer, "\x1b[1;36m{header}\x1b[0m")?;
         } else {
@@ -163,28 +155,4 @@ pub(super) fn write_item_preview(
         writeln!(writer, "  …")?;
     }
     Ok(())
-}
-
-fn range_label(range: &ContentRange) -> String {
-    if let ContentRange::Pdf { pages, .. } = range {
-        return format!(
-            "pages:{}",
-            pages
-                .iter()
-                .map(u32::to_string)
-                .collect::<Vec<_>>()
-                .join(",")
-        );
-    }
-    if let (Some(first), Some(last)) = (range.start_line(), range.last_line()) {
-        return format!("{first}-{last}");
-    }
-    if let ContentRange::Byte {
-        start_offset,
-        end_offset,
-    } = range
-    {
-        return format!("bytes:{start_offset}-{end_offset}");
-    }
-    "file".to_owned()
 }

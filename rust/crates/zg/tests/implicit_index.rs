@@ -103,7 +103,7 @@ impl Fixture {
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert_ready_coverage(&stdout);
         assert!(
-            stdout.contains(&format!("  Embedding   {reference}")),
+            stdout.contains(&format!("  Text\n    Embedding   {reference}")),
             "{stdout}"
         );
     }
@@ -161,7 +161,7 @@ fn success(output: Output) -> Output {
 }
 
 #[test]
-fn status_shows_only_four_fields_and_respects_explicit_color_policy() {
+fn status_groups_text_settings_and_respects_explicit_color_policy() {
     let fixture = Fixture::new();
     let root = fs::canonicalize(fixture.root.path()).expect("canonical workspace");
     let run = |color: &str, no_color: bool| {
@@ -181,16 +181,9 @@ fn status_shows_only_four_fields_and_respects_explicit_color_policy() {
         plain.starts_with("  Coverage    Unavailable (index not configured)\n"),
         "{plain}"
     );
-    let fields = plain
-        .lines()
-        .filter_map(|line| line.strip_prefix("  "))
-        .filter(|line| !line.starts_with(' '))
-        .filter_map(|line| line.get(..12).map(str::trim_end))
-        .collect::<Vec<_>>();
-    assert_eq!(fields, ["Coverage", "Embedding", "FTS", "Index dir"]);
-    assert!(plain.contains("  Embedding   Not configured\n"), "{plain}");
-    assert!(plain.contains("  FTS         Not configured\n"), "{plain}");
-    assert!(plain.contains("\n  Index dir   .zvec-grep\n"), "{plain}");
+    assert!(plain.ends_with(
+        "\n\n  Text\n    Embedding   Not configured\n    FTS         Not configured\n\n  Index dir   .zvec-grep\n"
+    ), "{plain}");
     assert!(!plain.contains("\u{1b}["), "{plain}");
     assert!(!plain.contains("Root:"), "{plain}");
     assert!(!plain.contains("Index path:"), "{plain}");
@@ -1379,7 +1372,7 @@ fn auto_and_server_build_at_the_query_root_not_the_daemon_working_directory() {
         let stdout = String::from_utf8_lossy(&status.stdout);
         assert_ready_coverage(&stdout);
         assert!(
-            stdout.contains(&format!("  Embedding   {expected}")),
+            stdout.contains(&format!("  Text\n    Embedding   {expected}")),
             "{stdout}"
         );
         assert!(!fixture.root.path().join(".zvec-grep").exists());

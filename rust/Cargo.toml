@@ -64,6 +64,7 @@ tree-sitter-javascript = "0.25.0"
 tree-sitter-python = "0.25.0"
 tree-sitter-rust = "0.24.2"
 tree-sitter-typescript = "0.23.2"
+url = "2.5"
 uuid = { version = "1.18.1", features = ["serde", "v4"] }
 unicode-width = { version = "0.2.3", default-features = false }
 windows-spawn = "0.1.0"

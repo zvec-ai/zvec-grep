@@ -16,6 +16,7 @@ serde_json = { workspace = true, features = ["preserve_order"] }
 serde = { workspace = true, features = ["derive"] }
 toml.workspace = true
 thiserror.workspace = true
+url.workspace = true
 uuid.workspace = true
 unicode-width.workspace = true
 tokio-util.workspace = true

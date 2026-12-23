@@ -783,10 +783,11 @@ See zg --help environment for precedence and Server-mode scope.";
 const STATUS_HELP: &str = r"Usage:
   zg --status [root] [--mode <direct|server|auto>] [--check-ready]
 
-Shows Coverage, Embedding, FTS, and Index dir for the nearest workspace.
-Embedding shows the text and code model. Image shows the image model when enabled.
-Coverage includes the file counts and any non-ready state; unavailable
-statistics are shown as Unavailable with the current state.
+Shows Coverage and Index dir for the nearest workspace.
+Text lists the embedding model and FTS settings shared by documents and code.
+Image lists its embedding model when image indexing is enabled.
+Coverage includes file counts and any non-ready state. Missing statistics
+appear as Unavailable with the current state.
 
 --check-ready preserves the normal output and exits non-zero unless the
 Workspace index is ready.

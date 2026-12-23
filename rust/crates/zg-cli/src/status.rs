@@ -1,4 +1,4 @@
-//! Compact workspace status: coverage, embedding, full-text search, and index directory.
+//! Workspace coverage, per-collection settings, and index directory.
 
 use std::{
     borrow::Cow,
@@ -17,6 +17,7 @@ use crate::{
     ColorMode, OutputOptions, output_path,
     theme::{
         StatusTheme, clean, format_count, storage_path, unicode_supported, write_status_field,
+        write_status_field_at,
     },
 };
 
@@ -37,7 +38,7 @@ pub fn write_info_with_options(
         result.index_status(),
     )?;
     writeln!(writer)?;
-    write_embedding(
+    write_collections(
         &mut writer,
         theme,
         result.workspace_index.as_ref(),
@@ -136,7 +137,7 @@ fn write_coverage(
     write_status_field(writer, theme, "Coverage", &[value])
 }
 
-fn write_embedding(
+fn write_collections(
     writer: &mut impl Write,
     theme: StatusTheme,
     index: Option<&WorkspaceIndexInfo>,
@@ -157,13 +158,11 @@ fn write_embedding(
             ),
         ]
     };
-    let values = index
+    writeln!(writer, "  Text")?;
+    let text = index
         .and_then(|index| index.embedding.as_ref())
         .map_or_else(|| vec!["Not configured".into()], describe);
-    write_status_field(writer, theme, "Embedding", &values)?;
-    if let Some(image) = index.and_then(|index| index.image_embedding.as_ref()) {
-        write_status_field(writer, theme, "Image", &describe(image))?;
-    }
+    write_status_field_at(writer, theme, "    ", "Embedding", &text)?;
     let fts = index.and_then(|index| index.fts.as_ref()).map_or_else(
         || "Not configured".into(),
         |fts| {
@@ -182,7 +181,12 @@ fn write_embedding(
             description
         },
     );
-    write_status_field(writer, theme, "FTS", &[fts])
+    write_status_field_at(writer, theme, "    ", "FTS", &[fts])?;
+    if let Some(image) = index.and_then(|index| index.image_embedding.as_ref()) {
+        writeln!(writer, "\n  Image")?;
+        write_status_field_at(writer, theme, "    ", "Embedding", &describe(image))?;
+    }
+    Ok(())
 }
 
 pub(crate) fn scan_filters(scan: &ScanRules) -> String {
@@ -312,10 +316,18 @@ mod tests {
     }
 
     #[test]
-    fn ready_status_contains_only_the_four_requested_fields() {
+    fn text_only_status_groups_embedding_and_fts_under_text() {
         let bar = crate::progress::gradient_bar(20, 20, false, unicode_supported());
         let expected = format!(
-            "  Coverage    {bar} 100%  1,132 / 1,132 files\n\n  Embedding   qwen/text-embedding-v4\n              1,024 dimensions · cosine\n  FTS         tokenizer=jieba filters=lowercase\n\n  Index dir   .zvec-grep\n"
+            "  Coverage    {bar} 100%  1,132 / 1,132 files
+
+  Text
+    Embedding   qwen/text-embedding-v4
+                1,024 dimensions · cosine
+    FTS         tokenizer=jieba filters=lowercase
+
+  Index dir   .zvec-grep
+"
         );
         assert_eq!(render(&ready(), ColorMode::Never), expected);
         let mut bytes = Vec::new();
@@ -333,7 +345,7 @@ mod tests {
     }
 
     #[test]
-    fn status_shows_the_image_model_when_enabled() {
+    fn image_status_has_its_own_embedding_and_no_fts() {
         let mut info = ready();
         info.workspace_index
             .as_mut()
@@ -346,8 +358,44 @@ mod tests {
             input_budget: None,
         });
         let status = render(&info, ColorMode::Never);
-        assert!(status.contains("Embedding   qwen/text-embedding-v4"));
-        assert!(status.contains("Image       qwen/qwen3-vl-embedding"));
+        assert!(
+            status.ends_with(
+                "\n\n  Text
+    Embedding   qwen/text-embedding-v4
+                1,024 dimensions · cosine
+    FTS         tokenizer=jieba filters=lowercase
+
+  Image
+    Embedding   qwen/qwen3-vl-embedding
+                2,560 dimensions · cosine
+
+  Index dir   .zvec-grep
+"
+            ),
+            "{status}"
+        );
+    }
+
+    #[test]
+    fn shared_model_is_shown_under_both_collections() {
+        let mut info = ready();
+        let index = info.workspace_index.as_mut().expect("index");
+        let embedding = WorkspaceIndexEmbedding {
+            provider: "local".into(),
+            model: "embeddinggemma-2".into(),
+            dimension: 768,
+            metric: "cosine".into(),
+            input_budget: None,
+        };
+        index.embedding = Some(embedding.clone());
+        index.image_embedding = Some(embedding);
+        let status = render(&info, ColorMode::Never);
+        for title in ["Text", "Image"] {
+            assert!(status.contains(&format!(
+                "\n\n  {title}\n    Embedding   local/embeddinggemma-2\n                768 dimensions · cosine\n"
+            )), "{status}");
+        }
+        assert_eq!(status.matches("FTS").count(), 1, "{status}");
     }
 
     #[test]
@@ -496,7 +544,7 @@ mod tests {
         let output = render(&info, ColorMode::Never);
         assert_eq!(
             output,
-            "  Coverage    Unavailable (index not configured)\n\n  Embedding   Not configured\n  FTS         Not configured\n\n  Index dir   .zvec-grep\n"
+            "  Coverage    Unavailable (index not configured)\n\n  Text\n    Embedding   Not configured\n    FTS         Not configured\n\n  Index dir   .zvec-grep\n"
         );
     }
 
@@ -553,10 +601,13 @@ mod tests {
 
         let help = crate::help_text(Some("status")).expect("status help");
         assert!(
-            help.contains(
-                "Shows Coverage, Embedding, FTS, and Index dir for the nearest workspace."
-            ),
+            help.contains("Shows Coverage and Index dir for the nearest workspace."),
             "{help}"
         );
+        assert!(
+            help.contains("Text lists the embedding model and FTS settings"),
+            "{help}"
+        );
+        assert!(help.contains("Image lists its embedding model"), "{help}");
     }
 }

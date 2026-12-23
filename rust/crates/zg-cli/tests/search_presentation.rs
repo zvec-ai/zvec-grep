@@ -348,6 +348,91 @@ fn short_and_full_keep_the_original_compact_layout_on_every_output() {
     }
 }
 
+fn image_result(relative_path: &str) -> ContextResult {
+    let mut result = grouped_result();
+    result.group_results.clear();
+    result.root = if cfg!(windows) { r"C:\repo" } else { "/repo" }.into();
+    let item = &mut result.items[0];
+    item.absolute_path = result.root.join(relative_path);
+    item.relative_path = relative_path.into();
+    item.range = ContentRange::File;
+    item.content_range = ContentRange::File;
+    item.excerpt_range = None;
+    item.container = None;
+    item.metadata = None;
+    item.content = "[image:jpeg bytes=19023]".into();
+    result
+}
+
+fn render_hit(
+    result: &ContextResult,
+    preview: PreviewMode,
+    color: ColorMode,
+    terminal: bool,
+) -> String {
+    let mut bytes = Vec::new();
+    write_context_with_options(
+        &mut bytes,
+        result,
+        OutputOptions {
+            preview,
+            color,
+            ..OutputOptions::default()
+        },
+        terminal,
+    )
+    .expect("render hit");
+    String::from_utf8(bytes).expect("UTF-8")
+}
+
+#[test]
+fn terminal_image_paths_are_clickable_and_pipes_keep_file_ranges() {
+    let filename = "photos/狗 #50%.JPG";
+    let result = image_result(filename);
+    let root = if cfg!(windows) {
+        "file:///C:/repo"
+    } else {
+        "file:///repo"
+    };
+    let link =
+        format!("\x1b]8;;{root}/photos/%E7%8B%97%20%2350%25.JPG\x1b\\{filename}\x1b]8;;\x1b\\");
+    for preview in [
+        PreviewMode::Short,
+        PreviewMode::Full,
+        PreviewMode::None,
+        PreviewMode::Detail,
+    ] {
+        let tty = render_hit(&result, preview, ColorMode::Always, true);
+        assert!(tty.contains(&link), "{tty:?}");
+        assert!(!tty.contains(".JPG:file"), "{tty:?}");
+        let plain = render_hit(&result, preview, ColorMode::Never, true);
+        assert!(
+            plain.contains(filename) && !plain.contains(".JPG:file") && !plain.contains('\x1b'),
+            "{plain:?}"
+        );
+        for color in [ColorMode::Never, ColorMode::Always] {
+            let pipe = render_hit(&result, preview, color, false);
+            assert!(!pipe.contains("\x1b]8;"), "{pipe:?}");
+            if preview != PreviewMode::Detail {
+                assert!(pipe.contains(&format!("{filename}:file")), "{pipe:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn image_paths_cannot_end_the_terminal_hyperlink_early() {
+    let mut result = image_result("photos/bad\x1b\x07\n.jpg");
+    let tty = render_hit(&result, PreviewMode::Short, ColorMode::Always, true);
+    assert!(tty.contains("/photos/bad%1B%07%0A.jpg"), "{tty:?}");
+    assert!(tty.contains("photos/bad   .jpg"), "{tty:?}");
+    assert_eq!(tty.matches("\x1b]8;;").count(), 2);
+    result.items[0].absolute_path = "not-absolute.jpg".into();
+    let fallback = render_hit(&result, PreviewMode::Short, ColorMode::Always, true);
+    assert!(!fallback.contains("\x1b]8;"), "{fallback:?}");
+    assert!(fallback.contains("photos/bad   .jpg"), "{fallback:?}");
+}
+
 #[test]
 fn short_context_does_not_displace_fragment_lines_that_fit_in_the_preview() {
     use std::fmt::Write as _;
