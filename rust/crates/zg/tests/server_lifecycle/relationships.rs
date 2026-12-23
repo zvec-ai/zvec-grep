@@ -172,9 +172,9 @@ fn assert_definitions(
     bridge: &mut StdioBridge,
     file: &Path,
 ) -> Result<(), Box<dyn Error>> {
-    let mut arguments = json!({"root": workspace, "symbol": "target", "limit": "1"});
+    let mut arguments = json!({"root": workspace, "symbol": "target", "limit": 1});
     if let Some(path) = file.to_str() {
-        arguments["glob"] = json!(json!([path]).to_string());
+        arguments["globs"] = json!([path]);
     }
     let definition = bridge.request(&json!({
         "jsonrpc": "2.0", "id": 4, "method": "tools/call",
@@ -257,40 +257,38 @@ fn assert_definition_previews(
             "params": {"name": "zvec_grep_find_definition", "arguments": arguments}
         }))
     };
-    for key in ["glob", "globs"] {
-        for value in [
-            json!("src/[mn]ain.py"),
-            json!(["src/**", "!src/other.py"]),
-            json!(r#"["src/main.py"]"#),
-            json!(r#"[{"pattern":"src/MAIN.py","caseInsensitive":true}]"#),
-        ] {
-            let response = call(json!({(key): value, "limit":"1", "preview":"none"}))?;
-            assert_eq!(
-                response["result"]["content"][0]["text"], replies[0],
-                "{response}"
-            );
-        }
-        let miss = call(json!({(key): r#"["other.py"]"#}))?;
-        assert_eq!(miss["result"]["content"][0]["text"], "No matches.\n");
-        for value in [
-            r#"["src/main.py",3]"#,
-            r#"[{"pattern":"src/**"},"other.py"]"#,
-        ] {
-            let response = call(json!({(key): value}))?;
-            assert_eq!(response["error"]["code"], -32602, "{response}");
-        }
+    for globs in [
+        json!(["src/[mn]ain.py"]),
+        json!(["src/**", "!src/other.py"]),
+        json!([{"pattern":"src/MAIN.py","caseInsensitive":true}]),
+    ] {
+        let response = call(json!({"globs": globs, "limit":1, "preview":"none"}))?;
+        assert_eq!(
+            response["result"]["content"][0]["text"], replies[0],
+            "{response}"
+        );
     }
+    let miss = call(json!({"globs":["other.py"]}))?;
+    assert_eq!(miss["result"]["content"][0]["text"], "No matches.\n");
     for invalid in [
-        json!({"glob":"src/**", "globs":["other.py"]}),
+        json!({"globs":"src/**"}),
+        json!({"globs":r#"["src/main.py"]"#}),
+        json!({"globs":["src/main.py",3]}),
+        json!({"globs":[{"pattern":"src/**"},"other.py"]}),
         json!({"limit":0}),
         json!({"limit":51}),
-        json!({"limit":"many"}),
     ] {
         let response = call(invalid)?;
         assert_eq!(response["error"]["code"], -32602, "{response}");
     }
-    let invalid = call(json!({"preview":"detail"}))?;
-    assert_eq!(invalid["result"]["isError"], true, "{invalid}");
+    for invalid in [
+        json!({"glob":"src/**"}),
+        json!({"limit":"1"}),
+        json!({"preview":"detail"}),
+    ] {
+        let response = call(invalid)?;
+        assert_eq!(response["result"]["isError"], true, "{response}");
+    }
     Ok(())
 }
 

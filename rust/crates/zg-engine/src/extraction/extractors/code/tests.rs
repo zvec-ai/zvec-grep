@@ -53,11 +53,17 @@ fn go_constants_preserve_unowned_source_in_the_index() {
 
 #[test]
 fn cpp_alternative_signatures_share_calls_and_ranges() {
+    // One shared body leaves an error below the root. Several can flatten the whole class.
+    assert_cpp_shared_bodies(&["A"]);
+    assert_cpp_shared_bodies(&["A", "B", "C"]);
+}
+
+fn assert_cpp_shared_bodies(suffixes: &[&str]) {
     use std::fmt::Write;
     let mut header = String::from(
         "namespace DB {\nclass ColumnConst final {\npublic:\n    int getDataAt(int) const { return 1; }\n",
     );
-    for suffix in ["A", "B", "C"] {
+    for suffix in suffixes {
         writeln!(header, "#if !defined(DEBUG)\n    void insert{suffix}(int)\n#else\n    void doInsert{suffix}(int)\n#endif\n    {{ notify(); }}").expect("write header");
     }
     header.push_str("};\nint other() { return 1; }\n}\n");

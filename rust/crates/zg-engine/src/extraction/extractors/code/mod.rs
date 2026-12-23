@@ -199,7 +199,7 @@ fn parse_code<'a>(
     parser.set_language(language).ok()?;
     let tree = parser.parse(source, None)?;
     if format == FileFormat::Cpp
-        && tree.root_node().is_error()
+        && tree.root_node().has_error()
         && let Some((input, offsets)) = cpp_shared_body_input(source)
         && let Some(recovered) = parser.parse(&input, None)
         && !recovered.root_node().has_error()

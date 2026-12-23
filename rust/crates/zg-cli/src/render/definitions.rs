@@ -1,6 +1,6 @@
 use std::io::{self, Write};
 
-use super::definition;
+use super::{definition, definition_at};
 use crate::{
     ColorMode,
     theme::{StatusTheme, clean},
@@ -24,10 +24,16 @@ pub fn write_definitions(
     let mut mark_snapshot = result.indexed;
     for item in &result.matches {
         let symbol = &item.symbol;
-        write!(writer, "{}", definition(symbol, theme))?;
-        if symbol.end_line > symbol.start_line {
-            write!(writer, "-{}", symbol.end_line)?;
-        }
+        let header = if symbol.end_line > symbol.start_line {
+            definition_at(
+                symbol,
+                format_args!("{}-{}", symbol.start_line, symbol.end_line),
+                theme,
+            )
+        } else {
+            definition(symbol, theme)
+        };
+        write!(writer, "{header}")?;
         if item.declaration {
             write!(writer, " (declaration)")?;
         }
@@ -91,7 +97,30 @@ fn signature_preview(signature: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::signature_preview;
+    use super::*;
+    use zg_engine::api::definitions::{DefinitionMatch, SymbolDefinition};
+
+    #[test]
+    fn color_covers_the_entire_definition_range() {
+        let result = DefinitionResult {
+            matches: vec![DefinitionMatch {
+                symbol: SymbolDefinition {
+                    name: "run".into(),
+                    file_path: "lib.rs".into(),
+                    start_line: 2,
+                    end_line: 5,
+                },
+                declaration: false,
+                signature: None,
+                source: None,
+            }],
+            ..DefinitionResult::default()
+        };
+        let mut output = Vec::new();
+        write_definitions(&mut output, &result, ColorMode::Always, true).expect("render");
+        assert_eq!(output, b"run  \x1b[36mlib.rs:2-5\x1b[0m\n");
+    }
+
     #[test]
     fn signature_preview_keeps_the_marker_inside_the_character_limit() {
         let prefix = "名".repeat(511);

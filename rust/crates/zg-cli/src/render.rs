@@ -35,11 +35,15 @@ use crate::{
 use zg_engine::api::symbols::SymbolDefinition;
 
 fn definition(symbol: &SymbolDefinition, theme: StatusTheme) -> String {
-    let location = format!(
-        "{}:{}",
-        output_path(&symbol.file_path).display(),
-        symbol.start_line
-    );
+    definition_at(symbol, symbol.start_line, theme)
+}
+
+fn definition_at(
+    symbol: &SymbolDefinition,
+    lines: impl std::fmt::Display,
+    theme: StatusTheme,
+) -> String {
+    let location = format!("{}:{lines}", output_path(&symbol.file_path).display());
     format!("{}  {}", clean(&symbol.name), theme.path(&clean(&location)))
 }
 

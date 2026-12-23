@@ -811,42 +811,6 @@ fn list_argument_example(tool: &str, field: &str) -> Option<&'static str> {
     }
 }
 
-// Some model adapters stringify arrays and integers or send a single glob.
-// Normalize only this tool before the shared list checks and typed decoding.
-fn normalize_definition_arguments(
-    args: &mut serde_json::Map<String, serde_json::Value>,
-) -> Result<(), ErrorData> {
-    use serde_json::Value;
-
-    if let Some(glob) = args.remove("glob")
-        && args.insert("globs".to_owned(), glob).is_some()
-    {
-        return Err(ErrorData::invalid_params(
-            "use either glob or globs, not both",
-            None,
-        ));
-    }
-    if let Some(value) = args.get_mut("globs")
-        && let Value::String(text) = value
-    {
-        // A character class such as [ab].rs is a single glob. A JSON array
-        // must pass the same item checks as a native array, even if mixed.
-        *value = match serde_json::from_str(text) {
-            Ok(array @ Value::Array(_)) => array,
-            _ => Value::Array(vec![value.take()]),
-        };
-    }
-    if let Some(value) = args.get_mut("limit")
-        && let Value::String(text) = value
-    {
-        let count = text
-            .parse::<usize>()
-            .map_err(|_| ErrorData::invalid_params("definition limit must be an integer", None))?;
-        *value = count.into();
-    }
-    Ok(())
-}
-
 impl ServerHandler for ZvecGrepMcpServer {
     fn get_info(&self) -> ServerInfo {
         self.server_info(None)
@@ -870,14 +834,11 @@ impl ServerHandler for ZvecGrepMcpServer {
 
     async fn call_tool(
         &self,
-        mut request: CallToolRequestParams,
+        request: CallToolRequestParams,
         mut context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
-        if let Some(arguments) = &mut request.arguments {
-            if request.name == "zvec_grep_find_definition" {
-                normalize_definition_arguments(arguments)?;
-            }
-            for (field, value) in arguments.iter() {
+        if let Some(arguments) = &request.arguments {
+            for (field, value) in arguments {
                 if value.is_null()
                     && !(request.name == "zvec_grep_index"
                         && matches!(field.as_str(), "maxDepth" | "maxFileSizeBytes"))
@@ -3687,10 +3648,6 @@ mod tests {
                     // Option<T> accepts null in serde. The MCP entry point rejects it.
                     if !args[field].is_null() {
                         assert!(!deserializes(args.clone()), "{name}.{field}");
-                    }
-                    // The wire adapter also accepts single and stringified globs for definitions.
-                    if name == "zvec_grep_find_definition" && args[field].is_string() {
-                        continue;
                     }
                     let request = CallToolRequestParams::new(name)
                         .with_arguments(args.as_object().expect("arguments").clone());
