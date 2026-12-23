@@ -491,8 +491,7 @@ fn whole_query_keeps_extracted_method_with_call_parentheses() {
     );
 }
 
-#[test]
-fn whole_query_keeps_extracted_method_in_php_namespace() {
+fn extracted_php_namespace_hits() -> Vec<SearchHit> {
     use crate::extraction::{ChunkOptions, TextSource, extract_for_indexing};
 
     let php_source = "<?php\nnamespace App {\nclass Cache {\n    public static function lookup() { return 1; }\n}\n}\n";
@@ -543,6 +542,12 @@ fn whole_query_keeps_extracted_method_in_php_namespace() {
         2,
         "Cache and lookup must be extracted"
     );
+    extracted_hits
+}
+
+#[test]
+fn whole_query_keeps_extracted_method_in_php_namespace() {
+    let extracted_hits = extracted_php_namespace_hits();
     for (query, expected) in [
         (r"App\Cache::lookup()", "lookup"),
         (r"\App\Cache::lookup()", "lookup"),
@@ -554,9 +559,11 @@ fn whole_query_keeps_extracted_method_in_php_namespace() {
         assert_eq!(out.len(), 1, "{query}");
         assert_eq!(out[0].entity.id().as_str(), expected, "{query}");
     }
+}
 
-    // With a competing file hit, selecting the directly named PHP method must
-    // decay its enclosing class instead of protecting it from file decay.
+#[test]
+fn direct_php_namespace_query_decays_enclosing_class() {
+    let extracted_hits = extracted_php_namespace_hits();
     let mut method = extracted_hits
         .iter()
         .find(|h| h.entity.id().as_str() == "lookup")
@@ -2164,23 +2171,31 @@ fn backfill_recomputes_decay_when_intermediate_pick_reorders_file() {
 
     let mut hits = Vec::new();
     for (id, rank, kind, start, end) in [
-        ("C1", 1, Function, 10, 20),
-        ("C2", 2, Function, 30, 40),
-        ("V", 8, Value, 110, 120),
-        ("P", 16, Class, 0, 100),
-        ("S", 34, Function, 130, 140),
-        ("Y", 40, Function, 150, 160),
-        ("X", 65, Function, 0, 10),
+        ("C1", 1_u32, Function, 10, 20),
+        ("C2", 2_u32, Function, 30, 40),
+        ("V", 8_u32, Value, 110, 120),
+        ("P", 16_u32, Class, 0, 100),
+        ("S", 34_u32, Function, 130, 140),
+        ("Y", 40_u32, Function, 150, 160),
+        ("X", 65_u32, Function, 0, 10),
     ] {
-        let score = 61.0 / (60.0 + rank as f64);
+        let score = 61.0 / (60.0 + f64::from(rank));
+        let rank_idx = usize::try_from(rank).expect("rank fits usize");
         let mut h = if id == "X" {
             with_range(
-                hit(id, 2, "other.py", score, rank, Some(code(kind, id, None))),
+                hit(
+                    id,
+                    2,
+                    "other.py",
+                    score,
+                    rank_idx,
+                    Some(code(kind, id, None)),
+                ),
                 start,
                 end,
             )
         } else {
-            scored_symbol_at(id, rank, kind, start, end, score)
+            scored_symbol_at(id, rank_idx, kind, start, end, score)
         };
         h.matched_by = MatchedBy::FtsAndVector;
         hits.push(h);
