@@ -10,6 +10,7 @@ for package in zg-engine zg-daemon-protocol zg-app zg-host-native zg-testkit zg-
   cargo check --package "${package}" --all-targets
 done
 cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy --locked -p zg-pattern -p zg-lite --features zg-lite/cli --all-targets --target-dir target/lite-tests -- -D warnings
 cargo test --workspace
 cargo test --locked -p zg-lite --features cli --test cli --target-dir target/lite-tests
 cargo metadata --no-deps --format-version 1 >/dev/null

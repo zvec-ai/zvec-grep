@@ -16,7 +16,10 @@ use std::{
 pub(crate) use zg_pattern::selection::StorageExclusions;
 
 pub(crate) fn storage_exclusions(root: &Path) -> EngineResult<StorageExclusions> {
-    let config = crate::config::read()?;
+    let Some(path) = zg_pattern::selection::global_config_path() else {
+        return Ok(StorageExclusions::new(root, None));
+    };
+    let config = crate::config::read_at(&path)?;
     Ok(StorageExclusions::new(
         root,
         config["workspaceStorage"].as_object(),

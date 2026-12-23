@@ -85,6 +85,45 @@ fn only_a_route_flag_selects_rg() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
+fn directory_search_without_a_home_still_excludes_internal_files() -> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new()?;
+    let root = fixture.root.path();
+    for name in [".git", ".zvec-grep"] {
+        fs::create_dir(root.join(name))?;
+        fs::write(root.join(name).join("private"), "needle")?;
+    }
+    fs::write(root.join("visible"), "needle")?;
+    let output = Command::new(ZG)
+        .current_dir(root)
+        .env_remove("HOME")
+        .env_remove("USERPROFILE")
+        .args(["--rg", "--no-config", "-uu", "-l", "needle"])
+        .output()?;
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"visible\n");
+    assert!(output.stderr.is_empty());
+
+    let config = fixture.home.path().join(".zvec-grep");
+    fs::create_dir(&config)?;
+    fs::write(config.join("config.json"), "{")?;
+    let invalid = fixture.run(ZG, &["--rg", "--no-config", "needle", "."], 2);
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("Invalid global config JSON"));
+    Ok(())
+}
+
+#[test]
+fn top_level_help_and_version_tolerate_a_closed_pipe() -> std::io::Result<()> {
+    for flag in ["--help", "--version"] {
+        let (reader, writer) = std::io::pipe()?;
+        drop(reader);
+        let output = Command::new(ZG).arg(flag).stdout(writer).output()?;
+        assert!(output.status.success(), "{output:?}");
+        assert!(output.stderr.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
 fn raw_pdf_search_uses_pcre2_without_opening_an_index() -> Result<(), Box<dyn Error>> {
     let fixture = Fixture::new()?;
     let root = fixture.root.path();
@@ -158,6 +197,13 @@ fn revision_reads_committed_bytes_without_checkout() -> Result<(), Box<dyn Error
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].path, std::path::Path::new("file.txt"));
     assert_eq!(hits[0].content, b"needle saved");
+    for revision in [None, Some("HEAD".into())] {
+        let mut query = zg_lite::PatternQuery::new("needle");
+        query.options.paths.push("file.txt".into());
+        query.options.walk.max_filesize = Some(1);
+        query.options.revision = revision;
+        assert!(zg_lite::pattern_search(&dir, query)?.is_empty());
+    }
     assert_eq!(fs::read(file)?, b"needle changed\n");
     Ok(())
 }

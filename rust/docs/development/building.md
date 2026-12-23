@@ -107,7 +107,7 @@ cargo build --locked -p zg-lite --features cli --profile lite
 
 On Windows, run `.\target\lite\zg.exe`. On a matching host, Lite runs
 standalone. [Git revision searches](rg-revisions.md) need Git on PATH only
-to resolve named references in repositories using reftable.
+for commit-message searches and named references in reftable repositories.
 
 Lite does not start a daemon or load an index. It searches PDF bytes directly,
 even when a Full index contains extracted text.

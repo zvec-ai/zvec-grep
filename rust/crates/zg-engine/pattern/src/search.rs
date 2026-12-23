@@ -20,7 +20,7 @@ use ripgrep::{
 
 use crate::{
     revision::Snapshot,
-    selection::{StorageExclusions, resolve_match_path, workspace_filter},
+    selection::{StorageExclusions, resolve_match_path, within_size_limit, workspace_filter},
 };
 
 /// A typed search with rg's matching and file selection options.
@@ -101,9 +101,8 @@ pub fn pattern_search(root: &Path, query: PatternQuery) -> Result<Vec<SearchHit>
         .map(|path| resolve_match_path(&root, path))
         .collect();
     let mut plan = Plan::compile(&root, &patterns, options)?;
-    if plan.revision().is_none()
-        && (!plan.matches_possible() || plan.selection().max_filesize == Some(0))
-    {
+    let max_filesize = plan.selection().max_filesize;
+    if plan.revision().is_none() && (!plan.matches_possible() || max_filesize == Some(0)) {
         return Ok(Vec::new());
     }
     let worker = plan.worker(Lines::default())?;
@@ -136,7 +135,9 @@ pub fn pattern_search(root: &Path, query: PatternQuery) -> Result<Vec<SearchHit>
         None,
         worker,
         |worker, entry, hits| -> Result<()> {
-            if entry.file_type().is_some_and(|kind| kind.is_file()) {
+            if entry.file_type().is_some_and(|kind| kind.is_file())
+                && within_size_limit(entry, max_filesize)?
+            {
                 let path = entry.path();
                 let mut file =
                     File::open(path).with_context(|| format!("opening {}", path.display()))?;

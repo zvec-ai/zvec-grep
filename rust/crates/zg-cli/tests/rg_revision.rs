@@ -15,11 +15,15 @@ struct Repo {
 }
 
 impl Repo {
-    fn new() -> Self {
-        let repo = Self {
+    fn uninitialized() -> Self {
+        Self {
             root: TempDir::new().expect("workspace"),
             user: TempDir::new().expect("test home"),
-        };
+        }
+    }
+
+    fn new() -> Self {
+        let repo = Self::uninitialized();
         repo.git(&["init", "-q"]);
         repo
     }
@@ -206,6 +210,53 @@ fn resolve_local_revisions_without_git_and_ignore_replacements() -> Result<(), B
             format!("{rev}:src/old.txt:needle original\n").as_bytes()
         );
     }
+    Ok(())
+}
+
+#[test]
+fn commit_message_regex_selects_the_git_snapshot_or_fails() -> Result<(), Box<dyn Error>> {
+    let repo = Repo::new();
+    let file = repo.root.path().join("file");
+    fs::write(&file, "needle old\n")?;
+    repo.commit("first|second");
+    fs::write(&file, "needle new\n")?;
+    repo.commit("second marker");
+    fs::write(&file, "needle dirty\n")?;
+
+    let rev = "HEAD^{/first|second}";
+    assert_eq!(
+        repo.search("direct", rev, &["needle"]),
+        format!("{rev}:file:needle new\n")
+    );
+    let output = repo
+        .zg("direct")
+        .env("PATH", repo.user.path())
+        .args(["--rev", rev, "needle"])
+        .output()?;
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(output.stdout.is_empty());
+    Ok(())
+}
+
+#[test]
+fn named_reftable_revision_reads_committed_bytes() -> Result<(), Box<dyn Error>> {
+    let repo = Repo::uninitialized();
+    let help = repo.command("git").args(["init", "-h"]).output()?;
+    if ![help.stdout, help.stderr]
+        .iter()
+        .any(|text| String::from_utf8_lossy(text).contains("ref-format"))
+    {
+        return Ok(());
+    }
+    repo.git(&["init", "-q", "--ref-format=reftable"]);
+    let file = repo.root.path().join("file");
+    fs::write(&file, "needle saved\n")?;
+    repo.commit("base");
+    fs::write(&file, "needle dirty\n")?;
+    assert_eq!(
+        repo.search("direct", "HEAD", &["needle"]),
+        "HEAD:file:needle saved\n"
+    );
     Ok(())
 }
 
@@ -564,6 +615,13 @@ fn invalid_revisions_and_escaping_paths_never_search_the_worktree() -> Result<()
     fs::write(repo.root.path().join("file"), "needle")?;
     repo.commit("base");
     fs::write(repo.root.path().join("empty"), "")?;
+    let output = repo
+        .zg("direct")
+        .current_dir(repo.root.path().join(".git"))
+        .args(["--rev", "HEAD", "needle"])
+        .output()?;
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(output.stdout.is_empty());
     for (rev, path) in [
         ("missing", "."),
         ("HEAD:file", "."),

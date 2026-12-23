@@ -103,7 +103,7 @@ fn single_file_search_forces_one_worker() {
 }
 
 #[tokio::test]
-async fn zero_size_limit_skips_explicit_search_paths() {
+async fn size_limit_applies_to_explicit_and_discovered_files() {
     let root = TempDir::new().expect("workspace");
     fs::write(root.path().join("source.txt"), "needle\n").expect("source file");
     fs::write(root.path().join("empty.txt"), "").expect("empty file");
@@ -115,9 +115,11 @@ async fn zero_size_limit_skips_explicit_search_paths() {
         ] {
             let mut request = request("needle");
             request.paths = paths;
-            request.options.max_file_size_bytes = Some(0);
-            let reply = search(&service, root.path(), &request).await;
-            assert!(reply.matches.is_empty());
+            for (limit, count) in [(0, 0), (1, 0), (7, 1)] {
+                request.options.max_file_size_bytes = Some(limit);
+                let reply = search(&service, root.path(), &request).await;
+                assert_eq!(reply.matches.len(), count);
+            }
         }
     }
 }

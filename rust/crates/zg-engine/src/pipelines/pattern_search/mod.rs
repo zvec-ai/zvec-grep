@@ -34,7 +34,7 @@ use self::types::{DeferredSources, PatternMatch, PatternSearchReply, PatternSear
 use crate::domain::TextRange;
 use zg_pattern::{
     modified::in_modified_range,
-    selection::{HARD_IGNORED_DIRECTORIES, resolve_match_path},
+    selection::{HARD_IGNORED_DIRECTORIES, resolve_match_path, within_size_limit},
 };
 
 const DEFAULT_MAX_SEARCH_THREADS: usize = 12;
@@ -239,7 +239,8 @@ fn search_sync(
         |worker, entry, hits| {
             check_cancelled(request)?;
             if entry.file_type().is_some_and(|kind| kind.is_file())
-                && request.options.max_file_size_bytes != Some(0)
+                && within_size_limit(entry, request.options.max_file_size_bytes)
+                    .map_err(|error| EngineError::storage_failure(error.to_string()))?
                 && matches_modified_time(entry.path(), request)
                 && (selected_files.is_some() || !collect_extracted_source(entry.path(), &files)?)
             {

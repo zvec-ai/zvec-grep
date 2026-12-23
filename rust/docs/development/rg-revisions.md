@@ -16,10 +16,11 @@ ignored files. Symlinks and submodule entries are skipped. No checkout, index
 build, model or running daemon is needed. Direct, server and auto modes all
 run this search locally.
 
-The embedded gix library resolves a single commit once per query and reads
-trees and blobs directly. Use a branch, tag, abbreviated or full commit ID,
-or an expression such as `HEAD~1`. In repositories using reftable, gix can
-read objects by ID but needs `git rev-parse` to resolve named references.
+Each query resolves one commit. The embedded gix library reads trees and
+blobs directly and handles branches, tags, abbreviated or full commit IDs
+and expressions such as `HEAD~1`. Commit-message searches such as
+`HEAD^{/fix|revert}` and named references in reftable repositories require
+`git rev-parse` to select the commit.
 Pin a full ID across calls when a branch might move. Unsupported revision
 expressions and unreadable objects return errors. Searches never substitute
 working files for Git blobs.

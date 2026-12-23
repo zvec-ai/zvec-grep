@@ -39,29 +39,39 @@ fn resolve(root: &Path, rev: &str) -> RevisionResult<(gix::Repository, Option<Ob
     let workdir = repo
         .workdir()
         .ok_or_else(|| RevisionError::InvalidArgument("expected a Git worktree".into()))?;
+    if root.starts_with(canonical(repo.git_dir())?) {
+        return Err(RevisionError::InvalidArgument(
+            "Git revision search cannot run inside the Git directory".into(),
+        ));
+    }
     let prefix = root.strip_prefix(canonical(workdir)?).map_err(|_| {
         RevisionError::InvalidArgument("search root is outside the Git worktree".into())
     })?;
     let invalid =
         |e| RevisionError::InvalidArgument(format!("cannot resolve Git commit {rev}: {e}"));
-    // Only accept an included object. rev_parse_single also accepts HEAD^!
-    // (include a commit and exclude its parents), which is a revision set.
-    let id = match repo.rev_parse(rev).map(gix::revision::Spec::detach) {
-        Ok(gix::revision::plumbing::Spec::Include(id)) => id,
-        Ok(_) => {
-            return Err(RevisionError::InvalidArgument(
-                "expected a single Git commit".into(),
-            ));
+    // gix can silently treat a commit-message regex as literal text.
+    // Git also resolves named references that gix cannot read from reftable.
+    let id = if rev.contains("^{/") {
+        resolve_with_git(workdir, rev)?
+    } else {
+        match repo.rev_parse(rev).map(gix::revision::Spec::detach) {
+            Ok(gix::revision::plumbing::Spec::Include(id)) => id,
+            // rev_parse_single also accepts revision sets such as HEAD^!.
+            Ok(_) => {
+                return Err(RevisionError::InvalidArgument(
+                    "expected a single Git commit".into(),
+                ));
+            }
+            Err(_)
+                if repo
+                    .config_snapshot()
+                    .string("extensions.refStorage")
+                    .is_some_and(|store| store.eq_ignore_ascii_case(b"reftable")) =>
+            {
+                resolve_with_git(workdir, rev)?
+            }
+            Err(e) => return Err(invalid(e)),
         }
-        Err(_)
-            if repo
-                .config_snapshot()
-                .string("extensions.refStorage")
-                .is_some_and(|store| store.eq_ignore_ascii_case(b"reftable")) =>
-        {
-            resolve_reftable(workdir, rev)?
-        }
-        Err(e) => return Err(invalid(e)),
     };
     let tree = repo
         .find_object(id)
@@ -75,9 +85,8 @@ fn resolve(root: &Path, rev: &str) -> RevisionResult<(gix::Repository, Option<Ob
     Ok((repo, scoped))
 }
 
-// gix can read objects in reftable repositories, but not their named refs.
 // Ask Git only for the commit ID and keep tree traversal and blob reads shared.
-fn resolve_reftable(workdir: &Path, rev: &str) -> RevisionResult<ObjectId> {
+fn resolve_with_git(workdir: &Path, rev: &str) -> RevisionResult<ObjectId> {
     let output = std::process::Command::new("git")
         .current_dir(workdir)
         .env_remove("GIT_DIR")
@@ -96,7 +105,7 @@ fn resolve_reftable(workdir: &Path, rev: &str) -> RevisionResult<ObjectId> {
             &format!("{rev}^{{commit}}"),
         ])
         .output()
-        .map_err(|e| RevisionError::Io("cannot run Git to resolve a reftable reference", e))?;
+        .map_err(|e| RevisionError::Io("cannot run Git to resolve the revision", e))?;
     if !output.status.success() {
         return Err(RevisionError::InvalidArgument(format!(
             "cannot resolve Git commit {rev}: {}",

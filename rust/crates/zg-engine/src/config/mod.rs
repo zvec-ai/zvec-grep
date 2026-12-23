@@ -29,7 +29,8 @@ impl From<ConfigError> for EngineError {
 /// # Errors
 /// Returns an error when the user home cannot be resolved.
 pub fn global_config_path() -> Result<PathBuf, EngineError> {
-    selection::global_config_path().map_err(EngineError::from)
+    selection::global_config_path()
+        .ok_or_else(|| EngineError::invalid_argument("Cannot determine user home directory"))
 }
 
 pub(crate) fn read() -> Result<Value, EngineError> {
@@ -130,7 +131,7 @@ fn listen_from_config(config: &Value) -> Result<String, EngineError> {
     }
 }
 
-fn read_at(path: &Path) -> Result<Value, EngineError> {
+pub(crate) fn read_at(path: &Path) -> Result<Value, EngineError> {
     parse_global_config(&selection::read_config(path)?)
 }
 

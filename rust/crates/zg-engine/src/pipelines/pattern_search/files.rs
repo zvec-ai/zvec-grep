@@ -4,6 +4,7 @@ use std::{
 };
 
 use zg_host_native::PathPolicy;
+use zg_pattern::selection::within_size_limit;
 
 use crate::{
     EngineError, EngineResult,
@@ -146,7 +147,12 @@ fn list_sync(
         let file = entry.file_type().is_some_and(|kind| kind.is_file())
             || (entry.depth() == 0 && entry.path().is_file());
         if !file
-            || request.options.max_file_size_bytes == Some(0)
+            || !within_size_limit(&entry, request.options.max_file_size_bytes).unwrap_or_else(
+                |error| {
+                    result.errors.push(error.to_string());
+                    false
+                },
+            )
             || !matches_modified_time(entry.path(), &request)
         {
             continue;
@@ -205,6 +211,23 @@ mod tests {
             assert!(result.paths.is_empty());
             assert!(result.errors.is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn size_limit_applies_to_explicit_files() {
+        let root = tempfile::tempdir().expect("workspace");
+        std::fs::write(root.path().join("small"), "a").expect("small file");
+        std::fs::write(root.path().join("large"), "ab").expect("large file");
+        let result = list(FilesOptions {
+            root: Some(root.path().to_path_buf()),
+            paths: vec!["small".into(), "large".into()],
+            max_file_size_bytes: Some(1),
+            ..FilesOptions::default()
+        })
+        .await
+        .expect("file listing");
+        assert_eq!(result.paths, [Path::new("small")]);
+        assert!(result.errors.is_empty());
     }
 
     #[cfg(unix)]

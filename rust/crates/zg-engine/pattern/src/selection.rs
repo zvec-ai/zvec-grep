@@ -21,16 +21,16 @@ pub enum ConfigError {
 }
 
 /// Resolves the shared configuration independently of the daemon home.
-///
-/// # Errors
-/// Returns an error if the user home directory is unavailable.
-pub fn global_config_path() -> Result<PathBuf, ConfigError> {
+#[must_use]
+pub fn global_config_path() -> Option<PathBuf> {
     #[cfg(windows)]
-    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
+    let vars = ["USERPROFILE", "HOME"];
     #[cfg(not(windows))]
-    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
-    home.map(|home| PathBuf::from(home).join(".zvec-grep/config.json"))
-        .ok_or(ConfigError::Invalid("Cannot determine user home directory"))
+    let vars = ["HOME", "USERPROFILE"];
+    vars.into_iter()
+        .filter_map(std::env::var_os)
+        .find(|home| !home.is_empty())
+        .map(|home| PathBuf::from(home).join(".zvec-grep/config.json"))
 }
 
 /// Read the unvalidated settings. A missing configuration has no storage mappings.
@@ -82,6 +82,22 @@ pub fn workspace_storage(
     Ok((!entries.is_empty()).then_some(entries))
 }
 
+/// Structured queries also limit explicit files, which the rg walker skips
+/// when checking the size of discovered files.
+///
+/// # Errors
+/// Returns the metadata error if an explicit file cannot be inspected.
+pub fn within_size_limit(
+    entry: &ignore::DirEntry,
+    limit: Option<u64>,
+) -> Result<bool, ignore::Error> {
+    match limit {
+        Some(0) => Ok(false),
+        Some(max) if entry.depth() == 0 => Ok(entry.metadata()?.len() <= max),
+        _ => Ok(true),
+    }
+}
+
 /// Snapshot storage exclusions once per scan, including aliases under its source root.
 #[derive(Debug)]
 pub struct StorageExclusions(HashSet<PathBuf>);
@@ -92,7 +108,10 @@ impl StorageExclusions {
     /// # Errors
     /// Returns global configuration read errors or invalid storage settings.
     pub fn load(root: &Path) -> anyhow::Result<Self> {
-        let config = read_config(&global_config_path()?)?;
+        let Some(path) = global_config_path() else {
+            return Ok(Self::new(root, None));
+        };
+        let config = read_config(&path)?;
         Ok(Self::new(root, workspace_storage(config_fields(&config)?)?))
     }
 

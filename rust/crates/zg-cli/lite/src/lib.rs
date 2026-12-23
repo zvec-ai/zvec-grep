@@ -1,6 +1,10 @@
 //! Local pattern search without a daemon, index or model runtime.
 
-use std::{ffi::OsString, process::ExitCode};
+use std::{
+    ffi::OsString,
+    io::{self, Write},
+    process::ExitCode,
+};
 
 use zg_pattern::selection::StorageExclusions;
 pub use zg_pattern::{
@@ -10,19 +14,23 @@ pub use zg_pattern::{
 
 const USAGE: &str = "Usage: zg --rg [OPTIONS] PATTERN [PATH ...]";
 
+fn print_info(message: &str) -> ExitCode {
+    match writeln!(io::stdout().lock(), "{message}") {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
+        Err(_) => ExitCode::from(2),
+    }
+}
+
 /// Run the process CLI once with arguments following the executable name.
 /// Use [`pattern_search`] for repeated queries without global CLI state.
 pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
     let mut args: Vec<_> = args.into_iter().collect();
     if let [arg] = args.as_slice() {
         match arg.to_str() {
-            Some("-v" | "--version") => {
-                println!("{}", env!("CARGO_PKG_VERSION"));
-                return ExitCode::SUCCESS;
-            }
+            Some("-v" | "--version") => return print_info(env!("CARGO_PKG_VERSION")),
             Some("-h" | "--help") => {
-                println!("{USAGE}\nRun zg --rg --help for search options.");
-                return ExitCode::SUCCESS;
+                return print_info(&format!("{USAGE}\nRun zg --rg --help for search options."));
             }
             _ => {}
         }
@@ -39,6 +47,6 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
         }
         i += 1 + usize::from(arg.to_str().is_some_and(zg_pattern::takes_separate_value));
     }
-    eprintln!("{USAGE}");
+    let _ = writeln!(io::stderr().lock(), "{USAGE}");
     ExitCode::from(2)
 }

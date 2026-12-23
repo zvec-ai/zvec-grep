@@ -29,10 +29,13 @@ fn queries_are_independent_and_preserve_bytes() -> Result<(), Box<dyn Error>> {
 
     let hits = pattern_search(&file, PatternQuery::new("needle"))?;
     assert_eq!(hits[0].path, Path::new("a.rs"));
-    let mut query = PatternQuery::new("needle");
-    query.options.walk.max_filesize = Some(0);
-    query.options.paths.push("src/a.rs".into());
-    assert!(pattern_search(root, query)?.is_empty());
+    let size = file.metadata()?.len();
+    for (limit, count) in [(0, 0), (1, 0), (size, 1)] {
+        let mut query = PatternQuery::new("needle");
+        query.options.walk.max_filesize = Some(limit);
+        query.options.paths.push("src/a.rs".into());
+        assert_eq!(pattern_search(root, query)?.len(), count);
+    }
     Ok(())
 }
 

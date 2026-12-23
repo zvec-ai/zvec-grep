@@ -40,6 +40,8 @@ fn all_modes_list_files_without_models_index_or_daemon() -> Result<(), Box<dyn E
         let output = Command::new(env!("CARGO_BIN_EXE_zg"))
             .current_dir(root.path())
             .args(["--mode", mode, "--rg", "--no-config", "--files"])
+            .env_remove("HOME")
+            .env_remove("USERPROFILE")
             .env("ZVEC_GREP_HOME", home.path())
             .env("ZVEC_GREP_EMBEDDING", "missing/no-model")
             .output()?;
