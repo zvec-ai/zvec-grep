@@ -1,19 +1,18 @@
 use std::{
-    collections::{BTreeMap, HashSet},
-    env, fs,
+    collections::BTreeMap,
+    env,
     io::{self, Write},
     path::{Path, PathBuf},
 };
 
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use uuid::Uuid;
 
 use super::{
-    InstallError, antigravity, atomic_write, copilot_config_path, env_path, env_path_non_empty,
-    grok_home, home_dir, install_theme, jsonc_set_path, kiro, parse_json_object,
-    parse_jsonc_object_options, qoder_ide_path, resolve_atomic_target, resolve_opencode_config,
-    resolve_pi_home, resolve_qwen_home, vscode_config_paths,
+    FileUpdatePlan, InstallError, Kind, antigravity, copilot_config_path, env_path,
+    env_path_non_empty, file_plan::resolve_target, grok_home, home_dir, install_theme,
+    jsonc_set_path, kiro, parse_json_object, parse_jsonc_object_options, qoder_ide_path,
+    resolve_opencode_config, resolve_pi_home, resolve_qwen_home, vscode_config_paths,
 };
 use crate::{
     ColorMode, InstallArgs, MessageKind,
@@ -164,21 +163,31 @@ pub fn upgrade_installed(
         ));
     }
     let mut report = IntegrationUpgradeReport::default();
-    let mut visited = HashSet::new();
+    // Preserve discovery order and migrate all containers of a shared file together.
+    let mut groups: Vec<(PathBuf, Vec<ConfigFile>)> = Vec::new();
     for candidate in configuration_files() {
-        let result = candidate.and_then(|file| {
-            (|| {
-                let target = resolve_atomic_target(&file.path, &mut HashSet::new())?;
-                if !visited.insert((target.clone(), file.container)) {
-                    return Ok(());
-                }
-                upgrade_file(&file, &target, dry_run, launcher, &mut report)
-            })()
-            .map_err(|error: InstallError| {
+        let resolved = candidate.and_then(|file| {
+            let target = resolve_target(&file.path).map_err(|error| {
                 InstallError::Message(format!("{}: {error}", file.path.display()))
-            })
+            })?;
+            Ok((target, file))
         });
-        if let Err(error) = result {
+        match resolved {
+            Ok((target, file)) => {
+                if let Some((_, files)) = groups.iter_mut().find(|(path, _)| *path == target) {
+                    files.push(file);
+                } else {
+                    groups.push((target, vec![file]));
+                }
+            }
+            Err(error) => {
+                report.summary.failed += 1;
+                report.entry(IntegrationUpgradeEntryKind::Failed, error.to_string());
+            }
+        }
+    }
+    for (target, files) in groups {
+        if let Err(error) = upgrade_file(&files, &target, dry_run, launcher, &mut report) {
             report.summary.failed += 1;
             report.entry(IntegrationUpgradeEntryKind::Failed, error.to_string());
         }
@@ -366,75 +375,67 @@ fn configuration_files() -> Vec<Result<ConfigFile, InstallError>> {
 }
 
 fn upgrade_file(
-    file: &ConfigFile,
+    files: &[ConfigFile],
     target: &Path,
     dry_run: bool,
     launcher: Option<&Path>,
     report: &mut IntegrationUpgradeReport,
 ) -> Result<(), InstallError> {
-    let source = match fs::read_to_string(target) {
-        Ok(source) => source,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error.into()),
-    };
+    let mut plan = FileUpdatePlan::default();
+    let source = plan.read(target, Kind::Config)?;
     if source.trim().is_empty() {
         return Ok(());
     }
-    let (next, changes) = if matches!(file.format, Format::Toml) {
-        upgrade_toml(&source, &file.path, launcher, report)?
-    } else {
-        upgrade_json(&source, file, launcher, report)?
-    };
-    if next != source {
-        if !dry_run {
-            write_upgrade(target, &source, &next, report)?;
+    let mut changes = Vec::new();
+    let mut visited = std::collections::HashSet::new();
+    for file in files {
+        let for_file = |error: InstallError| {
+            InstallError::Message(format!("{}: {error}", file.path.display()))
+        };
+        if resolve_target(&file.path).map_err(for_file)? != target {
+            return Err(for_file(InstallError::Message(
+                "Configuration target changed; retry.".to_owned(),
+            )));
         }
-        report.summary.updated += changes;
+        let current = plan.read(&file.path, Kind::Config)?;
+        if !visited.insert(file.container) {
+            continue;
+        }
+        let (next, count) = if matches!(file.format, Format::Toml) {
+            upgrade_toml(&current, &file.path, launcher, report)
+        } else {
+            upgrade_json(&current, file, launcher, report)
+        }
+        .map_err(for_file)?;
+        if next != current {
+            plan.write(&file.path, Kind::Config, next)?;
+            changes.push((&file.path, count));
+        }
+    }
+    if changes.is_empty() {
+        return Ok(());
+    }
+    if !dry_run {
+        let backup = plan.backup(target).map_err(|error| {
+            InstallError::Message(format!("Could not back up {}: {error}", target.display()))
+        })?;
+        report.entry(
+            IntegrationUpgradeEntryKind::Backup,
+            backup.display().to_string(),
+        );
+        plan.commit()?;
+    }
+    for (path, count) in changes {
+        report.summary.updated += count;
         report.entry(
             if dry_run {
                 IntegrationUpgradeEntryKind::Preview
             } else {
                 IntegrationUpgradeEntryKind::Upgraded
             },
-            format!("{} ({changes} entries)", file.path.display()),
+            format!("{} ({count} entries)", path.display()),
         );
     }
-    Ok(())
-}
-
-fn write_upgrade(
-    target: &Path,
-    source: &str,
-    next: &str,
-    report: &mut IntegrationUpgradeReport,
-) -> Result<(), InstallError> {
-    if fs::read_to_string(target)? != source {
-        return Err(InstallError::Message(
-            "Configuration changed during migration; retry.".to_owned(),
-        ));
-    }
-    let backup = target.with_file_name(format!(
-        "{}.zg-upgrade-{}.bak",
-        target.file_name().unwrap_or_default().to_string_lossy(),
-        Uuid::new_v4()
-    ));
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&backup)?;
-    file.set_permissions(fs::metadata(target)?.permissions())?;
-    file.write_all(source.as_bytes())?;
-    file.sync_all()?;
-    if fs::read_to_string(target)? != source {
-        return Err(InstallError::Message(
-            "Configuration changed during backup; retry.".to_owned(),
-        ));
-    }
-    atomic_write(target, next)?;
-    report.entry(
-        IntegrationUpgradeEntryKind::Backup,
-        backup.display().to_string(),
-    );
     Ok(())
 }
 

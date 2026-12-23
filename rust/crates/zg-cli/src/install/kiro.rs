@@ -4,9 +4,9 @@ use serde_json::{Value, json};
 use url::{Host, Url};
 
 use super::{
-    Agent, AgentInstallResult, AgentOptions, GUIDANCE_END, GUIDANCE_START, InstallError,
-    guidance_body, home_dir, managed_mcp::ManagedMcp, object_field_mut, resolve_server_url,
-    stdio_args,
+    Agent, AgentInstallResult, AgentOptions, FileUpdatePlan, GUIDANCE_END, GUIDANCE_START,
+    InstallError, McpInstallTransport, guidance_body, home_dir, managed_mcp::ManagedMcp,
+    object_field_mut, resolve_server_url, stdio_args,
 };
 
 pub(super) fn home() -> PathBuf {
@@ -32,7 +32,7 @@ fn integration() -> ManagedMcp {
     }
 }
 
-pub(super) fn endpoint() -> Result<String, InstallError> {
+fn endpoint() -> Result<String, InstallError> {
     let url = resolve_server_url()?;
     let valid = Url::parse(&url).is_ok_and(|parsed| {
         let local = match parsed.host() {
@@ -55,9 +55,13 @@ pub(super) fn endpoint() -> Result<String, InstallError> {
 }
 
 pub(super) fn install(
+    plan: &mut FileUpdatePlan,
     options: &AgentOptions,
-    endpoint: Option<&str>,
 ) -> Result<AgentInstallResult, InstallError> {
+    let url = (options.transport == McpInstallTransport::Http)
+        .then(endpoint)
+        .transpose()?;
+    let endpoint = url.as_deref();
     let body = guidance_body(
         "mcp_zvec_grep_",
         false,
@@ -65,7 +69,7 @@ pub(super) fn install(
     );
     let files = integration();
     let path = files.config.clone();
-    files.install(options.force, &body, |server| {
+    files.install(plan, options.force, &body, |server| {
         let same_endpoint = server.get("url").and_then(Value::as_str) == endpoint;
         if !same_endpoint {
             // Environment values belong to the original server, even for remote connections.
@@ -104,6 +108,33 @@ pub(super) fn install(
     })
 }
 
-pub(super) fn uninstall() -> Result<(), InstallError> {
-    integration().uninstall()
+pub(super) fn uninstall(plan: &mut FileUpdatePlan) -> Result<(), InstallError> {
+    integration().uninstall(plan)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn uninstall_preserves_an_editor_save_before_guidance_deletion() {
+        let home = tempfile::tempdir().expect("temporary home");
+        let path = home.path().join("zvec-grep.md");
+        let files = ManagedMcp {
+            config: home.path().join("mcp.json"),
+            guidance: path.clone(),
+            ..integration()
+        };
+        let block = format!("{GUIDANCE_START}\nmanaged\n{GUIDANCE_END}\n");
+        fs::write(&path, &block).expect("managed guidance");
+        let mut plan = FileUpdatePlan::default();
+        files.uninstall(&mut plan).expect("plan uninstall");
+        assert_eq!(fs::read_to_string(&path).expect("pending deletion"), block);
+
+        fs::write(&path, "new notes").expect("concurrent save");
+        let error = plan.commit().expect_err("guidance conflict");
+        assert!(error.to_string().contains("zvec-grep.md"));
+        assert_eq!(fs::read_to_string(&path).expect("user save"), "new notes");
+    }
 }

@@ -11,7 +11,6 @@ mod domain;
 mod error;
 mod extraction;
 mod file_selection;
-mod lexical;
 mod models;
 mod pipelines;
 mod service;
@@ -21,6 +20,7 @@ mod workspace;
 
 use api::{
     context::{ContextOptions, ContextResult},
+    definitions::{DefinitionOptions, DefinitionResult},
     files::{FilesOptions, FilesResult},
     index::{IndexOptions, IndexResult},
     info::{DropResult, InfoOptions, InfoResult},
@@ -65,9 +65,20 @@ impl ZvecGrep {
             .map_err(|error| error.report_here())
     }
 
+    /// Run the process-level rg interface once, before starting a logger or runtime.
+    /// Use [`Self::context`] with `rg` enabled for structured results.
+    #[must_use]
+    pub fn run_pattern_cli(args: &[std::ffi::OsString]) -> std::process::ExitCode {
+        zg_pattern::run_pattern_cli(
+            args,
+            |root| Ok(workspace::location::storage_exclusions(root)?),
+            pipelines::direct_search::register_pdf_source,
+        )
+    }
+
     /// Enumerates current files without reading source contents or opening an index.
     pub async fn files(&self, options: FilesOptions) -> EngineResult<FilesResult> {
-        lexical::files::list(options)
+        pipelines::pattern_search::files::list(options)
             .await
             .map_err(|error| error.report_here())
     }
@@ -118,6 +129,17 @@ impl ZvecGrep {
     ) -> EngineResult<api::index::embedding::EmbeddingSelection> {
         self.service
             .resolve_index_embedding(options)
+            .await
+            .map_err(|error| error.report_here())
+    }
+
+    /// Find exact symbol locations and signatures using the index or an on-demand source scan.
+    pub async fn find_definition(
+        &self,
+        options: DefinitionOptions,
+    ) -> EngineResult<DefinitionResult> {
+        self.service
+            .find_definition(options)
             .await
             .map_err(|error| error.report_here())
     }

@@ -1,11 +1,11 @@
-use std::{collections::HashSet, fs, io, path::PathBuf};
+use std::path::PathBuf;
 
 use serde_json::{Map, Value, json};
 
 use super::{
-    Agent, AgentInstallResult, InstallError, atomic_write, check_jsonc_server_keys, ensure_newline,
-    jsonc_remove_path, jsonc_set_path, object_field_mut, parse_jsonc_object_options,
-    read_if_exists, remove_jsonc_container, resolve_atomic_target,
+    Agent, AgentInstallResult, FileUpdatePlan, InstallError, Kind, check_jsonc_server_keys,
+    ensure_newline, jsonc_remove_path, jsonc_set_path, object_field_mut,
+    parse_jsonc_object_options, remove_jsonc_container,
 };
 
 const MANAGED_KEY: &str = "x-zvec-grep-managed";
@@ -26,41 +26,35 @@ fn is_managed(server: &Value) -> bool {
 impl ManagedMcp {
     pub fn install(
         self,
+        plan: &mut FileUpdatePlan,
         force: bool,
         body: &str,
         configure: impl FnOnce(&mut Map<String, Value>) -> Result<(), InstallError>,
     ) -> Result<AgentInstallResult, InstallError> {
         let block = format!("{}\n{body}\n{}", self.start, self.end);
-        let original = read_if_exists(&self.config)?;
+        self.plan_guidance(plan, Some(&block))?;
+        let original = plan.read(&self.config, Kind::Config)?;
         let next = self.server_config(&original, force, configure)?;
-        self.update_files(Some(&block), || {
-            if read_if_exists(&self.config)? != original {
-                return Err(InstallError::Message(format!(
-                    "Configuration changed during installation: {}",
-                    self.config.display()
-                )));
-            }
-            if next != original {
-                atomic_write(&self.config, &next)?;
-            }
-            Ok(())
-        })?;
+        if next != original {
+            plan.write(&self.config, Kind::Config, next)?;
+        }
         Ok(AgentInstallResult {
+            warning: None,
             config_path: Some(self.config),
             config_note: None,
         })
     }
 
-    pub fn uninstall(self) -> Result<(), InstallError> {
-        self.update_files(None, || {
-            remove_jsonc_container(
-                &self.config,
-                self.agent.label(),
-                is_managed,
-                "mcpServers",
-                true,
-            )
-        })
+    pub fn uninstall(self, plan: &mut FileUpdatePlan) -> Result<(), InstallError> {
+        self.plan_guidance(plan, None)?;
+        remove_jsonc_container(
+            plan,
+            &self.config,
+            self.agent.label(),
+            is_managed,
+            "mcpServers",
+            true,
+        )
     }
 
     fn server_config(
@@ -117,49 +111,32 @@ impl ManagedMcp {
         Ok(next)
     }
 
-    fn update_files(
+    pub(super) fn plan_guidance(
         &self,
+        plan: &mut FileUpdatePlan,
         block: Option<&str>,
-        write_config: impl FnOnce() -> Result<(), InstallError>,
     ) -> Result<(), InstallError> {
-        let path = resolve_atomic_target(&self.guidance, &mut HashSet::new())?;
-        let original = match fs::read_to_string(&path) {
-            Ok(source) => Some(source),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => None,
-            Err(err) => return Err(err.into()),
-        };
-        let source = original.as_deref().unwrap_or_default();
-        let next = self.updated_guidance(source, block).ok_or_else(|| {
+        let path = &self.guidance;
+        let source = plan.read(path, Kind::Guidance)?;
+        let next = self.updated_guidance(&source, block).ok_or_else(|| {
             InstallError::Message(format!(
                 "Unpaired zvec-grep guidance markers in {}",
                 path.display()
             ))
         })?;
-        if next == source {
-            return write_config();
-        }
-        atomic_write(&path, &next)?;
-        if let Err(err) = write_config() {
-            // Restore only our own write if another process edited the rules in the meantime.
-            if read_if_exists(&path)? == next {
-                match original {
-                    Some(original) => atomic_write(&path, &original)?,
-                    None => fs::remove_file(&path)?,
-                }
+        // Keep guidance private until the config succeeds. A failed config must never
+        // require restoring or deleting a path that an editor could have replaced.
+        if next != source {
+            if self.dedicated && next.is_empty() {
+                plan.delete_guidance(path)?;
+            } else {
+                plan.write(path, Kind::Guidance, next)?;
             }
-            return Err(err);
-        }
-        if self.dedicated
-            && next.is_empty()
-            && path == self.guidance
-            && read_if_exists(&path)?.is_empty()
-        {
-            fs::remove_file(path)?;
         }
         Ok(())
     }
 
-    fn updated_guidance(&self, source: &str, block: Option<&str>) -> Option<String> {
+    pub(super) fn updated_guidance(&self, source: &str, block: Option<&str>) -> Option<String> {
         let (bom, text) = source
             .strip_prefix('\u{feff}')
             .map_or(("", source), |s| ("\u{feff}", s));
