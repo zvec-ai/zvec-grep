@@ -265,13 +265,19 @@ impl WorkspaceIndexService {
                 device: Device::Auto,
             });
         }
-        // Only the local runtime may inherit llama.cpp context parallelism.
-        // In a mixed index the image model determines the shared batch setting.
+        // Keep llama.cpp context parallelism out of the other backend's batch
+        // settings. A local model resolves its own context limit at acquisition.
+        let text = collections.text.as_deref().expect("selected model");
         let batch_model = collections
             .image
-            .as_ref()
-            .or(collections.text.as_ref())
-            .expect("selected model");
+            .as_deref()
+            .filter(|reference| {
+                !matches!(
+                    crate::models::get_embedding_model_catalog_entry(reference),
+                    Some(crate::models::EmbeddingCatalogEntry::LlamaCpp(_))
+                )
+            })
+            .unwrap_or(text);
         options.embedding_concurrency =
             resolve_index_concurrency(batch_model, options.embedding_concurrency)
                 .map_err(ModelError::into_engine_error)?;
@@ -890,13 +896,12 @@ fn index_workspace_state(
         let settings = saved_embedding_config(layout, descriptor, options, model)?;
         configs.insert(model.model().reference(), settings);
     }
-    let descriptor = IndexDescriptor::with_routes(
+    let descriptor = IndexDescriptor::new(
         descriptor.fts(),
         configs,
         descriptor.embedding_routes().clone(),
         descriptor.default_embedding_model().clone(),
         descriptor.graph(),
-        descriptor.image_disabled(),
     )?;
     Workspace::new(
         source_root,
@@ -999,13 +1004,27 @@ fn saved_model_cache(
         })
 }
 
-/// Validate shared command-line overrides before prompting or acquiring a model.
-fn validate_image_destination(
+/// Shared options apply to the active collections, regardless of which model is the default.
+fn validate_destinations(
     options: &IndexOptions,
     text: Option<&str>,
-    image: &str,
+    image: Option<&str>,
 ) -> Result<(), EngineError> {
-    if text.is_some_and(|text| text != image && !text.starts_with("local/"))
+    // An unresolved automatic text choice is always local.
+    let remote = |model: &str| !model.starts_with("local/");
+    if options.device.is_some() && text.is_some_and(remote) && image.is_none_or(remote) {
+        return Err(EngineError::invalid_argument(
+            "device requires a local model",
+        ));
+    }
+    if options.endpoint.is_some() && !text.is_some_and(remote) && !image.is_some_and(remote) {
+        return Err(EngineError::invalid_argument(
+            "endpoint requires a remote model",
+        ));
+    }
+    if text.is_some_and(remote)
+        && image.is_some_and(remote)
+        && text != image
         && (options.endpoint.is_some()
             || options.api_key.is_some()
             || options.runtime_api_key.is_some())
@@ -1014,7 +1033,7 @@ fn validate_image_destination(
             "Configure credentials and endpoints per model when indexing with two remote models.",
         ));
     }
-    image_model(image).map(|_| ())
+    Ok(())
 }
 
 fn index_descriptor(
@@ -1035,14 +1054,6 @@ fn index_descriptor(
         ));
     }
     let text = collections.text.as_deref().expect("selected text model");
-    let local = text.starts_with("local/");
-    if (!local && options.device.is_some())
-        || (local && options.endpoint.is_some() && collections.image.is_none())
-    {
-        return Err(EngineError::invalid_argument(
-            "device requires a local model; endpoint requires a remote model",
-        ));
-    }
     let default = options
         .embedding
         .as_ref()
@@ -1073,14 +1084,7 @@ fn index_descriptor(
             );
         }
     }
-    let descriptor = IndexDescriptor::with_routes(
-        fts,
-        configs,
-        routes,
-        fallback,
-        graph,
-        collections.image_disabled,
-    )?;
+    let descriptor = IndexDescriptor::new(fts, configs, routes, fallback, graph)?;
     if descriptor.embedding_model_for(ContentKind::Text).is_none() {
         return Err(EngineError::unsupported(
             "text indexing requires a model that supports text content",
@@ -1428,7 +1432,6 @@ pub(crate) struct EffectiveModels {
     pub(crate) image: Option<String>,
     text_override: Option<String>,
     image_override: Option<String>,
-    image_disabled: bool,
 }
 
 pub(crate) fn effective_models(
@@ -1450,42 +1453,29 @@ pub(super) fn resolve_collections(
 ) -> Result<EffectiveModels, EngineError> {
     let saved = existing.and_then(|workspace| workspace.index().descriptor());
     let route = |kind, binding: Option<&str>| match binding {
-        Some("default" | "off") => None,
+        Some("default") => None,
         Some(reference) => Some(reference.to_owned()),
         None => saved
             .and_then(|index| index.embedding_routes().get(&kind))
             .map(|model| model.model().reference()),
     };
-    if options.text_embedding.as_deref() == Some("off") {
-        return Err(EngineError::invalid_argument(
-            "text indexing cannot be disabled",
-        ));
-    }
     let text_override = route(ContentKind::Text, options.text_embedding.as_deref());
     let image_override = route(ContentKind::Image, options.image_embedding.as_deref());
-    let image_disabled = options.image_embedding.as_deref().map_or_else(
-        || saved.is_some_and(IndexDescriptor::image_disabled),
-        |value| value == "off",
-    );
     let text = text_override.as_deref().or(default).map(str::to_owned);
-    let image = if image_disabled {
-        None
-    } else if let Some(reference) = &image_override {
+    let image = if let Some(reference) = &image_override {
+        image_model(reference)?;
         Some(reference.clone())
     } else {
         default
             .filter(|reference| image_catalog_info(reference).is_some())
             .map(str::to_owned)
     };
-    if let Some(reference) = &image {
-        validate_image_destination(options, text.as_deref(), reference)?;
-    }
+    validate_destinations(options, text.as_deref(), image.as_deref())?;
     Ok(EffectiveModels {
         text,
         image,
         text_override,
         image_override,
-        image_disabled,
     })
 }
 
@@ -1497,7 +1487,7 @@ fn image_catalog_info(reference: &str) -> Option<EmbeddingModelInfo> {
 
 fn image_model(reference: &str) -> Result<EmbeddingModelInfo, EngineError> {
     image_catalog_info(reference).ok_or_else(|| EngineError::invalid_argument(
-            "Image indexing requires an image-capable embedding model, e.g. qwen/qwen3-vl-embedding.",
+            "Image indexing requires an image-capable embedding model, e.g. local/embeddinggemma-2.",
         ))
 }
 
@@ -3064,21 +3054,67 @@ mod tests {
 
     #[test]
     fn explicit_text_model_cannot_enable_images_or_replace_the_default() {
-        let options = IndexOptions {
-            text_embedding: Some("qwen/qwen3-vl-embedding".into()),
-            ..IndexOptions::default()
-        };
-        let local = "local/potion-code-16m-v2";
-        let models = super::resolve_collections(None, &options, Some(local)).expect("text only");
-        assert_eq!(models.text, options.text_embedding);
-        assert_eq!(models.image, None);
-        let models = super::resolve_collections(None, &options, None).expect("automatic fallback");
-        assert_eq!(models.text, options.text_embedding);
-        assert_eq!(models.image, None);
+        for model in ["qwen/qwen3-vl-embedding", "local/embeddinggemma-2"] {
+            let options = IndexOptions {
+                text_embedding: Some(model.into()),
+                ..IndexOptions::default()
+            };
+            for default in [Some("local/potion-code-16m-v2"), None] {
+                let models =
+                    super::resolve_collections(None, &options, default).expect("text only");
+                assert_eq!(models.text, options.text_embedding);
+                assert_eq!(models.image, None);
+            }
+        }
     }
 
     #[tokio::test]
-    async fn image_binding_inherits_capabilities_and_persists_until_disabled_with_a_rebuild() {
+    async fn runtime_settings_follow_active_local_and_remote_collections() {
+        const LOCAL: &str = "local/embeddinggemma-2";
+        const REMOTE: &str = "qwen/text-embedding-v4";
+        let directory = tempdir().expect("workspace");
+        let root = directory.path();
+        let models = ModelRuntimeManager::new();
+        let service = WorkspaceIndexService::new();
+        let mut options = empty_index_options(root);
+        options.embedding.as_mut().expect("default").reference = LOCAL.into();
+        options.device = Some(Device::Cpu);
+        options.endpoint = Some("https://text.example.test/v1/embeddings".into());
+        assert!(
+            super::effective_models(None, &options).is_err(),
+            "no remote model"
+        );
+        // The default is remote but inactive. Only the text route may receive credentials.
+        let unused = "qwen/qwen3-vl-embedding";
+        options.embedding.as_mut().expect("default").reference = unused.into();
+        options.text_embedding = Some(REMOTE.into());
+        options.image_embedding = Some(LOCAL.into());
+        options.api_key = Some("text-secret".into());
+        service
+            .index(&models, options)
+            .await
+            .expect("remote text and local images");
+        let layout = WorkspaceLayout::new(root).expect("layout");
+        let saved = super::read_workspace_manifest(root, &layout)
+            .expect("manifest")
+            .expect("workspace");
+        let descriptor = saved.index().descriptor().expect("descriptor");
+        let fallback = descriptor.embedding_config(unused).expect("default");
+        assert!(fallback.api_key.is_none() && fallback.endpoint.is_none());
+        let local = descriptor.embedding_config(LOCAL).expect("local");
+        assert_eq!(local.device, Some(Device::Cpu));
+        assert!(local.api_key.is_none() && local.endpoint.is_none());
+        let remote = descriptor.embedding_config(REMOTE).expect("remote");
+        assert!(remote.device.is_none());
+        assert!(remote.api_key.is_some());
+        assert_eq!(
+            remote.endpoint.as_deref(),
+            Some("https://text.example.test/v1/embeddings")
+        );
+    }
+
+    #[tokio::test]
+    async fn image_override_persists_until_default_inheritance_is_restored() {
         const VL: &str = "qwen/qwen3-vl-embedding";
         let directory = tempdir().expect("workspace");
         let root = directory.path();
@@ -3092,28 +3128,25 @@ mod tests {
                 .expect("effective models")
                 .image
         };
-        let mut shared = options.clone();
-        shared.embedding.as_mut().expect("model").reference = VL.into();
-        shared.api_key = Some("test-credential".into());
-        shared.allow_remote = true;
-        let acquire = |options: &IndexOptions| {
-            super::acquire_index_models(
+        for model in [VL, "local/embeddinggemma-2"] {
+            let mut shared = options.clone();
+            shared.embedding.as_mut().expect("model").reference = model.into();
+            if model == VL {
+                shared.api_key = Some("test-credential".into());
+                shared.allow_remote = true;
+            }
+            let acquired = super::acquire_index_models(
                 &models,
                 None,
-                options,
-                &super::effective_models(None, options).expect("effective models"),
+                &shared,
+                &super::effective_models(None, &shared).expect("effective models"),
                 crate::domain::FtsConfig::default(),
                 false,
             )
-            .expect("embedding metadata")
-        };
-        shared.image_embedding = Some("off".into());
-        let text_only = acquire(&shared);
-        assert_eq!(text_only.descriptor.content_indexes().len(), 1);
-        shared.image_embedding = None;
-        let both = acquire(&shared);
-        assert_eq!(both.descriptor.content_indexes().len(), 2);
-        assert_eq!(both.runtimes.len(), 1);
+            .expect("embedding metadata");
+            assert_eq!(acquired.descriptor.content_indexes().len(), 2);
+            assert_eq!(acquired.runtimes.len(), 1);
+        }
         options.image_embedding = Some("local/potion-code-16m-v2".into());
         let error = service
             .index(&models, options.clone())
@@ -3136,7 +3169,7 @@ mod tests {
             assert_eq!(binding().as_deref(), Some(VL));
         }
         options.rebuild = false;
-        options.image_embedding = Some("off".into());
+        options.image_embedding = Some("default".into());
         let error = service
             .index(&models, options.clone())
             .await
@@ -3147,7 +3180,7 @@ mod tests {
         service
             .index(&models, options)
             .await
-            .expect("disable image indexing");
+            .expect("return to text-only default");
         assert_eq!(binding(), None);
     }
 

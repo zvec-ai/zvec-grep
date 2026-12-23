@@ -172,14 +172,16 @@ fn check_image_watch_repair(refresh: &str) -> Result<(), Box<dyn Error>> {
         Ok(output)
     };
     run(GRANT)?;
+    // Keep the effective text model fixed while the default adds and removes images.
+    let text_only = "local/potion-code-16m-v2";
     run(&[
         "--index",
         "--mode",
         "direct",
         "--embedding",
-        MODEL,
+        text_only,
         "--embedding",
-        "image=off",
+        "text=qwen/qwen3-vl-embedding",
         "--endpoint",
         &endpoint,
     ])?;
@@ -226,7 +228,7 @@ fn check_image_watch_repair(refresh: &str) -> Result<(), Box<dyn Error>> {
         Ok(())
     };
     assert_eq!(check("wait")?.stderr, b"status: fresh\n");
-    rebuild_and_refresh("image=default")?;
+    rebuild_and_refresh(MODEL)?;
 
     // Only the replacement watcher can submit this image before the next query.
     let before = backend.requests.load(Ordering::SeqCst);
@@ -248,7 +250,7 @@ fn check_image_watch_repair(refresh: &str) -> Result<(), Box<dyn Error>> {
         "{result:?}"
     );
     wait_until_fresh()?;
-    rebuild_and_refresh("image=off")?;
+    rebuild_and_refresh(text_only)?;
     assert_command_success(&guard.stop()?);
     Ok(())
 }
@@ -326,6 +328,60 @@ fn check_mcp_inputs(port: u16, root: &Path) -> Result<(), Box<dyn Error>> {
         );
         assert!(!text.contains(ENCODED));
     }
+    Ok(())
+}
+
+#[test]
+fn remote_text_and_local_images_only_prepare_the_used_model() -> Result<(), Box<dyn Error>> {
+    let _permit = server_test_permit();
+    let binary = PathBuf::from(env!("CARGO_BIN_EXE_zg"));
+    let home = TempDir::new()?;
+    let workspace = TempDir::new()?;
+    let root = workspace.path();
+    let cache = TempDir::new()?;
+    let backend = embeddings()?;
+    let endpoint = format!("http://{}/mock", backend.address);
+    std::fs::write(root.join("report.rs"), "fn orchard() {}")?;
+    let configure = |command: &mut Command| {
+        isolate(command, root, home.path());
+        command.env_remove("ZVEC_GREP_API_KEY");
+    };
+    let (mut guard, _) = start_server(&binary, &home, "full", None, configure)?;
+    for mode in ["direct", "server"] {
+        let run = |args: &[&str]| -> std::io::Result<Output> {
+            let mut command = Command::new(&binary);
+            configure(&mut command);
+            command
+                .args(["--mode", mode, "--allow-remote"])
+                .args(args)
+                .output()
+        };
+        let before = backend.requests.load(Ordering::SeqCst);
+        assert_command_success(&run(&[
+            "--index",
+            "--rebuild",
+            "--embedding",
+            "local/embeddinggemma-2",
+            "--embedding",
+            "text=qwen/text-embedding-v4",
+            "--device",
+            "cpu",
+            "--model-cache",
+            cache.path().to_str().expect("cache path"),
+            "--endpoint",
+            &endpoint,
+            "--api-key",
+            "fixture",
+        ])?);
+        assert!(root.join(".zvec-grep/index/image").is_dir());
+        // A text-only search must use the saved remote settings and leave the local cache empty.
+        let result = run(&["--vector", "orchard", "--kind", "text", "--refresh", "off"])?;
+        assert_command_success(&result);
+        assert!(String::from_utf8_lossy(&result.stdout).contains("report.rs"));
+        assert_eq!(backend.requests.load(Ordering::SeqCst), before + 2);
+        assert!(cache.path().read_dir()?.next().is_none());
+    }
+    assert_command_success(&guard.stop()?);
     Ok(())
 }
 

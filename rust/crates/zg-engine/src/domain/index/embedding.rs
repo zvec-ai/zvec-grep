@@ -14,11 +14,6 @@ impl IndexDescriptor {
     }
 
     pub(super) fn validate_embedding_config(&self) -> EngineResult<()> {
-        if self.image_disabled && self.embedding_routes.contains_key(&ContentKind::Image) {
-            return Err(EngineError::invalid_argument(
-                "disabled image collection cannot have an embedding override",
-            ));
-        }
         for (kind, embedding) in &self.embedding_routes {
             if *kind == ContentKind::Code {
                 return Err(EngineError::invalid_argument(

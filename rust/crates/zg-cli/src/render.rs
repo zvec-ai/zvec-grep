@@ -671,8 +671,7 @@ saved analysis; use --rebuild --fts-lang <name> to apply an updated preset.
 Embedding options:
   --embedding <model>               Default model for all supported collections
   --embedding text=<model|default>  Override the shared text and code model
-  --embedding image=<model|default|off>
-                                     Override the image model or disable images
+  --embedding image=<model|default> Override the image model
   --api-key <key>                   Embedding provider API key
   --endpoint <url>                  Embedding provider endpoint
   --model-cache <path>              Local model cache directory
@@ -738,11 +737,11 @@ or cancel. Non-interactive uploads require --allow-remote or a workspace grant.
 
 Workspaces are identified by their root paths; different roots may share a directory name.
 
-Text and code share the text collection. A default model that supports images,
-such as qwen/qwen3-vl-embedding, also indexes images in a separate collection.
-Repeat --embedding to override either collection. Omitted overrides stay saved.
-Use text=default or image=default to inherit the default model again, or
-image=off to skip images. Enabling or disabling image indexing requires --rebuild.
+Text and code share the text collection. A multimodal default such as
+local/embeddinggemma-2 or qwen/qwen3-vl-embedding also indexes images in a
+separate collection. Repeat --embedding to override either collection.
+Omitted overrides stay saved. Use text=default or image=default to inherit
+the default model again. Adding or removing a collection requires --rebuild.
 Remote image embedding sends the image file to the provider. Configure credentials
 and endpoints per model when using two different remote models.
 For a new index, zg --index uses --embedding, then ZVEC_GREP_EMBEDDING, then
@@ -813,7 +812,7 @@ Remote models support --endpoint; local models support --device. At least one
 model option is required. --default may be used alone or with a runtime option.
 The default model applies to text and code, and to images if supported.
 Override individual collections with zg --index --embedding text=<model>
-or --embedding image=<model>. Use --embedding image=off to skip images.
+or --embedding image=<model>. Use default as the value to resume inheritance.
 
 FTS options:
   --fts-lang <name>                  Built-in language or user-defined preset; list with fts langs
@@ -981,7 +980,7 @@ Supported embedding models:
   local/all-minilm-l6-v2              local    text         384     256  transformers
   local/bekko-256-int8                local    text         256   32768  bekko
   local/bge-small-en-v1.5             local    text         384     512  transformers
-  local/embeddinggemma-2              local    text         768    8192  llama-cpp
+  local/embeddinggemma-2              local    text,image   768    8192  llama-cpp
   local/embeddinggemma-300m           local    text         768    2048  llama-cpp
   local/gte-modernbert-base           local    text         768    8192  transformers
   local/jina-embeddings-v2-base-code  local    text         768    8192  transformers
@@ -996,10 +995,12 @@ Supported embedding models:
   qwen/qwen3.7-text-embedding-flash   remote   text        1024  128000  qwen
   qwen/text-embedding-v4              remote   text        1024    8192  qwen
 
-Local models are downloaded to the model cache on first use. Remote models
-require provider credentials plus --allow-remote or a Workspace authorization.
-Use --embedding qwen/qwen3-vl-embedding for text, code and images, or
---embedding image=qwen/qwen3-vl-embedding to set just the image model.
+Local models are downloaded to the model cache on first use.
+Use --embedding local/embeddinggemma-2 for text, code and images, or
+--embedding image=local/embeddinggemma-2 to set just the image model.
+The first image input downloads about 555 MB of additional vision weights.
+Remote models require provider credentials and either --allow-remote or
+workspace authorization.
 
 Existing indexes keep their stored models. See zg --help environment for
 new-index model selection and runtime precedence.";

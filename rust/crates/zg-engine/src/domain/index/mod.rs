@@ -99,13 +99,10 @@ pub(crate) struct IndexDescriptor {
     embedding_configs: BTreeMap<String, ModelConfig<EncryptedApiKey>>,
     embedding_routes: BTreeMap<ContentKind, EmbeddingModelInfo>,
     default_embedding_model: EmbeddingModelInfo,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    image_disabled: bool,
     graph: bool,
 }
 
 impl IndexDescriptor {
-    #[cfg(test)]
     pub(crate) fn new(
         fts: FtsConfig,
         embedding_configs: BTreeMap<String, ModelConfig<EncryptedApiKey>>,
@@ -113,31 +110,12 @@ impl IndexDescriptor {
         default_embedding_model: EmbeddingModelInfo,
         graph: bool,
     ) -> EngineResult<Self> {
-        Self::with_routes(
-            fts,
-            embedding_configs,
-            embedding_routes,
-            default_embedding_model,
-            graph,
-            false,
-        )
-    }
-
-    pub(crate) fn with_routes(
-        fts: FtsConfig,
-        embedding_configs: BTreeMap<String, ModelConfig<EncryptedApiKey>>,
-        embedding_routes: BTreeMap<ContentKind, EmbeddingModelInfo>,
-        default_embedding_model: EmbeddingModelInfo,
-        graph: bool,
-        image_disabled: bool,
-    ) -> EngineResult<Self> {
         fts.validate()?;
         let descriptor = Self {
             fts,
             embedding_configs,
             embedding_routes,
             default_embedding_model,
-            image_disabled,
             graph,
         };
         descriptor.validate_embedding_config()?;
@@ -167,10 +145,6 @@ impl IndexDescriptor {
         &self.embedding_routes
     }
 
-    pub(crate) fn image_disabled(&self) -> bool {
-        self.image_disabled
-    }
-
     pub(crate) fn text_embedding_model(&self) -> &EmbeddingModelInfo {
         self.embedding_routes
             .get(&ContentKind::Text)
@@ -180,7 +154,6 @@ impl IndexDescriptor {
     pub(crate) fn embedding_model_for(&self, kind: ContentKind) -> Option<&EmbeddingModelInfo> {
         let model = match kind {
             ContentKind::Text | ContentKind::Code => self.text_embedding_model(),
-            ContentKind::Image if self.image_disabled => return None,
             ContentKind::Image => self
                 .embedding_routes
                 .get(&kind)
@@ -247,19 +220,16 @@ impl<'de> Deserialize<'de> for IndexDescriptor {
             #[serde(default, deserialize_with = "deserialize_embedding_map")]
             embedding_routes: BTreeMap<ContentKind, EmbeddingModelInfo>,
             default_embedding_model: EmbeddingModelInfo,
-            #[serde(default)]
-            image_disabled: bool,
             graph: bool,
         }
 
         let fields = Fields::deserialize(deserializer)?;
-        Self::with_routes(
+        Self::new(
             fields.fts,
             fields.embedding_configs,
             fields.embedding_routes,
             fields.default_embedding_model,
             fields.graph,
-            fields.image_disabled,
         )
         .map_err(serde::de::Error::custom)
     }
@@ -325,11 +295,13 @@ mod tests {
             index.embedding_model_for(Text)
         );
 
-        index.image_disabled = true;
-        assert_eq!(index.content_indexes().len(), 1);
+        pinned.embedding_routes.remove(&Image);
+        assert_eq!(pinned.content_indexes().len(), 1);
+        assert_eq!(
+            pinned.embedding_model_for(Code),
+            index.embedding_model_for(Text)
+        );
         assert!(index.ensure_index_compatible(&pinned).is_err());
-        pinned.image_disabled = true;
-        assert!(pinned.validate_embedding_config().is_err());
         index
             .embedding_routes
             .insert(Code, index.default_embedding_model.clone());

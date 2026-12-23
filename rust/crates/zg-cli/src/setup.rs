@@ -46,9 +46,13 @@ pub fn missing_image_index_error(request: &ContextOptions, root: &Path) -> Optio
         return None;
     }
     let model = match request.target_kinds.as_slice() {
-        [CollectionKind::Text] => "text=qwen/qwen3-vl-embedding --embedding image=off",
-        [_, _] if request.query_image.is_some() => "qwen/qwen3-vl-embedding",
-        _ => "local/potion-code-16m-v2 --embedding image=qwen/qwen3-vl-embedding",
+        [CollectionKind::Text] => {
+            "local/potion-code-16m-v2 --embedding text=local/embeddinggemma-2"
+        }
+        [CollectionKind::Image] => {
+            "local/potion-code-16m-v2 --embedding image=local/embeddinggemma-2"
+        }
+        _ => "local/embeddinggemma-2",
     };
     Some(EngineError::not_found(format!(
         "No index found in {}. To enable image search, first index this workspace with an image-capable model, e.g. `zg --index --embedding {model}`.",
@@ -582,6 +586,9 @@ impl ModelSelection {
             }
             .to_owned()
         };
+        if model.reference == "local/embeddinggemma-2" {
+            status.push_str(" + 555 MB on first image");
+        }
         if let Some(selection) = &self.setup.selection {
             if selection
                 .analysis
@@ -853,17 +860,31 @@ mod tests {
                 .expect("image model guidance")
                 .to_string()
         };
-        assert!(command(&request).contains(
-            "--embedding local/potion-code-16m-v2 --embedding image=qwen/qwen3-vl-embedding"
-        ));
+        assert!(command(&request).contains("--embedding local/embeddinggemma-2"));
         request.target_kinds = vec![CollectionKind::Text];
-        assert!(
-            command(&request)
-                .contains("--embedding text=qwen/qwen3-vl-embedding --embedding image=off")
-        );
+        assert!(command(&request).contains(
+            "--embedding local/potion-code-16m-v2 --embedding text=local/embeddinggemma-2"
+        ));
         request.target_kinds.push(CollectionKind::Image);
-        assert!(command(&request).contains("--embedding qwen/qwen3-vl-embedding"));
-        assert!(!command(&request).contains("image="));
+        assert!(command(&request).contains("--embedding local/embeddinggemma-2"));
+        request.query_image = None;
+        request.target_kinds = vec![CollectionKind::Image];
+        assert!(command(&request).contains(
+            "--embedding local/potion-code-16m-v2 --embedding image=local/embeddinggemma-2"
+        ));
+    }
+
+    #[test]
+    fn model_picker_distinguishes_the_on_demand_vision_download() {
+        let mut setup = setup();
+        setup.models[0].reference = "local/embeddinggemma-2".into();
+        let picker = ModelSelection::new(&setup);
+        assert!(
+            picker
+                .model_status(&setup.models[0])
+                .contains("555 MB on first image")
+        );
+        assert!(!picker.model_status(&setup.models[1]).contains("image"));
     }
 
     #[test]

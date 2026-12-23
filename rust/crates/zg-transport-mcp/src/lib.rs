@@ -125,7 +125,7 @@ pub const FULL_INSTRUCTIONS: &str = concat!(
     "- Use returned search evidence without a status preflight; call zvec_grep_index_status only for a missing index, failed or cancelled indexing, diagnostics, or explicit progress monitoring.\n",
     "- Use sufficient returned evidence immediately; do not call status merely because the index may refresh in the background.\n",
     "- Call zvec_grep_index only when persistent indexing or index deletion is explicitly requested. Never silently create, rebuild, or drop an index.\n",
-    "- Use a user-selected embedding or a known default. A multimodal default indexes text, code and images. Override individual collections with embeddingRoutes.text or embeddingRoutes.image. Use \"off\" for images to skip them, or \"default\" to restore inheritance.\n",
+    "- Use a user-selected embedding or a known default. A multimodal default indexes text, code and images. Override individual collections with embeddingRoutes.text or embeddingRoutes.image. Use \"default\" to restore inheritance.\n",
     "- zvec_grep_index wait defaults to false; poll zvec_grep_index_status for background progress and set wait to true only when completion is required before continuing.\n",
     "- Use zvec_grep_index with drop: true, or zvec_grep_index_drop, only when index deletion is explicitly requested.\n",
     "- Call zvec_grep_server_status only for daemon diagnostics, not before ordinary searches.",
@@ -1062,7 +1062,7 @@ pub struct EmbeddingRoutesInput {
     /// Override the shared text and code model. Use "default" to inherit again.
     #[schemars(length(min = 1, max = 256), extend("type" = "string"))]
     pub text: Option<String>,
-    /// Override the image model. Use "default" to inherit again or "off" to disable images.
+    /// Override the image model. Use "default" to inherit again.
     #[schemars(length(min = 1, max = 256), extend("type" = "string"))]
     pub image: Option<String>,
 }
@@ -1104,7 +1104,7 @@ pub struct IndexInput {
     #[schemars(extend("type" = "boolean"))]
     pub drop: Option<bool>,
     /// Override individual collections. Omitted keys keep their saved settings.
-    /// Changing an indexed model or enabling or disabling images requires rebuild.
+    /// Changing the effective model or adding or removing a collection requires rebuild.
     pub embedding_routes: Option<EmbeddingRoutesInput>,
     /// Default model for text and code, and for images when the model supports them.
     #[schemars(length(min = 1, max = 256))]
@@ -1872,9 +1872,6 @@ impl EmbeddingRoutesInput {
                     return Err(format!("embeddingRoutes.{key} expects a model name"));
                 }
             }
-        }
-        if self.text.as_deref() == Some("off") {
-            return Err("embeddingRoutes.text expects a model name or default".to_owned());
         }
         Ok(self)
     }
@@ -3986,7 +3983,11 @@ mod tests {
                 Some("qwen/qwen3-vl-embedding"),
                 None,
             ),
-            (serde_json::json!({"image":"off"}), None, Some("off")),
+            (
+                serde_json::json!({"image":"local/embeddinggemma-2"}),
+                None,
+                Some("local/embeddinggemma-2"),
+            ),
             (
                 serde_json::json!({"text":"default","image":"default"}),
                 Some("default"),
@@ -4002,9 +4003,9 @@ mod tests {
         }
         for invalid in [
             serde_json::json!({}),
-            serde_json::json!({"text":"off"}),
+            serde_json::json!({"image":""}),
             serde_json::json!({"text":"  "}),
-            serde_json::json!({"image":"image=off"}),
+            serde_json::json!({"image":"image=default"}),
         ] {
             assert!(request(invalid).is_err());
         }

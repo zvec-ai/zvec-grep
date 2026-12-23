@@ -134,7 +134,12 @@ automatic local models index only text and code.
 On a new workspace, use a single model for both collections or override one.
 
 ```sh
-# Share a multimodal model
+# Index and search entirely on device
+zg --index --embedding local/embeddinggemma-2
+zg "red bicycle" --kind image
+zg --input bike.jpg --kind text --category code
+
+# Share a remote multimodal model
 zg --index --embedding qwen/qwen3-vl-embedding
 
 # Keep text and code local
@@ -144,11 +149,17 @@ zg --index --embedding qwen/qwen3-vl-embedding --embedding text=local/potion-cod
 zg --index --embedding local/potion-code-16m-v2 --embedding image=qwen/qwen3-vl-embedding
 ```
 
+EmbeddingGemma 2 uses the same local model for text, code and images.
+Its first text or code input needs only the base weights (310 MB).
+The first image input downloads an additional 555 MB of vision weights.
+After that, both indexing and search work offline.
+
 Overrides persist when omitted. Use `--embedding text=default` or
-`--embedding image=default` to resume inheritance. Use `--embedding image=off`
-to keep images disabled. Changing the effective model of a collection,
-enabling or disabling images, or changing the index format requires
-`zg --index --rebuild`.
+`--embedding image=default` to resume inheritance. With a text-only default,
+`--embedding text=local/embeddinggemma-2` lets you search documents and code
+by image without indexing image files. Changing a collection's effective
+model, adding or removing a collection, or changing the index format
+requires `zg --index --rebuild`.
 
 The index retains the original bytes of static PNG, JPEG and WebP files,
 including embedded metadata. Limits are 10 MiB, 40 megapixels and 16,384
@@ -161,9 +172,11 @@ timestamp change alone can mark a hit as possibly stale.
 
 Use `zg "red bicycle" --kind image` to search by description or
 `zg --input bike.jpg` to search by example. Without `--kind`, vector queries
-go to every compatible collection, which can send text to a remote image model.
-A shared model produces one ranking. Different models have separate rankings
-and limits. Full-text search uses only `text`.
+go to every compatible collection. A remote image model can receive text
+queries, and a remote multimodal text model can receive reference images.
+Use `--kind` to select the local collection and `--refresh off` to avoid
+remote indexing during search. A shared model produces one ranking. Different
+models have separate rankings and limits. Full-text search uses only `text`.
 
 Local models may require an initial download. Remote models require authorization.
 

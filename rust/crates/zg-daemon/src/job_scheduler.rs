@@ -2284,7 +2284,6 @@ mod tests {
             (Some("default"), None),
             (None, Some(model)),
             (None, Some("default")),
-            (None, Some("off")),
         ] {
             let update = IndexOptions {
                 text_embedding: text.map(str::to_owned),

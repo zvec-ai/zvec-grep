@@ -983,19 +983,21 @@ mod tests {
 
     impl FixtureModel {
         fn new() -> Self {
+            Self::with_kinds(
+                "fixture",
+                [ContentKind::Text, ContentKind::Code, ContentKind::Image],
+            )
+        }
+
+        fn text_only() -> Self {
+            Self::with_kinds("prose", [ContentKind::Text, ContentKind::Code])
+        }
+
+        fn with_kinds(name: &str, kinds: impl IntoIterator<Item = ContentKind>) -> Self {
             Self {
                 info: EmbeddingModelInfo::new(
-                    crate::domain::model::ModelInfo::new(
-                        "local".to_owned(),
-                        "fixture".to_owned(),
-                        [
-                            crate::domain::ContentKind::Text,
-                            crate::domain::ContentKind::Code,
-                            crate::domain::ContentKind::Image,
-                        ],
-                        8,
-                    )
-                    .expect("valid model metadata"),
+                    crate::domain::model::ModelInfo::new("local", name, kinds, 8)
+                        .expect("valid model metadata"),
                     2,
                     EmbeddingMetric::Cosine,
                     None,
@@ -1227,13 +1229,12 @@ mod tests {
             .map(|model| (ContentKind::Image, model.info.clone()))
             .into_iter()
             .collect();
-        let descriptor = IndexDescriptor::with_routes(
+        let descriptor = IndexDescriptor::new(
             FtsConfig::default(),
             std::collections::BTreeMap::new(),
             routes,
             text.info.clone(),
             false,
-            image.is_none(),
         )
         .expect("routes");
         Workspace::new(
@@ -1623,11 +1624,7 @@ mod tests {
     async fn different_models_get_independent_limits_and_compatible_inputs_only() {
         use crate::api::context::{ContextOptions, options::QueryImage};
         let dir = tempfile::tempdir().expect("workspace");
-        let mut text = FixtureModel::new();
-        let mut descriptor = serde_json::to_value(&text.info).expect("metadata");
-        descriptor["model"]["name"] = "prose".into();
-        descriptor["model"]["contentKinds"] = serde_json::json!(["text", "code"]);
-        text.info = serde_json::from_value(descriptor).expect("text model");
+        let text = FixtureModel::text_only();
         let image = FixtureModel::new();
         let workspace = routed_workspace(dir.path(), &text, Some(&image));
         let (storage, data) = image_storage();
@@ -1674,7 +1671,7 @@ mod tests {
             target_kinds: vec![CollectionKind::Image],
             ..Default::default()
         };
-        let workspace = routed_workspace(dir.path(), &model, None);
+        let workspace = routed_workspace(dir.path(), &FixtureModel::text_only(), None);
         assert!(
             query_targets(
                 workspace.index().descriptor().expect("index"),

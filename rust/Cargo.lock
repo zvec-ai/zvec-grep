@@ -6888,8 +6888,14 @@ dependencies = [
 name = "zg-llama-native"
 version = "0.3.1"
 dependencies = [
+ "cc",
+ "flate2",
  "libloading 0.8.9",
+ "llama-cpp-2",
  "llama-cpp-sys-2",
+ "serde_json",
+ "sha2 0.10.9",
+ "tar",
  "tempfile",
 ]
 

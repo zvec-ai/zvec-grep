@@ -69,7 +69,7 @@ pub mod options {
         /// Omitting a collection setting preserves the saved choice.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub text_embedding: Option<String>,
-        /// Override for images. `off` disables images and `default` restores inheritance.
+        /// Override for images. `default` restores inheritance.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub image_embedding: Option<String>,
         /// Caller-resolved default. An explicit or saved model takes precedence,

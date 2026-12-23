@@ -1018,7 +1018,7 @@ async fn text_override_can_rejoin_the_vision_default_after_reopening() -> TestRe
 }
 
 #[tokio::test]
-async fn image_opt_out_persists_until_default_inheritance_is_restored() -> TestResult {
+async fn multimodal_text_override_indexes_images_only_after_becoming_default() -> TestResult {
     use zg_engine::authorization::index_authorizations;
 
     let temporary = tempdir()?;
@@ -1026,13 +1026,14 @@ async fn image_opt_out_persists_until_default_inheritance_is_restored() -> TestR
     let server = EmbeddingServer::start()?;
     image::RgbImage::new(2, 2).save(root.join("diagram.png"))?;
     let engine = ZvecGrep::new();
-    let disabled = IndexOptions {
-        image_embedding: Some("off".into()),
+    let vision = "qwen/qwen3-vl-embedding";
+    let text_only = IndexOptions {
+        text_embedding: Some(vision.into()),
         allow_remote: false,
-        ..qwen_index_options(root, &server, "qwen/qwen3-vl-embedding")
+        ..qwen_index_options(root, &server, "local/potion-code-16m-v2")
     };
-    assert!(index_authorizations(&disabled)?.is_empty());
-    let indexed = engine.index(disabled).await?;
+    assert!(index_authorizations(&text_only)?.is_empty());
+    let indexed = engine.index(text_only).await?;
     assert_eq!((indexed.files_added, indexed.files_failed), (0, 0));
     engine.close();
 
@@ -1054,15 +1055,15 @@ async fn image_opt_out_persists_until_default_inheritance_is_restored() -> TestR
     assert!(!path.exists());
     assert_eq!(server.requests.load(Ordering::Acquire), 0);
 
-    let mut restore = IndexOptions {
-        image_embedding: Some("default".into()),
+    let mut shared = IndexOptions {
+        embedding: qwen_index_options(root, &server, vision).embedding,
         rebuild: true,
         ..refresh.clone()
     };
-    restore.authorized_remote = index_authorizations(&restore)?;
-    assert_eq!(restore.authorized_remote.len(), 1);
-    assert!(restore.authorized_remote[0].images);
-    let rebuilt = engine.index(restore).await?;
+    shared.authorized_remote = index_authorizations(&shared)?;
+    assert_eq!(shared.authorized_remote.len(), 1);
+    assert!(shared.authorized_remote[0].images);
+    let rebuilt = engine.index(shared).await?;
     assert_eq!((rebuilt.files_added, rebuilt.files_failed), (1, 0));
     assert_eq!(native_documents(&path)?.len(), 1);
     assert_eq!(server.multimodal_inputs.load(Ordering::Acquire), 1);

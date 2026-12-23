@@ -1690,11 +1690,11 @@ fn embedding_models(values: Vec<String>) -> Result<EmbeddingModels, CliError> {
     for value in values {
         let (target, model) = match value.split_once('=') {
             None => (&mut models.default, value.as_str()),
-            Some(("text", model)) if model.trim() != "off" => (&mut models.text, model),
+            Some(("text", model)) => (&mut models.text, model),
             Some(("image", model)) => (&mut models.image, model),
             Some(_) => {
                 return Err(CliError::InvalidEmbedding(
-                    "expected MODEL, text=MODEL|default or image=MODEL|default|off".into(),
+                    "expected MODEL, text=MODEL|default or image=MODEL|default".into(),
                 ));
             }
         };
@@ -3258,9 +3258,9 @@ mod tests {
         for models in [
             ["one", "two"],
             ["text=one", "text=default"],
-            ["image=one", "image=off"],
+            ["image=one", "image=default"],
             ["one", "code=two"],
-            ["one", "text=off"],
+            ["one", "text=one=two"],
             ["one", "text="],
             ["one", "image="],
         ] {
@@ -3713,7 +3713,13 @@ mod tests {
             parse("image=default").image_embedding.as_deref(),
             Some("default")
         );
-        assert_eq!(parse("image=off").image_embedding.as_deref(), Some("off"));
+        let image = parse("image=local/embeddinggemma-2");
+        assert!(image.embedding.is_none());
+        assert!(image.text_embedding.is_none());
+        assert_eq!(
+            image.image_embedding.as_deref(),
+            Some("local/embeddinggemma-2")
+        );
     }
 
     #[test]

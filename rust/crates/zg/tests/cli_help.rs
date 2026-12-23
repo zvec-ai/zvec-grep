@@ -118,10 +118,13 @@ fn rg_help_is_provided_by_the_embedded_ripgrep() {
 fn models_help_uses_the_rust_transformers_backend_name() {
     let help = stdout(&["--help", "models"]);
     assert!(help.contains("local/all-minilm-l6-v2"));
-    assert!(
-        help.lines()
-            .any(|line| line.contains("qwen/qwen3-vl-embedding") && line.contains("text,image"))
-    );
+    for model in ["local/embeddinggemma-2", "qwen/qwen3-vl-embedding"] {
+        assert!(
+            help.lines()
+                .any(|line| line.contains(model) && line.contains("text,image"))
+        );
+    }
+    assert!(help.contains("555 MB of additional vision weights"));
     assert!(help.contains("  transformers\n"));
     assert!(!help.contains("transformers-js"));
 }
@@ -146,8 +149,8 @@ fn index_help_distinguishes_explicit_indexing_from_automatic_search_indexing() {
     let help = stdout(&["--help", "index"]);
     for option in [
         "text=<model|default>",
-        "image=<model|default|off>",
-        "image=off",
+        "image=<model|default>",
+        "local/embeddinggemma-2",
     ] {
         assert!(help.contains(option), "{help}");
     }
