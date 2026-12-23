@@ -188,13 +188,21 @@ pub(super) fn call(node: Node<'_>, owner: usize, source: &[u8], ctx: &mut WalkCo
     );
 }
 
-fn property_type(node: Node<'_>, source: &[u8]) -> Option<String> {
+fn property_type(node: Node<'_>, source: &[u8], ctx: &WalkContext) -> Option<String> {
     let variable = child(node, "variable_declaration")?;
     if has_token(variable, ":") {
         return type_name(variable, source);
     }
     let initializer = child(node, "call_expression")?;
     let ty = path(call_target(initializer)?, source)?;
+    // Check the initializer itself. A later binding at the use site cannot
+    // change whether this call invoked a local value or a constructor.
+    if ctx
+        .assignment_scope_end(&ty, initializer.start_byte())
+        .is_some()
+    {
+        return None;
+    }
     // A factory result has no syntactic type. Keep a constructor spelling
     // distinct until the resolver can check the actual declaration.
     Some(format!("{ty}()"))
@@ -256,7 +264,7 @@ fn declaration(root: Node<'_>, owner: usize, source: &[u8], ctx: &mut WalkContex
     // A subclass can use this property from a different file. Resolve the
     // type with the property's imports, including constructor properties.
     let value_type = match root.kind() {
-        "property_declaration" => property_type(root, source),
+        "property_declaration" => property_type(root, source, ctx),
         "class_parameter" => type_name(root, source),
         _ => None,
     };
@@ -299,14 +307,36 @@ fn constructor_parameter(
             if member.kind() == "anonymous_initializer"
                 || (member.kind() == "property_declaration" && has_token(member, "="))
             {
-                let end = member
+                let accessor = member
                     .named_children(&mut member.walk())
-                    .find(|n| matches!(n.kind(), "getter" | "setter"))
-                    .map_or(member.end_position(), |accessor| accessor.start_position());
-                ctx.add_scoped_binding(owner, name, ty, point(member.start_position()), point(end));
+                    .find(|n| matches!(n.kind(), "getter" | "setter"));
+                let end = point(accessor.map_or(member.end_position(), |n| n.start_position()));
+                let end_byte = accessor.map_or(member.end_byte(), |n| n.start_byte());
+                ctx.register_binding_scope(name, member.start_byte()..end_byte, Some(end));
+                ctx.add_scoped_binding(owner, name, ty, point(member.start_position()), end);
             }
         }
     }
+}
+
+// Keep the same lexical range for initializer lookup during extraction and
+// for call resolution after reopening the index.
+fn scoped_binding(
+    node: Node<'_>,
+    scope: Node<'_>,
+    owner: usize,
+    name: &str,
+    ty: &str,
+    ctx: &mut WalkContext,
+) {
+    let (byte, start) = if node.kind() == "property_declaration" {
+        (node.end_byte(), node.end_position())
+    } else {
+        (node.start_byte(), node.start_position())
+    };
+    let end = point(scope.end_position());
+    ctx.register_binding_scope(name, byte..scope.end_byte(), Some(end));
+    ctx.add_scoped_binding(owner, name, ty, point(start), end);
 }
 
 fn property_binding(
@@ -320,7 +350,7 @@ fn property_binding(
         return;
     };
     let name = identifier(id, source);
-    let ty = property_type(node, source);
+    let ty = property_type(node, source, ctx);
     let ty = ty.as_deref().unwrap_or("?");
     if let Some((line, column)) = member_start {
         let bound = if child(node, "object_literal").is_some() {
@@ -330,13 +360,7 @@ fn property_binding(
         };
         ctx.add_declare_binding(owner, name, bound, line, column, None);
     } else if let Some(scope) = local_scope(node) {
-        ctx.add_scoped_binding(
-            owner,
-            name,
-            ty,
-            point(node.end_position()),
-            point(scope.end_position()),
-        );
+        scoped_binding(node, scope, owner, name, ty, ctx);
     }
 }
 
@@ -358,13 +382,7 @@ pub(super) fn bindings(
         match node.kind() {
             "lambda_literal" if !has_token(node, "->") => {
                 // The lambda's implicit parameter may hide an outer `it`.
-                ctx.add_scoped_binding(
-                    owner,
-                    "it",
-                    "?",
-                    point(node.start_position()),
-                    point(node.end_position()),
-                );
+                scoped_binding(node, node, owner, "it", "?", ctx);
             }
             "parameter" | "class_parameter" | "catch_block" | "variable_declaration"
                 if node.kind() != "variable_declaration"
@@ -377,6 +395,11 @@ pub(super) fn bindings(
                     let ty = type_name(node, source);
                     let ty = ty.as_deref().unwrap_or("?");
                     if node.kind() == "class_parameter" && nested_entity {
+                        ctx.register_binding_scope(
+                            name,
+                            root.byte_range(),
+                            Some(point(root.end_position())),
+                        );
                         declare(ctx, name, ty);
                     } else if node.kind() == "class_parameter" && root.kind() == "class_declaration"
                     {
@@ -385,15 +408,11 @@ pub(super) fn bindings(
                         let scope = if node.kind() == "catch_block" {
                             node
                         } else {
-                            local_scope(node).unwrap_or(root)
+                            local_scope(node)
+                                .filter(|scope| scope.end_byte() <= root.end_byte())
+                                .unwrap_or(root)
                         };
-                        ctx.add_scoped_binding(
-                            owner,
-                            name,
-                            ty,
-                            point(node.start_position()),
-                            point(scope.end_position()),
-                        );
+                        scoped_binding(node, scope, owner, name, ty, ctx);
                     }
                 }
             }
@@ -413,13 +432,7 @@ pub(super) fn bindings(
                         .parent()
                         .is_some_and(|p| matches!(p.kind(), "block" | "lambda_literal"))
                 {
-                    ctx.add_scoped_binding(
-                        owner,
-                        identifier(id, source),
-                        "<local>",
-                        point(node.start_position()),
-                        point(scope.end_position()),
-                    );
+                    scoped_binding(node, scope, owner, identifier(id, source), "<local>", ctx);
                 }
             }
             _ => {}

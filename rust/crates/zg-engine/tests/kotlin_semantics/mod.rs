@@ -261,6 +261,18 @@ class Overloaded {
 fun Overloaded.run(i: Int) {}
 fun ambiguous(x: Overloaded) = x.run(1)
 fun shadow(A: () -> B) = A().run()
+fun shadowViaVal(A: () -> B) { val value = A(); value.run() }
+fun scopedFactory(factory: () -> B) {
+    if (true) { val A = factory; val inner = A(); inner.run() }
+    val outer = A()
+    outer.run()
+}
+class Holder(A: () -> B) {
+    val saved = A()
+    fun useSaved() = saved.run()
+}
+fun savedConstructor() { val value = A(); value.run() }
+fun laterShadow(factory: () -> B) { val value = A(); val A = factory; value.run() }
 fun construct() = A().run()
 ",
             },
@@ -275,6 +287,11 @@ fun construct() = A().run()
             callees("Worker::invoke", &["run", "run"]),
             callees("ambiguous", &[]),
             callees("shadow", &[]),
+            callees("shadowViaVal", &[]),
+            callees("scopedFactory", &["A", "A::run"]),
+            callees("Holder::useSaved", &[]),
+            callees("savedConstructor", &["A", "A::run"]),
+            callees("laterShadow", &["A", "A::run"]),
             callees("construct", &["A", "A::run"]),
         ],
     })
@@ -312,6 +329,32 @@ async fn kotlin_transitive_base_rebinding_matches_rebuild() {
     fs::remove_file(local).expect("remove local base");
     check_indexed_queries(&root, false, "inherited again", &inherited).await;
     check_indexed_queries(&root, true, "restored rebuild", &inherited).await;
+}
+
+#[tokio::test]
+async fn kotlin_enum_rename_rebinds_unchanged_receivers() {
+    let directory = tempfile::tempdir().expect("source workspace");
+    let root = directory.path().canonicalize().expect("canonical root");
+    let server = EmbeddingServer::start().expect("local embedding server");
+    configure_remote_model(&root, server.address).expect("embedding configuration");
+    fs::write(
+        root.join("Api.kt"),
+        "package api\nclass Mode { fun run() {} }\n",
+    )
+    .expect("imported class");
+    fs::write(
+        root.join("Use.kt"),
+        "package app\nimport api.*\nfun Mode.run() {}\nfun check(x: Mode) = x.run()\n",
+    )
+    .expect("caller");
+    let local = root.join("Local.kt");
+    fs::write(&local, "package app\nenum class Mode { FAST }\n").expect("local enum");
+    let extension = [callees("check", &["run"])];
+    let member = [callees("check", &["Mode::run"])];
+    check_indexed_queries(&root, true, "local enum", &extension).await;
+    fs::write(&local, "package app\nenum class Legacy { FAST }\n").expect("rename enum");
+    check_indexed_queries(&root, false, "rename refresh", &member).await;
+    check_indexed_queries(&root, true, "rename rebuild", &member).await;
 }
 
 #[tokio::test]

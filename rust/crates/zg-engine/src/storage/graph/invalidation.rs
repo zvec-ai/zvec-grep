@@ -347,6 +347,7 @@ pub(super) fn replace_kotlin_dependencies(
                 node.kind,
                 crate::domain::SymbolType::Value
                     | crate::domain::SymbolType::Class
+                    | crate::domain::SymbolType::Enum
                     | crate::domain::SymbolType::Interface
             )
         {
