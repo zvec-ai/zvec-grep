@@ -5,9 +5,9 @@ use crate::{
     ColorMode,
     theme::{StatusTheme, clean},
 };
-use zg_engine::api::definitions::DefinitionResult;
+use zg_engine::api::definitions::{DefinitionResult, DefinitionSource};
 
-/// Writes exact definition locations and available signatures for CLI and MCP.
+/// Writes exact definition locations, source and signatures for CLI and MCP.
 ///
 /// # Errors
 /// Returns the underlying writer error.
@@ -21,6 +21,7 @@ pub fn write_definitions(
     if result.matches.is_empty() {
         writeln!(writer, "No matches.")?;
     }
+    let mut mark_snapshot = result.indexed;
     for item in &result.matches {
         let symbol = &item.symbol;
         write!(writer, "{}", definition(symbol, theme))?;
@@ -31,8 +32,33 @@ pub fn write_definitions(
             write!(writer, " (declaration)")?;
         }
         writeln!(writer)?;
-        if let Some(signature) = &item.signature {
-            writeln!(writer, "  {}", signature_preview(signature))?;
+        match &item.source {
+            Some(DefinitionSource::Complete(text) | DefinitionSource::Truncated(text)) => {
+                if mark_snapshot {
+                    writeln!(writer, "  [index snapshot]")?;
+                    mark_snapshot = false;
+                }
+                let mut number = symbol.start_line;
+                for line in text.lines() {
+                    let line = line.replace(|c: char| c.is_control() && c != '\t', " ");
+                    writeln!(writer, "  {number} | {line}")?;
+                    number += 1;
+                }
+                if matches!(item.source, Some(DefinitionSource::Truncated(_))) {
+                    writeln!(writer, "  … lines {number}-{} omitted", symbol.end_line)?;
+                }
+            }
+            Some(DefinitionSource::Omitted) | None => {
+                if let Some(signature) = &item.signature {
+                    writeln!(writer, "  {}", signature_preview(signature))?;
+                }
+                if item.source.is_some() {
+                    writeln!(
+                        writer,
+                        "  … source omitted (byte limit); read the file range above"
+                    )?;
+                }
+            }
         }
     }
     if result.scan_incomplete {

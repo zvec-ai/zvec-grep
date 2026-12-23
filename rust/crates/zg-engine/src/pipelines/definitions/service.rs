@@ -1,5 +1,5 @@
 //! Use the index when configured and scan source files only when unindexed.
-use super::{indexed, unindexed};
+use super::{indexed, preview, unindexed};
 use crate::{
     EngineResult,
     api::definitions::{DefinitionOptions, DefinitionResult},
@@ -25,17 +25,20 @@ pub(crate) async fn find_definition(
         lock_timeout_ms: options.lock_timeout_ms,
     };
     let request = options.clone();
-    if let Some(result) = read_index(
+    let indexed = read_index(
         indexing,
         read,
         read_sessions,
         |_| Ok(()),
         move |storage| indexed::search(storage, &request),
     )
-    .await?
-    {
-        return Ok(result);
-    }
-    let root = resolve_directory(options.root.as_deref())?;
-    unindexed::search(pattern, &root, options).await
+    .await?;
+    let mut result = if let Some(result) = indexed {
+        result
+    } else {
+        let root = resolve_directory(options.root.as_deref())?;
+        unindexed::search(pattern, &root, options).await?
+    };
+    preview::apply_budget(&mut result.matches, options.preview);
+    Ok(result)
 }

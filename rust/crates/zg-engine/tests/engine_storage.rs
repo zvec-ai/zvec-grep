@@ -23,7 +23,7 @@ use zg_engine::{
             options::{ContextRoute, ContextRouteMode, QueryFilter, RefreshPolicy, SymbolType},
             result::{ContextItem, ContextItemStatus, EntityMetadata},
         },
-        definitions::DefinitionOptions,
+        definitions::{DefinitionOptions, DefinitionPreview, DefinitionSource},
         index::{FtsConfigUpdate, IndexOptions, options::WorkspaceChange},
         info::InfoOptions,
         relationships::RelationshipOptions,
@@ -332,6 +332,14 @@ async fn find_definition_ranks_bodies_and_types_before_truncating() -> TestResul
         assert!(!both.truncated);
         assert!(!both.matches[0].declaration);
         assert!(both.matches[1].declaration);
+        assert_eq!(both.indexed, graph.is_some());
+        assert_eq!(
+            both.matches[0].source,
+            Some(DefinitionSource::Complete(
+                "int compute(int x) { return x; }".into()
+            ))
+        );
+        assert_eq!(both.matches[1].source, None);
         let prototype = engine
             .find_definition(DefinitionOptions {
                 globs: vec!["*.h".into()],
@@ -340,6 +348,17 @@ async fn find_definition_ranks_bodies_and_types_before_truncating() -> TestResul
             .await?;
         assert!(!prototype.truncated);
         assert!(prototype.matches[0].declaration);
+        let full = engine
+            .find_definition(DefinitionOptions {
+                preview: DefinitionPreview::Full,
+                limit: Some(2),
+                ..request("compute")
+            })
+            .await?;
+        assert_eq!(
+            full.matches[1].source,
+            Some(DefinitionSource::Complete("int compute(int x);".into()))
+        );
         let client = engine
             .find_definition(DefinitionOptions {
                 limit: None,
@@ -349,7 +368,17 @@ async fn find_definition_ranks_bodies_and_types_before_truncating() -> TestResul
         assert!(client.truncated);
         let lines: Vec<_> = client.matches.iter().map(|m| m.symbol.start_line).collect();
         assert_eq!(lines, [2, 1, 3, 4, 5, 6, 7, 8, 9, 10]);
+        assert!(client.matches[..2].iter().all(|item| item.source.is_some()));
+        assert!(client.matches[2..].iter().all(|item| item.source.is_none()));
     }
+    fs::write(root.join("z.c"), "int compute(int x) { return 0; }\n")?;
+    let snapshot = engine.find_definition(request("compute")).await?;
+    assert_eq!(
+        snapshot.matches[0].source,
+        Some(DefinitionSource::Complete(
+            "int compute(int x) { return x; }".into()
+        ))
+    );
     Ok(())
 }
 

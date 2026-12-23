@@ -1,5 +1,6 @@
 //! Exact definition lookup with the same ranking rules for indexed and source matches.
 mod indexed;
+mod preview;
 pub(crate) mod service;
 mod unindexed;
 

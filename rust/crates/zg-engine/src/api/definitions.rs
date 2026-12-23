@@ -11,6 +11,16 @@ pub const DEFAULT_DEFINITION_LIMIT: usize = 10;
 /// Maximum number of source locations returned by a definition lookup.
 pub const MAX_DEFINITION_LIMIT: usize = 50;
 
+/// Controls source output independently of the number of locations.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DefinitionPreview {
+    None,
+    #[default]
+    Short,
+    Full,
+}
+
 /// Locate exact symbols in the index or, when unindexed, by parsing matching source files.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
@@ -23,6 +33,8 @@ pub struct DefinitionOptions {
     pub globs: Vec<GlobRule>,
     /// Maximum number of returned locations.
     pub limit: Option<usize>,
+    /// Include bounded snippets, complete entities within budget, or signatures only.
+    pub preview: DefinitionPreview,
     /// Maximum workspace lock wait in milliseconds; defaults to 30 seconds.
     pub lock_timeout_ms: Option<u64>,
     /// Runtime-only cooperative cancellation.
@@ -49,6 +61,17 @@ impl DefinitionOptions {
     }
 }
 
+/// Source from the same entity as the reported location.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DefinitionSource {
+    Complete(String),
+    /// A prefix ending at a line boundary.
+    Truncated(String),
+    /// The first line or complete entity exceeded its byte budget.
+    Omitted,
+}
+
 /// One exact source location, which can be a body or a declaration.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -57,6 +80,7 @@ pub struct DefinitionMatch {
     pub symbol: SymbolDefinition,
     pub declaration: bool,
     pub signature: Option<String>,
+    pub source: Option<DefinitionSource>,
 }
 
 /// The exact source locations found for a symbol lookup.
@@ -64,6 +88,8 @@ pub struct DefinitionMatch {
 #[serde(rename_all = "camelCase")]
 pub struct DefinitionResult {
     pub matches: Vec<DefinitionMatch>,
+    /// Locations and source came from the stored snapshot.
+    pub indexed: bool,
     /// Whether additional matches were omitted by the limit.
     pub truncated: bool,
     /// The on-demand scan could not inspect every candidate within its budget.

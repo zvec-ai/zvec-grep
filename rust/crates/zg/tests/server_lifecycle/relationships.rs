@@ -190,6 +190,7 @@ fn assert_definitions(
         assert_command_success(&output);
         let text = String::from_utf8(output.stdout)?;
         assert_eq!(definition["result"]["content"][0]["text"], text);
+        assert!(text.contains("  1 | fn target() {\n  2 | }\n"), "{text}");
         assert!(
             text.starts_with(&format!("target  {}:1", file.display())),
             "{text}"
@@ -222,7 +223,7 @@ fn assert_definition_previews(
     let mut replies = Vec::new();
     for mode in ["direct", "server", "auto"] {
         let output = Command::new(binary)
-            .args(["--find-definition", "nested_entry"])
+            .args(["--find-definition", "nested_entry", "--preview", "none"])
             .arg(workspace)
             .args(["--mode", mode, "--home"])
             .arg(home)
@@ -263,7 +264,7 @@ fn assert_definition_previews(
             json!(r#"["src/main.py"]"#),
             json!(r#"[{"pattern":"src/MAIN.py","caseInsensitive":true}]"#),
         ] {
-            let response = call(json!({(key): value, "limit":"1"}))?;
+            let response = call(json!({(key): value, "limit":"1", "preview":"none"}))?;
             assert_eq!(
                 response["result"]["content"][0]["text"], replies[0],
                 "{response}"
@@ -288,6 +289,8 @@ fn assert_definition_previews(
         let response = call(invalid)?;
         assert_eq!(response["error"]["code"], -32602, "{response}");
     }
+    let invalid = call(json!({"preview":"detail"}))?;
+    assert_eq!(invalid["result"]["isError"], true, "{invalid}");
     Ok(())
 }
 

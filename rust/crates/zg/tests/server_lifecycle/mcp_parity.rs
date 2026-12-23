@@ -254,6 +254,52 @@ fn modern_http_discovery_tools_errors_and_remote_continuation() -> Result<(), Bo
 }
 
 #[test]
+fn modern_http_definition_previews_match_direct() -> Result<(), Box<dyn Error>> {
+    let _permit = server_test_permit();
+    let binary = PathBuf::from(env!("CARGO_BIN_EXE_zg"));
+    let home = TempDir::new()?;
+    let workspace = TempDir::new()?;
+    let body = "    work();\n".repeat(25);
+    std::fs::write(
+        workspace.path().join("lib.rs"),
+        format!("fn run() {{\n{body}}}\n"),
+    )?;
+    let (mut guard, _) = start_server(&binary, &home, "agent", None, |_| {})?;
+    let port = guard.listen.parse::<SocketAddr>()?.port();
+    for preview in ["none", "short", "full"] {
+        let direct = Command::new(&binary)
+            .current_dir(workspace.path())
+            .env("ZVEC_GREP_HOME", home.path())
+            .args([
+                "--find-definition",
+                "run",
+                "--mode",
+                "direct",
+                "--preview",
+                preview,
+            ])
+            .output()?;
+        assert_command_success(&direct);
+        let reply = rpc(&modern_post(
+            port,
+            "tools/call",
+            json!({
+                "name": "zvec_grep_find_definition",
+                "arguments": {"root":workspace.path(), "symbol":"run", "preview":preview}
+            }),
+            "",
+        )?);
+        let text = String::from_utf8(direct.stdout)?;
+        assert_eq!(reply["result"]["content"][0]["text"], text, "{reply}");
+        assert_eq!(text.contains("work();"), preview != "none");
+        assert_eq!(text.contains("lines 25-27 omitted"), preview == "short");
+        assert_eq!(text.contains("27 | }"), preview == "full");
+    }
+    assert_command_success(&guard.stop()?);
+    Ok(())
+}
+
+#[test]
 fn modern_http_rg_files_matches_direct_listing_without_an_index() -> Result<(), Box<dyn Error>> {
     let _permit = server_test_permit();
     let binary = PathBuf::from(env!("CARGO_BIN_EXE_zg"));

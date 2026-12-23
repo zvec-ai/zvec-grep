@@ -1,5 +1,97 @@
-use crate::{ZvecGrep, api::definitions::DefinitionOptions};
-use std::{fs, path::PathBuf};
+use crate::{
+    ZvecGrep,
+    api::definitions::{DefinitionOptions, DefinitionPreview, DefinitionSource},
+};
+use std::{fmt::Write, fs, path::PathBuf};
+
+#[tokio::test]
+async fn preview_budgets_follow_the_final_locations() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir().expect("workspace");
+    let body = "\twork();\r\n".repeat(18);
+    let first = format!("fn run() {{\r\n{body}}}");
+    let second = format!("fn run() {{ /*{}*/ }}", "名".repeat(600));
+    let third = "fn run() {}";
+    fs::write(
+        dir.path().join("lib.rs"),
+        format!("{first}\n{second} {third}"),
+    )?;
+    let engine = ZvecGrep::new();
+    let request = |limit, preview| DefinitionOptions {
+        root: Some(dir.path().into()),
+        symbol: "run".into(),
+        limit: Some(limit),
+        preview,
+        ..DefinitionOptions::default()
+    };
+    let single = engine
+        .find_definition(request(1, DefinitionPreview::Short))
+        .await?;
+    assert!(single.truncated);
+    assert_eq!(
+        single.matches[0].source,
+        Some(DefinitionSource::Complete(first.clone()))
+    );
+
+    let short = engine
+        .find_definition(request(3, DefinitionPreview::Short))
+        .await?;
+    assert!(!short.truncated);
+    let prefix = format!("fn run() {{\r\n{}", "\twork();\r\n".repeat(11));
+    assert_eq!(
+        short.matches[0].source,
+        Some(DefinitionSource::Truncated(prefix))
+    );
+    assert_eq!(short.matches[1].source, Some(DefinitionSource::Omitted));
+    assert_eq!(short.matches[2].source, None);
+
+    let full = engine
+        .find_definition(request(3, DefinitionPreview::Full))
+        .await?;
+    for (item, text) in full.matches.iter().zip([first, second, third.to_owned()]) {
+        assert_eq!(item.source, Some(DefinitionSource::Complete(text)));
+    }
+    let none = engine
+        .find_definition(request(3, DefinitionPreview::None))
+        .await?;
+    for mut result in [short, full] {
+        for item in &mut result.matches {
+            item.source = None;
+        }
+        assert_eq!(result, none);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn full_preview_keeps_complete_entities_that_fit_the_remaining_bytes()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir().expect("workspace");
+    let mut source = String::new();
+    for size in [17000, 9000, 8000, 100] {
+        writeln!(source, "fn run() {{ /*{}*/ }}", "x".repeat(size))?;
+    }
+    fs::write(dir.path().join("lib.rs"), source)?;
+    let result = ZvecGrep::new()
+        .find_definition(DefinitionOptions {
+            root: Some(dir.path().into()),
+            symbol: "run".into(),
+            preview: DefinitionPreview::Full,
+            ..DefinitionOptions::default()
+        })
+        .await?;
+    assert_eq!(result.matches.len(), 4);
+    assert_eq!(result.matches[0].source, Some(DefinitionSource::Omitted));
+    assert!(matches!(
+        result.matches[1].source,
+        Some(DefinitionSource::Complete(_))
+    ));
+    assert_eq!(result.matches[2].source, Some(DefinitionSource::Omitted));
+    assert!(matches!(
+        result.matches[3].source,
+        Some(DefinitionSource::Complete(_))
+    ));
+    Ok(())
+}
 
 #[tokio::test]
 async fn unindexed_rust_module_checks_respect_parent_edits_and_scan_limits() {

@@ -55,7 +55,7 @@ use zg_engine::api::{
             ContextRoute, ContextRouteMode, FileCategory, FileFormat, QueryFilter, SymbolType,
         },
     },
-    definitions::DefinitionOptions,
+    definitions::{DefinitionOptions, DefinitionPreview},
     index::{
         IndexOptions,
         options::{Device, EmbeddingModelSpec, GlobRule, ScanRulesUpdate},
@@ -107,7 +107,12 @@ pub enum CommandLine {
     #[command(skip)]
     Rg(Vec<OsString>),
     /// Look up definitions in the index or directly in source files.
-    FindDefinition(RelationshipArgs),
+    FindDefinition {
+        #[command(flatten)]
+        args: RelationshipArgs,
+        #[arg(long, value_parser = parse_definition_preview, default_value = "short")]
+        preview: DefinitionPreview,
+    },
     /// Show persisted incoming call sites for a symbol.
     Callers(RelationshipArgs),
     /// Show persisted outgoing call sites for a symbol.
@@ -928,7 +933,7 @@ impl Cli {
             Some(
                 CommandLine::Callers(args)
                 | CommandLine::Callees(args)
-                | CommandLine::FindDefinition(args),
+                | CommandLine::FindDefinition { args, .. },
             ) => (false, args.color),
             _ => (false, None),
         };
@@ -1002,7 +1007,7 @@ impl Cli {
                 Some(
                     CommandLine::Callers(args)
                     | CommandLine::Callees(args)
-                    | CommandLine::FindDefinition(args),
+                    | CommandLine::FindDefinition { args, .. },
                 ),
                 Some((_, submatches)),
             ) => {
@@ -1040,12 +1045,13 @@ impl Cli {
             return Ok(CliPlan::Help(None));
         };
         match command {
-            CommandLine::FindDefinition(args) => {
+            CommandLine::FindDefinition { args, preview } => {
                 let request = DefinitionOptions {
                     root: Some(resolve_from(&current_dir, args.root.as_deref())),
                     symbol: args.symbol,
                     globs: args.glob_rules,
                     limit: args.limit,
+                    preview,
                     ..DefinitionOptions::default()
                 };
                 request.validate()?;
@@ -1555,6 +1561,15 @@ fn validate_query(args: &QueryArgs, mode: ClientMode) -> Result<(), CliError> {
         }
     }
     Ok(())
+}
+
+fn parse_definition_preview(value: &str) -> Result<DefinitionPreview, &'static str> {
+    match value {
+        "none" => Ok(DefinitionPreview::None),
+        "short" => Ok(DefinitionPreview::Short),
+        "full" => Ok(DefinitionPreview::Full),
+        _ => Err("expected none, short or full"),
+    }
 }
 
 fn relationship_plan(

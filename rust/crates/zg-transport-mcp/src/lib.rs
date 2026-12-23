@@ -46,7 +46,9 @@ use zg_engine::{
                 RefreshPolicy, SymbolType,
             },
         },
-        definitions::{DefinitionOptions, DefinitionResult, MAX_DEFINITION_LIMIT},
+        definitions::{
+            DefinitionOptions, DefinitionPreview, DefinitionResult, MAX_DEFINITION_LIMIT,
+        },
         index::{
             IndexOptions,
             options::{
@@ -463,7 +465,7 @@ impl ZvecGrepMcpServer {
 impl ZvecGrepMcpServer {
     #[tool(
         name = "zvec_grep_find_definition",
-        description = "Find definitions and declarations of a known symbol. Returns workspace-relative paths, one-based lines and signature previews when available (up to 512 characters including …). Use name, scope::name or scope.name, including Java packages. Use ::name for top-level only. Narrow ambiguous names with globs. Reads an existing index without refreshing or requiring a graph. Without an index, scans up to 128 matching source files (2 MiB each). Incomplete scans are marked. A miss does not prove absence.",
+        description = "Find definitions and declarations of a known symbol. Returns workspace-relative paths, one-based lines and bounded source previews for up to two definitions by default. Other matches show signatures when available (up to 512 characters). Use name, scope::name or scope.name, including Java packages. Use ::name for top-level only. Narrow ambiguous names with globs. Indexed source comes from the stored snapshot without refreshing or requiring a graph. Without an index, scans up to 128 matching source files (2 MiB each). Incomplete scans are marked. A miss does not prove absence.",
         annotations(
             title = "Find symbol definitions",
             read_only_hint = true,
@@ -1047,6 +1049,10 @@ pub struct DefinitionInput {
     /// Maximum returned locations. Defaults to 10, capped at 50. Output marks omitted results.
     #[schemars(range(min = 1, max = MAX_DEFINITION_LIMIT), extend("type" = "integer"))]
     limit: Option<usize>,
+    /// Short (default) shares 24 lines and 3 KiB across up to two definitions. Use none for signatures only or full for complete entities within 16 KiB total.
+    #[serde(default)]
+    #[schemars(with = "String", extend("enum" = ["none", "short", "full"]))]
+    preview: DefinitionPreview,
 }
 
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
@@ -1788,6 +1794,7 @@ impl DefinitionInput {
                 .transpose()?
                 .unwrap_or_default(),
             limit: self.limit,
+            preview: self.preview,
             ..DefinitionOptions::default()
         };
         request
@@ -3346,6 +3353,14 @@ mod tests {
                 jsonschema::validator_for(&serde_json::Value::Object((*tool.input_schema).clone()))
                     .expect("valid input schema");
             assert_schema_validates(&validator, &arguments);
+            if tool.name == "zvec_grep_find_definition" {
+                let preview = &tool.input_schema["properties"]["preview"];
+                assert_eq!(
+                    preview["enum"],
+                    serde_json::json!(["none", "short", "full"])
+                );
+                assert_eq!(preview["default"], "short");
+            }
         }
     }
 

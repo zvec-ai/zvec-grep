@@ -6,7 +6,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use super::{definition_rank, matches_relative_cpp, matches_scope};
+use super::{DefinitionRank, definition_rank, matches_relative_cpp, matches_scope, preview};
 use crate::pipelines::symbols::{
     lookup::{check_cancelled, compare_symbols, describe_symbol, dotted_symbol, split_symbol},
     rust_modules::{file_module, is_crate_root},
@@ -16,10 +16,11 @@ use crate::{
     api::{
         context::options::{RgGlob, RgOptions},
         definitions::{
-            DEFAULT_DEFINITION_LIMIT, DefinitionMatch, DefinitionOptions, DefinitionResult,
+            DEFAULT_DEFINITION_LIMIT, DefinitionMatch, DefinitionOptions, DefinitionPreview,
+            DefinitionResult, SymbolDefinition,
         },
     },
-    domain::{CodeMetadata, EntityMetadata, FileCategory, FileFormat},
+    domain::{CodeMetadata, Content, EntityMetadata, FileCategory, FileFormat},
     extraction::{ChunkOptions, TextSource, extract, rust_file_modules},
     pattern::{
         PatternSearchService,
@@ -52,6 +53,7 @@ pub(super) async fn search(
         modules: HashMap::new(),
     };
     let limit = options.limit.unwrap_or(DEFAULT_DEFINITION_LIMIT);
+    let mode = options.preview;
     let signal = options.signal.clone().unwrap_or_default().child_token();
     let _guard = signal.clone().drop_guard();
     tokio::task::spawn_blocking(move || {
@@ -101,23 +103,8 @@ pub(super) async fn search(
                 if let Some(symbol) =
                     describe_symbol(&code, file.relative_path(), &entity.source_range)
                 {
-                    out.push((
-                        definition_rank(&code),
-                        DefinitionMatch {
-                            symbol,
-                            declaration: code.is_declaration,
-                            signature: code.signature,
-                        },
-                    ));
+                    insert_match(out, limit, symbol, code, &entity.content, mode);
                 }
-            }
-            // A body in a later file can outrank an earlier declaration.
-            for group in [&mut matches, &mut qualified, &mut relative] {
-                group.sort_by(|(a, left), (b, right)| {
-                    a.cmp(b)
-                        .then_with(|| compare_symbols(&left.symbol, &right.symbol))
-                });
-                group.truncate(limit + 1);
             }
         }
         check_cancelled(Some(&signal))?;
@@ -133,12 +120,42 @@ pub(super) async fn search(
             .collect();
         Ok(DefinitionResult {
             matches,
+            indexed: false,
             truncated,
             scan_incomplete: scan.incomplete,
         })
     })
     .await
     .map_err(|error| EngineError::internal(format!("source lookup worker failed: {error}")))?
+}
+
+// Keep one extra location to detect truncation. A later body can outrank a declaration.
+fn insert_match(
+    matches: &mut Vec<(DefinitionRank, DefinitionMatch)>,
+    limit: usize,
+    symbol: SymbolDefinition,
+    code: CodeMetadata,
+    content: &Content,
+    mode: DefinitionPreview,
+) {
+    let rank = definition_rank(&code);
+    let position = matches.partition_point(|(other, item)| {
+        other
+            .cmp(&rank)
+            .then_with(|| compare_symbols(&item.symbol, &symbol))
+            .is_le()
+    });
+    if position > limit {
+        return;
+    }
+    let item = DefinitionMatch {
+        symbol,
+        declaration: code.is_declaration,
+        signature: code.signature,
+        source: preview::capture(mode, code.is_declaration, content),
+    };
+    matches.insert(position, (rank, item));
+    matches.truncate(limit + 1);
 }
 
 struct SourceScan {

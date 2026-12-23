@@ -1,5 +1,5 @@
 //! Select bounded groups in the index before loading definition payloads.
-use super::{definition_rank, matches_relative_cpp, matches_scope};
+use super::{definition_rank, matches_relative_cpp, matches_scope, preview};
 use crate::{
     EngineResult,
     api::definitions::{
@@ -16,7 +16,6 @@ use crate::{
     storage::{ReadView, types::StorageSearchFilter},
 };
 use std::{collections::BTreeMap, ops::ControlFlow};
-use tokio_util::sync::CancellationToken;
 
 pub(super) fn search(
     storage: &impl SymbolStorage,
@@ -30,7 +29,7 @@ pub(super) fn search(
         let (_, _, groups) = select_exact(&options.symbol, |name, scope| {
             definition_groups(view, name, scope, &filter, options, limit)
         })?;
-        load_definitions(view, groups, limit, options.signal.as_ref())
+        load_definitions(view, groups, limit, options)
     })
 }
 
@@ -80,7 +79,7 @@ fn load_definitions(
     view: &ReadView<'_>,
     groups: Vec<(FileRecord, Vec<EntityId>)>,
     limit: usize,
-    signal: Option<&CancellationToken>,
+    options: &DefinitionOptions,
 ) -> EngineResult<DefinitionResult> {
     let truncated = groups.iter().map(|(_, ids)| ids.len()).sum::<usize>() > limit;
     // Lines live in the entity payload. Only load files that can still
@@ -89,7 +88,7 @@ fn load_definitions(
     for (file, ids) in groups {
         let start = matches.len();
         for batch in ids.chunks(128) {
-            check_cancelled(signal)?;
+            check_cancelled(options.signal.as_ref())?;
             let selected = batch.iter().map(|id| (id.clone(), file.clone())).collect();
             for stored in load_symbols(view, selected)? {
                 if let Some(EntityMetadata::Code(code)) = stored.entity.metadata()
@@ -99,6 +98,11 @@ fn load_definitions(
                         symbol,
                         declaration: code.is_declaration,
                         signature: code.signature.clone(),
+                        source: preview::capture(
+                            options.preview,
+                            code.is_declaration,
+                            stored.entity.content(),
+                        ),
                     });
                 }
             }
@@ -111,6 +115,7 @@ fn load_definitions(
     }
     Ok(DefinitionResult {
         matches,
+        indexed: true,
         truncated,
         scan_incomplete: false,
     })
