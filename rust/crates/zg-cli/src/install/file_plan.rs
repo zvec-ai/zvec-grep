@@ -10,7 +10,7 @@ use same_file::Handle;
 use tempfile::TempPath;
 use uuid::Uuid;
 
-use super::{InstallError, resolve_atomic_target};
+use super::{InstallError, install_warning, resolve_atomic_target};
 
 #[derive(Default)]
 pub(super) struct FileUpdatePlan {
@@ -21,6 +21,7 @@ struct PlannedFile {
     paths: Vec<PathBuf>,
     target: PathBuf,
     original: Option<Snapshot>,
+    kind: Kind,
     change: Option<Change>,
 }
 
@@ -34,26 +35,33 @@ struct Snapshot {
 pub(super) enum Kind {
     Config,
     Guidance,
+    OptionalGuidance,
 }
 
-struct Change {
-    kind: Kind,
-    text: Option<String>,
+enum Change {
+    Write(String),
+    Remove,
 }
 
 type StagedFile<'a> = (&'a PlannedFile, Option<TempPath>);
 
+struct PreparedPlan<'a> {
+    pending: Vec<StagedFile<'a>>,
+    dependencies: Vec<&'a PlannedFile>,
+}
+
 impl FileUpdatePlan {
-    pub(super) fn read(&mut self, path: &Path) -> Result<String, InstallError> {
-        let file = self.entry(path)?;
-        let text = match &file.change {
-            Some(change) => change.text.as_deref(),
+    pub(super) fn read(&mut self, path: &Path, kind: Kind) -> Result<String, InstallError> {
+        let file = self.entry(path, kind)?;
+        Ok(match &file.change {
+            Some(Change::Write(text)) => text.clone(),
+            Some(Change::Remove) => String::new(),
             None => file
                 .original
                 .as_ref()
-                .map(|snapshot| snapshot.text.as_str()),
-        };
-        Ok(text.unwrap_or_default().to_owned())
+                .map(|s| s.text.clone())
+                .unwrap_or_default(),
+        })
     }
 
     pub(super) fn write(
@@ -62,31 +70,34 @@ impl FileUpdatePlan {
         kind: Kind,
         text: String,
     ) -> Result<(), InstallError> {
-        self.entry(path)?.set(kind, Some(text))
+        self.entry(path, kind)?.change = Some(Change::Write(text));
+        Ok(())
     }
 
     // Only for dedicated, fully managed files. Never unlink a symlink or its referent.
     pub(super) fn delete_guidance(&mut self, path: &Path) -> Result<(), InstallError> {
-        let file = self.entry(path)?;
-        if fs::symlink_metadata(path)?.is_symlink() {
-            return file.set(Kind::Guidance, Some(String::new()));
-        }
-        file.set(Kind::Guidance, None)
+        let file = self.entry(path, Kind::Guidance)?;
+        file.change = Some(if fs::symlink_metadata(path)?.is_symlink() {
+            Change::Write(String::new())
+        } else {
+            Change::Remove
+        });
+        Ok(())
     }
 
-    fn entry(&mut self, path: &Path) -> Result<&mut PlannedFile, InstallError> {
+    fn entry(&mut self, path: &Path, kind: Kind) -> Result<&mut PlannedFile, InstallError> {
         if let Some(index) = self
             .files
             .iter()
             .position(|file| file.paths.iter().any(|p| p == path))
         {
-            return Ok(&mut self.files[index]);
+            return self.files[index].require_kind(kind);
         }
         let target = resolve_target(path).map_err(|err| {
             InstallError::Message(format!("Cannot resolve {}: {err}", path.display()))
         })?;
         if let Some(index) = self.files.iter().position(|file| file.target == target) {
-            let file = &mut self.files[index];
+            let file = self.files[index].require_kind(kind)?;
             file.paths.push(path.to_owned());
             return Ok(file);
         }
@@ -121,13 +132,35 @@ impl FileUpdatePlan {
             paths: vec![path.to_owned()],
             target,
             original,
+            kind,
             change: None,
         });
         Ok(self.files.last_mut().expect("just inserted"))
     }
 
+    pub(super) fn ensure_distinct_guidance(
+        &mut self,
+        first: &Path,
+        second: &Path,
+    ) -> Result<(), InstallError> {
+        self.entry(first, Kind::Guidance)?;
+        if self
+            .entry(second, Kind::Guidance)?
+            .paths
+            .iter()
+            .any(|path| path == first)
+        {
+            return Err(InstallError::Message(format!(
+                "Cannot determine ownership of shared guidance: {} and {}",
+                first.display(),
+                second.display()
+            )));
+        }
+        Ok(())
+    }
+
     pub(super) fn backup(&mut self, target: &Path) -> Result<PathBuf, InstallError> {
-        let file = self.entry(target)?;
+        let file = self.entry(target, Kind::Config)?;
         let original = file
             .original
             .as_ref()
@@ -144,49 +177,72 @@ impl FileUpdatePlan {
         Ok(path)
     }
 
-    pub(super) fn commit(mut self) -> Result<(), InstallError> {
-        Self::publish_all(self.prepare()?)
+    pub(super) fn commit(self) -> Result<(), InstallError> {
+        self.prepare()?.publish()
     }
 
-    fn prepare(&mut self) -> Result<Vec<StagedFile<'_>>, InstallError> {
-        self.files.sort_by_key(|file| {
-            file.change
-                .as_ref()
-                .is_some_and(|c| c.kind == Kind::Guidance)
-        });
+    fn prepare(&self) -> Result<PreparedPlan<'_>, InstallError> {
         let mut pending = Vec::new();
+        let mut dependencies = Vec::new();
         for file in &self.files {
-            let Some(change) = &file.change else { continue };
-            if change.text.as_deref() == file.original.as_ref().map(|s| s.text.as_str()) {
-                continue;
-            }
-            let staged = change
-                .text
-                .as_ref()
-                .map(|text| file.stage(text))
-                .transpose()
-                .map_err(|error| {
-                    InstallError::Message(format!(
-                        "Cannot stage {}: {error}",
-                        file.target.display()
-                    ))
-                })?;
+            let staged = match &file.change {
+                Some(Change::Write(text))
+                    if file.original.as_ref().is_none_or(|s| s.text != *text) =>
+                {
+                    match file.stage(text) {
+                        Ok(staged) => Some(staged),
+                        Err(error) if file.optional() => {
+                            file.warn(&error);
+                            continue;
+                        }
+                        Err(error) => {
+                            return Err(InstallError::Message(format!(
+                                "Cannot stage {}: {error}",
+                                file.target.display()
+                            )));
+                        }
+                    }
+                }
+                Some(Change::Remove) if file.original.is_some() => None,
+                _ => {
+                    if !file.optional() {
+                        dependencies.push(file);
+                    }
+                    continue;
+                }
+            };
             pending.push((file, staged));
         }
         if !pending.is_empty() {
-            // Include read-only dependencies, e.g. the other consumer of a shared server.
-            for file in &self.files {
+            for file in self.files.iter().filter(|file| !file.optional()) {
                 file.validate()?;
             }
         }
-        Ok(pending)
+        pending.sort_by_key(|(file, _)| file.kind != Kind::Config);
+        Ok(PreparedPlan {
+            pending,
+            dependencies,
+        })
     }
+}
 
-    fn publish_all(pending: Vec<StagedFile<'_>>) -> Result<(), InstallError> {
+impl PreparedPlan<'_> {
+    fn publish(self) -> Result<(), InstallError> {
         let mut published = Vec::new();
-        for (file, staged) in pending {
+        for (file, staged) in self.pending {
+            // A second consumer may appear without changing the shared server itself.
+            let result = self
+                .dependencies
+                .iter()
+                .try_for_each(|dep| dep.validate())
+                .and_then(|()| file.validate())
+                .and_then(|()| file.publish(staged));
             let path = file.target.display();
-            if let Err(error) = file.validate().and_then(|()| file.publish(staged)) {
+            if let Err(error) = result {
+                if file.optional() {
+                    file.warn(&error);
+                    continue;
+                }
                 let progress = if published.is_empty() {
                     String::new()
                 } else {
@@ -204,19 +260,29 @@ impl FileUpdatePlan {
 }
 
 impl PlannedFile {
-    fn set(&mut self, kind: Kind, text: Option<String>) -> Result<(), InstallError> {
-        if self
-            .change
-            .as_ref()
-            .is_some_and(|change| change.kind != kind)
-        {
+    fn require_kind(&mut self, kind: Kind) -> Result<&mut Self, InstallError> {
+        if (self.kind == Kind::Config) != (kind == Kind::Config) {
             return Err(InstallError::Message(format!(
                 "Configuration and guidance share a file: {}",
                 self.target.display()
             )));
         }
-        self.change = Some(Change { kind, text });
-        Ok(())
+        // A required edit takes precedence over best-effort cleanup of the same file.
+        if self.optional() {
+            self.kind = kind;
+        }
+        Ok(self)
+    }
+
+    fn optional(&self) -> bool {
+        self.kind == Kind::OptionalGuidance
+    }
+
+    fn warn(&self, error: &InstallError) {
+        install_warning(&format!(
+            "Could not clean guidance {}: {error}",
+            self.paths[0].display()
+        ));
     }
 
     fn validate(&self) -> Result<(), InstallError> {
@@ -500,6 +566,66 @@ mod tests {
     }
 
     #[test]
+    fn optional_cleanup_skips_a_late_save_and_continues() {
+        let dir = tempfile::tempdir().expect("directory");
+        let old = dir.path().join("old.md");
+        let active = dir.path().join("active.md");
+        let config = dir.path().join("server.json");
+        fs::write(&old, "managed").expect("old notes");
+        let mut plan = FileUpdatePlan::default();
+        plan.write(&old, Kind::OptionalGuidance, String::new())
+            .expect("cleanup");
+        plan.write(&active, Kind::Guidance, "required".into())
+            .expect("required edit");
+        plan.write(&config, Kind::Config, "removed".into())
+            .expect("uninstall");
+        let pending = plan.prepare().expect("ready");
+        fs::write(&old, "user save").expect("editor save");
+        pending.publish().expect("optional cleanup");
+        assert_eq!(fs::read_to_string(old).expect("saved"), "user save");
+        assert_eq!(fs::read_to_string(active).expect("required"), "required");
+        assert_eq!(fs::read_to_string(config).expect("config"), "removed");
+        assert_eq!(fs::read_dir(dir.path()).expect("files").count(), 3);
+    }
+
+    #[test]
+    fn late_shared_server_dependency_changes_stop_publication() {
+        for installing in [false, true] {
+            let dir = tempfile::tempdir().expect("directory");
+            let server = dir.path().join("server.json");
+            let notes = dir.path().join("notes");
+            fs::write(&server, "configured").expect("config");
+            let mut plan = FileUpdatePlan::default();
+            if installing {
+                plan.write(&server, Kind::Config, "configured".into())
+                    .expect("unchanged");
+                plan.write(&notes, Kind::Guidance, "managed".into())
+                    .expect("install");
+            } else {
+                assert!(
+                    plan.read(&notes, Kind::Guidance)
+                        .expect("other consumer")
+                        .is_empty()
+                );
+                plan.write(&server, Kind::Config, "removed".into())
+                    .expect("uninstall");
+            }
+            let pending = plan.prepare().expect("ready");
+            if installing {
+                fs::write(&server, "removed").expect("concurrent uninstall");
+            } else {
+                fs::write(&notes, "managed").expect("concurrent install");
+            }
+            assert!(pending.publish().is_err());
+            assert_eq!(notes.exists(), !installing);
+            assert_eq!(
+                fs::read_to_string(server).expect("config"),
+                if installing { "removed" } else { "configured" }
+            );
+        }
+    }
+
+    #[test]
     fn late_config_conflict_reports_partial_progress_and_keeps_guidance() {
         let dir = tempfile::tempdir().expect("directory");
         let first = dir.path().join("first.json");
@@ -515,9 +641,7 @@ mod tests {
             .expect("edit");
         let pending = plan.prepare().expect("ready");
         fs::write(&second, "user save").expect("editor save");
-        let error = FileUpdatePlan::publish_all(pending)
-            .expect_err("conflict")
-            .to_string();
+        let error = pending.publish().expect_err("conflict").to_string();
         assert!(error.contains("Already published") && error.contains("first.json"));
         assert!(error.contains("second.json"));
         assert_eq!(fs::read_to_string(first).expect("published"), "first");
@@ -554,7 +678,7 @@ mod tests {
                 fs::write(&path, "original").expect("notes");
             }
             let mut plan = FileUpdatePlan::default();
-            let file = plan.entry(&path).expect("snapshot");
+            let file = plan.entry(&path, Kind::Guidance).expect("snapshot");
             let staged = file.stage("managed").expect("stage");
             file.validate().expect("validate");
             fs::write(&path, "user save").expect("editor save");
@@ -582,7 +706,7 @@ mod tests {
             let path = dir.path().join("notes");
             fs::write(&path, "managed").expect("notes");
             let mut plan = FileUpdatePlan::default();
-            let file = plan.entry(&path).expect("snapshot");
+            let file = plan.entry(&path, Kind::Guidance).expect("snapshot");
             file.validate().expect("validate");
             fs::write(&path, "first save").expect("editor save");
             if occupied {
@@ -612,7 +736,7 @@ mod tests {
         symlink(&path, &link).expect("symlink");
         let mut plan = FileUpdatePlan::default();
         plan.write(&path, Kind::Config, "new".into()).expect("edit");
-        assert_eq!(plan.read(&link).expect("pending edit"), "new");
+        assert_eq!(plan.read(&link, Kind::Config).expect("pending edit"), "new");
         fs::remove_file(&link).expect("unlink");
         symlink("other", &link).expect("retarget");
         assert!(plan.commit().is_err());

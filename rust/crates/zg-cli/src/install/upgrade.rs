@@ -384,7 +384,7 @@ fn upgrade_file(
     report: &mut IntegrationUpgradeReport,
 ) -> Result<(), InstallError> {
     let mut plan = FileUpdatePlan::default();
-    let source = plan.read(target)?;
+    let source = plan.read(target, Kind::Config)?;
     if source.trim().is_empty() {
         return Ok(());
     }
@@ -396,7 +396,7 @@ fn upgrade_file(
                 "Configuration target changed; retry.".to_owned(),
             ));
         }
-        let current = plan.read(&file.path)?;
+        let current = plan.read(&file.path, Kind::Config)?;
         if !visited.insert(file.container) {
             continue;
         }

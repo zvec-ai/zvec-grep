@@ -1206,6 +1206,52 @@ fn uninstall_leaves_unmarked_dedicated_files_untouched() {
 }
 
 #[test]
+fn unchanged_config_cannot_be_used_as_guidance() {
+    let temporary = TempDir::new().expect("tempdir");
+    let root = temporary.path();
+    let path = root.join("config/AGENTS.md");
+    let mut install = opencode_command("--install", root);
+    install.env("OPENCODE_CONFIG", &path);
+    run_ok(&mut opencode_command("--install", root));
+    let original =
+        fs::read_to_string(root.join("config/opencode/opencode.json")).expect("installed");
+    fs::write(&path, &original).expect("config");
+    let output = install.output().expect("run");
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("share a file"));
+    assert_eq!(fs::read_to_string(path).expect("config"), original);
+}
+
+#[cfg(unix)]
+#[test]
+fn uninstall_refuses_aliased_consumer_guidance() {
+    use std::os::unix::fs::symlink;
+
+    let temporary = TempDir::new().expect("tempdir");
+    let root = temporary.path();
+    run_ok(&mut vscode_command("--install", root));
+    let shared = root.join("copilot/mcp-config.json");
+    let profile = root.join("profile/mcp.json");
+    let guidance = root.join("copilot/instructions/zvec-grep.instructions.md");
+    let alias = root.join("copilot/copilot-instructions.md");
+    symlink(&guidance, &alias).expect("alias");
+    let paths = [shared, profile, guidance];
+    let before = paths.each_ref().map(|p| fs::read(p).expect("installed"));
+    for mut uninstall in [
+        vscode_command("--uninstall", root),
+        copilot_command("--uninstall", root),
+    ] {
+        let output = uninstall.output().expect("run");
+        assert!(!output.status.success());
+        assert!(alias.is_symlink() && alias.exists());
+        assert_eq!(
+            paths.each_ref().map(|p| fs::read(p).expect("unchanged")),
+            before
+        );
+    }
+}
+
+#[test]
 fn combined_uninstall_removes_the_shared_entry_once() {
     let temporary = TempDir::new().expect("tempdir");
     let root = temporary.path();

@@ -44,7 +44,7 @@ fn install_server(
     path: &Path,
     options: &AgentOptions,
 ) -> Result<(), InstallError> {
-    let source = plan.read(path)?;
+    let source = plan.read(path, Kind::Config)?;
     let source = if source.trim().is_empty() {
         "{}\n"
     } else {
@@ -132,7 +132,7 @@ fn plan_guidance(
     path: &Path,
     block: Option<&str>,
 ) -> Result<(), InstallError> {
-    let source = plan.read(path)?;
+    let source = plan.read(path, Kind::Guidance)?;
     let next = updated_guidance(&source, block).ok_or_else(|| {
         InstallError::Message(format!(
             "Unpaired zvec-grep guidance markers in {}",

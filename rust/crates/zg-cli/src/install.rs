@@ -896,14 +896,7 @@ fn remove_pi_context_file(plan: &mut FileUpdatePlan, path: &Path) -> Result<(), 
             )));
         }
     }
-    let source = plan.read(path)?;
-    if source
-        .lines()
-        .any(|line| matches!(line.trim(), GUIDANCE_START | GUIDANCE_END))
-    {
-        remove_marked_file(plan, path, GUIDANCE_START, GUIDANCE_END)?;
-    }
-    Ok(())
+    remove_marked_guidance(plan, path, Kind::OptionalGuidance)
 }
 
 fn is_managed_pi_server(server: &Value) -> bool {
@@ -983,7 +976,7 @@ fn install_pi(
     let server = pi_server(existing, options, &config)?;
     let guidance = pi_context_file(&home)?;
     // Validate the default destination too when no readable context file exists.
-    plan.read(&guidance)?;
+    plan.read(&guidance, Kind::Guidance)?;
     servers.insert("zvec_grep".to_owned(), server);
     write_json_object(plan, &config, &root)?;
     write_guidance(
@@ -1003,7 +996,7 @@ fn install_pi(
 fn uninstall_pi(plan: &mut FileUpdatePlan) -> Result<(), InstallError> {
     let home = resolve_pi_home()?;
     let config = home.join("mcp.json");
-    let source = plan.read(&config)?;
+    let source = plan.read(&config, Kind::Config)?;
     let mut root = if source.trim().is_empty() {
         Map::new()
     } else {
@@ -1070,8 +1063,8 @@ fn uninstall_codex_from(
 ) -> Result<(), InstallError> {
     // The managed entry is removed whole: retaining the table header for
     // user-added fields would leave an MCP entry without a transport.
-    remove_marked_file(plan, config, CONFIG_START, CONFIG_END)?;
-    remove_marked_file(plan, guidance, GUIDANCE_START, GUIDANCE_END)
+    remove_marked_file(plan, config, Kind::Config, CONFIG_START, CONFIG_END)?;
+    remove_marked_guidance(plan, guidance, Kind::Guidance)
 }
 
 fn install_grok(
@@ -1106,7 +1099,7 @@ fn install_grok_into(
         &block,
         options.force,
     )?;
-    let existing = plan.read(config)?;
+    let existing = plan.read(config, Kind::Config)?;
     let note = if !existing.contains(GROK_PERMISSION_START) && has_grok_permission_table(&existing)
     {
         // TOML allows only one [permission] table and forbids extending an
@@ -1154,7 +1147,7 @@ fn uninstall_grok_from(
     remove_marked_toml_block(plan, config, GROK_PERMISSION_START, GROK_PERMISSION_END)?;
     // The managed entry is removed whole: retaining the table header for
     // user-added fields would leave an MCP entry without a transport.
-    remove_marked_file(plan, config, CONFIG_START, CONFIG_END)?;
+    remove_marked_file(plan, config, Kind::Config, CONFIG_START, CONFIG_END)?;
     remove_dedicated_guidance(plan, guidance, "")
 }
 
@@ -1233,12 +1226,7 @@ fn uninstall_claude(plan: &mut FileUpdatePlan) -> Result<(), InstallError> {
     };
     remove_strict_json_server(plan, &mcp_path, "mcpServers")?;
     update_claude_permission(plan, &directory.join("settings.json"), false)?;
-    remove_marked_file(
-        plan,
-        &directory.join("CLAUDE.md"),
-        GUIDANCE_START,
-        GUIDANCE_END,
-    )
+    remove_marked_guidance(plan, &directory.join("CLAUDE.md"), Kind::Guidance)
 }
 
 struct OpenCodeConfig {
@@ -1335,14 +1323,13 @@ fn uninstall_opencode(plan: &mut FileUpdatePlan) -> Result<(), InstallError> {
             true,
         )?;
     }
-    remove_marked_file(
+    remove_marked_guidance(
         plan,
         &path
             .parent()
             .unwrap_or_else(|| Path::new("."))
             .join("AGENTS.md"),
-        GUIDANCE_START,
-        GUIDANCE_END,
+        Kind::Guidance,
     )
 }
 
@@ -1409,7 +1396,7 @@ fn uninstall_qwen(plan: &mut FileUpdatePlan) -> Result<(), InstallError> {
         "Qwen Code",
         is_managed_qwen,
     )?;
-    remove_marked_file(plan, &home.join("QWEN.md"), GUIDANCE_START, GUIDANCE_END)
+    remove_marked_guidance(plan, &home.join("QWEN.md"), Kind::Guidance)
 }
 
 fn install_qoder(plan: &mut FileUpdatePlan, options: &AgentOptions) -> Result<(), InstallError> {
@@ -1439,7 +1426,7 @@ fn uninstall_qoder(plan: &mut FileUpdatePlan) -> Result<(), InstallError> {
     let home = env_path_non_empty("QODER_CONFIG_DIR").unwrap_or_else(|| home_dir().join(".qoder"));
     remove_qoder_cli(plan, &home.join("settings.json"))?;
     remove_jsonc_server(plan, &qoder_ide_path(), "Qoder IDE", is_managed_qoder_ide)?;
-    remove_marked_file(plan, &home.join("AGENTS.md"), GUIDANCE_START, GUIDANCE_END)
+    remove_marked_guidance(plan, &home.join("AGENTS.md"), Kind::Guidance)
 }
 
 fn copilot_home() -> PathBuf {
@@ -1501,16 +1488,8 @@ fn install_copilot(plan: &mut FileUpdatePlan, options: &AgentOptions) -> Result<
 }
 
 fn uninstall_copilot(plan: &mut FileUpdatePlan) -> Result<(), InstallError> {
-    remove_marked_file(
-        plan,
-        &copilot_cli_guidance_path(),
-        GUIDANCE_START,
-        GUIDANCE_END,
-    )?;
-    if !file_has_managed_block(plan, &vscode_guidance_path())? {
-        remove_strict_json_server(plan, &copilot_config_path(), "mcpServers")?;
-    }
-    Ok(())
+    remove_marked_guidance(plan, &copilot_cli_guidance_path(), Kind::Guidance)?;
+    remove_unused_shared_server(plan, &vscode_guidance_path())
 }
 
 fn vscode_appdata() -> PathBuf {
@@ -1577,7 +1556,7 @@ fn install_vscode(
     let paths = vscode_config_paths();
     let copilot_path = copilot_config_path();
     let guidance_path = vscode_guidance_path();
-    let existing_guidance = plan.read(&guidance_path)?;
+    let existing_guidance = plan.read(&guidance_path, Kind::Guidance)?;
     let frontmatter = instructions_with_apply_to_all(&existing_guidance, &guidance_path)?;
 
     let server = vscode_server(options)?;
@@ -1634,10 +1613,7 @@ fn uninstall_vscode(plan: &mut FileUpdatePlan) -> Result<(), InstallError> {
         )?;
     }
     remove_dedicated_guidance(plan, &vscode_guidance_path(), VSCODE_FRONTMATTER)?;
-    if !file_has_managed_block(plan, &copilot_cli_guidance_path())? {
-        remove_strict_json_server(plan, &copilot_config_path(), "mcpServers")?;
-    }
-    Ok(())
+    remove_unused_shared_server(plan, &copilot_cli_guidance_path())
 }
 
 fn instructions_with_apply_to_all(source: &str, path: &Path) -> Result<String, InstallError> {
@@ -1690,7 +1666,7 @@ fn remove_dedicated_guidance(
     path: &Path,
     prefix: &str,
 ) -> Result<(), InstallError> {
-    let source = plan.read(path)?;
+    let source = plan.read(path, Kind::Guidance)?;
     let Some(remaining) = replace_marked_block(&source, GUIDANCE_START, GUIDANCE_END, "") else {
         return Ok(());
     };
@@ -1702,8 +1678,16 @@ fn remove_dedicated_guidance(
     }
 }
 
-fn file_has_managed_block(plan: &mut FileUpdatePlan, path: &Path) -> Result<bool, InstallError> {
-    Ok(replace_marked_block(&plan.read(path)?, GUIDANCE_START, GUIDANCE_END, "").is_some())
+fn remove_unused_shared_server(
+    plan: &mut FileUpdatePlan,
+    other: &Path,
+) -> Result<(), InstallError> {
+    let source = plan.read(other, Kind::Guidance)?;
+    plan.ensure_distinct_guidance(&copilot_cli_guidance_path(), &vscode_guidance_path())?;
+    if replace_marked_block(&source, GUIDANCE_START, GUIDANCE_END, "").is_none() {
+        remove_strict_json_server(plan, &copilot_config_path(), "mcpServers")?;
+    }
+    Ok(())
 }
 
 fn qwen_server(options: &AgentOptions) -> Result<Value, InstallError> {
@@ -1917,7 +1901,7 @@ fn remove_strict_json_server(
     path: &Path,
     container_key: &str,
 ) -> Result<(), InstallError> {
-    let source = plan.read(path)?;
+    let source = plan.read(path, Kind::Config)?;
     if source.trim().is_empty() {
         return Ok(());
     }
@@ -1984,7 +1968,7 @@ fn update_claude_permission(
     path: &Path,
     grant: bool,
 ) -> Result<(), InstallError> {
-    let source = plan.read(path)?;
+    let source = plan.read(path, Kind::Config)?;
     if source.trim().is_empty() && !grant {
         return Ok(());
     }
@@ -2130,7 +2114,7 @@ fn read_json_object(
     plan: &mut FileUpdatePlan,
     path: &Path,
 ) -> Result<Map<String, Value>, InstallError> {
-    let source = plan.read(path)?;
+    let source = plan.read(path, Kind::Config)?;
     if source.trim().is_empty() {
         Ok(Map::new())
     } else {
@@ -2226,7 +2210,7 @@ fn write_marked_file(
     block: &str,
     force: bool,
 ) -> Result<(), InstallError> {
-    let mut existing = plan.read(path)?;
+    let mut existing = plan.read(path, marker_kind(start))?;
     let replaced = replace_marked_block(&existing, start, end, block);
     if replaced.is_none() {
         existing = remove_orphaned_markers(&existing, start, end);
@@ -2244,13 +2228,22 @@ fn write_marked_file(
     plan.write(path, marker_kind(start), next)
 }
 
+fn remove_marked_guidance(
+    plan: &mut FileUpdatePlan,
+    path: &Path,
+    kind: Kind,
+) -> Result<(), InstallError> {
+    remove_marked_file(plan, path, kind, GUIDANCE_START, GUIDANCE_END)
+}
+
 fn remove_marked_file(
     plan: &mut FileUpdatePlan,
     path: &Path,
+    kind: Kind,
     start: &str,
     end: &str,
 ) -> Result<(), InstallError> {
-    let existing = plan.read(path)?;
+    let existing = plan.read(path, kind)?;
     if !existing
         .lines()
         .any(|line| line.trim() == start || line.trim() == end)
@@ -2260,7 +2253,7 @@ fn remove_marked_file(
     let next = replace_marked_block(&existing, start, end, "")
         .unwrap_or_else(|| remove_orphaned_markers(&existing, start, end));
     if next != existing {
-        plan.write(path, marker_kind(start), next)?;
+        plan.write(path, kind, next)?;
     }
     Ok(())
 }
@@ -2279,7 +2272,7 @@ fn remove_marked_toml_block(
     start: &str,
     end: &str,
 ) -> Result<(), InstallError> {
-    let existing = plan.read(path)?;
+    let existing = plan.read(path, Kind::Config)?;
     if existing.is_empty() {
         return Ok(());
     }
@@ -2300,14 +2293,14 @@ fn remove_marked_toml_block(
         }
     }
     let Some((begin, finish)) = ranges.last().copied() else {
-        return remove_marked_file(plan, path, start, end);
+        return remove_marked_file(plan, path, Kind::Config, start, end);
     };
     let Some(header) = lines[begin..=finish]
         .iter()
         .map(|line| line.trim())
         .find(|line| line.starts_with('['))
     else {
-        return remove_marked_file(plan, path, start, end);
+        return remove_marked_file(plan, path, Kind::Config, start, end);
     };
     let tail = &lines[finish + 1..];
     let dependent_length = tail
@@ -2319,7 +2312,7 @@ fn remove_marked_toml_block(
         !line.is_empty() && !line.starts_with('#')
     });
     if !has_dependents {
-        return remove_marked_file(plan, path, start, end);
+        return remove_marked_file(plan, path, Kind::Config, start, end);
     }
     let in_removed_range = |index: usize| {
         ranges
@@ -2566,7 +2559,7 @@ fn context_warning(
     path: &Path,
     file_name: &str,
 ) -> Result<Option<String>, InstallError> {
-    let source = plan.read(path)?;
+    let source = plan.read(path, Kind::Config)?;
     if source.trim().is_empty() {
         return Ok(None);
     }
@@ -2635,7 +2628,7 @@ fn update_jsonc_container(
     container: &str,
     allow_trailing_comma: bool,
 ) -> Result<(), InstallError> {
-    let existing = plan.read(path)?;
+    let existing = plan.read(path, Kind::Config)?;
     let source = if existing.trim().is_empty() {
         "{}\n".to_owned()
     } else {
@@ -2675,7 +2668,7 @@ fn remove_jsonc_container(
     container: &str,
     allow_trailing_comma: bool,
 ) -> Result<(), InstallError> {
-    let source = plan.read(path)?;
+    let source = plan.read(path, Kind::Config)?;
     if source.trim().is_empty() {
         return Ok(());
     }
@@ -2866,7 +2859,7 @@ fn update_qoder_cli(
     path: &Path,
     options: &AgentOptions,
 ) -> Result<(), InstallError> {
-    let source = plan.read(path)?;
+    let source = plan.read(path, Kind::Config)?;
     let source = if source.trim().is_empty() {
         "{}\n".to_owned()
     } else {
@@ -2960,7 +2953,7 @@ fn update_qoder_cli(
 }
 
 fn remove_qoder_cli(plan: &mut FileUpdatePlan, path: &Path) -> Result<(), InstallError> {
-    let source = plan.read(path)?;
+    let source = plan.read(path, Kind::Config)?;
     if source.trim().is_empty() {
         return Ok(());
     }
