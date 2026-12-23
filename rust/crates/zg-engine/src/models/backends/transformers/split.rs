@@ -1,4 +1,4 @@
-//! Split Jina documents at source byte offsets, before the inference tokenizer truncates.
+//! Split documents at source byte offsets before the inference tokenizer truncates.
 
 use std::{borrow::Cow, iter, ops::Range};
 
@@ -15,8 +15,9 @@ pub(super) fn split_text(
     prefix: &str,
     text: &str,
     max_tokens: usize,
+    add_special_tokens: bool,
     signal: Option<&CancellationToken>,
-) -> Result<Vec<(Range<usize>, usize)>, ModelError> {
+) -> Result<Vec<Range<usize>>, ModelError> {
     let check = || {
         if signal.is_some_and(CancellationToken::is_cancelled) {
             return Err(ModelError::cancelled("Document splitting was cancelled"));
@@ -30,16 +31,18 @@ pub(super) fn split_text(
         } else {
             Cow::Owned(format!("{prefix}{part}"))
         };
-        let encoding = tokenizer.encode(input.as_ref(), true).map_err(|error| {
-            ModelError::internal("Document tokenization failed").with_cause(error)
-        })?;
+        let encoding = tokenizer
+            .encode(input.as_ref(), add_special_tokens)
+            .map_err(|error| {
+                ModelError::internal("Document tokenization failed").with_cause(error)
+            })?;
         check()?;
         Ok::<_, ModelError>(encoding)
     };
     let fits = |e: &Encoding| e.len() <= max_tokens && e.get_overflowing().is_empty();
     let full = encode(text)?;
     if fits(&full) {
-        return Ok(vec![(0..text.len(), full.len())]);
+        return Ok(iter::once(0..text.len()).collect());
     }
     let overhead = encode("")?;
     if !fits(&overhead) || overhead.len() == max_tokens {
@@ -74,7 +77,7 @@ pub(super) fn split_text(
         loop {
             let piece = encode(&text[start..end])?;
             if fits(&piece) {
-                ranges.push((start..end, piece.len()));
+                ranges.push(start..end);
                 break;
             }
             if end > next {

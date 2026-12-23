@@ -150,17 +150,16 @@ pub(crate) struct ModelExecutionStats {
 /// Optional, tokenizer-aware limits for document indexing. Query and direct
 /// embedding calls retain the model's advertised context window.
 pub(crate) trait IndexChunker: Send + Sync {
-    /// Maximum rows times longest row, including metadata and special tokens.
-    fn max_padded_tokens(&self) -> usize;
+    /// Maximum tokens per document input, including prefixes and special tokens.
+    fn max_tokens(&self) -> usize;
 
-    /// Returns overlapping ranges into the original UTF-8 text and the token
-    /// count of each complete model input. Requires a prepared model.
+    /// Returns overlapping ranges into the original UTF-8 text. Requires a prepared model.
     fn split(
         &self,
         prefix: &str,
         text: &str,
         signal: Option<&CancellationToken>,
-    ) -> Result<Vec<(std::ops::Range<usize>, usize)>, ModelError>;
+    ) -> Result<Vec<std::ops::Range<usize>>, ModelError>;
 }
 
 #[async_trait]

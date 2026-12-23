@@ -237,10 +237,11 @@ impl TransformersEmbeddingModel {
 }
 
 impl IndexChunker for TransformersEmbeddingModel {
-    fn max_padded_tokens(&self) -> usize {
-        // Jina materializes a 12-head relative-position bias quadratic in
-        // sequence length. Bound both the longest row and padded batch size.
-        2_048
+    fn max_tokens(&self) -> usize {
+        self.entry
+            .max_index_tokens
+            .unwrap_or(self.entry.max_input_tokens)
+            .min(self.entry.max_input_tokens)
     }
 
     fn split(
@@ -248,15 +249,20 @@ impl IndexChunker for TransformersEmbeddingModel {
         prefix: &str,
         text: &str,
         signal: Option<&CancellationToken>,
-    ) -> Result<Vec<(std::ops::Range<usize>, usize)>, ModelError> {
+    ) -> Result<Vec<std::ops::Range<usize>>, ModelError> {
         let loaded = lock_std_mutex(&self.state)
             .clone()
             .ok_or_else(|| ModelError::internal("Index chunking requires a prepared model"))?;
+        let prefixed = self
+            .entry
+            .document_prefix
+            .map(|doc| format!("{doc}{prefix}"));
         super::split::split_text(
             &loaded.tokenizers.probe,
-            prefix,
+            prefixed.as_deref().unwrap_or(prefix),
             text,
-            self.max_padded_tokens(),
+            self.max_tokens(),
+            self.entry.add_special_tokens,
             signal,
         )
     }
@@ -269,8 +275,7 @@ impl EmbeddingModel for TransformersEmbeddingModel {
     }
 
     fn index_chunker(&self) -> Option<&dyn IndexChunker> {
-        // Keep fragment boundaries stable across devices and CPU fallback.
-        (self.entry.reference == "local/jina-embeddings-v2-base-code").then_some(self)
+        self.entry.max_index_tokens.is_some().then_some(self)
     }
 
     fn concurrency_defaults(&self) -> EmbeddingConcurrencyDefaults {

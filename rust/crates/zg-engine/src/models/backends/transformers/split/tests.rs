@@ -42,11 +42,16 @@ fn probe() -> Tokenizer {
 fn respects_exact_limit_and_stops_after_the_last_full_window() {
     let tokenizer = probe();
     for size in [0, 1, 20] {
-        let pieces = split_text(&tokenizer, "", &"x".repeat(size), 22, None).expect("fits");
-        assert_eq!(pieces, [(0..size, size + 2)]);
+        let pieces = split_text(&tokenizer, "", &"x".repeat(size), 22, true, None).expect("fits");
+        assert_eq!(pieces.len(), 1);
+        assert_eq!(pieces[0], 0..size);
     }
-    let pieces = split_text(&tokenizer, "", &"x".repeat(37), 22, None).expect("two windows");
-    assert_eq!(pieces, [(0..20, 22), (17..37, 22)]);
+    let pieces = split_text(&tokenizer, "", &"x".repeat(37), 22, true, None).expect("two windows");
+    assert_eq!(pieces, [0..20, 17..37]);
+    let pieces = split_text(&tokenizer, "", &"x".repeat(22), 22, false, None)
+        .expect("all tokens available without special tokens");
+    assert_eq!(pieces.len(), 1);
+    assert_eq!(pieces[0], 0..22);
 }
 
 #[test]
@@ -59,16 +64,15 @@ fn preserves_source_and_recounts_each_prefixed_slice_across_probe_overflow() {
         "😃".repeat(32),
         "aé".repeat(40),
     ] {
-        let pieces = split_text(&tokenizer, prefix, &text, 13, None).expect("split text");
+        let pieces = split_text(&tokenizer, prefix, &text, 13, true, None).expect("split text");
         assert!(pieces.len() > 2);
         let mut covered = 0;
-        for (range, count) in pieces {
+        for range in pieces {
             assert!(range.start <= covered && range.end > covered);
             let input = format!("{prefix}{}", &text[range.clone()]);
             let encoding = tokenizer.encode(input, true).expect("verify slice");
             assert!(encoding.get_overflowing().is_empty());
-            assert_eq!(encoding.len(), count);
-            assert!(count <= 13);
+            assert!(encoding.len() <= 13);
             covered = range.end;
         }
         assert_eq!(covered, text.len());
@@ -79,13 +83,15 @@ fn preserves_source_and_recounts_each_prefixed_slice_across_probe_overflow() {
 fn rejects_impossible_budgets_and_honors_cancellation_without_changing_probe() {
     let tokenizer = probe();
     for (prefix, text, limit) in [("", "😀", 5), ("x\n", "y", 4)] {
-        let error = split_text(&tokenizer, prefix, text, limit, None).expect_err("cannot fit");
+        let error =
+            split_text(&tokenizer, prefix, text, limit, true, None).expect_err("cannot fit");
         assert_eq!(error.code(), EngineError::INVALID_ARGUMENT);
     }
     let signal = CancellationToken::new();
     signal.cancel();
-    let error = split_text(&tokenizer, "", "x", 6, Some(&signal)).expect_err("cancelled");
+    let error = split_text(&tokenizer, "", "x", 6, true, Some(&signal)).expect_err("cancelled");
     assert_eq!(error.code(), EngineError::CANCELLED);
-    let pieces = split_text(&tokenizer, "", "😀", 6, None).expect("still usable");
-    assert_eq!(pieces, [(0..4, 6)]);
+    let pieces = split_text(&tokenizer, "", "😀", 6, true, None).expect("still usable");
+    assert_eq!(pieces.len(), 1);
+    assert_eq!(pieces[0], 0..4);
 }

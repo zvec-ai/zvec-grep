@@ -193,6 +193,8 @@ pub(crate) struct TransformersConfig {
     pub(crate) query_prefix: Option<&'static str>,
     pub(crate) document_prefix: Option<&'static str>,
     pub(crate) max_input_tokens: usize,
+    /// Optional per-fragment limit for indexing, including prefixes and special tokens.
+    pub(crate) max_index_tokens: Option<usize>,
     pub(crate) max_batch_size: usize,
 }
 

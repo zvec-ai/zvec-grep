@@ -128,6 +128,7 @@ fn entry_value(entry: EmbeddingCatalogEntry) -> Value {
             download,
             dtype,
             add_special_tokens: _,
+            max_index_tokens: _,
             dimension,
             metric,
             pooling,

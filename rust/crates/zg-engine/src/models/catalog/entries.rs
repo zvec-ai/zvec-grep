@@ -372,6 +372,7 @@ const CATALOG: [EmbeddingCatalogEntry; 17] = [
         query_prefix: Some("Represent this sentence for searching relevant passages: "),
         document_prefix: None,
         max_input_tokens: 512,
+        max_index_tokens: None,
         max_batch_size: 4,
     }),
     EmbeddingCatalogEntry::Transformers(TransformersConfig {
@@ -400,6 +401,7 @@ const CATALOG: [EmbeddingCatalogEntry; 17] = [
         query_prefix: None,
         document_prefix: None,
         max_input_tokens: 256,
+        max_index_tokens: None,
         max_batch_size: 4,
     }),
     EmbeddingCatalogEntry::Model2Vec(Model2VecConfig {
@@ -515,6 +517,7 @@ const CATALOG: [EmbeddingCatalogEntry; 17] = [
         query_prefix: Some("query: "),
         document_prefix: Some("passage: "),
         max_input_tokens: 512,
+        max_index_tokens: None,
         max_batch_size: 4,
     }),
     EmbeddingCatalogEntry::Transformers(TransformersConfig {
@@ -543,6 +546,8 @@ const CATALOG: [EmbeddingCatalogEntry; 17] = [
         query_prefix: None,
         document_prefix: None,
         max_input_tokens: 8_192,
+        // The exported position bias grows quadratically with sequence length.
+        max_index_tokens: Some(2_048),
         max_batch_size: 2,
     }),
     EmbeddingCatalogEntry::Transformers(TransformersConfig {
@@ -571,6 +576,7 @@ const CATALOG: [EmbeddingCatalogEntry; 17] = [
         query_prefix: None,
         document_prefix: None,
         max_input_tokens: 8_192,
+        max_index_tokens: None,
         max_batch_size: 2,
     }),
     EmbeddingCatalogEntry::Transformers(TransformersConfig {
@@ -599,6 +605,7 @@ const CATALOG: [EmbeddingCatalogEntry; 17] = [
         query_prefix: Some("search_query: "),
         document_prefix: Some("search_document: "),
         max_input_tokens: 8_192,
+        max_index_tokens: None,
         max_batch_size: 2,
     }),
     EmbeddingCatalogEntry::Bekko(BekkoConfig {
@@ -646,6 +653,7 @@ mod tests {
     #[test]
     fn catalog_metadata_preserves_content_kinds_and_limits() {
         for (reference, batch_size, tokens, images, image_bytes) in [
+            ("local/jina-embeddings-v2-base-code", 2, 8_192, false, None),
             ("local/embeddinggemma-2", 16, 8_192, false, None),
             (
                 "qwen/qwen3.7-text-embedding-flash",
@@ -682,6 +690,20 @@ mod tests {
             assert_eq!(info.max_input_tokens(), Some(tokens), "{reference}");
             assert_eq!(info.max_image_bytes(), image_bytes, "{reference}");
         }
+    }
+
+    #[test]
+    fn transformer_index_limits_are_opt_in() {
+        let limits: Vec<_> = list_embedding_models()
+            .into_iter()
+            .filter_map(EmbeddingCatalogEntry::transformers_config)
+            .filter_map(|config| {
+                config
+                    .max_index_tokens
+                    .map(|limit| (config.reference, limit))
+            })
+            .collect();
+        assert_eq!(limits, [("local/jina-embeddings-v2-base-code", 2_048)]);
     }
 
     #[test]

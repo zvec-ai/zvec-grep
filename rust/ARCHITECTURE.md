@@ -57,10 +57,11 @@ narrow retrieval without rewriting those rules. Text and code share one
 embedding model per workspace; images are currently skipped.
 
 Before assigning fragment IDs, indexing can refine extraction ranges with
-the prepared model's tokenizer. For `local/jina-embeddings-v2-base-code`,
-each index batch fits 2,048 tokens after padding, including metadata and
-special tokens. Two rows can share a batch when both fit 1,024 tokens.
-Longer input produces overlapping fragments of the same source entity.
+the prepared model's tokenizer when the catalog sets `max_index_tokens`.
+For `local/jina-embeddings-v2-base-code`, each input fits 2,048 tokens,
+including the file path, metadata and special tokens. Longer inputs produce
+overlapping fragments of the same source entity. A batch can contain two
+full-length fragments.
 This leaves the 8,192-token query limit and the storage format unchanged.
 Run `zg --index --rebuild` to apply the policy to unchanged files in an
 existing Jina index.

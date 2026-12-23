@@ -17,15 +17,13 @@ pub(super) fn is_indexable(entity: &ExtractedEntity) -> bool {
 }
 
 /// Keep entity content, source offsets, graph ordinals and PDF maps intact.
-/// Limits follow the same flattened fragment order as the storage projections.
 pub(super) fn refine(
     entities: &mut [ExtractedEntity],
     relative_path: &Path,
     chunker: &dyn IndexChunker,
     max_chars: Option<usize>,
     signal: Option<&CancellationToken>,
-) -> Result<Vec<usize>, EngineError> {
-    let mut limits = Vec::new();
+) -> Result<(), EngineError> {
     for entity in entities.iter_mut().filter(|entity| is_indexable(entity)) {
         let (Content::Text(text) | Content::Code(text)) = &entity.content else {
             return Err(EngineError::unsupported(
@@ -63,16 +61,11 @@ pub(super) fn refine(
                     "Missing token chunks for indexed text",
                 ));
             }
-            for (bytes, tokens) in pieces {
+            for bytes in pieces {
                 // Splitting a long run of whitespace can yield an input
                 // rejected by embedding validation. Keep it in the source.
                 if slice_text(body, bytes.start, bytes.end)?.trim().is_empty() {
                     continue;
-                }
-                if tokens == 0 || tokens > chunker.max_padded_tokens() {
-                    return Err(EngineError::internal(
-                        "Token chunk exceeds the batch budget",
-                    ));
                 }
                 let range = if bytes == (0..body.len()) {
                     original.clone()
@@ -83,9 +76,8 @@ pub(super) fn refine(
                     )?)
                 };
                 entity.fragments.push(range);
-                limits.push(chunker.max_padded_tokens() / tokens);
             }
         }
     }
-    Ok(limits)
+    Ok(())
 }

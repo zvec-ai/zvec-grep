@@ -687,8 +687,6 @@ struct PreparedFragment {
     model: String,
     entity_id: EntityId,
     fragment_id: FragmentId,
-    /// Upper bound on the number of rows after padding to this input's length.
-    batch_limit: usize,
     embedding_content: Vec<Content>,
     fts_text: String,
 }
@@ -698,12 +696,6 @@ struct PreparedFile {
     entities: Vec<Entity>,
     fragments: Vec<PreparedFragment>,
     graph: FileGraphResult,
-}
-
-impl PreparedFile {
-    fn requires_sub_batches(&self, maximum: usize) -> bool {
-        self.fragments.len() > maximum || self.fragments.iter().any(|f| f.batch_limit < maximum)
-    }
 }
 
 enum PrepareError {
@@ -871,7 +863,7 @@ async fn index_candidates_inner<'context>(
             continue;
         }
 
-        if prepared.requires_sub_batches(max_batch_size) {
+        if prepared.fragments.len() > max_batch_size {
             if !current_batch.is_empty() {
                 ensure_model_prepared(context, &mut operation.model_prepared).await?;
                 push_embedding(
@@ -1242,7 +1234,6 @@ async fn prepare_indexed_fragments(
     mut max_chars: Option<usize>,
 ) -> Result<(BoundEntities, Vec<PreparedFragment>), PrepareError> {
     let relative_path = file.relative_path().as_path();
-    let mut batch_limits = None;
     if let Some(chunker) = context.embedding_models[0].index_chunker()
         && entities.iter().any(token_chunks::is_indexable)
     {
@@ -1251,18 +1242,14 @@ async fn prepare_indexed_fragments(
             .map_err(PrepareError::Model)?;
         // Metadata uses a quarter of the character budget. Keep room for
         // the body even at three UTF-8 bytes per UTF-16 metadata unit.
-        max_chars = Some(
-            max_chars
-                .unwrap_or(usize::MAX)
-                .min(chunker.max_padded_tokens()),
-        );
-        batch_limits = Some(token_chunks::refine(
+        max_chars = Some(max_chars.unwrap_or(usize::MAX).min(chunker.max_tokens()));
+        token_chunks::refine(
             &mut entities,
             relative_path,
             chunker,
             max_chars,
             context.signal.as_ref(),
-        )?);
+        )?;
     }
     let bound = bind_indexed_entities(file, entities)?;
     let owners = bound
@@ -1279,16 +1266,6 @@ async fn prepare_indexed_fragments(
         })
         .collect::<Result<HashMap<_, _>, EngineError>>()?;
     let mut fragments = prepare_fragments(&bound.entities, relative_path, max_chars)?;
-    if let Some(limits) = batch_limits {
-        if limits.len() != fragments.len() {
-            return Err(
-                EngineError::internal("Token counts do not match indexed fragments").into(),
-            );
-        }
-        for (fragment, limit) in fragments.iter_mut().zip(limits) {
-            fragment.batch_limit = limit;
-        }
-    }
     for fragment in &mut fragments {
         fragment.model = owners[&fragment.entity_id].clone();
     }
@@ -1381,7 +1358,6 @@ fn prepare_fragments(
                 };
                 Ok(PreparedFragment {
                     model: String::new(),
-                    batch_limit: usize::MAX,
                     entity_id: entity.id().clone(),
                     fragment_id: fragment.id.clone(),
                     fts_text: lexical_text(&content, entity.metadata(), code_path),
@@ -1636,7 +1612,7 @@ async fn embed_prepared_files(
     progress: Option<IndexProgressReporter>,
 ) -> Result<EmbeddingBatchOutcome, ModelError> {
     let started = Instant::now();
-    if files.len() == 1 && files[0].requires_sub_batches(model.info().model().max_batch_size()) {
+    if files.len() == 1 && files[0].fragments.len() > model.info().model().max_batch_size() {
         let file = files.into_iter().next().expect("one prepared file");
         let outcome = match embed_file(
             &file.fragments,
@@ -1757,26 +1733,15 @@ async fn embed_file(
     let maximum = model.info().model().max_batch_size();
     let batch_signal = signal.map_or_else(CancellationToken::new, CancellationToken::child_token);
     let mut running = FuturesUnordered::new();
-    let mut start = 0;
-    while start < fragments.len() {
-        let mut end = start;
-        let mut limit = maximum;
-        for fragment in &fragments[start..] {
-            limit = limit.min(fragment.batch_limit);
-            if end - start >= limit {
-                break;
-            }
-            end += 1;
-        }
+    for (batch_index, fragments) in fragments.chunks(maximum).enumerate() {
         running.push(embed_fragment_batch(
-            start,
-            &fragments[start..end],
+            batch_index * maximum,
+            fragments,
             model,
             scheduler,
             Some(&batch_signal),
             progress.clone(),
         ));
-        start = end;
     }
 
     let mut batches = Vec::new();
@@ -4228,7 +4193,7 @@ mod tests {
     // One token per UTF-8 byte. Exercise the complete indexing pipeline
     // without loading a tokenizer or downloading model artifacts.
     impl IndexChunker for ConcurrentModel {
-        fn max_padded_tokens(&self) -> usize {
+        fn max_tokens(&self) -> usize {
             8
         }
 
@@ -4237,13 +4202,13 @@ mod tests {
             prefix: &str,
             text: &str,
             _: Option<&CancellationToken>,
-        ) -> Result<Vec<(std::ops::Range<usize>, usize)>, ModelError> {
+        ) -> Result<Vec<std::ops::Range<usize>>, ModelError> {
             let mut parts = Vec::new();
             let mut start = 0;
             while start < text.len() {
-                let end = text.floor_char_boundary(start + self.max_padded_tokens() - prefix.len());
+                let end = text.floor_char_boundary(start + self.max_tokens() - prefix.len());
                 assert!(end > start);
-                parts.push((start..end, prefix.len() + end - start));
+                parts.push(start..end);
                 start = end;
             }
             Ok(parts)
@@ -4309,7 +4274,7 @@ mod tests {
                     let [Content::Text(body) | Content::Code(body)] = input.as_slice() else {
                         panic!("expected a single text input");
                     };
-                    assert!(contents.len() * body.len() <= self.max_padded_tokens());
+                    assert!(body.len() <= self.max_tokens());
                 }
             }
             self.calls.fetch_add(1, Ordering::AcqRel);
@@ -4415,7 +4380,6 @@ mod tests {
             EntityId::new(FileId::new(91), &content, &Range::Full).expect("fixture entity ID");
         PreparedFragment {
             model: "local/test".to_owned(),
-            batch_limit: usize::MAX,
             fragment_id: FragmentId::new(&entity_id, ordinal),
             entity_id,
             embedding_content: vec![content],
@@ -4630,7 +4594,7 @@ mod tests {
             assert_eq!(rows[1].fragment_id, FragmentId::new(&rows[0].entity_id, 1));
             assert_eq!(rows[1].fts_text.trim(), "尾");
         }
-        assert_eq!(model.calls.load(Ordering::Acquire), 2);
+        assert_eq!(model.calls.load(Ordering::Acquire), 1);
         index_workspace(&context).await.expect("unchanged");
         assert_eq!(model.prepare_calls.load(Ordering::Acquire), 2);
         std::fs::write(&path, "short").expect("replace");
@@ -4651,7 +4615,7 @@ mod tests {
             fragments: vec![Range::Full],
         };
         let model = ConcurrentModel::with_chunking(true);
-        let limits = token_chunks::refine(
+        token_chunks::refine(
             std::slice::from_mut(&mut entity),
             Path::new("file.txt"),
             &model,
@@ -4659,7 +4623,7 @@ mod tests {
             None,
         )
         .expect("split");
-        assert_eq!(limits, [1, 1]);
+        assert_eq!(entity.fragments.len(), 2);
         assert_eq!(entity.content, content);
         assert_eq!(entity.fragments[0].byte_offsets(), Some((0, 8)));
         assert_eq!(entity.fragments[1].byte_offsets(), Some((16, 22)));
@@ -4676,14 +4640,13 @@ mod tests {
             fragments: vec![Range::Full],
         }];
         let model = ConcurrentModel::with_chunking(true);
-        let limits = token_chunks::refine(&mut entities, path, &model, Some(8), None)
+        token_chunks::refine(&mut entities, path, &model, Some(8), None)
             .expect("count file prefix");
         let bound = bind_entities(FileId::new(42), entities).expect("bind");
         let rows = prepare_fragments(&bound.entities, path, Some(8)).expect("render inputs");
 
         // The fixture's eight-byte budget reserves two bytes for the
         // shortened file header and one for its newline on every row.
-        assert_eq!(limits, [1, 1]);
         assert_eq!(rows.len(), 2);
         for (row, body) in rows.iter().zip(["12345", "678"]) {
             assert_eq!(
@@ -4710,7 +4673,7 @@ mod tests {
             fragments: vec![Range::Byte(ByteRange::new(3, 13).expect("body range"))],
         };
         let model = ConcurrentModel::with_chunking(true);
-        let limits = token_chunks::refine(
+        token_chunks::refine(
             std::slice::from_mut(&mut entity),
             Path::new("doc.md"),
             &model,
@@ -4718,31 +4681,26 @@ mod tests {
             None,
         )
         .expect("split");
-        assert_eq!(limits, [1, 1, 1]);
         let ranges: Vec<_> = entity.fragments.iter().map(Range::byte_offsets).collect();
         assert_eq!(ranges, [Some((3, 6)), Some((6, 10)), Some((10, 13))]);
     }
 
     #[tokio::test]
-    async fn token_budget_packs_short_rows_and_isolates_long_rows() {
+    async fn full_length_fragments_share_batches_up_to_the_model_row_limit() {
         let model = ConcurrentModel::with_chunking(true);
         let scheduler = EmbeddingScheduler::new(
             resolve_embedding_policy(Some(2), model.concurrency_defaults()).expect("policy"),
         );
-        let fragments: Vec<_> = ["abc", "abcd", "abcdef", "x", "123456"]
+        let fragments: Vec<_> = ["12345678", "abcdefgh", "x", "abcdefgh", "abcdefgh"]
             .into_iter()
             .zip(0_u32..)
-            .map(|(text, ordinal)| {
-                let mut fragment = prepared_fragment(text, ordinal);
-                fragment.batch_limit = model.max_padded_tokens() / text.len();
-                fragment
-            })
+            .map(|(text, ordinal)| prepared_fragment(text, ordinal))
             .collect();
         let result = embed_file(&fragments, &model, &scheduler, None, None)
             .await
-            .expect("bounded batches");
+            .expect("embed in pairs");
         assert_eq!(result.vectors.len(), 5);
-        assert_eq!(model.calls.load(Ordering::Acquire), 4);
+        assert_eq!(model.calls.load(Ordering::Acquire), 3);
     }
 
     #[tokio::test]
