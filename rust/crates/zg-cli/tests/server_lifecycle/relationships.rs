@@ -9,7 +9,12 @@ fn invalid_relationship_queries_do_not_start_a_daemon() -> Result<(), Box<dyn Er
         (" ", "1", "symbol must contain"),
         ("target", "0", "relationship limit must be positive"),
     ] {
-        for tool in ["--callers", "--callees"] {
+        for tool in ["--callers", "--callees", "--find-definition"] {
+            let message = if tool == "--find-definition" && limit == "0" {
+                "definition limit must be"
+            } else {
+                message
+            };
             let output = Command::new(&binary)
                 .args([tool, symbol, "--limit", limit, "--mode", "auto", "--home"])
                 .arg(&home)
@@ -24,6 +29,35 @@ fn invalid_relationship_queries_do_not_start_a_daemon() -> Result<(), Box<dyn Er
             );
         }
     }
+    Ok(())
+}
+
+#[test]
+fn unindexed_definitions_match_across_direct_daemon_and_mcp() -> Result<(), Box<dyn Error>> {
+    let _permit = server_test_permit();
+    let binary = PathBuf::from(env!("CARGO_BIN_EXE_zg"));
+    let home = TempDir::new()?;
+    let workspace = TempDir::new()?;
+    let file = Path::new("plain.rs");
+    std::fs::write(
+        workspace.path().join(file),
+        "fn target() {\n}\nfn caller() { target(); }\n",
+    )?;
+    write_long_signature(workspace.path())?;
+    let (mut guard, _) = start_server(&binary, &home, "agent", None, |_| {})?;
+    let mut bridge =
+        StdioBridge::spawn_with_toolset(&binary, home.path(), &guard.listen, Some("agent"))?;
+    bridge.request(&json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {"protocolVersion": "2025-03-26", "capabilities": {},
+            "clientInfo": {"name": "source-test", "version": "1"}}
+    }))?;
+    bridge.notify(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))?;
+    assert_definitions(&binary, home.path(), workspace.path(), &mut bridge, file)?;
+    assert_definition_previews(&binary, home.path(), workspace.path(), &mut bridge)?;
+    assert!(!workspace.path().join(".zvec-grep").exists());
+    bridge.close()?;
+    assert_command_success(&guard.stop()?);
     Ok(())
 }
 
@@ -53,11 +87,7 @@ fn assert_persisted_calls(file: &Path) -> Result<(), Box<dyn Error>> {
         workspace.path().join(file),
         "fn target() {\n}\n\nfn caller() {\n    target();\n}\n",
     )?;
-    std::fs::create_dir(workspace.path().join("src"))?;
-    std::fs::write(
-        workspace.path().join("src/main.py"),
-        "def nested_entry():\n    pass\n",
-    )?;
+    write_long_signature(workspace.path())?;
     let indexed = Command::new(&binary)
         .current_dir(workspace.path())
         .env("ZVEC_GREP_HOME", home.path())
@@ -124,12 +154,141 @@ fn assert_persisted_calls(file: &Path) -> Result<(), Box<dyn Error>> {
         assert_eq!(mcp["result"]["content"][0]["text"], replies[0]);
         assert!(mcp["result"].get("structuredContent").is_none());
     }
+    assert_definitions(&binary, home.path(), workspace.path(), &mut bridge, file)?;
+    assert_definition_previews(&binary, home.path(), workspace.path(), &mut bridge)?;
     assert_suggestions(&binary, home.path(), workspace.path(), &mut bridge, file)?;
     if file.to_str().is_some() {
         assert_glob_filters(&binary, home.path(), workspace.path(), &mut bridge)?;
     }
     bridge.close()?;
     assert_command_success(&guard.stop()?);
+    Ok(())
+}
+
+fn assert_definitions(
+    binary: &Path,
+    home: &Path,
+    workspace: &Path,
+    bridge: &mut StdioBridge,
+    file: &Path,
+) -> Result<(), Box<dyn Error>> {
+    let mut arguments = json!({"root": workspace, "symbol": "target", "limit": 1});
+    if let Some(path) = file.to_str() {
+        arguments["globs"] = json!([path]);
+    }
+    let definition = bridge.request(&json!({
+        "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+        "params": {"name": "zvec_grep_find_definition", "arguments": arguments}
+    }))?;
+    for mode in ["direct", "server", "auto"] {
+        let output = Command::new(binary)
+            .args(["--find-definition", "target", "--limit", "1"])
+            .arg(workspace)
+            .args(["--mode", mode, "--home"])
+            .arg(home)
+            .output()?;
+        assert_command_success(&output);
+        let text = String::from_utf8(output.stdout)?;
+        assert_eq!(definition["result"]["content"][0]["text"], text);
+        assert!(text.contains("  1 | fn target() {\n  2 | }\n"), "{text}");
+        assert!(
+            text.starts_with(&format!("target  {}:1", file.display())),
+            "{text}"
+        );
+        assert!(
+            !text.contains("caller") && !text.contains("call at") && !text.contains("Callers"),
+            "{text}"
+        );
+    }
+    Ok(())
+}
+
+fn write_long_signature(workspace: &Path) -> std::io::Result<()> {
+    std::fs::create_dir(workspace.join("src"))?;
+    std::fs::write(
+        workspace.join("src/main.py"),
+        format!(
+            "def nested_entry(data=\"{}\"):\n    pass\n",
+            "名".repeat(600)
+        ),
+    )
+}
+
+fn assert_definition_previews(
+    binary: &Path,
+    home: &Path,
+    workspace: &Path,
+    bridge: &mut StdioBridge,
+) -> Result<(), Box<dyn Error>> {
+    let mut replies = Vec::new();
+    for mode in ["direct", "server", "auto"] {
+        let output = Command::new(binary)
+            .args(["--find-definition", "nested_entry", "--preview", "none"])
+            .arg(workspace)
+            .args(["--mode", mode, "--home"])
+            .arg(home)
+            .output()?;
+        assert_command_success(&output);
+        replies.push(String::from_utf8(output.stdout)?);
+    }
+    assert!(replies.iter().all(|text| text == &replies[0]));
+    let mut lines = replies[0].lines();
+    assert!(
+        lines
+            .next()
+            .expect("definition location")
+            .ends_with("main.py:1-2")
+    );
+    let signature = lines
+        .next()
+        .and_then(|line| line.strip_prefix("  "))
+        .expect("indented signature");
+    assert_eq!(signature.chars().count(), 512);
+    assert!(signature.ends_with("名…"));
+    assert!(lines.next().is_none());
+
+    let mut id = 100;
+    let mut call = |mut arguments: serde_json::Value| {
+        id += 1;
+        arguments["root"] = json!(workspace);
+        arguments["symbol"] = json!("nested_entry");
+        bridge.request(&json!({
+            "jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": {"name": "zvec_grep_find_definition", "arguments": arguments}
+        }))
+    };
+    for globs in [
+        json!(["src/[mn]ain.py"]),
+        json!(["src/**", "!src/other.py"]),
+        json!([{"pattern":"src/MAIN.py","caseInsensitive":true}]),
+    ] {
+        let response = call(json!({"globs": globs, "limit":1, "preview":"none"}))?;
+        assert_eq!(
+            response["result"]["content"][0]["text"], replies[0],
+            "{response}"
+        );
+    }
+    let miss = call(json!({"globs":["other.py"]}))?;
+    assert_eq!(miss["result"]["content"][0]["text"], "No matches.\n");
+    for invalid in [
+        json!({"globs":"src/**"}),
+        json!({"globs":r#"["src/main.py"]"#}),
+        json!({"globs":["src/main.py",3]}),
+        json!({"globs":[{"pattern":"src/**"},"other.py"]}),
+        json!({"limit":0}),
+        json!({"limit":51}),
+    ] {
+        let response = call(invalid)?;
+        assert_eq!(response["error"]["code"], -32602, "{response}");
+    }
+    for invalid in [
+        json!({"glob":"src/**"}),
+        json!({"limit":"1"}),
+        json!({"preview":"detail"}),
+    ] {
+        let response = call(invalid)?;
+        assert_eq!(response["result"]["isError"], true, "{response}");
+    }
     Ok(())
 }
 

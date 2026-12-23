@@ -1,4 +1,4 @@
-//! Match file modules from indexed declarations without changing stored lexical scopes.
+//! Match Rust file modules from declarations without changing stored lexical scopes.
 
 use std::{
     collections::HashMap,
@@ -35,15 +35,7 @@ impl RustModules {
         metadata: &CodeMetadata,
         scope: &str,
     ) -> EngineResult<bool> {
-        if metadata.language != Some(Language::Rust) || scope.is_empty() {
-            return Ok(false);
-        }
-        let scope = if scope == "crate" {
-            ""
-        } else {
-            scope.strip_prefix("crate::").unwrap_or(scope)
-        };
-        let Some(module) = enclosing_module(scope, metadata.scope.as_deref().unwrap_or("")) else {
+        let Some(module) = file_module(metadata, scope) else {
             return Ok(false);
         };
         self.file_matches(storage, file.relative_path().as_path(), module)
@@ -56,10 +48,7 @@ impl RustModules {
         module: &str,
     ) -> EngineResult<bool> {
         if module.is_empty() {
-            return Ok(matches!(
-                file.file_name().and_then(|name| name.to_str()),
-                Some("lib.rs" | "main.rs")
-            ));
+            return Ok(is_crate_root(file));
         }
         let key = (file.to_owned(), module.to_owned());
         if let Some(&matched) = self.matches.get(&key) {
@@ -116,6 +105,7 @@ impl RustModules {
                 .filter(|(_, (_, metadata))| {
                     metadata.language == Some(Language::Rust)
                         && metadata.symbol_type == Some(SymbolType::Module)
+                        && !metadata.has_rust_path_override
                         && metadata.symbol_name.as_deref() == Some(name)
                 })
                 .map(|(id, _)| id.clone())
@@ -186,6 +176,25 @@ impl RustModules {
         self.external.insert(declaration.id.clone(), external);
         Ok(external)
     }
+}
+
+pub(crate) fn is_crate_root(file: &Path) -> bool {
+    matches!(
+        file.file_name().and_then(|n| n.to_str()),
+        Some("lib.rs" | "main.rs")
+    )
+}
+
+pub(crate) fn file_module<'a>(metadata: &CodeMetadata, scope: &'a str) -> Option<&'a str> {
+    if metadata.language != Some(Language::Rust) || scope.is_empty() {
+        return None;
+    }
+    let scope = if scope == "crate" {
+        ""
+    } else {
+        scope.strip_prefix("crate::").unwrap_or(scope)
+    };
+    enclosing_module(scope, metadata.scope.as_deref().unwrap_or(""))
 }
 
 fn enclosing_module<'a>(scope: &'a str, lexical_scope: &str) -> Option<&'a str> {

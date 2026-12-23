@@ -23,6 +23,7 @@ fn entity(file_id: u32, metadata: bool) -> Entity {
                 is_exported: false,
                 is_declaration: false,
                 is_conditional: false,
+                has_rust_path_override: false,
                 package: None,
                 has_internal_linkage: false,
                 declares_type: false,

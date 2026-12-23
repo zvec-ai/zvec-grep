@@ -332,6 +332,18 @@ async fn execute_command(
                     .map(|reply| DaemonReply::Context(Box::new(reply))),
             )
         }
+        DaemonCommand::FindDefinition(mut request) => {
+            let signal = state.shutdown.child_token();
+            let _guard = signal.clone().drop_guard();
+            request.signal = Some(signal);
+            engine_execution(
+                state
+                    .runtimes
+                    .find_definition(&state.engine, request)
+                    .await
+                    .map(DaemonReply::FindDefinition),
+            )
+        }
         DaemonCommand::Callers(request) => {
             execute_relationships(&state, Direction::In, request, DaemonReply::Callers).await
         }
