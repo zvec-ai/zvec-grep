@@ -33,14 +33,13 @@ use tokio_util::sync::CancellationToken;
 
 use super::pipeline::throw_if_cancelled;
 use super::preprocessor::MacroTimeline;
+use crate::domain::resolution::{NameIndexEntry, ResolutionSnapshot};
 use crate::domain::{
     EdgeProvenance, FileFormat, GraphEdgeKind, SymbolType, reference_compatible_with,
 };
 use crate::extraction::{PYTHON_NONE_TYPE, PYTHON_UNBOUND_TYPE};
-use crate::storage::graph::{
-    DeclaredBinding, ImportReference, NameIndexEntry, Resolution, StoredPendingRef,
-};
-use crate::storage::{IndexStore, ResolutionSnapshot};
+use crate::storage::IndexStore;
+use crate::storage::graph::{DeclaredBinding, ImportReference, Resolution, StoredPendingRef};
 
 /// Outcome of one resolution sweep.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]

@@ -38,9 +38,8 @@ use crate::domain::FileGraphResult;
 use crate::domain::model::EmbeddingModelInfo;
 
 mod read_view;
-mod resolution;
+mod resolver_access;
 pub(crate) use read_view::ReadView;
-pub(crate) use resolution::ResolutionSnapshot;
 
 type StoreRegistry = Mutex<HashMap<PathBuf, Weak<SharedStore>>>;
 static STORES: OnceLock<StoreRegistry> = OnceLock::new();
