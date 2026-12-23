@@ -4,6 +4,7 @@ pub(crate) mod direct_search;
 pub(crate) mod indexed_search;
 pub(crate) mod indexing;
 pub(crate) mod path_search;
+pub(crate) mod pattern_search;
 pub(crate) mod relationships;
 
 mod document;

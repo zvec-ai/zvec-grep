@@ -238,49 +238,6 @@ fn format_duration(milliseconds: u64) -> String {
     }
 }
 
-/// Builds a human-readable summary when dropping an index cleans up a
-/// registered external mapping with a missing source or missing storage.
-#[must_use]
-pub fn drop_cleanup_notice(root: &Path, result: &DropResult) -> Option<String> {
-    if !result.removed_mapping {
-        return None;
-    }
-    let resolved_root = output_path(result.root.as_deref().unwrap_or(root));
-    let storage = result.storage_dir.as_deref().map(output_path);
-    if result.missing_source {
-        return Some(match storage {
-            Some(storage) => format!(
-                "Source directory '{}' does not exist. Removed its index path mapping. {} '{}'.",
-                resolved_root.display(),
-                if result.removed_data {
-                    "Removed index data at"
-                } else {
-                    "No index data found at"
-                },
-                storage.display(),
-            ),
-            None => format!(
-                "Source directory '{}' does not exist. Removed its index path mapping.",
-                resolved_root.display(),
-            ),
-        });
-    }
-    if !result.removed_data {
-        return Some(match storage {
-            Some(storage) => format!(
-                "Removed index path mapping for '{}'. No index data found at '{}'.",
-                resolved_root.display(),
-                storage.display(),
-            ),
-            None => format!(
-                "Removed index path mapping for '{}'. No index data found.",
-                resolved_root.display(),
-            ),
-        });
-    }
-    None
-}
-
 /// Writes the result of an explicit index removal.
 ///
 /// # Errors
@@ -290,7 +247,7 @@ pub fn write_index_drop_result(
     root: &Path,
     result: &DropResult,
 ) -> io::Result<()> {
-    if let Some(notice) = drop_cleanup_notice(root, result) {
+    if let Some(notice) = zg_app::drop_cleanup_notice(root, result) {
         return writeln!(writer, "{notice}");
     }
     writeln!(

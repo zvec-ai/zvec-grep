@@ -160,7 +160,7 @@ jobs:
               if [[ "$RELEASE_TARGET" == linux-x64-gnu ]]; then
                 bash scripts/cuda/build.sh --primary-only
               else
-                cargo build --locked --release --package zg
+                cargo build --locked --release --package zg-cli
               fi
               python3 scripts/prepare-onnxruntime.py --target "$ORT_TARGET" \
                 --cache-dir /work-target/ort-prebuilt --destination /work-target/ort-cpu
