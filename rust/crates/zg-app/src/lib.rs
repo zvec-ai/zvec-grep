@@ -20,7 +20,8 @@ pub use path_lookup::write_path_lookup;
 pub use paths::output_path;
 pub use render::{
     drop_cleanup_notice, rg_path_heading, rg_warnings, write_context_status,
-    write_context_status_with_options, write_context_with_options, write_relationships,
+    write_context_status_with_options, write_context_with_options, write_definitions,
+    write_relationships,
 };
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]

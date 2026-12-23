@@ -59,6 +59,10 @@ impl DirectSearchService {
         }
     }
 
+    pub(crate) fn pattern(&self) -> &PatternSearchService {
+        &self.pattern
+    }
+
     pub(crate) fn with_writers(
         mut self,
         writers: crate::pipelines::indexed_search::writer::WriterContexts,
@@ -107,6 +111,7 @@ impl DirectSearchService {
             signal: options.signal,
             root: Some(root.clone()),
             revision: options.revision,
+            revision_file_filter: None,
             patterns: normalized.patterns,
             paths_selected: use_entity_ranges,
             paths,

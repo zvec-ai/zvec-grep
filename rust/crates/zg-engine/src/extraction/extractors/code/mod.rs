@@ -2,12 +2,14 @@ mod adapter;
 mod csharp_preprocessor;
 pub(in crate::extraction) mod graph;
 mod outline;
+mod rust_modules;
 
 pub(crate) use outline::code_outline;
+pub(crate) use rust_modules::rust_file_modules;
 
 use tree_sitter::{Language, Node, Parser};
 
-use std::collections::HashMap;
+use std::{borrow::Cow, collections::HashMap};
 
 use crate::{
     EngineError,
@@ -46,6 +48,13 @@ const COMPONENT_CODE_FORMATS: [FileFormat; 2] = [FileFormat::Vue, FileFormat::Sv
 /// in generated code, where the alternative is an abort that takes the whole
 /// index down instead of one file's graph.
 const MAX_TREE_DEPTH: usize = 256;
+
+pub(crate) fn supports_symbol_extraction(formats: &[FileFormat]) -> bool {
+    super::is_code_source(formats)
+        && formats.iter().any(|format| {
+            COMPONENT_CODE_FORMATS.contains(format) || resolve_adapter(*format).is_some()
+        })
+}
 
 pub(super) fn extract(
     source: &TextSource,
@@ -114,23 +123,6 @@ fn extract_code(
         return Ok(fallback_output(source, max_chars, overlap_chars));
     };
 
-    let mut parser = Parser::new();
-    if parser.set_language(&language).is_err() {
-        return Ok(fallback_output(source, max_chars, overlap_chars));
-    }
-    let Some(tree) = parser.parse(source.text, None) else {
-        return Ok(fallback_output(source, max_chars, overlap_chars));
-    };
-    // The scan and the walk that follow recurse once per level of this tree,
-    // and a generated file can nest deeper than the stack the pass runs on. The
-    // depth is read without recursion, before either pass starts, so a tree
-    // neither of them can bound answers as plain text in both graph settings:
-    // the file stays searchable and no abort ends the whole index.
-    if tree_depth(&tree) > MAX_TREE_DEPTH {
-        return Ok(fallback_output(source, max_chars, overlap_chars));
-    }
-    let bytes = source.text.as_bytes();
-    let mut entities = Vec::new();
     // The walk buffers containment edges and name references; the post-walk
     // partition splits them into in-file resolved edges and pending refs.
     // A workspace without graph storage gets a context that records nothing.
@@ -139,6 +131,20 @@ fn extract_code(
     } else {
         WalkContext::disabled()
     };
+    let Some((tree, input)) = parse_code(source.text, &language, code_format, &mut graph_context)
+    else {
+        return Ok(fallback_output(source, max_chars, overlap_chars));
+    };
+    let bytes = input.as_ref();
+    // The scan and the walk that follow recurse once per level of this tree,
+    // and a generated file can nest deeper than the stack the pass runs on. The
+    // depth is read without recursion, before either pass starts, so a tree
+    // neither of them can bound answers as plain text in both graph settings:
+    // the file stays searchable and no abort ends the whole index.
+    if tree_depth(&tree) > MAX_TREE_DEPTH {
+        return Ok(fallback_output(source, max_chars, overlap_chars));
+    }
+    let mut entities = Vec::new();
     // Factory return types register before the entity walk so a bare-call
     // initializer binds its factory even when the factory is spelled after
     // the caller in this file. The scans below only feed the graph, so a walk
@@ -188,6 +194,64 @@ fn extract_code(
         code_format,
         (max_chars, overlap_chars),
     ))
+}
+
+fn parse_code<'a>(
+    source: &'a str,
+    language: &Language,
+    format: FileFormat,
+    context: &mut WalkContext,
+) -> Option<(tree_sitter::Tree, Cow<'a, [u8]>)> {
+    let mut parser = Parser::new();
+    parser.set_language(language).ok()?;
+    let tree = parser.parse(source, None)?;
+    if format == FileFormat::Cpp
+        && tree.root_node().has_error()
+        && let Some((input, offsets)) = cpp_shared_body_input(source)
+        && let Some(recovered) = parser.parse(&input, None)
+        && !recovered.root_node().has_error()
+    {
+        context.cpp_shared_bodies = offsets;
+        return Some((recovered, Cow::Owned(input)));
+    }
+    Some((tree, Cow::Borrowed(source.as_bytes())))
+}
+
+// Two alternative signatures sharing one body can flatten the entire class
+// into an ERROR node. Give the first a temporary empty body in the #else
+// line. The walk maps it back to the real body without moving any offsets.
+fn cpp_shared_body_input(source: &str) -> Option<(Vec<u8>, Vec<usize>)> {
+    let mut input = None;
+    let mut bodies = Vec::new();
+    let signature = |s: &str| s.contains('(') && s.contains(')') && !s.contains([';', '{', '}']);
+    for offsets in line_byte_offsets(source).windows(6) {
+        let line = |i: usize| source[offsets[i]..offsets[i + 1]].trim();
+        if line(2) != "#else"
+            || line(4) != "#endif"
+            || !line(0).starts_with("#if")
+            || !source[offsets[5]..].trim_start().starts_with('{')
+            || !signature(line(1))
+            || !signature(line(3))
+        {
+            continue;
+        }
+        let bytes = input.get_or_insert_with(|| source.as_bytes().to_vec());
+        for i in [0, 2, 4] {
+            bytes[offsets[i]..offsets[i + 1] - 1].fill(b' ');
+        }
+        bytes[offsets[2]..offsets[2] + 2].copy_from_slice(b"{}");
+        bodies.push(offsets[2]);
+    }
+    input.map(|bytes| (bytes, bodies))
+}
+
+fn cpp_shared_body<'tree>(node: Node<'tree>, offsets: &[usize]) -> Option<Node<'tree>> {
+    if offsets.is_empty() || node.kind() != "function_definition" {
+        return None;
+    }
+    let body = node.child_by_field_name("body")?;
+    offsets.binary_search(&body.start_byte()).ok()?;
+    node.next_named_sibling()?.child_by_field_name("body")
 }
 
 /// Deepest nesting one parsed tree holds, read with a cursor rather than a
@@ -583,7 +647,7 @@ fn walk_entity_node<'tree>(
         }
         out.push(CodeEntity {
             node: entity,
-            end_node: entity,
+            end_node: cpp_shared_body(entity, &graph_context.cpp_shared_bodies).unwrap_or(entity),
             language: adapter.language(),
             name,
             symbol_type,
@@ -629,22 +693,12 @@ fn walk_entity_node<'tree>(
         } else {
             None
         };
-        scan_call_edges(
-            entity.node,
-            entity_index,
-            source,
-            format,
-            graph_context,
-            boundary,
-        );
-        scan_binding_declarations(
-            entity.node,
-            entity_index,
-            source,
-            format,
-            graph_context,
-            boundary,
-        );
+        // Both alternative C++ methods own the calls in the shared body.
+        let shared = (entity.end_node != entity.node).then_some(entity.end_node);
+        for part in std::iter::once(entity.node).chain(shared) {
+            scan_call_edges(part, entity_index, source, format, graph_context, boundary);
+            scan_binding_declarations(part, entity_index, source, format, graph_context, boundary);
+        }
         collect_inheritance_edges(entity.node, source, format, entity_index, graph_context);
     }
     // Synthetic members have no separate declaration walk. Descend their
@@ -1046,7 +1100,7 @@ fn append_entity(
     overlap_chars: usize,
     output: &mut Vec<ExtractedEntity>,
 ) {
-    let metadata = code_entity_metadata(entity);
+    let metadata = code_entity_metadata(entity, source.text);
     let (content_max, content_overlap) = chunk_options_for_metadata_with_path(
         max_chars,
         overlap_chars,
@@ -1213,7 +1267,7 @@ fn has_searchable_text(text: &str) -> bool {
         .any(char::is_alphanumeric)
 }
 
-fn code_entity_metadata(entity: &CodeEntity<'_>) -> EntityMetadata {
+fn code_entity_metadata(entity: &CodeEntity<'_>, source: &str) -> EntityMetadata {
     // Java scopes join with dots — `CallHierarchy.Base::bar` is the language's
     // own qualified-member spelling, and relationship queries split the symbol
     // at the last `::` expecting exactly that scope spelling.
@@ -1233,6 +1287,9 @@ fn code_entity_metadata(entity: &CodeEntity<'_>) -> EntityMetadata {
         is_exported: entity.is_exported,
         is_declaration: entity.is_declaration,
         is_conditional: entity.is_conditional,
+        has_rust_path_override: entity.format == FileFormat::Rust
+            && entity.node.kind() == "mod_item"
+            && rust_modules::has_path_override(entity.node, source),
         package: entity.package.clone(),
         has_internal_linkage: entity.has_internal_linkage,
         declares_type: entity.declares_type,

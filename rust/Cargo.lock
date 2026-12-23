@@ -6917,6 +6917,7 @@ dependencies = [
  "zg-ort-native",
  "zg-pattern",
  "zg-pdfium",
+ "zg-testkit",
  "zvec-rust",
 ]
 

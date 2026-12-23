@@ -32,7 +32,12 @@ fn main_help_aliases_have_one_stable_surface() {
 
 #[test]
 fn command_help_and_topic_aliases_are_identical() {
+    assert!(stdout(&["--find-definition", "--help"]).contains("--rev REV"));
     assert_eq!(stdout(&["--index", "--help"]), stdout(&["--help", "index"]));
+    assert_eq!(
+        stdout(&["--find-definition", "--help"]),
+        stdout(&["--help", "find-definition"])
+    );
     assert_eq!(stdout(&["-h", "search"]), stdout(&["--help", "search"]));
     assert_eq!(
         stdout(&["--help", "environment"]),
@@ -44,6 +49,7 @@ fn command_help_and_topic_aliases_are_identical() {
 fn every_documented_help_topic_is_available() {
     for topic in [
         "search",
+        "find-definition",
         "callers",
         "callees",
         "index",
@@ -183,7 +189,10 @@ fn unknown_help_topics_including_old_query_alias_are_user_errors() {
 #[test]
 fn relationship_help_explains_persisted_edges_and_limit() {
     for command in ["callers", "callees"] {
+        let invalid = zg(&[&format!("--{command}"), "target", "--rev", "HEAD"]);
+        assert!(String::from_utf8_lossy(&invalid.stderr).contains("unexpected argument '--rev'"));
         let help = stdout(&[&format!("--{command}"), "--help"]);
+        assert!(!help.contains("--rev"));
         assert_eq!(help, stdout(&["--help", command]));
         assert!(help.contains("--limit <N>"));
         assert!(help.contains("truncation notice"));

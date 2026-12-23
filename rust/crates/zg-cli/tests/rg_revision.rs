@@ -1,4 +1,7 @@
-//! End-to-end coverage of ripgrep over immutable Git revisions.
+//! End-to-end coverage of search over immutable Git revisions.
+
+#[path = "rg_revision/definitions.rs"]
+mod definitions;
 
 use std::{
     error::Error,
@@ -30,23 +33,13 @@ impl Repo {
 
     fn command(&self, executable: &str) -> Command {
         let mut command = Command::new(executable);
+        zg_testkit::isolate_git(&mut command, self.user.path());
         command
             .current_dir(self.root.path())
-            .env("HOME", self.user.path())
-            .env("USERPROFILE", self.user.path())
-            .env("XDG_CONFIG_HOME", self.user.path())
-            .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("ZVEC_GREP_HOME", self.user.path().join("runtime"))
             .env("NO_COLOR", "1");
         for key in [
             "RIPGREP_CONFIG_PATH",
-            "GIT_CONFIG_GLOBAL",
-            "GIT_DIR",
-            "GIT_WORK_TREE",
-            "GIT_COMMON_DIR",
-            "GIT_INDEX_FILE",
-            "GIT_OBJECT_DIRECTORY",
-            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
             "ZVEC_GREP_MODE",
             "ZVEC_GREP_EMBEDDING",
         ] {

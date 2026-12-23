@@ -16,17 +16,102 @@ use super::{File, RevisionError, RevisionQuery, RevisionResult};
 pub struct Snapshot<'a> {
     query: RevisionQuery<'a>,
     repo: ThreadSafeRepository,
+    commit: ObjectId,
+    tree: Option<ObjectId>,
     files: Vec<File>,
 }
 
-// Resolve the revision once. Use the supplied root, not the process working
-// directory, to scope both CLI and library searches to the same subtree.
-fn resolve(root: &Path, rev: &str) -> RevisionResult<(gix::Repository, Option<ObjectId>)> {
+/// The commit and search subtree pinned by a scan, independent of its filters.
+pub struct RevisionTree {
+    repo: gix::Repository,
+    commit: ObjectId,
+    tree: Option<ObjectId>,
+}
+
+/// Result of a bounded read of a regular file from a Git tree.
+pub enum BlobRead {
+    Missing,
+    TooLarge,
+    Data(Vec<u8>),
+}
+
+impl RevisionTree {
+    /// Full ID after peeling annotated tags.
+    #[must_use]
+    pub fn commit_id(&self) -> String {
+        self.commit.to_string()
+    }
+
+    fn blob_id(&self, path: &Path) -> RevisionResult<Option<ObjectId>> {
+        if !path
+            .components()
+            .all(|part| matches!(part, std::path::Component::Normal(_)))
+        {
+            return Err(RevisionError::InvalidArgument(
+                "expected a relative Git file path inside the search root".into(),
+            ));
+        }
+        let Some(root) = self.tree else {
+            return Ok(None);
+        };
+        let Some((parent, name)) = path.parent().zip(path.file_name()) else {
+            return Ok(None);
+        };
+        let Some(parent) = subtree(&self.repo, root, parent)? else {
+            return Ok(None);
+        };
+        let tree = self.repo.find_tree(parent).map_err(object_error)?;
+        for entry in tree.iter() {
+            let entry = entry.map_err(object_error)?;
+            if entry.filename() == name.as_encoded_bytes() && entry.mode().is_blob() {
+                return Ok(Some(entry.object_id()));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Check for a regular file without loading its contents.
+    ///
+    /// # Errors
+    /// Rejects paths outside the subtree and propagates Git tree errors.
+    pub fn is_file(&self, path: &Path) -> RevisionResult<bool> {
+        Ok(self.blob_id(path)?.is_some())
+    }
+
+    /// Look up a path relative to the search root, even outside the scan globs.
+    ///
+    /// # Errors
+    /// Rejects paths outside the subtree and propagates Git object failures.
+    pub fn read_blob(&self, path: &Path, max_bytes: u64) -> RevisionResult<BlobRead> {
+        let Some(id) = self.blob_id(path)? else {
+            return Ok(BlobRead::Missing);
+        };
+        if self.repo.find_header(id).map_err(object_error)?.size() > max_bytes {
+            return Ok(BlobRead::TooLarge);
+        }
+        Ok(BlobRead::Data(
+            self.repo.find_blob(id).map_err(object_error)?.take_data(),
+        ))
+    }
+}
+
+/// Validate the syntax shared by Git searches before accessing a repository.
+///
+/// # Errors
+/// Rejects empty, option-like or path-qualified revisions and control delimiters.
+pub fn validate_revision(rev: &str) -> RevisionResult<()> {
     if rev.trim().is_empty() || rev.starts_with('-') || rev.contains([':', '\0', '\n', '\r']) {
         return Err(RevisionError::InvalidArgument(
             "expected a Git commit revision".into(),
         ));
     }
+    Ok(())
+}
+
+// Resolve the revision once. Use the supplied root, not the process working
+// directory, to scope both CLI and library searches to the same subtree.
+fn resolve(root: &Path, rev: &str) -> RevisionResult<RevisionTree> {
+    validate_revision(rev)?;
     let canonical = |path: &Path| {
         path.canonicalize()
             .map_err(|e| RevisionError::Io("cannot resolve Git worktree path", e))
@@ -73,16 +158,20 @@ fn resolve(root: &Path, rev: &str) -> RevisionResult<(gix::Repository, Option<Ob
             Err(e) => return Err(invalid(e)),
         }
     };
-    let tree = repo
-        .find_object(id)
-        .and_then(gix::Object::peel_to_commit)
-        .map_err(invalid)?
-        .tree_id()
-        .map_err(object_error)?
-        .detach();
+    let (commit, tree) = {
+        let commit = repo
+            .find_object(id)
+            .and_then(gix::Object::peel_to_commit)
+            .map_err(invalid)?;
+        (commit.id, commit.tree_id().map_err(object_error)?.detach())
+    };
     // The current directory may not have existed at this commit.
     let scoped = subtree(&repo, tree, prefix)?;
-    Ok((repo, scoped))
+    Ok(RevisionTree {
+        repo,
+        commit,
+        tree: scoped,
+    })
 }
 
 // Ask Git only for the commit ID and keep tree traversal and blob reads shared.
@@ -269,7 +358,7 @@ impl<'a> Snapshot<'a> {
             RevisionError::InvalidArgument("expected a Git commit revision".into())
         })?;
         query.check_cancelled()?;
-        let (repo, tree) = resolve(root, revision)?;
+        let RevisionTree { repo, commit, tree } = resolve(root, revision)?;
         // Validate paths and resolve the revision even when no match is possible.
         // Leave the paths unchecked for diagnostics when skipping tree traversal.
         if !plan.is_listing() && !plan.matches_possible() {
@@ -284,8 +373,20 @@ impl<'a> Snapshot<'a> {
         Ok(Some(Self {
             query,
             repo: repo.into_sync(),
+            commit,
+            tree,
             files,
         }))
+    }
+
+    /// Keep reading from this exact subtree after dropping the scan and its plan.
+    #[must_use]
+    pub fn revision_tree(&self) -> RevisionTree {
+        RevisionTree {
+            repo: self.repo.to_thread_local(),
+            commit: self.commit,
+            tree: self.tree,
+        }
     }
 
     /// Count selected Git paths that this platform could not represent.
@@ -298,6 +399,11 @@ impl<'a> Snapshot<'a> {
     #[must_use]
     pub fn into_checked_paths(self) -> (Vec<PathBuf>, Vec<PathBuf>) {
         self.query.into_checked_paths()
+    }
+
+    /// Narrow the scan before loading or grouping blobs, preserving Git order.
+    pub fn retain_files(&mut self, keep: impl Fn(&Path) -> bool) {
+        self.files.retain(|(path, _)| keep(path));
     }
 
     /// Return the selected paths in Git byte order without loading blobs.

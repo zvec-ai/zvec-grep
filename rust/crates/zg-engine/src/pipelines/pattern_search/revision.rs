@@ -26,9 +26,12 @@ pub(super) fn search(
     plan: &ripgrep::Plan,
 ) -> EngineResult<PatternSearchReply> {
     let cancelled = || check_cancelled(request).is_err();
-    let Some(snapshot) = Snapshot::open(root, plan, &request.paths, &cancelled)? else {
+    let Some(mut snapshot) = Snapshot::open(root, plan, &request.paths, &cancelled)? else {
         return Ok(super::empty_reply(root, request, &CheckedPaths::default()));
     };
+    if let Some(keep) = request.revision_file_filter {
+        snapshot.retain_files(keep);
+    }
     let truncated = std::sync::Arc::new(AtomicBool::new(false));
     let mut matches = Vec::new();
     snapshot.scan(
@@ -56,6 +59,7 @@ pub(super) fn search(
     let truncated = truncated.load(Ordering::Relaxed)
         || (request.options.matching.stop_on_nonmatch && !matches.is_empty());
     let skipped = snapshot.skipped_non_utf8_paths();
+    let revision_tree = snapshot.revision_tree();
     let (existing, missing) = snapshot.into_checked_paths();
     let checked = CheckedPaths { existing, missing };
     let mut diagnostics = diagnostics(request, &checked, truncated);
@@ -64,6 +68,7 @@ pub(super) fn search(
     diagnostics.ignored_directories.clear();
     Ok(PatternSearchReply {
         root: root.to_path_buf(),
+        revision_tree: Some(Box::new(revision_tree)),
         matches,
         deferred: None,
         diagnostics,

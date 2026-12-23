@@ -8,7 +8,7 @@ use std::{
 
 mod objects;
 
-pub use objects::Snapshot;
+pub use objects::{BlobRead, RevisionTree, Snapshot, validate_revision};
 
 #[derive(Debug, thiserror::Error)]
 pub enum RevisionError {
