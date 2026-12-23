@@ -96,3 +96,42 @@ dbg_macro = "deny"
 todo = "deny"
 unimplemented = "deny"
 unwrap_used = "deny"
+
+# Optimize external crates in dev/test builds while keeping workspace crates fast
+# to recompile with line tables intact; rust-cache reuses compiled dependencies.
+[profile.dev.package."*"]
+opt-level = 1
+debug = 0
+
+# Keep SHA-256 verification (standalone bundle tests and live model checks) at
+# full speed, and optimize the hottest runtime dependencies at -O2 without
+# paying -O2 cold-compile cost across all 480+ crates and C parser tables.
+[profile.dev.package.sha2]
+opt-level = 3
+
+[profile.dev.package.libsqlite3-sys]
+opt-level = 2
+
+[profile.dev.package.rusqlite]
+opt-level = 2
+
+[profile.dev.package.serde]
+opt-level = 2
+
+[profile.dev.package.serde_json]
+opt-level = 2
+
+[profile.dev.package.regex-automata]
+opt-level = 2
+
+[profile.dev.package.tree-sitter]
+opt-level = 2
+
+[profile.dev.package.tokenizers]
+opt-level = 2
+
+# Keep build scripts and proc-macros unoptimized so cold builds and cargo check
+# do not spend minutes optimizing syn/derive/build-helper crates.
+[profile.dev.build-override]
+opt-level = 0
+debug = 0
