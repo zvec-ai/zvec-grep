@@ -383,8 +383,7 @@ async fn find_definition_ranks_bodies_and_types_before_truncating() -> TestResul
 }
 
 #[tokio::test]
-async fn find_definition_keeps_cpp_scopes_and_go_constants_with_and_without_an_index() -> TestResult
-{
+async fn find_definition_keeps_cpp_scopes_with_and_without_an_index() -> TestResult {
     let temporary = tempdir()?;
     let root = temporary.path();
     let mut header = String::from(
@@ -401,10 +400,6 @@ async fn find_definition_keeps_cpp_scopes_and_go_constants_with_and_without_an_i
     header.push_str("};\nint other() { return 1; }\n}\n");
     header.push_str("void A::run() {}\nnamespace DB { void A::run() {} }\n");
     fs::write(root.join("column.h"), header)?;
-    fs::write(
-        root.join("kind.go"),
-        "package ast\nconst (\n    KindUnknown Kind = iota\n    KindJSImportDeclaration\n    Alpha, Beta = 1, 2\n    _, Other = 3, 4\n)\nconst Solo = 1\nfunc f() { const Local = 1 }\n",
-    )?;
     let engine = ZvecGrep::new();
     let server = EmbeddingServer::start()?;
     for indexed in [false, true] {
@@ -429,18 +424,10 @@ async fn find_definition_keeps_cpp_scopes_and_go_constants_with_and_without_an_i
             ("DB::other", "DB::other", 24),
             ("A::run", "A::run", 26),
             ("DB::A::run", "DB::A::run", 27),
-            ("KindUnknown", "KindUnknown", 3),
-            ("KindJSImportDeclaration", "KindJSImportDeclaration", 4),
-            ("Alpha", "Alpha", 5),
-            ("Beta", "Beta", 5),
-            ("Other", "Other", 6),
-            ("Solo", "Solo", 8),
             ("Const::getDataAt", "", 0),
             ("::ColumnConst::getDataAt", "", 0),
             ("wrong::ColumnConst::getDataAt", "", 0),
             ("ColumnConst::other", "", 0),
-            ("_", "", 0),
-            ("Local", "", 0),
         ] {
             let result = engine
                 .find_definition(DefinitionOptions {

@@ -1,5 +1,5 @@
 //! Select bounded groups in the index before loading definition payloads.
-use super::{definition_rank, matches_relative_cpp, matches_scope, preview};
+use super::{check_cancelled, definition_rank, matches_relative_cpp, matches_scope, preview};
 use crate::{
     EngineResult,
     api::definitions::{
@@ -8,8 +8,7 @@ use crate::{
     domain::{EntityId, EntityMetadata, FileRecord},
     pipelines::symbols::{
         lookup::{
-            check_cancelled, compare_symbols, describe, load_symbols, select_exact, symbol_filter,
-            visit_symbols,
+            compare_symbols, describe, load_symbols, select_exact, symbol_filter, visit_symbols,
         },
         storage::SymbolStorage,
     },
@@ -48,7 +47,7 @@ fn definition_groups(
         name,
         scope,
         Some(filter),
-        options.signal.as_ref(),
+        || check_cancelled(options.signal.as_ref()),
         |code, scope| matches_scope(code, scope) || matches_relative_cpp(code, &options.symbol),
         |id, file, code| {
             let groups = if matches_relative_cpp(code, &options.symbol) {

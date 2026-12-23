@@ -19,6 +19,7 @@ pub(crate) async fn query(
 ) -> EngineResult<RelationshipResult> {
     options.validate()?;
     let read = SymbolRead {
+        operation: "relationships",
         root: options.root.as_deref(),
         signal: options.signal.as_ref(),
         lock_timeout_ms: options.lock_timeout_ms,

@@ -42,6 +42,7 @@ impl SymbolStorage for IndexStore {
 }
 
 pub(crate) struct SymbolRead<'a> {
+    pub(crate) operation: &'static str,
     pub(crate) root: Option<&'a Path>,
     pub(crate) signal: Option<&'a CancellationToken>,
     pub(crate) lock_timeout_ms: Option<u64>,
@@ -74,7 +75,7 @@ pub(crate) async fn read_index<T: Send + 'static>(
         &source_root,
         &layout,
         &wait,
-        "relationships",
+        read.operation,
         Some(&indexing.writers),
         |_| Ok(Some(())),
     )

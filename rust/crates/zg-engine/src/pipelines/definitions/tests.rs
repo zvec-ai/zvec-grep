@@ -4,6 +4,15 @@ use crate::{
 };
 use std::{fmt::Write, fs, path::PathBuf};
 
+#[test]
+fn cancelled_definition_lookup_identifies_the_operation() {
+    let signal = tokio_util::sync::CancellationToken::new();
+    signal.cancel();
+    let error = super::check_cancelled(Some(&signal)).expect_err("cancelled lookup");
+    assert_eq!(error.code(), crate::EngineError::CANCELLED);
+    assert_eq!(error.message(), "definition lookup was cancelled");
+}
+
 #[tokio::test]
 async fn preview_budgets_follow_the_final_locations() -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir().expect("workspace");
@@ -243,6 +252,43 @@ async fn unindexed_scan_marks_incomplete_and_does_not_mask_invalid_indexes() {
     fs::create_dir(root.join(".zvec-grep")).expect("invalid index");
     fs::write(root.join(".zvec-grep/manifest.json"), "{").expect("invalid manifest");
     assert!(engine.find_definition(request).await.is_err());
+}
+
+#[tokio::test]
+async fn unindexed_scan_reserves_the_budget_for_symbol_extractors() -> std::io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    for i in 0..128 {
+        fs::write(root.join(format!("a{i}.css")), "/* function Widget() */")?;
+    }
+    fs::write(root.join("Widget.sql"), "SELECT Widget")?;
+    fs::write(
+        root.join("jsconfig.json"),
+        format!(r#"{{"Widget":"{}"}}"#, "x".repeat(2 * 1024 * 1024)),
+    )?;
+    fs::write(root.join("z.ts"), "export function Widget() {}")?;
+    for path in ["view.vue", "view.svelte"] {
+        fs::write(root.join(path), "<script>\nfunction Widget() {}\n</script>")?;
+    }
+    let result = ZvecGrep::new()
+        .find_definition(DefinitionOptions {
+            root: Some(root.into()),
+            symbol: "Widget".into(),
+            ..DefinitionOptions::default()
+        })
+        .await
+        .expect("scan");
+    let paths: Vec<_> = result
+        .matches
+        .into_iter()
+        .map(|item| item.symbol.file_path)
+        .collect();
+    assert_eq!(
+        paths,
+        ["view.svelte", "view.vue", "z.ts"].map(PathBuf::from)
+    );
+    assert!(!result.scan_incomplete);
+    Ok(())
 }
 
 #[tokio::test]

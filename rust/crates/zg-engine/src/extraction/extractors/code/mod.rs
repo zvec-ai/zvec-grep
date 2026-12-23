@@ -49,6 +49,13 @@ const COMPONENT_CODE_FORMATS: [FileFormat; 2] = [FileFormat::Vue, FileFormat::Sv
 /// index down instead of one file's graph.
 const MAX_TREE_DEPTH: usize = 256;
 
+pub(crate) fn supports_symbol_extraction(formats: &[FileFormat]) -> bool {
+    super::is_code_source(formats)
+        && formats.iter().any(|format| {
+            COMPONENT_CODE_FORMATS.contains(format) || resolve_adapter(*format).is_some()
+        })
+}
+
 pub(super) fn extract(
     source: &TextSource,
     options: ChunkOptions,
@@ -1139,21 +1146,17 @@ fn append_code_gaps(
     overlap_chars: usize,
     output: &mut Vec<ExtractedEntity>,
 ) {
-    let include_gaps = match format {
-        // When constants are the only Go symbols, extracting them replaces the
-        // whole-file fallback. Keep imports and variables searchable too.
-        FileFormat::Go => entities
-            .iter()
-            .all(|entity| entity.symbol_type == Some(SymbolType::Value)),
-        FileFormat::C
-        | FileFormat::Cpp
-        | FileFormat::CSharp
-        | FileFormat::JavaScript
-        | FileFormat::Php
-        | FileFormat::TypeScript => true,
-        _ => false,
-    };
-    if output.is_empty() || !include_gaps {
+    if output.is_empty()
+        || !matches!(
+            format,
+            FileFormat::C
+                | FileFormat::Cpp
+                | FileFormat::CSharp
+                | FileFormat::JavaScript
+                | FileFormat::Php
+                | FileFormat::TypeScript
+        )
+    {
         return;
     }
     let mut covered = Vec::with_capacity(entities.len() * 2);
@@ -1193,7 +1196,7 @@ fn append_code_gaps(
 
     // A JS/TS gap is a statement of a body no entity owns; only callbacks
     // carry contents worth searching, and indexing the rest would duplicate
-    // the statements between declarations. C/C++, Go, C# and PHP gaps are the whole
+    // the statements between declarations. C/C++, C# and PHP gaps are the whole
     // uncovered text, so they are taken as they are.
     if matches!(format, FileFormat::JavaScript | FileFormat::TypeScript) {
         let mut callbacks = Vec::new();

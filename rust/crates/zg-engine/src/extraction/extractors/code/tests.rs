@@ -28,26 +28,23 @@ fn signature<'a>(fragments: &'a [super::ExtractedEntity], name: &str) -> &'a str
 }
 
 #[test]
-fn go_constants_preserve_unowned_source_in_the_index() {
+fn go_constants_and_variables_keep_whole_file_chunks() {
     let source = test_source(
         &[FileFormat::Go],
         "sys_bsd.go",
-        "package ipv4\nconst sockoptReceiveInterface = 1\nvar (\n ctlOpts = []int{42}\n sockOpts = 7\n)\n",
+        "package ipv4\n// Socket options.\nconst (\n Alpha = iota\n Beta\n X, Y = 1, 2\n)\nconst Solo = 3\nvar ctlOpts = []int{Alpha, Beta}",
     );
     for output in [
         extract_for_indexing(source, ChunkOptions::default()).expect("code extraction"),
         crate::extraction::extract_without_graph(source, ChunkOptions::default())
             .expect("code extraction"),
     ] {
+        assert_eq!(output.fragments.len(), 1);
+        assert!(test_metadata(&output.fragments[0]).is_none());
         assert_eq!(
-            signature(&output.fragments, "sockoptReceiveInterface"),
-            "sockoptReceiveInterface = 1"
+            test_content(&output.fragments[0]),
+            Content::Code(source.text.into())
         );
-        assert!(output.fragments.iter().any(|fragment| {
-            test_metadata(fragment).is_none()
-                && matches!(test_content(fragment), Content::Code(text)
-                if text.contains("ctlOpts = []int{42}") && text.contains("sockOpts = 7"))
-        }));
     }
 }
 

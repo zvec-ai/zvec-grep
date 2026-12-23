@@ -6,9 +6,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use super::{DefinitionRank, definition_rank, matches_relative_cpp, matches_scope, preview};
+use super::{
+    DefinitionRank, check_cancelled, definition_rank, matches_relative_cpp, matches_scope, preview,
+};
 use crate::pipelines::symbols::{
-    lookup::{check_cancelled, compare_symbols, describe_symbol, dotted_symbol, split_symbol},
+    lookup::{compare_symbols, describe_symbol, dotted_symbol, split_symbol},
     rust_modules::{file_module, is_crate_root},
 };
 use crate::{
@@ -20,8 +22,10 @@ use crate::{
             DefinitionResult, SymbolDefinition,
         },
     },
-    domain::{CodeMetadata, Content, EntityMetadata, FileCategory, FileFormat},
-    extraction::{ChunkOptions, TextSource, extract, rust_file_modules},
+    domain::{CodeMetadata, Content, EntityMetadata, FileFormat, formats_for_path},
+    extraction::{
+        ChunkOptions, TextSource, extract, rust_file_modules, supports_symbol_extraction,
+    },
     pattern::{
         PatternSearchService,
         types::{PatternMatch, PatternSearchRequest, ScanOptions},
@@ -57,6 +61,7 @@ pub(super) async fn search(
     let signal = options.signal.clone().unwrap_or_default().child_token();
     let _guard = signal.clone().drop_guard();
     tokio::task::spawn_blocking(move || {
+        files.retain(|file| supports_symbol_extraction(&formats_for_path(file.relative_path())));
         prioritize_candidates(&mut files, dotted.as_ref().unwrap_or(&literal));
         let mut matches = Vec::new();
         let mut qualified = Vec::new();
@@ -64,10 +69,6 @@ pub(super) async fn search(
 
         for file in files {
             check_cancelled(Some(&signal))?;
-            let formats = FileFormat::from_path(file.absolute_path())?;
-            if !FileCategory::Code.matches_any(&formats) {
-                continue;
-            }
             if scan.visited == MAX_FILES {
                 scan.incomplete = true;
                 break;
@@ -75,6 +76,7 @@ pub(super) async fn search(
             let Some(text) = scan.read(file.absolute_path())? else {
                 continue;
             };
+            let formats = formats_for_path(file.relative_path());
             // Qt translation catalogs also use .ts. Parsing their XML as
             // TypeScript produces costly error recovery and spurious symbols.
             if formats.contains(&FileFormat::TypeScript) && text.trim_start().starts_with("<?xml") {

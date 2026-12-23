@@ -312,6 +312,7 @@ fn cancellation_stops_sqlite_traversal_and_hydration_and_releases_the_snapshot()
         let error = query_symbols(&observed, &options, Direction::In)
             .expect_err("cancel within a definition");
         assert_eq!(error.code(), EngineError::CANCELLED);
+        assert_eq!(error.message(), "relationship query was cancelled");
         assert_eq!(observed.endpoint_batches.get(), usize::from(!after_edge));
         store
             .delete_file(target.file_id())

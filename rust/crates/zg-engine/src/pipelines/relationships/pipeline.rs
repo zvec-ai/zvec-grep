@@ -17,8 +17,8 @@ use crate::{
     domain::{Entity, EntityId, EntityMetadata, FileEdge, FileRecord, GraphEdgeKind},
     pipelines::symbols::{
         lookup::{
-            check_cancelled, compare_symbols, describe, lexical_scope, load_symbols, select_exact,
-            symbol_filter, visit_symbols,
+            compare_symbols, describe, lexical_scope, load_symbols, select_exact, symbol_filter,
+            visit_symbols,
         },
         storage::SymbolStorage,
     },
@@ -31,6 +31,13 @@ use crate::{
 
 const MAX_SYMBOL_SUGGESTIONS: usize = 5;
 const ENDPOINT_BATCH_SIZE: usize = 256;
+
+fn check_cancelled(signal: Option<&CancellationToken>) -> EngineResult<()> {
+    if signal.is_some_and(CancellationToken::is_cancelled) {
+        return Err(EngineError::cancelled("relationship query was cancelled"));
+    }
+    Ok(())
+}
 
 pub(super) fn query_symbols(
     storage: &impl SymbolStorage,
@@ -303,7 +310,7 @@ fn select_symbols(
         name,
         scope,
         filter,
-        None,
+        || Ok(()),
         |code, scope| lexical_scope(code) == scope,
         |id, file, _| {
             selected.push((id.clone(), file.clone()));

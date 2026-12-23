@@ -7,10 +7,20 @@ mod unindexed;
 #[cfg(test)]
 mod tests;
 
+use tokio_util::sync::CancellationToken;
+
 use crate::{
+    EngineError, EngineResult,
     domain::{CodeMetadata, Language, SymbolType},
     pipelines::symbols::lookup::lexical_scope,
 };
+
+fn check_cancelled(signal: Option<&CancellationToken>) -> EngineResult<()> {
+    if signal.is_some_and(CancellationToken::is_cancelled) {
+        return Err(EngineError::cancelled("definition lookup was cancelled"));
+    }
+    Ok(())
+}
 
 #[derive(Eq, Ord, PartialEq, PartialOrd)]
 enum DefinitionRank {

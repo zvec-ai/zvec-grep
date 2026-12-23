@@ -20,6 +20,7 @@ pub(crate) async fn find_definition(
 ) -> EngineResult<DefinitionResult> {
     options.validate()?;
     let read = SymbolRead {
+        operation: "find_definition",
         root: options.root.as_deref(),
         signal: options.signal.as_ref(),
         lock_timeout_ms: options.lock_timeout_ms,

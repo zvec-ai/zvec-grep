@@ -15,7 +15,6 @@ use std::{
     ops::ControlFlow,
     path::Path,
 };
-use tokio_util::sync::CancellationToken;
 
 pub(crate) fn split_symbol(symbol: &str) -> (String, Option<String>) {
     let (absolute, path) = symbol
@@ -73,13 +72,6 @@ pub(crate) fn symbol_filter(
     )
 }
 
-pub(crate) fn check_cancelled(signal: Option<&CancellationToken>) -> EngineResult<()> {
-    if signal.is_some_and(CancellationToken::is_cancelled) {
-        return Err(EngineError::cancelled("relationship query was cancelled"));
-    }
-    Ok(())
-}
-
 pub(crate) fn lexical_scope(code: &CodeMetadata) -> String {
     code.scope.as_deref().unwrap_or("").replace('.', "::")
 }
@@ -89,7 +81,7 @@ pub(crate) fn visit_symbols(
     name: &str,
     scope: Option<&str>,
     filter: Option<&StorageSearchFilter>,
-    signal: Option<&CancellationToken>,
+    check_cancelled: impl Fn() -> EngineResult<()>,
     matches_scope: impl Fn(&CodeMetadata, &str) -> bool,
     mut visit: impl FnMut(&EntityId, &FileRecord, &CodeMetadata) -> ControlFlow<()>,
 ) -> EngineResult<()> {
@@ -101,7 +93,7 @@ pub(crate) fn visit_symbols(
     let ids = storage.find_symbol_entity_ids(name, filter)?;
     let mut modules = RustModules::default();
     'batches: for batch in ids.chunks(128) {
-        check_cancelled(signal)?;
+        check_cancelled()?;
         let mut owners: HashMap<_, _> = storage
             .fetch_code_metadata(batch)?
             .into_iter()
