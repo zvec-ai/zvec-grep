@@ -98,6 +98,8 @@ pub enum CommandLine {
     FindDefinition {
         #[command(flatten)]
         args: RelationshipArgs,
+        #[arg(long = "rev", value_name = "REV")]
+        revision: Option<String>,
         #[arg(long, value_parser = parse_definition_preview, default_value = "short")]
         preview: DefinitionPreview,
     },
@@ -996,10 +998,15 @@ impl Cli {
             return Ok(CliPlan::Help(None));
         };
         match command {
-            CommandLine::FindDefinition { args, preview } => {
+            CommandLine::FindDefinition {
+                args,
+                revision,
+                preview,
+            } => {
                 let request = DefinitionOptions {
                     root: Some(resolve_from(&current_dir, args.root.as_deref())),
                     symbol: args.symbol,
+                    revision,
                     globs: args.glob_rules,
                     limit: args.limit,
                     preview,

@@ -272,6 +272,7 @@ fn search_sync(
         .map_err(|_| EngineError::internal("Extracted source path collector was poisoned"))?;
     Ok(PatternSearchReply {
         root: root.to_path_buf(),
+        revision_tree: None,
         deferred: (!paths.is_empty()).then_some(DeferredSources { paths, plan }),
         matches,
         diagnostics: diagnostics(request, checked_paths, truncated),
@@ -546,6 +547,7 @@ fn empty_reply(
 ) -> PatternSearchReply {
     PatternSearchReply {
         root: root.to_path_buf(),
+        revision_tree: None,
         matches: Vec::new(),
         deferred: None,
         diagnostics: diagnostics(request, checked_paths, false),

@@ -4,6 +4,56 @@ use crate::{
 };
 use std::{fmt::Write, fs, path::PathBuf};
 
+fn commit_module(root: &std::path::Path, owner: &str, body: &str) -> std::io::Result<()> {
+    fs::write(root.join("lib.rs"), owner)?;
+    fs::write(root.join("api.rs"), body)?;
+    for args in [
+        &["init", "-q"][..],
+        &["add", "api.rs", "lib.rs"],
+        &["commit", "-qm", "snapshot"],
+    ] {
+        let result = std::process::Command::new("git")
+            .current_dir(root)
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+            .args(args)
+            .output()?;
+        assert!(result.status.success(), "{result:?}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn moving_head_after_search_does_not_change_candidate_or_owner()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::pipelines::pattern_search::{PatternSearchService, types::PatternSearchRequest};
+    use zg_pattern::revision::BlobRead;
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    commit_module(root, "mod api;", "fn run() {}")?;
+    let reply = PatternSearchService::new()
+        .search(
+            root,
+            &PatternSearchRequest {
+                revision: Some("HEAD".into()),
+                patterns: vec!["run".into()],
+                ..PatternSearchRequest::default()
+            },
+        )
+        .await?;
+    assert_eq!(reply.matches.len(), 1);
+    let tree = reply.revision_tree.expect("pinned Git tree");
+    commit_module(root, "mod other;", "fn changed() {}")?;
+    for (file, expected) in [("api.rs", "fn run() {}"), ("lib.rs", "mod api;")] {
+        let BlobRead::Data(bytes) = tree.read_blob(file.as_ref(), 100)? else {
+            panic!("expected original {file}");
+        };
+        assert_eq!(bytes, expected.as_bytes());
+    }
+    assert!(tree.read_blob("../api.rs".as_ref(), 100).is_err());
+    assert!(tree.read_blob(&root.join("api.rs"), 100).is_err());
+    Ok(())
+}
+
 #[test]
 fn cancelled_definition_lookup_identifies_the_operation() {
     let signal = tokio_util::sync::CancellationToken::new();

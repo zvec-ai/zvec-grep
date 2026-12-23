@@ -56,6 +56,7 @@ pub(super) fn search(
     let truncated = truncated.load(Ordering::Relaxed)
         || (request.options.matching.stop_on_nonmatch && !matches.is_empty());
     let skipped = snapshot.skipped_non_utf8_paths();
+    let revision_tree = snapshot.revision_tree();
     let (existing, missing) = snapshot.into_checked_paths();
     let checked = CheckedPaths { existing, missing };
     let mut diagnostics = diagnostics(request, &checked, truncated);
@@ -64,6 +65,7 @@ pub(super) fn search(
     diagnostics.ignored_directories.clear();
     Ok(PatternSearchReply {
         root: root.to_path_buf(),
+        revision_tree: Some(Box::new(revision_tree)),
         matches,
         deferred: None,
         diagnostics,

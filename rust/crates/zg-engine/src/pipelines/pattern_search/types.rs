@@ -41,6 +41,7 @@ pub(crate) struct DeferredSources {
 
 pub(crate) struct PatternSearchReply {
     pub root: PathBuf,
+    pub revision_tree: Option<Box<zg_pattern::revision::RevisionTree>>,
     pub matches: Vec<PatternMatch>,
     pub deferred: Option<DeferredSources>,
     pub diagnostics: RgDiagnostics,

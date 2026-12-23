@@ -115,6 +115,7 @@ fn load_definitions(
     Ok(DefinitionResult {
         matches,
         indexed: true,
+        commit: None,
         truncated,
         scan_incomplete: false,
     })

@@ -1,4 +1,7 @@
-//! End-to-end coverage of ripgrep over immutable Git revisions.
+//! End-to-end coverage of search over immutable Git revisions.
+
+#[path = "rg_revision/definitions.rs"]
+mod definitions;
 
 use std::{
     error::Error,

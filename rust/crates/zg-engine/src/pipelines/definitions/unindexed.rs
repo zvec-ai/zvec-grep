@@ -5,6 +5,7 @@ use std::{
     io::Read,
     path::{Path, PathBuf},
 };
+use zg_pattern::revision::{BlobRead, RevisionTree};
 
 use super::{
     DefinitionRank, check_cancelled, definition_rank, matches_relative_cpp, matches_scope, preview,
@@ -51,6 +52,7 @@ pub(super) async fn search(
     let mut files = reply.matches;
     let mut scan = SourceScan {
         root: root.to_owned(),
+        revision_tree: reply.revision_tree,
         incomplete: reply.diagnostics.skipped_non_utf8_paths.is_some(),
         visited: 0,
         bytes: Vec::new(),
@@ -73,7 +75,7 @@ pub(super) async fn search(
                 scan.incomplete = true;
                 break;
             }
-            let Some(text) = scan.read(file.absolute_path())? else {
+            let Some(text) = scan.read(file.relative_path())? else {
                 continue;
             };
             let formats = formats_for_path(file.relative_path());
@@ -123,6 +125,7 @@ pub(super) async fn search(
         Ok(DefinitionResult {
             matches,
             indexed: false,
+            commit: scan.revision_tree.as_deref().map(RevisionTree::commit_id),
             truncated,
             scan_incomplete: scan.incomplete,
         })
@@ -162,6 +165,7 @@ fn insert_match(
 
 struct SourceScan {
     root: PathBuf,
+    revision_tree: Option<Box<RevisionTree>>,
     visited: usize,
     bytes: Vec<u8>,
     incomplete: bool,
@@ -174,11 +178,26 @@ impl SourceScan {
             self.incomplete = true;
             return Ok(None);
         }
+        if let Some(tree) = &self.revision_tree {
+            match tree.read_blob(path, MAX_FILE_BYTES)? {
+                BlobRead::Missing => return Ok(None),
+                BlobRead::TooLarge => {
+                    self.visited += 1;
+                    self.incomplete = true;
+                    return Ok(None);
+                }
+                BlobRead::Data(bytes) => self.bytes = bytes,
+            }
+        } else {
+            let path = self.root.join(path);
+            self.bytes.clear();
+            std::fs::File::open(&path)
+                .and_then(|input| input.take(MAX_FILE_BYTES + 1).read_to_end(&mut self.bytes))
+                .map_err(|error| {
+                    EngineError::from_io(format!("reading {}", path.display()), &error)
+                })?;
+        }
         self.visited += 1;
-        self.bytes.clear();
-        std::fs::File::open(path)
-            .and_then(|input| input.take(MAX_FILE_BYTES + 1).read_to_end(&mut self.bytes))
-            .map_err(|error| EngineError::from_io(format!("reading {}", path.display()), &error))?;
         let text = if self.bytes.len() as u64 <= MAX_FILE_BYTES {
             decode_text(&self.bytes, true)
         } else {
@@ -249,19 +268,10 @@ impl SourceScan {
         }
         // A parent may not mention the target symbol or match its glob. Read
         // it only to verify ownership, within the same file and byte limits.
-        let path = self.root.join(owner);
         let mut names = HashSet::new();
-        let regular = match std::fs::symlink_metadata(&path) {
-            Ok(metadata) => metadata.is_file(),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-            Err(e) => {
-                return Err(EngineError::from_io(
-                    format!("reading {}", path.display()),
-                    &e,
-                ));
-            }
-        };
-        if regular && let Some(text) = self.read(&path)? {
+        if (self.revision_tree.is_some() || regular_file(&self.root.join(owner))?)
+            && let Some(text) = self.read(owner)?
+        {
             names = rust_file_modules(&text)?;
         }
         let declared = names.contains(module);
@@ -270,8 +280,20 @@ impl SourceScan {
     }
 }
 
+fn regular_file(path: &Path) -> EngineResult<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => Ok(metadata.is_file()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(EngineError::from_io(
+            format!("reading {}", path.display()),
+            &e,
+        )),
+    }
+}
+
 fn candidate_request(name: &str, options: &DefinitionOptions) -> PatternSearchRequest {
     PatternSearchRequest {
+        revision: options.revision.clone(),
         signal: options.signal.clone(),
         patterns: vec![name.to_owned()],
         options: ScanOptions {

@@ -107,12 +107,14 @@ Run zg --help search or zg --help <topic> for specific help.
 Use zg -h/--help for this page and zg -v/--version for the version."#;
 
 const DEFINITION_HELP: &str = r"Usage:
-  zg --find-definition <symbol> [root] [-g GLOB] [--iglob GLOB] [--limit N]
+  zg --find-definition <symbol> [root] [--rev REV] [-g GLOB] [--iglob GLOB] [--limit N]
                        [--preview none|short|full] [--mode direct|server|auto]
 
 Use name, scope::name, scope.name, or ::name for top-level definitions.
-Reads an existing index without graph access or refresh. With no index, uses
-embedded grep and parses up to 128 matching code files (2 MiB each).
+Reads an existing index without graph access or refresh. With no index, scans source.
+Use --rev REV to search tracked files at a Git commit (e.g. HEAD~1), ignoring the
+index and working changes. Results include the resolved commit ID.
+Both source scans parse up to 128 code files (2 MiB each).
 An incomplete scan is marked. A miss does not prove absence.
 Returns up to 10 locations by default (maximum 50) and marks omitted matches.
 Narrow with a scope or a workspace-relative glob.

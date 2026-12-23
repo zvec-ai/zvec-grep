@@ -1,4 +1,4 @@
-//! Use the index when configured and scan source files only when unindexed.
+//! Explicit Git revisions bypass index admission, including workspace locks.
 use super::{indexed, preview, unindexed};
 use crate::{
     EngineResult,
@@ -19,21 +19,25 @@ pub(crate) async fn find_definition(
     read_sessions: Option<&ReadSessionCache>,
 ) -> EngineResult<DefinitionResult> {
     options.validate()?;
-    let read = SymbolRead {
-        operation: "find_definition",
-        root: options.root.as_deref(),
-        signal: options.signal.as_ref(),
-        lock_timeout_ms: options.lock_timeout_ms,
+    let indexed = if options.revision.is_some() {
+        None
+    } else {
+        let read = SymbolRead {
+            operation: "find_definition",
+            root: options.root.as_deref(),
+            signal: options.signal.as_ref(),
+            lock_timeout_ms: options.lock_timeout_ms,
+        };
+        let request = options.clone();
+        read_index(
+            indexing,
+            read,
+            read_sessions,
+            |_| Ok(()),
+            move |storage| indexed::search(storage, &request),
+        )
+        .await?
     };
-    let request = options.clone();
-    let indexed = read_index(
-        indexing,
-        read,
-        read_sessions,
-        |_| Ok(()),
-        move |storage| indexed::search(storage, &request),
-    )
-    .await?;
     let mut result = if let Some(result) = indexed {
         result
     } else {

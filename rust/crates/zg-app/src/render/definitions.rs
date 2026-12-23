@@ -18,6 +18,9 @@ pub fn write_definitions(
     terminal: bool,
 ) -> io::Result<()> {
     let theme = StatusTheme::new(color, terminal);
+    if let Some(commit) = &result.commit {
+        writeln!(writer, "[commit {}]", clean(commit))?;
+    }
     if result.matches.is_empty() {
         writeln!(writer, "No matches.")?;
     }
@@ -71,7 +74,11 @@ pub fn write_definitions(
         writeln!(
             writer,
             "{}",
-            theme.warning("... source scan incomplete; narrow the globs or use an index")
+            theme.warning(if result.commit.is_some() {
+                "... source scan incomplete; narrow the globs"
+            } else {
+                "... source scan incomplete; narrow the globs or use an index"
+            })
         )?;
     }
     if result.truncated {

@@ -159,9 +159,70 @@ fn assert_persisted_calls(file: &Path) -> Result<(), Box<dyn Error>> {
     assert_suggestions(&binary, home.path(), workspace.path(), &mut bridge, file)?;
     if file.to_str().is_some() {
         assert_glob_filters(&binary, home.path(), workspace.path(), &mut bridge)?;
+        assert_revision_ignores_locked_index(&binary, home.path(), workspace.path())?;
     }
     bridge.close()?;
     assert_command_success(&guard.stop()?);
+    Ok(())
+}
+
+fn assert_revision_ignores_locked_index(
+    binary: &Path,
+    home: &Path,
+    workspace: &Path,
+) -> Result<(), Box<dyn Error>> {
+    let git = |args: &[&str]| -> std::io::Result<Output> {
+        let output = Command::new("git")
+            .current_dir(workspace)
+            .env("HOME", home)
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+            .args(args)
+            .output()?;
+        assert_command_success(&output);
+        Ok(output)
+    };
+    git(&["init", "-q"])?;
+    let old = workspace.join("old.rs");
+    std::fs::write(&old, "fn target() { historical(); }\n")?;
+    git(&["add", "old.rs"])?;
+    git(&["commit", "-qm", "base"])?;
+    let sha = String::from_utf8(git(&["rev-parse", "HEAD"])?.stdout)?;
+    std::fs::remove_file(old)?;
+    let run = |mode: &str, args: &[&str]| -> std::io::Result<Output> {
+        Command::new(binary)
+            .current_dir(workspace)
+            .args(args)
+            .args(["--mode", mode, "--home"])
+            .arg(home)
+            .output()
+    };
+    // Open the workspace runtime before taking its exclusive index lock.
+    assert_command_success(&run("server", &["--status"])?);
+    let lock = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .open(workspace.join(".zvec-grep/locks/home"))?;
+    lock.try_lock()?;
+    let mut replies = Vec::new();
+    for mode in ["direct", "server", "auto"] {
+        let output = run(
+            mode,
+            &["--find-definition", "--rev", "HEAD", "target", "-g", "*.rs"],
+        )?;
+        assert_command_success(&output);
+        let text = String::from_utf8(output.stdout)?;
+        assert!(
+            text.starts_with(&format!("[commit {}]\n", sha.trim())),
+            "{text}"
+        );
+        assert!(
+            text.contains("old.rs:1") && text.contains("historical()"),
+            "{text}"
+        );
+        assert!(!text.contains("calls.rs"), "{text}");
+        replies.push(text);
+    }
+    assert!(replies.iter().all(|reply| reply == &replies[0]));
     Ok(())
 }
 
