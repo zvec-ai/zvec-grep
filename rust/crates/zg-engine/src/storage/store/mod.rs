@@ -49,7 +49,7 @@ struct SharedStore {
     state: Mutex<StoreState>,
     schema: Vec<ContentIndex>,
     read_only: bool,
-    graph_enabled: bool,
+    graph_enabled: OnceLock<bool>,
     // The native handles must close before the operating-system lock is released.
     _lock: File,
 }
@@ -175,49 +175,26 @@ impl IndexStore {
         let inspect_state = || {
             use crate::workspace::lock::{LockMode, try_acquire_existing_file_lock};
             let lock_path = layout.workspace_lock_path();
-            if !file_exists(lock_path)?
-                || !file_exists(&IndexLayout::new(layout.index_dir()).lock_path())?
-            {
+            if !file_exists(lock_path)? {
                 return Ok(None);
             }
-            let access = match try_acquire_existing_file_lock(
+            let _access = try_acquire_existing_file_lock(
                 lock_path,
                 LockMode::Shared,
                 "inspect published index",
-            ) {
-                Ok(lock) => Some(lock),
-                Err(error) if error.code() == EngineError::RESOURCE_BUSY => None,
-                Err(error) => return Err(error),
-            };
-            let storage = if access.is_some() {
-                if crate::workspace::index::needs_recovery(layout)? {
-                    return Ok(None);
-                }
-                Self::open_with(
-                    WorkspaceIndexStorageOptions::ReadOnly {
-                        storage_path: layout.index_dir().to_owned(),
-                        graph_enabled: false,
-                    },
-                    true,
-                )?
-            } else {
-                // A daemon writer can already own workspace admission. Borrow only its
-                // live store; never race it by opening native collections from disk.
-                let path = fs::canonicalize(layout.index_dir()).map_err(|error| {
-                    io_error("locate index directory", layout.index_dir(), &error)
-                })?;
-                let Some(shared) = registry()?
-                    .get(&path)
-                    .and_then(Weak::upgrade)
-                    .filter(|s| !s.read_only)
-                else {
-                    return Ok(None);
-                };
-                Self {
-                    shared: Mutex::new(Some(shared)),
-                    read_only: true,
-                }
-            };
+            )?;
+            if !file_exists(&IndexLayout::new(layout.index_dir()).lock_path())?
+                || crate::workspace::index::needs_recovery(layout)?
+            {
+                return Ok(None);
+            }
+            let storage = Self::open_with(
+                WorkspaceIndexStorageOptions::ReadOnly {
+                    storage_path: layout.index_dir().to_owned(),
+                    graph_enabled: false,
+                },
+                true,
+            )?;
             inspect(&storage).map(Some)
         };
         match inspect_state() {
@@ -234,6 +211,40 @@ impl IndexStore {
             }
             result => result,
         }
+    }
+
+    fn reuse_reader(
+        shared: Arc<SharedStore>,
+        layout: IndexLayout<'_>,
+        options: &WorkspaceIndexStorageOptions,
+        inspect_only: bool,
+    ) -> EngineResult<Self> {
+        let busy = || EngineError::resource_busy("workspace storage is already open");
+        if !options.is_read_only() || !shared.read_only {
+            return Err(busy());
+        }
+        if !inspect_only {
+            // Preflight only needs zvec. The first regular reader chooses the published
+            // graph mode so inspection neither creates SQLite sidecars nor blocks graph reads.
+            let enabled = options.graph_enabled();
+            if shared.graph_enabled.get().is_none() {
+                let mut state = lock_state(&shared)?;
+                shared.graph_enabled.get_or_init(|| {
+                    if enabled {
+                        state.graph = open_graph(&layout.graph_db_path(), OpenMode::ReadOnly)
+                            .map_err(EngineError::into_report);
+                    }
+                    enabled
+                });
+            }
+            if shared.graph_enabled.get() != Some(&enabled) {
+                return Err(busy());
+            }
+        }
+        Ok(Self {
+            shared: Mutex::new(Some(shared)),
+            read_only: true,
+        })
     }
 
     fn open_with(options: WorkspaceIndexStorageOptions, inspect_only: bool) -> EngineResult<Self> {
@@ -258,21 +269,12 @@ impl IndexStore {
         }
         let path = fs::canonicalize(home)
             .map_err(|error| io_error("locate index directory", home, &error))?;
+        let layout = IndexLayout::new(&path);
         let mut registry = registry()?;
         if let Some(shared) = registry.get(&path).and_then(Weak::upgrade) {
-            if inspect_only
-                || (read_only && shared.read_only && graph_enabled == shared.graph_enabled)
-            {
-                return Ok(Self {
-                    shared: Mutex::new(Some(shared)),
-                    read_only,
-                });
-            }
-            return Err(EngineError::resource_busy(
-                "workspace storage is already open",
-            ));
+            drop(registry);
+            return Self::reuse_reader(shared, layout, &options, inspect_only);
         }
-        let layout = IndexLayout::new(&path);
         let (mut lock, mut schema, new_storage) = prepare_storage(layout, options.clone())?;
         let optimize_marker = layout.optimize_marker_path();
         let needs_optimize = file_exists(&optimize_marker)?;
@@ -332,7 +334,11 @@ impl IndexStore {
             }),
             schema: schema.indexes,
             read_only,
-            graph_enabled,
+            graph_enabled: if inspect_only {
+                OnceLock::new()
+            } else {
+                OnceLock::from(graph_enabled)
+            },
             _lock: lock,
         });
         registry.insert(path, Arc::downgrade(&shared));

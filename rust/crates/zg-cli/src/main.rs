@@ -920,8 +920,9 @@ async fn select_query_index(
             };
             let provider = model.reference.split('/').next().unwrap_or_default();
             zg_engine::config::set_provider(provider, &api_key)?;
+            // Re-selection can switch providers. Resolve the saved credential for
+            // the chosen destination just like any other provider key.
             selection.set_provider_credential_available(provider);
-            request.api_key = Some(api_key);
         }
         let mut index_request = IndexOptions {
             root: Some(root.to_path_buf()),

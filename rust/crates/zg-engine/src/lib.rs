@@ -111,7 +111,7 @@ impl ZvecGrep {
         if options.rg {
             return self.context(options).await;
         }
-        self.prepared_context_after_refresh(options.prepare_for_refresh()?)
+        self.prepared_context_after_refresh(options.prepare_for_refresh().await?)
             .await
     }
 

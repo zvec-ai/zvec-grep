@@ -101,7 +101,7 @@ impl WorkspaceIndexService {
         mut options: IndexOptions,
     ) -> Result<IndexResult, EngineError> {
         normalize_model_paths(&mut options)?;
-        crate::workspace::location::prepare_index(&mut options)?;
+        options = crate::workspace::location::prepare_index_request(options).await?;
         let requested_root = resolve_directory(options.root.as_deref())?;
         let layout = WorkspaceLayout::at(
             options
@@ -1045,7 +1045,15 @@ fn index_descriptor(
     let mut configs = BTreeMap::new();
     let mut describe = |reference: &str| -> Result<EmbeddingModelInfo, EngineError> {
         let active = reference == text || image == Some(reference);
-        let (info, settings) = describe_model(config, existing, options, reference, active)?;
+        let (info, mut settings) = describe_model(config, existing, options, reference, active)?;
+        if active
+            && settings.api_key.is_none()
+            && options.api_key.is_none()
+            && let Some(workspace) = existing
+            && official_qwen(reference, settings.endpoint.as_deref())
+        {
+            settings.api_key = reuse_official_qwen_key(workspace, reference)?;
+        }
         configs.insert(reference.to_owned(), settings);
         Ok(info)
     };
@@ -1073,6 +1081,39 @@ fn index_descriptor(
         ));
     }
     Ok(descriptor)
+}
+
+fn official_qwen(reference: &str, endpoint: Option<&str>) -> bool {
+    matches!(crate::models::get_embedding_model_catalog_entry(reference),
+        Some(crate::models::EmbeddingCatalogEntry::Qwen(entry)) if endpoint == Some(entry.default_endpoint))
+}
+
+// The official text and vision APIs share a provider credential, but encrypted
+// workspace keys are bound to the model reference. Never guess between keys.
+fn reuse_official_qwen_key(
+    workspace: &Workspace,
+    reference: &str,
+) -> Result<Option<EncryptedApiKey>, EngineError> {
+    let Some(descriptor) = workspace.index().descriptor() else {
+        return Ok(None);
+    };
+    let mut saved = descriptor
+        .embedding_configs()
+        .iter()
+        .filter_map(|(model, config)| {
+            let key = config.api_key.as_ref()?;
+            official_qwen(model, config.endpoint.as_deref()).then_some((model, key))
+        });
+    let Some((model, key)) = saved.next() else {
+        return Ok(None);
+    };
+    let value = decrypt_api_key(key, workspace.layout(), model)?;
+    for (model, key) in saved {
+        if decrypt_api_key(key, workspace.layout(), model)? != value {
+            return Ok(None);
+        }
+    }
+    encrypt_api_key(workspace.layout(), reference, &value).map(Some)
 }
 
 fn acquire_index_models(
@@ -1191,15 +1232,32 @@ fn describe_model(
     // Changing a destination is a configuration change even when there is
     // nothing to upload. Validate before deferring any transfer permission.
     if active {
-        validate_key_destination(
-            settings.http.as_ref(),
-            saved,
-            settings.endpoint.as_deref(),
-            options
-                .runtime_api_key
-                .as_deref()
-                .or(options.api_key.as_deref()),
-        )?;
+        if let Some((model, destination)) = &options.expected_key_destination
+            && let Some(endpoint) = &settings.endpoint
+            && (reference != model || endpoint != destination)
+        {
+            return Err(EngineError::permission_denied(
+                "Embedding destination changed while waiting for indexing. Retry with the intended model and endpoint.",
+            ));
+        }
+        if options.configured_endpoints_only
+            && let Some(endpoint) = settings.endpoint.as_deref()
+        {
+            crate::authorization::require_configured_endpoint(config, reference, endpoint)?;
+        }
+        if let Some(saved) = saved
+            && saved.api_key.is_some()
+            && saved.endpoint != settings.endpoint
+            && settings
+                .http
+                .as_ref()
+                .is_none_or(|http| http.auth == HttpAuth::Bearer)
+            && options.runtime_api_key.is_none()
+            && options.api_key.is_none()
+            && configured_api_key(config, reference, settings.endpoint.as_deref())?.is_none()
+        {
+            return Err(different_key_destination());
+        }
     }
     if saved.and_then(|s| s.endpoint.as_deref()) != settings.endpoint.as_deref()
         || settings
@@ -1221,15 +1279,12 @@ fn acquire_runtime(
     settings: &ModelConfig<EncryptedApiKey>,
     mixed: bool,
 ) -> Result<ModelRuntimeLease, EngineError> {
-    let existing_runtime = existing
-        .and_then(|workspace| workspace.index().descriptor())
-        .and_then(|index| index.embedding_config(reference));
     let api_key = resolve_remote_api_key(
         config,
         reference,
         settings.http.as_ref(),
         existing,
-        existing_runtime,
+        Some(settings),
         settings.endpoint.as_deref(),
         options
             .runtime_api_key
@@ -1295,23 +1350,35 @@ fn acquire_model(
     acquire_runtime(models, existing, options, &config, &text, &settings, false)
 }
 
-fn validate_key_destination(
-    http: Option<&HttpEmbeddingConfig>,
-    saved_runtime: Option<&ModelConfig<EncryptedApiKey>>,
+fn different_key_destination() -> EngineError {
+    EngineError::invalid_argument(
+        "A saved API key cannot be forwarded to a different endpoint. Supply an explicit API key for this destination.",
+    )
+}
+
+fn configured_api_key(
+    config: &serde_json::Value,
+    reference: &str,
     endpoint: Option<&str>,
-    explicit_key: Option<&str>,
-) -> Result<(), EngineError> {
-    if explicit_key.is_none()
-        && http.is_none_or(|http| http.auth == HttpAuth::Bearer)
-        && let Some(saved) = saved_runtime
-        && saved.api_key.is_some()
-        && saved.endpoint.as_deref() != endpoint
+) -> Result<Option<String>, EngineError> {
+    if endpoint.is_none()
+        || crate::authorization::configured_endpoint(config, reference)?.as_deref() != endpoint
     {
-        return Err(EngineError::invalid_argument(
-            "A saved API key cannot be forwarded to a different endpoint. Supply an explicit API key for this destination.",
-        ));
+        return Ok(None);
     }
-    Ok(())
+    if reference.starts_with("http/") {
+        // The workspace descriptor cannot select a variable from the host environment.
+        return Ok(
+            crate::config::string(config, &["models", reference, "apiKeyEnv"])
+                .as_deref()
+                .and_then(non_empty_env_var),
+        );
+    }
+    let provider = reference.split('/').next().unwrap_or_default();
+    Ok(
+        crate::config::string(config, &["providers", provider, "apiKey"])
+            .or_else(|| (provider == "qwen").then(environment_api_key).flatten()),
+    )
 }
 
 pub(in crate::pipelines) fn resolve_remote_api_key(
@@ -1323,42 +1390,31 @@ pub(in crate::pipelines) fn resolve_remote_api_key(
     endpoint: Option<&str>,
     explicit_key: Option<&str>,
 ) -> Result<Option<String>, EngineError> {
-    let provider = reference.split('/').next().unwrap_or_default();
-    if provider == "local" {
+    if reference.starts_with("local/") || http.is_some_and(|http| http.auth == HttpAuth::None) {
         return Ok(None);
-    }
-    validate_key_destination(http, saved_runtime, endpoint, explicit_key)?;
-    if let Some(http) = http {
-        return match http.auth {
-            HttpAuth::None => Ok(None),
-            HttpAuth::Bearer => {
-                if let Some(key) = explicit_key {
-                    return Ok(Some(key.to_owned()));
-                }
-                if let (Some(workspace), Some(runtime)) = (workspace, saved_runtime)
-                    && let Some(encrypted) = runtime.api_key.as_ref()
-                {
-                    return decrypt_api_key(encrypted, workspace.layout(), reference).map(Some);
-                }
-                Ok(http.api_key_env.as_deref().and_then(non_empty_env_var))
-            }
-        };
     }
     if let Some(key) = explicit_key {
         return Ok(Some(key.to_owned()));
     }
-    let saved_key = if let (Some(workspace), Some(runtime)) = (workspace, saved_runtime) {
-        runtime
-            .api_key
-            .as_ref()
-            .map(|key| decrypt_api_key(key, workspace.layout(), reference))
-            .transpose()?
-    } else {
-        None
-    };
-    Ok(saved_key
-        .or_else(|| crate::config::string(config, &["providers", provider, "apiKey"]))
-        .or_else(environment_api_key))
+    if let (Some(workspace), Some(runtime)) = (workspace, saved_runtime)
+        && let Some(encrypted) = runtime.api_key.as_ref()
+    {
+        if runtime.endpoint.as_deref() == endpoint {
+            return decrypt_api_key(encrypted, workspace.layout(), reference).map(Some);
+        }
+        return configured_api_key(config, reference, endpoint)?
+            .map(Some)
+            .ok_or_else(different_key_destination);
+    }
+    let key = configured_api_key(config, reference, endpoint)?;
+    if key.is_none()
+        && crate::authorization::configured_endpoint(config, reference)?.as_deref() != endpoint
+    {
+        return Err(EngineError::permission_denied(format!(
+            "{reference} requires an API key for this endpoint. Supply --api-key for this destination or configure the endpoint locally."
+        )));
+    }
+    Ok(key)
 }
 
 fn non_empty_env_var(name: &str) -> Option<String> {
@@ -2104,7 +2160,10 @@ mod tests {
         http: &super::HttpEmbeddingConfig,
     ) {
         // Global provider keys must never be applied to http/ models.
-        let global = serde_json::json!({"providers": {"http": {"apiKey": "provider-key"}}});
+        let global = serde_json::json!({
+            "providers": {"http": {"apiKey": "provider-key"}},
+            "models": {"http/private": {"endpoint": saved_config.endpoint}}
+        });
         let resolve = |ws, saved, explicit| {
             super::resolve_remote_api_key(
                 &global,
@@ -2126,6 +2185,36 @@ mod tests {
             Some("saved-http-token".into())
         );
         assert_eq!(resolve(None, None, None), None);
+        let mut new_config = serde_json::json!({
+            "models": {"qwen/text-embedding-v4": {"endpoint":"https://company.test/v1"}},
+            "providers": {"qwen": {"apiKey":"company-key"}}
+        });
+        let destination = "https://company.test/v1/embeddings";
+        let select = |config: &serde_json::Value, explicit: Option<&str>| {
+            super::resolve_remote_api_key(
+                config,
+                "qwen/text-embedding-v4",
+                None,
+                Some(workspace),
+                Some(saved_config),
+                Some(destination),
+                explicit,
+            )
+        };
+        assert_eq!(
+            select(&new_config, None)
+                .expect("configured replacement")
+                .as_deref(),
+            Some("company-key")
+        );
+        new_config["models"]["qwen/text-embedding-v4"]["endpoint"] = "https://other.test/v1".into();
+        assert!(select(&new_config, None).is_err());
+        assert_eq!(
+            select(&new_config, Some("explicit-key"))
+                .expect("explicit replacement")
+                .as_deref(),
+            Some("explicit-key")
+        );
         assert!(
             super::resolve_remote_api_key(
                 &global,
@@ -2966,6 +3055,94 @@ mod tests {
             }),
             ..IndexOptions::default()
         }
+    }
+
+    #[tokio::test]
+    async fn queued_key_cannot_follow_a_changed_workspace_endpoint() {
+        let directory = tempdir().expect("workspace");
+        let root = directory.path();
+        let models = ModelRuntimeManager::new();
+        let service = WorkspaceIndexService::new();
+        let mut initial = empty_index_options(root);
+        initial.embedding.as_mut().expect("model").reference = "qwen/text-embedding-v4".into();
+        initial.endpoint = Some("https://first.test/embeddings".into());
+        service.index(&models, initial.clone()).await.expect("seed");
+        let queued = crate::workspace::location::prepare_index_request(IndexOptions {
+            root: Some(root.to_owned()),
+            api_key: Some("first-only".into()),
+            ..Default::default()
+        })
+        .await
+        .expect("queue key update");
+        initial.endpoint = Some("https://second.test/embeddings".into());
+        service
+            .index(&models, initial)
+            .await
+            .expect("publish new destination");
+        let error = service
+            .index(&models, queued)
+            .await
+            .expect_err("changed destination");
+        assert!(error.message().contains("destination changed"));
+        models.close();
+    }
+
+    #[tokio::test]
+    async fn official_qwen_models_reuse_only_official_workspace_keys() {
+        use crate::models::{EmbeddingCatalogEntry, get_embedding_model_catalog_entry};
+        let directory = tempdir().expect("workspace");
+        let root = directory.path();
+        let layout = WorkspaceLayout::new(root).expect("layout");
+        let models = ModelRuntimeManager::new();
+        let service = WorkspaceIndexService::new();
+        let mut options = empty_index_options(root);
+        options.api_key = Some("workspace-provider-key".into());
+        for model in [
+            "qwen/text-embedding-v4",
+            "qwen/qwen3-vl-embedding",
+            "qwen/text-embedding-v4",
+        ] {
+            let Some(EmbeddingCatalogEntry::Qwen(entry)) = get_embedding_model_catalog_entry(model)
+            else {
+                panic!("expected Qwen")
+            };
+            options.embedding.as_mut().expect("spec").reference = model.to_owned();
+            options.endpoint = Some(entry.default_endpoint.to_owned());
+            service
+                .index(&models, options.clone())
+                .await
+                .expect("switch model");
+            let workspace = super::read_workspace_manifest(root, &layout)
+                .expect("manifest")
+                .expect("workspace");
+            let settings = workspace
+                .index()
+                .descriptor()
+                .expect("descriptor")
+                .embedding_config(model)
+                .expect("model");
+            let key = settings.api_key.as_ref().expect("saved key");
+            assert_eq!(
+                super::decrypt_api_key(key, &layout, model).expect("decrypt"),
+                "workspace-provider-key"
+            );
+            options.api_key = None;
+            options.rebuild = true;
+        }
+        options.embedding.as_mut().expect("spec").reference = "qwen/qwen3-vl-embedding".into();
+        options.endpoint = Some("https://company.test/embeddings".into());
+        service.index(&models, options).await.expect("no uploads");
+        let workspace = super::read_workspace_manifest(root, &layout)
+            .expect("manifest")
+            .expect("workspace");
+        let settings = workspace
+            .index()
+            .descriptor()
+            .expect("descriptor")
+            .embedding_config("qwen/qwen3-vl-embedding")
+            .expect("vision");
+        assert!(settings.api_key.is_none());
+        models.close();
     }
 
     #[tokio::test]
@@ -4505,6 +4682,8 @@ mod tests {
             },
         )
         .expect("query with refresh override");
+        // Retire any idle indexing runtime so only the two query leases remain.
+        models.close();
         assert_eq!(
             models.snapshot().cached_runtimes,
             1,
@@ -4517,7 +4696,7 @@ mod tests {
         );
         drop(first);
         drop(second);
-        models.close();
+        assert_eq!(models.snapshot().cached_runtimes, 0);
     }
 
     #[tokio::test]

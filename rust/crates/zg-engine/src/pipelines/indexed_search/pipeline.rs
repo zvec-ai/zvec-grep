@@ -1277,6 +1277,7 @@ mod tests {
         let preflight = request
             .clone()
             .prepare_for_refresh()
+            .await
             .err()
             .expect("daemon preflight rejects corrupt image");
         let direct = crate::ZvecGrep::new()

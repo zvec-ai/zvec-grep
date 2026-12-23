@@ -31,7 +31,7 @@ pub(crate) fn preview_fragments(
 ) -> Result<Vec<super::ExtractedEntity>, EngineError> {
     let source = match source_kind(formats) {
         Some(SourceKind::Text) => prepare_text(path, formats, bytes)?,
-        Some(SourceKind::Image(format)) => prepare_image(format, bytes)?,
+        Some(SourceKind::Image) => prepare_image(bytes)?,
         Some(SourceKind::Pdf) => Some(PreparedSource::Pdf(
             super::extractors::pdf::native_text(&bytes, signal)
                 .map_err(PdfExtractionError::into_engine_error)?,
@@ -117,7 +117,9 @@ impl ExtractionOperation<'_> {
         }
         match kind {
             SourceKind::Text => prepare_text(path, formats, bytes),
-            SourceKind::Image(format) => prepare_image(format, bytes),
+            SourceKind::Image => {
+                super::image::run_image_task(Some(signal), move || prepare_image(bytes)).await
+            }
             SourceKind::Pdf => self
                 .prepare_pdf(path, bytes, signal, on_progress)
                 .await
@@ -239,26 +241,15 @@ fn prepare_text(
     }
 }
 
-fn prepare_image(
-    format: FileFormat,
-    bytes: Vec<u8>,
-) -> Result<Option<PreparedSource>, EngineError> {
-    if bytes.is_empty() {
-        return Ok(None);
-    }
-    match super::image::prepare_image(bytes, format) {
-        Ok(image) => Ok(Some(PreparedSource::Image(image))),
-        // Indexing skips animations. An explicit query still reports the error.
-        Err(error) if error.code() == EngineError::UNSUPPORTED => Ok(None),
-        Err(error) => Err(error),
-    }
+fn prepare_image(bytes: Vec<u8>) -> Result<Option<PreparedSource>, EngineError> {
+    Ok(super::image::index_image(bytes)?.map(PreparedSource::Image))
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 enum SourceKind {
     Text,
     Pdf,
-    Image(FileFormat),
+    Image,
 }
 
 fn source_kind(formats: &[FileFormat]) -> Option<SourceKind> {
@@ -269,8 +260,8 @@ fn source_kind(formats: &[FileFormat]) -> Option<SourceKind> {
         return formats
             .iter()
             .copied()
-            .find(|format| is_supported_image(*format))
-            .map(SourceKind::Image);
+            .any(is_supported_image)
+            .then_some(SourceKind::Image);
     }
     if FileCategory::Code.matches_any(formats)
         || FileCategory::Data.matches_any(formats)

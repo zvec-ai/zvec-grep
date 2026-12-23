@@ -20,7 +20,7 @@ use zg_daemon_protocol::DaemonContextReply;
 use zg_engine::{
     EngineError, ErrorSite, WorkspaceWatch, ZvecGrep,
     api::{
-        context::{ContextOptions, ContextResult, PreparedContext, options::RefreshPolicy},
+        context::{ContextOptions, ContextResult, options::RefreshPolicy},
         index::{
             IndexOptions, IndexResult,
             options::{ScanRules, ScanRulesUpdate, WorkspaceChange as IndexChange},
@@ -291,14 +291,6 @@ impl RuntimeWatcherFactory for EngineWatcherFactory {
     }
 }
 
-// A waiting search can schedule indexing before the engine validates the query.
-// Keep manifest reads and image decoding off the async executor.
-async fn prepare_wait_query(request: ContextOptions) -> Result<PreparedContext, EngineError> {
-    tokio::task::spawn_blocking(move || request.prepare_for_refresh())
-        .await
-        .map_err(|error| EngineError::internal(format!("Query validation failed: {error}")))?
-}
-
 /// Use the same effective refresh policy for consent and execution.
 pub(crate) fn normalize_query_refresh(request: &mut ContextOptions) -> RefreshPolicy {
     let policy = request.refresh.unwrap_or(if request.auto_update {
@@ -387,7 +379,7 @@ impl WorkspaceRuntimeManager {
             // A submitted background job outlives the request that created it.
             options.signal = None;
         }
-        zg_engine::workspace_location::prepare_index(&mut options)?;
+        options = zg_engine::workspace_location::prepare_index_request(options).await?;
         let canonical_root = canonical_root(options.root.as_deref())?;
         options.root = Some(canonical_root.clone());
         let runtime = self.runtime(canonical_root, &options)?;
@@ -945,6 +937,7 @@ impl WorkspaceRuntimeManager {
             root: request.root.clone(),
             on_progress: request.on_progress.clone(),
             signal: request.signal.clone(),
+            configured_endpoints_only: request.configured_endpoints_only,
             allow_remote: request.allow_remote,
             authorized_remote: request.refresh_authorizations().to_vec(),
             embedding_concurrency: request.embedding_concurrency,
@@ -980,7 +973,7 @@ impl WorkspaceRuntimeManager {
             let after = SearchFreshness::after_read(result_activity.as_ref(), &reply);
             return Ok(self.finalize_search_reply(reply, before, after));
         }
-        let prepared = prepare_wait_query(request).await?;
+        let prepared = request.prepare_for_refresh().await?;
         let request = prepared.options();
         let requested_root = canonical_root(request.root.as_deref())
             .map_err(WorkspaceRuntimeError::into_engine_error)?;
@@ -1598,8 +1591,12 @@ fn index_template(options: &IndexOptions) -> IndexOptions {
     template.lock_timeout_ms = None;
     template.on_progress = None;
     template.allow_remote = false;
+    // Watchers run unattended and can be activated by an MCP request after
+    // a status check has already created the workspace runtime.
+    template.configured_endpoints_only = true;
     template.authorized_remote.clear();
     template.save_workspace_grant = false;
+    template.expected_key_destination = None;
     template.runtime_api_key = None;
     template.runtime_device = None;
     template.runtime_model_cache = None;
@@ -1757,6 +1754,7 @@ mod tests {
             }),
             ..IndexOptions::default()
         });
+        assert!(template.configured_endpoints_only);
         assert!(template.runtime_api_key.is_none());
         assert!(template.runtime_device.is_none());
         assert!(template.runtime_model_cache.is_none());

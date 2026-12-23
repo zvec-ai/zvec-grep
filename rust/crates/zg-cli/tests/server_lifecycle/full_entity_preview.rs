@@ -74,14 +74,12 @@ fn full_preview_returns_complete_markdown_and_code_entities_across_transports()
         }
         command
             .current_dir(workspace.path())
-            .env("HOME", home.path())
-            .env("USERPROFILE", home.path())
             .env("ZVEC_GREP_HOME", home.path().join("runtime"))
             .env(
                 "ZVEC_GREP_WORKSPACE_REGISTRY",
                 home.path().join("workspaces.json"),
             )
-            .env("ZVEC_GREP_API_KEY", "local-test-key");
+            .envs(qwen_env(&home, &embedding));
     };
     let run = |args: &[&str]| -> std::io::Result<Output> {
         let mut command = Command::new(&binary);
@@ -95,8 +93,6 @@ fn full_preview_returns_complete_markdown_and_code_entities_across_transports()
         "--allow-remote",
         "--embedding",
         "qwen/text-embedding-v4",
-        "--endpoint",
-        &format!("http://{}/embeddings", embedding.address),
     ])?);
     // Search must use stored entity content, not reread the source file to expand it.
     for (path, _, _, _) in fixtures() {

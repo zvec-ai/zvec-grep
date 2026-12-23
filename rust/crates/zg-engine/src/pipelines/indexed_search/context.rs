@@ -107,7 +107,7 @@ pub(crate) fn normalize_context_request(
 ) -> Result<NormalizedContextRequest, EngineError> {
     options.validate_file_selection()?;
     if let Some(input) = &options.query_image {
-        return normalize_image_request(input);
+        return normalize_image_request(input.clone());
     }
     let primary_queries = options
         .query
@@ -201,14 +201,32 @@ pub(crate) fn normalize_context_request(
     })
 }
 
-fn normalize_image_request(input: &QueryImage) -> Result<NormalizedContextRequest, EngineError> {
+pub(super) async fn prepare_search(
+    options: &ContextOptions,
+    prepared: Option<NormalizedContextRequest>,
+) -> Result<NormalizedContextRequest, EngineError> {
+    if let Some(request) = prepared {
+        return Ok(request);
+    }
+    let Some(image) = &options.query_image else {
+        return normalize_context_request(options);
+    };
+    options.validate_file_selection()?;
+    let image = image.clone();
+    crate::extraction::image::run_image_task(options.signal.clone(), move || {
+        normalize_image_request(image)
+    })
+    .await
+}
+
+fn normalize_image_request(input: QueryImage) -> Result<NormalizedContextRequest, EngineError> {
     let (image, label) = match input {
         QueryImage::Path { path } => (
-            crate::extraction::image::read_image(path)?,
+            crate::extraction::image::read_image(&path)?,
             format!("image:{}", path.display()),
         ),
         QueryImage::Bytes { format, data } => (
-            crate::extraction::image::prepare_image(data.clone(), *format)?,
+            crate::extraction::image::prepare_image(data, format)?,
             format!("image:{}", format.as_str()),
         ),
     };

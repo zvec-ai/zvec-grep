@@ -82,8 +82,13 @@ requires rebuilding against the destination's actual files.
 
 Explicit indexing API keys are encrypted in the manifest. Inherited environment
 or global credentials and query-only keys are not persisted.
-If the workspace has a saved key, supply `--api-key` again when changing
-`--endpoint`, even when only the URL path changes.
+Global and environment keys are used only at the model's configured or
+default endpoint. HTTP models read `apiKeyEnv` from local configuration.
+For a temporary endpoint, supply its own `--api-key` when authentication is
+required. Saved keys stay bound to the full URL, including the path. When
+switching between official Qwen models, zg can reuse a single unambiguous
+saved Qwen key across the official text and image services. For automatic
+watcher updates, configure custom endpoints locally as well.
 `credentials.key` must travel with the index; copying the workspace also copies
 access to its saved credentials.
 

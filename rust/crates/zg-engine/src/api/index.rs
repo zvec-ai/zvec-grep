@@ -88,6 +88,12 @@ pub mod options {
         /// Maximum time to wait for workspace admission, in milliseconds (default: 30 seconds).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub lock_timeout_ms: Option<u64>,
+        /// Restrict remote requests to services configured by the operator. Set by MCP.
+        #[serde(skip)]
+        pub configured_endpoints_only: bool,
+        /// Pin an explicit key to the destination resolved before waiting for a writer.
+        #[serde(skip)]
+        pub expected_key_destination: Option<(String, String)>,
         /// Allows remote embedding for this operation without persisting a grant.
         #[serde(default)]
         pub allow_remote: bool,

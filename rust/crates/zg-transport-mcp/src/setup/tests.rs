@@ -877,10 +877,15 @@ async fn http_setup_selects_and_authorizes_without_generic_credentials() {
         .expect("valid test fixture")
         .expect("valid test fixture");
     assert_eq!(target.endpoint, "http://127.0.0.1:8080/v1/embeddings");
-    let approved =
-        SetupState::approve(&engine, options, target, &json!({"decision": "allow_once"}))
-            .await
-            .expect("valid test fixture");
+    let approved = SetupState::approve(
+        &engine,
+        options,
+        target,
+        &json!({"decision": "allow_once"}),
+        &tokio_util::sync::CancellationToken::new(),
+    )
+    .await
+    .expect("valid test fixture");
     assert_eq!(approved.authorized_remote.len(), 1);
     assert!(approved.api_key.is_none());
     assert!(

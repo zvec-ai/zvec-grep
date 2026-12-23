@@ -315,6 +315,7 @@ struct ReqwestQwenHttpClient {
 impl ReqwestQwenHttpClient {
     fn new() -> Result<Self, ModelError> {
         let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(REMOTE_TIMEOUT)
             .build()
             .map_err(|error| {

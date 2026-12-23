@@ -1264,13 +1264,65 @@ fn explicit_remote_credentials_and_consent_reach_index_execution() {
 }
 
 #[test]
+fn inherited_api_keys_only_go_to_the_configured_model_endpoint() {
+    for source in [
+        "global",
+        "ZVEC_GREP_API_KEY",
+        "DASHSCOPE_API_KEY",
+        "QWEN_API_KEY",
+    ] {
+        let fixture = Fixture::new();
+        let listener = TcpListener::bind("127.0.0.1:0").expect("loopback");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let address = listener.local_addr().expect("local address");
+        let mut config = json!({"version":1, "models": {
+            "qwen/text-embedding-v4": {"endpoint":format!("http://{address}/v1")}
+        }});
+        if source == "global" {
+            config["providers"] = json!({"qwen":{"apiKey":"test-credential"}});
+        }
+        fixture.write_config(&config);
+        fs::write(fixture.root.path().join("text.md"), "sample").expect("input");
+        let mut command = fixture.command(&[
+            "--index",
+            "--mode",
+            "direct",
+            "--embedding",
+            "qwen/text-embedding-v4",
+            "--endpoint",
+            &format!("http://{address}/other"),
+            "--allow-remote",
+        ]);
+        command
+            .env_remove("DASHSCOPE_API_KEY")
+            .env_remove("QWEN_API_KEY");
+        if source != "global" {
+            command.env(source, "test-credential");
+        }
+        let output = command.output().expect("try unconfigured destination");
+        assert!(!output.status.success());
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            error.contains("requires an API key for this endpoint"),
+            "{error}"
+        );
+        assert!(!error.contains("test-credential"));
+        assert_eq!(
+            listener.accept().expect_err("no connection").kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+}
+
+#[test]
 fn environment_and_global_api_keys_are_not_copied_into_the_workspace() {
     for environment in [false, true] {
         let fixture = Fixture::new();
         if !environment {
             fixture.write_config(&json!({
                 "version": 1,
-                "providers": {"qwen": {"apiKey": "global-secret"}}
+                "providers": {"qwen": {"apiKey": "global-secret"}},
+                "models": {"qwen/text-embedding-v4": {"endpoint":"https://example.test/embeddings"}}
             }));
         }
         let mut command = fixture.command(&[
@@ -1284,7 +1336,9 @@ fn environment_and_global_api_keys_are_not_copied_into_the_workspace() {
             "--allow-remote",
         ]);
         if environment {
-            command.env("ZVEC_GREP_API_KEY", "environment-secret");
+            command
+                .env("ZVEC_GREP_API_KEY", "environment-secret")
+                .env("ZVEC_GREP_ENDPOINT", "https://example.test/embeddings");
         }
         let output = command.output().expect("index empty workspace");
         assert!(

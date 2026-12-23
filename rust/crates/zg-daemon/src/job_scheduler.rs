@@ -153,6 +153,7 @@ struct ScheduledJob {
     options: Mutex<Option<IndexOptions>>,
     cancellation: CancellationToken,
     separate_job: bool,
+    configured_endpoints_only: bool,
     storage_directory: Option<PathBuf>,
     shared: AtomicBool,
     result: Mutex<Option<IndexResult>>,
@@ -213,6 +214,7 @@ impl IndexJobScheduler {
             // FTS and model changes must check the saved configuration
             // with their own rebuild flag, credentials and one-time grants.
             if !tail.cancellation.is_cancelled()
+                && tail.configured_endpoints_only == options.configured_endpoints_only
                 && !tail.separate_job
                 && !requires_separate_job(&options)
                 && tail.storage_directory
@@ -468,6 +470,7 @@ fn create_job(
             error: None,
         }),
         separate_job: requires_separate_job(&options),
+        configured_endpoints_only: options.configured_endpoints_only,
         storage_directory: options
             .expected_index_dir
             .clone()
@@ -640,7 +643,15 @@ fn has_model_update(options: &IndexOptions) -> bool {
 }
 
 fn requires_separate_job(options: &IndexOptions) -> bool {
-    options.fts.is_some() || options.auto_code_filter.is_some() || has_model_update(options)
+    options.fts.is_some()
+        || options.auto_code_filter.is_some()
+        || has_model_update(options)
+        || options.endpoint.is_some()
+        || options.api_key.is_some()
+        || options.runtime_api_key.is_some()
+        || options.allow_remote
+        || !options.authorized_remote.is_empty()
+        || options.save_workspace_grant
 }
 
 pub(crate) fn has_selection_update(options: &IndexOptions) -> bool {
@@ -744,31 +755,8 @@ fn merge_options(current: &mut Option<IndexOptions>, mut incoming: IndexOptions)
 }
 
 fn merge_runtime_options(current: &mut IndexOptions, incoming: &mut IndexOptions) {
-    let destination_changed = incoming
-        .embedding
-        .as_ref()
-        .is_some_and(|model| current.embedding.as_ref() != Some(model))
-        || (current.embedding.is_none()
-            && incoming.embedding_default.as_ref().is_some_and(|default| {
-                current.embedding_default.as_ref().map(|value| &value.model) != Some(&default.model)
-            }))
-        || incoming
-            .endpoint
-            .as_ref()
-            .is_some_and(|endpoint| current.endpoint.as_ref() != Some(endpoint));
-    if destination_changed {
-        current.allow_remote = incoming.allow_remote;
-        current.authorized_remote.clear();
-        current.save_workspace_grant = false;
-        current.api_key = None;
-        current.runtime_api_key = None;
-        current.endpoint = None;
-    }
-    // A later saved setting replaces an earlier operation's temporary override.
-    // Incoming temporary values are merged below and still win within that request.
-    if incoming.api_key.is_some() {
-        current.runtime_api_key = None;
-    }
+    // Remote credentials, consent and endpoint overrides always get their own job.
+    // Only local runtime settings may be shared across callers.
     if incoming.device.is_some()
         || (current.device.is_none()
             && incoming
@@ -788,19 +776,13 @@ fn merge_runtime_options(current: &mut IndexOptions, incoming: &mut IndexOptions
         current.runtime_model_cache = None;
     }
     // Preserve runtime/model updates and caller defaults across queued jobs. A
-    // filter-only request must not erase a queued manual job's model or credentials.
+    // filter-only request must not erase a queued manual job's settings.
     merge_update(&mut current.root, incoming.root.take());
     merge_update(&mut current.embedding, incoming.embedding.take());
     merge_update(
         &mut current.embedding_default,
         incoming.embedding_default.take(),
     );
-    merge_update(&mut current.api_key, incoming.api_key.take());
-    merge_update(
-        &mut current.runtime_api_key,
-        incoming.runtime_api_key.take(),
-    );
-    merge_update(&mut current.endpoint, incoming.endpoint.take());
     merge_update(&mut current.device, incoming.device.take());
     merge_update(&mut current.runtime_device, incoming.runtime_device.take());
     merge_update(&mut current.model_cache, incoming.model_cache.take());
@@ -818,14 +800,6 @@ fn merge_runtime_options(current: &mut IndexOptions, incoming: &mut IndexOptions
     );
     merge_update(&mut current.signal, incoming.signal.take());
     merge_update(&mut current.on_progress, incoming.on_progress.take());
-    // Consent is scoped to this coalesced job. Runtime watch templates clear it.
-    current.allow_remote |= incoming.allow_remote;
-    current.save_workspace_grant |= incoming.save_workspace_grant;
-    for target in incoming.authorized_remote.drain(..) {
-        if !current.authorized_remote.contains(&target) {
-            current.authorized_remote.push(target);
-        }
-    }
 }
 
 /// A request changes the saved graph switch when it names a value that differs
@@ -2360,15 +2334,11 @@ mod tests {
         for embedding_settings in [false, true] {
             for replacement_runtime in [false, true] {
                 let mut pending = Some(IndexOptions {
-                    runtime_api_key: Some("old-temporary-key".into()),
                     runtime_device: Some(Device::Cpu),
                     runtime_model_cache: Some("old-temporary-cache".into()),
                     ..IndexOptions::default()
                 });
-                let mut incoming = IndexOptions {
-                    api_key: Some("new-saved-key".into()),
-                    ..IndexOptions::default()
-                };
+                let mut incoming = IndexOptions::default();
                 if embedding_settings {
                     incoming.embedding = Some(EmbeddingModelSpec {
                         reference: "local/potion-code-16m-v2".into(),
@@ -2382,17 +2352,11 @@ mod tests {
                     incoming.model_cache = Some("new-saved-cache".into());
                 }
                 if replacement_runtime {
-                    incoming.runtime_api_key = Some("new-temporary-key".into());
                     incoming.runtime_device = Some(Device::Auto);
                     incoming.runtime_model_cache = Some("new-temporary-cache".into());
                 }
                 super::merge_options(&mut pending, incoming);
                 let merged = pending.expect("merged settings");
-                assert_eq!(merged.api_key.as_deref(), Some("new-saved-key"));
-                assert_eq!(
-                    merged.runtime_api_key.as_deref(),
-                    replacement_runtime.then_some("new-temporary-key")
-                );
                 assert_eq!(
                     merged.runtime_device,
                     replacement_runtime.then_some(Device::Auto)
@@ -2454,120 +2418,74 @@ mod tests {
         }
     }
 
-    #[test]
-    fn merged_refresh_preserves_target_scoped_once_consent() {
-        let target = zg_engine::authorization::IndexAuthorization {
-            images: false,
-            index_dir: None,
-            root: std::env::temp_dir(),
-            workspace_roots: vec![std::env::temp_dir()],
-            model: "qwen/text-embedding-v4".into(),
-            endpoint: "https://a.test/embeddings".into(),
-            endpoint_host: "a.test".into(),
+    #[tokio::test]
+    async fn remote_settings_and_mcp_constraints_isolate_running_and_queued_jobs() {
+        let executor = Arc::new(RecordingExecutor {
+            calls: Mutex::new(Vec::new()),
+            started: Notify::new(),
+            releases: tokio::sync::Semaphore::new(0),
+        });
+        let scheduler = IndexJobScheduler::new(executor.clone(), SchedulerConfig::default());
+        let root = std::env::temp_dir().join("remote-jobs");
+        let submit = |options| {
+            scheduler
+                .submit(root.clone(), options, JobReason::Manual)
+                .expect("submit job")
+                .job
+                .id
         };
-        let mut pending = Some(IndexOptions::default());
-        super::merge_options(
-            &mut pending,
-            IndexOptions {
-                authorized_remote: vec![target.clone()],
-                ..IndexOptions::default()
-            },
-        );
-        super::merge_options(
-            &mut pending,
-            IndexOptions {
-                authorized_remote: vec![target.clone()],
-                runtime_api_key: Some("temporary-key".into()),
-                runtime_device: Some(zg_engine::api::index::options::Device::Cpu),
-                runtime_model_cache: Some("temporary-cache".into()),
-                ..IndexOptions::default()
-            },
-        );
-        let merged = pending.as_ref().expect("merged");
-        assert_eq!(merged.authorized_remote, [target]);
-        assert!(!merged.allow_remote);
-        assert!(merged.api_key.is_none());
-        assert_eq!(merged.runtime_api_key.as_deref(), Some("temporary-key"));
-        assert!(merged.device.is_none());
-        assert!(merged.model_cache.is_none());
-        assert_eq!(
-            merged.runtime_model_cache.as_deref(),
-            Some(std::path::Path::new("temporary-cache"))
-        );
-        assert_eq!(
-            merged.runtime_device,
-            Some(zg_engine::api::index::options::Device::Cpu)
-        );
-        super::merge_options(
-            &mut pending,
-            IndexOptions {
-                endpoint: Some("https://b.test/embeddings".into()),
-                ..IndexOptions::default()
-            },
+        let running = submit(IndexOptions::default());
+        executor.started.notified().await;
+        let grant = submit(IndexOptions {
+            save_workspace_grant: true,
+            ..Default::default()
+        });
+        assert_ne!(running, grant);
+        let endpoint = submit(IndexOptions {
+            endpoint: Some("https://other.test/".into()),
+            ..Default::default()
+        });
+        let key = submit(IndexOptions {
+            rebuild: true,
+            api_key: Some("new-key".into()),
+            ..Default::default()
+        });
+        let once = submit(IndexOptions {
+            allow_remote: true,
+            ..Default::default()
+        });
+        assert_ne!(endpoint, key);
+        assert_ne!(key, once);
+        let restricted = submit(IndexOptions {
+            configured_endpoints_only: true,
+            ..Default::default()
+        });
+        let last = submit(IndexOptions::default());
+        assert_ne!(restricted, last);
+        executor.releases.add_permits(7);
+        scheduler.wait(last).await.expect("completed");
+        scheduler.shutdown().await;
+        let calls = executor.calls.lock().expect("calls");
+        assert_eq!(calls.len(), 7);
+        assert!(calls[1].save_workspace_grant);
+        assert!(
+            calls[2].endpoint.is_some() && calls[2].api_key.is_none() && !calls[2].allow_remote
         );
         assert!(
-            pending
-                .expect("new destination")
-                .authorized_remote
-                .is_empty()
+            calls[3].endpoint.is_none() && calls[3].api_key.is_some() && !calls[3].allow_remote
         );
+        assert!(calls[4].endpoint.is_none() && calls[4].api_key.is_none() && calls[4].allow_remote);
+        assert!(calls[5].configured_endpoints_only);
+        assert!(!calls[6].configured_endpoints_only);
     }
 
     #[test]
-    fn changing_remote_destination_does_not_inherit_pending_credentials_or_consent() {
-        use zg_engine::api::index::options::{Device, EmbeddingModelSpec};
-        for model_changed in [false, true] {
-            let mut pending = Some(IndexOptions {
-                api_key: Some("provider-a-key".into()),
-                runtime_api_key: Some("provider-a-temporary-key".into()),
-                endpoint: Some("https://a.test".into()),
-                allow_remote: true,
-                ..IndexOptions::default()
-            });
-            let incoming = if model_changed {
-                IndexOptions {
-                    embedding: Some(EmbeddingModelSpec {
-                        reference: "provider-b/model".into(),
-                        revision: None,
-                        cache_dir: None,
-                        endpoint: None,
-                        device: Device::Auto,
-                    }),
-                    ..IndexOptions::default()
-                }
-            } else {
-                IndexOptions {
-                    endpoint: Some("https://b.test".into()),
-                    ..IndexOptions::default()
-                }
-            };
-            super::merge_options(&mut pending, incoming);
-            let merged = pending.expect("merged destination");
-            assert!(!merged.allow_remote);
-            assert!(merged.api_key.is_none());
-            assert!(merged.runtime_api_key.is_none());
-            assert_eq!(
-                merged.endpoint.as_deref(),
-                if model_changed {
-                    None
-                } else {
-                    Some("https://b.test")
-                }
-            );
-        }
-    }
-
-    #[test]
-    fn filter_updates_preserve_pending_model_runtime_settings_and_job_consent() {
+    fn filter_updates_preserve_pending_model_runtime_settings() {
         use zg_engine::api::index::options::{Device, EmbeddingModelSpec};
         let mut pending = Some(IndexOptions {
             rebuild: true,
-            allow_remote: true,
-            api_key: Some("test-key".into()),
-            runtime_api_key: Some("temporary-key".into()),
             runtime_device: Some(Device::Auto),
             runtime_model_cache: Some("temporary-cache".into()),
-            endpoint: Some("https://example.test/embeddings".into()),
             device: Some(Device::Cpu),
             model_cache: Some("/models".into()),
             lock_timeout_ms: Some(1_000),
@@ -2594,21 +2512,15 @@ mod tests {
             },
         );
         let merged = pending.expect("merged request");
-        assert!(merged.rebuild && merged.allow_remote);
+        assert!(merged.rebuild);
         assert_eq!(
             merged.embedding.expect("explicit model").reference,
             "qwen/new-model"
         );
-        assert_eq!(merged.api_key.as_deref(), Some("test-key"));
-        assert_eq!(merged.runtime_api_key.as_deref(), Some("temporary-key"));
         assert_eq!(merged.runtime_device, Some(Device::Auto));
         assert_eq!(
             merged.runtime_model_cache.as_deref(),
             Some(std::path::Path::new("temporary-cache"))
-        );
-        assert_eq!(
-            merged.endpoint.as_deref(),
-            Some("https://example.test/embeddings")
         );
         assert_eq!(merged.device, Some(Device::Cpu));
         assert_eq!(merged.model_cache, Some("/models".into()));

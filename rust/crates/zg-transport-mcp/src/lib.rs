@@ -500,9 +500,14 @@ impl ZvecGrepMcpServer {
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         let preview = input.preview;
-        let mut request = input
-            .into_provider_request(self.index_operations.supports_background_indexing())
-            .map_err(|message| ErrorData::invalid_params(message, None))?;
+        let mut context = context;
+        let mut request = match context.extensions.remove::<ImageSearch>() {
+            Some(ImageSearch(options)) => options,
+            None => input
+                .into_provider_request(self.index_operations.supports_background_indexing())
+                .await
+                .map_err(|message| ErrorData::invalid_params(message, None))?,
+        };
         if setup::SetupState::is_continuation(&context) {
             return self
                 .setup_state
@@ -969,8 +974,8 @@ pub struct SearchInput {
     /// One primary hybrid-search group.
     #[schemars(length(max = 4000))]
     pub query: Option<String>,
-    /// A PNG, JPEG or static WebP query, up to 10 MiB, from an absolute server-visible
-    /// path or base64-encoded bytes.
+    /// A PNG, JPEG or static WebP query, up to 10 MiB, from an absolute path
+    /// inside root or base64-encoded bytes. For external images supply bytes.
     /// Use it on its own with optional result filters, including kinds.
     #[serde(default)]
     #[schemars(with = "serde_json::Value", extend("oneOf" = [
@@ -1091,13 +1096,9 @@ pub struct IndexInput {
     pub root: String,
     /// Absolute workspace storage directory visible to the server. Saves this location for subsequent operations using root alone. Does not migrate an existing index.
     pub index_dir: Option<String>,
-    /// Saves the embedding provider API key encrypted in this workspace for subsequent operations.
-    /// The decryption key is stored in the same workspace; copying it preserves access to the credential.
-    #[schemars(length(min = 1, max = 8192))]
-    pub api_key: Option<String>,
     /// Saves the local embedding device preference for this workspace.
     pub device: Option<DeviceInput>,
-    /// Remote embedding endpoint override.
+    /// Must match the endpoint configured locally for this model.
     #[schemars(length(max = 2048))]
     pub endpoint: Option<String>,
     /// Permanently remove the workspace index and its saved storage location.
@@ -1706,10 +1707,17 @@ impl RelationshipInput {
     }
 }
 
-fn validate_query_image(image: &QueryImage) -> Result<(), String> {
+// The consent preflight and the tool handler must use the same file contents.
+#[derive(Clone)]
+struct ImageSearch(ContextOptions);
+
+fn validate_query_image(root: &Path, image: &QueryImage) -> Result<(), String> {
     match image {
         QueryImage::Path { path } if !path.is_absolute() => {
             Err("queryImage.path must be an absolute path visible to the server".into())
+        }
+        QueryImage::Path { path } => {
+            validate_scoped_paths(root, std::slice::from_ref(path), "queryImage.path")
         }
         QueryImage::Bytes { format, .. }
             if !matches!(
@@ -1719,7 +1727,7 @@ fn validate_query_image(image: &QueryImage) -> Result<(), String> {
         {
             Err("queryImage accepts PNG, JPEG or static WebP".into())
         }
-        _ => Ok(()),
+        QueryImage::Bytes { .. } => Ok(()),
     }
 }
 
@@ -1740,12 +1748,23 @@ impl SearchInput {
         Ok(())
     }
 
-    fn into_provider_request(
+    async fn into_provider_request(
         mut self,
         supports_background_indexing: bool,
     ) -> Result<ContextOptions, String> {
         self.auto_update &= supports_background_indexing;
-        self.into_request()
+        let mut options = self.into_request()?;
+        if !matches!(options.query_image, Some(QueryImage::Path { .. })) {
+            return Ok(options);
+        }
+        tokio::task::spawn_blocking(move || {
+            options
+                .snapshot_workspace_query_image()
+                .map_err(|error| error.to_string())?;
+            Ok(options)
+        })
+        .await
+        .map_err(|error| format!("Could not read query image: {error}"))?
     }
 
     fn into_request(self) -> Result<ContextOptions, String> {
@@ -1763,7 +1782,7 @@ impl SearchInput {
                     "queryImage cannot be combined with text queries, fuse or preferSymbol".into(),
                 );
             }
-            validate_query_image(image)?;
+            validate_query_image(&root, image)?;
         } else if !has_text {
             return Err(
                 "zvec_grep_search requires query, queries, fts, vector or queryImage".into(),
@@ -1833,6 +1852,7 @@ impl SearchInput {
                 symbol_types: self.symbol_types.into_iter().map(Into::into).collect(),
             },
             embedding_concurrency: self.embedding_concurrency,
+            configured_endpoints_only: true,
             ..ContextOptions::default()
         };
         if request
@@ -1879,9 +1899,6 @@ impl EmbeddingRoutesInput {
 
 impl IndexInput {
     fn validate_credentials(&self) -> Result<(), String> {
-        if let Some(api_key) = &self.api_key {
-            validate_text("apiKey", api_key, 1, 8_192)?;
-        }
         if let Some(endpoint) = &self.endpoint {
             validate_text("endpoint", endpoint, 1, 2_048)?;
             let valid = endpoint.parse::<http::Uri>().is_ok_and(|uri| {
@@ -1984,7 +2001,7 @@ impl IndexInput {
                 image_embedding: routes.image,
                 endpoint: self.endpoint,
                 device: self.device.map(Into::into),
-                api_key: self.api_key,
+                configured_endpoints_only: true,
                 embedding_concurrency: self.embedding_concurrency,
                 ..IndexOptions::default()
             }),
@@ -1995,7 +2012,6 @@ impl IndexInput {
 
     fn has_index_options(&self) -> bool {
         self.index_dir.is_some()
-            || self.api_key.is_some()
             || self.device.is_some()
             || self.endpoint.is_some()
             || self.embedding.is_some()
@@ -3072,19 +3088,86 @@ mod tests {
         }
     }
 
-    #[test]
-    fn wait_for_fresh_survives_request_mapping() {
+    #[tokio::test]
+    async fn search_snapshots_only_workspace_images_and_accepts_external_bytes() {
+        use serde_json::json;
+        use std::fs;
+
+        let temp = tempfile::tempdir().expect("temporary folder");
+        let root = temp.path().join("project");
+        fs::create_dir(&root).expect("project");
+        let input = |image| {
+            serde_json::from_value::<SearchInput>(json!({"root":root, "queryImage":image}))
+                .expect("image query")
+        };
+        let file = |path: &Path| input(json!({"source":"path", "path":path}));
+        let bytes = input(json!({
+            "source":"bytes", "format":"png",
+            "data":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+        })).into_provider_request(false).await.expect("external bytes");
+        let Some(super::QueryImage::Bytes { data, .. }) = &bytes.query_image else {
+            panic!("expected PNG bytes");
+        };
+        let inside = root.join("photo.jpg");
+        let outside = temp.path().join("other.png");
+        fs::write(&inside, data).expect("inside");
+        fs::write(&outside, data).expect("outside");
+        for path in [&outside, &root.join("../other.png")] {
+            let error = file(path)
+                .into_provider_request(false)
+                .await
+                .expect_err("outside");
+            assert!(error.contains("workspace root"), "{error}");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            symlink(&outside, root.join("file-link")).expect("external file");
+            symlink(temp.path(), root.join("dir-link")).expect("external folder");
+            for path in [root.join("file-link"), root.join("dir-link/other.png")] {
+                let error = file(&path)
+                    .into_provider_request(true)
+                    .await
+                    .expect_err("symlink");
+                assert!(error.contains("outside the workspace root"), "{error}");
+            }
+        }
+        let snapshot = file(&inside)
+            .into_provider_request(true)
+            .await
+            .expect("in scope");
+        fs::remove_file(&inside).expect("remove original");
+        assert_eq!(snapshot.query_image, bytes.query_image);
+        assert_eq!(
+            snapshot.root,
+            Some(root.canonicalize().expect("canonical root"))
+        );
+        snapshot
+            .prepare_for_refresh()
+            .await
+            .expect("uses the snapshot");
+    }
+
+    #[tokio::test]
+    async fn wait_for_fresh_survives_request_mapping() {
         let mut search = input();
         search.freshness = FreshnessInput::WaitForFresh;
         search.auto_update = false;
-        let request = search.into_provider_request(false).expect("direct search");
+        let request = search
+            .into_provider_request(false)
+            .await
+            .expect("direct search");
         let value = serde_json::to_value(request).expect("request should serialize");
         assert_eq!(value["refresh"], "wait");
     }
 
-    #[test]
-    fn direct_search_skips_background_refresh_during_consent_and_execution() {
-        let request = input().into_provider_request(false).expect("direct search");
+    #[tokio::test]
+    async fn direct_search_skips_background_refresh_during_consent_and_execution() {
+        let request = input()
+            .into_provider_request(false)
+            .await
+            .expect("direct search");
         assert!(!request.auto_update);
         assert_eq!(request.refresh, Some(super::RefreshPolicy::Off));
     }
@@ -3804,13 +3887,7 @@ mod tests {
                     assert_eq!(schema["properties"]["limit"]["minimum"], 1);
                     assert_eq!(schema["properties"]["limit"]["maximum"], 50);
                 } else {
-                    let key_description = schema["properties"]["apiKey"]["description"]
-                        .as_str()
-                        .expect("API key persistence description");
-                    assert!(key_description.contains("for subsequent operations"));
-                    assert!(
-                        key_description.contains("decryption key is stored in the same workspace")
-                    );
+                    assert!(schema["properties"].get("apiKey").is_none());
                     // Explicit null clears these settings, unlike ordinary Option<T>.
                     for field in ["maxDepth", "maxFileSizeBytes"] {
                         let types = schema["properties"][field]["type"]
@@ -4588,7 +4665,6 @@ mod tests {
             auto_code_filter: None,
             fts_extra_params: None,
             root: test_root().display().to_string(),
-            api_key: None,
             device: None,
             endpoint: None,
             drop: None,

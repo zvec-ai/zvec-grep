@@ -25,7 +25,7 @@ pub mod stage_trace;
 pub mod options {
     pub use crate::domain::{CollectionKind, FileCategory, FileFormat, GlobRule, SymbolType};
 
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     use serde::{Deserialize, Serialize};
 
@@ -62,6 +62,48 @@ pub mod options {
     impl QueryImage {
         /// Maximum size of an encoded image supplied to a search.
         pub const MAX_BYTES: u64 = crate::extraction::image::MAX_IMAGE_BYTES;
+    }
+
+    // Resolve in-workspace symlinks first, then don't follow any replacements
+    // while opening the checked path. NONBLOCK prevents a FIFO from hanging us.
+    #[cfg(unix)]
+    fn open_workspace_image(root: &Path, relative: &Path) -> std::io::Result<std::fs::File> {
+        use rustix::fs::{Mode, OFlags, open, openat};
+
+        let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+        let mut file = open(root, flags | OFlags::DIRECTORY, Mode::empty())?;
+        for name in relative {
+            file = openat(&file, name, flags, Mode::empty())?;
+        }
+        Ok(file.into())
+    }
+
+    #[cfg(windows)]
+    fn open_workspace_image(root: &Path, relative: &Path) -> std::io::Result<std::fs::File> {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+
+        const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        const REPARSE_POINT: u32 = 0x400;
+        // Hold each directory without FILE_SHARE_DELETE until its child is open.
+        let mut path = root.to_path_buf();
+        let mut parents = Vec::new();
+        let mut open = std::fs::File::options();
+        open.read(true)
+            .share_mode(3)
+            .custom_flags(OPEN_REPARSE_POINT | BACKUP_SEMANTICS);
+        let mut names = relative.iter();
+        loop {
+            let file = open.open(&path)?;
+            if file.metadata()?.file_attributes() & REPARSE_POINT != 0 {
+                return Err(std::io::ErrorKind::PermissionDenied.into());
+            }
+            let Some(name) = names.next() else {
+                return Ok(file);
+            };
+            parents.push(file);
+            path.push(name);
+        }
     }
 
     fn deserialize_image_bytes<'de, D: serde::Deserializer<'de>>(
@@ -158,6 +200,9 @@ pub mod options {
         /// Maximum time to wait for workspace admission, in milliseconds (default: 30 seconds).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub lock_timeout_ms: Option<u64>,
+        /// Restrict remote requests to services configured by the operator. Set by MCP.
+        #[serde(skip)]
+        pub configured_endpoints_only: bool,
         /// Allows remote embedding for this operation without persisting a grant.
         #[serde(default)]
         pub allow_remote: bool,
@@ -184,6 +229,33 @@ pub mod options {
     }
 
     impl ContextOptions {
+        /// Pin a workspace-scoped image before authorization. Explicit byte inputs
+        /// and queries without images require no filesystem access.
+        ///
+        /// # Errors
+        /// Returns an error for files outside the root or invalid image inputs.
+        pub fn snapshot_workspace_query_image(&mut self) -> crate::EngineResult<()> {
+            use crate::{EngineError, extraction::image, utils::resolve_directory};
+
+            let Some(QueryImage::Path { path }) = &self.query_image else {
+                return Ok(());
+            };
+            let root = resolve_directory(self.root.as_deref())?;
+            let path = path
+                .canonicalize()
+                .map_err(|error| EngineError::from_io("resolve query image", &error))?;
+            let relative = path.strip_prefix(&root).map_err(|_| {
+                EngineError::invalid_argument("query image is outside the workspace root")
+            })?;
+            let file = open_workspace_image(&root, relative)
+                .map_err(|error| EngineError::from_io("open query image", &error))?;
+            let data = image::read_image_bytes(file)?;
+            let format = image::detected_format(&data)?;
+            self.root = Some(root);
+            self.query_image = Some(QueryImage::Bytes { format, data });
+            Ok(())
+        }
+
         /// Whether this input and target selection permit a lexical-only fallback.
         #[must_use]
         pub fn can_use_fts_only(&self) -> bool {
@@ -234,7 +306,21 @@ pub mod options {
         ///
         /// # Errors
         /// Returns an error for invalid options, unreadable manifests or unavailable collections.
-        pub fn prepare_for_refresh(self) -> crate::EngineResult<super::PreparedContext> {
+        pub async fn prepare_for_refresh(self) -> crate::EngineResult<super::PreparedContext> {
+            if self.query_image.is_some() {
+                return crate::extraction::image::run_image_task(self.signal.clone(), move || {
+                    self.prepare_snapshot()
+                })
+                .await;
+            }
+            tokio::task::spawn_blocking(move || self.prepare_snapshot())
+                .await
+                .map_err(|error| {
+                    crate::EngineError::internal(format!("Query validation failed: {error}"))
+                })?
+        }
+
+        fn prepare_snapshot(self) -> crate::EngineResult<super::PreparedContext> {
             use crate::pipelines::indexed_search::{context, service};
 
             let request = context::normalize_context_request(&self)?;
@@ -351,6 +437,7 @@ pub mod options {
                 follow: false,
                 embedding_concurrency: None,
                 lock_timeout_ms: None,
+                configured_endpoints_only: false,
                 allow_remote: false,
                 authorized_remote: Vec::new(),
                 authorized_refresh: None,

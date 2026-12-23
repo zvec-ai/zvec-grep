@@ -1,28 +1,55 @@
 use std::{fs::File, io::Read, path::Path};
 
-use crate::utils::image::decode_image;
 use image::ImageFormat;
 
 use crate::{
     EngineError, EngineResult,
     domain::{FileFormat, ImageContent},
+    utils::image::{ImageError, decode_image},
 };
 
 pub(crate) const MAX_IMAGE_BYTES: u64 = crate::utils::image::MAX_IMAGE_BYTES as u64;
 
+/// Keep CPU decoding off async workers. Each decoder can allocate up to 256 MiB,
+/// so even concurrent searches share a small limit on in-flight decodes.
+pub(crate) async fn run_image_task<T: Send + 'static>(
+    signal: Option<tokio_util::sync::CancellationToken>,
+    task: impl FnOnce() -> EngineResult<T> + Send + 'static,
+) -> EngineResult<T> {
+    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+    let signal = signal.unwrap_or_default();
+    let permit = tokio::select! {
+        biased;
+        () = signal.cancelled() => return Err(EngineError::cancelled("Image processing cancelled")),
+        permit = SLOTS.acquire() => permit.expect("image semaphore is never closed"),
+    };
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        if signal.is_cancelled() {
+            return Err(EngineError::cancelled("Image processing cancelled"));
+        }
+        let result = task();
+        if signal.is_cancelled() {
+            return Err(EngineError::cancelled("Image processing cancelled"));
+        }
+        result
+    })
+    .await
+    .map_err(|error| EngineError::internal(format!("Image processing failed: {error}")))?
+}
+
 pub(crate) fn image_file_size(path: &Path) -> EngineResult<u64> {
-    let metadata = std::fs::metadata(path)
-        .map_err(|error| EngineError::from_io("inspect query image", &error))?;
+    check_image_file(std::fs::metadata(path))
+}
+
+fn check_image_file(metadata: std::io::Result<std::fs::Metadata>) -> EngineResult<u64> {
+    let metadata = metadata.map_err(|error| EngineError::from_io("inspect query image", &error))?;
     if !metadata.is_file() {
         return Err(EngineError::invalid_argument(
             "query image must be a regular file",
         ));
     }
-    if metadata.len() > MAX_IMAGE_BYTES {
-        return Err(EngineError::invalid_argument(
-            "image exceeds the 10 MiB encoded input limit",
-        ));
-    }
+    check_encoded_size(metadata.len())?;
     Ok(metadata.len())
 }
 
@@ -30,14 +57,20 @@ pub(crate) fn read_image(path: &Path) -> EngineResult<ImageContent> {
     image_file_size(path)?;
     let file =
         File::open(path).map_err(|error| EngineError::from_io("open query image", &error))?;
+    validate_image(read_image_bytes(file)?, None).map_err(Into::into)
+}
+
+pub(crate) fn read_image_bytes(file: File) -> EngineResult<Vec<u8>> {
+    check_image_file(file.metadata())?;
     let mut data = Vec::new();
     file.take(MAX_IMAGE_BYTES + 1)
         .read_to_end(&mut data)
         .map_err(|error| EngineError::from_io("read query image", &error))?;
-    validate_image(data, None)
+    check_encoded_size(data.len() as u64)?;
+    Ok(data)
 }
 
-fn detected_format(data: &[u8]) -> EngineResult<FileFormat> {
+pub(crate) fn detected_format(data: &[u8]) -> EngineResult<FileFormat> {
     match image::guess_format(data)
         .map_err(|error| EngineError::invalid_argument(format!("invalid image: {error}")))?
     {
@@ -52,28 +85,61 @@ fn detected_format(data: &[u8]) -> EngineResult<FileFormat> {
 
 /// Validate bounded encoded content while preserving the original bytes.
 pub(crate) fn prepare_image(data: Vec<u8>, format: FileFormat) -> EngineResult<ImageContent> {
-    validate_image(data, Some(format))
+    validate_image(data, Some(format)).map_err(Into::into)
 }
 
-fn validate_image(data: Vec<u8>, declared: Option<FileFormat>) -> EngineResult<ImageContent> {
-    if data.len() as u64 > MAX_IMAGE_BYTES {
-        return Err(EngineError::invalid_argument(
+pub(super) fn index_image(data: Vec<u8>) -> EngineResult<Option<ImageContent>> {
+    if data.is_empty() {
+        return Ok(None);
+    }
+    match validate_image(data, None) {
+        Ok(image) => Ok(Some(image)),
+        Err(ImageError::TooLarge(_)) => Ok(None),
+        Err(ImageError::Other(error)) if error.code() == EngineError::UNSUPPORTED => Ok(None),
+        Err(ImageError::Other(error)) => Err(error),
+    }
+}
+
+fn check_encoded_size(size: u64) -> Result<(), ImageError> {
+    if size > MAX_IMAGE_BYTES {
+        return Err(ImageError::TooLarge(
             "image exceeds the 10 MiB encoded input limit",
         ));
     }
+    Ok(())
+}
+
+fn validate_image(data: Vec<u8>, declared: Option<FileFormat>) -> Result<ImageContent, ImageError> {
+    check_encoded_size(data.len() as u64)?;
     let format = detected_format(&data)?;
     if declared.is_some_and(|expected| expected != format) {
         return Err(EngineError::invalid_argument(
             "image bytes do not match their declared format",
-        ));
+        )
+        .into());
     }
     decode_image(&data, format)?;
-    ImageContent::new(data, format)
+    ImageContent::new(data, format).map_err(Into::into)
 }
 
 #[cfg(test)]
 mod tests {
     use crate::domain::FileFormat;
+
+    #[tokio::test]
+    async fn image_processing_leaves_the_async_worker_and_honors_cancellation() {
+        let worker = std::thread::current().id();
+        let decoder = super::run_image_task(None, || Ok(std::thread::current().id()))
+            .await
+            .expect("decode");
+        assert_ne!(worker, decoder);
+        let signal = tokio_util::sync::CancellationToken::new();
+        signal.cancel();
+        let error = super::run_image_task::<()>(Some(signal), || panic!("cancelled task ran"))
+            .await
+            .expect_err("cancelled");
+        assert_eq!(error.code(), crate::EngineError::CANCELLED);
+    }
 
     fn encoded(format: image::ImageFormat) -> Vec<u8> {
         let image = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
@@ -128,7 +194,9 @@ mod tests {
     fn rejects_corrupt_mismatched_and_oversized_images() {
         let png = encoded(image::ImageFormat::Png);
         assert!(super::prepare_image(png.clone(), FileFormat::Jpeg).is_err());
-        assert!(super::prepare_image(png[..png.len() / 2].to_vec(), FileFormat::Png).is_err());
+        let truncated = png[..png.len() / 2].to_vec();
+        assert!(super::prepare_image(truncated.clone(), FileFormat::Png).is_err());
+        assert!(super::index_image(truncated).is_err());
         assert!(
             super::prepare_image(
                 vec![0; usize::try_from(super::MAX_IMAGE_BYTES).expect("image limit") + 1],
@@ -176,6 +244,13 @@ mod tests {
         let mut enormous = png[..8].to_vec();
         enormous.extend(png_chunk(*b"IHDR", &header));
         enormous.extend_from_slice(&png[33..]);
-        assert!(super::prepare_image(enormous, FileFormat::Png).is_err());
+        let error = super::prepare_image(enormous.clone(), FileFormat::Png)
+            .expect_err("query exceeds the pixel limit");
+        assert_eq!(error.code(), crate::EngineError::INVALID_ARGUMENT);
+        assert!(
+            super::index_image(enormous)
+                .expect("skip oversized PNG")
+                .is_none()
+        );
     }
 }

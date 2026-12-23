@@ -126,16 +126,34 @@ fn pending_authorizations(
     Ok((targets, pending))
 }
 
-fn authorization_for_model(
-    options: &crate::api::index::IndexOptions,
-    workspace_root: &Path,
+pub(crate) fn bind_index_key(
+    options: &mut crate::api::index::IndexOptions,
     existing: Option<&Workspace>,
-    model: String,
-    images: bool,
-) -> Result<Option<IndexAuthorization>, EngineError> {
+) -> Result<(), EngineError> {
+    let models = service::effective_models(existing, options)?;
+    let remote = [models.text, models.image]
+        .into_iter()
+        .flatten()
+        .find(|model| !model.starts_with("local/"));
+    if let Some(model) = remote {
+        let endpoint = index_endpoint(options, existing, &model)?;
+        options.expected_key_destination = Some((model, endpoint));
+    } else {
+        // A queued local build must not accidentally provide a key to a later configuration.
+        options.api_key = None;
+        options.runtime_api_key = None;
+    }
+    Ok(())
+}
+
+fn index_endpoint(
+    options: &crate::api::index::IndexOptions,
+    existing: Option<&Workspace>,
+    model: &str,
+) -> Result<String, EngineError> {
     let saved = existing
         .and_then(|m| m.index().descriptor())
-        .and_then(|index| index.embedding_config(&model));
+        .and_then(|index| index.embedding_config(model));
     let explicit_endpoint = options.endpoint.as_deref().or_else(|| {
         options
             .embedding
@@ -143,23 +161,41 @@ fn authorization_for_model(
             .filter(|embedding| embedding.reference == model)
             .and_then(|embedding| embedding.endpoint.as_deref())
     });
+    let config = crate::config::read()?;
     let http = crate::config::resolve_http_model(
-        &crate::config::read()?,
-        &model,
+        &config,
+        model,
         saved,
         explicit_endpoint,
         options.rebuild,
     )?;
-    if options.allow_remote || model.starts_with("local/") {
-        return Ok(None);
-    }
     let endpoint = remote_endpoint(
-        &model,
+        model,
         http.as_ref()
             .and_then(|config| config.endpoint.as_deref())
             .or(explicit_endpoint)
             .or_else(|| saved.and_then(|runtime| runtime.endpoint.as_deref())),
     )?;
+    if options.configured_endpoints_only {
+        require_configured_endpoint(&config, model, &endpoint)?;
+    }
+    Ok(endpoint)
+}
+
+fn authorization_for_model(
+    options: &crate::api::index::IndexOptions,
+    workspace_root: &Path,
+    existing: Option<&Workspace>,
+    model: String,
+    images: bool,
+) -> Result<Option<IndexAuthorization>, EngineError> {
+    if model.starts_with("local/") {
+        return Ok(None);
+    }
+    let endpoint = index_endpoint(options, existing, &model)?;
+    if options.allow_remote {
+        return Ok(None);
+    }
     let root = fs::canonicalize(workspace_root).map_err(io)?;
     if approved_destination(&root, &model, &endpoint, &options.authorized_remote, images)
         || workspace_authorized(
@@ -259,6 +295,7 @@ pub fn query_authorizations(
     let (workspace, pending) = if refresh {
         let request = IndexOptions {
             root: Some(root.clone()),
+            configured_endpoints_only: options.configured_endpoints_only,
             authorized_remote: options.refresh_authorizations().to_vec(),
             signal: options.signal.clone(),
             ..IndexOptions::default()
@@ -323,6 +360,7 @@ fn query_input_authorizations(
 
     let request = IndexOptions {
         root: Some(root.to_owned()),
+        configured_endpoints_only: options.configured_endpoints_only,
         endpoint: options.endpoint.clone(),
         authorized_remote: options.authorized_remote.clone(),
         ..IndexOptions::default()
@@ -497,19 +535,44 @@ pub(crate) fn remote_endpoint(
 ) -> Result<String, EngineError> {
     remote_model_is_text(reference)?;
     // An already-resolved saved destination must not depend on global config.
-    let endpoint = if let Some(endpoint) = endpoint {
-        endpoint.to_owned()
-    } else {
-        let config = crate::config::read()?;
-        crate::config::string(&config, &["models", reference, "endpoint"])
-            .or_else(|| env::var("ZVEC_GREP_ENDPOINT").ok())
-            .or_else(|| match get_embedding_model_catalog_entry(reference) {
-                Some(EmbeddingCatalogEntry::Qwen(entry)) => Some(entry.default_endpoint.to_owned()),
+    if let Some(endpoint) = endpoint {
+        return canonical_remote_endpoint(reference, endpoint);
+    }
+    configured_endpoint(&crate::config::read()?, reference)?
+        .ok_or_else(|| EngineError::invalid_argument("Remote embedding endpoint is missing"))
+}
+
+/// A request override or saved manifest must never define where implicit credentials can go.
+pub(crate) fn configured_endpoint(
+    config: &serde_json::Value,
+    reference: &str,
+) -> Result<Option<String>, EngineError> {
+    let endpoint =
+        crate::config::string(config, &["models", reference, "endpoint"]).or_else(|| {
+            match get_embedding_model_catalog_entry(reference) {
+                Some(EmbeddingCatalogEntry::Qwen(entry)) => Some(
+                    env::var("ZVEC_GREP_ENDPOINT")
+                        .unwrap_or_else(|_| entry.default_endpoint.to_owned()),
+                ),
                 _ => None,
-            })
-            .ok_or_else(|| EngineError::invalid_argument("Remote embedding endpoint is missing"))?
-    };
-    canonical_remote_endpoint(reference, &endpoint)
+            }
+        });
+    endpoint
+        .map(|url| canonical_remote_endpoint(reference, &url))
+        .transpose()
+}
+
+pub(crate) fn require_configured_endpoint(
+    config: &serde_json::Value,
+    reference: &str,
+    endpoint: &str,
+) -> Result<(), EngineError> {
+    if configured_endpoint(config, reference)?.as_deref() != Some(endpoint) {
+        return Err(EngineError::permission_denied(format!(
+            "Cannot use an unconfigured endpoint for {reference} from MCP or a watcher. Configure the service locally first."
+        )));
+    }
+    Ok(())
 }
 
 /// Canonicalization shared by config validation, consent and backend requests.

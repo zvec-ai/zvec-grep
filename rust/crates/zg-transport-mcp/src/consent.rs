@@ -23,7 +23,7 @@ enum Decision {
     FtsOnly,
 }
 
-pub(crate) const WORKSPACE_SCOPE: &str = "Workspace approval allows any remote embedding model at any endpoint to receive text, code, images and queries from this workspace, including future watcher updates.";
+pub(crate) const WORKSPACE_SCOPE: &str = "Workspace approval allows any remote embedding model at any endpoint to receive text, code, images and queries from this workspace, including future watcher updates. MCP can only use services configured locally.";
 
 /// Discovering remote work can scan and extract changed files.
 async fn preflight<T: Send + 'static>(

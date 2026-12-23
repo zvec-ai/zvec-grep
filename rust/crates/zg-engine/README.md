@@ -162,9 +162,10 @@ model, adding or removing a collection, or changing the index format
 requires `zg --index --rebuild`.
 
 The index retains the original bytes of static PNG, JPEG and WebP files,
-including embedded metadata. Limits are 10 MiB, 40 megapixels and 16,384
-pixels per side. Indexing skips animated PNG and WebP files. An explicit
-image query using either animation format reports an unsupported input.
+including embedded metadata. For supported image filenames, zg detects the
+format from the file contents. Indexing skips animations and images over
+10 MiB, 40 megapixels or 16,384 pixels per side. Explicit image queries
+reject these inputs. Corrupt images still count as indexing failures.
 
 Image hits report the source path, format and byte count. Search checks the
 source size and modification time without loading the original image. A

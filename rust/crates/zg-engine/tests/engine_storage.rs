@@ -920,7 +920,8 @@ async fn waited_search_keeps_the_query_image_read_before_refresh() -> TestResult
         allow_remote: true,
         ..ContextOptions::default()
     }
-    .prepare_for_refresh()?;
+    .prepare_for_refresh()
+    .await?;
 
     fs::copy(&reference, root.join("diagram.png"))?;
     fs::write(&reference, b"replaced during refresh")?;
@@ -1073,6 +1074,66 @@ async fn multimodal_text_override_indexes_images_only_after_becoming_default() -
     assert_eq!(engine.index(refresh).await?.files_failed, 1);
     assert!(native_documents(&path)?.is_empty(), "stale image hit");
     assert_eq!(server.requests.load(Ordering::Acquire), 1);
+    engine.close();
+    Ok(())
+}
+
+#[tokio::test]
+async fn oversized_image_is_skipped_until_replaced_with_a_mislabeled_png() -> TestResult {
+    use zg_engine::{
+        api::{context::options::QueryImage, info::result::IndexStatus},
+        authorization::index_authorizations,
+    };
+
+    let temporary = tempdir()?;
+    let root = temporary.path();
+    let path = root.join("photo.jpg");
+    let server = EmbeddingServer::start()?;
+    let engine = ZvecGrep::new();
+    image::RgbImage::new(16_385, 1).save(&path)?;
+    let mut index = qwen_index_options(root, &server, "qwen/qwen3-vl-embedding");
+    index.allow_remote = false;
+    assert!(index_authorizations(&index)?.is_empty());
+    let result = engine.index(index).await?;
+    assert_eq!(result.skipped.len(), 1);
+    assert_eq!((result.files_failed, result.files_pending), (0, 0));
+    assert_eq!(
+        engine.info(info_options(root)).await?.index_status(),
+        IndexStatus::Ready
+    );
+    let mut refresh = IndexOptions {
+        root: Some(root.to_owned()),
+        ..IndexOptions::default()
+    };
+    assert_eq!(engine.index(refresh.clone()).await?.files_unchanged, 1);
+    let query = ContextOptions {
+        root: Some(root.to_owned()),
+        query_image: Some(QueryImage::Path { path: path.clone() }),
+        refresh: Some(RefreshPolicy::Off),
+        allow_remote: true,
+        ..ContextOptions::default()
+    };
+    let error = engine
+        .context(query.clone())
+        .await
+        .expect_err("oversized image query");
+    assert_eq!(error.code(), EngineError::INVALID_ARGUMENT);
+    assert_eq!(server.requests.load(Ordering::Acquire), 0);
+
+    image::RgbImage::new(2, 2).save_with_format(&path, image::ImageFormat::Png)?;
+    refresh.authorized_remote = index_authorizations(&refresh)?;
+    assert_eq!(refresh.authorized_remote.len(), 1);
+    assert!(refresh.authorized_remote[0].images);
+    let result = engine.index(refresh).await?;
+    assert_eq!((result.files_modified, result.files_failed), (1, 0));
+    let result = engine.context(query).await?;
+    assert_eq!(result.items.len(), 1);
+    assert_eq!(result.items[0].relative_path, Path::new("photo.jpg"));
+    assert_eq!(
+        result.items[0].content,
+        format!("[image:png bytes={}]", fs::metadata(path)?.len())
+    );
+    assert_eq!(server.multimodal_inputs.load(Ordering::Acquire), 2);
     engine.close();
     Ok(())
 }

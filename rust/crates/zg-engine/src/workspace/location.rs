@@ -551,6 +551,24 @@ fn empty_lock(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file() && metadata.len() == 0)
 }
 
+/// Run the initial external-storage preflight off the executor, since checking
+/// for pending uploads may involve reading and decoding workspace files.
+///
+/// # Errors
+/// Returns invalid location, configuration or consent errors.
+pub async fn prepare_index_request(mut options: IndexOptions) -> EngineResult<IndexOptions> {
+    if options.index_dir.is_some() && options.expected_index_dir.is_none() {
+        return tokio::task::spawn_blocking(move || {
+            prepare_index(&mut options)?;
+            Ok(options)
+        })
+        .await
+        .map_err(|error| EngineError::internal(format!("Index preflight failed: {error}")))?;
+    }
+    prepare_index(&mut options)?;
+    Ok(options)
+}
+
 /// Resolve and remember a request's target without publishing a registration.
 /// # Errors
 /// Returns invalid paths, conflicting locations, unavailable storage, or I/O errors.
@@ -574,7 +592,11 @@ fn prepare_index_from_config(options: &mut IndexOptions, config: &Value) -> Engi
     }
     if options.index_dir.is_some() {
         crate::pipelines::indexing::service::validate_location_options(options)?;
-        if !crate::authorization::index_authorizations(options)?.is_empty() {
+        // Recheck the location on admission, but don't repeat the discovery scan
+        // under the write lock. Actual uploads always check permission again.
+        if options.expected_index_dir.is_none()
+            && !crate::authorization::index_authorizations(options)?.is_empty()
+        {
             let help = if was_registered {
                 format!(
                     "Run `zg --auth grant \"{}\" --capability embedding --scope workspace`, or pass --allow-remote for this operation.",
@@ -594,6 +616,13 @@ fn prepare_index_from_config(options: &mut IndexOptions, config: &Value) -> Engi
     if was_registered {
         options.index_dir = None;
         ensure_current(&root, &layout)?;
+    }
+    if options.expected_key_destination.is_none()
+        && (options.api_key.is_some() || options.runtime_api_key.is_some())
+    {
+        let existing = crate::workspace::manifest::inspect_workspace_manifest(&root, &layout)?
+            .into_workspace(options.rebuild)?;
+        crate::authorization::bind_index_key(options, existing.as_ref())?;
     }
     options.expected_index_dir = Some(layout.storage_dir().to_path_buf());
     Ok(())

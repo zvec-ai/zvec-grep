@@ -35,9 +35,7 @@ use crate::{
 };
 
 use super::{
-    context::{
-        NormalizedContextRequest, QueryInput, context_from_index, normalize_context_request,
-    },
+    context::{NormalizedContextRequest, QueryInput, context_from_index},
     pipeline::{RequestEmbeddingRuntime, SearchEmbeddingRuntime},
 };
 
@@ -60,7 +58,7 @@ pub(crate) async fn context(
     wait.check_cancelled()?;
     let requested_root = resolve_directory(options.root.as_deref())?;
     let refresh_completed = prepared.is_some();
-    let request = prepared.map_or_else(|| normalize_context_request(options), Ok)?;
+    let request = super::context::prepare_search(options, prepared).await?;
     let Some((source_root, layout)) = find_nearest_workspace(&requested_root)? else {
         return Err(workspace_index_unavailable(
             &requested_root,
@@ -496,6 +494,7 @@ pub(in crate::pipelines) fn refresh_options(
         changes: vec![crate::api::index::options::WorkspaceChange::Rescan],
         on_progress: options.on_progress.clone(),
         signal: options.signal.clone(),
+        configured_endpoints_only: options.configured_endpoints_only,
         allow_remote: options.allow_remote,
         authorized_remote: options.refresh_authorizations().to_vec(),
         embedding_concurrency: options.embedding_concurrency,
@@ -549,35 +548,32 @@ fn search_model_request(
         false,
     )?;
     let (http_descriptor, endpoint) = if let Some(http) = http {
-        let endpoint = http.endpoint.expect("resolved HTTP endpoint");
-        crate::authorization::require_with_targets(
-            workspace.source_root(),
-            &reference,
-            &endpoint,
-            options.allow_remote,
-            &options.authorized_remote,
-            None,
-            options.query_image.is_some(),
-        )?;
-        (http.http, Some(endpoint))
+        (http.http, http.endpoint)
     } else if local {
         (None, None)
     } else {
-        let endpoint = crate::authorization::remote_endpoint(
-            &reference,
-            options.endpoint.as_deref().or(runtime.endpoint.as_deref()),
-        )?;
+        (
+            None,
+            Some(crate::authorization::remote_endpoint(
+                &reference,
+                options.endpoint.as_deref().or(runtime.endpoint.as_deref()),
+            )?),
+        )
+    };
+    if let Some(endpoint) = endpoint.as_deref() {
+        if options.configured_endpoints_only {
+            crate::authorization::require_configured_endpoint(&config, &reference, endpoint)?;
+        }
         crate::authorization::require_with_targets(
             workspace.source_root(),
             &reference,
-            &endpoint,
+            endpoint,
             options.allow_remote,
             &options.authorized_remote,
             None,
             options.query_image.is_some(),
         )?;
-        (None, Some(endpoint))
-    };
+    }
     let api_key = resolve_remote_api_key(
         &config,
         &reference,

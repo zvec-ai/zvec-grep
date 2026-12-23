@@ -24,6 +24,7 @@ use embedding::{EmbeddingServer, read_embedding_request, write_embedding_respons
 
 use std::{
     error::Error,
+    ffi::OsString,
     io::{BufRead, BufReader, Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
     path::{Path, PathBuf},
@@ -39,6 +40,19 @@ use std::{
 
 use serde_json::json;
 use tempfile::{NamedTempFile, TempDir};
+
+// Keep the provider endpoint and its credential in the same isolated local configuration.
+fn qwen_env(home: &TempDir, server: &EmbeddingServer) -> [(&'static str, OsString); 4] {
+    [
+        ("HOME", home.path().into()),
+        ("USERPROFILE", home.path().into()),
+        (
+            "ZVEC_GREP_ENDPOINT",
+            format!("http://{}/embeddings", server.address).into(),
+        ),
+        ("ZVEC_GREP_API_KEY", "local-test-key".into()),
+    ]
+}
 
 const SERVER_START_ATTEMPTS: usize = 5;
 // Each test can start several daemons and embedding servers. Keep unrelated
@@ -747,7 +761,7 @@ fn full_toolset_exposes_lifecycle_tools_and_runs_managed_rg() -> Result<(), Box<
         .output()?;
     assert_command_success(&consent);
     let (mut guard, output) = start_server(&binary, &home, "full", None, |command| {
-        command.env("ZVEC_GREP_API_KEY", "local-test-key");
+        command.envs(qwen_env(&home, &embedding));
     })?;
     let port = guard.listen.parse::<SocketAddr>()?.port();
     assert!(String::from_utf8_lossy(&output.stdout).contains("MCP toolset: full"));
@@ -1139,7 +1153,7 @@ fn search_uses_workspace_runtime(toolset: &str) -> Result<(), Box<dyn Error>> {
     let indexed = Command::new(&binary)
         .current_dir(workspace.path())
         .env("ZVEC_GREP_HOME", home.path())
-        .env("ZVEC_GREP_API_KEY", "local-test-key")
+        .envs(qwen_env(&home, &embedding))
         .args([
             "--index",
             "--mode",
@@ -1167,7 +1181,7 @@ fn search_uses_workspace_runtime(toolset: &str) -> Result<(), Box<dyn Error>> {
         .output()?;
     assert_command_success(&consent);
     let (mut guard, _) = start_server(&binary, &home, toolset, None, |command| {
-        command.env("ZVEC_GREP_API_KEY", "local-test-key");
+        command.envs(qwen_env(&home, &embedding));
     })?;
     let port = guard.listen.parse::<SocketAddr>()?.port();
     let response = post_json(
@@ -1446,7 +1460,7 @@ fn direct_writes_retire_daemon_read_sessions() -> Result<(), Box<dyn Error>> {
         command
             .current_dir(workspace.path())
             .env("ZVEC_GREP_HOME", home.path())
-            .env("ZVEC_GREP_API_KEY", "local-test-key")
+            .envs(qwen_env(&home, &embedding))
             .args(["--index", "--mode", "direct"])
             .args(extra);
         if !extra.contains(&"--drop") {
@@ -1579,7 +1593,7 @@ fn indexed_fragment_coordinates_survive_direct_server_and_mcp() -> Result<(), Bo
     let index = Command::new(&binary)
         .current_dir(workspace.path())
         .env("ZVEC_GREP_HOME", home.path())
-        .env("ZVEC_GREP_API_KEY", "local-test-key")
+        .envs(qwen_env(&home, &embedding))
         .args([
             "--index",
             "--mode",
@@ -1587,9 +1601,7 @@ fn indexed_fragment_coordinates_survive_direct_server_and_mcp() -> Result<(), Bo
             "--allow-remote",
             "--embedding",
             "qwen/text-embedding-v4",
-            "--endpoint",
         ])
-        .arg(format!("http://{}/embeddings", embedding.address))
         .output()?;
     assert_command_success(&index);
     let (mut guard, _) = start_server(&binary, &home, "full", None, |_| {})?;
@@ -1683,12 +1695,10 @@ fn stdio_remote_consent(protocol: &str) -> Result<(), Box<dyn Error>> {
     let authorization = workspace.path().join(".zvec-grep/authorization.json");
     let (mut guard, _) = start_server(&binary, &home, "full", None, |command| {
         command
-            .env("HOME", home.path())
-            .env("USERPROFILE", home.path())
+            .envs(qwen_env(&home, &embedding))
             .env("ZVEC_GREP_HOME", home.path())
             .env("USER", "consent-user")
-            .env("USERNAME", "consent-user")
-            .env("ZVEC_GREP_API_KEY", "test-key");
+            .env("USERNAME", "consent-user");
     })?;
     let mut bridge = StdioBridge::spawn(&binary, home.path(), &guard.listen)?;
     bridge.request(
@@ -1707,8 +1717,7 @@ fn stdio_remote_consent(protocol: &str) -> Result<(), Box<dyn Error>> {
         json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {
             "_meta": metadata, "name": "zvec_grep_index", "arguments": {
                 "root": workspace.path(), "embedding": "qwen/text-embedding-v4",
-                "endpoint": format!("http://{}/embeddings", embedding.address), "apiKey": "test-key",
-                "wait": true, "debug": true
+                "endpoint": format!("http://{}/embeddings", embedding.address), "wait": true, "debug": true
             }
         }})
     };
@@ -1766,8 +1775,28 @@ fn stdio_remote_consent(protocol: &str) -> Result<(), Box<dyn Error>> {
     assert_eq!(prompts, 0, "valid workspace grants must skip elicitation");
     assert_eq!(queried["result"]["isError"], false, "{queried}");
     assert!(embedding.requests.load(Ordering::SeqCst) > indexed_requests);
+    check_unconfigured_endpoint_after_grant(&mut bridge, index(7))?;
     bridge.close()?;
     assert_command_success(&guard.stop()?);
+    Ok(())
+}
+
+fn check_unconfigured_endpoint_after_grant(
+    bridge: &mut StdioBridge,
+    mut request: serde_json::Value,
+) -> Result<(), Box<dyn Error>> {
+    let unconfigured = EmbeddingServer::start()?;
+    let arguments = &mut request["params"]["arguments"];
+    arguments["endpoint"] = json!(format!("http://{}/embeddings", unconfigured.address));
+    arguments["rebuild"] = json!(true);
+    let (denied, prompts) = bridge.request_with_consent(&request, "cancel")?;
+    assert_eq!(prompts, 0, "{denied}");
+    assert_eq!(denied["result"]["isError"], true, "{denied}");
+    let message = denied["result"]["content"][0]["text"]
+        .as_str()
+        .ok_or("missing error")?;
+    assert!(message.contains("unconfigured endpoint"), "{message}");
+    assert_eq!(unconfigured.requests.load(Ordering::SeqCst), 0);
     Ok(())
 }
 

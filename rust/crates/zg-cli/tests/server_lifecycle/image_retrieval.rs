@@ -83,7 +83,10 @@ fn shared_vision_model_across_cli_daemon_and_mcp() -> Result<(), Box<dyn Error>>
     let endpoint = format!("http://{}/vision", backend.address);
     std::fs::write(root.join("tiny.png"), PNG)?;
     std::fs::write(root.join("report.txt"), "A report about fruit")?;
-    let configure = |command: &mut Command| isolate(command, root, home.path());
+    let configure = |command: &mut Command| {
+        isolate(command, root, home.path());
+        command.env("ZVEC_GREP_ENDPOINT", &endpoint);
+    };
     let run = |args: &[&str]| -> std::io::Result<Output> {
         let mut command = Command::new(&binary);
         configure(&mut command);
@@ -163,7 +166,10 @@ fn check_image_watch_repair(refresh: &str) -> Result<(), Box<dyn Error>> {
     let root = workspace.path();
     let backend = embeddings()?;
     let endpoint = format!("http://{}/vision", backend.address);
-    let configure = |command: &mut Command| isolate(command, root, home.path());
+    let configure = |command: &mut Command| {
+        isolate(command, root, home.path());
+        command.env("ZVEC_GREP_ENDPOINT", &endpoint);
+    };
     let run = |args: &[&str]| -> std::io::Result<Output> {
         let mut command = Command::new(&binary);
         configure(&mut command);
