@@ -1,16 +1,11 @@
-use std::{
-    collections::HashSet,
-    fs, io,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
 
 use super::{
-    AgentInstallResult, AgentOptions, InstallError, McpInstallTransport, atomic_write,
+    AgentInstallResult, AgentOptions, FileUpdatePlan, InstallError, Kind, McpInstallTransport,
     ensure_newline, guidance_body, home_dir, jsonc_remove_path, jsonc_set_path, object_field_mut,
-    parse_jsonc_object_options, read_if_exists, remove_jsonc_container, resolve_atomic_target,
-    resolve_server_url, stdio_args,
+    parse_jsonc_object_options, remove_jsonc_container, resolve_server_url, stdio_args,
 };
 
 const MANAGED_KEY: &str = "x-zvec-grep-managed";
@@ -25,7 +20,10 @@ fn is_managed(server: &Value) -> bool {
     server.get(MANAGED_KEY).and_then(Value::as_bool) == Some(true)
 }
 
-pub(super) fn install(options: &AgentOptions) -> Result<AgentInstallResult, InstallError> {
+pub(super) fn install(
+    plan: &mut FileUpdatePlan,
+    options: &AgentOptions,
+) -> Result<AgentInstallResult, InstallError> {
     let path = config_path();
     let body = guidance_body(
         "",
@@ -33,15 +31,21 @@ pub(super) fn install(options: &AgentOptions) -> Result<AgentInstallResult, Inst
         "\nUse the tool names below with `call_mcp_tool` on the `zvec_grep` server when tools are lazy-loaded.\n",
     );
     let block = format!("{GUIDANCE_START}\n{body}\n{GUIDANCE_END}");
-    update_files(Some(&block), || install_server(&path, options))?;
+    plan_guidance(plan, &home_dir().join(".gemini/AGENTS.md"), Some(&block))?;
+    install_server(plan, &path, options)?;
     Ok(AgentInstallResult {
+        warning: None,
         config_path: Some(path),
         config_note: None,
     })
 }
 
-fn install_server(path: &Path, options: &AgentOptions) -> Result<(), InstallError> {
-    let source = read_if_exists(path)?;
+fn install_server(
+    plan: &mut FileUpdatePlan,
+    path: &Path,
+    options: &AgentOptions,
+) -> Result<(), InstallError> {
+    let source = plan.read(path, Kind::Config)?;
     let source = if source.trim().is_empty() {
         "{}\n"
     } else {
@@ -75,7 +79,7 @@ fn install_server(path: &Path, options: &AgentOptions) -> Result<(), InstallErro
     }
     if next != source {
         parse_jsonc_object_options(path, &next, "Antigravity", true)?;
-        atomic_write(path, &ensure_newline(next))?;
+        plan.write(path, Kind::Config, ensure_newline(next))?;
     }
     Ok(())
 }
@@ -112,48 +116,34 @@ fn server_settings(
     Ok(server)
 }
 
-pub(super) fn uninstall() -> Result<(), InstallError> {
-    update_files(None, || {
-        remove_jsonc_container(
-            &config_path(),
-            "Antigravity",
-            is_managed,
-            "mcpServers",
-            true,
-        )
-    })
+pub(super) fn uninstall(plan: &mut FileUpdatePlan) -> Result<(), InstallError> {
+    plan_guidance(plan, &home_dir().join(".gemini/AGENTS.md"), None)?;
+    remove_jsonc_container(
+        plan,
+        &config_path(),
+        "Antigravity",
+        is_managed,
+        "mcpServers",
+        true,
+    )
 }
 
-fn update_files(
+fn plan_guidance(
+    plan: &mut FileUpdatePlan,
+    path: &Path,
     block: Option<&str>,
-    write_config: impl FnOnce() -> Result<(), InstallError>,
 ) -> Result<(), InstallError> {
-    let path = resolve_atomic_target(&home_dir().join(".gemini/AGENTS.md"), &mut HashSet::new())?;
-    let original = match fs::read_to_string(&path) {
-        Ok(source) => Some(source),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
-        Err(err) => return Err(err.into()),
-    };
-    let source = original.as_deref().unwrap_or_default();
-    let next = updated_guidance(source, block).ok_or_else(|| {
+    let source = plan.read(path, Kind::Guidance)?;
+    let next = updated_guidance(&source, block).ok_or_else(|| {
         InstallError::Message(format!(
             "Unpaired zvec-grep guidance markers in {}",
             path.display()
         ))
     })?;
-    if next == source {
-        return write_config();
-    }
-    atomic_write(&path, &next)?;
-    if let Err(err) = write_config() {
-        // Restore only our own write if another process edited the rules in the meantime.
-        if read_if_exists(&path)? == next {
-            match original {
-                Some(original) => atomic_write(&path, &original)?,
-                None => fs::remove_file(&path)?,
-            }
-        }
-        return Err(err);
+    // Keep guidance private until the config succeeds. A failed config must never
+    // require restoring or deleting a path that an editor could have replaced.
+    if next != source {
+        plan.write(path, Kind::Guidance, next)?;
     }
     Ok(())
 }
@@ -183,4 +173,70 @@ fn updated_guidance(source: &str, block: Option<&str>) -> Option<String> {
         result.insert_str(bom.len(), &block);
     }
     (!inside).then_some(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn failed_config_never_publishes_guidance_or_undoes_an_editor_save() {
+        let block = format!("{GUIDANCE_START}\nmanaged\n{GUIDANCE_END}");
+        let installed = format!("{block}\nuser notes\n");
+        for (original, change) in [
+            (None, Some(block.as_str())),
+            (Some(installed.as_str()), None),
+        ] {
+            let home = tempfile::tempdir().expect("temporary home");
+            let path = home.path().join("AGENTS.md");
+            if let Some(original) = original {
+                fs::write(&path, original).expect("original guidance");
+            }
+            // An editor can independently save the exact bytes the installer planned to write.
+            let saved =
+                updated_guidance(original.unwrap_or_default(), change).expect("valid block");
+            let mut plan = FileUpdatePlan::default();
+            plan_guidance(&mut plan, &path, change).expect("plan guidance");
+            assert_eq!(fs::read_to_string(&path).ok().as_deref(), original);
+            fs::write(&path, &saved).expect("concurrent save");
+            let parent = home.path().join("config");
+            plan.write(&parent.join("mcp.json"), Kind::Config, "{}".into())
+                .expect("plan config");
+            fs::write(&parent, "occupied").expect("block config directory");
+            let error = plan.commit().expect_err("cannot stage config");
+            assert!(error.to_string().contains("mcp.json"));
+            assert_eq!(fs::read_to_string(&path).expect("user save"), saved);
+            assert_eq!(fs::read_dir(home.path()).expect("directory").count(), 2);
+        }
+    }
+
+    #[test]
+    fn commit_reports_conflicts_with_editor_saves() {
+        for existing in [false, true] {
+            let home = tempfile::tempdir().expect("temporary home");
+            let path = home.path().join("AGENTS.md");
+            if existing {
+                fs::write(&path, "old notes").expect("original guidance");
+            }
+            let mut plan = FileUpdatePlan::default();
+            plan_guidance(&mut plan, &path, Some("managed")).expect("plan guidance");
+            fs::write(&path, "new notes").expect("concurrent save");
+            let error = plan.commit().expect_err("guidance conflict");
+            assert!(error.to_string().contains("AGENTS.md"));
+            assert_eq!(fs::read_to_string(&path).expect("user save"), "new notes");
+            assert_eq!(fs::read_dir(home.path()).expect("directory").count(), 1);
+        }
+    }
+
+    #[test]
+    fn malformed_guidance_still_prevents_config_changes() {
+        let home = tempfile::tempdir().expect("temporary home");
+        let path = home.path().join("AGENTS.md");
+        fs::write(&path, GUIDANCE_START).expect("unpaired marker");
+        let error = plan_guidance(&mut FileUpdatePlan::default(), &path, None)
+            .expect_err("unpaired marker");
+        assert!(error.to_string().contains("Unpaired"));
+        assert_eq!(fs::read_to_string(path).expect("guidance"), GUIDANCE_START);
+    }
 }

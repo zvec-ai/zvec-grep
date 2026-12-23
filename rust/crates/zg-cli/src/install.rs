@@ -13,7 +13,6 @@ use crossterm::{
 };
 use serde_json::{Map, Value, json};
 use thiserror::Error;
-use uuid::Uuid;
 
 use crate::{
     ColorMode, InstallArgs, McpInstallTransport, McpToolset, MessageKind, UninstallArgs,
@@ -22,7 +21,10 @@ use crate::{
 };
 
 mod antigravity;
+mod file_plan;
 mod upgrade;
+
+use file_plan::{FileUpdatePlan, Kind};
 pub use upgrade::{
     IntegrationLaunch, IntegrationUpgradeEntry, IntegrationUpgradeEntryKind,
     IntegrationUpgradeReport, IntegrationUpgradeSummary, execute_upgrade_installed,
@@ -85,12 +87,15 @@ impl InstallOutcome {
     /// Returns an error when the guidance file cannot be updated.
     pub fn compact_claude_guidance(&self) -> Result<(), InstallError> {
         if let Some(path) = &self.claude_guidance {
-            write_claude_guidance(
+            let mut plan = FileUpdatePlan::default();
+            write_guidance(
+                &mut plan,
                 path,
                 &format!(
                     "{GUIDANCE_START}\n## zvec-grep\n\nFollow the connected zvec-grep MCP server instructions and the zvec_grep_search tool description for workspace retrieval, search routing, and index lifecycle.\n{GUIDANCE_END}"
                 ),
             )?;
+            plan.commit()?;
         }
         Ok(())
     }
@@ -231,8 +236,16 @@ pub fn execute_install(args: &InstallArgs) -> Result<InstallOutcome, InstallErro
     };
 
     writeln!(crate::stdout(), "Installing integrations\n")?;
+    let mut plan = FileUpdatePlan::default();
+    let mut results = Vec::new();
     for agent in &agents {
-        let result = install_agent(*agent, &options)?;
+        results.push(install_agent(&mut plan, *agent, &options)?);
+    }
+    plan.commit()?;
+    for (agent, result) in agents.iter().zip(results) {
+        if let Some(warning) = result.warning {
+            install_warning(&warning);
+        }
         write_installed(
             &mut crate::stdout(),
             agent.label(),
@@ -274,8 +287,12 @@ pub fn execute_uninstall(args: &UninstallArgs) -> Result<(), InstallError> {
 
     writeln!(crate::stdout(), "Removing integrations\n")?;
     let theme = install_theme();
+    let mut plan = FileUpdatePlan::default();
+    for agent in &agents {
+        uninstall_agent(&mut plan, *agent)?;
+    }
+    plan.commit()?;
     for agent in agents {
-        uninstall_agent(agent)?;
         writeln!(
             crate::stdout(),
             "{} {} removed",
@@ -771,46 +788,52 @@ fn qoder_ide_windows_candidates(
 
 #[derive(Default)]
 struct AgentInstallResult {
+    warning: Option<String>,
     config_path: Option<PathBuf>,
     config_note: Option<String>,
 }
 
-fn install_agent(agent: Agent, options: &AgentOptions) -> Result<AgentInstallResult, InstallError> {
+fn install_agent(
+    plan: &mut FileUpdatePlan,
+    agent: Agent,
+    options: &AgentOptions,
+) -> Result<AgentInstallResult, InstallError> {
     match agent {
-        Agent::Claude => install_claude(options),
-        Agent::Codex => install_codex(options),
-        Agent::OpenCode => return install_opencode(options),
-        Agent::Cursor => install_cursor(options),
-        Agent::Qwen => install_qwen(options),
-        Agent::Qoder => install_qoder(options),
+        Agent::Claude => install_claude(plan, options),
+        Agent::Codex => install_codex(plan, options),
+        Agent::OpenCode => return install_opencode(plan, options),
+        Agent::Cursor => install_cursor(plan, options),
+        Agent::Qwen => return install_qwen(plan, options),
+        Agent::Qoder => return install_qoder(plan, options),
         Agent::Copilot => {
-            install_copilot(options)?;
+            install_copilot(plan, options)?;
             return Ok(AgentInstallResult {
+                warning: None,
                 config_path: Some(copilot_config_path()),
                 config_note: None,
             });
         }
-        Agent::VsCode => return install_vscode(options),
-        Agent::Grok => return install_grok(options),
-        Agent::Pi => return install_pi(options),
-        Agent::Antigravity => return antigravity::install(options),
+        Agent::VsCode => return install_vscode(plan, options),
+        Agent::Grok => return install_grok(plan, options),
+        Agent::Pi => return install_pi(plan, options),
+        Agent::Antigravity => return antigravity::install(plan, options),
     }?;
     Ok(AgentInstallResult::default())
 }
 
-fn uninstall_agent(agent: Agent) -> Result<(), InstallError> {
+fn uninstall_agent(plan: &mut FileUpdatePlan, agent: Agent) -> Result<(), InstallError> {
     match agent {
-        Agent::Claude => uninstall_claude(),
-        Agent::Codex => uninstall_codex(),
-        Agent::OpenCode => uninstall_opencode(),
-        Agent::Cursor => uninstall_cursor(),
-        Agent::Qwen => uninstall_qwen(),
-        Agent::Qoder => uninstall_qoder(),
-        Agent::Copilot => uninstall_copilot(),
-        Agent::VsCode => uninstall_vscode(),
-        Agent::Grok => uninstall_grok(),
-        Agent::Pi => uninstall_pi(),
-        Agent::Antigravity => antigravity::uninstall(),
+        Agent::Claude => uninstall_claude(plan),
+        Agent::Codex => uninstall_codex(plan),
+        Agent::OpenCode => uninstall_opencode(plan),
+        Agent::Cursor => uninstall_cursor(plan),
+        Agent::Qwen => uninstall_qwen(plan),
+        Agent::Qoder => uninstall_qoder(plan),
+        Agent::Copilot => uninstall_copilot(plan),
+        Agent::VsCode => uninstall_vscode(plan),
+        Agent::Grok => uninstall_grok(plan),
+        Agent::Pi => uninstall_pi(plan),
+        Agent::Antigravity => antigravity::uninstall(plan),
     }
 }
 
@@ -848,11 +871,6 @@ fn is_windows_shell_path(value: &str) -> bool {
     })
 }
 
-fn read_pi_file(path: &Path) -> Result<String, InstallError> {
-    read_if_exists(path)
-        .map_err(|error| InstallError::Message(format!("Cannot read {}: {error}", path.display())))
-}
-
 fn pi_context_file(home: &Path) -> Result<PathBuf, InstallError> {
     for name in PI_CONTEXT_FILES {
         let path = home.join(name);
@@ -874,7 +892,7 @@ fn pi_context_file(home: &Path) -> Result<PathBuf, InstallError> {
     Ok(home.join("AGENTS.md"))
 }
 
-fn remove_pi_context_file(path: &Path) -> Result<(), InstallError> {
+fn remove_pi_context_file(plan: &mut FileUpdatePlan, path: &Path) -> Result<(), InstallError> {
     match fs::metadata(path) {
         Ok(metadata) if metadata.is_file() => {}
         Ok(_) => return Ok(()),
@@ -886,14 +904,7 @@ fn remove_pi_context_file(path: &Path) -> Result<(), InstallError> {
             )));
         }
     }
-    let source = read_pi_file(path)?;
-    if source
-        .lines()
-        .any(|line| matches!(line.trim(), GUIDANCE_START | GUIDANCE_END))
-    {
-        remove_marked_file(path, GUIDANCE_START, GUIDANCE_END)?;
-    }
-    Ok(())
+    remove_marked_guidance(plan, path, Kind::OptionalGuidance)
 }
 
 fn is_managed_pi_server(server: &Value) -> bool {
@@ -947,10 +958,13 @@ fn pi_server(
     Ok(Value::Object(server))
 }
 
-fn install_pi(options: &AgentOptions) -> Result<AgentInstallResult, InstallError> {
+fn install_pi(
+    plan: &mut FileUpdatePlan,
+    options: &AgentOptions,
+) -> Result<AgentInstallResult, InstallError> {
     let home = resolve_pi_home()?;
     let config = home.join("mcp.json");
-    let mut root = read_json_object(&config).map_err(|error| {
+    let mut root = read_json_object(plan, &config).map_err(|error| {
         InstallError::Message(format!("Cannot read {}: {error}", config.display()))
     })?;
     let servers = object_field_mut(&mut root, "mcpServers", false, &config)?;
@@ -970,21 +984,16 @@ fn install_pi(options: &AgentOptions) -> Result<AgentInstallResult, InstallError
     let server = pi_server(existing, options, &config)?;
     let guidance = pi_context_file(&home)?;
     // Validate the default destination too when no readable context file exists.
-    read_pi_file(&guidance)?;
-    resolve_atomic_target(&config, &mut HashSet::new())?;
-    resolve_atomic_target(&guidance, &mut HashSet::new())?;
+    plan.read(&guidance, Kind::Guidance)?;
     servers.insert("zvec_grep".to_owned(), server);
-    write_json_object(&config, &root)?;
-    write_marked_file(
+    write_json_object(plan, &config, &root)?;
+    write_guidance(
+        plan,
         &guidance,
-        GUIDANCE_START,
-        GUIDANCE_END,
         &guidance_block("mcp__zvec_grep__", false, pi_host_notes()),
-        true,
-        None,
-        None,
     )?;
     Ok(AgentInstallResult {
+        warning: None,
         config_path: Some(config),
         config_note: Some(format!(
             "Guidance: {}. Use built-in MCP and /reload or a new session. Remote Embedding may require manual `zg --auth grant` authorization.",
@@ -993,10 +1002,10 @@ fn install_pi(options: &AgentOptions) -> Result<AgentInstallResult, InstallError
     })
 }
 
-fn uninstall_pi() -> Result<(), InstallError> {
+fn uninstall_pi(plan: &mut FileUpdatePlan) -> Result<(), InstallError> {
     let home = resolve_pi_home()?;
     let config = home.join("mcp.json");
-    let source = read_pi_file(&config)?;
+    let source = plan.read(&config, Kind::Config)?;
     let mut root = if source.trim().is_empty() {
         Map::new()
     } else {
@@ -1018,11 +1027,11 @@ fn uninstall_pi() -> Result<(), InstallError> {
         if servers.is_empty() {
             root.shift_remove("mcpServers");
         }
-        write_json_object(&config, &root)?;
+        write_json_object(plan, &config, &root)?;
     }
     for name in PI_CONTEXT_FILES {
         let path = home.join(name);
-        if let Err(error) = remove_pi_context_file(&path) {
+        if let Err(error) = remove_pi_context_file(plan, &path) {
             install_warning(&format!(
                 "Could not clean guidance {}: {error}",
                 path.display()
@@ -1036,45 +1045,44 @@ fn pi_host_notes() -> &'static str {
     "\n### Pi host notes\n- MCP tools use their complete `mcp__zvec_grep__*` names. With direct exposure, call them directly; with codemode or deferred exposure, discover them using the host's available codemode or tool-search tools.\n- The default agent toolset offers search only. When the managed rg tool is unavailable, use the host's available shell tool for exact lookup.\n- Built-in MCP currently lacks form elicitation and the newer authorization continuation protocol. If remote embedding reports that form elicitation is unsupported, explain the workspace, provider/endpoint and transmitted data, and ask the user to run `zg --auth grant \"<absolute-root>\" --capability embedding --scope workspace` in their terminal. Use the same root as the failed call; retry the original call once after the user confirms the grant. Do not grant silently, do not substitute `--allow-remote`, and do not request credentials to resolve a data-authorization error.\n- If the user explicitly chooses local FTS, retry search once with the original text in `fts`, omit `query`, `queries`, and `vector`, set `autoUpdate` to `false` and `freshness` to `eventual`, and preserve root, filters and limits. If the user cancels or a decision is unavailable, stop without granting access.\n"
 }
 
-fn install_codex(options: &AgentOptions) -> Result<(), InstallError> {
+fn install_codex(plan: &mut FileUpdatePlan, options: &AgentOptions) -> Result<(), InstallError> {
     let home = env_path("CODEX_HOME").unwrap_or_else(|| home_dir().join(".codex"));
     let config = home.join("config.toml");
     let guidance = home.join("AGENTS.md");
     write_marked_file(
+        plan,
         &config,
         CONFIG_START,
         CONFIG_END,
         &codex_block(options)?,
         options.force,
-        Some(codex_conflict),
-        Some(remove_codex_conflict),
     )?;
-    write_marked_file(
-        &guidance,
-        GUIDANCE_START,
-        GUIDANCE_END,
-        &guidance_block("", false, ""),
-        true,
-        None,
-        None,
-    )
+    write_guidance(plan, &guidance, &guidance_block("", false, ""))
 }
 
-fn uninstall_codex() -> Result<(), InstallError> {
+fn uninstall_codex(plan: &mut FileUpdatePlan) -> Result<(), InstallError> {
     let home = env_path("CODEX_HOME").unwrap_or_else(|| home_dir().join(".codex"));
-    uninstall_codex_from(&home.join("config.toml"), &home.join("AGENTS.md"))
+    uninstall_codex_from(plan, &home.join("config.toml"), &home.join("AGENTS.md"))
 }
 
-fn uninstall_codex_from(config: &Path, guidance: &Path) -> Result<(), InstallError> {
+fn uninstall_codex_from(
+    plan: &mut FileUpdatePlan,
+    config: &Path,
+    guidance: &Path,
+) -> Result<(), InstallError> {
     // The managed entry is removed whole: retaining the table header for
     // user-added fields would leave an MCP entry without a transport.
-    remove_marked_file(config, CONFIG_START, CONFIG_END)?;
-    remove_marked_file(guidance, GUIDANCE_START, GUIDANCE_END)
+    remove_marked_file(plan, config, Kind::Config, CONFIG_START, CONFIG_END)?;
+    remove_marked_guidance(plan, guidance, Kind::Guidance)
 }
 
-fn install_grok(options: &AgentOptions) -> Result<AgentInstallResult, InstallError> {
+fn install_grok(
+    plan: &mut FileUpdatePlan,
+    options: &AgentOptions,
+) -> Result<AgentInstallResult, InstallError> {
     let home = grok_home();
     install_grok_into(
+        plan,
         &home.join("config.toml"),
         &home.join("rules").join("zvec-grep.md"),
         options,
@@ -1083,6 +1091,7 @@ fn install_grok(options: &AgentOptions) -> Result<AgentInstallResult, InstallErr
 }
 
 fn install_grok_into(
+    plan: &mut FileUpdatePlan,
     config: &Path,
     guidance: &Path,
     options: &AgentOptions,
@@ -1092,15 +1101,14 @@ fn install_grok_into(
     // must fail the install instead of persisting a fallback URL.
     let block = grok_config_block(options, resolve_url)?;
     write_marked_file(
+        plan,
         config,
         CONFIG_START,
         CONFIG_END,
         &block,
         options.force,
-        Some(codex_conflict),
-        Some(remove_codex_conflict),
     )?;
-    let existing = read_if_exists(config)?;
+    let existing = plan.read(config, Kind::Config)?;
     let note = if !existing.contains(GROK_PERMISSION_START) && has_grok_permission_table(&existing)
     {
         // TOML allows only one [permission] table and forbids extending an
@@ -1111,63 +1119,60 @@ fn install_grok_into(
         ))
     } else {
         write_marked_file(
+            plan,
             config,
             GROK_PERMISSION_START,
             GROK_PERMISSION_END,
             &grok_permission_block(),
             true,
-            None,
-            None,
         )?;
         None
     };
-    write_marked_file(
+    write_guidance(
+        plan,
         guidance,
-        GUIDANCE_START,
-        GUIDANCE_END,
         &guidance_block("zvec_grep__", false, grok_host_notes()),
-        true,
-        None,
-        None,
     )?;
     Ok(AgentInstallResult {
+        warning: None,
         config_path: Some(config.to_path_buf()),
         config_note: note,
     })
 }
 
-fn uninstall_grok() -> Result<(), InstallError> {
+fn uninstall_grok(plan: &mut FileUpdatePlan) -> Result<(), InstallError> {
     let home = grok_home();
     uninstall_grok_from(
+        plan,
         &home.join("config.toml"),
         &home.join("rules").join("zvec-grep.md"),
     )
 }
 
-fn uninstall_grok_from(config: &Path, guidance: &Path) -> Result<(), InstallError> {
-    remove_marked_toml_block(config, GROK_PERMISSION_START, GROK_PERMISSION_END)?;
+fn uninstall_grok_from(
+    plan: &mut FileUpdatePlan,
+    config: &Path,
+    guidance: &Path,
+) -> Result<(), InstallError> {
+    remove_marked_toml_block(plan, config, GROK_PERMISSION_START, GROK_PERMISSION_END)?;
     // The managed entry is removed whole: retaining the table header for
     // user-added fields would leave an MCP entry without a transport.
-    remove_marked_file(config, CONFIG_START, CONFIG_END)?;
-    remove_marked_file(guidance, GUIDANCE_START, GUIDANCE_END)?;
-    if guidance.exists() && read_if_exists(guidance)?.trim().is_empty() {
-        fs::remove_file(guidance)?;
-    }
-    Ok(())
+    remove_marked_file(plan, config, Kind::Config, CONFIG_START, CONFIG_END)?;
+    remove_dedicated_guidance(plan, guidance, "")
 }
 
 fn claude_config_dir() -> PathBuf {
     env_path("CLAUDE_CONFIG_DIR").unwrap_or_else(|| home_dir().join(".claude"))
 }
 
-fn install_claude(options: &AgentOptions) -> Result<(), InstallError> {
+fn install_claude(plan: &mut FileUpdatePlan, options: &AgentOptions) -> Result<(), InstallError> {
     let directory = claude_config_dir();
     let mcp_path = if env::var_os("CLAUDE_CONFIG_DIR").is_some() {
         directory.join(".claude.json")
     } else {
         home_dir().join(".claude.json")
     };
-    let mut root = read_json_object(&mcp_path)?;
+    let mut root = read_json_object(plan, &mcp_path)?;
     let servers = object_field_mut(&mut root, "mcpServers", options.force, &mcp_path)?;
     reject_unmanaged(
         servers.get("zvec_grep"),
@@ -1210,28 +1215,28 @@ fn install_claude(options: &AgentOptions) -> Result<(), InstallError> {
         }
     }
     servers.insert("zvec_grep".to_owned(), Value::Object(server));
-    write_json_object(&mcp_path, &root)?;
+    write_json_object(plan, &mcp_path, &root)?;
 
     let settings_path = directory.join("settings.json");
-    update_claude_permission(&settings_path, true)?;
+    update_claude_permission(plan, &settings_path, true)?;
     // Keep the fallback available while startup may still reuse an older daemon.
-    write_claude_guidance(&directory.join("CLAUDE.md"), &guidance_block("", false, ""))
+    write_guidance(
+        plan,
+        &directory.join("CLAUDE.md"),
+        &guidance_block("", false, ""),
+    )
 }
 
-fn write_claude_guidance(path: &Path, block: &str) -> Result<(), InstallError> {
-    write_marked_file(path, GUIDANCE_START, GUIDANCE_END, block, true, None, None)
-}
-
-fn uninstall_claude() -> Result<(), InstallError> {
+fn uninstall_claude(plan: &mut FileUpdatePlan) -> Result<(), InstallError> {
     let directory = claude_config_dir();
     let mcp_path = if env::var_os("CLAUDE_CONFIG_DIR").is_some() {
         directory.join(".claude.json")
     } else {
         home_dir().join(".claude.json")
     };
-    remove_strict_json_server(&mcp_path, "mcpServers")?;
-    update_claude_permission(&directory.join("settings.json"), false)?;
-    remove_marked_file(&directory.join("CLAUDE.md"), GUIDANCE_START, GUIDANCE_END)
+    remove_strict_json_server(plan, &mcp_path, "mcpServers")?;
+    update_claude_permission(plan, &directory.join("settings.json"), false)?;
+    remove_marked_guidance(plan, &directory.join("CLAUDE.md"), Kind::Guidance)
 }
 
 struct OpenCodeConfig {
@@ -1268,7 +1273,10 @@ fn resolve_opencode_config() -> OpenCodeConfig {
     }
 }
 
-fn install_opencode(options: &AgentOptions) -> Result<AgentInstallResult, InstallError> {
+fn install_opencode(
+    plan: &mut FileUpdatePlan,
+    options: &AgentOptions,
+) -> Result<AgentInstallResult, InstallError> {
     let config = resolve_opencode_config();
     let path = config.path;
     let server = match options.transport {
@@ -1288,6 +1296,7 @@ fn install_opencode(options: &AgentOptions) -> Result<AgentInstallResult, Instal
         }
     };
     update_jsonc_container(
+        plan,
         &path,
         &server,
         options.force,
@@ -1296,30 +1305,28 @@ fn install_opencode(options: &AgentOptions) -> Result<AgentInstallResult, Instal
         "mcp",
         true,
     )?;
-    write_marked_file(
+    write_guidance(
+        plan,
         &path
             .parent()
             .unwrap_or_else(|| Path::new("."))
             .join("AGENTS.md"),
-        GUIDANCE_START,
-        GUIDANCE_END,
         &guidance_block("zvec_grep_", false, ""),
-        true,
-        None,
-        None,
     )?;
     Ok(AgentInstallResult {
+        warning: None,
         config_path: Some(path),
         config_note: config.note,
     })
 }
 
-fn uninstall_opencode() -> Result<(), InstallError> {
+fn uninstall_opencode(plan: &mut FileUpdatePlan) -> Result<(), InstallError> {
     let config = resolve_opencode_config();
     let path = config.path;
     // Clean legacy managed entries from both global files; explicit overrides stay scoped.
     for cleanup_path in config.cleanup_paths {
         remove_jsonc_container(
+            plan,
             &cleanup_path,
             "OpenCode",
             is_managed_json_server,
@@ -1327,17 +1334,17 @@ fn uninstall_opencode() -> Result<(), InstallError> {
             true,
         )?;
     }
-    remove_marked_file(
+    remove_marked_guidance(
+        plan,
         &path
             .parent()
             .unwrap_or_else(|| Path::new("."))
             .join("AGENTS.md"),
-        GUIDANCE_START,
-        GUIDANCE_END,
+        Kind::Guidance,
     )
 }
 
-fn install_cursor(options: &AgentOptions) -> Result<(), InstallError> {
+fn install_cursor(plan: &mut FileUpdatePlan, options: &AgentOptions) -> Result<(), InstallError> {
     let path = env_path("CURSOR_CONFIG_DIR")
         .unwrap_or_else(|| home_dir().join(".cursor"))
         .join("mcp.json");
@@ -1354,6 +1361,7 @@ fn install_cursor(options: &AgentOptions) -> Result<(), InstallError> {
         }
     };
     update_jsonc_server(
+        plan,
         &path,
         &server,
         options.force,
@@ -1362,78 +1370,84 @@ fn install_cursor(options: &AgentOptions) -> Result<(), InstallError> {
     )
 }
 
-fn uninstall_cursor() -> Result<(), InstallError> {
+fn uninstall_cursor(plan: &mut FileUpdatePlan) -> Result<(), InstallError> {
     let path = env_path("CURSOR_CONFIG_DIR")
         .unwrap_or_else(|| home_dir().join(".cursor"))
         .join("mcp.json");
-    remove_jsonc_server(&path, "Cursor", is_managed_json_server)
+    remove_jsonc_server(plan, &path, "Cursor", is_managed_json_server)
 }
 
-fn install_qwen(options: &AgentOptions) -> Result<(), InstallError> {
+fn install_qwen(
+    plan: &mut FileUpdatePlan,
+    options: &AgentOptions,
+) -> Result<AgentInstallResult, InstallError> {
     let home = resolve_qwen_home()?;
     let path = home.join("settings.json");
     let server = qwen_server(options)?;
-    update_jsonc_server(&path, &server, options.force, "Qwen Code", is_managed_qwen)?;
-    if let Some(warning) = context_warning(&path, "QWEN.md")? {
-        install_warning(&warning);
-    }
-    write_marked_file(
+    update_jsonc_server(
+        plan,
+        &path,
+        &server,
+        options.force,
+        "Qwen Code",
+        is_managed_qwen,
+    )?;
+    let warning = context_warning(plan, &path, "QWEN.md")?;
+    write_guidance(
+        plan,
         &home.join("QWEN.md"),
-        GUIDANCE_START,
-        GUIDANCE_END,
         &guidance_block("mcp__zvec_grep__", false, ""),
-        true,
-        None,
-        None,
-    )
+    )?;
+    Ok(AgentInstallResult {
+        warning,
+        ..AgentInstallResult::default()
+    })
 }
 
-fn uninstall_qwen() -> Result<(), InstallError> {
+fn uninstall_qwen(plan: &mut FileUpdatePlan) -> Result<(), InstallError> {
     let home = resolve_qwen_home()?;
-    remove_jsonc_server(&home.join("settings.json"), "Qwen Code", is_managed_qwen)?;
-    remove_marked_file(&home.join("QWEN.md"), GUIDANCE_START, GUIDANCE_END)
+    remove_jsonc_server(
+        plan,
+        &home.join("settings.json"),
+        "Qwen Code",
+        is_managed_qwen,
+    )?;
+    remove_marked_guidance(plan, &home.join("QWEN.md"), Kind::Guidance)
 }
 
-fn install_qoder(options: &AgentOptions) -> Result<(), InstallError> {
+fn install_qoder(
+    plan: &mut FileUpdatePlan,
+    options: &AgentOptions,
+) -> Result<AgentInstallResult, InstallError> {
     let home = env_path_non_empty("QODER_CONFIG_DIR").unwrap_or_else(|| home_dir().join(".qoder"));
     let settings = home.join("settings.json");
     let ide = qoder_ide_path();
-    preflight_jsonc_server(
-        &settings,
-        options.force,
-        "Qoder CLI",
-        is_managed_json_server,
-    )?;
-    validate_qoder_permissions(&settings)?;
-    preflight_jsonc_server(&ide, options.force, "Qoder IDE", is_managed_qoder_ide)?;
-
-    update_qoder_cli(&settings, options)?;
+    update_qoder_cli(plan, &settings, options)?;
     update_jsonc_server(
+        plan,
         &ide,
         &qoder_ide_server(options)?,
         options.force,
         "Qoder IDE",
         is_managed_qoder_ide,
     )?;
-    if let Some(warning) = context_warning(&settings, "AGENTS.md")? {
-        install_warning(&warning);
-    }
-    write_marked_file(
+    let warning = context_warning(plan, &settings, "AGENTS.md")?;
+    write_guidance(
+        plan,
         &home.join("AGENTS.md"),
-        GUIDANCE_START,
-        GUIDANCE_END,
         &guidance_block("mcp__zvec_grep__", true, ""),
-        true,
-        None,
-        None,
-    )
+    )?;
+    Ok(AgentInstallResult {
+        warning,
+        ..AgentInstallResult::default()
+    })
 }
 
-fn uninstall_qoder() -> Result<(), InstallError> {
+fn uninstall_qoder(plan: &mut FileUpdatePlan) -> Result<(), InstallError> {
     let home = env_path_non_empty("QODER_CONFIG_DIR").unwrap_or_else(|| home_dir().join(".qoder"));
-    remove_qoder_cli(&home.join("settings.json"))?;
-    remove_jsonc_server(&qoder_ide_path(), "Qoder IDE", is_managed_qoder_ide)?;
-    remove_marked_file(&home.join("AGENTS.md"), GUIDANCE_START, GUIDANCE_END)
+    remove_qoder_cli(plan, &home.join("settings.json"))?;
+    remove_jsonc_server(plan, &qoder_ide_path(), "Qoder IDE", is_managed_qoder_ide)?;
+    remove_marked_guidance(plan, &home.join("AGENTS.md"), Kind::Guidance)
 }
 
 fn copilot_home() -> PathBuf {
@@ -1478,31 +1492,25 @@ fn copilot_server(options: &AgentOptions) -> Result<Value, InstallError> {
     Ok(server)
 }
 
-fn install_copilot(options: &AgentOptions) -> Result<(), InstallError> {
+fn install_copilot(plan: &mut FileUpdatePlan, options: &AgentOptions) -> Result<(), InstallError> {
     install_strict_json_server(
+        plan,
         &copilot_config_path(),
         "mcpServers",
         copilot_server(options)?,
         options.force,
         "GitHub Copilot",
     )?;
-    write_marked_file(
+    write_guidance(
+        plan,
         &copilot_cli_guidance_path(),
-        GUIDANCE_START,
-        GUIDANCE_END,
         &guidance_block("", false, ""),
-        true,
-        None,
-        None,
     )
 }
 
-fn uninstall_copilot() -> Result<(), InstallError> {
-    remove_marked_file(&copilot_cli_guidance_path(), GUIDANCE_START, GUIDANCE_END)?;
-    if !file_has_managed_block(&vscode_guidance_path())? {
-        remove_strict_json_server(&copilot_config_path(), "mcpServers")?;
-    }
-    Ok(())
+fn uninstall_copilot(plan: &mut FileUpdatePlan) -> Result<(), InstallError> {
+    remove_marked_guidance(plan, &copilot_cli_guidance_path(), Kind::Guidance)?;
+    remove_unused_shared_server(plan, &vscode_guidance_path())
 }
 
 fn vscode_appdata() -> PathBuf {
@@ -1562,28 +1570,21 @@ fn vscode_server(options: &AgentOptions) -> Result<Value, InstallError> {
     })
 }
 
-fn install_vscode(options: &AgentOptions) -> Result<AgentInstallResult, InstallError> {
+fn install_vscode(
+    plan: &mut FileUpdatePlan,
+    options: &AgentOptions,
+) -> Result<AgentInstallResult, InstallError> {
     let paths = vscode_config_paths();
     let copilot_path = copilot_config_path();
     let guidance_path = vscode_guidance_path();
-    for path in &paths {
-        preflight_jsonc_container(
-            path,
-            options.force,
-            "VS Code",
-            is_managed_json_server,
-            "servers",
-            true,
-        )?;
-    }
-    preflight_strict_json_server(&copilot_path, "mcpServers", options.force, "GitHub Copilot")?;
-    let existing_guidance = read_if_exists(&guidance_path)?;
-    let _ = instructions_with_apply_to_all(&existing_guidance, &guidance_path)?;
+    let existing_guidance = plan.read(&guidance_path, Kind::Guidance)?;
+    let frontmatter = instructions_with_apply_to_all(&existing_guidance, &guidance_path)?;
 
     let server = vscode_server(options)?;
     let shared_server = copilot_server(options)?;
     for path in &paths {
         update_jsonc_container(
+            plan,
             path,
             &server,
             options.force,
@@ -1594,25 +1595,17 @@ fn install_vscode(options: &AgentOptions) -> Result<AgentInstallResult, InstallE
         )?;
     }
     install_strict_json_server(
+        plan,
         &copilot_path,
         "mcpServers",
         shared_server,
         options.force,
         "GitHub Copilot",
     )?;
-    let frontmatter = instructions_with_apply_to_all(&existing_guidance, &guidance_path)?;
     if frontmatter != existing_guidance {
-        atomic_write(&guidance_path, &frontmatter)?;
+        plan.write(&guidance_path, Kind::Guidance, frontmatter)?;
     }
-    write_marked_file(
-        &guidance_path,
-        GUIDANCE_START,
-        GUIDANCE_END,
-        &guidance_block("", false, ""),
-        true,
-        None,
-        None,
-    )?;
+    write_guidance(plan, &guidance_path, &guidance_block("", false, ""))?;
     let note = (paths.len() > 1).then(|| {
         format!(
             "every detected VS Code profile: {}",
@@ -1624,20 +1617,25 @@ fn install_vscode(options: &AgentOptions) -> Result<AgentInstallResult, InstallE
         )
     });
     Ok(AgentInstallResult {
+        warning: None,
         config_path: paths.first().cloned(),
         config_note: note,
     })
 }
 
-fn uninstall_vscode() -> Result<(), InstallError> {
+fn uninstall_vscode(plan: &mut FileUpdatePlan) -> Result<(), InstallError> {
     for path in vscode_config_paths() {
-        remove_jsonc_container(&path, "VS Code", is_managed_json_server, "servers", true)?;
+        remove_jsonc_container(
+            plan,
+            &path,
+            "VS Code",
+            is_managed_json_server,
+            "servers",
+            true,
+        )?;
     }
-    remove_vscode_guidance(&vscode_guidance_path())?;
-    if !file_has_managed_block(&copilot_cli_guidance_path())? {
-        remove_strict_json_server(&copilot_config_path(), "mcpServers")?;
-    }
-    Ok(())
+    remove_dedicated_guidance(plan, &vscode_guidance_path(), VSCODE_FRONTMATTER)?;
+    remove_unused_shared_server(plan, &copilot_cli_guidance_path())
 }
 
 fn instructions_with_apply_to_all(source: &str, path: &Path) -> Result<String, InstallError> {
@@ -1685,27 +1683,33 @@ fn instructions_with_apply_to_all(source: &str, path: &Path) -> Result<String, I
     Ok(result.join("\n") + if source.ends_with('\n') { "\n" } else { "" })
 }
 
-fn remove_vscode_guidance(path: &Path) -> Result<(), InstallError> {
-    remove_marked_file(path, GUIDANCE_START, GUIDANCE_END)?;
-    let remaining = read_if_exists(path)?;
-    if remaining.is_empty() {
+fn remove_dedicated_guidance(
+    plan: &mut FileUpdatePlan,
+    path: &Path,
+    prefix: &str,
+) -> Result<(), InstallError> {
+    let source = plan.read(path, Kind::Guidance)?;
+    let Some(remaining) = replace_marked_block(&source, GUIDANCE_START, GUIDANCE_END, "") else {
         return Ok(());
-    }
-    let next = if let Some(rest) = remaining.strip_prefix(VSCODE_FRONTMATTER) {
-        rest.to_owned()
-    } else {
-        remaining.clone()
     };
+    let next = remaining.strip_prefix(prefix).unwrap_or(&remaining);
     if next.trim().is_empty() {
-        fs::remove_file(path)?;
-    } else if next != remaining {
-        atomic_write(path, &next)?;
+        plan.delete_guidance(path)
+    } else {
+        plan.write(path, Kind::Guidance, next.to_owned())
     }
-    Ok(())
 }
 
-fn file_has_managed_block(path: &Path) -> Result<bool, InstallError> {
-    Ok(replace_marked_block(&read_if_exists(path)?, GUIDANCE_START, GUIDANCE_END, "").is_some())
+fn remove_unused_shared_server(
+    plan: &mut FileUpdatePlan,
+    other: &Path,
+) -> Result<(), InstallError> {
+    let source = plan.read(other, Kind::Guidance)?;
+    plan.ensure_distinct_guidance(&copilot_cli_guidance_path(), &vscode_guidance_path())?;
+    if replace_marked_block(&source, GUIDANCE_START, GUIDANCE_END, "").is_none() {
+        remove_strict_json_server(plan, &copilot_config_path(), "mcpServers")?;
+    }
+    Ok(())
 }
 
 fn qwen_server(options: &AgentOptions) -> Result<Value, InstallError> {
@@ -1901,47 +1905,26 @@ fn guidance_body(prefix: &str, qoder_recovery: bool, host_notes: &str) -> String
 }
 
 fn install_strict_json_server(
+    plan: &mut FileUpdatePlan,
     path: &Path,
     container_key: &str,
     server: Value,
     force: bool,
     label: &str,
 ) -> Result<(), InstallError> {
-    let mut root = read_json_object(path)?;
+    let mut root = read_json_object(plan, path)?;
     let container = object_field_mut(&mut root, container_key, false, path)?;
     reject_unmanaged(container.get("zvec_grep"), force, path, label)?;
     container.insert("zvec_grep".to_owned(), server);
-    write_json_object(path, &root)
+    write_json_object(plan, path, &root)
 }
 
-fn preflight_strict_json_server(
+fn remove_strict_json_server(
+    plan: &mut FileUpdatePlan,
     path: &Path,
     container_key: &str,
-    force: bool,
-    label: &str,
 ) -> Result<(), InstallError> {
-    let root = read_json_object(path)?;
-    if root
-        .get(container_key)
-        .is_some_and(|value| !value.is_object())
-    {
-        return Err(InstallError::Message(format!(
-            "Expected {container_key} in {} to be a JSON object",
-            path.display()
-        )));
-    }
-    reject_unmanaged(
-        root.get(container_key)
-            .and_then(Value::as_object)
-            .and_then(|servers| servers.get("zvec_grep")),
-        force,
-        path,
-        label,
-    )
-}
-
-fn remove_strict_json_server(path: &Path, container_key: &str) -> Result<(), InstallError> {
-    let source = read_if_exists(path)?;
+    let source = plan.read(path, Kind::Config)?;
     if source.trim().is_empty() {
         return Ok(());
     }
@@ -1959,7 +1942,7 @@ fn remove_strict_json_server(path: &Path, container_key: &str) -> Result<(), Ins
     if container.is_empty() {
         root.shift_remove(container_key);
     }
-    write_json_object(path, &root)
+    write_json_object(plan, path, &root)
 }
 
 fn reject_unmanaged(
@@ -2003,8 +1986,12 @@ fn object_field_mut<'a>(
         })
 }
 
-fn update_claude_permission(path: &Path, grant: bool) -> Result<(), InstallError> {
-    let source = read_if_exists(path)?;
+fn update_claude_permission(
+    plan: &mut FileUpdatePlan,
+    path: &Path,
+    grant: bool,
+) -> Result<(), InstallError> {
+    let source = plan.read(path, Kind::Config)?;
     if source.trim().is_empty() && !grant {
         return Ok(());
     }
@@ -2042,7 +2029,7 @@ fn update_claude_permission(path: &Path, grant: bool) -> Result<(), InstallError
             root.shift_remove("permissions");
         }
     }
-    write_json_object(path, &root)
+    write_json_object(plan, path, &root)
 }
 
 fn is_managed_command(command: &str) -> bool {
@@ -2146,8 +2133,11 @@ fn is_stdio_args(value: &Value) -> bool {
                 && matches!(args.get(3).and_then(Value::as_str), Some("agent" | "full"))))
 }
 
-fn read_json_object(path: &Path) -> Result<Map<String, Value>, InstallError> {
-    let source = read_if_exists(path)?;
+fn read_json_object(
+    plan: &mut FileUpdatePlan,
+    path: &Path,
+) -> Result<Map<String, Value>, InstallError> {
+    let source = plan.read(path, Kind::Config)?;
     if source.trim().is_empty() {
         Ok(Map::new())
     } else {
@@ -2164,10 +2154,14 @@ fn parse_json_object(path: &Path, source: &str) -> Result<Map<String, Value>, In
     })
 }
 
-fn write_json_object(path: &Path, value: &Map<String, Value>) -> Result<(), InstallError> {
+fn write_json_object(
+    plan: &mut FileUpdatePlan,
+    path: &Path,
+    value: &Map<String, Value>,
+) -> Result<(), InstallError> {
     let mut content = serde_json::to_string_pretty(value)?;
     content.push('\n');
-    atomic_write(path, &content)
+    plan.write(path, Kind::Config, content)
 }
 
 fn read_if_exists(path: &Path) -> Result<String, io::Error> {
@@ -2178,40 +2172,12 @@ fn read_if_exists(path: &Path) -> Result<String, io::Error> {
     }
 }
 
-fn atomic_write(path: &Path, content: &str) -> Result<(), InstallError> {
-    let target = resolve_atomic_target(path, &mut HashSet::new())?;
-    if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let temporary = target.with_file_name(format!(
-        "{}.{}.{}.tmp",
-        target.file_name().unwrap_or_default().to_string_lossy(),
-        std::process::id(),
-        Uuid::new_v4()
-    ));
-    let result = (|| -> Result<(), io::Error> {
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        let mut file = options.open(&temporary)?;
-        file.write_all(content.as_bytes())?;
-        file.sync_all()?;
-        if let Ok(metadata) = fs::metadata(&target) {
-            fs::set_permissions(&temporary, metadata.permissions())?;
-        }
-        fs::rename(&temporary, &target)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    result.map_err(InstallError::Io)
-}
-
 fn resolve_atomic_target(
     path: &Path,
     visited: &mut HashSet<PathBuf>,
 ) -> Result<PathBuf, InstallError> {
     let absolute = absolute_path(path);
-    if !visited.insert(absolute.clone()) {
+    if visited.len() >= 64 || !visited.insert(absolute.clone()) {
         return Err(InstallError::Message(format!(
             "Cannot atomically write through circular symbolic link: {}",
             path.display()
@@ -2247,46 +2213,70 @@ fn absolute_path(path: impl AsRef<Path>) -> PathBuf {
     }
 }
 
+fn write_guidance(plan: &mut FileUpdatePlan, path: &Path, block: &str) -> Result<(), InstallError> {
+    write_marked_file(plan, path, GUIDANCE_START, GUIDANCE_END, block, true)
+}
+
+fn marker_kind(start: &str) -> Kind {
+    if start == GUIDANCE_START {
+        Kind::Guidance
+    } else {
+        Kind::Config
+    }
+}
+
 fn write_marked_file(
+    plan: &mut FileUpdatePlan,
     path: &Path,
     start: &str,
     end: &str,
     block: &str,
     force: bool,
-    conflict: Option<fn(&str) -> bool>,
-    remove_conflict: Option<fn(&str) -> String>,
 ) -> Result<(), InstallError> {
-    let mut existing = read_if_exists(path)?;
+    let mut existing = plan.read(path, marker_kind(start))?;
     let replaced = replace_marked_block(&existing, start, end, block);
     if replaced.is_none() {
         existing = remove_orphaned_markers(&existing, start, end);
     }
-    if replaced.is_none() && conflict.is_some_and(|check| check(&existing)) {
+    if replaced.is_none() && start == CONFIG_START && codex_conflict(&existing) {
         if !force {
             return Err(InstallError::Message(format!(
                 "Existing [mcp_servers.zvec_grep] found in {}. Re-run with --force after removing or moving that table into the zvec-grep managed block.",
                 path.display()
             )));
         }
-        if let Some(remove) = remove_conflict {
-            existing = remove(&existing);
-        }
+        existing = remove_codex_conflict(&existing);
     }
-    atomic_write(
-        path,
-        &replaced.unwrap_or_else(|| append_marked_block(&existing, block)),
-    )
+    let next = replaced.unwrap_or_else(|| append_marked_block(&existing, block));
+    plan.write(path, marker_kind(start), next)
 }
 
-fn remove_marked_file(path: &Path, start: &str, end: &str) -> Result<(), InstallError> {
-    let existing = read_if_exists(path)?;
-    if existing.is_empty() {
+fn remove_marked_guidance(
+    plan: &mut FileUpdatePlan,
+    path: &Path,
+    kind: Kind,
+) -> Result<(), InstallError> {
+    remove_marked_file(plan, path, kind, GUIDANCE_START, GUIDANCE_END)
+}
+
+fn remove_marked_file(
+    plan: &mut FileUpdatePlan,
+    path: &Path,
+    kind: Kind,
+    start: &str,
+    end: &str,
+) -> Result<(), InstallError> {
+    let existing = plan.read(path, kind)?;
+    if !existing
+        .lines()
+        .any(|line| line.trim() == start || line.trim() == end)
+    {
         return Ok(());
     }
     let next = replace_marked_block(&existing, start, end, "")
         .unwrap_or_else(|| remove_orphaned_markers(&existing, start, end));
     if next != existing {
-        atomic_write(path, &next)?;
+        plan.write(path, kind, next)?;
     }
     Ok(())
 }
@@ -2299,8 +2289,13 @@ fn remove_marked_file(path: &Path, start: &str, end: &str) -> Result<(), Install
 /// This retention only suits the Grok permission table, whose user fields
 /// stay valid under the retained header; managed MCP entries are removed
 /// whole because a table without its transport is not loadable.
-fn remove_marked_toml_block(path: &Path, start: &str, end: &str) -> Result<(), InstallError> {
-    let existing = read_if_exists(path)?;
+fn remove_marked_toml_block(
+    plan: &mut FileUpdatePlan,
+    path: &Path,
+    start: &str,
+    end: &str,
+) -> Result<(), InstallError> {
+    let existing = plan.read(path, Kind::Config)?;
     if existing.is_empty() {
         return Ok(());
     }
@@ -2321,14 +2316,14 @@ fn remove_marked_toml_block(path: &Path, start: &str, end: &str) -> Result<(), I
         }
     }
     let Some((begin, finish)) = ranges.last().copied() else {
-        return remove_marked_file(path, start, end);
+        return remove_marked_file(plan, path, Kind::Config, start, end);
     };
     let Some(header) = lines[begin..=finish]
         .iter()
         .map(|line| line.trim())
         .find(|line| line.starts_with('['))
     else {
-        return remove_marked_file(path, start, end);
+        return remove_marked_file(plan, path, Kind::Config, start, end);
     };
     let tail = &lines[finish + 1..];
     let dependent_length = tail
@@ -2340,7 +2335,7 @@ fn remove_marked_toml_block(path: &Path, start: &str, end: &str) -> Result<(), I
         !line.is_empty() && !line.starts_with('#')
     });
     if !has_dependents {
-        return remove_marked_file(path, start, end);
+        return remove_marked_file(plan, path, Kind::Config, start, end);
     }
     let in_removed_range = |index: usize| {
         ranges
@@ -2374,7 +2369,7 @@ fn remove_marked_toml_block(path: &Path, start: &str, end: &str) -> Result<(), I
     if !remainder.is_empty() {
         parts.push(remainder);
     }
-    atomic_write(path, &(parts.join("\n\n") + "\n"))
+    plan.write(path, Kind::Config, parts.join("\n\n") + "\n")
 }
 
 fn replace_marked_block(existing: &str, start: &str, end: &str, block: &str) -> Option<String> {
@@ -2582,8 +2577,12 @@ pub fn resolve_server_listen() -> Result<String, InstallError> {
     Ok(zg_engine::config::server_listen()?)
 }
 
-fn context_warning(path: &Path, file_name: &str) -> Result<Option<String>, InstallError> {
-    let source = read_if_exists(path)?;
+fn context_warning(
+    plan: &mut FileUpdatePlan,
+    path: &Path,
+    file_name: &str,
+) -> Result<Option<String>, InstallError> {
+    let source = plan.read(path, Kind::Config)?;
     if source.trim().is_empty() {
         return Ok(None);
     }
@@ -2603,17 +2602,47 @@ fn context_warning(path: &Path, file_name: &str) -> Result<Option<String>, Insta
 }
 
 // JSONC mutation is implemented below with a small range-preserving parser.
+fn jsonc_servers<'a>(
+    path: &Path,
+    root: &'a Map<String, Value>,
+    container: &str,
+) -> Result<Option<&'a Map<String, Value>>, InstallError> {
+    match root.get(container) {
+        None => Ok(None),
+        Some(Value::Object(servers)) => Ok(Some(servers)),
+        Some(_) => Err(InstallError::Message(format!(
+            "Invalid {container} configuration in {}.",
+            path.display()
+        ))),
+    }
+}
+
 fn update_jsonc_server(
+    plan: &mut FileUpdatePlan,
     path: &Path,
     server: &Value,
     force: bool,
     label: &str,
     managed: fn(&Value) -> bool,
 ) -> Result<(), InstallError> {
-    update_jsonc_container(path, server, force, label, managed, "mcpServers", false)
+    update_jsonc_container(
+        plan,
+        path,
+        server,
+        force,
+        label,
+        managed,
+        "mcpServers",
+        false,
+    )
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the file plan is shared across existing client-specific edits"
+)]
 fn update_jsonc_container(
+    plan: &mut FileUpdatePlan,
     path: &Path,
     server: &Value,
     force: bool,
@@ -2622,23 +2651,15 @@ fn update_jsonc_container(
     container: &str,
     allow_trailing_comma: bool,
 ) -> Result<(), InstallError> {
-    let existing = read_if_exists(path)?;
+    let existing = plan.read(path, Kind::Config)?;
     let source = if existing.trim().is_empty() {
         "{}\n".to_owned()
     } else {
         existing
     };
     let root = parse_jsonc_object_options(path, &source, label, allow_trailing_comma)?;
-    if root.get(container).is_some_and(|value| !value.is_object()) {
-        return Err(InstallError::Message(format!(
-            "Invalid {container} configuration in {}.",
-            path.display()
-        )));
-    }
-    let current = root
-        .get(container)
-        .and_then(Value::as_object)
-        .and_then(|servers| servers.get("zvec_grep"));
+    let current =
+        jsonc_servers(path, &root, container)?.and_then(|servers| servers.get("zvec_grep"));
     if current.is_some_and(|value| !managed(value)) && !force {
         return Err(InstallError::Message(format!(
             "Existing unmanaged zvec_grep MCP server found in {}. Re-run with --force to replace it for {label}.",
@@ -2650,37 +2671,33 @@ fn update_jsonc_container(
     }
     let next = jsonc_set_path(&source, &[container, "zvec_grep"], server)?;
     parse_jsonc_object_options(path, &next, label, allow_trailing_comma)?;
-    atomic_write(path, &ensure_newline(next))
+    plan.write(path, Kind::Config, ensure_newline(next))
 }
 
 fn remove_jsonc_server(
+    plan: &mut FileUpdatePlan,
     path: &Path,
     label: &str,
     managed: fn(&Value) -> bool,
 ) -> Result<(), InstallError> {
-    remove_jsonc_container(path, label, managed, "mcpServers", false)
+    remove_jsonc_container(plan, path, label, managed, "mcpServers", false)
 }
 
 fn remove_jsonc_container(
+    plan: &mut FileUpdatePlan,
     path: &Path,
     label: &str,
     managed: fn(&Value) -> bool,
     container: &str,
     allow_trailing_comma: bool,
 ) -> Result<(), InstallError> {
-    let source = read_if_exists(path)?;
+    let source = plan.read(path, Kind::Config)?;
     if source.trim().is_empty() {
         return Ok(());
     }
     let root = parse_jsonc_object_options(path, &source, label, allow_trailing_comma)?;
     check_jsonc_server_keys(path, &source, container, "zvec_grep")?;
-    if root.get(container).is_some_and(|value| !value.is_object()) {
-        return Err(InstallError::Message(format!(
-            "Invalid {container} configuration in {}.",
-            path.display()
-        )));
-    }
-    let Some(servers) = root.get(container).and_then(Value::as_object) else {
+    let Some(servers) = jsonc_servers(path, &root, container)? else {
         return Ok(());
     };
     if !servers.get("zvec_grep").is_some_and(managed) {
@@ -2694,54 +2711,7 @@ fn remove_jsonc_container(
     let next = jsonc_remove_path(&source, path_to_remove)?;
     if next != source {
         parse_jsonc_object_options(path, &next, label, allow_trailing_comma)?;
-        atomic_write(path, &ensure_newline(next))?;
-    }
-    Ok(())
-}
-
-fn preflight_jsonc_server(
-    path: &Path,
-    force: bool,
-    label: &str,
-    managed: fn(&Value) -> bool,
-) -> Result<(), InstallError> {
-    preflight_jsonc_container(path, force, label, managed, "mcpServers", false)
-}
-
-fn preflight_jsonc_container(
-    path: &Path,
-    force: bool,
-    label: &str,
-    managed: fn(&Value) -> bool,
-    container: &str,
-    allow_trailing_comma: bool,
-) -> Result<(), InstallError> {
-    let source = read_if_exists(path)?;
-    let root = parse_jsonc_object_options(
-        path,
-        if source.trim().is_empty() {
-            "{}\n"
-        } else {
-            &source
-        },
-        label,
-        allow_trailing_comma,
-    )?;
-    if root.get(container).is_some_and(|value| !value.is_object()) {
-        return Err(InstallError::Message(format!(
-            "Invalid {container} configuration in {}.",
-            path.display()
-        )));
-    }
-    let current = root
-        .get(container)
-        .and_then(Value::as_object)
-        .and_then(|servers| servers.get("zvec_grep"));
-    if current.is_some_and(|value| !managed(value)) && !force {
-        return Err(InstallError::Message(format!(
-            "Existing unmanaged zvec_grep MCP server found in {}. Re-run with --force to replace it for {label}.",
-            path.display()
-        )));
+        plan.write(path, Kind::Config, ensure_newline(next))?;
     }
     Ok(())
 }
@@ -2878,15 +2848,6 @@ fn jsonc_remove_path(source: &str, path: &[&str]) -> Result<String, InstallError
         .map_err(|error| InstallError::Message(error.to_string()))
 }
 
-fn validate_qoder_permissions(path: &Path) -> Result<(), InstallError> {
-    let source = read_if_exists(path)?;
-    if source.trim().is_empty() {
-        return Ok(());
-    }
-    let root = parse_jsonc_object(path, &source, "Qoder")?;
-    qoder_allow_rules(path, &root).map(|_| ())
-}
-
 fn qoder_allow_rules(path: &Path, root: &Map<String, Value>) -> Result<Vec<String>, InstallError> {
     let permissions = match root.get("permissions") {
         None => return Ok(Vec::new()),
@@ -2916,8 +2877,12 @@ fn qoder_allow_rules(path: &Path, root: &Map<String, Value>) -> Result<Vec<Strin
     }
 }
 
-fn update_qoder_cli(path: &Path, options: &AgentOptions) -> Result<(), InstallError> {
-    let source = read_if_exists(path)?;
+fn update_qoder_cli(
+    plan: &mut FileUpdatePlan,
+    path: &Path,
+    options: &AgentOptions,
+) -> Result<(), InstallError> {
+    let source = plan.read(path, Kind::Config)?;
     let source = if source.trim().is_empty() {
         "{}\n".to_owned()
     } else {
@@ -2925,10 +2890,9 @@ fn update_qoder_cli(path: &Path, options: &AgentOptions) -> Result<(), InstallEr
     };
     let root = parse_jsonc_object(path, &source, "Qoder")?;
     let allow = qoder_allow_rules(path, &root)?;
-    let current = root
-        .get("mcpServers")
-        .and_then(Value::as_object)
-        .and_then(|servers| servers.get("zvec_grep"));
+    let current =
+        jsonc_servers(path, &root, "mcpServers")?.and_then(|servers| servers.get("zvec_grep"));
+    reject_unmanaged(current, options.force, path, "Qoder CLI")?;
     let current_managed = current.is_some_and(is_managed_json_server);
     let mut owned = BTreeSet::new();
     if current_managed {
@@ -2991,11 +2955,11 @@ fn update_qoder_cli(path: &Path, options: &AgentOptions) -> Result<(), InstallEr
         updated.extend(missing);
         next = jsonc_set_path(&next, &["permissions", "allow"], &json!(updated))?;
     }
-    atomic_write(path, &ensure_newline(next))
+    plan.write(path, Kind::Config, ensure_newline(next))
 }
 
-fn remove_qoder_cli(path: &Path) -> Result<(), InstallError> {
-    let source = read_if_exists(path)?;
+fn remove_qoder_cli(plan: &mut FileUpdatePlan, path: &Path) -> Result<(), InstallError> {
+    let source = plan.read(path, Kind::Config)?;
     if source.trim().is_empty() {
         return Ok(());
     }
@@ -3045,7 +3009,7 @@ fn remove_qoder_cli(path: &Path) -> Result<(), InstallError> {
             next = jsonc_remove_path(&next, &["permissions", "allow"])?;
         }
     }
-    atomic_write(path, &ensure_newline(next))
+    plan.write(path, Kind::Config, ensure_newline(next))
 }
 
 fn qoder_owned_permissions(server: &Value) -> BTreeSet<String> {
@@ -3076,6 +3040,15 @@ fn qoder_description(owned: &BTreeSet<String>) -> String {
 
 #[cfg(test)]
 mod tests {
+    fn apply_plan<T>(
+        edit: impl FnOnce(&mut FileUpdatePlan) -> Result<T, InstallError>,
+    ) -> Result<T, InstallError> {
+        let mut plan = FileUpdatePlan::default();
+        let result = edit(&mut plan)?;
+        plan.commit()?;
+        Ok(result)
+    }
+
     #[test]
     fn fixed_launchers_are_escaped_in_generated_toml() {
         let temporary = tempfile::tempdir().expect("fixture");
@@ -3183,8 +3156,10 @@ mod tests {
             timeout_seconds: 600,
             token_env: None,
         };
-        let result = install_grok_into(&config, &guidance, &options, || {
-            Err(InstallError::Message("broken config".to_owned()))
+        let result = apply_plan(|plan| {
+            install_grok_into(plan, &config, &guidance, &options, || {
+                Err(InstallError::Message("broken config".to_owned()))
+            })
         });
         assert!(result.is_err());
         assert_eq!(
@@ -3254,8 +3229,10 @@ mod tests {
                 timeout_seconds: 600,
                 token_env: None,
             };
-            let result = install_grok_into(&config, &guidance, &options, || {
-                Ok("http://127.0.0.1:7999/mcp".to_owned())
+            let result = apply_plan(|plan| {
+                install_grok_into(plan, &config, &guidance, &options, || {
+                    Ok("http://127.0.0.1:7999/mcp".to_owned())
+                })
             })
             .expect("install");
             let note = result.config_note.expect("skip note");
@@ -3281,8 +3258,10 @@ mod tests {
             timeout_seconds: 600,
             token_env: None,
         };
-        install_grok_into(&config, &guidance, &options, || {
-            Ok("http://127.0.0.1:7999/mcp".to_owned())
+        apply_plan(|plan| {
+            install_grok_into(plan, &config, &guidance, &options, || {
+                Ok("http://127.0.0.1:7999/mcp".to_owned())
+            })
         })
         .expect("install");
         let text = std::fs::read_to_string(&config).expect("read installed config");
@@ -3302,7 +3281,7 @@ mod tests {
                 .and_then(|value| value.get("FOO")),
             Some(&toml::Value::String("bar".to_owned()))
         );
-        uninstall_grok_from(&config, &guidance).expect("uninstall");
+        apply_plan(|plan| uninstall_grok_from(plan, &config, &guidance)).expect("uninstall");
         let text = std::fs::read_to_string(&config).expect("read after uninstall");
         let root: toml::Value = toml::from_str(&text).expect("valid toml after uninstall");
         assert!(root.get("mcp_servers").is_none());
@@ -3311,8 +3290,10 @@ mod tests {
             root.get("env").and_then(|value| value.get("FOO")),
             Some(&toml::Value::String("bar".to_owned()))
         );
-        install_grok_into(&config, &guidance, &options, || {
-            Ok("http://127.0.0.1:7999/mcp".to_owned())
+        apply_plan(|plan| {
+            install_grok_into(plan, &config, &guidance, &options, || {
+                Ok("http://127.0.0.1:7999/mcp".to_owned())
+            })
         })
         .expect("reinstall without --force");
         let text = std::fs::read_to_string(&config).expect("read after reinstall");
@@ -3336,7 +3317,7 @@ mod tests {
             "prefix\n\n<!-- ZVEC_GREP_START -->\nguidance\n<!-- ZVEC_GREP_END -->\n",
         )
         .expect("write guidance");
-        uninstall_codex_from(&config, &guidance).expect("uninstall");
+        apply_plan(|plan| uninstall_codex_from(plan, &config, &guidance)).expect("uninstall");
         let text = std::fs::read_to_string(&config).expect("read");
         let root: toml::Value = toml::from_str(&text).expect("valid toml after uninstall");
         assert_eq!(
@@ -3367,8 +3348,10 @@ mod tests {
             "# ZVEC_GREP_PERMISSION_START\n[permission]\nallow = [\"MCPTool(zvec_grep__*)\"]\n# ZVEC_GREP_PERMISSION_END\n\n# only comments follow\n",
         )
         .expect("write config");
-        remove_marked_toml_block(&path, GROK_PERMISSION_START, GROK_PERMISSION_END)
-            .expect("remove");
+        apply_plan(|plan| {
+            remove_marked_toml_block(plan, &path, GROK_PERMISSION_START, GROK_PERMISSION_END)
+        })
+        .expect("remove");
         let text = std::fs::read_to_string(&path).expect("read");
         let root: toml::Value = toml::from_str(&text).expect("valid toml after removal");
         assert!(root.get("permission").is_none());
@@ -3384,8 +3367,10 @@ mod tests {
             "# ZVEC_GREP_PERMISSION_START\n[other]\nkey = 1\n\n# ZVEC_GREP_PERMISSION_START\n[permission]\nallow = [\"MCPTool(zvec_grep__*)\"]\n# ZVEC_GREP_PERMISSION_END\ndeny = [\"Bash(rm *)\"]\n",
         )
         .expect("write config");
-        remove_marked_toml_block(&path, GROK_PERMISSION_START, GROK_PERMISSION_END)
-            .expect("remove");
+        apply_plan(|plan| {
+            remove_marked_toml_block(plan, &path, GROK_PERMISSION_START, GROK_PERMISSION_END)
+        })
+        .expect("remove");
         let text = std::fs::read_to_string(&path).expect("read");
         let root: toml::Value = toml::from_str(&text).expect("valid toml after removal");
         assert_eq!(
@@ -3412,8 +3397,10 @@ mod tests {
             "# ZVEC_GREP_PERMISSION_END\n[other]\nkey = 1\n\n# ZVEC_GREP_PERMISSION_START\n[permission]\nallow = [\"MCPTool(zvec_grep__*)\"]\n# ZVEC_GREP_PERMISSION_END\ndeny = [\"Bash(rm *)\"]\n",
         )
         .expect("write config");
-        remove_marked_toml_block(&path, GROK_PERMISSION_START, GROK_PERMISSION_END)
-            .expect("remove");
+        apply_plan(|plan| {
+            remove_marked_toml_block(plan, &path, GROK_PERMISSION_START, GROK_PERMISSION_END)
+        })
+        .expect("remove");
         let text = std::fs::read_to_string(&path).expect("read");
         let root: toml::Value = toml::from_str(&text).expect("valid toml after removal");
         assert_eq!(
@@ -3445,8 +3432,10 @@ mod tests {
             timeout_seconds: 600,
             token_env: None,
         };
-        install_grok_into(&config, &guidance, &options, || {
-            Ok("http://127.0.0.1:7999/mcp".to_owned())
+        apply_plan(|plan| {
+            install_grok_into(plan, &config, &guidance, &options, || {
+                Ok("http://127.0.0.1:7999/mcp".to_owned())
+            })
         })
         .expect("install");
         let text = std::fs::read_to_string(&config).expect("read installed config");
@@ -3457,7 +3446,7 @@ mod tests {
         );
         assert_ne!(edited, text, "permission end marker must be present");
         std::fs::write(&config, edited).expect("append user deny rule");
-        uninstall_grok_from(&config, &guidance).expect("uninstall");
+        apply_plan(|plan| uninstall_grok_from(plan, &config, &guidance)).expect("uninstall");
         let root: toml::Value = toml::from_str(&std::fs::read_to_string(&config).expect("read"))
             .expect("valid toml after uninstall");
         let permission = root.get("permission").expect("permission table retained");

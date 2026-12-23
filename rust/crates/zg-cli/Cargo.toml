@@ -23,10 +23,12 @@ llama-cpp-sys-2 = { workspace = true, optional = true }
 clap.workspace = true
 crossterm = { workspace = true, features = ["bracketed-paste"] }
 ripgrep.workspace = true
+same-file.workspace = true
 serde = { workspace = true, features = ["derive"] }
 # Configuration objects can contain first-match rules whose order must survive edits.
 serde_json = { workspace = true, features = ["preserve_order"] }
 sha2.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "signal", "process"] }
 tokio-util.workspace = true
@@ -42,8 +44,11 @@ zg-engine = { path = "../zg-engine" }
 zvec-rust.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-tempfile.workspace = true
 winapi-util = "0.1.11"
+windows-sys = { version = "0.61.2", features = ["Win32_Storage_FileSystem"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1", features = ["fs"] }
 
 [build-dependencies]
 cc = "1.4.4"
@@ -54,7 +59,6 @@ tempfile.workspace = true
 zvec-rust-build.workspace = true
 
 [dev-dependencies]
-tempfile.workspace = true
 unicode-width = { workspace = true, features = ["cjk"] }
 zg-testkit = { path = "../zg-testkit" }
 
