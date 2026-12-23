@@ -172,9 +172,10 @@ fn assert_revision_ignores_locked_index(
     workspace: &Path,
 ) -> Result<(), Box<dyn Error>> {
     let git = |args: &[&str]| -> std::io::Result<Output> {
-        let output = Command::new("git")
+        let mut command = Command::new("git");
+        zg_testkit::isolate_git(&mut command, home);
+        let output = command
             .current_dir(workspace)
-            .env("HOME", home)
             .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
             .args(args)
             .output()?;

@@ -63,7 +63,13 @@ pub(super) async fn search(
     let signal = options.signal.clone().unwrap_or_default().child_token();
     let _guard = signal.clone().drop_guard();
     tokio::task::spawn_blocking(move || {
-        files.retain(|file| supports_symbol_extraction(&formats_for_path(file.relative_path())));
+        if scan.revision_tree.is_some() {
+            // Match the checkout's component order before breaking priority ties
+            // and spending the shared budget on candidates and Rust owners.
+            files.sort_by(|a, b| a.relative_path().cmp(b.relative_path()));
+        } else {
+            files.retain(|file| is_code_candidate(file.relative_path()));
+        }
         prioritize_candidates(&mut files, dotted.as_ref().unwrap_or(&literal));
         let mut matches = Vec::new();
         let mut qualified = Vec::new();
@@ -175,7 +181,11 @@ struct SourceScan {
 impl SourceScan {
     fn read(&mut self, path: &Path) -> EngineResult<Option<Cow<'_, str>>> {
         if self.visited == MAX_FILES {
-            self.incomplete = true;
+            // A missing owner needs no scan slot. Local owners are checked in declares.
+            self.incomplete |= match &self.revision_tree {
+                Some(tree) => tree.is_file(path)?,
+                None => true,
+            };
             return Ok(None);
         }
         if let Some(tree) = &self.revision_tree {
@@ -291,9 +301,14 @@ fn regular_file(path: &Path) -> EngineResult<bool> {
     }
 }
 
+fn is_code_candidate(path: &Path) -> bool {
+    supports_symbol_extraction(&formats_for_path(path))
+}
+
 fn candidate_request(name: &str, options: &DefinitionOptions) -> PatternSearchRequest {
     PatternSearchRequest {
         revision: options.revision.clone(),
+        revision_file_filter: Some(is_code_candidate),
         signal: options.signal.clone(),
         patterns: vec![name.to_owned()],
         options: ScanOptions {

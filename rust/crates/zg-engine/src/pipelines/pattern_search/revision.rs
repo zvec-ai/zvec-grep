@@ -26,9 +26,12 @@ pub(super) fn search(
     plan: &ripgrep::Plan,
 ) -> EngineResult<PatternSearchReply> {
     let cancelled = || check_cancelled(request).is_err();
-    let Some(snapshot) = Snapshot::open(root, plan, &request.paths, &cancelled)? else {
+    let Some(mut snapshot) = Snapshot::open(root, plan, &request.paths, &cancelled)? else {
         return Ok(super::empty_reply(root, request, &CheckedPaths::default()));
     };
+    if let Some(keep) = request.revision_file_filter {
+        snapshot.retain_files(keep);
+    }
     let truncated = std::sync::Arc::new(AtomicBool::new(false));
     let mut matches = Vec::new();
     snapshot.scan(

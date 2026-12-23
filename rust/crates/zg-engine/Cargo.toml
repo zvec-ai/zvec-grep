@@ -94,6 +94,7 @@ dunce = "1.0.5"
 ort = { workspace = true, features = ["directml"] }
 
 [dev-dependencies]
+zg-testkit = { path = "../zg-testkit" }
 # Count SQLite VM instructions in graph query performance regression tests.
 rusqlite = { version = "0.37", features = ["hooks"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

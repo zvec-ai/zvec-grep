@@ -42,11 +42,7 @@ impl RevisionTree {
         self.commit.to_string()
     }
 
-    /// Look up a path relative to the search root, even outside the scan globs.
-    ///
-    /// # Errors
-    /// Rejects paths outside the subtree and propagates Git object failures.
-    pub fn read_blob(&self, path: &Path, max_bytes: u64) -> RevisionResult<BlobRead> {
+    fn blob_id(&self, path: &Path) -> RevisionResult<Option<ObjectId>> {
         if !path
             .components()
             .all(|part| matches!(part, std::path::Component::Normal(_)))
@@ -56,28 +52,46 @@ impl RevisionTree {
             ));
         }
         let Some(root) = self.tree else {
-            return Ok(BlobRead::Missing);
+            return Ok(None);
         };
         let Some((parent, name)) = path.parent().zip(path.file_name()) else {
-            return Ok(BlobRead::Missing);
+            return Ok(None);
         };
         let Some(parent) = subtree(&self.repo, root, parent)? else {
-            return Ok(BlobRead::Missing);
+            return Ok(None);
         };
         let tree = self.repo.find_tree(parent).map_err(object_error)?;
         for entry in tree.iter() {
             let entry = entry.map_err(object_error)?;
             if entry.filename() == name.as_encoded_bytes() && entry.mode().is_blob() {
-                let id = entry.object_id();
-                if self.repo.find_header(id).map_err(object_error)?.size() > max_bytes {
-                    return Ok(BlobRead::TooLarge);
-                }
-                return Ok(BlobRead::Data(
-                    self.repo.find_blob(id).map_err(object_error)?.take_data(),
-                ));
+                return Ok(Some(entry.object_id()));
             }
         }
-        Ok(BlobRead::Missing)
+        Ok(None)
+    }
+
+    /// Check for a regular file without loading its contents.
+    ///
+    /// # Errors
+    /// Rejects paths outside the subtree and propagates Git tree errors.
+    pub fn is_file(&self, path: &Path) -> RevisionResult<bool> {
+        Ok(self.blob_id(path)?.is_some())
+    }
+
+    /// Look up a path relative to the search root, even outside the scan globs.
+    ///
+    /// # Errors
+    /// Rejects paths outside the subtree and propagates Git object failures.
+    pub fn read_blob(&self, path: &Path, max_bytes: u64) -> RevisionResult<BlobRead> {
+        let Some(id) = self.blob_id(path)? else {
+            return Ok(BlobRead::Missing);
+        };
+        if self.repo.find_header(id).map_err(object_error)?.size() > max_bytes {
+            return Ok(BlobRead::TooLarge);
+        }
+        Ok(BlobRead::Data(
+            self.repo.find_blob(id).map_err(object_error)?.take_data(),
+        ))
     }
 }
 
@@ -385,6 +399,11 @@ impl<'a> Snapshot<'a> {
     #[must_use]
     pub fn into_checked_paths(self) -> (Vec<PathBuf>, Vec<PathBuf>) {
         self.query.into_checked_paths()
+    }
+
+    /// Narrow the scan before loading or grouping blobs, preserving Git order.
+    pub fn retain_files(&mut self, keep: impl Fn(&Path) -> bool) {
+        self.files.retain(|(path, _)| keep(path));
     }
 
     /// Return the selected paths in Git byte order without loading blobs.

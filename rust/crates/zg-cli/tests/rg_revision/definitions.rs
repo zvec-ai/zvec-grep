@@ -124,6 +124,77 @@ async fn rust_owners_use_the_same_subtree_even_outside_globs() -> Result<(), Box
 }
 
 #[tokio::test]
+async fn path_order_breaks_ties_before_the_scan_limit() -> Result<(), Box<dyn Error>> {
+    let repo = Repo::new();
+    let root = repo.root.path();
+    fs::create_dir(root.join("a"))?;
+    fs::write(root.join("a/core.rs"), "fn target() {}")?;
+    // Byte order puts "a." before "a/", while Path compares components.
+    for i in 0..128 {
+        fs::write(root.join(format!("a.{i}.rs")), "// fn target() {}")?;
+    }
+    repo.commit("tied candidates");
+    let engine = ZvecGrep::new();
+    let mut options = request(&repo, "target");
+    let mut historical = engine.find_definition(options.clone()).await?;
+    historical.commit.take().expect("resolved commit");
+    options.revision = None;
+    let local = engine.find_definition(options).await?;
+    assert!(local.scan_incomplete);
+    assert_eq!(local.matches.len(), 1);
+    assert_eq!(historical, local);
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_existing_rust_owners_need_a_scan_slot() -> Result<(), Box<dyn Error>> {
+    let repo = Repo::new();
+    let root = repo.root.path();
+    for i in 0..127 {
+        fs::write(root.join(format!("a{i}.rs")), "// run")?;
+    }
+    fs::create_dir(root.join("z"))?;
+    fs::write(root.join("z/api.rs"), "pub fn run() {}")?;
+    repo.commit("no owner");
+    fs::write(root.join("z/main.rs"), "mod api;")?;
+    repo.commit("main declares api");
+    let engine = ZvecGrep::new();
+    for (rev, incomplete) in [("HEAD^", false), ("HEAD", true)] {
+        let mut options = request(&repo, "api::run");
+        options.revision = Some(rev.into());
+        let result = engine.find_definition(options).await?;
+        assert!(result.matches.is_empty());
+        assert_eq!(result.scan_incomplete, incomplete, "{rev}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn definition_skips_unsupported_blobs_before_reading() -> Result<(), Box<dyn Error>> {
+    let repo = Repo::new();
+    fs::write(repo.root.path().join("code.rs"), "fn target() {}")?;
+    fs::write(repo.root.path().join("asset.dat"), "target")?;
+    repo.commit("unrelated asset");
+    let blob = String::from_utf8(repo.git(&["rev-parse", "HEAD:asset.dat"]).stdout)?;
+    let (dir, file) = blob.trim().split_at(2);
+    fs::remove_file(repo.root.path().join(".git/objects").join(dir).join(file))?;
+    let result = ZvecGrep::new()
+        .find_definition(request(&repo, "target"))
+        .await?;
+    assert_eq!(result.matches.len(), 1);
+    assert!(!result.scan_incomplete);
+    let rg = repo
+        .zg("direct")
+        .args(["--rev", "HEAD", "target"])
+        .output()?;
+    assert!(
+        String::from_utf8_lossy(&rg.stderr).contains("cannot read Git object"),
+        "{rg:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn historical_scan_reports_file_and_byte_limits() -> Result<(), Box<dyn Error>> {
     let repo = Repo::new();
     let root = repo.root.path();

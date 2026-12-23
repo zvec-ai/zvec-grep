@@ -111,6 +111,7 @@ impl DirectSearchService {
             signal: options.signal,
             root: Some(root.clone()),
             revision: options.revision,
+            revision_file_filter: None,
             patterns: normalized.patterns,
             paths_selected: use_entity_ranges,
             paths,

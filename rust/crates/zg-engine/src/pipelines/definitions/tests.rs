@@ -12,7 +12,9 @@ fn commit_module(root: &std::path::Path, owner: &str, body: &str) -> std::io::Re
         &["add", "api.rs", "lib.rs"],
         &["commit", "-qm", "snapshot"],
     ] {
-        let result = std::process::Command::new("git")
+        let mut git = std::process::Command::new("git");
+        zg_testkit::isolate_git(&mut git, root);
+        let result = git
             .current_dir(root)
             .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
             .args(args)

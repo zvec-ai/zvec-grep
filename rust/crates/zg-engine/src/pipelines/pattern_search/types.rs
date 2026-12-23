@@ -9,6 +9,8 @@ pub(crate) struct PatternSearchRequest {
     pub signal: Option<tokio_util::sync::CancellationToken>,
     pub root: Option<PathBuf>,
     pub revision: Option<String>,
+    /// Filter repository-relative paths before reading Git blobs.
+    pub revision_file_filter: Option<fn(&std::path::Path) -> bool>,
     pub patterns: Vec<String>,
     pub paths: Vec<PathBuf>,
     /// An empty preselected file list means no files, rather than the whole root.
