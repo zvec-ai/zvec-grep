@@ -230,6 +230,8 @@ async fn kotlin_receiver_lookup_checks_applicability_and_shadowing() {
                 path: "Base.kt",
                 source: r"package api
 import app.A as Client
+class Remote { fun run() {} }
+val client = Remote()
 open class Base(val worker: Client) {
     protected val other = Client()
     private val hidden = Client()
@@ -243,6 +245,10 @@ open class Base(val worker: Client) {
 import api.Base
 class A { fun run() {} }
 class B { fun run() {} }
+class Session(val client: B)
+fun runSession(api: Session) = api.client.run()
+fun runLocal(input: Session) { val api = input; api.client.run() }
+fun runRemote() = api.client.run()
 val worker = B()
 val other = B()
 val hidden = B()
@@ -283,6 +289,12 @@ fun construct() = A().run()
                 "Child::inherited",
                 &["A::run", "A::run", "A::run", "B::run"],
             ),
+            Query {
+                operation: "callers",
+                symbol: "Remote::run",
+                expected: json!([{"name":"Remote::run","edges":[{"symbol":{"name":"runRemote"}}]}]),
+                ..Query::default()
+            },
             callees("use", &["run", "Worker::run"]),
             callees("Worker::invoke", &["run", "run"]),
             callees("ambiguous", &[]),

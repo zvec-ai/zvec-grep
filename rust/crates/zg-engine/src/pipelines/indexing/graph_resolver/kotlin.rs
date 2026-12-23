@@ -442,11 +442,13 @@ impl<'s> Lookup<'_, 's> {
             return self.instance(ty, name);
         }
         // A call result such as Worker() must still respect a local Worker.
-        // The binding's type alone does not establish its return type.
-        let invoked = receiver.is_some_and(|r| r.ends_with("()"));
-        let variable = receiver.map_or(name.as_str(), |r| r.trim_end_matches("()"));
-        let field = variable.strip_prefix("this.");
-        let binding_name = field.unwrap_or(variable);
+        // Likewise, a local api shadows the package in api.client. Its type
+        // alone does not establish the type of the call result or property.
+        let field = receiver.and_then(|r| r.strip_prefix("this."));
+        let path = field.or(receiver).unwrap_or(name);
+        let root = path.split_once('.').map_or(path, |(head, _)| head);
+        let binding_name = root.trim_end_matches("()");
+        let indirect = binding_name != path;
         for i in 0..self.owners.len() {
             let owner = self.owners[i];
             let scope = self.receiver_scope(owner)?;
@@ -467,7 +469,7 @@ impl<'s> Lookup<'_, 's> {
                     let local = self.member_candidates(owner, name)?;
                     return Ok(only(&self.applicable(&local, None)?));
                 }
-                if receiver.is_none() || invoked || bound == "?" {
+                if receiver.is_none() || indirect || bound == "?" {
                     return Ok(None);
                 }
                 if bound == "<object>" {
@@ -485,7 +487,7 @@ impl<'s> Lookup<'_, 's> {
                 let properties =
                     self.members(owner, binding_name, MemberLookup::InheritedProperty)?;
                 if !properties.is_empty() {
-                    return match (only(&properties), invoked) {
+                    return match (only(&properties), indirect) {
                         (Some(property), false) => self.property_call(property, name),
                         _ => Ok(None),
                     };
