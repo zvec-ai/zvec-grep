@@ -243,27 +243,26 @@ fn assemble_output(
         overlap_chars,
         &mut output,
     );
+    let partitioned = graph_context.is_collecting().then(|| {
+        let graph = partition_walk(graph_context);
+        debug_assert_eq!(
+            graph.entity_count,
+            entities.len(),
+            "each walk ordinal must correspond to one code entity"
+        );
+        graph
+    });
     if output.is_empty() {
         // A file that declares no entity the walk could bound still describes
         // its translation units when it carries preprocessor directives — a
         // header of nothing but `#define`s and `#include`s is exactly that, and
         // the resolver needs those directives to read the includer's macro
         // state. The graph is therefore kept when the scan recorded one.
-        let partitioned = graph_context
-            .is_collecting()
-            .then(|| partition_walk(graph_context))
-            .filter(|graph| !graph.directives.is_empty());
         return ExtractionOutput {
             fragments: extract_plain_code_entities(source, max_chars, overlap_chars),
-            graph: partitioned,
+            graph: partitioned.filter(|graph| !graph.directives.is_empty()),
         };
     }
-    // The symbol table is complete now, so partitioning resolves forward
-    // references as readily as backward ones. A walk that recorded nothing
-    // produces no graph at all, so assembly skips it.
-    let partitioned = graph_context
-        .is_collecting()
-        .then(|| partition_walk(graph_context));
     ExtractionOutput {
         fragments: output,
         graph: partitioned,
