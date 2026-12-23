@@ -12,9 +12,10 @@ use crate::{
     pipelines::document::{is_document, overlapping_text},
 };
 
-pub(super) fn aligned_bodies(
-    mut entities: &[Entity],
-) -> EngineResult<HashMap<&FragmentId, Content>> {
+pub(super) fn aligned_bodies<'a>(
+    mut entities: &'a [Entity],
+    tokenizer: &str,
+) -> EngineResult<HashMap<&'a FragmentId, Content>> {
     let mut aligned = HashMap::new();
     while let Some((first, rest)) = entities.split_first() {
         entities = rest;
@@ -55,7 +56,16 @@ pub(super) fn aligned_bodies(
             .iter()
             .map(|(_, span)| span.clone())
             .collect::<Vec<_>>();
-        align_words(&text, &mut ranges);
+        if tokenizer == "whitespace" {
+            // Punctuation such as the hyphen in red-blue is part of the token.
+            let words = text.split_whitespace().map(|word| {
+                let span = text.substr_range(word).expect("word is a source slice");
+                (span.start, word)
+            });
+            align_words(words, &mut ranges);
+        } else {
+            align_words(text.unicode_word_indices(), &mut ranges);
+        }
         for ((id, original), range) in fragments.into_iter().zip(ranges) {
             if original != range {
                 aligned.insert(id, Content::Text(text[range].to_owned()));
@@ -69,7 +79,7 @@ pub(super) fn aligned_bodies(
 /// in overlapping fragments so a phrase spanning a cut can still be recalled.
 /// If a word fits no fragment, index it once at the farthest-reaching fragment
 /// that contains its start. Never manufacture a prefix or suffix in its place.
-fn align_words(text: &str, ranges: &mut [Range<usize>]) {
+fn align_words<'a>(words: impl Iterator<Item = (usize, &'a str)>, ranges: &mut [Range<usize>]) {
     // Fragment order can restart inside a previous entity's last fragment.
     let mut starts: Vec<_> = ranges
         .iter()
@@ -82,7 +92,7 @@ fn align_words(text: &str, ranges: &mut [Range<usize>]) {
     let mut starts = starts.into_iter().peekable();
     let mut ends = ends.into_iter().peekable();
     let mut farthest = (0, 0);
-    for (start, word) in text.unicode_word_indices() {
+    for (start, word) in words {
         let end = start + word.len();
         while let Some((_, i)) = starts.next_if(|&(at, _)| at <= start) {
             farthest = farthest.max((ranges[i].end, i));
@@ -107,7 +117,7 @@ mod tests {
     fn fts_preserves_shared_words_and_omits_artificial_tokens_at_both_edges() {
         let text = "unemployment rose across borders";
         let mut ranges = [0..23, 2..text.len()];
-        align_words(text, &mut ranges);
+        align_words(text.unicode_word_indices(), &mut ranges);
         assert_eq!(&text[ranges[0].clone()], "unemployment rose ");
         assert_eq!(&text[ranges[1].clone()], " rose across borders");
     }
@@ -117,7 +127,7 @@ mod tests {
         let text = "中😀 café\u{301} international trade";
         let start = text.find("international").expect("word");
         let mut ranges = [0..start + 4, start + 2..start + 8, start + 1..text.len()];
-        align_words(text, &mut ranges);
+        align_words(text.unicode_word_indices(), &mut ranges);
         assert_eq!(&text[ranges[0].clone()], "中😀 café\u{301} international");
         assert!(ranges[1].is_empty());
         assert_eq!(&text[ranges[2].clone()], " trade");
@@ -136,7 +146,7 @@ mod tests {
         for (end, _) in text.char_indices().skip(1) {
             for (start, _) in text.char_indices().take_while(|&(i, _)| i <= end) {
                 let mut ranges = [0..end, start..text.len()];
-                align_words(text, &mut ranges);
+                align_words(text.unicode_word_indices(), &mut ranges);
                 let actual = ranges
                     .into_iter()
                     .flat_map(positions)

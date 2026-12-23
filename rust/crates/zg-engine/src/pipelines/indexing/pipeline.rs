@@ -1182,6 +1182,12 @@ async fn prepare_candidate(
         &bound.entities,
         file.relative_path().as_path(),
         chunk_options.max_chunk_chars,
+        context
+            .workspace
+            .index()
+            .descriptor()
+            .expect("enabled workspace")
+            .fts_tokenizer(),
     )?;
     for fragment in &mut fragments {
         fragment.model = owners[&fragment.entity_id].clone();
@@ -1271,8 +1277,9 @@ fn prepare_fragments(
     entities: &[Entity],
     relative_path: &Path,
     max_chars: Option<usize>,
+    tokenizer: &str,
 ) -> Result<Vec<PreparedFragment>, EngineError> {
-    let aligned = super::fts::aligned_bodies(entities)?;
+    let aligned = super::fts::aligned_bodies(entities, tokenizer)?;
     entities
         .iter()
         .flat_map(|entity| {
@@ -2737,6 +2744,7 @@ mod tests {
                 &bound.entities,
                 source.relative_path,
                 options.max_chunk_chars,
+                "standard",
             )
             .expect("index inputs");
             assert!(!prepared.is_empty());
@@ -2788,6 +2796,7 @@ mod tests {
                 &bound.entities,
                 source.relative_path,
                 options.max_chunk_chars,
+                "standard",
             )
             .expect("index inputs");
             assert!(!prepared.is_empty());
@@ -2827,6 +2836,7 @@ mod tests {
                 &bound.entities,
                 source.relative_path,
                 options.max_chunk_chars,
+                "standard",
             )
             .expect("non-code inputs");
             assert!(!prepared.is_empty());
@@ -2879,6 +2889,7 @@ mod tests {
                 &bound.entities,
                 source.relative_path,
                 fallback_options.max_chunk_chars,
+                "standard",
             )
             .expect("fallback index inputs");
             assert!(
@@ -2945,6 +2956,7 @@ mod tests {
             &bound.entities,
             source.relative_path,
             options.max_chunk_chars,
+            "standard",
         )
         .expect("prepare multi-fragment entity");
         assert_eq!(prepared.len(), entity.fragments().len());
@@ -3016,6 +3028,7 @@ mod tests {
             &bound.entities,
             source.relative_path,
             options.max_chunk_chars,
+            "standard",
         )
         .expect("embedding inputs");
         assert_eq!(
@@ -3661,7 +3674,7 @@ mod tests {
         )
         .expect("entity");
         let entities = vec![entity];
-        let mut fragments = prepare_fragments(&entities, Path::new("README.md"), None)
+        let mut fragments = prepare_fragments(&entities, Path::new("README.md"), None, "standard")
             .expect("prepare both projections");
         for (fragment, body) in fragments.iter_mut().zip(bodies) {
             assert_eq!(fragment.fts_text, format!("Heading\nParent\n{body}\n"));

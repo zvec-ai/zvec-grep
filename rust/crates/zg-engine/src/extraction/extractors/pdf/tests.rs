@@ -404,6 +404,35 @@ fn introducing_a_third_page_reuses_only_the_tail_blocks_of_the_second() {
 }
 
 #[test]
+fn pdf_overlap_drops_a_cut_suffix_and_rebases_the_source_map() {
+    // The last 540 UTF-16 units before page 3 start at the 'e' in
+    // "unemployment". Both headed and unheaded pages use this boundary.
+    let middle = format!("\n\nunemployment {}\nemployment", "a".repeat(516));
+    for opening in ["# Survey", "Survey"] {
+        let mut source = source(&[(1, opening), (2, &middle), (3, "\n\nEnd")]);
+        for part in &mut source.source_map.parts[1..] {
+            part.range.start += 2;
+        }
+        let entities = extract(&source, ChunkOptions::default()).expect("extract");
+        assert_pdf_windows(&source, &entities);
+        let [first, second] = entities.as_slice() else {
+            panic!("two PDF windows")
+        };
+        let map = entity_map(second);
+        let start = source.source_map.parts[1].range.start + "unemployment ".len();
+        assert_eq!(map.markdown_start, start);
+        assert_eq!(map.locate(0..1).expect("first letter").page_numbers(), [2]);
+        assert_eq!(
+            map.locate(0..map.text_len)
+                .expect("full window")
+                .page_numbers(),
+            [2, 3]
+        );
+        assert!(entity_map(first).text_len > start);
+    }
+}
+
+#[test]
 fn one_dense_pdf_page_uses_the_entire_utf16_budget() {
     let heading = "# Wage\n\n";
     let exact = format!("{heading}{}", "😀".repeat((14_400 - heading.len()) / 2));

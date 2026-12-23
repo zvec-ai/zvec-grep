@@ -149,6 +149,168 @@ fn pages(range: &ContentRange) -> &[u32] {
 }
 
 #[tokio::test]
+async fn overlap_keeps_independent_stem_and_identifier_matches() {
+    let english = crate::config::fts_languages::builtins()
+        .remove("en")
+        .expect("English preset")
+        .config;
+    let mut code = FtsConfig::default();
+    code.prepend_code_filter();
+    for (config, first, query, last) in [
+        (english, "running", "runs", "running"),
+        (code, "getUserName", "user", "get_user_name"),
+    ] {
+        let dir = tempfile::tempdir().expect("workspace");
+        let root = dir.path();
+        write_fixture(root, &[], &[], &[], config);
+        index_files(
+            root,
+            vec![
+                (1, format!("# Survey\n{first}")),
+                (2, query.into()),
+                (3, last.into()),
+            ],
+        )
+        .await;
+        let engine = ZvecGrep::new();
+        let result = engine.context(fts(root, query)).await.expect("FTS");
+        engine.close();
+        let found = result
+            .items
+            .iter()
+            .flat_map(|item| pages(&item.range).iter().copied())
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(found, [1, 2, 3].into_iter().collect(), "{query}");
+    }
+}
+
+#[tokio::test]
+async fn default_fts_deduplicates_a_word_next_to_a_cut_suffix() {
+    let dir = fixture_with_files(&[], &[]);
+    let root = dir.path();
+    // The length-only cut would skip "un". Only the last word on page 2 is
+    // an independent occurrence, visible in both windows.
+    index_files(
+        root,
+        vec![
+            (1, "# Survey\nwages".into()),
+            (2, format!("unemployment {}\nemployment", "a".repeat(516))),
+            (3, format!("{}wages", "word ".repeat(400))),
+        ],
+    )
+    .await;
+    let engine = ZvecGrep::new();
+    let result = engine.context(fts(root, "employment")).await.expect("FTS");
+    let distinct = engine.context(fts(root, "wages")).await.expect("FTS");
+    engine.close();
+    assert_eq!(result.items.len(), 1);
+    assert!(pages(&result.items[0].range).contains(&2));
+    // Identical terms on opposite sides of the overlap are separate hits.
+    assert_eq!(distinct.items.len(), 2);
+    assert!(
+        distinct
+            .items
+            .iter()
+            .any(|item| pages(&item.range) == [1, 2])
+    );
+    assert!(
+        distinct
+            .items
+            .iter()
+            .any(|item| pages(&item.range) == [2, 3])
+    );
+}
+
+#[tokio::test]
+async fn whitespace_token_survives_pdf_overlap_cut() {
+    let dir = tempfile::tempdir().expect("workspace");
+    let root = dir.path();
+    let config = FtsConfig {
+        tokenizer: "whitespace".into(),
+        filters: vec![],
+        extra_params: serde_json::Map::new(),
+    };
+    write_fixture(root, &[], &[], &[], config);
+    // A 540-unit overlap can start just after the hyphen.
+    index_files(
+        root,
+        vec![
+            (1, "# H".into()),
+            (2, format!("red-blue {}", "a".repeat(533))),
+            (3, "tail".into()),
+        ],
+    )
+    .await;
+    let engine = ZvecGrep::new();
+    let whole = engine.context(fts(root, "red-blue")).await.expect("whole");
+    let suffix = engine.context(fts(root, "blue")).await.expect("suffix");
+    engine.close();
+    assert_eq!(whole.items.len(), 1);
+    assert!(suffix.items.is_empty());
+}
+
+#[tokio::test]
+async fn show_cross_page_match_once() {
+    let dir = fixture_with_files(&[], &[]);
+    let root = dir.path();
+    index_files(
+        root,
+        vec![
+            (1, "# Survey\nAlpha".into()),
+            (2, "Beta".into()),
+            (3, "Gamma\nAfter".into()),
+        ],
+    )
+    .await;
+    let engine = ZvecGrep::new();
+    for (context, expected) in [
+        (0, "Alpha\n\nBeta\n\nGamma\n"),
+        (1, "# Survey\nAlpha\n\nBeta\n\nGamma\nAfter"),
+    ] {
+        let mut request = options(root, r"Alpha\s+Beta\s+Gamma");
+        request.rg_options.multiline = true;
+        request.rg_options.before_context = context;
+        request.rg_options.after_context = context;
+        let result = engine.context(request).await.expect("multiline");
+        let visible = result
+            .items
+            .iter()
+            .flat_map(ContextItem::visible_content)
+            .map(|(_, text)| text)
+            .collect::<String>();
+        assert_eq!(visible, expected);
+    }
+    engine.close();
+}
+
+#[tokio::test]
+async fn markdown_preserves_final_word_before_trailing_padding() {
+    let dir = fixture_with_files(&[], &[]);
+    let root = dir.path();
+    let cases = [(14_390, ""), (14_400, ""), (30_000, ""), (30_000, "after")];
+    for (id, (spaces, tail)) in cases.iter().enumerate() {
+        fs::write(
+            root.join(format!("pad-{id}.md")),
+            format!("# H\nquasarx{}{tail}", " ".repeat(*spaces)),
+        )
+        .expect("Markdown");
+    }
+    index_files(root, vec![]).await;
+    let engine = ZvecGrep::new();
+    let whole = engine.context(fts(root, "quasarx")).await.expect("whole");
+    let prefix = engine.context(fts(root, "quasar")).await.expect("prefix");
+    engine.close();
+    assert_eq!(whole.items.len(), cases.len());
+    assert!(
+        whole
+            .items
+            .iter()
+            .all(|item| item.content.contains("quasarx"))
+    );
+    assert!(prefix.items.is_empty());
+}
+
+#[tokio::test]
 async fn queries_reopen_pdf_page_windows_and_find_the_cross_page_phrase() {
     let dir = fixture_with_files(&[], &[]);
     let root = dir.path();
@@ -276,7 +438,7 @@ async fn pdf_overlap_preserves_requested_context_on_the_next_page() {
 async fn fts_overlap_preserves_real_terms_without_indexing_partial_or_duplicate_hits() {
     let dir = fixture_with_files(&[], &[]);
     let root = dir.path();
-    // Both documents put the start of the overlap inside "unemployment".
+    // Both documents would start a fixed-size overlap inside "unemployment".
     let text = format!(
         "# H\n{}abc unemployment {}xyz\ntail",
         "word ".repeat(2_770),
@@ -383,7 +545,7 @@ async fn markdown_fts_finds_a_word_at_the_section_size_limit() {
     let dir = fixture_with_files(&[], &[]);
     let root = dir.path();
     // Both limits fall between "cross" and "boundary". The first file has
-    // a natural sentence boundary. The second relies on overlap alone.
+    // a natural sentence boundary. The second needs a word boundary.
     let documents = [
         (
             "boundary.md",

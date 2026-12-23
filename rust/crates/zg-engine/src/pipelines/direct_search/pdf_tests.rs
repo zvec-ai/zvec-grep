@@ -31,7 +31,7 @@ fn fixture_with_offsets(
     offsets: &[usize],
 ) -> tempfile::TempDir {
     let dir = tempfile::tempdir().expect("workspace");
-    write_fixture(dir.path(), texts, names, offsets);
+    write_fixture(dir.path(), texts, names, offsets, FtsConfig::default());
     dir
 }
 
@@ -39,7 +39,13 @@ fn fixture_with_offsets(
     clippy::too_many_lines,
     reason = "Persisted fixture covers source mappings and FTS projections"
 )]
-fn write_fixture(root: &Path, texts: &[&[(u32, &str)]], names: &[&str], offsets: &[usize]) {
+fn write_fixture(
+    root: &Path,
+    texts: &[&[(u32, &str)]],
+    names: &[&str],
+    offsets: &[usize],
+    fts: FtsConfig,
+) {
     let layout = WorkspaceLayout::new(root).expect("layout");
     let schema = EmbeddingModelInfo::new(
         ModelInfo::new("fixture", "pdf-rg", [ContentKind::Text], 32).expect("model"),
@@ -50,7 +56,6 @@ fn write_fixture(root: &Path, texts: &[&[(u32, &str)]], names: &[&str], offsets:
     )
     .expect("schema");
     fs::create_dir_all(layout.index_dir()).expect("index directory");
-    let fts = FtsConfig::default();
     let store = IndexStore::open(WorkspaceIndexStorageOptions::ReadWrite {
         graph_enabled: false,
         storage_path: layout.index_dir().into(),
@@ -196,7 +201,13 @@ fn native_pdf_source_merges_overlaps_and_uses_the_nearest_index() {
     );
     let nested = root.path().join("nested");
     fs::create_dir(&nested).expect("nested workspace");
-    write_fixture(&nested, &[&[(1, "inner document")]], &["manual.pdf"], &[]);
+    write_fixture(
+        &nested,
+        &[&[(1, "inner document")]],
+        &["manual.pdf"],
+        &[],
+        FtsConfig::default(),
+    );
 
     let sources = PdfSources::default();
     for (directory, expected) in [
@@ -284,6 +295,7 @@ async fn pdf_rg_uses_the_candidate_workspace_from_an_unindexed_parent() {
         &[&[(2, "needle recovery instructions\n")]],
         &["manual.pdf"],
         &[],
+        FtsConfig::default(),
     );
     let service = DirectSearchService::new();
     for (root, paths, expected_path) in [

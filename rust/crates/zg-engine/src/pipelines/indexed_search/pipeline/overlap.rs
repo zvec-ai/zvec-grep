@@ -1,7 +1,7 @@
 //! Overlapping document entities may recall the same source words twice.
 use unicode_segmentation::UnicodeSegmentation;
 
-use super::{Content, MatchedBy, ResolvedSearchRoute, SearchHit, SearchRouteMode};
+use super::{Content, FtsConfig, MatchedBy, ResolvedSearchRoute, SearchHit, SearchRouteMode};
 use crate::pipelines::document::is_document;
 
 /// Compare adjacent windows in source order, then filter in fusion order
@@ -9,7 +9,14 @@ use crate::pipelines::document::is_document;
 pub(super) fn deduplicate(
     mut hits: Vec<SearchHit>,
     routes: &[ResolvedSearchRoute],
+    fts: Option<&FtsConfig>,
 ) -> Vec<SearchHit> {
+    // Storage returns fragment IDs, not analyzed token offsets. A literal
+    // match in the overlap cannot rule out stemmed or identifier matches
+    // outside it. Only compare sites for the analyzer modeled by Evidence.
+    if fts != Some(&FtsConfig::default()) {
+        return hits;
+    }
     let mut queries = routes.iter().filter(|r| r.mode == SearchRouteMode::Fts);
     let (Some(route), None) = (queries.next(), queries.next()) else {
         return hits;

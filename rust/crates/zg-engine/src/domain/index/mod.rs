@@ -82,6 +82,10 @@ impl IndexDescriptor {
         self.fts.clone()
     }
 
+    pub(crate) fn fts_tokenizer(&self) -> &str {
+        &self.fts.tokenizer
+    }
+
     pub(crate) fn embedding_config(
         &self,
         model_ref: &str,

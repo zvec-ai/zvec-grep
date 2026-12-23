@@ -102,8 +102,32 @@ pub(super) fn section_entity_cut(text: &str) -> usize {
     // An entity needs searchable text. Move the boundary through a long
     // separator so both neighbours can retain their share of the whitespace.
     let full = window(text);
-    if let Some((last, _)) = full.trim_end().char_indices().next_back() {
-        if window(&text[full.len()..]).trim().is_empty() && !full[..last].trim().is_empty() {
+    if let Some(word) = full.split_whitespace().next_back() {
+        let remaining = &text[full.len()..];
+        if !window(remaining).trim().is_empty() {
+            return full.len();
+        }
+        // A retry can drop the overlap. Reserve a complete token to carry
+        // padding, whether it ends the section or separates two paragraphs.
+        let span = full.substr_range(word).expect("word is a source slice");
+        let interior = !remaining.trim().is_empty();
+        let fits = |start: usize| window(&text[start..]).len() == text.len() - start;
+        let short_word = utf16_len(word) <= DEFAULT_MARKDOWN_CHUNK_OVERLAP_CHARS;
+        if !full[..span.start].trim().is_empty() && (fits(span.start) || (interior && short_word)) {
+            return span.start;
+        }
+        if short_word {
+            return full.len();
+        }
+        // Only use a hard cut for a run longer than the overlap. Keep
+        // the bridge across an interior gap or a final, bounded suffix.
+        let last = full[..span.end]
+            .char_indices()
+            .next_back()
+            .expect("nonempty word")
+            .0;
+        let overlap = overlap_start(text, 0..last, DEFAULT_MARKDOWN_CHUNK_OVERLAP_CHARS);
+        if interior || fits(overlap) {
             return last;
         }
         return full.len();
@@ -561,11 +585,9 @@ mod tests {
     #[test]
     fn section_cuts_preserve_searchable_words_with_and_without_cjk_punctuation() {
         // The hard limit falls between "cross" and "boundary". Prefer a
-        // sentence break if present, otherwise bridge the cut with overlap.
-        for (prefix, expected_end) in [
-            ("数据。".repeat(4_797), "。"),
-            ("中".repeat(14_391), "cross"),
-        ] {
+        // sentence break if present, otherwise stop before the whole word.
+        for (prefix, expected_end) in [("数据。".repeat(4_797), "。"), ("中".repeat(14_391), "中")]
+        {
             let text = format!("# H\n{prefix}crossboundary，后文");
             let entities = extract(&text, ChunkOptions::default()).expect("extract");
             let [first, second] = entities.as_slice() else {
@@ -581,6 +603,29 @@ mod tests {
             assert_eq!(covered_content(&entities), text);
             assert_source_backed(&text, &entities);
         }
+    }
+
+    #[test]
+    fn markdown_overlap_starts_at_a_complete_word_and_keeps_source_offsets() {
+        let text = format!(
+            "# H\n{}abc unemployment {}xyz\ntail",
+            "word ".repeat(2_770),
+            "word ".repeat(105),
+        );
+        let entities = extract(&text, ChunkOptions::default()).expect("extract");
+        let [first, second] = entities.as_slice() else {
+            panic!("two windows")
+        };
+        let (Range::Text(left), Range::Text(right)) = (&first.source_range, &second.source_range)
+        else {
+            panic!("text ranges")
+        };
+        let expected_start = text.find("unemployment ").expect("word") + "unemployment ".len();
+        assert_eq!(right.start_byte_offset(), expected_start);
+        assert!(right.start_byte_offset() < left.end_byte_offset());
+        assert_eq!((right.start_line(), right.end_line()), (2, 3));
+        assert_eq!(covered_content(&entities), text);
+        assert_source_backed(&text, &entities);
     }
 
     #[test]

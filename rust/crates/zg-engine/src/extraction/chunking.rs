@@ -1,5 +1,6 @@
 use crate::domain::{ByteRange, Range};
 use crate::utils::{byte_offset_at_utf16_ceil, byte_offset_at_utf16_floor, utf16_len};
+use unicode_segmentation::UnicodeSegmentation;
 
 /// Select exact source ranges, retaining delimiters and surrounding whitespace.
 /// Whitespace-only ranges remain in the entity without creating embedding inputs.
@@ -43,16 +44,53 @@ pub(super) fn text_fragments(text: &str, max_chars: usize, overlap_chars: usize)
     fragments
 }
 
-/// A UTF-8 boundary for the longest suffix that fits the overlap budget.
+/// Start with the longest suffix within the budget, then skip a partial
+/// leading word. The preceding entity already contains that word.
 pub(super) fn overlap_start(text: &str, range: std::ops::Range<usize>, max_chars: usize) -> usize {
+    let window = &text[range.clone()];
     let mut units = 0;
-    for (offset, character) in text[range.clone()].char_indices().rev() {
+    for (offset, character) in window.char_indices().rev() {
         units += character.len_utf16();
         if units > max_chars {
-            return range.start + offset + character.len_utf8();
+            let cut = offset + character.len_utf8();
+            if let Some(word) = crossing_word(window, cut) {
+                let rest = &window[word.end..];
+                if !rest.trim_start().is_empty() {
+                    return range.end - rest.trim_start().len();
+                }
+                if !rest.is_empty() {
+                    // Keep separators so literal searches can join the windows.
+                    return range.start + word.end;
+                }
+                // A single unbroken token spans the entire overlap. Retain
+                // the bridge for fragment alignment across hard size cuts.
+            }
+            return range.start + cut;
         }
     }
     range.start
+}
+
+/// Find a Unicode word straddling a proposed byte offset, without treating
+/// every pair of adjacent letters (e.g. Han characters) as one word.
+fn crossing_word(text: &str, cut: usize) -> Option<std::ops::Range<usize>> {
+    let (left, right) = text.split_at(cut);
+    if left.is_empty()
+        || right.is_empty()
+        || left.ends_with(char::is_whitespace)
+        || right.starts_with(char::is_whitespace)
+    {
+        return None;
+    }
+    let base = left.trim_end_matches(|c: char| !c.is_whitespace()).len();
+    text[base..]
+        .unicode_word_indices()
+        .take_while(|(start, _)| base + start < cut)
+        .find_map(|(start, word)| {
+            let start = base + start;
+            let end = start + word.len();
+            (end > cut).then_some(start..end)
+        })
 }
 
 pub(super) fn text_cut(text: &str, max_chars: usize) -> usize {
@@ -80,7 +118,18 @@ fn find_cut(text: &str, max_chars: usize, cjk_punctuation: bool) -> usize {
             if offset == 0 {
                 return character.len_utf8();
             }
-            return best_end.unwrap_or(offset);
+            let cut = best_end.unwrap_or(offset);
+            // Bound lookahead for long unbroken lines. A word too large for
+            // any window still needs a hard cut to guarantee progress.
+            let probe = text.floor_char_boundary(text.len().min(offset.saturating_mul(2)));
+            if let Some(word) = crossing_word(&text[..probe], cut)
+                && word.start > 0
+                && !text[..word.start].trim().is_empty()
+                && utf16_len(&text[word.clone()]) <= max_chars
+            {
+                return word.start;
+            }
+            return cut;
         }
         let score = match character {
             '\n' if blank_line => 6,

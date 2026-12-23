@@ -324,6 +324,7 @@ fn matched_windows(
         for range in ranges {
             let mut start = range.start_byte_offset();
             let end = range.end_byte_offset();
+            let mut context_start = context.start;
             loop {
                 let owner = context_window(&windows, start, end, &context, lines);
                 let window = &mut windows[owner];
@@ -331,13 +332,16 @@ fn matched_windows(
                 window.selections.push(Selection {
                     hit_index,
                     span: start - window.span.start..stop - window.span.start,
-                    context: context.start.saturating_sub(window.span.start)
+                    context: context_start.saturating_sub(window.span.start)
                         ..context.end.min(window.span.end) - window.span.start,
                     highlight,
                 });
                 if stop == end {
                     break;
                 }
+                // Only the first piece of this match needs leading context.
+                // The previous window already displayed everything up to stop.
+                context_start = stop;
                 start = stop;
             }
         }

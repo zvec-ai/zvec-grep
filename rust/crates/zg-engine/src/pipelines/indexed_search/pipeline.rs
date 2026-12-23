@@ -21,7 +21,7 @@ use crate::{
         stage_trace::StageTrace,
     },
     domain::{
-        Content, Entity, EntityFragment, EntityId, FileId, FileRecord,
+        Content, Entity, EntityFragment, EntityId, FileId, FileRecord, FtsConfig,
         model::{EmbeddingModelInfo, EmbeddingPurpose},
     },
     models::{EmbeddingOptions, ModelError, ModelRuntimeLease},
@@ -45,6 +45,7 @@ const RECALL_MIN_TARGET_CANDIDATES: usize = 50;
 #[derive(Clone, Debug)]
 pub(crate) struct SearchPlan {
     pub routes: Vec<SearchRoute>,
+    pub fts: Option<FtsConfig>,
     pub limit: Option<usize>,
     pub retain_covered_hits: bool,
     pub trace: bool,
@@ -287,7 +288,7 @@ async fn search_with_stage_trace(
         .map(|_| 1.0 / (RRF_K + 1.0))
         .sum();
     let hits = super::ranking::rank(
-        overlap::deduplicate(hits, &routes),
+        overlap::deduplicate(hits, &routes, plan.fts.as_ref()),
         &routes,
         &plan.filter,
         maximum_rrf,
@@ -2660,6 +2661,7 @@ mod tests {
     fn plan(routes: Vec<SearchRoute>) -> SearchPlan {
         SearchPlan {
             routes,
+            fts: Some(super::FtsConfig::default()),
             limit: Some(10),
             retain_covered_hits: false,
             trace: true,

@@ -16,7 +16,7 @@ use crate::{
             MatchedBy,
         },
     },
-    domain::{Content, EntityMetadata, Range, Workspace},
+    domain::{Content, EntityMetadata, IndexDescriptor, Range, Workspace},
 };
 
 use super::pipeline::{
@@ -162,6 +162,7 @@ pub(crate) async fn context_from_index(
                 workspace.source_root(),
                 SearchPlan {
                     routes: group.routes.clone(),
+                    fts: workspace.index().descriptor().map(IndexDescriptor::fts),
                     limit: Some(limit),
                     trace: options.trace,
                     prefer_symbol: options.prefer_symbol,
