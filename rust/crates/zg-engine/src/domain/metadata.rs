@@ -79,6 +79,9 @@ pub struct CodeMetadata {
     /// It remains searchable and participates in shadowing, but is not a proven call target.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_conditional: bool,
+    /// A Rust module or its inline parent can redirect the conventional file path.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_rust_path_override: bool,
     /// The `package` a Java or Kotlin source declares, empty for the default package.
     /// `None` for languages without the declaration and for indexes written
     /// before the field existed. Import binding needs it because a Java

@@ -577,7 +577,11 @@ fn qoder_manages_owned_permissions_and_both_clients() {
             .iter()
             .any(|rule| rule == "mcp__zvec_grep__zvec_grep_search")
     );
-    for tool in ["zvec_grep_callers", "zvec_grep_callees"] {
+    for tool in [
+        "zvec_grep_callers",
+        "zvec_grep_callees",
+        "zvec_grep_find_definition",
+    ] {
         assert!(
             parsed["permissions"]["allow"]
                 .as_array()
@@ -667,7 +671,7 @@ fn qoder_force_drops_unmanaged_always_allow_tools() {
                 }
             },
             "permissions": {
-                "allow": ["mcp__zvec_grep__zvec_grep_search"]
+                "allow": ["mcp__zvec_grep__zvec_grep_search", "mcp__zvec_grep__zvec_grep_find_definition"]
             }
         }))
         .expect("serialize"),
@@ -687,7 +691,20 @@ fn qoder_force_drops_unmanaged_always_allow_tools() {
             "zvec_grep_search",
             "zvec_grep_rg",
             "zvec_grep_callers",
-            "zvec_grep_callees"
+            "zvec_grep_callees",
+            "zvec_grep_find_definition"
+        ])
+    );
+    run_ok(
+        zg().args(["--uninstall", "--target", "qoder", "--yes"])
+            .env("QODER_CONFIG_DIR", &home)
+            .env("QODER_IDE_MCP_PATH", &ide),
+    );
+    assert_eq!(
+        json(&settings)["permissions"]["allow"],
+        serde_json::json!([
+            "mcp__zvec_grep__zvec_grep_search",
+            "mcp__zvec_grep__zvec_grep_find_definition"
         ])
     );
 }
@@ -780,6 +797,7 @@ fn claude_opencode_and_cursor_match_the_typescript_shapes() {
     );
     let guidance =
         fs::read_to_string(temporary.path().join("AGENTS.md")).expect("OpenCode guidance");
+    assert!(guidance.contains("Use `zvec_grep_zvec_grep_find_definition`"));
     assert!(
         guidance.contains("use `zvec_grep_zvec_grep_callers` or `zvec_grep_zvec_grep_callees`")
     );

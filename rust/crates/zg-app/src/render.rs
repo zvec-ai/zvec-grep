@@ -1,7 +1,9 @@
 mod compact;
 mod context;
+mod definitions;
 mod relationships;
 
+pub use definitions::write_definitions;
 pub use relationships::write_relationships;
 
 #[cfg(test)]
@@ -24,7 +26,26 @@ use zg_engine::api::context::{
 };
 use zg_engine::api::info::DropResult;
 
-use crate::{WorkspaceStatus, highlight::highlight_ranges, output_path, theme::StatusTheme};
+use crate::{
+    WorkspaceStatus,
+    highlight::highlight_ranges,
+    output_path,
+    theme::{StatusTheme, clean},
+};
+use zg_engine::api::symbols::SymbolDefinition;
+
+fn definition(symbol: &SymbolDefinition, theme: StatusTheme) -> String {
+    definition_at(symbol, symbol.start_line, theme)
+}
+
+fn definition_at(
+    symbol: &SymbolDefinition,
+    lines: impl std::fmt::Display,
+    theme: StatusTheme,
+) -> String {
+    let location = format!("{}:{lines}", output_path(&symbol.file_path).display());
+    format!("{}  {}", clean(&symbol.name), theme.path(&clean(&location)))
+}
 
 /// Builds a human-readable summary when dropping an index cleans up a
 /// registered external mapping with a missing source or missing storage.

@@ -257,6 +257,8 @@ pub(crate) struct RustScopeTables {
 /// Mutable state carried through a single AST walk.
 #[derive(Debug)]
 pub(crate) struct WalkContext {
+    /// Offsets of temporary empty bodies in recovered C++ signature pairs.
+    pub(super) cpp_shared_bodies: Vec<usize>,
     /// Shared executable owner for C# top-level statements and Kotlin scripts.
     pub(crate) script_entry: Option<usize>,
     /// Conditional declarations retain their names without proving graph targets.
@@ -323,6 +325,7 @@ impl WalkContext {
 
     fn with_collection(collecting: bool) -> Self {
         Self {
+            cpp_shared_bodies: Vec::new(),
             script_entry: None,
             conditional_entities: HashSet::new(),
             resolved_edges: Vec::new(),

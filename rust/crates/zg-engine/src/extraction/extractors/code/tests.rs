@@ -185,6 +185,63 @@ class Service(val client: Client?) : Base<Int>(), Handler {
 }
 
 #[test]
+fn go_constants_and_variables_keep_whole_file_chunks() {
+    let source = test_source(
+        &[FileFormat::Go],
+        "sys_bsd.go",
+        "package ipv4\n// Socket options.\nconst (\n Alpha = iota\n Beta\n X, Y = 1, 2\n)\nconst Solo = 3\nvar ctlOpts = []int{Alpha, Beta}",
+    );
+    for output in [
+        extract_for_indexing(source, ChunkOptions::default()).expect("code extraction"),
+        crate::extraction::extract_without_graph(source, ChunkOptions::default())
+            .expect("code extraction"),
+    ] {
+        assert_eq!(output.fragments.len(), 1);
+        assert!(test_metadata(&output.fragments[0]).is_none());
+        assert_eq!(
+            test_content(&output.fragments[0]),
+            Content::Code(source.text.into())
+        );
+    }
+}
+
+#[test]
+fn cpp_alternative_signatures_share_calls_and_ranges() {
+    // One shared body leaves an error below the root. Several can flatten the whole class.
+    assert_cpp_shared_bodies(&["A"]);
+    assert_cpp_shared_bodies(&["A", "B", "C"]);
+}
+
+fn assert_cpp_shared_bodies(suffixes: &[&str]) {
+    use std::fmt::Write;
+    let mut header = String::from(
+        "namespace DB {\nclass ColumnConst final {\npublic:\n    int getDataAt(int) const { return 1; }\n",
+    );
+    for suffix in suffixes {
+        writeln!(header, "#if !defined(DEBUG)\n    void insert{suffix}(int)\n#else\n    void doInsert{suffix}(int)\n#endif\n    {{ notify(); }}").expect("write header");
+    }
+    header.push_str("};\nint other() { return 1; }\n}\n");
+    let output = extract_for_indexing(
+        test_source(&[FileFormat::Cpp], "column.h", &header),
+        ChunkOptions::default(),
+    )
+    .expect("code extraction");
+    let graph = output.graph.expect("C++ graph");
+    for name in ["insertA", "doInsertA"] {
+        let item = named(&output.fragments, name);
+        assert!(
+            matches!(test_content(item), Content::Code(text) if text.ends_with("{ notify(); }"))
+        );
+        assert!(
+            graph.pending.iter().any(
+                |edge| edge.ref_name == "notify" && &output.fragments[edge.owner_index] == item
+            ),
+            "{name}"
+        );
+    }
+}
+
+#[test]
 #[expect(
     clippy::too_many_lines,
     reason = "one fixture verifies C# declaration metadata together"
@@ -848,6 +905,7 @@ fn preserves_php_symbols_scopes_properties_and_constants() {
                 is_exported: false,
                 is_declaration: false,
                 is_conditional: false,
+                has_rust_path_override: false,
                 package: None,
                 has_internal_linkage: false,
                 // A PHP class, interface or enum introduces the type's
@@ -1060,6 +1118,7 @@ fn preserves_c_go_and_python_language_specific_metadata() {
             is_exported: false,
             is_declaration: false,
             is_conditional: false,
+            has_rust_path_override: false,
             package: None,
             has_internal_linkage: false,
             declares_type: false,
@@ -1103,6 +1162,7 @@ fn preserves_c_go_and_python_language_specific_metadata() {
             is_exported: false,
             is_declaration: false,
             is_conditional: false,
+            has_rust_path_override: false,
             package: None,
             has_internal_linkage: false,
             declares_type: false,
@@ -1144,6 +1204,7 @@ fn preserves_c_go_and_python_language_specific_metadata() {
             is_exported: false,
             is_declaration: false,
             is_conditional: false,
+            has_rust_path_override: false,
             package: None,
             has_internal_linkage: false,
             declares_type: false,

@@ -51,6 +51,7 @@ use zg_engine::api::{
             ContextRoute, ContextRouteMode, FileCategory, FileFormat, QueryFilter, SymbolType,
         },
     },
+    definitions::{DefinitionOptions, DefinitionPreview},
     index::{
         IndexOptions,
         options::{Device, EmbeddingModelSpec, GlobRule, ScanRulesUpdate},
@@ -93,6 +94,13 @@ pub enum CommandLine {
     /// Forward the original arguments to embedded ripgrep before clap runs.
     #[command(skip)]
     Rg(Vec<OsString>),
+    /// Look up definitions in the index or directly in source files.
+    FindDefinition {
+        #[command(flatten)]
+        args: RelationshipArgs,
+        #[arg(long, value_parser = parse_definition_preview, default_value = "short")]
+        preview: DefinitionPreview,
+    },
     /// Show persisted incoming call sites for a symbol.
     Callers(RelationshipArgs),
     /// Show persisted outgoing call sites for a symbol.
@@ -760,6 +768,12 @@ pub struct ServerStatusArgs {
 #[derive(Debug)]
 pub enum CliPlan {
     Rg(Vec<OsString>),
+    FindDefinition {
+        color: ColorMode,
+        mode: ClientMode,
+        home: Option<PathBuf>,
+        request: DefinitionOptions,
+    },
     Relationships {
         direction: Direction,
         color: ColorMode,
@@ -867,7 +881,11 @@ impl Cli {
             Some(CommandLine::Index(args)) => (args.debug, args.color),
             Some(CommandLine::Status(args)) => (args.debug, args.color),
             Some(CommandLine::Auth(args)) => (false, args.color),
-            Some(CommandLine::Callers(args) | CommandLine::Callees(args)) => (false, args.color),
+            Some(
+                CommandLine::Callers(args)
+                | CommandLine::Callees(args)
+                | CommandLine::FindDefinition { args, .. },
+            ) => (false, args.color),
             _ => (false, None),
         };
         OutputOptions {
@@ -937,7 +955,11 @@ impl Cli {
                 args.literal_value_count = literal_value_count;
             }
             (
-                Some(CommandLine::Callers(args) | CommandLine::Callees(args)),
+                Some(
+                    CommandLine::Callers(args)
+                    | CommandLine::Callees(args)
+                    | CommandLine::FindDefinition { args, .. },
+                ),
                 Some((_, submatches)),
             ) => {
                 args.glob_rules = ordered_glob_rules(submatches);
@@ -974,6 +996,23 @@ impl Cli {
             return Ok(CliPlan::Help(None));
         };
         match command {
+            CommandLine::FindDefinition { args, preview } => {
+                let request = DefinitionOptions {
+                    root: Some(resolve_from(&current_dir, args.root.as_deref())),
+                    symbol: args.symbol,
+                    globs: args.glob_rules,
+                    limit: args.limit,
+                    preview,
+                    ..DefinitionOptions::default()
+                };
+                request.validate()?;
+                Ok(CliPlan::FindDefinition {
+                    color: args.color.unwrap_or_default(),
+                    mode: args.mode,
+                    home: args.home,
+                    request,
+                })
+            }
             CommandLine::Callers(args) => relationship_plan(args, &current_dir, Direction::In),
             CommandLine::Callees(args) => relationship_plan(args, &current_dir, Direction::Out),
             CommandLine::Rg(args) => Ok(CliPlan::Rg(args)),
@@ -1018,6 +1057,7 @@ impl Cli {
 fn action_for_flag(value: &OsStr) -> Option<&'static str> {
     match value.to_str()? {
         "--index" => Some("index"),
+        "--find-definition" => Some("find-definition"),
         "--callers" => Some("callers"),
         "--callees" => Some("callees"),
         "--status" => Some("status"),
@@ -1472,6 +1512,15 @@ fn validate_query(args: &QueryArgs, mode: ClientMode) -> Result<(), CliError> {
         }
     }
     Ok(())
+}
+
+fn parse_definition_preview(value: &str) -> Result<DefinitionPreview, &'static str> {
+    match value {
+        "none" => Ok(DefinitionPreview::None),
+        "short" => Ok(DefinitionPreview::Short),
+        "full" => Ok(DefinitionPreview::Full),
+        _ => Err("expected none, short or full"),
+    }
 }
 
 fn relationship_plan(
