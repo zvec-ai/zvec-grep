@@ -13,8 +13,9 @@ use uuid::Uuid;
 use super::{InstallError, PlannedFile, Snapshot, StagedChange};
 
 pub(super) fn unsupported(error: &io::Error) -> bool {
+    // Darwin assigns different error numbers to ENOTSUP and EOPNOTSUPP.
     error.kind() == io::ErrorKind::Unsupported
-        || [Errno::INVAL, Errno::NOSYS, Errno::OPNOTSUPP]
+        || [Errno::INVAL, Errno::NOSYS, Errno::NOTSUP, Errno::OPNOTSUPP]
             .iter()
             .any(|errno| Some(errno.raw_os_error()) == error.raw_os_error())
 }
@@ -125,8 +126,8 @@ mod tests {
 
     #[test]
     fn fallback_is_limited_to_unsupported_operations() {
-        for errno in [Errno::INVAL, Errno::NOSYS, Errno::OPNOTSUPP] {
-            assert!(unsupported(&errno.into()));
+        for errno in [Errno::INVAL, Errno::NOSYS, Errno::NOTSUP, Errno::OPNOTSUPP] {
+            assert!(unsupported(&errno.into()), "{errno}");
         }
         for errno in [Errno::EXIST, Errno::ACCESS, Errno::NOENT, Errno::IO] {
             assert!(!cannot_link(&errno.into()));
