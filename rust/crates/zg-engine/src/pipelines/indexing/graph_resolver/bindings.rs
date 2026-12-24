@@ -362,7 +362,7 @@ fn java_type_definition(
     })
 }
 
-fn java_wildcard_prefix(import: &super::ImportReference) -> Option<&str> {
+pub(super) fn java_wildcard_prefix(import: &super::ImportReference) -> Option<&str> {
     import.specifier.strip_suffix(".*").or_else(|| {
         // Earlier extraction omitted `.*` from the saved path, but retained
         // the original import declaration. Existing indexes need not be rebuilt.

@@ -5209,6 +5209,18 @@ mod tests {
             .expect("count stale names")
     }
 
+    fn assert_zero_mutations(indexed: &crate::IndexResult) {
+        assert_eq!(
+            (
+                indexed.files_added,
+                indexed.files_modified,
+                indexed.files_deleted,
+                indexed.files_pending
+            ),
+            (0, 0, 0, 0)
+        );
+    }
+
     #[tokio::test]
     async fn full_build_clears_stale_names_and_unchanged_incremental_pass_skips_sweep() {
         use std::net::TcpStream;
@@ -5245,7 +5257,7 @@ mod tests {
         let initial = service
             .index(&models, options.clone())
             .await
-            .expect("initial graph build");
+            .expect("build");
         assert_eq!((initial.files_added, initial.files_failed), (1, 0));
         assert_eq!(service.resolution_sweeps.load(Ordering::Acquire), 1);
         assert_eq!(stale_name_count(root), 0);
@@ -5262,15 +5274,20 @@ mod tests {
             .index(&models, incremental.clone())
             .await
             .expect("0-change rescan");
-        assert_eq!(
-            (
-                noop.files_added,
-                noop.files_modified,
-                noop.files_deleted,
-                noop.files_pending
-            ),
-            (0, 0, 0, 0)
-        );
+        assert_zero_mutations(&noop);
+        assert_eq!(service.resolution_sweeps.load(Ordering::Acquire), 1);
+
+        // 2b. An mtime-only touch (same bytes, snapshot refreshed to Unchanged)
+        // also skips resolve_pending and reuses the canonical file-store digest.
+        let lib_path = root.join("lib.rs");
+        let existing_bytes = std::fs::read(&lib_path).expect("read lib.rs");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&lib_path, existing_bytes).expect("rewrite identical bytes");
+        let mtime_only = service
+            .index(&models, incremental.clone())
+            .await
+            .expect("mtime-only rescan");
+        assert_zero_mutations(&mtime_only);
         assert_eq!(service.resolution_sweeps.load(Ordering::Acquire), 1);
 
         // 3. Clearing the completion marker (simulating a previously interrupted sweep)
@@ -5285,27 +5302,21 @@ mod tests {
         service
             .index(&models, incremental.clone())
             .await
-            .expect("recovery rescan");
+            .expect("recovery");
         assert_eq!(service.resolution_sweeps.load(Ordering::Acquire), 2);
         service
             .index(&models, incremental.clone())
             .await
-            .expect("settled rescan");
+            .expect("settled");
         assert_eq!(service.resolution_sweeps.load(Ordering::Acquire), 2);
 
         // 4. Explicit --rebuild also clears zg_stale_names before publication.
         options.rebuild = true;
-        service
-            .index(&models, options)
-            .await
-            .expect("explicit rebuild");
+        service.index(&models, options).await.expect("rebuild");
         assert_eq!(service.resolution_sweeps.load(Ordering::Acquire), 3);
         assert_eq!(stale_name_count(root), 0);
         incremental.changes.clear();
-        service
-            .index(&models, incremental)
-            .await
-            .expect("post-rebuild noop");
+        service.index(&models, incremental).await.expect("noop");
         assert_eq!(service.resolution_sweeps.load(Ordering::Acquire), 3);
 
         models.close();

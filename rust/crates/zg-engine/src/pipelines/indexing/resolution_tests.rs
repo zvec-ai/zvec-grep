@@ -2779,4 +2779,310 @@ fn legacy_in_place_file_emptying_invalidates_sweep_watermark() {
         "recovery sweep must resolve work() to the lone remaining definition in a.ts"
     );
     assert!(!needs_resolution_sweep(&store, None, None).expect("resettled"));
+
+    // Cancellation during canonical file-store digest computation must abort promptly.
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    let files = store.list_files().expect("list files");
+    let err = crate::storage::files_watermark_digest(&files, Some(&cancelled))
+        .expect_err("cancelled watermark digest");
+    assert_eq!(err.code(), EngineError::CANCELLED);
+}
+
+#[test]
+fn java_dual_static_import_respects_arity_and_overload_ambiguity() {
+    // 1. F1e: dual static import (`p.A.work` has `work(int)`, `p.B.work` is overloaded
+    // with `work()` and `work(int, int)`). Calling `work()` must bind to `B.work()`,
+    // never to `A.work(int)` — even when an unimported `p.C.work()` decoy exists.
+    let dual_home = tempfile::tempdir().expect("java dual static workspace");
+    let dual_store = open(dual_home.path());
+    index_source(
+        &dual_store,
+        "p/A.java",
+        "package p;\npublic class A {\n  public static void work(int i) {}\n}\n",
+    );
+    let dual_b = index_source(
+        &dual_store,
+        "p/B.java",
+        "package p;\npublic class B {\n  public static void work() {}\n  public static void work(int i, int j) {}\n}\n",
+    );
+    index_source(
+        &dual_store,
+        "p/C.java",
+        "package p;\npublic class C {\n  public static void work() {}\n}\n",
+    );
+    let dual_app = index_source(
+        &dual_store,
+        "p/App.java",
+        "package p;\nimport static p.A.work;\nimport static p.B.work;\npublic class App {\n  public static void run() { work(); }\n}\n",
+    );
+    let dual_owner = pending_call_owner(&dual_store, dual_app, "work");
+    resolve_pending(&dual_store, None, None).expect("dual static sweep");
+    assert_eq!(
+        call_target_files(&dual_store, &dual_owner),
+        vec![dual_b],
+        "dual static import work() must resolve to B.work(), not A.work(int)"
+    );
+
+    // 2. Dual static import where both imported classes offer a 1-arg overload
+    // (`A.work(int)` vs overloaded `B.work(String)` & `B.work(int, int)`) must
+    // stay ambiguous instead of falsely picking A.work(int).
+    let ambig_home = tempfile::tempdir().expect("java dual ambiguous workspace");
+    let ambig_store = open(ambig_home.path());
+    index_source(
+        &ambig_store,
+        "p/A.java",
+        "package p;\npublic class A {\n  public static void work(int i) {}\n}\n",
+    );
+    index_source(
+        &ambig_store,
+        "p/B.java",
+        "package p;\npublic class B {\n  public static void work(String s) {}\n  public static void work(int i, int j) {}\n}\n",
+    );
+    let ambig_app = index_source(
+        &ambig_store,
+        "p/App.java",
+        "package p;\nimport static p.A.work;\nimport static p.B.work;\npublic class App {\n  public static void run() { work(\"hi\"); }\n}\n",
+    );
+    let ambig_owner = pending_call_owner(&ambig_store, ambig_app, "work");
+    resolve_pending(&ambig_store, None, None).expect("ambiguous dual sweep");
+    assert!(
+        call_target_files(&ambig_store, &ambig_owner).is_empty(),
+        "ambiguous 1-arg call across two static imports must not bind A.work(int)"
+    );
+
+    // 3. Dual static import with 0-arg fixed overload vs 0-min varargs overload:
+    // JLS phase 1 selects fixed `B.work()` for `work()`, while `work("a", "b", "c")`
+    // selects varargs `A.work(String...)`.
+    let zero_pref_home = tempfile::tempdir().expect("java zero-arg varargs workspace");
+    let zero_pref_store = open(zero_pref_home.path());
+    let zero_pref_a = index_source(
+        &zero_pref_store,
+        "p/A.java",
+        "package p;\npublic class A {\n  public static void work(String... xs) {}\n}\n",
+    );
+    let zero_pref_b = index_source(
+        &zero_pref_store,
+        "p/B.java",
+        "package p;\npublic class B {\n  public static void work() {}\n  public static void work(int i, int j) {}\n}\n",
+    );
+    let zero_pref_app = index_source(
+        &zero_pref_store,
+        "p/App.java",
+        "package p;\nimport static p.A.work;\nimport static p.B.work;\nclass App {\n  void run0() { work(); }\n  void run3() { work(\"a\", \"b\", \"c\"); }\n}\n",
+    );
+    let owners = pending_call_owners(&zero_pref_store, zero_pref_app, "work");
+    assert_eq!(owners.len(), 2);
+    resolve_pending(&zero_pref_store, None, None).expect("zero-arg preference sweep");
+    assert_eq!(
+        call_target_files(&zero_pref_store, &owners[0].1),
+        vec![zero_pref_b],
+        "0-arg call must prefer fixed B.work() over varargs A.work(String...)"
+    );
+    assert_eq!(
+        call_target_files(&zero_pref_store, &owners[1].1),
+        vec![zero_pref_a],
+        "3-arg call must bind varargs A.work(String...)"
+    );
+}
+
+#[test]
+fn java_varargs_static_import_respects_minimum_arity() {
+    // 1. Varargs static import (`work(String... xs)`) accepts 0, 1, and 2+ args.
+    let varargs_home = tempfile::tempdir().expect("java varargs arity workspace");
+    let varargs_store = open(varargs_home.path());
+    let varargs_a = index_source(
+        &varargs_store,
+        "p/A.java",
+        "package p;\npublic class A {\n  public static void work(String... xs) {}\n}\n",
+    );
+    index_source(
+        &varargs_store,
+        "p/B.java",
+        "package p;\npublic class B {\n  public static void work(int i) {}\n}\n",
+    );
+    let varargs_app = index_source(
+        &varargs_store,
+        "p/App.java",
+        "package p;\nimport static p.A.work;\nclass App {\n  void run0() { work(); }\n  void run1() { work(\"a\"); }\n  void run2() { work(\"a\", \"b\"); }\n}\n",
+    );
+    let owners = pending_call_owners(&varargs_store, varargs_app, "work");
+    assert_eq!(owners.len(), 3);
+    resolve_pending(&varargs_store, None, None).expect("varargs 0/1/2 sweep");
+    for (idx, (_, owner)) in owners.iter().enumerate() {
+        assert_eq!(
+            call_target_files(&varargs_store, owner),
+            vec![varargs_a],
+            "varargs static import must resolve for {idx} arguments"
+        );
+    }
+
+    // 2. Fixed + varargs (`work(int a, String... xs)` has min_arity = 1):
+    // 0-arg `work()` binds to `B.work()`, while 1/2/3-arg calls bind to `A.work`.
+    let fixed_varargs_home = tempfile::tempdir().expect("java fixed+varargs workspace");
+    let fixed_varargs_store = open(fixed_varargs_home.path());
+    let fixed_varargs_a = index_source(
+        &fixed_varargs_store,
+        "p/A.java",
+        "package p;\npublic class A {\n  public static void work(int a, String... xs) {}\n}\n",
+    );
+    let fixed_varargs_b = index_source(
+        &fixed_varargs_store,
+        "p/B.java",
+        "package p;\npublic class B {\n  public static void work() {}\n}\n",
+    );
+    let fixed_varargs_app = index_source(
+        &fixed_varargs_store,
+        "p/App.java",
+        "package p;\nimport static p.A.work;\nimport static p.B.work;\nclass App {\n  void run0() { work(); }\n  void run1() { work(1); }\n  void run2() { work(1, \"a\"); }\n  void run3() { work(1, \"a\", \"b\"); }\n}\n",
+    );
+    let owners = pending_call_owners(&fixed_varargs_store, fixed_varargs_app, "work");
+    assert_eq!(owners.len(), 4);
+    resolve_pending(&fixed_varargs_store, None, None).expect("fixed+varargs sweep");
+    assert_eq!(
+        call_target_files(&fixed_varargs_store, &owners[0].1),
+        vec![fixed_varargs_b],
+        "0-arg call must reject min_arity=1 varargs A.work and bind B.work()"
+    );
+    for (idx, (_, owner)) in owners.iter().enumerate().skip(1) {
+        assert_eq!(
+            call_target_files(&fixed_varargs_store, owner),
+            vec![fixed_varargs_a],
+            "fixed+varargs static import must resolve for {idx} arguments"
+        );
+    }
+}
+
+#[test]
+fn rust_local_type_declaration_survives_nested_scope_imports() {
+    let cases = [
+        (
+            "cfg_test_mod",
+            "pub struct Worker;\nimpl Worker {\n    pub fn local(&self) {}\n    pub fn start(&self) { self.local(); }\n}\n#[cfg(test)]\nmod tests {\n    use crate::worker::Worker;\n    #[test]\n    fn check() { Worker.start(); }\n}\n",
+        ),
+        (
+            "nested_mod",
+            "pub struct Worker;\nimpl Worker {\n    pub fn local(&self) {}\n    pub fn start(&self) { self.local(); }\n}\nmod inner {\n    use crate::worker::Worker;\n    pub fn check() { Worker.start(); }\n}\n",
+        ),
+        (
+            "fn_local_use",
+            "pub struct Worker;\nimpl Worker {\n    pub fn local(&self) {}\n    pub fn start(&self) { self.local(); }\n}\npub fn check() {\n    use crate::worker::Worker;\n    Worker.start();\n}\n",
+        ),
+    ];
+
+    for (label, source) in cases {
+        let home = tempfile::tempdir().expect("rust nested use workspace");
+        let store = open(home.path());
+        // Decoy same-named struct + method in another file ensures `self.local()`
+        // requires canonical Rust type-identity matching.
+        index_source(
+            &store,
+            "src/other.rs",
+            "pub struct Worker;\nimpl Worker { pub fn local(&self) {} }\n",
+        );
+        let worker = index_source(&store, "src/worker.rs", source);
+        let owner = pending_call_owner(&store, worker, "local");
+        resolve_pending(&store, None, None).expect("rust nested use sweep");
+        assert_eq!(
+            call_target_files(&store, &owner),
+            vec![worker],
+            "nested-scope import ({label}) must not shadow local `pub struct Worker`"
+        );
+    }
+
+    // Pure cross-file import cycle with no type declaration must still stay rejected.
+    let cycle_home = tempfile::tempdir().expect("rust pure cycle workspace");
+    let cycle_store = open(cycle_home.path());
+    let cycle_a = index_source(
+        &cycle_store,
+        "src/a.rs",
+        "pub use crate::b::Worker;\nimpl Worker { pub fn start(&self) { self.local(); } }\n",
+    );
+    index_source(
+        &cycle_store,
+        "src/b.rs",
+        "pub use crate::a::Worker;\nimpl Worker { pub fn local(&self) {} }\n",
+    );
+    let cycle_owner = pending_call_owner(&cycle_store, cycle_a, "local");
+    resolve_pending(&cycle_store, None, None).expect("rust pure cycle sweep");
+    assert!(
+        call_target_files(&cycle_store, &cycle_owner).is_empty(),
+        "pure cycle with no type declaration must not match across files"
+    );
+}
+
+#[test]
+fn rust_cyclic_glob_reexports_resolve_unique_declaration_in_both_orders() {
+    for a_first in [true, false] {
+        let home = tempfile::tempdir().expect("rust cyclic glob workspace");
+        let store = open(home.path());
+        // Decoy `Worker` in another module ensures neither `local` nor `work`
+        // can bind through workspace uniqueness.
+        index_source(
+            &store,
+            "src/decoy.rs",
+            "pub struct Worker;\nimpl Worker {\n    pub fn local(&self) {}\n    pub fn work(&self) {}\n}\n",
+        );
+        let types = index_source(
+            &store,
+            "src/types.rs",
+            "pub struct Worker;\nimpl Worker { pub fn work(&self) {} }\n",
+        );
+        let a_src = "pub use crate::types::*;\npub use crate::b::*;\nimpl Worker {\n    pub fn start(&self) {\n        self.local();\n        self.work();\n    }\n}\n";
+        let b_src = "pub use crate::a::*;\nimpl Worker { pub fn local(&self) {} }\n";
+        let (a_file, b_file) = if a_first {
+            let a = index_source(&store, "src/a.rs", a_src);
+            let b = index_source(&store, "src/b.rs", b_src);
+            (a, b)
+        } else {
+            let b = index_source(&store, "src/b.rs", b_src);
+            let a = index_source(&store, "src/a.rs", a_src);
+            (a, b)
+        };
+        let local_owner = pending_call_owner(&store, a_file, "local");
+        let work_owner = pending_call_owner(&store, a_file, "work");
+        assert_eq!(local_owner, work_owner);
+        resolve_pending(&store, None, None).expect("rust cyclic glob sweep");
+        let mut targets = call_target_files(&store, &local_owner);
+        targets.sort();
+        let mut expected = vec![b_file, types];
+        expected.sort();
+        assert_eq!(
+            targets, expected,
+            "cyclic glob re-exports must resolve both start -> local and start -> work (a_first={a_first})"
+        );
+    }
+
+    // Conflicting cyclic globs reaching two distinct `Worker` declarations must
+    // stay unresolved across files in both evaluation orders.
+    for a_first in [true, false] {
+        let home = tempfile::tempdir().expect("rust conflicting cyclic glob workspace");
+        let store = open(home.path());
+        index_source(
+            &store,
+            "src/types1.rs",
+            "pub struct Worker;\nimpl Worker { pub fn work(&self) {} }\n",
+        );
+        index_source(
+            &store,
+            "src/types2.rs",
+            "pub struct Worker;\nimpl Worker { pub fn work(&self) {} }\n",
+        );
+        let a_src = "pub use crate::types1::*;\npub use crate::b::*;\nimpl Worker { pub fn start(&self) { self.local(); } }\n";
+        let b_src = "pub use crate::a::*;\npub use crate::types2::*;\nimpl Worker { pub fn local(&self) {} }\n";
+        let a_file = if a_first {
+            let a = index_source(&store, "src/a.rs", a_src);
+            index_source(&store, "src/b.rs", b_src);
+            a
+        } else {
+            index_source(&store, "src/b.rs", b_src);
+            index_source(&store, "src/a.rs", a_src)
+        };
+        let owner = pending_call_owner(&store, a_file, "local");
+        resolve_pending(&store, None, None).expect("conflicting cyclic glob sweep");
+        assert!(
+            call_target_files(&store, &owner).is_empty(),
+            "conflicting cyclic globs must not bind across files (a_first={a_first})"
+        );
+    }
 }

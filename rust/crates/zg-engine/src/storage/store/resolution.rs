@@ -267,6 +267,7 @@ struct SymbolIndex {
 impl SymbolIndex {
     fn read(state: &StoreState, signal: Option<&CancellationToken>) -> EngineResult<Self> {
         let mut index = Self::default();
+        let mut java_parser: Option<tree_sitter::Parser> = None;
         for (entity_id, file_id, metadata) in state.entities.list_symbol_projection(signal)? {
             index.owners.insert(entity_id.clone(), file_id.get());
             // Unnamed entities cannot be referenced by name, so they stay out
@@ -278,7 +279,7 @@ impl SymbolIndex {
             if metadata.is_conditional {
                 index.conditional_entities.insert(entity_id.clone());
             }
-            let Some(name) = metadata.symbol_name else {
+            let Some(ref name) = metadata.symbol_name else {
                 continue;
             };
             let qualified_name = match &metadata.scope {
@@ -286,58 +287,15 @@ impl SymbolIndex {
                 None => name.clone(),
             };
             let arity = metadata.arity.and_then(|arity| u32::try_from(arity).ok());
-            let signature = metadata.signature.as_deref();
-            let is_csharp = metadata
-                .language
-                .is_some_and(|language| language.as_str() == "csharp");
-            let entry = NameIndexEntry {
-                entity_id: entity_id.clone(),
-                file_id: file_id.get(),
-                qualified_name: qualified_name.clone(),
-                symbol_type: metadata.symbol_type,
-                is_exported: metadata.is_exported,
+            let entry = build_name_index_entry(
+                &entity_id,
+                file_id.get(),
+                name,
+                &qualified_name,
                 arity,
-                is_declaration: metadata.is_declaration,
-                is_constructor: (metadata
-                    .language
-                    .is_some_and(|language| language.as_str() == "java")
-                    && signature
-                        .is_some_and(|signature| java_constructor_signature(signature, &name)))
-                    || (is_csharp
-                        && metadata.symbol_type == Some(SymbolType::Function)
-                        && signature.is_some_and(|signature| {
-                            csharp_constructor_signature(signature, &name)
-                        })),
-                is_csharp_struct: is_csharp
-                    && metadata.declares_type
-                    && signature.is_some_and(csharp_struct_signature),
-                is_partial: is_csharp
-                    && metadata.declares_type
-                    && signature.is_some_and(csharp_partial_signature),
-                csharp_generic_arity: signature.filter(|_| is_csharp).and_then(|signature| {
-                    csharp_declared_generic_arity(
-                        signature,
-                        &name,
-                        metadata.declares_type,
-                        metadata.symbol_type,
-                    )
-                }),
-                csharp_variable_arity: if is_csharp && arity.is_some() {
-                    metadata
-                        .signature
-                        .as_deref()
-                        .and_then(csharp_variable_arity)
-                } else {
-                    None
-                },
-                parameters: parameter_evidence(signature),
-                package: metadata.package.clone(),
-                has_internal_linkage: metadata.has_internal_linkage,
-                declares_type: metadata.declares_type,
-                alias_of: metadata.alias_of.clone(),
-                object_members: metadata.object_members.clone(),
-                overwritten_by: metadata.overwritten_by.clone(),
-            };
+                &metadata,
+                &mut java_parser,
+            );
             // An `export { local as exported }` clause publishes this
             // declaration under another name without the declaration spelling
             // it, so the index answers that name too: a call or import written
@@ -357,7 +315,7 @@ impl SymbolIndex {
                 entity_id.clone(),
                 EntityRecord {
                     entity_id,
-                    name,
+                    name: name.clone(),
                     qualified_name,
                     is_exported: metadata.is_exported,
                     arity,
@@ -374,6 +332,71 @@ impl SymbolIndex {
             candidates.sort_by(|left, right| left.entity_id.cmp(&right.entity_id));
         }
         Ok(index)
+    }
+}
+
+/// Builds one in-memory [`NameIndexEntry`] from projected entity code metadata.
+fn build_name_index_entry(
+    entity_id: &str,
+    file_id: u32,
+    name: &str,
+    qualified_name: &str,
+    arity: Option<u32>,
+    metadata: &crate::domain::CodeMetadata,
+    java_parser: &mut Option<tree_sitter::Parser>,
+) -> NameIndexEntry {
+    let signature = metadata.signature.as_deref();
+    let is_java = metadata
+        .language
+        .is_some_and(|language| language.as_str() == "java");
+    let is_csharp = metadata
+        .language
+        .is_some_and(|language| language.as_str() == "csharp");
+    NameIndexEntry {
+        entity_id: entity_id.to_owned(),
+        file_id,
+        qualified_name: qualified_name.to_owned(),
+        symbol_type: metadata.symbol_type,
+        is_exported: metadata.is_exported,
+        arity,
+        is_declaration: metadata.is_declaration,
+        is_constructor: (is_java
+            && signature.is_some_and(|signature| java_constructor_signature(signature, name)))
+            || (is_csharp
+                && metadata.symbol_type == Some(SymbolType::Function)
+                && signature
+                    .is_some_and(|signature| csharp_constructor_signature(signature, name))),
+        is_csharp_struct: is_csharp
+            && metadata.declares_type
+            && signature.is_some_and(csharp_struct_signature),
+        is_partial: is_csharp
+            && metadata.declares_type
+            && signature.is_some_and(csharp_partial_signature),
+        csharp_generic_arity: signature.filter(|_| is_csharp).and_then(|signature| {
+            csharp_declared_generic_arity(
+                signature,
+                name,
+                metadata.declares_type,
+                metadata.symbol_type,
+            )
+        }),
+        csharp_variable_arity: if is_csharp && arity.is_some() {
+            signature.and_then(csharp_variable_arity)
+        } else {
+            None
+        },
+        java_varargs_min_arity: if is_java && arity.is_some() {
+            signature.and_then(|signature| java_varargs_min_arity(signature, java_parser))
+        } else {
+            None
+        },
+        parameters: parameter_evidence(signature),
+        package: metadata.package.clone(),
+        has_internal_linkage: metadata.has_internal_linkage,
+        declares_type: metadata.declares_type,
+        alias_of: metadata.alias_of.clone(),
+        object_members: metadata.object_members.clone(),
+        overwritten_by: metadata.overwritten_by.clone(),
     }
 }
 
@@ -851,6 +874,54 @@ fn csharp_variable_arity(signature: &str) -> Option<(u32, bool)> {
         }
     }
     required.map(|count| (count, false))
+}
+
+/// Minimum argument count when a Java method or constructor signature declares
+/// a trailing varargs (`spread_parameter`), parsed via tree-sitter-java only
+/// when the parameter list contains `...`. Returns `None` for fixed-arity
+/// declarations.
+fn java_varargs_min_arity(
+    signature: &str,
+    parser: &mut Option<tree_sitter::Parser>,
+) -> Option<u16> {
+    let (start, end) = outer_parameter_group(signature)?;
+    let params = &signature[start..end];
+    if !params.contains("...") {
+        return None;
+    }
+    let parser = parser.get_or_insert_with(|| {
+        let mut java = tree_sitter::Parser::new();
+        java.set_language(&tree_sitter_java::LANGUAGE.into())
+            .expect("Java grammar");
+        java
+    });
+    let wrapped = format!("class C {{ void m({params}) {{}} }}");
+    let tree = parser.parse(&wrapped, None)?;
+    if tree.root_node().has_error() {
+        return None;
+    }
+    let mut root_cursor = tree.root_node().walk();
+    let class_decl = tree
+        .root_node()
+        .named_children(&mut root_cursor)
+        .find(|node| node.kind() == "class_declaration")?;
+    let body = class_decl.child_by_field_name("body")?;
+    let mut body_cursor = body.walk();
+    let method = body
+        .named_children(&mut body_cursor)
+        .find(|node| node.kind() == "method_declaration")?;
+    let formal_parameters = method.child_by_field_name("parameters")?;
+    let mut fixed = 0_u16;
+    let mut has_spread = false;
+    let mut param_cursor = formal_parameters.walk();
+    for child in formal_parameters.named_children(&mut param_cursor) {
+        match child.kind() {
+            "formal_parameter" => fixed = fixed.checked_add(1)?,
+            "spread_parameter" => has_spread = true,
+            _ => {}
+        }
+    }
+    has_spread.then_some(fixed)
 }
 
 /// Constructors have no return type. Skip annotations, visibility and generic
@@ -1386,6 +1457,7 @@ impl IndexStore {
     pub(crate) fn has_completed_sweep(
         &self,
         cached_files_digest: Option<&str>,
+        signal: Option<&CancellationToken>,
     ) -> EngineResult<bool> {
         self.read(|state| {
             let Ok(graph) = state.graph.as_ref() else {
@@ -1395,7 +1467,7 @@ impl IndexStore {
             let files_digest = if let Some(digest) = cached_files_digest {
                 digest
             } else {
-                computed = files_watermark_digest(&state.files.list()?);
+                computed = files_watermark_digest(&state.files.list()?, signal)?;
                 computed.as_str()
             };
             graph
@@ -1410,9 +1482,10 @@ impl IndexStore {
     pub(crate) fn mark_sweep_complete_with_state(
         &self,
         companion: Option<(&str, Option<&str>)>,
+        signal: Option<&CancellationToken>,
     ) -> EngineResult<()> {
         self.write(|state| {
-            let files_digest = files_watermark_digest(&state.files.list()?);
+            let files_digest = files_watermark_digest(&state.files.list()?, signal)?;
             let Ok(graph) = state.graph.as_mut() else {
                 return Ok(());
             };
@@ -1466,15 +1539,28 @@ impl IndexStore {
     }
 }
 
+fn check_cancelled(signal: Option<&CancellationToken>) -> EngineResult<()> {
+    if signal.is_some_and(CancellationToken::is_cancelled) {
+        Err(EngineError::cancelled("indexing was cancelled"))
+    } else {
+        Ok(())
+    }
+}
+
 /// Computes a deterministic SHA-256 digest over canonical file-store state
 /// (file id, normalized path, indexing status, entity count, and content hash)
 /// so an older binary replacing or clearing a file without emitting graph
 /// edges or `zg_stale_names` still invalidates `sweep_complete`.
-pub(crate) fn files_watermark_digest(files: &[FileRecord]) -> String {
+pub(crate) fn files_watermark_digest(
+    files: &[FileRecord],
+    signal: Option<&CancellationToken>,
+) -> EngineResult<String> {
+    check_cancelled(signal)?;
     let mut ordered: Vec<&FileRecord> = files.iter().collect();
     ordered.sort_by_key(|file| file.id().get());
     let mut hasher = Sha256::new();
     for file in ordered {
+        check_cancelled(signal)?;
         hasher.update(file.id().get().to_le_bytes());
         let path = file
             .relative_path()
@@ -1501,7 +1587,7 @@ pub(crate) fn files_watermark_digest(files: &[FileRecord]) -> String {
             None => hasher.update([0_u8]),
         }
     }
-    hex::encode(hasher.finalize())
+    Ok(hex::encode(hasher.finalize()))
 }
 
 impl IndexStore {
@@ -1719,5 +1805,50 @@ mod parameter_evidence_tests {
         assert_eq!(evidence("void f(const Foo* bar);"), "const Foo*");
         assert_eq!(evidence("void f(std::string s);"), "std::string");
         assert_eq!(evidence("void f(Foo<Bar> baz);"), "Foo<Bar>");
+    }
+
+    #[test]
+    fn java_varargs_min_arity_extracts_required_prefix_count() {
+        let mut parser = None;
+        let check =
+            |sig, p: &mut Option<tree_sitter::Parser>| super::java_varargs_min_arity(sig, p);
+        assert_eq!(
+            check("public static void work(String... xs)", &mut parser),
+            Some(0)
+        );
+        assert_eq!(
+            check("public static void work(int a, String... xs)", &mut parser),
+            Some(1)
+        );
+        assert_eq!(
+            check(
+                "public static void work(int a, final java.util.List<String>... xs) throws Exception",
+                &mut parser
+            ),
+            Some(1)
+        );
+        assert_eq!(
+            check("public static void work(String[]... matrix)", &mut parser),
+            Some(0)
+        );
+        assert_eq!(
+            check("public Foo(int a, int b, String... xs)", &mut parser),
+            Some(2)
+        );
+        assert_eq!(
+            check(
+                "public void work(App this, int a, String... xs)",
+                &mut parser
+            ),
+            Some(1)
+        );
+        assert_eq!(check("public static void work(int a)", &mut parser), None);
+        assert_eq!(
+            check(
+                r#"public static void work(@Desc("...") int a)"#,
+                &mut parser
+            ),
+            None
+        );
     }
 }

@@ -185,7 +185,7 @@ pub(crate) fn needs_resolution_sweep_with_files_digest(
         return Ok(false);
     }
     throw_if_cancelled(signal)?;
-    if !store.has_completed_sweep(files_digest)? {
+    if !store.has_completed_sweep(files_digest, signal)? {
         return Ok(true);
     }
     if csharp::project_layout_changed_for_unchanged_index(store, source_root, signal)? {
@@ -309,10 +309,10 @@ pub(crate) fn resolve_pending(
 
     if !caches.config_deps.had_io_error {
         let config_json = caches.config_deps.to_json();
-        store.mark_sweep_complete_with_state(Some((
-            CONFIG_DEPENDENCIES_KEY,
-            config_json.as_deref(),
-        )))?;
+        store.mark_sweep_complete_with_state(
+            Some((CONFIG_DEPENDENCIES_KEY, config_json.as_deref())),
+            signal,
+        )?;
     }
     Ok(sweep)
 }
@@ -890,9 +890,7 @@ fn bare_name_outcome(
         if let Some(outcome) = resolve_lexical_binding(snapshot, stored, &hits, &visible) {
             return Ok(outcome);
         }
-        if let Some(resolution) =
-            resolve_import_bound(snapshot, stored, &hits, &mut caches.importing_files)
-        {
+        if let Some(resolution) = resolve_import_bound(store, snapshot, stored, &hits, caches)? {
             return Ok(Outcome::Resolved {
                 resolution,
                 rule: Rule::ImportBound,
@@ -1552,6 +1550,19 @@ fn compatible_arity(left: Option<u32>, right: Option<u32>) -> bool {
     left.is_none() || right.is_none() || left == right
 }
 
+/// Whether `hit` can answer a call passing `call_arity` arguments.
+/// Java varargs declarations accept any argument count `>= min_arity`;
+/// fixed-arity declarations fall back to [`compatible_arity`].
+fn compatible_call_arity(call_arity: Option<u32>, hit: &NameIndexEntry) -> bool {
+    let Some(call_arity) = call_arity else {
+        return true;
+    };
+    if let Some(min_arity) = hit.java_varargs_min_arity {
+        return call_arity >= u32::from(min_arity);
+    }
+    compatible_arity(Some(call_arity), hit.arity)
+}
+
 /// Resolves an import specifier onto the target file's endpoint
 /// `f{file_id}`: TS/JS spell file-relative specifiers (`./x`, `../y`),
 /// while Python spells dotted module paths that address the workspace root
@@ -1639,11 +1650,12 @@ pub(super) fn import_target_file(
 /// set aside names a same-file lexical binding shadows, so every call that
 /// reaches this rule reads its module's namespace.
 fn resolve_import_bound(
+    store: &IndexStore,
     snapshot: &ResolutionSnapshot,
     stored: &StoredPendingRef,
     hits: &[&NameIndexEntry],
-    importing_files: &mut HashMap<u32, Vec<u32>>,
-) -> Option<Resolution> {
+    caches: &mut RuleCaches,
+) -> crate::EngineResult<Option<Resolution>> {
     let reference = &stored.reference;
     if reference.receiver_name.is_some()
         || !matches!(
@@ -1651,33 +1663,165 @@ fn resolve_import_bound(
             GraphEdgeKind::Calls | GraphEdgeKind::Extends | GraphEdgeKind::Implements
         )
     {
-        return None;
+        return Ok(None);
     }
-    let modules = match importing_files.entry(stored.file_id) {
+    let modules = match caches.importing_files.entry(stored.file_id) {
         Entry::Occupied(entry) => entry.get().clone(),
         Entry::Vacant(entry) => entry
             .insert(snapshot.imported_file_ids(stored.file_id).to_vec())
             .clone(),
     };
     let imported_entities = snapshot.imported_entity_ids(stored.file_id);
+    let java_imports = if stored.language == "java" {
+        Some(caches.imports(store, stored.file_id)?)
+    } else {
+        None
+    };
+    let call_arity = (reference.ref_kind == GraphEdgeKind::Calls
+        && matches!(stored.language.as_str(), "java" | "rust"))
+    .then(|| reference.arity.and_then(|arity| u32::try_from(arity).ok()))
+    .flatten();
     let scoped: Vec<&NameIndexEntry> = hits
         .iter()
         .filter(|hit| {
-            modules.contains(&hit.file_id)
+            let in_scope = modules.contains(&hit.file_id)
                 || imported_entities
                     .iter()
                     .any(|entity| entity == &hit.entity_id)
+                || java_imports.as_deref().is_some_and(|imports| {
+                    java_import_exposes_hit(imports, reference.ref_kind, &stored.name_tail, hit)
+                });
+            in_scope && compatible_call_arity(call_arity, hit)
         })
         .copied()
         .collect();
     if let [hit] = scoped.as_slice() {
-        return Some(Resolution {
+        return Ok(Some(Resolution {
             ref_id: stored.id,
             target_id: hit.entity_id.clone(),
             provenance: EdgeProvenance::ImportBound,
-        });
+        }));
     }
-    None
+    // For Java zero-argument calls, no argument types can fail to match a
+    // fixed 0-arg overload, so JLS phase 1 strictly beats phase 3 varargs.
+    if stored.language == "java"
+        && call_arity == Some(0)
+        && scoped
+            .iter()
+            .all(|hit| hit.java_varargs_min_arity.is_some() || hit.arity.is_some())
+    {
+        let mut fixed_zero = scoped
+            .iter()
+            .copied()
+            .filter(|hit| hit.java_varargs_min_arity.is_none() && hit.arity == Some(0));
+        if let Some(hit) = fixed_zero.next()
+            && fixed_zero.next().is_none()
+        {
+            return Ok(Some(Resolution {
+                ref_id: stored.id,
+                target_id: hit.entity_id.clone(),
+                provenance: EdgeProvenance::ImportBound,
+            }));
+        }
+    }
+    Ok(None)
+}
+
+/// Whether `imports` in a Java file expose `hit` for a bare reference of
+/// `ref_kind` spelling `name_tail`. Overloaded static imports (`import static
+/// p.B.work;`) stay pending as single-target import edges in Phase 1, so
+/// reading the file's import statements keeps every overload in scope for
+/// arity-aware disambiguation while preserving entity-level isolation.
+fn java_import_exposes_hit(
+    imports: &[ImportReference],
+    ref_kind: GraphEdgeKind,
+    name_tail: &str,
+    hit: &NameIndexEntry,
+) -> bool {
+    let calls = ref_kind == GraphEdgeKind::Calls;
+    let mut has_explicit_for_name = false;
+    for import in imports {
+        if bindings::java_wildcard_prefix(import).is_some() {
+            continue;
+        }
+        if calls && !java_import_is_static(import, true) {
+            continue;
+        }
+        if java_specifier_ends_with_name(&import.specifier, name_tail) {
+            has_explicit_for_name = true;
+            if java_import_match(
+                hit.package.as_deref(),
+                &import.specifier,
+                &hit.qualified_name,
+            ) {
+                return true;
+            }
+        }
+    }
+    if has_explicit_for_name {
+        // An explicit import for `name_tail` shadows on-demand wildcard imports.
+        return false;
+    }
+    imports.iter().any(|import| {
+        let Some(prefix) = bindings::java_wildcard_prefix(import) else {
+            return false;
+        };
+        if calls {
+            if !java_import_is_static(import, false) {
+                return false;
+            }
+        } else if java_import_is_static(import, false) {
+            return false;
+        }
+        java_import_match(
+            hit.package.as_deref(),
+            &format!("{prefix}.{name_tail}"),
+            &hit.qualified_name,
+        )
+    })
+}
+
+fn java_specifier_ends_with_name(specifier: &str, name: &str) -> bool {
+    specifier == name
+        || specifier
+            .strip_suffix(name)
+            .is_some_and(|prefix| prefix.ends_with('.'))
+}
+
+/// Returns whether a Java import statement carries the `static` keyword.
+/// When `raw_text` is absent, `default_when_missing` supplies the fallback.
+fn java_import_is_static(import: &ImportReference, default_when_missing: bool) -> bool {
+    let Some(raw) = import.raw_text.as_deref() else {
+        return default_when_missing;
+    };
+    let mut bytes = raw.as_bytes();
+    let mut tokens = Vec::new();
+    while !bytes.is_empty() && tokens.len() < 2 {
+        if bytes[0].is_ascii_whitespace() {
+            bytes = &bytes[1..];
+        } else if bytes.starts_with(b"//") {
+            match bytes.iter().position(|&b| b == b'\n') {
+                Some(nl) => bytes = &bytes[nl + 1..],
+                None => break,
+            }
+        } else if bytes.starts_with(b"/*") {
+            match bytes[2..].windows(2).position(|w| w == b"*/") {
+                Some(end) => bytes = &bytes[2 + end + 2..],
+                None => break,
+            }
+        } else {
+            let len = bytes
+                .iter()
+                .position(|&b| b.is_ascii_whitespace() || b == b'/' || b == b';')
+                .unwrap_or(bytes.len());
+            if len == 0 {
+                break;
+            }
+            tokens.push(&bytes[..len]);
+            bytes = &bytes[len..];
+        }
+    }
+    tokens.as_slice() == [b"import".as_slice(), b"static".as_slice()]
 }
 
 /// The scopes a bare name inside `owner` can read: the module scope (the empty
@@ -5122,26 +5266,42 @@ fn resolve_arity_bound(stored: &StoredPendingRef, hits: &[&NameIndexEntry]) -> O
     })
 }
 
-/// The one candidate declaring exactly `expected` parameters, or `None` when
-/// several counts agree or any candidate's count is unknown.
+/// The one candidate whose declared arity accepts `expected` arguments, or
+/// `None` when several candidates accept it or any candidate's arity is
+/// unknown.
 fn unique_arity_match<'entry>(
     candidates: impl Iterator<Item = &'entry NameIndexEntry>,
     expected: usize,
 ) -> Option<&'entry NameIndexEntry> {
-    let mut matched = None;
+    let mut fixed_match = None;
+    let mut fixed_count = 0usize;
+    let mut varargs_match = None;
+    let mut varargs_count = 0usize;
     for hit in candidates {
+        if let Some(min_arity) = hit.java_varargs_min_arity {
+            if expected >= min_arity as usize {
+                varargs_match = Some(hit);
+                varargs_count += 1;
+            }
+            continue;
+        }
         match hit.arity {
             Some(arity) if arity as usize == expected => {
-                if matched.is_some() {
-                    return None;
-                }
-                matched = Some(hit);
+                fixed_match = Some(hit);
+                fixed_count += 1;
             }
             Some(_) => {}
             None => return None,
         }
     }
-    matched
+    match (fixed_count, varargs_count) {
+        (1, 0) => fixed_match,
+        (0, 1) => varargs_match,
+        // With zero arguments there are no argument types that could reject
+        // the fixed overload, so JLS phase 1 strictly beats phase 3 varargs.
+        (1, _) if expected == 0 => fixed_match,
+        _ => None,
+    }
 }
 
 /// Directory prefix of a forward-slash workspace path; the workspace root

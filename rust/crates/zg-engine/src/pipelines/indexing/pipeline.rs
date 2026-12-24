@@ -524,9 +524,6 @@ async fn run_index_pass(
         },
     );
 
-    let unchanged_files_digest = (diff.candidates.is_empty() && diff.deleted.is_empty())
-        .then(|| crate::storage::files_watermark_digest(&all_stored));
-
     // Keep files excluded by new scan rules if indexing aborts for lack of consent.
     let mut stats =
         index_candidates(context, operation, &control, &mut diff, progress_base).await?;
@@ -537,6 +534,8 @@ async fn run_index_pass(
         delete_started.elapsed(),
         diff.deleted.len(),
     );
+
+    let unchanged_files_digest = unchanged_files_watermark(context, &diff, &all_stored)?;
 
     // Preparation-time skips join the samples the scan already collected.
     skipped.append(&mut stats.skipped);
@@ -552,6 +551,24 @@ async fn run_index_pass(
         skipped_counts,
         unchanged_files_digest,
     })
+}
+
+/// Computes the canonical file-store watermark only when graph resolution is
+/// enabled and no content or deletion mutations remain (mtime-only snapshot
+/// refreshes preserve id, path, status, entity count, and content hash).
+fn unchanged_files_watermark(
+    context: &IndexingContext<'_>,
+    diff: &DiffPlan,
+    all_stored: &[FileRecord],
+) -> Result<Option<String>, EngineError> {
+    if context.storage.graph_enabled() && diff.pending_count() == 0 && diff.deleted.is_empty() {
+        Ok(Some(crate::storage::files_watermark_digest(
+            all_stored,
+            context.signal.as_ref(),
+        )?))
+    } else {
+        Ok(None)
+    }
 }
 
 fn delete_stale_files(
