@@ -5001,11 +5001,9 @@ mod tests {
             replace_release: Arc::clone(&replace_release),
             senders: Mutex::new(Vec::new()),
         });
-        let manager = WorkspaceRuntimeManager::new(
-            Arc::new(RecordingExecutor::default()),
-            factory,
-            SchedulerConfig::default(),
-        );
+        let executor = Arc::new(RecordingExecutor::default());
+        let manager =
+            WorkspaceRuntimeManager::new(executor.clone(), factory, SchedulerConfig::default());
 
         // Seed initial active watcher.
         manager
@@ -5043,9 +5041,14 @@ mod tests {
             .cloned()
             .expect("runtime");
         let baseline_active = runtime.active_count();
+        let initial_calls = super::lock(&executor.calls).len();
 
-        // Send 30 batches from the still-running old watcher while replacement is blocked.
+        // Send 30 batches from the still-running old watcher while replacement
+        // stays blocked, waiting for each batch to be observed, executed, and
+        // completed so all 30 actually run before checking `active_count`.
         for index in 0..30 {
+            let rev_before = manager.runtime_snapshot(&root).dirty_revision;
+            let calls_before = super::lock(&executor.calls).len();
             old_tx
                 .send(WorkspaceChangeBatch {
                     changes: vec![WorkspaceChange::Upsert(
@@ -5054,15 +5057,29 @@ mod tests {
                 })
                 .await
                 .expect("send old watcher batch");
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while manager.runtime_snapshot(&root).dirty_revision <= rev_before
+                    || super::lock(&executor.calls).len() <= calls_before
+                {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("old watcher batch observed and executed");
+            manager.inner.scheduler.wait_for_root_idle(&root).await;
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while !super::lock(&runtime.activations).watch_jobs.is_empty() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("watch job completion exited");
         }
-        manager.inner.scheduler.wait_for_root_idle(&root).await;
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while !super::lock(&runtime.activations).watch_jobs.is_empty() {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("watch job completions drained");
+        assert_eq!(
+            super::lock(&executor.calls).len(),
+            initial_calls + 30,
+            "all 30 old-watcher batches must execute while replacement stays blocked"
+        );
 
         // Only the single per-root activation runner may hold runtime activity
         // while `watch_root` blocks — never 30+ piled-up per-batch guards.
@@ -5080,6 +5097,7 @@ mod tests {
         })
         .await
         .expect("runtime activity released once replacement finishes");
+        assert_eq!(runtime.active_count(), 0);
         manager.shutdown_all().await.expect("shutdown");
     }
 
